@@ -803,34 +803,7 @@ fn declared_intercompany_reconciliation_certifies_replays_and_keeps_historical_e
     assert_eq!(ok(&path, &["book", "info"]), before);
 }
 
-#[test]
-fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_replay() {
-    fn rows<'a>(value: &'a Json, name: &str) -> &'a [Json] {
-        value.get(name).and_then(Json::as_arr).unwrap()
-    }
-
-    fn amount(report: &Json, statement: &str, code: &str) -> String {
-        let statement = data(report).get(statement).unwrap();
-        let line = rows(statement, "lines")
-            .iter()
-            .find(|line| text(line, "code") == code && text(line, "unit") == "USD")
-            .unwrap();
-        rows(line, "amounts")[0].as_str().unwrap().to_string()
-    }
-
-    fn assert_totals(report: &Json, gross: &str) {
-        for (statement, line) in [
-            ("balance_sheet", "assets"),
-            ("balance_sheet", "liabilities"),
-            ("income_statement", "revenue"),
-            ("income_statement", "expense"),
-        ] {
-            assert_eq!(amount(report, statement, line), gross, "{statement}/{line}");
-        }
-        assert_eq!(amount(report, "balance_sheet", "balance_check"), "0.00 USD");
-        assert_eq!(amount(report, "income_statement", "net_income"), "0.00 USD");
-    }
-
+fn declared_group() -> (PathBuf, Vec<String>) {
     let dir = temp();
     let path = dir.join("book");
     ok(
@@ -943,6 +916,181 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
         );
     }
 
+    (dir, originals)
+}
+
+fn rows<'a>(value: &'a Json, name: &str) -> &'a [Json] {
+    value.get(name).and_then(Json::as_arr).unwrap()
+}
+
+fn assert_totals(report: &Json, gross: &str) {
+    fn amount(report: &Json, statement: &str, code: &str) -> String {
+        let statement = data(report).get(statement).unwrap();
+        let line = rows(statement, "lines")
+            .iter()
+            .find(|line| text(line, "code") == code && text(line, "unit") == "USD")
+            .unwrap();
+        rows(line, "amounts")[0].as_str().unwrap().to_string()
+    }
+
+    for (statement, line) in [
+        ("balance_sheet", "assets"),
+        ("balance_sheet", "liabilities"),
+        ("income_statement", "revenue"),
+        ("income_statement", "expense"),
+    ] {
+        assert_eq!(amount(report, statement, line), gross, "{statement}/{line}");
+    }
+    assert_eq!(amount(report, "balance_sheet", "balance_check"), "0.00 USD");
+    assert_eq!(amount(report, "income_statement", "net_income"), "0.00 USD");
+}
+
+#[test]
+fn retired_delta_preserves_original_consolidation_and_rejects_wrong_prefix() {
+    use fa::ReportSelection;
+    use fgdb_types::CommitSeq;
+
+    let (dir, originals) = declared_group();
+    let path = dir.join("book");
+    let open = || {
+        let keys = BookKeys::load(&path.join("book.keys")).unwrap();
+        Book::open_dir(&path, keys, Entropy::production()).unwrap()
+    };
+    let who = VId(7);
+    let producer = Capability::embedded(who, &["read", "produce"]).unwrap();
+    let mut book = open();
+    let at = book.head().unwrap();
+    let period = "FY2026-P01".to_string();
+    let mut originals_at = Vec::new();
+    for selection in [
+        ReportSelection::FunctionalConsolidation {
+            period: period.clone(),
+        },
+        ReportSelection::Consolidation {
+            period: period.clone(),
+        },
+        ReportSelection::DeclaredFunctionalConsolidation {
+            period: period.clone(),
+        },
+        ReportSelection::DeclaredConsolidation { period },
+    ] {
+        let certified = book
+            .certify_report_with_history(who, &producer, selection, Some(at))
+            .unwrap()
+            .unwrap();
+        originals_at.push(certified.certificate);
+    }
+    assert_eq!(book.head().unwrap(), at);
+    book.compact_storage().unwrap();
+    drop(book);
+
+    for cycle in 0..2 {
+        if cycle == 1 {
+            ok(
+                &path,
+                &[
+                    "reverse",
+                    &originals[0],
+                    "--reason",
+                    "Duplicate",
+                    "--effective",
+                    "2026-01-25",
+                ],
+            );
+            open().compact_storage().unwrap();
+        }
+        let mut book = open();
+        let head = book.head().unwrap();
+        assert_eq!(head > at, cycle == 1);
+        assert!(!book.has_delta_since(CommitSeq(0)).unwrap());
+        let pinned = producer.clone().known_at_most(at);
+        if cycle == 1 {
+            let denied = book
+                .certify_report_with_history(
+                    who,
+                    &pinned,
+                    originals_at[0].selection.clone(),
+                    Some(head),
+                )
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(denied.exit, 7);
+            assert!(!book.has_delta_since(CommitSeq(0)).unwrap());
+        }
+        for original in &originals_at {
+            let certified = book
+                .certify_report_with_history(who, &pinned, original.selection.clone(), Some(at))
+                .unwrap()
+                .unwrap();
+            assert!(book.has_delta_since(CommitSeq(0)).unwrap());
+            assert_eq!(
+                certified.certificate.canonical_bytes().unwrap(),
+                original.canonical_bytes().unwrap()
+            );
+            assert_eq!(
+                book.replay_report(original)
+                    .unwrap()
+                    .unwrap()
+                    .canonical_bytes()
+                    .unwrap(),
+                original.output
+            );
+            let mut wrong = original.clone();
+            wrong.known_at = CommitSeq(at.0 - 1);
+            assert_eq!(book.replay_report(&wrong).unwrap().unwrap_err().exit, 8);
+            if cycle == 1 {
+                let latest = book
+                    .certify_report_with_history(who, &producer, original.selection.clone(), None)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(latest.certificate.known_at, head);
+                assert_ne!(latest.certificate.journal_root, original.journal_root);
+                if matches!(
+                    original.selection,
+                    ReportSelection::FunctionalConsolidation { .. }
+                        | ReportSelection::Consolidation { .. }
+                ) {
+                    assert_ne!(latest.report, certified.report);
+                }
+            }
+            eprintln!(
+                "cycle={cycle} prefix={} retired_after={} selection={:?} authority={} journal={} output={}",
+                at.0,
+                head.0,
+                original.selection,
+                hex(&pinned.commitment().unwrap()),
+                hex(&original.journal_root),
+                hex(&original.output_digest)
+            );
+        }
+        assert_eq!(book.head().unwrap(), head);
+    }
+    let before = ok(&path, &["book", "info"]);
+    for (index, original) in originals_at.iter().enumerate() {
+        let file = dir.join(format!("prefix-{index}.cert"));
+        std::fs::write(&file, original.canonical_bytes().unwrap()).unwrap();
+        let replay = ok(&path, &["replay", file.to_str().unwrap()]);
+        let declared = matches!(
+            original.selection,
+            ReportSelection::DeclaredConsolidation { .. }
+                | ReportSelection::DeclaredFunctionalConsolidation { .. }
+        );
+        assert_totals(
+            &replay[0],
+            if declared { "40.00 USD" } else { "165.00 USD" },
+        );
+        assert_eq!(
+            rows(data(&replay[0]), "eliminations").len(),
+            if declared { 4 } else { 0 }
+        );
+    }
+    assert_eq!(ok(&path, &["book", "info"]), before);
+}
+
+#[test]
+fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_replay() {
+    let (dir, originals) = declared_group();
+    let path = dir.join("book");
     let report = ok(&path, &["consolidate", "--period", "FY2026-P01"]);
     assert_totals(&report[0], "40.00 USD");
     let known_at =
@@ -1010,7 +1158,8 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
     let mut legacy_files = Vec::new();
     {
         let keys = BookKeys::load(&path.join("book.keys")).unwrap();
-        let book = Book::open_dir(&path, keys, Entropy::production()).unwrap();
+        let mut book = Book::open_dir(&path, keys, Entropy::production()).unwrap();
+        let producer = Capability::embedded(VId(7), &["read", "produce"]).unwrap();
         let head = book.head().unwrap();
         for (selection, format, name) in [
             (
@@ -1029,11 +1178,16 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
             ),
         ] {
             let legacy = book
-                .certify_report(selection, Some(known_at))
+                .certify_report_with_history(VId(7), &producer, selection.clone(), Some(known_at))
                 .unwrap()
                 .unwrap();
             let bytes = legacy.certificate.canonical_bytes().unwrap();
             assert!(bytes.starts_with(format));
+            let resident = book
+                .certify_report(selection, Some(known_at))
+                .unwrap()
+                .unwrap();
+            assert_eq!(resident.certificate.canonical_bytes().unwrap(), bytes);
             assert_eq!(
                 book.replay_report(&fa::ReportCertificate::decode(&bytes).unwrap())
                     .unwrap()

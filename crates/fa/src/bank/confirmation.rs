@@ -11,6 +11,14 @@ pub struct BankLineEligibility {
     pub competing_lines: bool,
 }
 
+impl BankLineEligibility {
+    /// One exact cash leg for this line and no other line eligible for that
+    /// leg, before any tentative selection. This grants no confirmation.
+    pub fn is_unique(self) -> bool {
+        self.cash_legs == 1 && !self.competing_lines
+    }
+}
+
 #[derive(Default)]
 struct ReviewRow {
     day: i32,
@@ -193,7 +201,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         &mut self,
         cx: &PurposeContexts,
         capability: &Capability,
-        selected_import: (Oid, &BankImportManifest),
+        selected_import: (Option<Oid>, &BankImportManifest),
         candidates: &[BankMatchCandidate],
         claims: &[BankMatchRecorded],
         seq: CommitSeq,
@@ -207,9 +215,13 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             .iter()
             .map(|candidate| (candidate.candidate.entry_ref.vid, candidate.leg_ordinal))
             .collect();
-        // The selected import and its predecessor chain were already fully
-        // replayed by match_bank_statement_for before collecting candidates.
-        let mut manifests = BTreeMap::from([(manifest_oid, manifest.clone())]);
+        // Only a retained import has already passed full governed replay.
+        // Supplied bytes cannot stand in for evidence of an existing claim,
+        // even when the caller supplied a byte-identical statement.
+        let mut manifests = BTreeMap::new();
+        if let Some(oid) = manifest_oid {
+            manifests.insert(oid, manifest.clone());
+        }
         let mut selected = Vec::new();
         for claim in claims {
             let confirmation = &claim.confirmation;
@@ -237,6 +249,11 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 slot.insert(verified.manifest);
             }
             selected.push(claim);
+        }
+        // A supplied statement with no related active claims has no
+        // retained sources to replay. Keep the current-authority recheck.
+        if manifest_oid.is_none() && selected.is_empty() {
+            return self.authorize_bank(cx, capability);
         }
         let requests = selected
             .into_iter()
@@ -422,7 +439,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             ));
         };
         let eligibility = report.pinned_eligibility()?[index];
-        if eligibility.cash_legs != 1 || eligibility.competing_lines {
+        if !eligibility.is_unique() {
             return Ok(Err(selection_refusal(
                 "this proposal is ambiguous before candidate consumption; exact confirmation requires one eligible cash leg and one eligible bank line",
             )));
@@ -460,8 +477,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
-    /// Read the recorded confirmations for every retained line, including
-    /// explicit absence at the selected prefix. Native birth checks detect
+    /// Read all confirmation generations for the selected manifest, including
+    /// released matches at the selected prefix. Native birth checks detect
     /// deleted or relabelled facts; a current-label scan cannot drop them.
     pub async fn bank_confirmation_status(
         &mut self,
@@ -489,19 +506,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             return Ok(Err(refusal));
         }
         let context = self.context().clone();
-        let history = match self
-            .bank_match_history(
-                cx,
-                capability,
-                Some(seq),
-                Some(verified.manifest.statement_oid),
-            )
+        // Occupancy follows the raw statement across mappings and predecessor
+        // choices. Status reports only decisions made under this exact import.
+        // Authenticate the complete history first, then verify the selected
+        // generations against their own manifest (including its statement ID).
+        let mut confirmations = match self
+            .bank_match_history(cx, capability, Some(seq), None)
             .await?
         {
-            Ok(history) => history,
+            Ok(history) => history.confirmations,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let confirmations = history.confirmations;
+        confirmations.retain(|recorded| recorded.confirmation.manifest_oid == request.manifest_oid);
         let requests: Vec<_> = confirmations
             .iter()
             .map(|recorded| (recorded, &verified.manifest))

@@ -149,6 +149,7 @@ fn closed_book(dir: &Path) -> (Book, CommitSeq) {
                 format: BankFormat::Csv,
                 bytes: CSV.as_bytes().to_vec(),
                 previous_manifest: None,
+                expected_manifest: None,
             },
         )
         .unwrap()

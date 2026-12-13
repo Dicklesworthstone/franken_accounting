@@ -28,6 +28,197 @@ use fixture::*;
 mod close_run_tests;
 
 #[test]
+fn opening_comparison_requires_the_complete_open_at_the_authorized_prefix() {
+    let mut h = Harness::new(None);
+    let name = "march-opening";
+    let before = h.head();
+    let recorded = h.open(name, agent());
+    let at = h.head();
+    let opening = |h: &Harness, cap: &Capability, known_at| {
+        draft::empty_draft_opening(
+            &h.db,
+            &h.ctx(),
+            &h.book,
+            cap,
+            &DraftRehearsalRequest {
+                name: name.to_owned(),
+                known_at,
+            },
+        )
+    };
+    assert_eq!(
+        opening(&h, &reader(), before).unwrap().unwrap_err().code,
+        code::DRAFT_UNKNOWN
+    );
+    let post_only = Capability::new(AGENT, Profile::Agent, &[Op::Post], OWNER).unwrap();
+    for prefix in [before, at] {
+        let refused = opening(&h, &post_only, prefix).unwrap().unwrap_err();
+        assert_eq!(refused.exit, exit::SAFETY);
+        assert_ne!(refused.code, code::DRAFT_UNKNOWN);
+    }
+    let original = opening(&h, &reader(), at).unwrap().unwrap().unwrap();
+    assert_eq!(original.0.owner, AGENT);
+    assert_eq!(original.0.vid(), recorded.draft);
+    assert_eq!(original.1.entry_ref.vid, recorded.control_entry);
+    assert_eq!(original.1.recorded_at, at);
+    let (target, _) = h.target();
+    assert_eq!(
+        lawful_refusal(h.rehearse(target, &reader(), name, at)).code,
+        code::STRUCTURE
+    );
+    assert!(
+        DraftRehearsalSource {
+            known_at: at,
+            body: original.0.clone(),
+            open: original.1.clone(),
+            plans: Vec::new(),
+        }
+        .canonical_bytes()
+        .is_err()
+    );
+    assert!(h.try_promote(name).is_err());
+    assert_eq!(h.head(), at);
+
+    let intent = PostIntent::new(
+        h.proposal(100, b"first", EntryClass::ORIGINAL, AGENT),
+        Vec::new(),
+    )
+    .unwrap();
+    let planned = h.plan(name, agent(), intent);
+    assert_eq!(opening(&h, &reader(), h.head()).unwrap().unwrap(), None);
+    assert_eq!(opening(&h, &reader(), at).unwrap().unwrap(), Some(original));
+
+    // Losing the Plan membership makes the index look like an Open alone.
+    // The underlying Plan still exists and must prevent a false baseline.
+    let mut damage = WriteBatch::new(relation::IN_CASE);
+    damage.delete_edge(edge_id(
+        relation::IN_CASE,
+        planned.recorded.control_entry,
+        recorded.draft,
+    ));
+    h.write(damage);
+    assert!(matches!(
+        opening(&h, &reader(), h.head()),
+        Err(KernelError::Corrupt(_))
+    ));
+}
+
+#[test]
+fn single_append_cannot_return_an_earlier_member_outside_the_current_grant() {
+    let mut h = Harness::new(None);
+    let name = "reduced-grant";
+    h.open(name, agent());
+    let intent = |key: &[u8], amount| {
+        PostIntent::new(
+            h.proposal(amount, key, EntryClass::ORIGINAL, AGENT),
+            Vec::new(),
+        )
+        .unwrap()
+    };
+    let large = intent(b"earlier", 250);
+    let small = intent(b"later", 25);
+    h.plan(name, agent(), large);
+    let at = h.head();
+    let narrow = agent().with_ceiling(h.usd, 100).unwrap();
+    let denied = h.preview(name, &narrow).unwrap_err();
+    assert_eq!(denied.code, fa_policy::denial::code::CEILING);
+    assert_eq!(h.try_plan(name, narrow, small.clone()).err(), Some(denied));
+    assert_eq!(h.head(), at);
+    let added = h.plan(name, agent(), small.clone());
+    assert_eq!(added.plan.unwrap().members().len(), 2);
+    let retry = h.plan(name, agent(), small);
+    assert!(retry.recorded.already_recorded);
+    assert_eq!(retry.recorded.control_entry, added.recorded.control_entry);
+    assert!(retry.plan.is_none());
+    assert_eq!(h.head(), CommitSeq(at.0 + 1));
+}
+
+#[test]
+fn a_missing_plan_edge_cannot_promote_only_the_remaining_entries() {
+    let mut h = Harness::new(None);
+    let name = "partial-promotion";
+    let draft = h.open(name, agent()).draft;
+    let mut entries = Vec::new();
+    for amount in [100_i128, 250] {
+        let intent = PostIntent::new(
+            h.proposal(amount, &amount.to_le_bytes(), EntryClass::ORIGINAL, AGENT),
+            Vec::new(),
+        )
+        .unwrap();
+        entries.push(member_ref(&intent));
+        let plan = h.plan(name, agent(), intent);
+        if amount == 250 {
+            let mut damage = WriteBatch::new(relation::IN_CASE);
+            damage.delete_edge(edge_id(
+                relation::IN_CASE,
+                plan.recorded.control_entry,
+                draft,
+            ));
+            h.write(damage);
+        }
+    }
+    let at = h.head();
+    let ctx = h.ctx();
+    let request = h.request(Capability::embedded(APPROVER, &["approve", "read"]).unwrap());
+    let promoted = h
+        .runtime
+        .block_on(promote_draft(&mut h.db, &ctx, &h.book, name, request));
+    assert!(
+        matches!(promoted, Err(KernelError::Corrupt(_))),
+        "{promoted:?}"
+    );
+    assert_eq!(h.head(), at);
+    for entry in entries {
+        assert!(read_entry(&h.db, entry.vid).unwrap().is_none());
+    }
+    assert_eq!(cash_balance(&h.db, h.cash), 0);
+}
+
+#[test]
+fn a_closed_draft_preserves_targets_but_cannot_hide_a_member_on_retry() {
+    for promote in [false, true] {
+        let mut h = Harness::new(None);
+        let name = "closed-membership";
+        let draft = h.open(name, agent()).draft;
+        let intent = PostIntent::new(
+            h.proposal(130, b"retained", EntryClass::ORIGINAL, AGENT),
+            Vec::new(),
+        )
+        .unwrap();
+        let plan = h.plan(name, agent(), intent);
+        let expected = h.retained_entries(name, &agent()).unwrap();
+        assert_eq!(expected.len(), 1);
+        if promote {
+            h.promote(name);
+        } else {
+            h.discard(name);
+        }
+        assert_eq!(h.retained_entries(name, &agent()).unwrap(), expected);
+        let mut damage = WriteBatch::new(relation::IN_CASE);
+        damage.delete_edge(edge_id(
+            relation::IN_CASE,
+            plan.recorded.control_entry,
+            draft,
+        ));
+        h.write(damage);
+        let at = h.head();
+        let ctx = h.ctx();
+        let retained = h
+            .runtime
+            .block_on(draft_entries(&mut h.db, &ctx, &h.book, &agent(), name));
+        assert!(matches!(retained, Err(KernelError::Corrupt(_))));
+        if promote {
+            let request = h.request(Capability::embedded(APPROVER, &["approve", "read"]).unwrap());
+            let retry = h
+                .runtime
+                .block_on(promote_draft(&mut h.db, &ctx, &h.book, name, request));
+            assert!(matches!(retry, Err(KernelError::Corrupt(_))));
+        }
+        assert_eq!(h.head(), at);
+    }
+}
+
+#[test]
 fn branch_confined_draft_batch_is_rehearsed_and_promoted_with_its_original_authority() {
     let mut h = Harness::new(None);
     let name = "confined-batch";
@@ -60,6 +251,31 @@ fn branch_confined_draft_batch_is_rehearsed_and_promoted_with_its_original_autho
     assert_eq!(planned.plan.unwrap().members().len(), 2);
     let basis = h.head();
     let rows = h.db.vertices().unwrap();
+    let narrower = capability.clone().with_ceiling(h.usd, 150).unwrap();
+    let denied = h.preview(name, &narrower).unwrap_err();
+    assert_eq!(denied.code, fa_policy::denial::code::CEILING);
+    assert!(!denied.message.contains("250"));
+    assert!(denied.detail.is_none());
+    let blocked = h.retained_entries(name, &narrower).unwrap_err();
+    assert_eq!(blocked, denied);
+    let restricted = capability.clone().for_accounts(&["1000"]).unwrap();
+    assert_eq!(h.preview(name, &restricted).unwrap_err().exit, exit::SAFETY);
+    assert_eq!(
+        h.retained_entries(name, &restricted).unwrap_err().exit,
+        exit::SAFETY
+    );
+    let sufficient = capability.clone().with_ceiling(h.usd, 300).unwrap();
+    assert_eq!(h.retained_entries(name, &sufficient).unwrap().len(), 2);
+    assert_eq!(
+        h.preview(name, &sufficient)
+            .unwrap()
+            .unwrap()
+            .members()
+            .len(),
+        2
+    );
+    assert_eq!(h.head(), basis);
+    assert_eq!(h.db.vertices().unwrap(), rows);
     let (target, _) = h.target();
     let (scratch, replay) = h.rehearse(target, &reader(), name, basis).unwrap().unwrap();
     assert_eq!(replay.batch.entries, expected);
@@ -1229,6 +1445,55 @@ fn revoked_planner_is_rejected_at_head_and_historical_review_keeps_its_old_basis
 }
 
 #[test]
+fn reviewed_promotion_requires_current_authority_before_lookup_and_receipt_replay() {
+    let mut h = Harness::new(None);
+    let name = "reviewed";
+    h.open(name, agent());
+    let proposal = h.proposal(100, b"reviewed", EntryClass::ORIGINAL, AGENT);
+    h.plan(
+        name,
+        agent(),
+        PostIntent::new(proposal, Vec::new()).unwrap(),
+    );
+    let basis = h.head();
+    let (target, _) = h.target();
+    let (_, review) = h.rehearse(target, &reader(), name, basis).unwrap().unwrap();
+    let digest = review.source.digest().unwrap();
+    let promote = |h: &mut Harness, draft: &str, capability: Capability| {
+        let ctx = h.ctx();
+        let request = h.request(capability);
+        h.runtime
+            .block_on(fa_journal::draft::promote_reviewed_draft(
+                &mut h.db, &ctx, &h.book, draft, request, digest,
+            ))
+    };
+    let controller = Capability::embedded(APPROVER, &["read", "approve"]).unwrap();
+    let denied = |h: &mut Harness, capability: Capability| {
+        let before = h.head();
+        let existing = lawful_refusal(promote(h, name, capability.clone()));
+        let absent = lawful_refusal(promote(h, "absent", capability));
+        assert_eq!(existing.exit, exit::SAFETY, "{existing}");
+        assert_eq!(existing.code, absent.code);
+        assert_ne!(existing.code, code::DRAFT_UNKNOWN);
+        assert_eq!(h.head(), before);
+    };
+    denied(
+        &mut h,
+        Capability::embedded(APPROVER, &["approve"]).unwrap(),
+    );
+    denied(&mut h, reader());
+    denied(&mut h, controller.clone().for_accounts(&["1000"]).unwrap());
+    denied(&mut h, controller.clone().known_at_most(basis));
+    assert_eq!(cash_balance(&h.db, h.cash), 0);
+    let posted = promote(&mut h, name, controller.clone()).unwrap().unwrap();
+    assert_eq!(posted.entries, review.batch.entries);
+    assert_eq!(posted.recorded_at, review.batch.recorded_at);
+    h.revoke(&controller, b"reviewed-revoke");
+    denied(&mut h, controller);
+    assert_eq!(cash_balance(&h.db, h.cash), -100);
+}
+
+#[test]
 fn current_whole_book_read_is_required_before_draft_existence_or_copying() {
     let mut h = Harness::new(None);
     h.open("private", agent());
@@ -1437,6 +1702,58 @@ fn incomplete_extra_or_rewritten_draft_sources_fail_before_any_scratch_publicati
         }
         let basis = h.head();
         let before = h.db.vertices().unwrap();
+        let ctx = h.ctx();
+        let preview = h.runtime.block_on(preview_draft(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            &agent(),
+            "reviewed",
+        ));
+        assert!(
+            matches!(preview, Err(KernelError::Corrupt(_))),
+            "{attack}: {preview:?}"
+        );
+        let retained = h.runtime.block_on(draft_entries(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            &agent(),
+            "reviewed",
+        ));
+        assert!(matches!(retained, Err(KernelError::Corrupt(_))), "{attack}");
+        let intent = PostIntent::new(
+            h.proposal(25, b"extra", EntryClass::ORIGINAL, AGENT),
+            Vec::new(),
+        )
+        .unwrap();
+        let request = h.request(agent());
+        let append = h.runtime.block_on(plan_into_draft(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            "reviewed",
+            intent.clone(),
+            request.clone(),
+        ));
+        assert!(matches!(append, Err(KernelError::Corrupt(_))), "{attack}");
+        let batch = PostBatch::new(b"extra-batch".to_vec(), vec![intent]).unwrap();
+        let append_batch = h.runtime.block_on(plan_batch_into_draft(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            "reviewed",
+            batch,
+            request.clone(),
+        ));
+        assert!(
+            matches!(append_batch, Err(KernelError::Corrupt(_))),
+            "{attack}"
+        );
+        let discard = h
+            .runtime
+            .block_on(discard_draft(&mut h.db, &ctx, &h.book, "reviewed", request));
+        assert!(matches!(discard, Err(KernelError::Corrupt(_))), "{attack}");
         let (target, storage) = h.target();
         match h.rehearse(target, &reader(), "reviewed", basis) {
             Err(KernelError::Corrupt(_)) => {}

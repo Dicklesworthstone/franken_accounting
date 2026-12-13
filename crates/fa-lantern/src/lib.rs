@@ -222,6 +222,14 @@ impl LanternError {
             Self::Unregistered { .. } => {
                 Some("fa procedure list --json names every registered procedure id".into())
             }
+            Self::Parameter { procedure, name, .. }
+                if procedure == cutoff::SolvencyCashFlowTest::ID && name == "obligations" =>
+            {
+                Some(
+                    "Check the cited leg against its original posting and source documents. Each open liability in scope needs one complete schedule matching its unit and amount. For posted terms, check obligation_maturity and use an authorized correction if needed. Receivable terms do not supply expected cash."
+                        .into(),
+                )
+            }
             Self::Parameter { .. } => Some(
                 "fa procedure list --json shows each procedure's registered parameters and inputs"
                     .into(),

@@ -1284,6 +1284,483 @@ This section records an audit and remaining work; it neither changes the target
 contracts above nor closes implementation beads. The generated workflow scoreboard
 is a sample of commands, not a percentage of the complete product delivered.
 
+#### Current-cut refresh (2026-12-11)
+
+**Decision. Keep 1.0 unqualified.** On the later ef2d15b7 input, discovery
+and the associated financial workflows pass 104/104 tests with the proposed
+repair. Five other failures reproduce. Fix historical certificate creation
+after reopen first, then settle the disputed scope and lineage contracts
+with independent controls. The six-role run and distribution proof remain open.
+
+**Starting point.** At local `main` `c0f0907ee3507aa941ca96dfc6e7e3a9022cbd44`
+(tree `daea1368e1144c415ce0ece0afebc3454e721bf3`), the strongest demonstrated product is an
+evidence-backed ledger with useful portable verification. The weakest link is the handoff
+between roles on the same book, at the agreed coordinate, with the recipient able to
+detect a wrong result. The README's November RED run and the December 10 assessment
+below are history. Neither establishes a verdict on this tree. Local and remote main
+have diverged again (30 local-only commits, 14 remote-only, remote main and master
+`550e1d3d70d6`). Local master moved from `ec7b5bc3` to `c0f0907e` during the
+review. Source counts below exclude concurrent uncommitted repairs and do not
+combine the capabilities of the two tips.
+
+**Follow-through on December 11.** While the tests ran, two concurrent commits
+moved local main to `ef2d15b749f31a779a90734160e68da074e29d73` (tree
+`3dd039165e23dc07e420878b14f5a0c7d61e9575`). They refreshed evidence and
+committed the first 625-record graph including the earlier work from this
+review. They did not change the handlers, the CLI tests, the query pipeline or
+the fixture pin. Local master remained at c0f0907e, both remote tips were
+550e1d3d and main was 32 ahead and 14 behind. The release endpoint returned
+an empty public list. No installed `fa`, `fad` or `fa-verify` was found on the
+reviewer's PATH. Private distributions and other hosts were outside this check.
+
+**New failure evidence.** The clean c0f0907e runs below used RCH's Git
+baseline with no overlay. Initial disk refusals and a request for a non-target
+file were retried and contribute no tests. Count executions, including passing
+cases in suites that returned 101. No rerun replaces a failure.
+
+| Selection | Passed | Failed | Filtered | Interpretation |
+|---|---:|---:|---:|---|
+| First selection detailed below | 159 | 1 | 22 | Byte pin fails |
+| 14 embedded integration targets | 234 | 2 | 0 | Two March lineage target sets differ |
+| 15 CLI integration targets | 323 | 3 | 0 | Two conflicting scope expectations and one retired cursor |
+| Total on c0f0907e | **716** | **6** | **22** | 722 targeted executions across 39 target runs, no full verdict |
+
+1. **fa-ko5a, V16/V27.** In `crates/fa-cli/tests/procedure_replay.rs:1033`
+   the legacy consolidation certificate read after reopen returns
+   `DeltaCursorRetired` for sequence 0, retained after 12 with frontier 12.
+   Later assertions did not run. Trace the consumer, prove native and
+   functional replay at the requested prefix and reject a substituted prefix.
+   This is the clearest new product failure for a user relying on prior reports.
+2. **fa-n0hq, V19/V20/V40.** `access_log.rs:2056` expects exit 7 for the
+   March reader of a March sale. `read_scope.rs:167` expects 7 for the
+   account-scoped period activity request at line 657. Both return 0.
+   The positive account-subtree activity and replay case passed in that run.
+   Check the newer whole-entry and activity contracts independently with
+   masked, permitted and denied fixtures. Neither success alone demonstrates
+   disclosure. Preserve the refusal coverage and verify the audit effect.
+3. **fa-l2bs, V05/V25.** `crates/fa/src/query/pipeline/tests.rs:229,268`
+   receives 4 and 2 rows where 3 and 1 were expected. The period transition
+   itself gets an IN_PERIOD edge in `fa-journal/src/period.rs`. In the separate
+   local bank probe the April target set contained nine originals, one pending
+   and one period control. Both non-original targets had empty positions.
+   Identify the actual extra IDs in the two failed Rust fixtures before
+   changing either code or expectation. Row count alone cannot establish
+   a changed amount.
+
+**Qualification after edits.** The reviewed three-file discovery change
+on c0f0907e passed 8/8 selected cases with 96 filtered on RCH, including
+the original byte pin, per-event discovery, six negative mutations, three
+acquisition scenarios and the completed close package. Targeted Clippy with
+warnings denied passed on the same input. The edited fixture hash is
+`dc9630144a60fcb2274df5dc7842f52bef065fc4d164afaa6083db5f170f5a9d`.
+Reconcile any remote-only definitions before qualifying a combined candidate.
+
+On ef2d15b7 I repeated the three complete targets and the affected suites
+using RCH with `--clean-overlay` and only the reviewed fixture, robot_schema
+and acquisition_allocation test changes. Both commands used source fingerprint
+`1039568b8f995435520fbade040b85e14c07f1de25cec3c470ffc97a69d71227`.
+
+| Target on the later input | Passed / executed | Result |
+|---|---:|---|
+| fa-cli closing, consolidated_suite, robot_schema | 44/44 + 56/56 + 4/4 | 104/104, exit 0 |
+| fa query_pipeline, scoped_period_activity | 9/11 + 3/3 | Same two lineage failures |
+| fa-cli access_log, read_scope, procedure_replay | 21/22 + 22/23 + 5/6 | Same two policy assertions and retired cursor |
+
+The second command returned 101. Combined, **164/169 passed**, with zero
+ignored and zero filtered. These eight targets are a focused rerun. Adding
+them to the earlier denominator would mix revisions and count tests twice.
+
+The topology change fixes the macOS reader stall. On identical inputs, the
+old script in compatibility mode and the edited script both pass the 35-member,
+200-edge graph (37/37) and reject the planted final upward edge (196 passed,
+one failed). The old script reported 37 passes even with no members or
+unreadable dependencies. Both now return UNRUN, exit 2. The edited default
+shell transcript on real input matches the old working transcript byte for byte.
+Topology negatives passed 11/11. The same stall affected Beads parsing
+(876/876 samples in `heredoc_write`). The default parser now returns, and
+the closure self-test passed 24/24 with Bash compatibility after discarding
+a run invalidated by concurrent changes. No closure or permission rule changed.
+On Linux Bash 5.3.9 the same three script hashes passed 37/37 and 11/11.
+The ordinary RCH mirror missed the issue file. A separate run with the
+identical exported fa-4tjk description parsed its three tests and exited 0.
+This exercises the parser, leaving remote issue lookup unverified.
+
+The longer bounded `scripts/check.sh` run passed formatting and the Python
+step (481 passed, 16 skipped) before its 145-second timeout during workspace
+check. The gate was RED and the build did not produce a verdict. ShellCheck
+passed on the three edited scripts. Direct UBS returned 1 on two existing
+panic sites in the acquisition test, also present at c0f0907e. The separate
+`cargo deny check` returned 1 with four advisory IDs and three yanked packages
+(fa-r8zg.4). No suppression, closure, promotion or publication follows.
+On ef2d15b7 normal documentation sync passed 4/4 while the strict version
+failed 3/4 with the latest verdict 499 commits behind. Tier 0 with
+`--require-clean --no-note` rejected the dirty checkout before compilation.
+The local proof wrapper refused it as well. No verdict note exists on that
+commit in either namespace.
+
+**Backlog after the additional tests.** A first pass expanded the graph from
+614 to 622 records. fa-ynu3 now carries all 40 acceptance decisions, fa-xlfb
+covers composed proof failures and fa-co5u checks ambiguous matches. The three
+additional regressions above block fa-0hs4.2. The final local export contains
+628 records (132 open, 254 in progress, 242 closed). The release reaches 219,
+including itself. The 40-row owner fractions below are unchanged. All 19
+touched acceptance blocks parsed. The 14 new issues name 43 distinct tests
+or steps, including proposed tests. There were 21 open ready tasks and 182
+actionable items under the broader bv definition, with zero cycles. The
+separate five-reader heading in §15.6 enumerates six roles. All six count.
+
+The three plan revisions added independent recipient expectations, controlled
+scale experiments and the matching oracle. Five Beads reviews tightened the
+two missing descriptions, conditional dependencies, Cargo discovery, negative
+controls and default-shell parsing. A sixth review repeated the checks without
+a further change. The late failures received their own coverage, dependency,
+evidence and final consistency passes. None of these process counts substitute
+for passing the tests.
+
+**Original release blocker (fa-gr10, P0).** The actual
+`cargo test -p fa-cli --test robot_schema` target failed on the clean source
+(exit 101). The fixture is a legal envelope, but the byte comparison fails at
+offset 87,505 where the binary lists `close` as an emitter of `statement`.
+The binary's 429,227-byte output matches the separately tested local CLI exactly.
+
+| Contract | Audited source | Pinned v1 line | Difference |
+|---|---:|---:|---|
+| Events | 325 | 322 | Missing `completed_close_statements`, `acquisition_allocation_recorded` and `acquisition_allocations` |
+| Shapes | 351 | 349 | Missing `completed_close_statement` and `acquisition_allocation_summary` |
+
+Three existing event definitions omit `close` from the fixture's emitter
+list (`statement`, `custom_statement` and `functional_custom_statement`).
+Reconcile the actual handlers and both registries before reviewing the fixture.
+The common base already missed close support. Remote `550e1d3d` has a
+consistent name inventory (324 events and 354 shapes), including close,
+service recognition and additional consolidation shapes. It lacks both
+acquisition events and their nested shape. Neither file can be taken wholesale.
+Retain the byte test and reject deliberately malformed and unauthorized
+emissions. The existing registry tests do not detect this mismatch.
+
+**What the numbers measure.** The scoreboard samples 12 quickstart steps and
+4 + 4 + 3 + 2 + 5 + 3 reader steps. All 33 are marked working. Its separate
+§19 inventory records 36 working criteria out of 55, two expected refusals
+(GEN-09 and GEN-10) and 17 absences. Working rows by group are G0 13/13,
+Genesis 9/11, G1 5/7, G2 6/10, G3 3/8 and G4 0/6. A test can pass by observing
+the registered absence. Each group still needs its own positive acceptance evidence.
+For instance, G1 requires the same candidate's v3 verdict, crash/reopen evidence,
+50 seeds and 2,000 races with negative controls (`scripts/g1_release_check.py`).
+
+**Recommended order.** Resolve the contract mismatch as part of reconciling
+the candidate (`fa-gr10`, `fa-nfq2.1`). Rerun Tier 0 and the complete Tier 1
+on the same tree (`fa-0hs4.2`). In parallel, prioritize the March draft and
+the CPA population. These expose missing decisions before a reviewer can act.
+Prove the six handoffs below before grading fresh sessions (`fa-y6eu`) and
+the composed release run (`fa-wwip`). Retain the evidence requirements of
+G1–G4 and V01–V40. Graph coverage and command discovery cannot qualify a gate.
+
+**Six reader handoffs (§15.6).** These are acceptance gaps against the plan.
+The command probes used an existing local `fa` binary (SHA-256 prefix `a3a9b4ad139b`)
+and a fresh synthetic SMB book. Source checks below explain their scope. They do
+not date that binary to the audited commit. An equivalent registered command is
+acceptable if it enforces the same policy and proves the same result.
+
+| Reader | What the current evidence supports | Required discriminating test and owner |
+|---|---|---|
+| Agent | `registries/scoreboard.toml` WF-ACM opens close-03, imports without that draft and soft-closes April. One CAMT.053 imported and reached proposals normally. Both import and match with `--draft close-03` returned usage 2. `draft plan close-03` requested a new intent. | **fa-4tjk**. Carry the source and proposals through a March rehearsal, agent denials, disjoint approval and exactly-once promotion. Compare March's economic state before and after, allowing separate audit events. |
+| CPA | `jet --period FY2025` returned 2. `fa-cli/src/cli/procedure.rs::jet_cmd` exposes a ceiling and a through-date. A prior-year posting can precede that through-date. | **fa-msaz** with fa-2q91. Independently reconstruct the year's entries, expense legs and outstanding receivables at one engagement cutoff. Include prior-year open items and exclude post-cutoff backdating. Replay a seeded sample and its evidence. |
+| Examiner | A commercial book emitted a successful Part 370 export with zero customers, accounts, participants and pending rows. That is valid for this input. `fa-cli/tests/cli/part370.rs` already has populated, edited and incomplete cases. | **fa-p370**. Use that populated fixture in the reader run. Require four expected files, ownership and pending records, exact totals, replay and rejection of a changed file. Separate ledger date from knowledge at close of business. |
+| Trustee | `fa-cli/src/scenario.rs::fork_receivership` supports an appointment sequence. WF-TRT samples HEAD. The sample cannot distinguish appointment from a later state. | **fa-k07b**. Append a distinguishing transaction after appointment, fork at the earlier sequence, verify the prefix hold, post only to the estate and replay the appointment certificate after reopening. |
+| Litigation expert | `bundle produce` rejected the proposed scenario scope and redaction options with 2. The additive proof in `fa-notary/src/scenario.rs` has explicitly conditional semantics. Separate production and scenario support do not prove selective replay. | **fa-aqt6** after fa-0m9r. Pin an independent request, verify the disclosed schedule without the source, scan decoded outputs for planted private fields, refuse stronger claims when premises are hidden. |
+| Investigator | `document hold place --scope party:P-412` returned 2. `fa-cli/src/document.rs::hold_through` accepts book scope or a prefix. Naming subjects manually leaves the party closure to the operator. | **fa-newk** with fa-7dw and fa-v74. Independently enumerate cited paths, test overlapping holds and contested release, and match a workpaper to the investigator's own recorded access. |
+
+**Two positive controls beyond the scoreboard.**
+
+- I rebuilt the synthetic bank in `crates/fa-cli/tests/cli/part370.rs` through
+  the CLI. The April 10 export at sequence 28 contained three customers, five
+  deposits, six participants and one pending hold. All four files matched the
+  independent profile goldens byte for byte. After a backdated USD 75,000.00
+  deposit, the original package still verified against the book, a current
+  export had a different digest and a copy with one balance changed failed with
+  exit 8. I forked at the order's sequence 29 after that deposit, then posted
+  USD 321.99 on the estate only. Account 2810 credits after reopening were
+  USD 180,000.00 at appointment, USD 255,000.00 on trunk and USD 180,321.99 on
+  the estate. The old package verified again. These are embedded-owner tests.
+  Restricted examiner and receiver capabilities, appointment certificate
+  delivery, the operational deadline and a real bank remain unproved here.
+- The existing local `fa-verify` (SHA-256 prefix `8609df45fffd`) passed 91/91
+  checks on the retained university proof with its checkpoint, receipt and
+  externally supplied expected digest. One changed bit and a wrong expectation
+  each returned 8. The source comparison covered 1,055 rows, 1,051 tagged legs
+  across 27 entries, and 86 net and 88 gross nonzero cells for department
+  1000001 at FY2024-P12, sequence 270. This verifies the selected published
+  fixture and arithmetic. It does not authenticate the original publisher,
+  establish a human review or demonstrate a fresh import of an arbitrary book.
+
+**How to tell whether the journeys really work.** Use two inputs that would
+give the same answer under a shortcut and must give different answers under
+the promised law. Change one thing at a time. Replacing a cutoff with HEAD
+must move the late posting into the current balance while leaving the original
+certificate unchanged. Moving the same amount between participants must change
+their ownership schedule even if the trial balance is identical. Vary an
+undisclosed field and check the authorized output for leaks, allowing only the
+specified commitment changes. Rebind each transcript to a different book,
+principal, selection or policy and require rejection. A self-consistent but
+wrong request is a stronger test than a corrupt byte.
+
+Keep the expected answers outside the code under test. Use hand-counted fixture
+subjects, independent exact sums, negative controls and a recipient-selected
+request. Each result records the candidate, binary digest, book, branch,
+effective and known-at coordinates, authority commitment, expected and observed
+counts, and replay result. Distinguish a genuinely empty book from a test that
+failed to populate one. Keep the valid empty case as a separate control.
+
+**Decision by goal, local c0f0907e.** The table below supersedes the current-state
+column of the earlier V01–V40 inventory. Section numbers name the intended contract.
+Source names use `crates/fa-<component>/src/<module>.rs`, with `fa/` denoting the
+facade. A mechanism is source evidence. Tests run and exact limits appear separately
+below. Each row covers the full goal, so a WORKING example can sit inside a PARTIAL
+goal. Critical means a wrong amount, disclosure, authority, evidence or release
+decision could follow from accepting the incomplete goal. Major means missing
+operational or analytical capability. M bounds a focused change, L spans components
+and XL requires several independently verified changes or a campaign. These are
+engineering estimates, not dates.
+
+The path column counts **active owners reached / active owners named** by the first
+40-row table at c0f0907e, using only blocking dependencies from fa-nfq2 on the
+622-record export. Owners repeat across rows. Exactly 11/40 rows reach all named
+owners, 85/135 owner references are reached and 62/103 distinct owners are reached.
+No row has zero named work. Even 100% routing leaves acceptance to be demonstrated.
+The last column names the accountable work and one falsifier per goal. Existing
+requirements and tests remain in force.
+
+| Goal and contract | Status, impact, effort | What exists and where | Paths | Next change and decisive test |
+|---|---|---|---|---|
+| **V01** §5 atomic journal | PARTIAL critical L | `journal/post`, `journal/batch` resolve and admit entries | 2/3 | fa-7mhm, fa-0hs4.2. At cap−1/cap/cap+1 compare every leg and refusal to a fresh fold. A bad last leg must leave no batch prefix. |
+| **V02** §5 derived registers | PARTIAL critical L | `registers/maintainer` stores cells with a frontier | 1/3 | fa-0hs4.5, fa-0fl. Reopen an unmaterialized period, corrupt one cell in a controlled fixture and verify detection, rebuild and exact equality. |
+| **V03** §§5,17 incremental reads | PARTIAL major L | `registers/report_history` reuses resident history | 1/3 | fa-715, fa-0hs4.6. Measure cold, warm, empty and one-delta reads. Reject a hidden full scan or different native or functional result. |
+| **V04** §7 period law | PARTIAL critical L | `journal/period` records transitions, `time/calendar` resolves boundaries | 2/3 | fa-94qd, fa-0fl. Cross fiscal and timezone edges, race close and posting in both orders and crash at the witness. Only legal serial outcomes survive. |
+| **V05** §§7,12 known-at reads | PARTIAL critical L | `journal/temporal` selects retained ticks. The appointment example distinguishes prefixes. | 2/2 | fa-5c1, fa-vdc. Contrast sequence, instant, original issue and current views after backdating. Refuse an expired capability at the prescribed boundary. |
+| **V06** §8 restatement | PARTIAL critical L | `fa/case_statements` selects case frontiers | 2/4 | fa-75j4, fa-0hs4.8, fa-651f. Bind disclosure and authority to a case. A later correction cannot alter the original statement or double-count prior equity. |
+| **V07** §7 reviewed close | PARTIAL critical L | `fa/close_run` executes rehearsed tasks. Close discovery drifts. | 1/1 | fa-4o0, fa-gr10. Generate and resume a multi-task close. Refuse changed inputs, require approved layouts exactly once and return a replayable package. |
+| **V08** §5 reservations | PARTIAL critical L | `journal/limit`, `journal/sweep` use limits and ticks | 1/4 | fa-0hs4.10, fa-0hs4.11, fa-0fl. Cross a sweep page, race partial capture with expiry, restart and prove one release and conserved availability. |
+| **V09** §§7,10 schedules | PARTIAL critical L | `journal/schedule`, `model/service_recognition` cover reversal and forecast | 2/3 | fa-0bi, fa-c34. Bind the approved obligation and calendar. Retry a missed service-day boundary across restart and require exact total once across all periods. |
+| **V10** §5.9 outcome recovery | PARTIAL critical XL | `journal/outcome` and `fa/outcome_recovery` cover multiple key families. INV-09 remains incomplete. | 3/3 | fa-nl7, fa-we7. Crash between submission and acknowledgement for each registered family. Distinguish same key, altered payload, durable refusal and unknown outcome. |
+| **V11** §8.6 migration | PARTIAL critical L | `journal/migration` stages runs and preserves source identity | 1/3 | fa-nd7g, fa-zddh. Interrupt and resume a large import, reorder one chunk and reconcile source counts, timestamps, totals and pre-finalization visibility. |
+| **V12** §6 exact units and FX | PARTIAL critical L | `money/valuation::value_legs` and `journal/carrying` handle base values | 1/4 | fa-pvt7, fa-thp. Independently compute partial foreign relief, reversal, residual and exhaustion. Reject a one-minor-unit drift or wrong quote law. |
+| **V13** §§4,5 dimensions | PARTIAL critical L | `fa/external_subledger` retains detail and proposes summaries | 2/3 | fa-ficc, fa-03s. Reconcile gross sides for every dimension tuple. Exchange cancelling lines across sites and require rejection even at zero net. |
+| **V14** §9 provenance | PARTIAL critical L | `journal/evidence`, `journal/custody` bind source objects | 1/3 | fa-81lu, fa-c34. Remove a referenced input, attestation or rule. Downgrade precisely, retain provenance and refuse the former strength. |
+| **V15** §§5,9 reconciliation | PARTIAL critical L | `fa/bank` reparses retained lines. `fa/aging` computes open items. | 1/3 | fa-nwgf, fa-5woj, fa-4tjk. Detect adjacent-statement drift and a duplicate candidate. Independently replay due-date buckets after partial relief. |
+| **V16** §13 portable reports | PARTIAL critical XL | `notary/report`, `verify/report` and the university example support selected families | 3/3 | fa-oimc, fa-0m9r. Cover every advertised family from an isolated verifier. Reject a valid proof for another request or a hidden premise. |
+| **V17** §13 witnessed history | PARTIAL critical L | `notary/checkpoint`, `verify/checkpoint` sign and verify checkpoints | 1/3 | fa-qtfd, fa-u3zf. Rotate keys and witness policy. Test T14/T15 against an external checkpoint, retaining the documented local-only limitation. |
+| **V18** §§8,9 privacy | PARTIAL critical XL | `journal/retention`, `journal/legal_hold` implement floors and holds. Erasure remains dormant. | 1/1 | fa-v74, fa-newk. Overlap two holds, contest release and then exercise authorized erasure. Keep the tombstone and surviving totals independently checkable. |
+| **V19** §14 authority | PARTIAL critical L | `policy/admit`, `policy/approval` encode decisions | 4/5 | fa-651f, fa-kae. Recheck signer lineage, amount and effects at commit. An alias, stale approval or changed coordinate cannot authorize promotion. |
+| **V20** §§9,14 access | PARTIAL critical L | `fa/access_log` records bound reads | 2/3 | fa-7dw, fa-ohe. Interrupt before first protected byte. Require durable access evidence, no partial unauthorized entry and an independently verified scoped extract. |
+| **V21** §10 Canon | PARTIAL critical L | `canon/check` and `canon/eval` implement checked, deterministic IR | 2/2 | fa-c34, fa-651f. Replay pinned versions under stripped capabilities. Reject undeclared inputs and changed authority, verify recognition schedules against the reference. |
+| **V22** §15 drafts | PARTIAL critical XL | `fa/draft_review`, `fa/scenario` support rehearsal and forks. March import fails. | 5/5 | fa-0hs4.24, fa-4tjk, fa-k07b. Exercise scoped agent, concurrent trunk write, replan, approved promotion and isolated estate. One effect may reach trunk. |
+| **V23** §15 three postures | PARTIAL critical L | `cli/client` calls fad. Byte-level discovery fails at c0f0907e despite MCP mapping tests. | 2/3 | fa-gr10, fa-z5u. Compare allowed outputs and denied effects through library, socket and actual MCP client. Enforce registered exclusions. |
+| **V24** §15 agent usability | PARTIAL major M | `cli/triage`, `cli/refusal_object` and the README run provide bounded guidance | 2/3 | fa-wgsj, fa-y6eu. Start fresh sessions with no coached commands. Execute advertised fixes, measure first-try outcomes and reject unsafe unsolicited changes. |
+| **V25** §15.5 query | PARTIAL critical L | `fa/query` compiles the profile. Whole-entry activation is outstanding. | 1/2 | fa-5c1, fa-2zf5. Compose branch, issuance and period selectors on a mixed-authority entry. Require pre-observation refusal and replay a permitted certificate. |
+| **V26** §12 statements | PARTIAL critical L | `fa/statements`, `fa/equity_diff` select snapshots and changes | 2/5 | fa-y1vr, fa-oimc, fa-0hs4.8. Independently reconcile opening equity, revisions, cash flow and ending balances through presentation and retained issuance. |
+| **V27** §12 groups | PARTIAL critical XL | `fa/consolidation`, `fa/fx_translation`, `journal/acquisition_allocation` supply parts. INV-13 is incomplete. | 3/5 | fa-22v5, fa-76hy, fa-r8zg.2. Bind member prefixes, rates, ownership, eliminations and adjustments. A mismatched reciprocal pair must fail offline. |
+| **V28** §11 findings | PARTIAL major XL | `lantern/projection`, `fa/procedure_certificate` derive graph results | 3/4 | fa-b6xs, fa-m35p. For every advertised procedure compare subjects and paths with planted twins. Bound 10M-leg work, report statistical limits and test recipient replay. |
+| **V29** §11 sampling | PARTIAL major L | `lantern/sample`, `lantern/conformal` and a 12-procedure corpus | 2/2 | fa-4psc, fa-msaz. Freeze the population before scoring. Report per-procedure confusion counts and seeded inclusion, preserving ties and negative controls. |
+| **V30** §§11,13 audit and litigation | PARTIAL critical L | `journal/engagement`, `fa/production` support engagements and volumes | 2/3 | fa-zgn, fa-aqt6, fa-newk. Carry forward linked differences. Verify Bates scope, selective disclosure and access on an independently selected case. |
+| **V31** §§15,16 exchange | PARTIAL major XL | `fa/part370`, `fa/interop` and populated four-file control | 3/5 | fa-p370, fa-sa4w, fa-ipom. Compare the declared common subset with external tools. Reject malformed taxonomy mappings and mismatched owners, report unsupported profiles. |
+| **V32** §16 reference and lab | PARTIAL critical XL | `reference/reports`, `reference/temporal` and retained lab artifacts | 2/2 | fa-2ihd, fa-0fl. Compare immutable histories stepwise through close/post races and crash barriers. Retain seeds, smallest counterexample and live replay. |
+| **V33** §16 models and fuzz | UNPROVEN critical XL | `formal/lean`, `formal/tla` and the registered lanes need candidate proof | 4/4 | fa-09q8, fa-dj6j, fa-apde, fa-yrhb. Check all eleven lanes with bounds and tool pins. Kill a planted fault per lane and retain decoder fuzz reproducers. |
+| **V34** §17 performance | UNPROVEN major XL | `bench/lib::measure_kernel_op_witness` reads live counts, superseding the old literal-count finding. Zero activated targets. | 2/3 | fa-0hs4.23, fa-ykbp. Repeat each declared workload at size, fsync policy and quantiles specified. Inject an extra read and reject a below-scale result. |
+| **V35** §§18,19 governance | PARTIAL critical L | `scripts/check.sh`, `local_proof.sh` exist. The schema target is red and both full verdicts are missing. | 7/9 | fa-gr10, fa-bnld, fa-0hs4.2, fa-kal6. Run a clean exact-tree chain. A stale receipt, missing test or unsupported skip must prevent acceptance. |
+| **V36** §19 release | UNPROVEN critical XL | `scripts/release_work_graph.py` tests routing. No public release was found in the checked endpoint. | 4/4 | fa-nfq2, fa-wwip, fa-rdid. Reproduce on distinct builders, install artifacts without the source tree and repeat six handoffs. Reject swapped digests. |
+| **V37** §§5,6 lots and assets | PARTIAL critical L | `fa/lots_certificate`, `fa/asset_cost` retain schedules | 2/3 | fa-0hs4.9, fa-y1vr. Vary method, FX and dimension on a partially exhausted lot. Replay disposal, reversal and final carrying basis exactly. |
+| **V38** §17 operability | UNPROVEN major XL | `bench/surface`, `registers/report_history` and bounded CLI observations | 1/7 | fa-0hs4.6, fa-q7vt, fa-vr7q. Count reads and bytes for repeated posts, TB, replay and batch through cold CLI and resident daemon on 100k entries. |
+| **V39** cases §§6–12 | PARTIAL major XL | `fa-oracles/cases` contains WorldCom, Enron, Lehman, Minc, XBRL and a self-test | 1/2 | fa-yugf, fa-wwip. Bind each named case to sources, counterfactual twin, release binary and expectations. Minc is I, not Madoff. Check M and C separately. |
+| **V40** §§4,14 and A | PARTIAL critical L | `fa/async_book`, `model/entry` and scope registry span caller contexts and control payloads | 1/2 | fa-0hs4.18, fa-zc5w. Cancel under the caller's context. Exclude undated controls from dated rows while preserving required evidence closure and applicability. |
+
+**Additional contracts.** The public case plan distinguishes W, E, L, M, X and C.
+`fa-oracles/src/cases/stub.rs` deliberately serializes citation and placeholder
+records. A verified citation never establishes possession of the original. Check
+BLMIS workloads and merger support separately from a conforming case manifest.
+Test TB-01 through TB-05 at the embedded, CLI, daemon, MCP and recipient boundaries
+defined in the trust model. Preserve its T14/T15 external-witness requirement.
+The 18 FrankenWaste requests have an active umbrella (fa-r8zg.12) outside the
+622-record release closure. Keep the downstream worker's independent acceptance
+decision explicit. Group WM-01/02/03/08/12 by physical dimension, approved estimate,
+schedule and valuation, WM-04/07/10/11/13 by typed evidence, instrument and rule,
+WM-05/16/17 by gross feed reconciliation and retry, WM-06/09/14 by member cutoff,
+close and delegated limits, and WM-15/18 by measured scale and pinned distribution.
+A forecast alone does not post a charge. A document type does not implement an
+instrument. At 128 tasks the 12 KiB limit still applies. The interim 300 monthly
+publications restriction supplies no latency claim.
+
+**Immediate disposition.** Address V23/V35 first so a reviewer can trust the
+contract and the evidence pipeline. In parallel exercise V12/V15/V18/V25 through
+the cases above. Require the V32–V34 and V38 experiments before publishing
+performance or scale claims. Finish with the V36 recipient on the identical
+candidate. Keep downstream-only and conditional foundation work explicit instead
+of converting every historical task into a release prerequisite.
+
+**Acceptance across roles (fa-91gh, fa-xlfb).** Start with an independently
+prepared request and a reference answer before any operator sees output. Bind
+the book, branch, period or effective interval, known-at ceiling, approved
+principal lineage, policy versions, requested evidence strength, artifact
+identities and expected economic effect. Require the exact authorized subjects
+and amounts, permitted omissions and reasons. Retain the source commitment
+outside the producer. A producer-selected digest can describe a different
+question perfectly.
+
+For every applicable interface start a new process, discover the contract
+and capabilities, submit the real request and verify it from a second process.
+Run allowed, denied and stale-authority versions. Interrupt once before
+admission and once after commit before acknowledgement. Restart and repeat
+the same key, then change only its content. Check economic state, immutable
+outcome, audit side effects and next safe action separately. For reads compare
+the protected bytes released and access evidence. Run a second book with the
+same display names and reject cross-book substitution. For unsupported operations
+require the documented refusal and keep positive coverage outstanding. A missing
+process is UNRUN. An unexpected answer is RED. Report requested, supported,
+attempted, passed, expected refusals, unexpected failures and unrun separately
+by role and surface. A verified absence cannot earn positive credit.
+
+**What a real-book claim costs (V03, V28, V34, V38).** I ran nine rotating
+rounds of three fresh debug CLI processes on the synthetic examiner book.
+All 27 trial balances had the expected account 2810 value. Each coordinate
+produced one distinct byte digest across its nine repetitions. The appointment
+view took 66.53–170.65 ms (median 103.00), current trunk 65.98–159.57 ms
+(100.95), and estate 398.60–1,242.49 ms (674.63). These are elapsed process
+times with uncontrolled filesystem cache on a small book. The difference
+suggests tracing branch reconstruction first. It establishes neither the cause
+nor a §17 regression. The triage target applies to a different command.
+
+Use the same signed source histories and exact query answers at 1k, 10k and
+100k entries for cold process, warm daemon, historical trunk and estate. Vary
+history length with tail fixed, then tail length with history fixed. Pair the
+same start and end states across the two branches before introducing a single
+estate-only change. Independently vary batch size and periods touched. Log
+open, authorize, select, reconstruct, fold, certify and serialize time plus
+bytes, scans, transactions, conflicts and durable writes. Measure empty,
+single-delta, lagging and invalidated caches. Require recovery after a forced
+restart and equality to the full journal at each prefix. Publish raw samples,
+denominators, environment, refusals and the registry quantiles. Never extrapolate
+to the separate 10M-leg or group workloads. Any speed claim requires the live
+incumbent on the same invocation, inputs and durability policy. Keep an absent
+incumbent explicit. For the Waste worker separately test the publication cap,
+gross opposing entries and retry after acknowledgement loss.
+
+**An independent ambiguity test for reconciliation (V15).** Consider only
+authorized, unoccupied one-line/one-leg pairs feasible under the pinned exact
+law. Where that law asks for maximum cardinality, find one optimum of size k.
+For each chosen edge forbid that edge and solve again. A smaller optimum means
+every maximum uses the edge. An equal optimum supplies an alternate assignment
+to show the reviewer. A deterministic tie break alone cannot establish unique
+identity. This is a bounded reference test. It changes no production matching
+objective, authorization rule, money or approval. With a registered priority
+or cost compare the full optimum vector before tie breaking. Keep splits,
+aggregation and unsupported laws outside this test and explicitly review them.
+
+I checked an augmenting-path solver with this deletion test against independent
+enumeration of every injective partial assignment on **all 65,536 labelled 4×4
+graphs**. The two methods agreed on size and forced edges for every graph.
+49,871 graphs had multiple maxima. In 28,824 of those, at least one edge was
+still forced. An all-or-nothing ambiguity label would discard useful distinctions.
+Across 231,308 chosen edges, 101,344 were forced and 129,964 had alternatives.
+These counts describe the finite input space only. Test the actual bank path
+with repeated equal amounts, occupied legs, order permutations, an alternating
+cycle, a free endpoint and a separate forced pair. Preserve authorized review
+and the registered fallback. Never expose a hidden alternative to a scoped reader.
+
+**What completing the backlog would buy.** All six bets have running parts.
+Completing the listed work would address the known product gaps only to the
+extent that acceptance is checked independently. No issue status can supply
+a witnessed checkpoint, a fresh operator, a genuinely distinct builder or
+an observed latency distribution. At the audited commit all 40
+V01–V40 rows below had at least one active owner. Yet `fa-nfq2` reached only
+199 of 614 records by blocking dependencies, including itself. For **V12,
+V15, V18 and V25**, none of the active owners named in the table was reachable.
+The existing `scripts/release_work_graph.py` passed all 25 checks because it
+reads the 22 named scoreboard obligations and three explicit routes. Both
+findings are reproducible on the same committed input.
+
+The edited graph routes `fa-nfq2 → fa-wwip → fa-y6eu → fa-91gh`. That last
+task supplies independent expectations for the six cards, including the
+cross-unit receivable (`fa-pvt7`), reconciliation drift (`fa-nwgf`), erasure
+under hold (`fa-newk → fa-v74`) and whole-entry visibility (`fa-5c1`). It also
+requires the new month-close, fiscal analysis and selective production work.
+The first repair reached 212 of 622 records and at least one active owner
+of every V row. As a control I changed each of the four restored routes to
+an informational relationship in separate in-memory copies. Each lost its
+respective goal while all 25 existing checks still passed. **fa-kal6** owns
+the missing regression checks for mandatory invariant owners and conditional
+foundation contracts. The graph edit is complete. The executable guard and
+the product work remain open.
+
+**Cross-cutting dependencies.** The rows below connect the individual
+acceptance tests to work spanning several goals. A registered
+mechanism can still lack a qualified run.
+
+| Goals | Current evidence and next decision |
+|---|---|
+| V01–V03, V10, V12, V37 | Posting, partial settlement, carrying-value arithmetic and actual folds exist. Extend exact reference comparisons through restart, duplicate intent, durable refusal, correction, cross-unit relief and final lot exhaustion. Reject a one-unit discrepancy. The full intent-outcome checker remains dormant (fa-nl7). |
+| V04–V09, V21 | The appointment experiment distinguishes recorded time from effective date. Require the fixed close/post race and crash matrix, reviewed close reruns, committed tick sweeps and scheduled effects on the same calendar. Compare lab results to live runs (fa-0fl, fa-4o0, fa-c34). |
+| V11, V13–V17, V26, V31 | Portable proof and the deposit profile have positive examples. Extend through source omission, dimension completeness, referenced-artifact downgrade, witnessed checkpoints, aged items, issued/restated statements and external format oracles (fa-2q91, fa-oimc, fa-qtfd, fa-sa4w). Beancount, hledger and ledger were unavailable on this host. |
+| V18–V20, V22–V25, V40 | All 89 registered verbs have capability mappings. This does not demonstrate an authorized result for every principal. Require denial before observation, separation of duties, access before first protected byte, whole-entry scope, cancellation, erasure and draft confinement across the applicable surfaces (fa-651f, fa-7dw, fa-z5u, fa-91gh). |
+| V27 | Local Concordat and translated multi-book functions exist. Reachability classified some as verification-only. Reconcile both tips before claiming the full route. Exercise mismatched pairs, ownership, translation, eliminations and independent replay on one cut (fa-22v5, fa-76hy, fa-r8zg.2). |
+| V28–V30, V39 | Of 71 Lantern procedures, 12 have corpus calibration and 59 are uncalibrated. Separate synthetic truth, public-record citations, negative case twins and field performance. Require reproducible populations, disclosed assumptions and independent recipients (fa-4psc, fa-yugf, fa-0m9r). |
+| V32–V34, V38 | Seven of eleven formal lanes are listed live. No SLO is activated out of 20. Rebind lab, mutation, formal and calibration artifacts to the candidate. Measure cold CLI and resident daemon latency at named book sizes, with an incumbent in the same run for any competitive claim (fa-2ihd, fa-0fl, fa-09q8, fa-dj6j, fa-ykbp). |
+| V35–V36 | Reconcile the release input, qualify the actual tree, independently build and verify packages, then test installation and retained proof on a recipient host (fa-0hs4.2, fa-rdid, fa-nfq2). The web parity suite exists and ran, but a prebuilt Wasm file has no demonstrated source binding here. Resolve the direct host Cargo invocation in `scripts/web_check.sh` under the suite's RCH rules (fa-r8zg.11). |
+
+Of 83 clauses under the 16 invariants, 75 are registered live. The eight
+dormant clauses are 05.by-reference-downgrade, 09.intent-outcome,
+10.whole-entry, 10.access-log, 11.report-replay, 13.declared-pairs,
+14.erasure and 15.escrow. The foundation ledger has 11 live, 20 interim and
+two unconsumed rows. In particular R-ESC specifies per-account LimitCell CAS
+while substrate escrow is planned. Its listed future activator `fa-0mft`
+is outside the blocking closure. Verify both conflict orders under the
+current posture and require the registered switch evidence before asserting
+native escrow. A historical repin task cannot supply that evidence.
+
+**Verification limits.** Of 46 local verdict notes, 22 were RED, 16 void
+and eight partial passes dated October 25. None recorded a passing workspace
+test step. Neither Tier 0 nor Tier 1 had a note on the audited commit. The
+README status date check passed while warning of a 17-day gap to the latest
+recorded verdict and 497 intervening commits. Its 161 command checks are
+registry lookups. At intake, 121 of 372 active records lacked an acceptance
+test fence and 65 in-progress records had no update since before November 11.
+The closure audit counted 242 of 242 historical closures without a cited
+verdict and refused to resolve HEAD. Requalify the relevant work against
+the candidate. Those bookkeeping counts alone say nothing about correctness.
+
+**Test receipts and their limits.** RCH built the committed tree with
+`--base c0f0907e… --clean-overlay --no-overlay`. The README integration
+target passed 10/10, including the executable walkthrough. The scoreboard
+passed 20/20, the registry checker binary tests 26/26 and the independent
+verifier's CLI and consolidated integration suites 8/8 and 66/66. All three
+selected Part 370 tests and the receivership hold/fork test passed on the
+same commit (22 other tests filtered out across those two targets). MCP
+parity passed 22/22 and its dependency-policy tests passed 2/2. Those tests
+exercise registered mappings and restrictions. A complete fresh-client run
+against a live daemon is a separate requirement. Including both robot schema
+cases, the targeted Rust total is **159 passed, one failed**. An earlier
+ordinary remote mirror passed 18/20 scoreboard tests. Both failures cited
+a missing `.beads/issues.jsonl` for GOV-01. The committed source included it.
+The reachability tool reported 314/317 modules and 2,590/2,660 library items
+reached, with the balance registered for verification. The remote command
+exited zero but RCH rejected the foreign artifact (E327, client exit 102).
+That invocation supplies no local gate pass.
+
+Separate working-copy checks passed format, doctrine (7/7), dependency
+boundaries and ordinary documentation sync (4/4). Strict docs sync failed
+the stale verdict check (3/4, exit 1, fa-r8zg.7). The seven Python selections
+ran 497 cases, 481 passing and 16 skipped. TypeScript and three Bun tests
+passed with 56 assertions against existing native and Wasm artifacts. On
+macOS Bash 5.3.9, the default topology script stalled in `heredoc_write`.
+A 12-second reproduction timed out at the registry row loop. Identical
+metadata passed 37/37 under `BASH_COMPAT=5.0` (fa-bnld). The bounded
+`scripts/check.sh` run reached format and timed out during the Python step
+after 40 seconds (124). The proof wrapper refused a dirty tree (2).
+UBS found no supported scanner for the two planning files (3). The Beads
+export reconciled 622/622 records with no cycles. All eight new acceptance
+blocks parsed, identifying 25 distinct tests or gate steps. Parsing does
+not establish that those tests exist or pass.
+No complete workspace run, formal campaign, external oracle or release proof
+is claimed from these checks.
+
 #### Current-cut refresh (2026-12-10)
 
 The branch divergence audited on 2026-12-05 and 2026-12-06 is reconciled: commit `1bf0545b` (2026-12-08) merged `origin/main` (`c9631c00`, resolving 55 conflicts) into canonical `main`, followed by 15 feature and audit commits (`f1f81412..69b04b8e`). All four refs (`main`, `master`, `origin/main`, `origin/master`) match identically at `69b04b8e058e271603fee6eea6e9b3669331ae70` (tree `f5b51bd4f777f215d48fdcd76d33c1eb93dced27`), with zero git worktrees and zero stale branches. The codebase comprises 1,317,162 LOC of memory-safe Rust across 32 workspace crates plus 2 tooling crates (`713,953` non-test LOC + `603,209` test LOC; zero `unsafe`, zero `todo!()`/`unimplemented!()`, zero floats in production crates, 89/89 CLI verbs wired, 71/71 Lantern procedures present, independent `fa-reference`, and 0-dependency std-only `fa-verify`).

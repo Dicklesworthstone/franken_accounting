@@ -4,7 +4,7 @@
 use super::*;
 
 const PERIOD: &str = "FY2026-P03";
-const CONTROLLER: &str = "bank-close-controller";
+pub(super) const CONTROLLER: &str = "bank-close-controller";
 
 fn imported(f: &Fixture, statement_date: &str) -> (String, Json) {
     f.post("close-bank-sale", "2026-03-10", "debit", "100.00", "SALE");
@@ -299,13 +299,13 @@ fn close_bank_checkpoint_refuses_missing_attestation_and_wrong_statement_cutoff(
     }
 }
 
-fn portfolio_fixture() -> Fixture {
+pub(super) fn portfolio_fixture() -> Fixture {
     Fixture::with_chart(
         r#"{"accounts":[{"code":"1000","name":"Operating bank","type":"Asset","unit":"USD"},{"code":"1001","name":"Payroll bank","type":"Asset","unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},{"code":"6000","name":"Expenses","type":"Expense","unit":"USD"}]}"#,
     )
 }
 
-fn register_bank(f: &Fixture, code: &str, account: &str) -> String {
+pub(super) fn register_bank(f: &Fixture, code: &str, account: &str) -> String {
     let party = f.file(
         &format!("{code}-party.json"),
         &format!(r#"{{"code":"PARTY-{code}","kind":"Bank","name":"{code} bank"}}"#),
@@ -399,7 +399,7 @@ fn discover_portfolio(f: &Fixture, name: &str, at: i128) -> (i32, Json) {
     )
 }
 
-fn portfolio_final_plan(f: &Fixture, key: &str) -> String {
+pub(super) fn portfolio_final_plan(f: &Fixture, key: &str) -> String {
     let plan = f.dir.join(format!("{key}.plan")).display().to_string();
     ok(
         &f.book,

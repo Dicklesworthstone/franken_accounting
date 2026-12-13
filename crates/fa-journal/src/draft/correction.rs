@@ -423,7 +423,7 @@ async fn preview_pair<V: asupersync::fs::Vfs + Clone>(
             return Ok(Err(refusal));
         }
     }
-    if let Err(refusal) = crate::scratch::ensure_history(db, ctx).await? {
+    if let Err(refusal) = verify_plan_history(db, ctx, book, view).await? {
         return Ok(Err(refusal));
     }
     let staged = match stage_pair(
@@ -605,7 +605,7 @@ pub async fn plan_correction_into_draft<V: asupersync::fs::Vfs + Clone>(
     .await?
     {
         Ok(preview) => preview,
-        Err(refusal) => return Ok(Err(refusal)),
+        Err(refusal) => return Ok(Err(draft_write_refusal(&req.capability, refusal))),
     };
     let encode = |index: usize| {
         let member = &preview.members()[index];

@@ -1321,6 +1321,22 @@ exit = "refusal"
 cite = "plan §12.3, FA-INV-13 (declared intercompany legs must be complete and reciprocal at commit)"
 fix = "declare equal positive base-unit amounts on opposite sides of distinct accounts belonging to two declared legal entities; balance each entity independently"
 
+[[refusal]]
+code = "FA-REF-210"
+name = "FISCAL_SCOPE_UNAVAILABLE"
+owners = ["fa"]
+exit = "refusal"
+cite = "plan §7.1 and §15.6 (a fiscal population requires a complete registered year and resolvable account roles at its recorded sequence)"
+fix = "select a retained sequence with every period of the requested year and, for open receivables, exactly one receivable account"
+
+[[refusal]]
+code = "FA-REF-211"
+name = "FISCAL_REPLAY_MISMATCH"
+owners = ["fa"]
+exit = "refusal"
+cite = "plan §13.2 and §15.6 (a replay must match the supplied checkpoint and population commitments)"
+fix = "verify the checkpoint independently and replay the reviewed book, principal, engagement, period, sequence and selection"
+
 # ---- Proof export (145–146) ---
 [[refusal]]
 code = "FA-REF-145"

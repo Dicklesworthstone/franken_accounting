@@ -54,7 +54,20 @@ fn ok_events(book: &Path, args: &[&str]) -> Vec<Json> {
     stdout
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|line| json::parse(line).expect("valid robot json"))
+        .map(|line| {
+            let registry = fa_cli::verbs::registry().expect("verbs.toml");
+            let event = registry.check_line(line).expect("registered robot payload");
+            match args {
+                ["entity", "acquisition-allocation", ..] => {
+                    assert_eq!(event, "acquisition_allocation_recorded");
+                }
+                ["entity", "acquisition-allocations", ..] => {
+                    assert_eq!(event, "acquisition_allocations");
+                }
+                _ => {}
+            }
+            json::parse(line).expect("valid robot json")
+        })
         .collect()
 }
 

@@ -5898,17 +5898,17 @@ mod tests {
         let parent_member = member(
             p,
             vec![
-                bal(1000, 1, 3_442_00, 0),
-                bal(1500, 1, 16_558_00, 0),
-                bal(3000, 1, 0, 20_000_00),
+                bal(1000, 1, 344_200, 0),
+                bal(1500, 1, 1_655_800, 0),
+                bal(3000, 1, 0, 2_000_000),
             ],
         );
         let sub_member = member(
             s,
             vec![
-                bal(1600, 1, 9_588_00, 0),
-                bal(3100, 1, 0, 8_088_00),
-                bal(3300, 1, 0, 1_500_00),
+                bal(1600, 1, 958_800, 0),
+                bal(3100, 1, 0, 808_800),
+                bal(3300, 1, 0, 150_000),
             ],
         );
         let base_input = |alloc: Option<AcquisitionAllocationSpec>| ConsolidationInput {
@@ -5948,8 +5948,8 @@ mod tests {
 
         let no_goodwill = AcquisitionAllocationSpec {
             unit_id: 1,
-            consideration_mantissa: 16_558_00,
-            historical_equity_mantissa: 8_088_00,
+            consideration_mantissa: 1_655_800,
+            historical_equity_mantissa: 808_800,
             goodwill_account_id: None,
             goodwill_mantissa: 0,
             components: vec![
@@ -5957,21 +5957,21 @@ mod tests {
                     entity_id: s,
                     account_id: 1600,
                     side: 0,
-                    mantissa: 9_000_00,
+                    mantissa: 900_000,
                     label: "PP&E fair-value step-up".into(),
                 },
                 AcquisitionAllocationComponent {
                     entity_id: s,
                     account_id: 2400,
                     side: 1,
-                    mantissa: 2_030_00,
+                    mantissa: 203_000,
                     label: "Deferred tax liability on step-up".into(),
                 },
                 AcquisitionAllocationComponent {
                     entity_id: s,
                     account_id: 3300,
                     side: 0,
-                    mantissa: 1_500_00,
+                    mantissa: 150_000,
                     label: "Eliminate pre-acquisition retained earnings".into(),
                 },
             ],
@@ -5982,7 +5982,7 @@ mod tests {
         assert_eq!(run.equity_reconciliations.len(), 1);
         assert_eq!(
             run.equity_reconciliations[0].consolidated_total_equity,
-            20_000_00
+            2_000_000
         );
         // Consolidated Assets = Cash 3_442_00 + PP&E (9_588_00 + 9_000_00) = 22_030_00;
         // Consolidated Liabilities = DTL 2_030_00; Consolidated Equity = 20_000_00.
@@ -5994,9 +5994,9 @@ mod tests {
                 .unwrap()
                 .amounts[0]
         };
-        assert_eq!(bs_val("assets"), 22_030_00);
-        assert_eq!(bs_val("liabilities"), 2_030_00);
-        assert_eq!(bs_val("total_equity"), 20_000_00);
+        assert_eq!(bs_val("assets"), 2_203_000);
+        assert_eq!(bs_val("liabilities"), 203_000);
+        assert_eq!(bs_val("total_equity"), 2_000_000);
 
         // Component permutation invariance (canonical leg ordering -> identical bytes).
         let mut permuted = no_goodwill.clone();
@@ -6012,23 +6012,23 @@ mod tests {
         // 2. Occidental-style positive goodwill allocation (5_885_00 goodwill + 2_585_00 net components).
         let with_goodwill = AcquisitionAllocationSpec {
             unit_id: 1,
-            consideration_mantissa: 16_558_00,
-            historical_equity_mantissa: 8_088_00,
+            consideration_mantissa: 1_655_800,
+            historical_equity_mantissa: 808_800,
             goodwill_account_id: Some(1700),
-            goodwill_mantissa: 5_885_00,
+            goodwill_mantissa: 588_500,
             components: vec![
                 AcquisitionAllocationComponent {
                     entity_id: s,
                     account_id: 1600,
                     side: 0,
-                    mantissa: 1_085_00,
+                    mantissa: 108_500,
                     label: "Identifiable PP&E step-up".into(),
                 },
                 AcquisitionAllocationComponent {
                     entity_id: s,
                     account_id: 3300,
                     side: 0,
-                    mantissa: 1_500_00,
+                    mantissa: 150_000,
                     label: "Pre-acquisition retained earnings".into(),
                 },
             ],
@@ -6046,9 +6046,9 @@ mod tests {
                 .amounts[0]
         };
         // Assets = Cash 3_442_00 + PP&E 10_673_00 + Goodwill 5_885_00 = 20_000_00.
-        assert_eq!(gw_bs("assets"), 20_000_00);
+        assert_eq!(gw_bs("assets"), 2_000_000);
         assert_eq!(gw_bs("liabilities"), 0);
-        assert_eq!(gw_bs("total_equity"), 20_000_00);
+        assert_eq!(gw_bs("total_equity"), 2_000_000);
 
         // 3. Planted negative controls: 1-cent imbalance, zero evidence OID, stale equity.
         let mut bad_balance = with_goodwill.clone();

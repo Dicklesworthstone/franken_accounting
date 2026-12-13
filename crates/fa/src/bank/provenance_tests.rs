@@ -286,6 +286,7 @@ impl Harness {
                     format: BankFormat::Csv,
                     bytes: CSV.as_bytes().to_vec(),
                     previous_manifest: None,
+                    expected_manifest: None,
                 },
             ))
             .unwrap()
@@ -510,6 +511,7 @@ fn bank_import_dedup_refuses_a_deleted_modern_outcome_claim() {
                         format: BankFormat::Csv,
                         bytes: raw.as_bytes().to_vec(),
                         previous_manifest: previous,
+                        expected_manifest: None,
                     },
                 ))
                 .unwrap_err();
@@ -705,6 +707,7 @@ fn import_selected(
             format: BankFormat::Csv,
             bytes: raw.as_bytes().to_vec(),
             previous_manifest,
+            expected_manifest: None,
         },
     ))
 }
@@ -1059,6 +1062,7 @@ fn import_custom(
             format: BankFormat::Csv,
             bytes: source.as_bytes().to_vec(),
             previous_manifest: None,
+            expected_manifest: None,
         },
         layout,
     ))
@@ -1384,6 +1388,7 @@ fn retained_ofx_revision_replays_after_reopen_and_cannot_admit_a_new_import() {
         format: BankFormat::Ofx,
         bytes: bytes.as_bytes().to_vec(),
         previous_manifest: None,
+        expected_manifest: None,
     };
     assert!(
         h.runtime
@@ -1451,6 +1456,30 @@ fn retained_ofx_revision_replays_after_reopen_and_cannot_admit_a_new_import() {
         ))
         .unwrap();
 
+    let mut pinned = request(xml);
+    pinned.expected_manifest = Some(manifest.statement_oid);
+    let mismatch = h
+        .runtime
+        .block_on(
+            h.book
+                .import_bank_statement(&cx, &cap(PRINCIPAL), pinned.clone()),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (mismatch.code, mismatch.exit),
+        (code::IDEMPOTENCY_CONFLICT, exit::CONFLICT)
+    );
+    assert_eq!(h.head(), at);
+    pinned.expected_manifest = Some(oid);
+    let exact = h
+        .runtime
+        .block_on(h.book.import_bank_statement(&cx, &cap(PRINCIPAL), pinned))
+        .unwrap()
+        .unwrap();
+    assert!(exact.receipt.already_recorded);
+    assert_eq!(exact.receipt.receipt, recorded.receipt);
+    assert_eq!(h.head(), at);
     let retry = h
         .runtime
         .block_on(

@@ -75,8 +75,9 @@ pub(crate) use rehearsal::Rehearsing;
 pub use rehearsal::{
     CloseEffectsRehearsal, DraftRehearsal, DraftRehearsalRequest, DraftRehearsalSource,
     DraftRehearsalStep, DraftSequenceRehearsal, DraftSequenceRehearsalRequest, DraftSourceRecord,
-    RecurringDraftRehearsal, ReviewedRecurringTask, rehearse_close_effects_into,
-    rehearse_draft_into, rehearse_drafts_into, rehearse_recurring_and_drafts_into,
+    RecurringDraftRehearsal, ReviewedRecurringTask, empty_draft_opening,
+    rehearse_close_effects_into, rehearse_draft_into, rehearse_drafts_into,
+    rehearse_recurring_and_drafts_into,
 };
 pub use reversal_source::admit_reversal_source;
 
@@ -1598,6 +1599,65 @@ enum IncomingSource<'a> {
     FxClose(&'a crate::revaluation::FxCloseDraftSource),
 }
 
+fn admit_draft_member<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    admission: Admission,
+    capability: &Capability,
+    proposal: &EntryPayload,
+    approvals: &[fa_model::ApprovalRef],
+) -> Outcome<()> {
+    let request = crate::post::PostRequest {
+        proposal: proposal.clone(),
+        approvals: approvals.to_vec(),
+        capability: capability.clone(),
+        plan_certificate: None,
+    };
+    let scope = match crate::post::authorize_request(db, book, &request, admission)? {
+        Ok(scope) => scope,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if proposal.class == EntryClass::ALLOCATION {
+        let basis = match crate::allocation::admit(proposal) {
+            Ok(Some(basis)) => basis,
+            Ok(None) => return Err(KernelError::Corrupt("allocation has no basis".into())),
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = crate::allocation::admit_target_scope(
+            book,
+            &basis,
+            proposal,
+            capability,
+            scope.as_ref(),
+            admission.effect_branch(proposal.branch_id),
+        ) {
+            return Ok(Err(refusal));
+        }
+    }
+    if crate::disposal::has_basis(proposal)
+        && !admission.admits_confined_draft_sources(capability)
+        && let Err(refusal) = crate::disposal::authorize(db, book, capability)?
+    {
+        return Ok(Err(refusal));
+    }
+    if proposal.class == EntryClass::CLOSING
+        && let Err(refusal) = crate::closing::authorize_draft_preparation(db, book, capability)?
+    {
+        return Ok(Err(refusal));
+    }
+    if crate::asset_cost::has_basis(proposal)
+        && let Err(refusal) = crate::asset_cost::authorize(db, book, capability)?
+    {
+        return Ok(Err(refusal));
+    }
+    if (proposal.class == EntryClass::REVALUATION || crate::revaluation::is_source_bound(proposal))
+        && let Err(refusal) = crate::revaluation::authorize(db, book, capability)?
+    {
+        return Ok(Err(refusal));
+    }
+    Ok(Ok(()))
+}
+
 async fn preview_ordered<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -1634,44 +1694,18 @@ async fn preview_ordered<V: asupersync::fs::Vfs + Clone>(
     // Every retained planner is admitted before loading native history; a
     // caller's authority cannot replace a previous member's capability.
     for (intent, capability) in batch.members().iter().zip(&capabilities) {
-        let request = crate::post::PostRequest {
-            proposal: intent.proposal().clone(),
-            approvals: intent.approvals().to_vec(),
-            capability: capability.clone(),
-            plan_certificate: None,
-        };
-        if let Err(refusal) = crate::post::authorize_request(
+        if let Err(refusal) = admit_draft_member(
             db,
             book,
-            &request,
             planning_admission(book, &view.body.name),
+            capability,
+            intent.proposal(),
+            intent.approvals(),
         )? {
             return Ok(Err(refusal));
         }
-        if crate::disposal::has_basis(intent.proposal())
-            && !planning_admission(book, &view.body.name).admits_confined_draft_sources(capability)
-            && let Err(refusal) = crate::disposal::authorize(db, book, capability)?
-        {
-            return Ok(Err(refusal));
-        }
-        if intent.proposal().class == EntryClass::CLOSING
-            && let Err(refusal) = crate::closing::authorize_draft_preparation(db, book, capability)?
-        {
-            return Ok(Err(refusal));
-        }
-        if crate::asset_cost::has_basis(intent.proposal())
-            && let Err(refusal) = crate::asset_cost::authorize(db, book, capability)?
-        {
-            return Ok(Err(refusal));
-        }
-        if (intent.proposal().class == EntryClass::REVALUATION
-            || crate::revaluation::is_source_bound(intent.proposal()))
-            && let Err(refusal) = crate::revaluation::authorize(db, book, capability)?
-        {
-            return Ok(Err(refusal));
-        }
     }
-    if let Err(refusal) = crate::scratch::ensure_history(db, ctx).await? {
+    if let Err(refusal) = verify_plan_history(db, ctx, book, view).await? {
         return Ok(Err(refusal));
     }
     let mut groups = batch::retained_groups(db, book, view)?;
@@ -1791,7 +1825,48 @@ fn owned_draft<V: asupersync::fs::Vfs + Clone>(
     if let Err(refusal) = admit(db, book, capability, Kind::Plan, name)? {
         return Ok(Err(refusal));
     }
-    transition_view(db, ctx, book, name, capability, Kind::Plan)
+    let view = match transition_view(db, ctx, book, name, capability, Kind::Plan)? {
+        Ok(view) => view,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    Ok(admit_retained_members(db, book, capability, &view)?.map(|()| view))
+}
+
+fn admit_retained_members<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    capability: &Capability,
+    view: &DraftView,
+) -> Outcome<()> {
+    // Ownership outlives a grant. A new token must cover the retained
+    // requests and their resolved effects before returning entries to a
+    // dependency builder or even the digest of the whole draft.
+    for planned in &view.intents {
+        if &planned.capability == capability {
+            continue;
+        }
+        let requested = planned.intent.proposal();
+        let resolved = planned.resolved_entry.as_ref().map(|entry| &entry.proposal);
+        for proposal in std::iter::once(requested).chain(resolved.filter(|p| *p != requested)) {
+            if let Err(refusal) = admit_draft_member(
+                db,
+                book,
+                planning_admission(book, &view.body.name),
+                capability,
+                proposal,
+                planned.intent.approvals(),
+            )? {
+                return Ok(Err(Refusal::new(
+                    refusal.code,
+                    refusal.exit,
+                    "the current capability does not admit the complete draft",
+                    "plan §15.2 (draft preparation under current authority)",
+                    "use a capability covering every planned request and its reviewed effects",
+                )));
+            }
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// Check the caller's role on the immutable draft header before decoding
@@ -1840,6 +1915,46 @@ fn transition_view<V: asupersync::fs::Vfs + Clone>(
     Ok(Ok(view_of(db, &query, &row, body)?))
 }
 
+/// The adjacency witness guards against concurrent writes. It cannot detect
+/// a membership lost before we read the draft. Refold the original controls
+/// before using the member list, even if it appears empty. A retry can still
+/// use retained targets after closure, at the last open prefix, without
+/// re-evaluating their availability against today's book.
+async fn verify_plan_history<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    view: &DraftView,
+) -> Outcome<Option<DraftRehearsalSource>> {
+    if let Err(refusal) = crate::scratch::ensure_history(db, ctx).await? {
+        return Ok(Err(refusal));
+    }
+    let request = DraftRehearsalRequest {
+        name: view.body.name.clone(),
+        known_at: match &view.closed {
+            None => db.frontier()?,
+            Some(closure) => CommitSeq(closure.recorded_at.0.checked_sub(1).ok_or_else(|| {
+                KernelError::Corrupt("draft closure has no source prefix".into())
+            })?),
+        },
+    };
+    let (source, original) = match rehearsal::capture_members(db, ctx, book, &request)? {
+        Ok(pair) => pair,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if original.vid != view.vid
+        || original.body != view.body
+        || original.opened_at != view.opened_at
+        || original.intents != view.intents
+    {
+        return Err(KernelError::Corrupt(
+            "draft membership differs from the retained control history".into(),
+        ));
+    }
+    // Only a nonempty draft has a source suitable for promotion.
+    Ok(Ok((!original.intents.is_empty()).then_some(source)))
+}
+
 /// Rehearse the retained members of the owner's open draft without appending
 /// a Plan record or publishing any entry. Every member runs under its own
 /// original capability and must retain its reviewed Entry digest. An empty
@@ -1859,12 +1974,52 @@ pub async fn preview_draft<V: asupersync::fs::Vfs + Clone>(
     if view.state != DraftState::Open {
         return Ok(Err(not_open(&view.body, view.state, Some(capability))));
     }
+    // Admit retained planners before hydrating history. An unchanged
+    // capability has already passed current container admission above.
+    for planned in &view.intents {
+        if &planned.capability != capability
+            && let Err(refusal) = crate::policy::current_at(db, book, &planned.capability)?
+        {
+            return Ok(Err(refusal));
+        }
+    }
     if view.intents.is_empty() {
-        return Ok(Ok(None));
+        return Ok(verify_plan_history(db, ctx, book, &view)
+            .await?
+            .map(|_| None));
     }
     Ok(preview_ordered(db, ctx, book, &view, &[], None, None)
         .await?
+        .map_err(|refusal| preview_refusal(capability, refusal))
         .map(Some))
+}
+
+// A stale settlement diagnostic can reveal a trunk entry and its open
+// amount. Keep the typed refusal, but disclose details only to a reader
+// authorized for the whole book, including through the embedded API.
+fn preview_refusal(capability: &Capability, refusal: Refusal) -> Refusal {
+    if capability.holds(Op::Read)
+        && fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None).is_ok()
+    {
+        return refusal;
+    }
+    Refusal::new(
+        refusal.code,
+        refusal.exit,
+        "the complete draft could not be validated under current authority",
+        "plan §15.2 (draft validation at the current book head)",
+        "check the retained plans and grants with a whole-book reader before retrying",
+    )
+}
+
+// An append or promotion also replays retained settlements. The recipient
+// of the diagnostic is the current caller, not the original planner whose
+// grant was used to evaluate the application.
+fn draft_write_refusal(caller: &Capability, refusal: Refusal) -> Refusal {
+    if refusal.code == code::OVER_APPLICATION {
+        return preview_refusal(caller, refusal);
+    }
+    refusal
 }
 
 /// Original resolved entries retained with the owner's planned requests.
@@ -1893,13 +2048,16 @@ pub async fn draft_entries<V: asupersync::fs::Vfs + Clone>(
         .map(|planned| planned.resolved_entry.clone())
         .collect::<Option<Vec<_>>>()
     {
-        return Ok(Ok(entries));
+        return Ok(verify_plan_history(db, ctx, book, &view)
+            .await?
+            .map(|_| entries));
     }
     if view.state != DraftState::Open {
         return Ok(Err(not_open(&view.body, view.state, Some(capability))));
     }
     Ok(preview_ordered(db, ctx, book, &view, &[], None, None)
         .await?
+        .map_err(|refusal| preview_refusal(capability, refusal))
         .map(|preview| {
             preview
                 .members
@@ -2110,6 +2268,11 @@ async fn plan_into_draft_with_source<V: asupersync::fs::Vfs + Clone>(
             "promote this draft, then plan the rest into a new one",
         )));
     }
+    // A successful append returns every resolved member. The current grant
+    // must cover them all. An exact retry above only returns its own receipt.
+    if let Err(refusal) = admit_retained_members(db, book, &req.capability, &view)? {
+        return Ok(Err(refusal));
+    }
     // Rehearse (plan §15.3): each member sees its predecessors' effects.
     let plan = match preview_ordered(
         db,
@@ -2122,7 +2285,7 @@ async fn plan_into_draft_with_source<V: asupersync::fs::Vfs + Clone>(
     )
     .await?
     {
-        Err(refusal) => return Ok(Err(refusal)),
+        Err(refusal) => return Ok(Err(draft_write_refusal(&req.capability, refusal))),
         Ok(plan) => plan,
     };
     let resolved_entry = &plan
@@ -2204,6 +2367,11 @@ pub async fn discard_draft<V: asupersync::fs::Vfs + Clone>(
         Ok(view) => view,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    if view.state == DraftState::Open
+        && let Err(refusal) = verify_plan_history(db, ctx, book, &view).await?
+    {
+        return Ok(Err(refusal));
+    }
     let proposal = record_proposal(
         book,
         &view.body,
@@ -2248,6 +2416,10 @@ pub async fn discard_draft<V: asupersync::fs::Vfs + Clone>(
         txn.abort();
         return Ok(Err(r));
     }
+    if let Err(refusal) = witness_membership(&txn, db, book, &view)? {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
     let entry = proposal.clone().seal(Vec::new(), None)?;
     let mut in_case = WriteBatch::new(relation::IN_CASE);
     in_case.create_vertex(evid, vec![label::ENTRY], entry_mirrors(&entry)?);
@@ -2283,7 +2455,20 @@ pub async fn promote_draft<V: asupersync::fs::Vfs + Clone>(
     name: &str,
     req: DraftRequest,
 ) -> Outcome<DraftPromoted> {
-    promote_draft_in(db, ctx, book, name, req, None).await
+    promote_draft_in(db, ctx, book, name, req, None, None).await
+}
+
+/// Promote only the exact prefix and ordered draft controls that were
+/// reviewed. The digest is a precondition, never a grant of authority.
+pub async fn promote_reviewed_draft<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    name: &str,
+    req: DraftRequest,
+    expected_source: [u8; 32],
+) -> Outcome<DraftPromoted> {
+    promote_draft_in(db, ctx, book, name, req, None, Some(expected_source)).await
 }
 
 pub(crate) async fn promote_draft_for_close<V: asupersync::fs::Vfs + Clone>(
@@ -2294,7 +2479,7 @@ pub(crate) async fn promote_draft_for_close<V: asupersync::fs::Vfs + Clone>(
     req: DraftRequest,
     completion: &crate::close_run::TaskCompletion,
 ) -> Outcome<DraftPromoted> {
-    promote_draft_in(db, ctx, book, name, req, Some(completion)).await
+    promote_draft_in(db, ctx, book, name, req, Some(completion), None).await
 }
 
 async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
@@ -2304,12 +2489,23 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
     name: &str,
     req: DraftRequest,
     completion: Option<&crate::close_run::TaskCompletion>,
+    expected_source: Option<[u8; 32]>,
 ) -> Outcome<DraftPromoted> {
     if let Err(r) = check_name(name) {
         return Ok(Err(r));
     }
     if let Err(r) = admit(db, book, &req.capability, Kind::Promote, name)? {
         return Ok(Err(r));
+    }
+    if expected_source.is_some() {
+        let reads =
+            match crate::policy::admit_reads(db, book, req.capability.holder(), &req.capability)? {
+                Ok(reads) => reads,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        if let Err(refusal) = reads.whole_book(db.frontier()?) {
+            return Ok(Err(refusal));
+        }
     }
     let view = match transition_view(db, ctx, book, name, &req.capability, Kind::Promote)? {
         Ok(view) => view,
@@ -2406,6 +2602,50 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
             return Ok(Err(denial(&d)));
         }
     }
+    if view.state == DraftState::Discarded {
+        return Ok(Err(not_open(&view.body, view.state, Some(&req.capability))));
+    }
+    let admission = Admission::Promote(Promoting {
+        closing_authorized: closing,
+        branch: fa_model::draft_branch(book.book_id, name),
+    });
+    // A fresh publication needs every planner's current permission. An
+    // exact retry only verifies the original source and returns its receipt.
+    if view.state == DraftState::Open {
+        for (index, planned) in view.intents.iter().enumerate() {
+            if let Err(refusal) = admit_draft_member(
+                db,
+                book,
+                admission,
+                &planned.capability,
+                planned.intent.proposal(),
+                planned.intent.approvals(),
+            )? {
+                return Ok(Err(refusal.at("member", index)));
+            }
+        }
+    }
+    let source = match verify_plan_history(db, ctx, book, &view).await? {
+        Err(refusal) => return Ok(Err(refusal)),
+        Ok(None) => {
+            return Ok(Err(usage(
+                format!("draft `{name}` has no planned intent to promote"),
+                "plan intents into it with `fa draft plan <name> --intent <file>`, or discard it",
+            )));
+        }
+        Ok(Some(source)) => source,
+    };
+    if let Some(expected) = expected_source
+        && source.digest()? != expected
+    {
+        return Ok(Err(Refusal::new(
+            code::PLAN_INVALIDATED,
+            exit::CONFLICT,
+            format!("draft `{name}` or its book prefix differs from the selected review"),
+            "plan §15.2 (the complete reviewed draft at its original prefix)",
+            "inspect the draft state and review the current open draft again before selecting its source_digest",
+        )));
+    }
     match (view.state, &view.closed) {
         (DraftState::Promoted, Some(closure)) => {
             if completion.is_some() {
@@ -2432,65 +2672,6 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
         (DraftState::Open, _) => {}
         (state, _) => return Ok(Err(not_open(&view.body, state, Some(&req.capability)))),
     }
-    if view.intents.is_empty() {
-        return Ok(Err(usage(
-            format!("draft `{name}` has no planned intent to promote"),
-            "plan intents into it with `fa draft plan <name> --intent <file>`, or discard it",
-        )));
-    }
-    let admission = Admission::Promote(Promoting {
-        closing_authorized: closing,
-        branch: fa_model::draft_branch(book.book_id, name),
-    });
-    // Admit every retained planner before hydrating native source history,
-    // as preview does. The promoter's approval cannot replace a planner's
-    // current permission, branch, amount ceiling or source authority.
-    for (index, planned) in view.intents.iter().enumerate() {
-        let request = crate::post::PostRequest {
-            proposal: planned.intent.proposal().clone(),
-            approvals: planned.intent.approvals().to_vec(),
-            capability: planned.capability.clone(),
-            plan_certificate: None,
-        };
-        if let Err(refusal) = crate::post::authorize_request(db, book, &request, admission)? {
-            return Ok(Err(refusal.at("member", index)));
-        }
-        if crate::disposal::has_basis(planned.intent.proposal())
-            && !admission.admits_confined_draft_sources(&planned.capability)
-            && let Err(refusal) = crate::disposal::authorize(db, book, &planned.capability)?
-        {
-            return Ok(Err(refusal.at("member", index)));
-        }
-    }
-    // The retained planner's current whole-book authority precedes loading
-    // any close source. The promoter supplies Close, never the planner's Post
-    // permission, amount ceilings, scope, evidence or approval references.
-    if closing {
-        let planned = &view.intents[0];
-        if let Err(refusal) =
-            crate::closing::authorize_draft_preparation(db, book, &planned.capability)?
-        {
-            return Ok(Err(refusal));
-        }
-    }
-    for planned in &view.intents {
-        if crate::asset_cost::has_basis(planned.intent.proposal())
-            && let Err(refusal) = crate::asset_cost::authorize(db, book, &planned.capability)?
-        {
-            return Ok(Err(refusal));
-        }
-        if (planned.intent.proposal().class == EntryClass::REVALUATION
-            || crate::revaluation::is_source_bound(planned.intent.proposal()))
-            && let Err(refusal) = crate::revaluation::authorize(db, book, &planned.capability)?
-        {
-            return Ok(Err(refusal));
-        }
-    }
-    // The promoter was admitted before any read. Load the immutable close
-    // history before replaying the members through the native posting laws.
-    if let Err(refusal) = crate::scratch::ensure_history(db, ctx).await? {
-        return Ok(Err(refusal));
-    }
     let members: Vec<PostIntent> = view.intents.iter().map(|i| i.intent.clone()).collect();
     let capabilities: Vec<Capability> = view.intents.iter().map(|i| i.capability.clone()).collect();
     let batch = match PostBatch::for_draft(promotion_key(view.vid), members) {
@@ -2504,7 +2685,7 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
     };
     let mut staged =
         match correction::stage(db, ctx, book, &capabilities, &batch, admission, &view)? {
-            Err(refusal) => return Ok(Err(refusal)),
+            Err(refusal) => return Ok(Err(draft_write_refusal(&req.capability, refusal))),
             Ok(staged) => staged,
         };
     if let Err(refusal) = check_resolved_members(name, &view.intents, &staged.entries) {
@@ -2852,6 +3033,11 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
                 } else {
                     None
                 };
+                if closed.is_some() || state.tag() != t {
+                    return Err(KernelError::Corrupt(
+                        "draft closure disagrees with its recorded state".into(),
+                    ));
+                }
                 closed = Some(DraftClosure {
                     record: src_vid,
                     recorded_at,
@@ -2875,6 +3061,11 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
     let opened_at = opened_at.ok_or_else(|| {
         KernelError::Corrupt(format!("draft {:032x} has no Open record", draft.0))
     })?;
+    if state != DraftState::Open && closed.is_none() {
+        return Err(KernelError::Corrupt(
+            "closed draft has no closing control".into(),
+        ));
+    }
     let view = DraftView {
         vid: draft,
         body,

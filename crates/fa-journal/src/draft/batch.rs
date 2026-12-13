@@ -661,7 +661,7 @@ async fn plan_batch<V: asupersync::fs::Vfs + Clone>(
     .await?
     {
         Ok(preview) => preview,
-        Err(refusal) => return Ok(Err(refusal)),
+        Err(refusal) => return Ok(Err(draft_write_refusal(&req.capability, refusal))),
     };
     let encoded = preview.members()[view.intents.len()..]
         .iter()

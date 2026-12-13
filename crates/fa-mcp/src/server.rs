@@ -1822,6 +1822,9 @@ mod tests {
             for cluster in &adapter.mcp.clusters {
                 assert!(instructions.contains(&cluster.name), "{}", cluster.name);
                 assert!(instructions.contains(&cluster.doc), "{}", cluster.name);
+                if cluster.on_demand {
+                    assert!(instructions.contains(&format!("--cluster {}", cluster.name)));
+                }
             }
             for workflow in MACROS {
                 assert!(instructions.contains(&workflow.wire_name()));

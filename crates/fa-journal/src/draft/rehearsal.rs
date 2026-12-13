@@ -259,12 +259,17 @@ fn verify_mirrors<V: Vfs + Clone>(
         .map(|record| record.entry_ref.vid)
         .collect();
     let mut born = None;
+    let mut through = CommitSeq(0);
     let mut edge_births = BTreeSet::new();
     for batch in db.delta_since(CommitSeq(0))? {
         let seq = batch.commit_seq();
         if seq > at {
             break;
         }
+        if through.0.checked_add(1) != Some(seq.0) {
+            return Err(corrupt("draft membership history is incomplete"));
+        }
+        through = seq;
         for coordinate in batch.coordinate_entries() {
             for delta in &coordinate.rows {
                 checkpoint(cx)?;
@@ -293,10 +298,10 @@ fn verify_mirrors<V: Vfs + Clone>(
                     }
                     | DeltaRow::LabelMembership { vid, .. }
                     | DeltaRow::DeleteVertex { vid, .. }
-                        if *vid == draft =>
+                        if *vid == draft || control_vids.contains(vid) =>
                     {
                         return Err(corrupt(
-                            "an open DraftSet was modified after its native birth",
+                            "an open DraftSet or control was modified after its native birth",
                         ));
                     }
                     DeltaRow::CreateEdge {
@@ -349,6 +354,11 @@ fn verify_mirrors<V: Vfs + Clone>(
                 }
             }
         }
+    }
+    if through != at {
+        return Err(corrupt(
+            "draft membership history ends before the requested prefix",
+        ));
     }
     let row = db
         .vertex_at(draft, at)?
@@ -412,6 +422,60 @@ pub(super) fn capture<V: Vfs + Clone>(
     book: &BookContext,
     request: &DraftRehearsalRequest,
 ) -> Outcome<(DraftRehearsalSource, DraftView)> {
+    let (source, view) = match capture_open(db, cx, book, request)? {
+        Ok(captured) => captured,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if view.intents.is_empty() {
+        return Ok(Err(usage(
+            format!("draft `{}` has no planned intent to rehearse", request.name),
+            "plan intents into the draft before reviewing its accounting effects",
+        )));
+    }
+    source.check()?;
+    Ok(Ok((source, view)))
+}
+
+/// Check whether an open draft still consists of its original Open record.
+/// A caller receiving None must use the ordinary nonempty rehearsal to
+/// establish the contents. The index can rule out this shortcut, never
+/// establish an empty draft. The original records and mirrors do that.
+pub fn empty_draft_opening<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    reviewer: &Capability,
+    request: &DraftRehearsalRequest,
+) -> Outcome<Option<(DraftBody, DraftSourceRecord)>> {
+    if let Err(refusal) = admit_review(db, book, reviewer, request)? {
+        return Ok(Err(refusal));
+    }
+    let draft = draft_vid(book.book_id, &request.name);
+    if db
+        .in_neighbours_at(draft, relation::IN_CASE, request.known_at)?
+        .len()
+        > 1
+    {
+        return Ok(Ok(None));
+    }
+    let (source, view) = match capture_open(db, cx, book, request)? {
+        Ok(captured) => captured,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if !view.intents.is_empty() || !source.plans.is_empty() {
+        return Ok(Ok(None));
+    }
+    Ok(Ok(Some((source.body, source.open))))
+}
+
+// Only capture() exports a rehearsal source, after checking the nonempty
+// v1 contract. An Open alone has no batch to apply or promote.
+fn capture_open<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    request: &DraftRehearsalRequest,
+) -> Outcome<(DraftRehearsalSource, DraftView)> {
     crate::entry_history::verify_entry_history(db, cx, book, Some(request.known_at))?;
     let draft = draft_vid(book.book_id, &request.name);
     let mut records = Vec::new();
@@ -439,6 +503,64 @@ pub(super) fn capture<V: Vfs + Clone>(
             });
         }
     }
+    fold_open(db, cx, book, request, records)
+}
+
+/// Draft-only authority must not audit unrelated journal entries. Select
+/// only this draft's controls and check their original outcomes. The index
+/// is not a completeness proof. verify_mirrors checks the entire native
+/// membership history, including births no longer present in the index.
+pub(super) fn capture_members<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    request: &DraftRehearsalRequest,
+) -> Outcome<(DraftRehearsalSource, DraftView)> {
+    let draft = draft_vid(book.book_id, &request.name);
+    let at = request.known_at;
+    let mut records = Vec::new();
+    for vid in db.in_neighbours_at(draft, relation::IN_CASE, at)? {
+        checkpoint(cx)?;
+        let row = db
+            .vertex_at(vid, at)?
+            .ok_or_else(|| corrupt("missing draft control"))?;
+        if row.labels.as_slice() != [label::ENTRY]
+            || !crate::entry_storage::has_class_mirror(&row, EntryClass::DRAFT_CONTROL)
+        {
+            return Err(corrupt("unexpected member of an open draft"));
+        }
+        let entry = crate::entry_storage::decode_at(db, &row, at)?;
+        if !matches!(&entry.proposal.control,
+            Some(ControlPayload::LifecycleTransition { object_ref, .. }) if *object_ref == draft)
+            || entry.proposal.class != EntryClass::DRAFT_CONTROL
+            || entry.proposal.book_id != book.book_id
+            || entry.proposal.branch_id != Id128::TRUNK
+            || !crate::entry_storage::mirrors_match(&row, &entry)?
+            || !crate::outcome::verify_control_recorded_at(db, &row, &entry, at)?
+        {
+            return Err(corrupt(
+                "draft membership does not bind its original control",
+            ));
+        }
+        records.push(Record {
+            reference: DraftSourceRecord {
+                entry_ref: entry.entry_ref(vid),
+                recorded_at: row.created_at,
+            },
+            entry,
+        });
+    }
+    fold_open(db, cx, book, request, records)
+}
+
+fn fold_open<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    request: &DraftRehearsalRequest,
+    mut records: Vec<Record>,
+) -> Outcome<(DraftRehearsalSource, DraftView)> {
+    let draft = draft_vid(book.book_id, &request.name);
     records.sort_by_key(|record| (record.reference.recorded_at, record.reference.entry_ref.vid));
     let Some(first) = records.first() else {
         if db.vertex_at(draft, request.known_at)?.is_some()
@@ -570,19 +692,12 @@ pub(super) fn capture<V: Vfs + Clone>(
     if state != DraftState::Open {
         return Ok(Err(not_open(&body, state, None)));
     }
-    if intents.is_empty() {
-        return Ok(Err(usage(
-            format!("draft `{}` has no planned intent to rehearse", request.name),
-            "plan intents into the draft before reviewing its accounting effects",
-        )));
-    }
     let source = DraftRehearsalSource {
         known_at: request.known_at,
         body: body.clone(),
         open: first.reference.clone(),
         plans,
     };
-    source.check()?;
     verify_mirrors(db, cx, &source)?;
     let view = DraftView {
         vid: draft,
@@ -596,18 +711,12 @@ pub(super) fn capture<V: Vfs + Clone>(
     Ok(Ok((source, view)))
 }
 
-/// Rehearse every retained plan in one atomic publication in an owned, empty
-/// memory database. Current whole-book read admission precedes source/target
-/// observation. The selected source is immutable history; later changes do
-/// not enter it. No source write, promotion record, approval or grant is made.
-pub async fn rehearse_draft_into<V: Vfs + Clone>(
-    source: &mut Database<V>,
-    mut target: Database<MemVfs>,
-    cx: &PurposeContexts,
+fn admit_review<V: Vfs + Clone>(
+    source: &Database<V>,
     book: &BookContext,
     reviewer: &Capability,
-    request: DraftRehearsalRequest,
-) -> Outcome<(Database<MemVfs>, DraftRehearsal)> {
+    request: &DraftRehearsalRequest,
+) -> Outcome<()> {
     let admitted = match crate::policy::admit_reads(source, book, reviewer.holder(), reviewer)? {
         Ok(admitted) => admitted,
         Err(refusal) => return Ok(Err(refusal)),
@@ -623,6 +732,24 @@ pub async fn rehearse_draft_into<V: Vfs + Clone>(
             "a draft rehearsal selects a nonzero recorded source prefix",
             "select the captured current head or an earlier retained draft prefix",
         )));
+    }
+    Ok(Ok(()))
+}
+
+/// Rehearse every retained plan in one atomic publication in an owned, empty
+/// memory database. Current whole-book read admission precedes source/target
+/// observation. The selected source is immutable history; later changes do
+/// not enter it. No source write, promotion record, approval or grant is made.
+pub async fn rehearse_draft_into<V: Vfs + Clone>(
+    source: &mut Database<V>,
+    mut target: Database<MemVfs>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    reviewer: &Capability,
+    request: DraftRehearsalRequest,
+) -> Outcome<(Database<MemVfs>, DraftRehearsal)> {
+    if let Err(refusal) = admit_review(source, book, reviewer, &request)? {
+        return Ok(Err(refusal));
     }
     if target.frontier()? != CommitSeq(0)
         || !crate::op_witness::vertices_at(&target, CommitSeq(0))?.is_empty()

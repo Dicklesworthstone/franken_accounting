@@ -2803,6 +2803,22 @@ impl Book {
         )))
     }
 
+    /// Promote only the exact source reviewed by draft diff or bank match.
+    /// A matching retry returns the original receipt even after later commits.
+    pub fn promote_reviewed_draft(
+        &mut self,
+        capability: fa_journal::Capability,
+        name: &str,
+        effective_date: DateDay,
+        description: &str,
+        expected_source: [u8; 32],
+    ) -> Outcome<fa_journal::DraftPromoted> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.promote_reviewed_draft(
+            &purposes, capability, name, effective_date, description, expected_source,
+        )))
+    }
+
     /// Discard the open draft `name`; nothing is deleted.
     pub fn discard_draft(
         &mut self,
@@ -5571,6 +5587,33 @@ impl Book {
         )))
     }
 
+    /// Resolve one registered bank instrument under current intake authority
+    /// before opening the caller's source.
+    pub fn bank_import_target(
+        &mut self,
+        capability: &fa_journal::Capability,
+        code: &str,
+    ) -> Outcome<crate::bank::BankImportTarget> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.bank_import_target(
+            &purposes, capability, code,
+        )))
+    }
+
+    /// Import with the instrument's current, unique account and currency.
+    pub fn import_bank_statement_for_instrument(
+        &mut self,
+        capability: &fa_journal::Capability,
+        code: &str,
+        request: crate::bank::BankImportRequest,
+        layout: Option<crate::bank::BankCsvLayout>,
+    ) -> Outcome<crate::bank::BankImportRecorded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.import_bank_statement_for_instrument(
+            &purposes, capability, code, request, layout,
+        )))
+    }
+
     /// Retain one internally balanced bank statement, its canonical parsed
     /// lines and the parser/account manifest in one atomic Docket import.
     /// Current read, post and reconcile authority are required; an exact
@@ -5599,6 +5642,108 @@ impl Book {
             capability,
             request,
             layout,
+        )))
+    }
+
+    /// Reconstruct open AR through the fiscal cutoff at the same
+    /// authorized checkpoint used by fiscal JET and Benford.
+    pub fn fiscal_receivables(
+        &mut self,
+        capability: &fa_policy::Capability,
+        request: &crate::fiscal_audit::FiscalRequest,
+    ) -> Outcome<crate::fiscal_audit::FiscalReceivables> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.fiscal_receivables(
+            &purposes, capability, request,
+        )))
+    }
+
+    /// Run one family over whole entries in the registered fiscal year.
+    pub fn fiscal_procedures(
+        &mut self,
+        capability: &fa_policy::Capability,
+        request: &crate::fiscal_audit::FiscalRequest,
+        family: crate::fiscal_audit::FiscalFamily,
+        budget: Option<u64>,
+    ) -> Outcome<crate::fiscal_audit::FiscalRuns> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.fiscal_procedures(
+            &purposes, capability, request, family, budget,
+        )))
+    }
+
+    /// Resolve the bank inventory at the caller's admitted prefix before
+    /// opening any statement. As in a close checkpoint, verify the entry
+    /// history too, so a missing control cannot hide a duplicate mapping.
+    pub(crate) fn bank_review_instruments(
+        &mut self,
+        capability: &fa_journal::Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<(CommitSeq, fa_journal::ReaSnapshot)> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.bank_review_instruments(
+            &purposes, capability, known_at,
+        )))
+    }
+
+    /// Resolve a unique BankAccount and its eligible ledger leaf at the
+    /// selected prefix under current authority, before receiving statement bytes.
+    pub fn bank_preview_target(
+        &mut self,
+        capability: &fa_journal::Capability,
+        code: &str,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<(CommitSeq, fa_journal::InstrumentRow)> {
+        let purposes = self.purposes();
+        let target = with_store!(&mut self.store, core => self.runtime.block_on(core.bank_target(
+            &purposes, capability, code, known_at,
+        )))?;
+        Ok(target.map(|(at, instrument, _)| (at, instrument)))
+    }
+
+    /// Called after bank matching has admitted the selected prefix and
+    /// hydrated its history. The journal checks read authority again.
+    pub(crate) fn bank_draft_opening(
+        &self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        known_at: CommitSeq,
+    ) -> Outcome<Option<(fa_journal::DraftBody, fa_journal::DraftSourceRecord)>> {
+        let purposes = self.purposes();
+        let request = fa_journal::DraftRehearsalRequest {
+            name: name.to_owned(),
+            known_at,
+        };
+        with_store!(&self.store, core => core.query(&purposes, |db, book| {
+            Ok(fa_journal::draft::empty_draft_opening(
+                db, &purposes, book, capability, &request,
+            )?)
+        }))
+    }
+
+    pub(crate) fn bank_input_history(
+        &mut self,
+        capability: &fa_journal::Capability,
+        previous_manifest: Option<fa_model::Oid>,
+        statement_oid: fa_model::Oid,
+        known_at: CommitSeq,
+    ) -> Outcome<crate::bank::BankInputHistory> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.bank_input_history(
+            &purposes, capability, previous_manifest, statement_oid, known_at,
+        )))
+    }
+
+    pub(crate) fn match_bank_preview(
+        &mut self,
+        capability: &fa_journal::Capability,
+        input: &crate::bank::BankPreview,
+        at: CommitSeq,
+        date_window_days: u32,
+    ) -> Outcome<crate::bank::BankMatchReport> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.match_bank_preview(
+            &purposes, capability, input, at, date_window_days,
         )))
     }
 
@@ -6850,12 +6995,30 @@ impl Book {
 
     /// Certify a trial balance, balance explanation or open-item report at one
     /// retained sequence. Creating the certificate does not write to the book.
+    /// This requires resident history. After reopening a directory use
+    /// [`Self::certify_report_with_history`] for historical or functional reports.
     pub fn certify_report(
         &self,
         selection: crate::ReportSelection,
         known_at: Option<CommitSeq>,
     ) -> Outcome<crate::CertifiedReport> {
         with_store!(&self.store, core => core.certify_report(&self.purposes(), selection, known_at))
+    }
+
+    /// Authenticate and load retained sources before certifying at the
+    /// requested sequence. Requires whole-book Read and Produce authority.
+    /// The mutable borrow is for the history window. No entry is written.
+    pub fn certify_report_with_history(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        selection: crate::ReportSelection,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::CertifiedReport> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.certify_report_with_history(
+            &purposes, principal, capability, selection, known_at,
+        )))
     }
 
     /// Evaluate an exact financial statement and optional comparative from

@@ -900,6 +900,123 @@ fn exercise_retention_events(dir: &Path, invoice: &str, run: &mut impl FnMut(&[&
     assert_eq!(preview.get("admissible"), Some(&Json::Bool(true)));
 }
 
+// Only a reviewed close whose terminal task depends on both issued statements
+// can replay a package. Keep the standalone year-end close as a separate run.
+fn check_statement_package(dir: &std::path::Path, run: &mut impl FnMut(&[&str]) -> String) {
+    let period = "FY2026-P11";
+    let certificate = |out: String| {
+        let line = out
+            .lines()
+            .find(|line| field(line, "event") == Some("report_certificate"))
+            .unwrap();
+        text(&doc(line), "oid").to_owned()
+    };
+    for statement in ["balance-sheet", "income-statement"] {
+        let oid = certificate(run(&["statement", statement, "--for", period, "--certify"]));
+        let plan = doc(&run(&[
+            "statement",
+            "issue",
+            "--certificate",
+            &oid,
+            "--issued-to",
+            "auditor",
+            "--dry-run",
+        ]));
+        let path = write(
+            dir,
+            &format!("issue-{statement}.plan"),
+            text(&plan, "bytes"),
+        );
+        let approved = doc(&run(&[
+            "approve",
+            "--proposal",
+            text(&plan, "proposal_digest"),
+            "--as",
+            "controller",
+        ]));
+        run(&[
+            "statement",
+            "issue",
+            "--plan",
+            &path,
+            "--approval",
+            text(&approved, "approval_vid"),
+        ]);
+    }
+    let name = "events-package";
+    run(&[
+        "close",
+        "start",
+        "--run",
+        name,
+        "--period",
+        period,
+        "--tasks",
+        r#"{"statement_package":"auditor","transition":"close"}"#,
+    ]);
+    let review = |out| format!("C:{}", certificate(out));
+    let initial = review(run(&["close", "dry-run", "--run", name, "--certify"]));
+    run(&[
+        "close",
+        "run",
+        "--run",
+        name,
+        "--rehearsal",
+        &initial,
+        "--yes",
+    ]);
+    let path = dir.join("events-package.plan").display().to_string();
+    run(&[
+        "close",
+        "step",
+        "--run",
+        name,
+        "--task",
+        "finish",
+        "--key",
+        "events-package-close",
+        "--reason",
+        "AuditComplete",
+        "--dry-run",
+        "--plan-out",
+        &path,
+    ]);
+    let remaining = review(run(&["close", "dry-run", "--run", name, "--certify"]));
+    run(&[
+        "close",
+        "step",
+        "--run",
+        name,
+        "--task",
+        "finish",
+        "--plan",
+        &path,
+        "--rehearsal",
+        &remaining,
+        "--yes",
+    ]);
+    let terminal = run(&["book", "info"]);
+    let package = run(&[
+        "close",
+        "status",
+        "--run",
+        name,
+        "--package-audience",
+        "auditor",
+    ]);
+    assert_eq!(
+        package
+            .lines()
+            .filter(|line| field(line, "event") == Some("statement"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        int(&doc(&package), "completed_at"),
+        Some(field(&terminal, "known_at").unwrap().parse().unwrap())
+    );
+}
+
 #[test]
 fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     let reg = registry().expect("verbs.toml");
@@ -927,6 +1044,9 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     assert_eq!(run(true, &["book", "info"]).0, 4);
     assert_eq!(run(true, &["book", "create", "--name", "Events Co"]).0, 0);
     assert_eq!(run(true, &["book", "info"]).0, 0);
+    let (code, out) = run(true, &["entry", "lookup", "operator", "never-posted"]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(text(&doc(&out), "status"), "Unknown");
     assert_eq!(run(true, &["doctor"]).0, 0);
     assert_eq!(run(true, &["triage"]).0, 0);
     assert_eq!(run(true, &["next"]).0, 0);
@@ -1174,6 +1294,10 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         run(true, &["draft", "plan", "close-03", "--intent", &d2]).0,
         0
     );
+    let (code, preview) = run(true, &["draft", "plan", "close-03"]);
+    assert_eq!(code, 0, "{preview}");
+    assert_eq!(field(&preview, "event"), Some("draft_preview"));
+    assert!(preview.contains("\"member_count\":2"), "{preview}");
     assert_eq!(run(true, &["draft", "list"]).0, 0);
     assert_eq!(run(true, &["draft", "show", "close-03"]).0, 0);
     assert_eq!(
@@ -1530,6 +1654,14 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     assert_eq!(code, 0, "{card}");
     assert_eq!(text(&doc(&card), "procedure"), "jet.round_amounts");
     assert_eq!(run(true, &["jet"]).0, 0);
+    let (_, info) = run(true, &["book", "info"]);
+    let at = field(&info, "known_at").unwrap();
+    let (code, out) = run(true, &["jet", "--period", "FY2026", "--known-at", at]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        field(out.lines().next().unwrap(), "event"),
+        Some("audit_scope")
+    );
     assert_eq!(run(true, &["benford"]).0, 0);
     // Recorded findings: the Sunday rent is a jet.weekend observation; a
     // second principal reviews it; the canonical workpaper replays.
@@ -1926,6 +2058,37 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     );
     assert_eq!(code, 0, "{out}");
     let manifest = field(&out, "manifest_oid").unwrap_or_default().to_string();
+    let (code, out) = run(true, &["draft", "new", "events-reconciliation"]);
+    assert_eq!(code, 0, "{out}");
+    let pending = write(&dir, "pending-rent.json", &draft_intent("pending-rent"));
+    let (code, out) = run(
+        true,
+        &[
+            "post",
+            "--intent",
+            &pending,
+            "--draft",
+            "events-reconciliation",
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = run(
+        true,
+        &[
+            "bank",
+            "match",
+            "--import",
+            &manifest,
+            "--draft",
+            "events-reconciliation",
+            "--grant",
+            "privileged",
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+    let rehearsal = doc(&out);
+    assert_eq!(arr(&rehearsal, "draft_entries").len(), 1, "{out}");
+    assert_eq!(arr(&rehearsal, "proposals").len(), 1, "{out}");
     let (code, out) = run(
         true,
         &[
@@ -3815,6 +3978,8 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     );
     run3(&["chart", "import", &chart3]);
     run3(&["period", "create", "--fiscal-year", "2026"]);
+    run3(&["period", "open", "FY2026-P11"]);
+    check_statement_package(&dir, &mut run3);
     run3(&["period", "open", "FY2026-P12"]);
     run3(&["period", "open", "FY2026-CLOSE"]);
     let workpaper = write(
@@ -4753,7 +4918,7 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
         ),
     );
     let detail = dir.join("feed-detail.bin").display().to_string();
-    run_feed(&["subledger", "detail", "--input", &batch, "--out", &detail]);
+    let prepared = run_feed(&["subledger", "detail", "--input", &batch, "--out", &detail]);
     let workpaper = run_feed(&[
         "document",
         "add",
@@ -4787,28 +4952,122 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
         "2026-03-31",
     ]);
     assert_eq!(fed.get("reconciled"), Some(&Json::Bool(true)));
+    // The payables credit belongs to the vendor dimension. Resolve it
+    // independently of the posted batch, just as a source extract would.
+    let parties = run_feed(&["party", "list"]);
+    let vendor = arr(&parties, "parties")
+        .iter()
+        .find(|party| text(party, "code") == "V-1")
+        .unwrap();
+    let manifest_input = write(
+        &dir,
+        "events-feed-parent.json",
+        &format!(
+            r#"{{"feed":"vendor-ap","extract_id":"march","from":"2026-03-01","through":"2026-03-31","detail_rows":2,
+        "children":[{{"batch_key":"events-001","doc_commit":"{}"}}],
+        "totals":[{{"account":"6000","debits":"100.00 USD","credits":"0.00 USD"}},
+                   {{"account":"2000","debits":"0.00 USD","credits":"100.00 USD",
+                     "dimension_set":[{{"dimension":{},"value":"{}"}}]}}]}}"#,
+            text(&prepared, "doc_commit"),
+            int(vendor, "dimension_id").unwrap(),
+            text(vendor, "dimension_value_vid")
+        ),
+    );
+    let path = dir.join("feed-parent.bin").display().to_string();
+    let parent = run_feed(&[
+        "subledger",
+        "manifest",
+        "--input",
+        &manifest_input,
+        "--out",
+        &path,
+    ]);
+    let retained = run_feed(&[
+        "document",
+        "add",
+        &path,
+        "--kind",
+        "Workpaper",
+        "--grade",
+        "HumanUpload",
+        "--mime",
+        text(&parent, "mime"),
+    ]);
+    let oid = text(&retained, "oid");
+    run_feed(&["attest", "review", oid, "--as", "reviewer"]);
+    let verified = run_feed(&["subledger", "verify-manifest", oid]);
+    assert_eq!(text(&verified, "status"), "complete");
+    assert_eq!(int(&verified, "actual_rows"), Some(2));
 
     // A consolidation needs a book of two legal entities.
     let group = dir.join("group");
     let chart = write(
         &dir,
         "group-chart.json",
-        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"3000","name":"Capital","type":"Equity","unit":"USD"}]}"#,
+        r#"{"accounts":[
+        {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+        {"code":"1500","name":"Equipment","type":"Asset","unit":"USD"},
+        {"code":"3000","name":"Capital","type":"Equity","unit":"USD","roles":["contributed_capital"]}
+    ]}"#,
     );
-    for args in [
-        vec![
-            "book", "create", "--name", "Group Co", "--entity", "A:Alpha", "--entity", "B:Beta",
-        ],
-        vec!["chart", "import", &chart],
-        vec!["period", "create", "--fiscal-year", "2026"],
-        vec!["consolidate", "--period", "FY2026-P03"],
-    ] {
-        let mut argv = args.clone();
+    let mut run_group = |args: &[&str]| -> Json {
+        let mut argv = args.to_vec();
         argv.push("--json");
         let (code, out, err) = fa(Some(group.as_path()), &argv);
         assert_eq!(code, 0, "args={argv:?}\n{out}\n{err}");
         seen.extend(check_robot_output(&argv, code, &out));
-    }
+        doc(&out)
+    };
+    run_group(&[
+        "book", "create", "--name", "Group Co", "--entity", "A:Alpha", "--entity", "B:Beta",
+    ]);
+    run_group(&["chart", "import", &chart]);
+    run_group(&["period", "create", "--fiscal-year", "2026"]);
+    run_group(&["consolidate", "--period", "FY2026-P03"]);
+    run_group(&["period", "open", "FY2026-P01"]);
+    run_group(&[
+        "party",
+        "relate",
+        "A",
+        "B",
+        "--kind",
+        "owns",
+        "--basis",
+        "equity_voting",
+        "--valid-from",
+        "2026-01-01",
+        "--pct",
+        "1/1",
+    ]);
+    let support = write(
+        &dir,
+        "allocation.txt",
+        "Acquisition-date equipment valuation",
+    );
+    let evidence = run_group(&[
+        "document",
+        "add",
+        &support,
+        "--kind",
+        "Workpaper",
+        "--grade",
+        "HumanUpload",
+    ]);
+    let allocation = write(
+        &dir,
+        "allocation.json",
+        &format!(
+            r#"{{"parent":"A","subsidiary":"B","acquisition_date":"2026-01-01","ownership_bps":10000,
+        "consideration":"125.00 USD","historical_equity":"100.00 USD","goodwill":"0.00 USD",
+        "components":[{{"entity":"B","account":"1500","side":"debit","amount":"25.00 USD","label":"Equipment step-up"}}],
+        "evidence":"D:{}"}}"#,
+            text(&evidence, "oid")
+        ),
+    );
+    let recorded = run_group(&["entity", "acquisition-allocation", &allocation]);
+    assert_eq!(recorded.get("already_recorded"), Some(&Json::Bool(false)));
+    let listed = run_group(&["entity", "acquisition-allocations"]);
+    assert_eq!(arr(&listed, "allocations").len(), 1);
 
     // fa-doa9: a regulatory schedule needs the chart it maps by code.
     let bank = dir.join("bank");
@@ -5034,9 +5293,12 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
         {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
         {"code":"1100","name":"Receivables","type":"Asset","unit":"USD"},
         {"code":"1400","name":"Inventory","type":"Asset","unit":"any"},
+        {"code":"1410","name":"Scrap","type":"Asset","unit":"any"},
+        {"code":"1498","name":"Scrap quantity offset","type":"Equity","unit":"KG"},
         {"code":"1499","name":"Quantity offset","type":"Equity","unit":"SHARE"},
         {"code":"1500","name":"Equipment","type":"Asset","unit":"USD"},
         {"code":"1590","name":"Accumulated cost","type":"Asset","normal_balance":"credit","unit":"USD"},
+        {"code":"2300","name":"Deferred revenue","type":"Liability","unit":"USD"},
         {"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},
         {"code":"5100","name":"Cost of goods sold","type":"Expense","unit":"USD"},
         {"code":"6100","name":"Depreciation","type":"Expense","unit":"USD"}
@@ -5047,24 +5309,51 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
     run_assets(&["period", "open", "FY2026-P01"]);
     run_assets(&["period", "open", "FY2026-P02"]);
     let assets_evidence = format!("D:{}", source_doc(&dir, &assets_book));
-    run_assets(&["chart", "lot-policy", "show", "--account", "1400"]);
-    let lot_policy = [
-        "chart",
-        "lot-policy",
-        "set",
+    let funding = write(
+        &dir,
+        "events-prepay.json",
+        r#"{"effective_date":"2026-01-05","idempotency_key":"events-prepay","legs":[
+        {"side":"debit","account":"1000","amount":"1.00 USD"},
+        {"side":"credit","account":"2300","amount":"1.00 USD"}
+    ]}"#,
+    );
+    let prepaid = run_assets(&["post", "--intent", &funding, "--evidence", &assets_evidence]);
+    let forecast = doc(&run_assets(&[
+        "schedule",
+        "recognize",
         "--account",
-        "1400",
-        "--law",
-        "FIFO",
-        "--regime",
-        "US-GAAP",
-        "--date",
-        "2026-01-01",
-        "--key",
-        "events-lot-policy",
-    ];
-    run_assets(&[&lot_policy[..], &["--review-only"][..]].concat());
-    run_assets(&lot_policy);
+        "2300",
+        "--source",
+        field(&prepaid, "vid").unwrap(),
+        "--leg",
+        "1",
+        "--start",
+        "2026-01-31",
+        "--end",
+        "2026-02-02",
+    ]));
+    assert_eq!(arr(&forecast, "periods").len(), 2);
+    run_assets(&["chart", "lot-policy", "show", "--account", "1400"]);
+    let lot_policy = |account: &'static str, key: &'static str| {
+        [
+            "chart",
+            "lot-policy",
+            "set",
+            "--account",
+            account,
+            "--law",
+            "FIFO",
+            "--regime",
+            "US-GAAP",
+            "--date",
+            "2026-01-01",
+            "--key",
+            key,
+        ]
+    };
+    let shares = lot_policy("1400", "events-lot-policy");
+    run_assets(&[&shares[..], &["--review-only"][..]].concat());
+    run_assets(&shares);
     let lots = write(
         &dir,
         "events-lots.json",
@@ -5076,6 +5365,44 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
     ]}"#,
     );
     run_assets(&["post", "--intent", &lots, "--evidence", &assets_evidence]);
+    run_assets(&lot_policy("1410", "events-scrap-policy"));
+    let scrap = write(
+        &dir,
+        "events-scrap.json",
+        r#"{"effective_date":"2026-01-05","idempotency_key":"events-scrap","legs":[
+        {"side":"debit","account":"1410","amount":"10.000000 KG"},
+        {"side":"credit","account":"1498","amount":"10.000000 KG"},
+        {"side":"debit","account":"1410","amount":"100.00 USD"},
+        {"side":"credit","account":"1000","amount":"100.00 USD"}
+    ]}"#,
+    );
+    let posted = run_assets(&["post", "--intent", &scrap, "--evidence", &assets_evidence]);
+    let quote = write(
+        &dir,
+        "events-quote.json",
+        &format!(
+            r#"{{"account":"1410","acquisition":"{}","quantity_ordinal":0,"quantity_unit":"KG","currency":"USD",
+        "rate_num":"267","rate_den":"20","as_of":"2026-01-31","retrieved_at_ns":1,"source":"January settlement"}}"#,
+            field(&posted, "vid").unwrap()
+        ),
+    );
+    let rate = doc(&run_assets(&[
+        "fx",
+        "commodity",
+        "rate",
+        "add",
+        "--from-json",
+        &quote,
+    ]));
+    let oid = format!("D:{}", text(&rate, "oid"));
+    let mark = doc(&run_assets(&[
+        "fx",
+        "commodity",
+        "remeasure",
+        "--rate",
+        &oid,
+    ]));
+    assert_eq!(text(&mark, "market_value"), "133.50 USD");
     let scenario_customer = write(
         &dir,
         "scenario-invoice-customer.json",
@@ -5175,6 +5502,20 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
     run_assets(&[&schedule[..], &["--review-only"][..]].concat());
     run_assets(&schedule);
     run_assets(&["schedule", "asset", "list"]);
+    let capacity = write(
+        &dir,
+        "events-consumption.json",
+        r#"{"remaining_capacity":"12 YD3","periods":[{"period":"FY2026-P01","consumed":"12 YD3"}]}"#,
+    );
+    let usage = doc(&run_assets(&[
+        "schedule",
+        "asset",
+        "consumption",
+        "events-press",
+        "--from-json",
+        &capacity,
+    ]));
+    assert_eq!(text(&usage, "remaining_depreciable"), "0.00 USD");
     let charge = |period: &'static str, key: &'static str| {
         [
             "depreciate",

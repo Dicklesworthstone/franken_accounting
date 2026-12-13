@@ -1671,7 +1671,7 @@ fn post_review_and_explain_refuse_without_leaking_head_or_access_event() {
 
     // Period-scoped reader (only FY2026-P03) and pinned reader.
     let march_token = "batch5-march.token";
-    f.ok(&[
+    let march = f.ok(&[
         "capability",
         "issue",
         "--holder",
@@ -1710,7 +1710,31 @@ fn post_review_and_explain_refuse_without_leaking_head_or_access_event() {
         "issue_capability",
     ]);
 
+    // This complete March entry is visible. A pin cannot authorize an entry
+    // lookup at HEAD, even for the very same entry (see the matrix below).
+    let owner = f.ok(&["entry", "show", &entry_vid]);
+    let previous = f.head();
+    let shown = f.ok(&["--token", march_token, "entry", "show", &entry_vid]);
+    assert_eq!(data(&shown), data(&owner));
+    assert_eq!(data(&shown).get("found"), Some(&Json::Bool(true)));
+    assert_eq!(
+        text(data(&shown), "entry_digest"),
+        text(data(&posted), "entry_digest")
+    );
     let before = f.head();
+    assert_eq!(before, previous + 1);
+    assert_eq!(number(shown.get("coordinate").unwrap(), "known_at"), before);
+    let log = f.log(&[]);
+    let events = log.get("events").and_then(Json::as_arr).unwrap();
+    assert_eq!(events.len(), 1);
+    let receipt = &events[0];
+    assert_eq!(text(receipt, "command"), "entry show");
+    assert_eq!(
+        text(receipt, "capability"),
+        text(data(&march), "commitment")
+    );
+    assert_eq!(number(receipt, "observed_at"), previous);
+    assert_eq!(number(receipt, "recorded_at"), before);
     let zero_digest = "00".repeat(32);
     for (label, expected_exit, expected_needle, args) in [
         (
@@ -1988,10 +2012,10 @@ fn post_review_and_explain_refuse_without_leaking_head_or_access_event() {
             ],
         ),
         (
-            "entry show period-scoped refuses pre-stamp",
+            "entry show at HEAD with pinned token refuses pre-stamp",
             7,
-            "`periods`",
-            vec!["--token", march_token, "entry", "show", entry_vid.as_str()],
+            "`known_at`",
+            vec!["--token", pinned_token, "entry", "show", entry_vid.as_str()],
         ),
         (
             "trace --render period-scoped refuses pre-stamp",
@@ -2077,6 +2101,7 @@ fn post_review_and_explain_refuse_without_leaking_head_or_access_event() {
             "{label} must not log AccessEvent on refusal"
         );
     }
+    assert_eq!(f.log(&[]), log);
 }
 
 /// Batch 5 fresh-eyes regressions: explicit `head + 1` on `access log --since`,

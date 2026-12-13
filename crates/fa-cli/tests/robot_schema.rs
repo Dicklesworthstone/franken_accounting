@@ -67,3 +67,141 @@ fn the_fixture_is_one_appendix_d_robot_line() {
     assert_eq!(reg.check_line(line), Ok("robot_schema"));
     assert!(line.contains(r#""book":null"#) && line.contains(r#""v":1"#));
 }
+
+mod robot_schema_contract {
+    use super::{Command, FIXTURE};
+    use fa_cli::json::{self, Json};
+    use fa_cli::verbs::{Schema, registry};
+
+    fn rows<'a>(line: &'a Json, key: &str) -> &'a [Json] {
+        line.get("data")
+            .and_then(|data| data.get(key))
+            .and_then(Json::as_arr)
+            .expect("schema inventory")
+    }
+
+    // The envelope permits arrays of schema descriptions. Check their contents
+    // independently, including order, field types, optionality and all emitters.
+    fn check(rows: &[Json], schemas: &[Schema], events: bool) -> Result<(), String> {
+        let reg = registry().expect("verbs.toml");
+        for (i, schema) in schemas.iter().enumerate() {
+            let name = &schema.name;
+            let row = rows.get(i).ok_or_else(|| format!("missing {name}"))?;
+            if row.get("name").and_then(Json::as_str) != Some(name.as_str()) {
+                return Err(format!("expected {name} at {i}"));
+            }
+            let fields = row.get("fields").and_then(Json::as_arr).unwrap_or_default();
+            if fields.len() != schema.fields.len() {
+                return Err(format!("{name} field count"));
+            }
+            for (field, expected) in fields.iter().zip(&schema.fields) {
+                if field.get("name").and_then(Json::as_str) != Some(expected.name.as_str())
+                    || field.get("type").and_then(Json::as_str) != Some(expected.type_text.as_str())
+                {
+                    return Err(format!("{name}.{}", expected.name));
+                }
+            }
+            if events {
+                let verbs = reg.emitters(name).into_iter().map(|v| Json::Str(v.into()));
+                if row.get("verbs") != Some(&Json::Arr(verbs.collect()))
+                    || row.get("book") != Some(&Json::Bool(schema.book))
+                {
+                    return Err(format!("{name} emitters or scope"));
+                }
+            }
+        }
+        if rows.len() != schemas.len() {
+            return Err("unexpected schema row".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn close_and_acquisition_outputs_match_the_discovered_schema() {
+        let reg = registry().expect("verbs.toml");
+        let pin = json::parse(FIXTURE).unwrap();
+        check(rows(&pin, "events"), &reg.events, true).unwrap();
+        check(rows(&pin, "shapes"), &reg.shapes, false).unwrap();
+        // Compare per-event discovery with the complete contract. The closing
+        // and acquisition integration suites check the populated event streams.
+        for (verb, event) in [
+            ("entity", "acquisition_allocation_recorded"),
+            ("entity", "acquisition_allocations"),
+            ("close", "completed_close_statements"),
+            ("close", "statement"),
+            ("close", "custom_statement"),
+            ("close", "functional_custom_statement"),
+        ] {
+            assert!(reg.emitters(event).contains(&verb), "{verb} -> {event}");
+            let out = Command::new(env!("CARGO_BIN_EXE_fa"))
+                .args(["robot-docs", "schema", event, "--json"])
+                .env_remove("FA_BOOK")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{event}: {out:?}");
+            let line = String::from_utf8(out.stdout).unwrap();
+            assert_eq!(reg.check_line(line.trim_end()), Ok("robot_schema"));
+            let found = json::parse(&line).unwrap();
+            let expected = reg.event(event).unwrap();
+            check(rows(&found, "events"), std::slice::from_ref(expected), true).unwrap();
+            let nested: Vec<_> = reg.closure(&[expected]).into_iter().cloned().collect();
+            check(rows(&found, "shapes"), &nested, false).unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_missing_nested_shape_or_emitting_verb() {
+        let reg = registry().expect("verbs.toml");
+        let pin = json::parse(FIXTURE).unwrap();
+        for (kind, name, from, to, diagnostic) in [
+            ("events", "statement", r#""close","#, "", "emitters"),
+            (
+                "events",
+                "acquisition_allocations",
+                r#"["entity"]"#,
+                r#"["entity","close"]"#,
+                "emitters",
+            ),
+            (
+                "shapes",
+                "completed_close_statement",
+                r#""hex?""#,
+                r#""hex""#,
+                "transmittal_document",
+            ),
+            (
+                "events",
+                "acquisition_allocations",
+                r#"{"name":"known_at","type":"seq"},"#,
+                "",
+                "field count",
+            ),
+        ] {
+            let mut altered = rows(&pin, kind).to_vec();
+            let row = altered
+                .iter_mut()
+                .find(|r| r.get("name").and_then(Json::as_str) == Some(name))
+                .unwrap();
+            let original = row.render();
+            assert_eq!(original.matches(from).count(), 1, "{name}");
+            *row = json::parse(&original.replacen(from, to, 1)).unwrap();
+            let events = kind == "events";
+            let schemas = if events { &reg.events } else { &reg.shapes };
+            let error = check(&altered, schemas, events).unwrap_err();
+            assert!(
+                error.contains(name) && error.contains(diagnostic),
+                "{error}"
+            );
+        }
+        for (kind, name) in [
+            ("events", "completed_close_statements"),
+            ("shapes", "acquisition_allocation_summary"),
+        ] {
+            let mut altered = rows(&pin, kind).to_vec();
+            altered.retain(|r| r.get("name").and_then(Json::as_str) != Some(name));
+            let events = kind == "events";
+            let schemas = if events { &reg.events } else { &reg.shapes };
+            assert!(check(&altered, schemas, events).unwrap_err().contains(name));
+        }
+    }
+}

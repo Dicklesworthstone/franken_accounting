@@ -100,9 +100,9 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
     if let Some(seq) = known_at {
         ctx.out.at_prefix(&book, seq);
     }
-    // Both native reads and certificates may need saved commit history on a
-    // reopened book. A functional report prepares its valuation sources below.
-    if !functional {
+    // Sequence certification prepares its own sources under Read and Produce.
+    // Native reads and instant certificates still need their resolved prefix.
+    if !functional && (!certify || requested_utc_ns.is_some()) {
         book.prepare_report_history(who, &capability, known_at)??;
     }
     let (group, functional_unit, certificate) = if certify {
@@ -126,7 +126,9 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
                 .admit_report(&selection, known_at)??;
             match requested_utc_ns {
                 Some(instant) => book.certify_report_at_instant(selection, instant)??,
-                None => book.certify_report(selection, known_at)??,
+                None => {
+                    book.certify_report_with_history(who, &capability, selection, known_at)??
+                }
             }
         };
         ctx.out

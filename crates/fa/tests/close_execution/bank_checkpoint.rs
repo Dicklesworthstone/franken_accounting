@@ -30,6 +30,7 @@ fn empty_statement(f: &mut Fixture, end: &str) -> Oid {
                 )
                 .into_bytes(),
                 previous_manifest: None,
+                expected_manifest: None,
             },
         )
         .unwrap()

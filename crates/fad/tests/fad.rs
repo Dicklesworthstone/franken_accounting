@@ -703,6 +703,67 @@ fn every_registered_verb_and_subcommand_is_served_by_both_hosts() {
 }
 
 #[test]
+fn bank_layout_follows_the_daemon_files_root_even_with_forwarded_statement_bytes() {
+    use fa_cli::cli::{Files, Stdin};
+    let dir = tmp("bank-layout");
+    let (book, _) = book(&dir);
+    let b = book.to_str().unwrap();
+    let layout = r#"{"version":1,"name":"rent","headers":["Date","Description","Amount"],"delimiter":";","decimal_separator":",","date_format":"DD/MM/YYYY","booking_date":"Date","reference":"Description","amount":{"column":"Amount","positive":"credit"},"statement":{"instrument_id":"CASH","sequence_number":1,"currency":"USD","statement_date":"2026-03-31","opening_balance":"10,00","closing_balance":"0,00"}}"#;
+    let csv = b"Date;Description;Amount\r\n15/03/2026;RENT;-10,00\r\n";
+    write(&dir, "rent.json", layout);
+    let import = |declaration: &str| {
+        let args = [
+            "bank",
+            "import",
+            "-",
+            "--bank-format",
+            "csv",
+            "--account",
+            "1000",
+            "--layout",
+            declaration,
+            "--via",
+            "fad",
+            "--book",
+            b,
+            "--json",
+        ]
+        .map(str::to_owned);
+        fa_cli::entry::fa_with_env_token(
+            &args,
+            None,
+            Files {
+                cwd: Some(dir.clone()),
+                stdin: Stdin::Forwarded(csv.to_vec()),
+            },
+            true,
+        )
+    };
+    let daemon = start_without_files_root(&book);
+    let (denied, refusal) = import("rent.json");
+    let (admitted, inline) = import(layout);
+    assert_eq!(fad(&["stop", "--book", b, "--json"]).0, 0);
+    assert_eq!(daemon.finish().0, 0);
+    assert_eq!(denied, 2, "{refusal:?}");
+    assert!(refusal.stdout.contains("--layout"));
+    assert!(refusal.stdout.contains("--files-root"));
+    assert!(refusal.stdout.contains("inline JSON"));
+    assert_eq!(admitted, 0, "{inline:?}");
+    assert_eq!(field(&inline.stdout, "already_recorded"), Some("false"));
+
+    let daemon = start(&book);
+    let (exit, replay) = import("rent.json");
+    assert_eq!(fad(&["stop", "--book", b, "--json"]).0, 0);
+    assert_eq!(daemon.finish().0, 0);
+    assert_eq!(exit, 0, "{replay:?}");
+    assert_eq!(field(&replay.stdout, "already_recorded"), Some("true"));
+    assert_eq!(
+        field(&replay.stdout, "receipt_hash"),
+        field(&inline.stdout, "receipt_hash")
+    );
+}
+
+#[test]
 fn stdin_and_relative_paths_travel_with_the_request() {
     let dir = tmp("files");
     let (book, oid) = book(&dir);
@@ -1661,6 +1722,106 @@ fn token_session_verifies_ads_from_the_daemon_files_root() {
     assert!(out.contains("incomplete/Chart_of_Accounts.txt"), "{out}");
 }
 
+#[test]
+fn issued_examiner_checks_the_requested_part370_package_over_fad() {
+    let dir = tmp("part370-session");
+    let (book, _) = book(&dir);
+    let b = book.display().to_string();
+    let token = dir.join("examiner.token").display().to_string();
+    ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "examiner",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--op",
+        "verify",
+        "--out",
+        &token,
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--grant",
+        "verify",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let package = dir.join("commercial").display().to_string();
+    let receipt = ok(&[
+        "export",
+        "part370",
+        "--as-of",
+        "2026-03-31",
+        "--out",
+        &package,
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let seq = field(&receipt, "known_at").expect("export sequence");
+    let digest = field(&receipt, "certificate_digest").expect("package digest");
+    let verify = |package: &str, count: &str| {
+        fa(&[
+            "--via",
+            "fad",
+            "--token",
+            &token,
+            "--book",
+            &b,
+            "verify",
+            "export",
+            "part370",
+            package,
+            "--expect-as-of",
+            "2026-03-31",
+            "--expect-known-at",
+            seq,
+            "--expect-accounts",
+            count,
+            "--expect-package",
+            digest,
+            "--json",
+        ])
+    };
+    // Only the last member is missing. Admission must inspect each name
+    // below the files root before the verifier sees any package bytes.
+    let incomplete = dir.join("incomplete");
+    std::fs::create_dir(&incomplete).unwrap();
+    for name in [
+        "customer.txt",
+        "account.txt",
+        "account_participant.txt",
+        "pending.txt",
+    ] {
+        std::fs::write(incomplete.join(name), "incomplete").unwrap();
+    }
+    let daemon = start(&book);
+    let accepted = verify("commercial", "0");
+    let wrong_population = verify("commercial", "5");
+    let missing = verify("incomplete", "0");
+    let (code, stopped, _) = fad(&["stop", "--book", &b, "--json"]);
+    assert_eq!(code, 0, "{stopped}");
+    assert_eq!(daemon.finish().0, 0);
+    let (code, out, err) = accepted;
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(field(&out, "event"), Some("export_verified"));
+    assert_eq!(field(&out, "principal"), Some("examiner"));
+    assert_eq!(field(&out, "known_at"), Some(seq));
+    let (code, out, _) = wrong_population;
+    assert_eq!(code, 8, "{out}");
+    assert_eq!(field(&out, "principal"), Some("examiner"));
+    assert_eq!(field(&out, "expectation"), Some("--expect-accounts"));
+    let (code, out, _) = missing;
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("incomplete/Part370_Certificate.toml"), "{out}");
+    assert!(out.contains("Part 370 package file"), "{out}");
+}
+
 /// fa-r3q: `fa --token <file>` sessions through a running fad. Two holders
 /// with their own issued Agent tokens work through one daemon; each request
 /// is bound to its token's principal and journaled capability (the envelope
@@ -1759,6 +1920,15 @@ fn token_sessions_through_fad_bind_each_request_to_its_holder() {
             "--json",
         ]);
         assert_eq!(field(&planned, "event"), Some("draft_planned"), "{planned}");
+        let preview = ok(&[
+            "--token", token, "draft", "plan", &draft, "--book", &b, "--json",
+        ]);
+        assert_eq!(field(&preview, "event"), Some("draft_preview"), "{preview}");
+        assert!(preview.contains("\"member_count\":1"), "{preview}");
+        assert!(
+            preview.contains("\"posture\":\"issued-token\""),
+            "{preview}"
+        );
         // An Agent token never posts to trunk, through fad or not.
         let (code, out, _) = fa(&[
             "--token",
@@ -2322,18 +2492,10 @@ fn socket_mcp_refuses_stdio_only_flags_naming_the_route() {
     assert_eq!(child.wait().expect("wait for fad").code(), Some(0));
 }
 
-/// fa-2iu5: after an authorized `fad stop`, fad ends the fa-mcp child it
-/// hosts. That kill is the stop working, not a hosted-session failure, so
-/// fad exits 0 and reports `fad_stopped` (on stderr: stdout is the MCP
-/// transport). A stand-in child that only waits makes the kill certain.
+/// A scoped Agent plans through hosted MCP. A separate reviewer publishes
+/// through the daemon socket while the book stays under one writer lease.
 #[test]
 fn hosted_mcp_keeps_scoped_draft_proposals_off_trunk_until_socket_promotion() {
-    use std::io::Write;
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
-    use fa_cli::json::{Json, obj, parse, s};
-
     let dir = tmp("hosted-draft");
     let (book, evidence) = book(&dir);
     let b = book.to_str().expect("book path");
@@ -2387,6 +2549,23 @@ fn hosted_mcp_keeps_scoped_draft_proposals_off_trunk_until_socket_promotion() {
         }
         ok(&args);
     }
+    with_hosted_mcp(b, "fa.draft", agent, |tool| {
+        check_scoped_draft(tool, b, name, &evidence, reviewer);
+    });
+}
+
+type HostedTool<'a> = dyn FnMut(&str, fa_cli::json::Json) -> fa_cli::json::Json + 'a;
+
+fn with_hosted_mcp<T>(
+    b: &str,
+    cluster: &str,
+    token: &str,
+    exercise: impl FnOnce(&mut HostedTool<'_>) -> T,
+) -> T {
+    use fa_cli::json::{Json, obj, parse, s};
+    use std::io::Write;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
     let mut daemon = Command::new(env!("CARGO_BIN_EXE_fad"))
         .args([
             "serve",
@@ -2395,9 +2574,9 @@ fn hosted_mcp_keeps_scoped_draft_proposals_off_trunk_until_socket_promotion() {
             "--mcp",
             "stdio",
             "--cluster",
-            "fa.draft",
+            cluster,
             "--token",
-            agent,
+            token,
             "--json",
         ])
         .env_remove("FA_BOOK")
@@ -2457,26 +2636,43 @@ fn hosted_mcp_keeps_scoped_draft_proposals_off_trunk_until_socket_promotion() {
         discovery.get("supportedVersions"),
         Some(&Json::Arr(vec![s("2026-07-28")]))
     );
-    let mut tool = |name, arguments| {
+    let mut tool = |name: &str, arguments| {
         request(
             "tools/call",
             vec![("name", s(name)), ("arguments", arguments)],
         )
     };
+    let result = exercise(&mut tool);
+    drop(stdin);
+    assert!(daemon.wait().expect("wait for hosted fad").success());
+    reader.join().expect("MCP stdout reader");
+    result
+}
+
+fn read_content(response: &fa_cli::json::Json) -> fa_cli::json::Json {
+    use fa_cli::json::{Json, parse};
+    let contents = response
+        .get("content")
+        .and_then(Json::as_arr)
+        .expect("tool content");
+    parse(
+        contents[0]
+            .get("text")
+            .and_then(Json::as_str)
+            .expect("content text"),
+    )
+    .unwrap()
+}
+
+fn check_scoped_draft(
+    tool: &mut HostedTool<'_>,
+    b: &str,
+    name: &str,
+    evidence: &str,
+    reviewer: &str,
+) {
+    use fa_cli::json::{Json, obj, parse, s};
     let manage = |action, name| obj(vec![("action", s(action)), ("name", s(name))]);
-    let read_content = |response: &Json| {
-        let contents = response
-            .get("content")
-            .and_then(Json::as_arr)
-            .expect("tool content");
-        parse(
-            contents[0]
-                .get("text")
-                .and_then(Json::as_str)
-                .expect("content text"),
-        )
-        .unwrap()
-    };
     let refuse = |response: Json, caveat: &str| {
         assert_eq!(
             response.get("isError"),
@@ -2514,7 +2710,7 @@ fn hosted_mcp_keeps_scoped_draft_proposals_off_trunk_until_socket_promotion() {
         };
         obj(vec![
             ("draft", s(name)),
-            ("evidence", Json::Arr(vec![s(&evidence)])),
+            ("evidence", Json::Arr(vec![s(evidence)])),
             (
                 "intent",
                 obj(vec![
@@ -2592,11 +2788,252 @@ fn hosted_mcp_keeps_scoped_draft_proposals_off_trunk_until_socket_promotion() {
     let after = rent_total();
     assert_eq!(before.as_str(), Some("10.00 USD"));
     assert_eq!(after.as_str(), Some("135.00 USD"));
-    drop(stdin);
-    assert!(daemon.wait().expect("wait for hosted fad").success());
-    reader.join().expect("MCP stdout reader");
 }
 
+#[test]
+fn hosted_bank_preview_preserves_trunk_and_pins_the_twenty_line_statement() {
+    use fa_cli::json::{Json, obj, parse, s};
+    let dir = tmp("bank-preview");
+    let (book, evidence) = book(&dir);
+    let b = book.to_str().unwrap();
+    let bank = write(
+        &dir,
+        "party.json",
+        r#"{"code":"BANK","kind":"Bank","name":"Bank"}"#,
+    );
+    ok(&["party", "add", &bank, "--book", b, "--json"]);
+    let instrument = write(
+        &dir,
+        "instrument.json",
+        r#"{"code":"OPERATING","name":"Cash","kind":"BankAccount","unit":"USD","held_at":"BANK","mirrors":"1000"}"#,
+    );
+    ok(&["instrument", "add", &instrument, "--book", b, "--json"]);
+    let token = dir.join("review.token");
+    let token = token.to_str().unwrap();
+    ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "bank-agent",
+        "--profile",
+        "agent",
+        "--op",
+        "read",
+        "--op",
+        "reconcile",
+        "--out",
+        token,
+        "--as",
+        "steward",
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--grant",
+        "reconcile",
+        "--book",
+        b,
+        "--json",
+    ]);
+    // The fixture's March 15 rent already used 10 USD. The statement
+    // starts after that payment and includes two further planned payments.
+    let mut csv = String::from(
+        "sequence_number,instrument_id,currency,statement_date,opening_balance,closing_balance,booking_date,value_date,side,amount,counterparty,reference\n",
+    );
+    for i in 1..=20 {
+        csv.push_str(&format!(
+            "1,EXT-1,USD,2026-03-31,-10.00,-30.00,2026-03-19,2026-03-19,DBIT,1.00,Owner,RENT-{i}\n"
+        ));
+    }
+    let trial_balance = || {
+        let line = ok(&["tb", "--period", "FY2026-P03", "--book", b, "--json"]);
+        parse(line.trim())
+            .unwrap()
+            .get("data")
+            .unwrap()
+            .get("rows")
+            .unwrap()
+            .clone()
+    };
+    let preview = |basis: Option<&Json>| {
+        with_hosted_mcp(b, "fa.bank", token, |tool| {
+            let mut args = vec![
+                ("text", s(&csv)),
+                ("bank_format", s("csv")),
+                ("instrument", s("OPERATING")),
+                ("draft", s("march")),
+                ("date_window", Json::Int(0)),
+            ];
+            if let Some(original) = basis {
+                args.push(("as_known_at", s(original.get("known_at").unwrap().render())));
+                args.push((
+                    "expect_manifest",
+                    original.get("manifest_oid").unwrap().clone(),
+                ));
+            }
+            let response = tool("fa_bank_match", obj(args));
+            assert_ne!(
+                response.get("isError"),
+                Some(&Json::Bool(true)),
+                "{response:?}"
+            );
+            let review = read_content(&response);
+            assert_eq!(review.get("continuity"), Some(&s("unretained_preview")));
+            assert_eq!(
+                review.get("trunk_closing_difference"),
+                Some(&s("-2.00 USD"))
+            );
+            review
+        })
+    };
+    let mut opening = None;
+    let mut expected = Vec::new();
+    for i in 1..=20 {
+        let intent = write(
+            &dir,
+            &format!("rent-{i}.json"),
+            &format!(
+                r#"{{"class":"Original","effective_date":"2026-03-19","idempotency_key":"rent-{i}","legs":[{{"side":"debit","account":"6000","amount":"1.00 USD"}},{{"side":"credit","account":"1000","amount":"1.00 USD","memo":"RENT-{i}"}}]}}"#
+            ),
+        );
+        let mut args = vec![
+            "post",
+            "--intent",
+            &intent,
+            "--evidence",
+            &evidence,
+            "--book",
+            b,
+            "--json",
+        ];
+        if i == 19 {
+            ok(&[
+                "draft", "new", "march", "--as", "preparer", "--book", b, "--json",
+            ]);
+            let before = trial_balance();
+            let review = preview(None);
+            assert_eq!(trial_balance(), before);
+            assert_eq!(review.get("known_at"), review.get("rehearsal_known_at"));
+            assert_eq!(review.get("draft_entries"), Some(&Json::Arr(Vec::new())));
+            assert_eq!(review.get("closing_difference"), Some(&s("-2.00 USD")));
+            assert_eq!(review.get("proposed_count"), Some(&Json::Int(18)));
+            assert_eq!(review.get("unmatched_count"), Some(&Json::Int(2)));
+            assert_eq!(
+                review.get("unchanged_exact_lines"),
+                Some(&Json::Arr((1..=18).map(Json::Int).collect()))
+            );
+            assert_eq!(
+                review.get("added_exact_lines"),
+                Some(&Json::Arr(Vec::new()))
+            );
+            assert_eq!(review.get("lost_exact_lines"), Some(&Json::Arr(Vec::new())));
+            let lines = review.get("proposals").and_then(Json::as_arr).unwrap();
+            assert_eq!(lines.len(), 20);
+            for (index, line) in lines.iter().enumerate() {
+                assert_eq!(line.get("confirmation_command"), Some(&Json::Null));
+                if index < 18 {
+                    assert_eq!(
+                        line.get("entry_ref").unwrap().get("vid"),
+                        Some(&expected[index])
+                    );
+                } else {
+                    assert_eq!(line.get("status"), Some(&s("unmatched")));
+                    assert_eq!(line.get("entry_ref"), Some(&Json::Null));
+                }
+            }
+            opening = Some(review);
+        }
+        if i >= 19 {
+            args.extend(["--draft", "march", "--as", "preparer"]);
+        }
+        let posted = parse(ok(&args).trim()).unwrap();
+        expected.push(
+            posted
+                .get("data")
+                .unwrap()
+                .get(if i >= 19 { "entry" } else { "vid" })
+                .unwrap()
+                .clone(),
+        );
+    }
+    let opening = opening.unwrap();
+    let before = trial_balance();
+    let manifest = {
+        let review = preview(None);
+        assert_eq!(preview(Some(&opening)), opening);
+        assert_eq!(preview(Some(&review)), review);
+        assert_eq!(opening.get("manifest_oid"), review.get("manifest_oid"));
+        assert_ne!(opening.get("source_digest"), review.get("source_digest"));
+        assert_ne!(
+            opening.get("proposals").unwrap().as_arr().unwrap()[0].get("proposal_digest"),
+            review.get("proposals").unwrap().as_arr().unwrap()[0].get("proposal_digest")
+        );
+        assert_eq!(review.get("closing_difference"), Some(&s("0.00 USD")));
+        assert_eq!(review.get("proposed_count"), Some(&Json::Int(20)));
+        assert_eq!(
+            review.get("unchanged_exact_lines"),
+            opening.get("unchanged_exact_lines")
+        );
+        assert_eq!(
+            review.get("added_exact_lines"),
+            Some(&Json::Arr(vec![Json::Int(19), Json::Int(20)]))
+        );
+        assert_eq!(review.get("lost_exact_lines"), Some(&Json::Arr(Vec::new())));
+        let lines = review.get("proposals").and_then(Json::as_arr).unwrap();
+        assert_eq!(lines.len(), expected.len());
+        for (line, vid) in lines.iter().zip(&expected) {
+            assert_eq!(line.get("entry_ref").unwrap().get("vid"), Some(vid));
+            assert_eq!(line.get("confirmation_command"), Some(&Json::Null));
+            assert_eq!(line.get("ambiguous"), Some(&Json::Bool(false)));
+        }
+        review
+            .get("manifest_oid")
+            .and_then(Json::as_str)
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(trial_balance(), before);
+    let file = write(&dir, "march.csv", &csv);
+    let import = [
+        "bank",
+        "import",
+        &file,
+        "--bank-format",
+        "csv",
+        "--instrument",
+        "OPERATING",
+        "--expect-manifest",
+        &manifest,
+        "--book",
+        b,
+        "--json",
+    ];
+    let first = ok(&import);
+    assert_eq!(field(&first, "already_recorded"), Some("false"));
+    let retry = ok(&import);
+    assert_eq!(field(&retry, "already_recorded"), Some("true"));
+    assert_eq!(field(&first, "receipt_hash"), field(&retry, "receipt_hash"));
+    let native = ok(&[
+        "bank",
+        "match",
+        "--import",
+        &manifest,
+        "--grant",
+        "privileged",
+        "--date-window",
+        "0",
+        "--book",
+        b,
+        "--json",
+    ]);
+    assert_eq!(field(&native, "proposed_count"), Some("18"));
+    assert_eq!(field(&native, "unmatched_count"), Some("2"));
+    assert_eq!(trial_balance(), before);
+}
+
+/// fa-2iu5: after an authorized `fad stop`, fad ends the fa-mcp child it
+/// hosts. The expected shutdown leaves fad with exit 0 and `fad_stopped`
+/// on stderr. Stdout is the MCP transport.
 #[test]
 fn stopping_an_mcp_hosted_daemon_exits_cleanly() {
     use std::os::unix::fs::PermissionsExt;

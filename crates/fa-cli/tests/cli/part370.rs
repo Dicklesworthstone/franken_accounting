@@ -5,7 +5,7 @@
 
 use super::*;
 
-fn ok(book: &Path, step: &str, args: &[&str]) -> String {
+pub(super) fn ok(book: &Path, step: &str, args: &[&str]) -> String {
     let (code, out, err) = fa(Some(book), args);
     eprintln!(
         "{step}: argv={args:?} exit={code} event={:?} refusal={:?}",
@@ -104,7 +104,7 @@ const DEPOSITS: [Deposit; 5] = [
 /// deposits of three customers (two individuals, one entity), a joint
 /// account, a revocable trust naming two beneficiaries, accrued interest on
 /// three, and a receivership hold on the business account.
-fn bank() -> std::io::Result<(PathBuf, PathBuf, String)> {
+pub(super) fn bank() -> std::io::Result<(PathBuf, PathBuf, String)> {
     let dir = tmp("part370-bank")?;
     let book = dir.join("book");
     ok(
@@ -460,7 +460,14 @@ fn part370_package_verifies_at_its_own_coordinate_and_refuses_an_edit() -> std::
     // Each edit is a verification failure (exit 8) naming what moved.
     let mut flipped = digest.clone();
     flipped.replace_range(0..1, if digest.starts_with('0') { "1" } else { "0" });
-    let edits: [(&str, &str, String, String, &str); 5] = [
+    let edits: [(&str, &str, String, String, &str); 6] = [
+        (
+            "owner substitution at the same total",
+            "account_participant.txt",
+            "DEP-1001|CUST-001|SGL|OWN|10000|0|180500.00".into(),
+            "DEP-1001|CUST-002|SGL|OWN|10000|0|180500.00".into(),
+            "account_participant.txt differs",
+        ),
         (
             "balance",
             "account.txt",
@@ -538,6 +545,109 @@ fn part370_package_verifies_at_its_own_coordinate_and_refuses_an_edit() -> std::
     );
     assert_eq!(code, 2, "{out}");
     assert!(out.contains("account.txt"), "{out}");
+    Ok(())
+}
+
+#[test]
+fn recipient_expectations_are_exact_even_for_an_empty_book() -> std::io::Result<()> {
+    let dir = tmp("part370-commercial")?;
+    let book = dir.join("book");
+    ok(
+        &book,
+        "commercial book",
+        &["book", "create", "--name", "Workshop", "--json"],
+    );
+    let package = dir.join("p370").display().to_string();
+    let receipt = doc(&ok(
+        &book,
+        "zero deposits",
+        &[
+            "export",
+            "part370",
+            "--as-of",
+            "2026-04-10",
+            "--out",
+            &package,
+            "--json",
+        ],
+    ));
+    for key in ["customers", "accounts", "participants", "pending"] {
+        assert_eq!(int(&receipt, key), Some(0), "{key}");
+    }
+    let digest = text(&receipt, "certificate_digest");
+    let journal = text(&receipt, "journal_certificate_digest");
+    assert_ne!(digest, journal);
+    let seq = int(&receipt, "known_at").expect("export receipt");
+    let verify = |flags: &[&str], expected: i32| {
+        let mut args = vec!["verify", "export", "part370", &package, "--json"];
+        args.extend_from_slice(flags);
+        let (code, out, err) = fa(Some(&book), &args);
+        assert_eq!(code, expected, "{flags:?}: {out}\n{err}");
+        if code == 0 {
+            assert_eq!(field(&out, "event"), Some("export_verified"));
+            assert_eq!(text(&doc(&out), "certificate_digest"), journal);
+        } else {
+            assert!(!out.contains("export_verified"), "{out}");
+            assert!(!text(&doc(&out), "fix").is_empty(), "{out}");
+        }
+        doc(&out)
+    };
+    verify(&[], 0);
+    verify(
+        &[
+            "--expect-as-of",
+            "2026-04-10",
+            "--expect-known-at",
+            &seq.to_string(),
+            "--expect-package",
+            &digest.to_ascii_uppercase(),
+            "--expect-accounts=0",
+        ],
+        0,
+    );
+    for (flag, wrong) in [
+        ("--expect-as-of", "2026-04-09"),
+        ("--expect-known-at", (seq + 1).to_string().as_str()),
+        ("--expect-accounts", "5"),
+        ("--expect-package", journal),
+    ] {
+        let failure = verify(&[flag, wrong], 8);
+        assert_eq!(text(failure.get("detail").unwrap(), "expectation"), flag);
+        assert!(text(&failure, "message").contains(flag));
+    }
+    for (flag, bad) in [
+        ("--expect-as-of", "2026-02-30"),
+        ("--expect-known-at", "HEAD"),
+        ("--expect-known-at", "0"),
+        ("--expect-accounts", "-1"),
+        ("--expect-accounts", "18446744073709551616"),
+        ("--expect-package", "00"),
+    ] {
+        assert!(text(&verify(&[flag, bad], 2), "message").contains(flag));
+    }
+    for (flag, value) in [
+        ("--expect-as-of", "2026-04-10"),
+        ("--expect-known-at", seq.to_string().as_str()),
+        ("--expect-accounts", "0"),
+        ("--expect-package", digest),
+    ] {
+        let duplicate = verify(&[flag, value, flag, value], 2);
+        assert!(text(&duplicate, "message").contains("only once"));
+    }
+    for target in [
+        &["book"][..],
+        &["registers", "--functional", "--period", "FY2026-P04"],
+        &["export", "saft", "absent.xml"],
+    ] {
+        let mut args = vec!["verify", "--expect-accounts", "0", "--json"];
+        args.extend_from_slice(target);
+        let (code, out, _) = fa(Some(&book), &args);
+        assert_eq!(code, 2, "{target:?}: {out}");
+        assert!(
+            out.contains("applies only to verify export part370"),
+            "{out}"
+        );
+    }
     Ok(())
 }
 

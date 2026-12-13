@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fa::bank::{
     BankCashAmounts, BankConfirmationRequest, BankDecisionRef, BankFormat, BankImportManifest,
-    BankImportRequest, BankMatchRecorded, BankMatchRequest, BankReconciliationProgress,
-    BankReconciliationRecorded, BankReconciliationRequest, BankReconciliationState,
-    BankStatusRequest, BankUnmatchRecorded, BankUnmatchRequest,
+    BankImportRequest, BankMatchRecorded, BankMatchRequest, BankPreviewReplay, BankPreviewRequest,
+    BankReconciliationProgress, BankReconciliationRecorded, BankReconciliationRequest,
+    BankReconciliationState, BankStatusRequest, BankUnmatchRecorded, BankUnmatchRequest,
 };
 use fa_model::{Oid, account_vid};
 use fa_money::{Amount, Side};
@@ -23,9 +23,10 @@ use crate::json::{Json, obj, s};
 mod layout;
 mod outstanding;
 
-const IMPORT_EXAMPLE: &str = "fa bank import <statement|-> --bank-format camt053|camt052|bai2|ofx|mt940|csv|plaid-sync --account <cash-account-code> [--layout <JSON-file|inline-JSON>] [--previous-import <manifest_oid> --grant privileged] --json";
-const FETCH_EXAMPLE: &str = "fa bank fetch --connector plaid --connector-account <id> --since YYYY-MM-DD --account <cash-account-code> [--previous-import <manifest_oid> --grant privileged] --json (runs the host's `fwc` connector; the fetched payload is retained as a plaid-sync statement)";
-const MATCH_EXAMPLE: &str = "fa bank match --import <manifest_oid> --grant privileged [--date-window <days>] [--as-known-at HEAD|<seq>|<RFC3339>] --json (embedded-owner CLI with explicit full-source authority)";
+const IMPORT_EXAMPLE: &str = "fa bank import <statement|-> --bank-format camt053|camt052|bai2|ofx|mt940|csv|plaid-sync (--account <cash-account-code> | --instrument <bank-code>) [--layout <JSON-file|inline-JSON>] [--previous-import <manifest_oid> --grant privileged] [--expect-manifest <manifest_oid>] --json";
+const FETCH_EXAMPLE: &str = "fa bank fetch --connector plaid --connector-account <id> --since YYYY-MM-DD (--account <cash-account-code> | --instrument <bank-code>) [--previous-import <manifest_oid> --grant privileged] [--expect-manifest <manifest_oid>] --json (runs the host's `fwc` connector and retains its plaid-sync payload)";
+const MATCH_EXAMPLE: &str = "fa bank match --import <manifest_oid> --grant privileged [--draft <name> [--instrument <bank-code>]] [--date-window <days>] [--as-known-at HEAD|<seq>|<RFC3339>] --json (embedded-owner CLI with explicit full-source authority)";
+const PREVIEW_EXAMPLE: &str = "fa bank match - --bank-format camt053 --draft <name> --instrument <bank-code> [--previous-import <prior_manifest_oid> --grant privileged] [--as-known-at <seq> --expect-manifest <manifest_oid>] --json < statement.xml (supply bytes for review only, without --import)";
 const CONFIRM_EXAMPLE: &str = "fa bank confirm --import <manifest_oid> --line-ordinal <ordinal> --proposal-digest <hex64> --source-known-at <seq> --proposer <hex32> --date-window <days> --grant privileged --json (use the exact confirmation_command printed by bank match)";
 const STATUS_EXAMPLE: &str = "fa bank status --import <manifest_oid> --grant privileged [--as-known-at HEAD|<seq>|<RFC3339>] --json";
 const HISTORY_EXAMPLE: &str = "fa bank history [--account <code>] [--import <manifest_oid>] [--as-known-at HEAD|<seq>] --json";
@@ -40,17 +41,31 @@ pub(crate) fn bank_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some("import") => &[
             "--bank-format",
             "--account",
+            "--instrument",
             "--previous-import",
+            "--expect-manifest",
             "--layout",
         ],
         Some("fetch") => &[
             "--account",
+            "--instrument",
             "--previous-import",
+            "--expect-manifest",
             "--connector",
             "--connector-account",
             "--since",
         ],
-        Some("match") => &["--import", "--date-window", "--as-known-at"],
+        Some("match") => &[
+            "--import",
+            "--previous-import",
+            "--expect-manifest",
+            "--bank-format",
+            "--layout",
+            "--date-window",
+            "--as-known-at",
+            "--draft",
+            "--instrument",
+        ],
         Some("confirm") => &[
             "--import",
             "--line-ordinal",
@@ -72,10 +87,19 @@ pub(crate) fn bank_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             RECONCILE_EXAMPLE,
         ));
     }
+    if args.flag("--draft").is_some() && sub != Some("match") {
+        return Err(usage(
+            "--draft is available only for bank match",
+            "use bank match --draft with a retained --import or supply a statement on stdin for review. Draft intake and confirmation are unavailable.",
+        ));
+    }
     for flag in [
+        "--draft",
+        "--instrument",
         "--bank-format",
         "--account",
         "--previous-import",
+        "--expect-manifest",
         "--layout",
         "--import",
         "--date-window",
@@ -101,6 +125,7 @@ pub(crate) fn bank_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             flag,
             match sub {
                 Some("fetch") => FETCH_EXAMPLE,
+                Some("match") if args.flag("--bank-format").is_some() => PREVIEW_EXAMPLE,
                 Some("match") => MATCH_EXAMPLE,
                 Some("confirm") => CONFIRM_EXAMPLE,
                 Some("status") => STATUS_EXAMPLE,
@@ -184,9 +209,12 @@ fn admit_human_writer(
 }
 
 fn money(mantissa: i128, unit: fa_money::UnitId, book: &fa::Book) -> Result<Json, Fail> {
+    render_amount(mantissa, unit, book).map(s)
+}
+
+fn render_amount(mantissa: i128, unit: fa_money::UnitId, book: &fa::Book) -> Result<String, Fail> {
     Amount::new(unit, mantissa)
         .try_render(&book.context().units)
-        .map(s)
         .map_err(|e| {
             Fail::Book(fa::BookError::Kernel(fa_journal::KernelError::Corrupt(
                 format!("bank result has an unrenderable exact amount: {e}"),
@@ -283,6 +311,27 @@ enum Source<'a> {
     },
 }
 
+fn previous_manifest(args: &Args) -> Result<Option<Oid>, Fail> {
+    args.flag("--previous-import")
+        .map(|value| crate::document::hex32(value, "--previous-import").map(Oid))
+        .transpose()
+}
+
+fn expected_manifest(args: &Args) -> Result<Option<Oid>, Fail> {
+    args.flag("--expect-manifest")
+        .map(|value| {
+            crate::document::hex32(value, "--expect-manifest")
+                .map(Oid)
+                .map_err(|_| {
+                    usage(
+                        "--expect-manifest requires a 64-hex manifest OID",
+                        "copy manifest_oid from the reviewed bank match result",
+                    )
+                })
+        })
+        .transpose()
+}
+
 fn import(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let (path, format) = match args.positional.as_slice() {
         [_, _, path] => {
@@ -372,15 +421,32 @@ fn fetch(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     )
 }
 
-/// Retain one statement under `format` on `--account`, from `source`, and
-/// emit its import receipt: `bank import` and `bank fetch` share it.
+/// The host path check and the parser must agree on whether a layout is data.
+pub(crate) fn inline_layout(input: &str) -> bool {
+    input.trim_start().starts_with('{')
+}
+
+/// Both file and connector intake bind one ledger destination.
 fn statement(
     ctx: &mut Ctx<'_>,
     args: &Args,
     format: BankFormat,
     source: Source<'_>,
 ) -> Result<(), Fail> {
-    let account_code = required(args, "--account", IMPORT_EXAMPLE)?;
+    let example = match &source {
+        Source::File(_) => IMPORT_EXAMPLE,
+        Source::Fwc { .. } => FETCH_EXAMPLE,
+    };
+    let account_code = args.flag("--account");
+    let instrument = args.flag("--instrument");
+    if !matches!((account_code, instrument),
+        (Some(code), None) | (None, Some(code)) if !code.trim().is_empty()
+    ) {
+        return Err(usage(
+            "supply exactly one nonempty --account or --instrument",
+            example,
+        ));
+    }
     let layout_input = one_flag(args, "--layout", IMPORT_EXAMPLE)?;
     if layout_input.is_some() && format != BankFormat::Csv {
         return Err(usage("--layout requires --bank-format csv", IMPORT_EXAMPLE));
@@ -391,24 +457,26 @@ fn statement(
             IMPORT_EXAMPLE,
         ));
     }
-    let previous_manifest = one_flag(args, "--previous-import", IMPORT_EXAMPLE)?
-        .map(|value| crate::document::hex32(value, "--previous-import").map(Oid))
-        .transpose()?;
+    let previous_manifest = previous_manifest(args)?;
+    let expected_manifest = expected_manifest(args)?;
     let capability = ctx.capability(args, &["read", "post", "reconcile"])?;
     admit(&capability, true)?;
-    let max_statement_bytes = fa_registry::evidence_policy::EvidencePolicy::embedded()
-        .map_err(|error| Fail::Internal(format!("the embedded evidence policy: {error}")))?
-        .max_document_bytes;
+    let max_statement_bytes = statement_limit()?;
     let mut csv_layout = None;
     let mut bytes = None;
+    let mut target = None;
     // Current authority precedes response metadata as well as source input,
     // and input/layout validation precedes committing an AccessEvent.
     // The import kernel checks authority again and retains its publication witnesses.
     let mut book = ctx.books.open_admitted(args, |book| {
-        book.preflight_intake(&capability, fa::IntakeAction::BankImport)??;
+        if let Some(code) = instrument {
+            target = Some(book.bank_import_target(&capability, code)??);
+        } else {
+            book.preflight_intake(&capability, fa::IntakeAction::BankImport)??;
+        }
         csv_layout = layout_input
             .map(|input| {
-                if input.trim_start().starts_with('{') {
+                if inline_layout(input) {
                     layout::parse(input)
                 } else {
                     let bytes = crate::intake::read_document_with_limit(
@@ -465,14 +533,23 @@ fn statement(
         Ok(())
     })?;
     let bytes = bytes.expect("statement bytes loaded in open_admitted");
-    let account = account_vid(book.context().book_id, account_code);
+    let (account, account_code) = match &target {
+        Some(target) => (target.account, target.account_code.as_str()),
+        None => {
+            let code = account_code.expect("validated account selector");
+            (account_vid(book.context().book_id, code), code)
+        }
+    };
     let request = BankImportRequest {
         account,
         format,
         bytes,
         previous_manifest,
+        expected_manifest,
     };
-    let recorded = if let Some(layout) = csv_layout {
+    let recorded = if let Some(code) = instrument {
+        book.import_bank_statement_for_instrument(&capability, code, request, csv_layout)
+    } else if let Some(layout) = csv_layout {
         book.import_bank_statement_with_layout(&capability, request, layout)
     } else {
         book.import_bank_statement(&capability, request)
@@ -520,35 +597,131 @@ fn statement(
     Ok(())
 }
 
+fn statement_limit() -> Result<u64, Fail> {
+    fa_registry::evidence_policy::EvidencePolicy::embedded()
+        .map(|policy| policy.max_document_bytes)
+        .map_err(|error| Fail::Internal(format!("the embedded evidence policy: {error}")))
+}
+
 fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    if args.positional.len() != 2 {
+    let draft = args.flag("--draft");
+    let instrument = args.flag("--instrument");
+    let example = if args.flag("--bank-format").is_some() {
+        PREVIEW_EXAMPLE
+    } else {
+        MATCH_EXAMPLE
+    };
+    if instrument.is_some_and(|code| draft.is_none() || code.trim().is_empty()) {
         return Err(usage(
-            "bank match takes its retained manifest via --import",
-            MATCH_EXAMPLE,
+            "--instrument requires --draft and a nonempty BankAccount code",
+            example,
         ));
     }
-    let oid = Oid(crate::document::hex32(
-        required(args, "--import", MATCH_EXAMPLE)?,
-        "--import",
-    )?);
-    let date_window_days =
-        one_flag(args, "--date-window", MATCH_EXAMPLE)?.map_or(Ok(3_u32), |value| {
-            value.parse::<u32>().map_err(|_| {
+    if draft.is_some_and(|name| name.trim().is_empty()) {
+        return Err(usage("bank match requires a nonempty draft name", example));
+    }
+    enum Input<'a> {
+        Retained(Oid),
+        Supplied {
+            draft: &'a str,
+            instrument: &'a str,
+            format: BankFormat,
+        },
+    }
+    let expected = expected_manifest(args)?;
+    let previous_manifest = previous_manifest(args)?;
+    let input = match (args.positional.as_slice(), args.flag("--bank-format")) {
+        ([_, _], None) if expected.is_none() && previous_manifest.is_none() => {
+            Input::Retained(Oid(crate::document::hex32(
+                required(args, "--import", MATCH_EXAMPLE)?,
+                "--import",
+            )?))
+        }
+        ([_, _, path], Some(format)) if path == "-" && args.flag("--import").is_none() => {
+            let selected = args
+                .flag("--as-known-at")
+                .or_else(|| args.flag("--known-at"));
+            if selected.is_some() != expected.is_some() {
+                return Err(usage(
+                    "to repeat a supplied review, pass --as-known-at and --expect-manifest together",
+                    PREVIEW_EXAMPLE,
+                ));
+            }
+            Input::Supplied {
+                draft: required(args, "--draft", PREVIEW_EXAMPLE)?,
+                instrument: required(args, "--instrument", PREVIEW_EXAMPLE)?,
+                format: BankFormat::parse_name(format)
+                    .ok_or_else(|| usage("unsupported bank format", PREVIEW_EXAMPLE))?,
+            }
+        }
+        _ => {
+            return Err(usage(
+                "bank match requires either a retained --import or a supplied draft preview. Only the supplied preview accepts --expect-manifest or --previous-import",
+                PREVIEW_EXAMPLE,
+            ));
+        }
+    };
+    let layout_input = args.flag("--layout");
+    if let Some(layout) = layout_input
+        && (!matches!(
+            input,
+            Input::Supplied {
+                format: BankFormat::Csv,
+                ..
+            }
+        ) || !inline_layout(layout))
+    {
+        return Err(usage(
+            "bank match accepts --layout only as inline JSON for a CSV preview",
+            "fa bank match - --bank-format csv --layout '<JSON>' --draft <name> --instrument <bank-code>",
+        ));
+    }
+    let date_window_days = args.flag("--date-window").map_or(Ok(3_u32), |value| {
+        value
+            .parse::<u32>()
+            .ok()
+            .filter(|days| i32::try_from(*days).is_ok())
+            .ok_or_else(|| {
                 usage(
-                    "--date-window must be a nonnegative integer number of days",
-                    MATCH_EXAMPLE,
+                    "--date-window must be an integer from 0 to 2147483647 days",
+                    example,
                 )
             })
-        })?;
+    })?;
     let capability = ctx.capability(args, &["read", "reconcile"])?;
     admit(&capability, false)?;
     // Admit current authority and resolve --as-known-at before response
     // metadata or time evidence.
     let mut known_at = None;
+    let mut statement = None;
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         book.read_scope(capability.holder(), &capability)??;
         let at = known_at_read_flag(args, book, out, &capability)?.0;
+        if let Input::Supplied {
+            instrument, format, ..
+        } = input
+        {
+            // Resolve the requested prefix before reading stdin. In a bound
+            // session the access receipt can advance HEAD before we match.
+            let (selected, _) = book.bank_preview_target(&capability, instrument, at)??;
+            statement = Some(BankPreviewRequest {
+                previous_manifest,
+                replay: expected.map(|manifest_oid| BankPreviewReplay {
+                    known_at: selected,
+                    manifest_oid,
+                }),
+                format,
+                csv_layout: layout_input.map(layout::parse).transpose()?,
+                bytes: crate::intake::read_document_with_limit(
+                    &ctx.files,
+                    "-",
+                    statement_limit()?,
+                )?,
+                date_window_days,
+            });
+            return Ok(());
+        }
         if let Some(seq) = at {
             let head = book.head()?;
             if seq > head {
@@ -567,14 +740,34 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if let Some(seq) = known_at {
         ctx.out.at_prefix(&book, seq);
     }
-    let report = book.match_bank_statement(
-        &capability,
-        BankMatchRequest {
-            manifest_oid: oid,
-            known_at,
-            date_window_days,
-        },
-    )??;
+    let rehearsal;
+    let native;
+    let (report, review) = match input {
+        Input::Supplied {
+            draft, instrument, ..
+        } => {
+            let request = statement
+                .ok_or_else(|| Fail::Internal("missing admitted statement input".into()))?;
+            rehearsal = book.review_draft_bank_input(&capability, draft, instrument, request)??;
+            (&rehearsal.rehearsed, Some(&rehearsal))
+        }
+        Input::Retained(manifest_oid) => {
+            let request = BankMatchRequest {
+                manifest_oid,
+                known_at,
+                date_window_days,
+            };
+            if let Some(name) = draft {
+                rehearsal =
+                    book.review_draft_bank_matches(&capability, name, instrument, request)??;
+                (&rehearsal.rehearsed, Some(&rehearsal))
+            } else {
+                native = book.match_bank_statement(&capability, request)??;
+                (&native, None)
+            }
+        }
+    };
+    let source_at = review.map_or(report.known_at, |r| r.trunk.known_at);
     // Only native active claims can remove resources from eligibility. Greedy
     // proposals must not manufacture uniqueness for another statement line.
     let consumed_cash_legs: BTreeSet<_> = report.consumed_cash_legs.iter().copied().collect();
@@ -584,7 +777,13 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .iter()
         .map(|recorded| (recorded.confirmation.line_ordinal, recorded))
         .collect();
-    let eligibility = report.pinned_eligibility()?;
+    let native_eligibility;
+    let eligibility = if let Some(review) = review {
+        &review.comparison.eligibility
+    } else {
+        native_eligibility = report.pinned_eligibility()?;
+        &native_eligibility
+    };
     let ambiguous_count = eligibility
         .iter()
         .filter(|line| line.cash_legs > 1 || line.competing_lines)
@@ -595,7 +794,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut unmatched_count = 0_usize;
     let mut rows = Vec::with_capacity(report.lines.len());
     for (index, (line, proposal)) in report.lines.iter().zip(&report.proposals).enumerate() {
-        let review = eligibility[index];
+        let eligible = eligibility[index];
         let recorded = confirmed_by_line.get(&line.line_ordinal).copied();
         let occupied =
             occupied_bank_lines.contains(&(report.manifest.statement_oid, line.line_ordinal));
@@ -631,6 +830,8 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .map_err(|e| Fail::Internal(format!("bank decision card: {e}")))?;
         let proposal_digest = if let Some(recorded) = recorded {
             hex(&recorded.confirmation.proposal_digest)
+        } else if let Some(review) = review {
+            hex(&review.proposal_digest(index)?)
         } else {
             hex(&proposal.oid().map_err(|e| Fail::Internal(e.to_string()))?.0)
         };
@@ -647,9 +848,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let candidate_ordinal = recorded
             .map(|recorded| recorded.confirmation.candidate_ordinal)
             .or_else(|| selected.map(|candidate| candidate.candidate.entry_ordinal));
-        let confirmation_command = if selected.is_some()
-            && review.cash_legs == 1
-            && !review.competing_lines
+        let confirmation_command = if review.is_none() && selected.is_some() && eligible.is_unique()
         {
             s(format!(
                 "fa bank confirm --import {} --line-ordinal {} --proposal-digest {proposal_digest} --source-known-at {} --date-window {} --proposer {proposer} --grant privileged --json",
@@ -661,21 +860,24 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         } else {
             Json::Null
         };
+        let line_oid = hex(&report.manifest.line_oids[index].0);
+        let source = if review.is_some_and(|r| r.supplied) {
+            format!("preview:{line_oid}")
+        } else {
+            format!("D:{line_oid}")
+        };
         rows.push(obj(vec![
             ("line_ordinal", Json::Int(i128::from(line.line_ordinal))),
             (
                 "eligible_candidate_count",
-                Json::Int(review.cash_legs as i128),
+                Json::Int(eligible.cash_legs as i128),
             ),
-            ("competing_bank_lines", Json::Bool(review.competing_lines)),
+            ("competing_bank_lines", Json::Bool(eligible.competing_lines)),
             (
                 "ambiguous",
-                Json::Bool(review.cash_legs > 1 || review.competing_lines),
+                Json::Bool(eligible.cash_legs > 1 || eligible.competing_lines),
             ),
-            (
-                "line_document_oid",
-                s(hex(&report.manifest.line_oids[index].0)),
-            ),
+            ("line_document_oid", s(line_oid)),
             (
                 "bank_line_id",
                 s(hex(&line
@@ -699,17 +901,11 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ),
             (
                 "counterparty",
-                untrusted_text_json(
-                    Some(line.counterparty.clone()),
-                    format!("D:{}", hex(&report.manifest.line_oids[index].0)),
-                ),
+                untrusted_text_json(Some(line.counterparty.clone()), source.clone()),
             ),
             (
                 "reference",
-                untrusted_text_json(
-                    Some(line.reference.clone()),
-                    format!("D:{}", hex(&report.manifest.line_oids[index].0)),
-                ),
+                untrusted_text_json(Some(line.reference.clone()), source),
             ),
             ("status", s(status)),
             (
@@ -799,7 +995,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .ok_or_else(|| Fail::Internal("bank result unit is absent from the book".into()))?
         .code
         .clone();
-    let fields = vec![
+    let mut fields = vec![
         ("manifest_oid", s(hex(&report.manifest_oid.0))),
         ("statement_oid", s(hex(&report.manifest.statement_oid.0))),
         ("account", s(&report.account_code)),
@@ -808,7 +1004,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             s(format!("{:032x}", report.manifest.account.0)),
         ),
         ("unit", s(unit_code)),
-        ("known_at", Json::Int(i128::from(report.known_at.0))),
+        ("known_at", Json::Int(i128::from(source_at.0))),
         ("statement_date", s(report.manifest.statement_date.render())),
         (
             "date_window",
@@ -836,7 +1032,9 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ("confirmed", Json::Bool(false)),
         (
             "continuity",
-            s(if report.manifest.predecessor.is_some() {
+            s(if review.is_some_and(|review| review.supplied) {
+                "unretained_preview"
+            } else if report.manifest.predecessor.is_some() {
                 "verified_predecessor"
             } else {
                 "unlinked"
@@ -877,6 +1075,66 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ("proposals", Json::Arr(rows)),
         ("outstanding", Json::Arr(outstanding)),
     ];
+    if let Some(review) = review {
+        let body = review.source.body();
+        let unit = report.manifest.unit;
+        let ordinals = |lines: &[u32]| {
+            Json::Arr(
+                lines
+                    .iter()
+                    .map(|&line| Json::Int(i128::from(line)))
+                    .collect(),
+            )
+        };
+        fields.extend([
+            ("draft", s(format!("{:032x}", body.vid().0))),
+            ("name", s(&body.name)),
+            ("owner", s(format!("{:032x}", body.owner.0))),
+            ("source_digest", s(hex(&review.source_digest))),
+            (
+                "instrument",
+                review
+                    .instrument
+                    .as_ref()
+                    .map_or(Json::Null, |i| s(&i.code)),
+            ),
+            (
+                "instrument_ref",
+                review
+                    .instrument
+                    .as_ref()
+                    .map_or(Json::Null, |i| s(format!("{:032x}", i.vid.0))),
+            ),
+            (
+                "rehearsal_known_at",
+                Json::Int(i128::from(report.known_at.0)),
+            ),
+            (
+                "draft_entries",
+                Json::Arr(review.draft_entries.iter().map(entry_ref_json).collect()),
+            ),
+            (
+                "trunk_closing_balance",
+                money(review.trunk.book_closing_balance, unit, &book)?,
+            ),
+            (
+                "trunk_closing_difference",
+                money(review.trunk.closing_difference, unit, &book)?,
+            ),
+            (
+                "unchanged_exact_lines",
+                ordinals(&review.comparison.unchanged_exact_lines),
+            ),
+            (
+                "added_exact_lines",
+                ordinals(&review.comparison.added_exact_lines),
+            ),
+            (
+                "lost_exact_lines",
+                ordinals(&review.comparison.lost_exact_lines),
+            ),
+        ]);
+    }
     let max_inline = crate::verbs::registry()
         .map_err(|e| Fail::Internal(e.into()))?
         .daemon
@@ -888,7 +1146,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "narrow --date-window or request a smaller statement from the bank",
         ));
     }
-    ctx.out.at_prefix(&book, report.known_at);
+    ctx.out.at_prefix(&book, source_at);
     ctx.out.effective(format!(
         "through:{}",
         report.manifest.statement_date.render()
@@ -899,6 +1157,35 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         _ => "none (the statement contains no bank lines)".into(),
     };
+    if let Some(review) = review {
+        let next = if review.draft_entries.is_empty() && !review.supplied {
+            "Review unmatched lines, then repeat after planning any supported entries.".to_owned()
+        } else if review.supplied {
+            let link = report
+                .manifest
+                .predecessor
+                .as_ref()
+                .map_or_else(String::new, |prior| {
+                    format!(" --previous-import {}", hex(&prior.manifest_oid.0))
+                });
+            format!(
+                "Statement bytes were not retained. Use --expect-manifest {}{link} on a separate authorized bank import.",
+                hex(&report.manifest_oid.0)
+            )
+        } else {
+            "After authorized promotion run bank match again without --draft.".to_owned()
+        };
+        ctx.out.event("bank_draft_matches_proposed", fields, &format!(
+            "draft {} at {} for {} with {} planned entries. Closing difference changes from {} to {}. Unique exact proposals include {} unchanged and {} added. {} lost uniqueness. {matched} proposed, {ambiguous_count} ambiguous, {unmatched_count} unmatched, {confirmed_count} previously confirmed, {occupied_count} occupied. Review only. {next}",
+            review.source.body().name, source_at.0, report.account_code, review.draft_entries.len(),
+            render_amount(review.trunk.closing_difference, report.manifest.unit, &book)?,
+            render_amount(report.closing_difference, report.manifest.unit, &book)?,
+            review.comparison.unchanged_exact_lines.len(),
+            review.comparison.added_exact_lines.len(),
+            review.comparison.lost_exact_lines.len(),
+        ));
+        return Ok(());
+    }
     ctx.out.event("bank_matches_proposed", fields, &format!(
         "bank statement for {} at {}: {matched} exact proposals, {confirmed_count} active confirmations, {occupied_count} lines claimed under another retained interpretation, {ambiguous_count} ambiguous bank lines requiring review, {unmatched_count} unmatched bank lines, {outstanding_count} unmatched book candidates; candidate search: {candidate_window}; outstanding inventory completeness is unestablished",
         report.account_code, report.known_at.0,

@@ -70,6 +70,39 @@ pub struct BankImportRequest {
     /// Explicit prior retained import. None preserves the original unlinked
     /// v1 interpretation; it does not claim a complete statement history.
     pub previous_manifest: Option<Oid>,
+    /// Require the actual interpretation to match a reviewed manifest,
+    /// including on a retry. Independent of authority and predecessor choice.
+    pub expected_manifest: Option<Oid>,
+}
+
+/// Recompute an unretained interpretation at a selected native prefix.
+/// Neither value proves the supplied bytes were in the book at that time.
+#[derive(Clone, Copy, Debug)]
+pub struct BankPreviewReplay {
+    pub known_at: CommitSeq,
+    pub manifest_oid: Oid,
+}
+
+/// The supplied statement stays outside Docket. A selected predecessor
+/// must already have its original receipt at the review prefix.
+#[derive(Clone, Debug)]
+pub struct BankPreviewRequest {
+    pub format: BankFormat,
+    pub bytes: Vec<u8>,
+    pub csv_layout: Option<BankCsvLayout>,
+    pub date_window_days: u32,
+    pub previous_manifest: Option<Oid>,
+    /// None selects the current book. Historical input must be pinned.
+    pub replay: Option<BankPreviewReplay>,
+}
+
+/// The ledger destination selected by a registered BankAccount. A statement's
+/// external identifier is separate from this local mapping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BankImportTarget {
+    pub account: VId,
+    pub account_code: String,
+    pub unit: UnitId,
 }
 
 #[derive(Clone, Debug)]
@@ -175,6 +208,435 @@ pub struct BankMatchReport {
     pub closing_difference: i128,
     pub progress: BankReconciliationProgress,
     pub verified_predecessors: usize,
+}
+
+/// An opening comparison has no Plan records. Its identity cannot be used
+/// as the source of a reviewed promotion, even after a first plan is added.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BankDraftSource {
+    Opening {
+        known_at: CommitSeq,
+        body: fa_journal::DraftBody,
+        open: fa_journal::DraftSourceRecord,
+    },
+    Planned(fa_journal::DraftRehearsalSource),
+}
+
+impl BankDraftSource {
+    pub fn body(&self) -> &fa_journal::DraftBody {
+        match self {
+            Self::Opening { body, .. } => body,
+            Self::Planned(source) => &source.body,
+        }
+    }
+
+    pub fn digest(&self) -> Result<[u8; 32], BookError> {
+        match self {
+            Self::Opening {
+                known_at,
+                body,
+                open,
+            } => Ok(domain_digest(
+                b"fa:bank-draft-opening:v1",
+                &[
+                    &known_at.0.to_le_bytes(),
+                    &body.digest()?,
+                    &open.entry_ref.vid.0.to_le_bytes(),
+                    &open.entry_ref.entry_digest,
+                    &open.recorded_at.0.to_le_bytes(),
+                ],
+            )),
+            Self::Planned(source) => Ok(source.digest()?),
+        }
+    }
+}
+
+/// Changes to unique, unconfirmed matches under the pinned law. The lists
+/// use original statement ordinals, in source order. A greedy winner among
+/// competing candidates is never counted as a unique match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BankDraftComparison {
+    pub unchanged_exact_lines: Vec<u32>,
+    pub added_exact_lines: Vec<u32>,
+    pub lost_exact_lines: Vec<u32>,
+    /// Eligibility in the rehearsed view, aligned with its statement lines.
+    pub eligibility: Vec<BankLineEligibility>,
+}
+
+impl BankDraftComparison {
+    fn compare(
+        trunk: &BankMatchReport,
+        rehearsal: Option<&BankMatchReport>,
+    ) -> Result<Self, BookError> {
+        let before = trunk.pinned_eligibility()?;
+        let mut unchanged_exact_lines = Vec::new();
+        let mut added_exact_lines = Vec::new();
+        let mut lost_exact_lines = Vec::new();
+        let eligibility = if let Some(after) = rehearsal {
+            let eligibility = after.pinned_eligibility()?;
+            // The caller checked identical statement lines and active claims.
+            // Candidate positions can change on replay. Compare the actual
+            // entry and leg, including when one entry carries several legs.
+            for (index, line) in trunk.lines.iter().enumerate() {
+                let ordinal = line.line_ordinal;
+                let old = trunk.unique_cash_leg(index, before[index])?;
+                let new = after.unique_cash_leg(index, eligibility[index])?;
+                match (old, new) {
+                    (Some(a), Some(b)) if a != b => {
+                        return Err(corrupt("an append replaced a unique bank cash leg"));
+                    }
+                    (Some(_), Some(_)) => unchanged_exact_lines.push(ordinal),
+                    (None, Some(_)) => added_exact_lines.push(ordinal),
+                    (Some(_), None) => lost_exact_lines.push(ordinal),
+                    (None, None) => {}
+                }
+            }
+            eligibility
+        } else {
+            for (line, eligible) in trunk.lines.iter().zip(&before) {
+                if eligible.is_unique() {
+                    unchanged_exact_lines.push(line.line_ordinal);
+                }
+            }
+            before
+        };
+        Ok(Self {
+            unchanged_exact_lines,
+            added_exact_lines,
+            lost_exact_lines,
+            eligibility,
+        })
+    }
+}
+
+impl BankMatchReport {
+    fn unique_cash_leg(
+        &self,
+        index: usize,
+        eligibility: BankLineEligibility,
+    ) -> Result<Option<(fa_model::EntryRef, u16)>, BookError> {
+        if !eligibility.is_unique() {
+            return Ok(None);
+        }
+        let leg = self
+            .proposals
+            .get(index)
+            .and_then(|proposal| proposal.matched_entry_ordinal)
+            .and_then(|ordinal| usize::try_from(ordinal).ok())
+            .and_then(|position| self.candidates.get(position))
+            .ok_or_else(|| corrupt("a unique bank match has no selected cash leg"))?;
+        Ok(Some((leg.candidate.entry_ref, leg.leg_ordinal)))
+    }
+}
+
+/// A statement against two views of the same prefix. With no plans the
+/// original report is also the draft result. Otherwise the additional
+/// entries and second matching result belong to the owned rehearsal.
+#[derive(Clone, Debug)]
+pub struct BankDraftMatchReview {
+    /// True for caller-supplied bytes. The document identifiers then
+    /// describe the interpretation only, never a receipt or publication.
+    pub supplied: bool,
+    pub source: BankDraftSource,
+    pub source_digest: [u8; 32],
+    /// Explicit bank selector, when supplied. This proves the unique ledger
+    /// mapping at the selected prefix, not ownership of an external account.
+    pub instrument: Option<fa_journal::InstrumentRow>,
+    pub draft_entries: Vec<fa_model::EntryRef>,
+    pub comparison: BankDraftComparison,
+    pub trunk: BankMatchReport,
+    pub rehearsed: BankMatchReport,
+}
+
+impl BankDraftMatchReview {
+    /// Even a proposal for an unchanged trunk leg belongs to this exact
+    /// review. Never give it the identity accepted by native confirmation.
+    pub fn proposal_digest(&self, index: usize) -> Result<[u8; 32], BookError> {
+        let proposal = self
+            .rehearsed
+            .proposals
+            .get(index)
+            .ok_or_else(|| corrupt("missing rehearsed bank proposal"))?;
+        let oid = proposal.oid().map_err(|e| corrupt(e.to_string()))?;
+        let instrument = self.instrument.as_ref().map(|i| i.vid.0.to_le_bytes());
+        Ok(domain_digest(
+            if self.supplied {
+                b"fa:supplied-draft-bank-proposal:v1"
+            } else {
+                b"fa:draft-bank-proposal:v1"
+            },
+            &[
+                &self.source_digest,
+                instrument.as_ref().map_or(&[][..], |vid| vid.as_slice()),
+                &self.rehearsed.manifest_oid.0,
+                &self.rehearsed.decision_epoch,
+                &self.rehearsed.date_window_days.to_le_bytes(),
+                &oid.0,
+            ],
+        ))
+    }
+}
+
+fn unique_bank<'a>(
+    inventory: &'a fa_journal::ReaSnapshot,
+    code: &str,
+) -> Result<&'a fa_journal::InstrumentRow, Refusal> {
+    let banks = || {
+        inventory
+            .instruments
+            .values()
+            .filter(|i| i.kind == fa_model::InstrumentKind::BankAccount)
+    };
+    let selected = banks().find(|i| i.code == code).ok_or_else(|| {
+        instrument_refusal("no such BankAccount instrument at the selected prefix")
+    })?;
+    if banks().any(|i| {
+        i.vid != selected.vid
+            && (i.code == code
+                || (i.mirrors_account, i.unit) == (selected.mirrors_account, selected.unit))
+    }) {
+        return Err(instrument_refusal(
+            "the bank instrument does not identify a unique account and unit",
+        ));
+    }
+    Ok(selected)
+}
+
+impl crate::Book {
+    /// Compare caller-supplied bytes with an open draft at one prefix.
+    /// The expected manifest is a comparison value, never a document lookup.
+    /// Active claims still require their original, governed evidence.
+    pub fn review_draft_bank_input(
+        &mut self,
+        capability: &Capability,
+        name: &str,
+        instrument_code: &str,
+        request: BankPreviewRequest,
+    ) -> Outcome<BankDraftMatchReview> {
+        let BankPreviewRequest {
+            format,
+            bytes,
+            csv_layout,
+            date_window_days,
+            previous_manifest,
+            replay,
+        } = request;
+        let (at, instrument) = match self.bank_preview_target(
+            capability,
+            instrument_code,
+            replay.map(|basis| basis.known_at),
+        )? {
+            Ok(target) => target,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        // Release the raw statement and derived document buffers before
+        // replaying the journal into the scratch book.
+        let preview = {
+            let policy = EvidencePolicy::embedded()?;
+            let source = match statement_document(
+                self.context().book_id,
+                capability,
+                format,
+                bytes,
+                &policy,
+            )? {
+                Ok(source) => source,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let history =
+                match self.bank_input_history(capability, previous_manifest, source.oid(), at)? {
+                    Ok(history) => history,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+            let input = match BankInterpretation::parse(
+                self.context(),
+                &source,
+                format,
+                instrument.mirrors_account,
+                csv_layout.as_ref(),
+                history.predecessors.first(),
+                &policy,
+            )? {
+                Ok(input) => input,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if instrument.unit != input.manifest.unit {
+                return Ok(Err(instrument_currency_refusal()));
+            }
+            if let Err(refusal) = history.verify_successor(&input.extract, &input.manifest) {
+                return Ok(Err(refusal));
+            }
+            let manifest_oid = input.manifest_document.oid();
+            if replay.is_some_and(|basis| basis.manifest_oid != manifest_oid) {
+                return Ok(Err(manifest_conflict()));
+            }
+            BankPreview {
+                manifest_oid,
+                verified_predecessors: history.predecessors.len(),
+                lines: bank_lines(&input.extract, input.manifest.statement_oid),
+                manifest: input.manifest,
+            }
+        };
+        let trunk = match self.match_bank_preview(capability, &preview, at, date_window_days)? {
+            Ok(report) => report,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        self.compare_draft_bank_matches(capability, name, Some(instrument), trunk, Some(&preview))
+    }
+
+    /// Compare the original statement match with the effect of every
+    /// retained plan in an open draft. Neither view publishes a claim.
+    pub fn review_draft_bank_matches(
+        &mut self,
+        capability: &Capability,
+        name: &str,
+        instrument_code: Option<&str>,
+        mut request: BankMatchRequest,
+    ) -> Outcome<BankDraftMatchReview> {
+        let instrument = if let Some(code) = instrument_code {
+            let (at, inventory) =
+                match self.bank_review_instruments(capability, request.known_at)? {
+                    Ok(snapshot) => snapshot,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+            request.known_at = Some(at);
+            match unique_bank(&inventory, code) {
+                Ok(selected) => Some(selected.clone()),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        } else {
+            None
+        };
+        // Admit the original governed bytes and active claims on the real
+        // book before any draft read. A historical scratch policy can
+        // never grant the caller access to a source denied today.
+        let trunk = match self.match_bank_statement(capability, request)? {
+            Ok(report) => report,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if instrument.as_ref().is_some_and(|i| {
+            (i.mirrors_account, i.unit) != (trunk.manifest.account, trunk.manifest.unit)
+        }) {
+            return Ok(Err(instrument_refusal(
+                "the retained statement belongs to a different ledger account or unit",
+            )));
+        }
+        self.compare_draft_bank_matches(capability, name, instrument, trunk, None)
+    }
+
+    fn compare_draft_bank_matches(
+        &mut self,
+        capability: &Capability,
+        name: &str,
+        instrument: Option<fa_journal::InstrumentRow>,
+        trunk: BankMatchReport,
+        preview: Option<&BankPreview>,
+    ) -> Outcome<BankDraftMatchReview> {
+        // Most first reviews happen before the preparer knows what needs
+        // posting. With a verified Open alone the exact effect is identity.
+        // Never invent a scratch publication or an empty PostBatch.
+        match self.bank_draft_opening(capability, name, trunk.known_at)? {
+            Err(refusal) => return Ok(Err(refusal)),
+            Ok(Some((body, open))) => {
+                if let Err(refusal) = self.read_scope(capability.holder(), capability)? {
+                    return Ok(Err(refusal));
+                }
+                let source = BankDraftSource::Opening {
+                    known_at: trunk.known_at,
+                    body,
+                    open,
+                };
+                return Ok(Ok(BankDraftMatchReview {
+                    supplied: preview.is_some(),
+                    instrument,
+                    source_digest: source.digest()?,
+                    source,
+                    draft_entries: Vec::new(),
+                    comparison: BankDraftComparison::compare(&trunk, None)?,
+                    rehearsed: trunk.clone(),
+                    trunk,
+                }));
+            }
+            Ok(None) => {}
+        }
+        let (mut scratch, rehearsal) =
+            match self.rehearse_draft_at(capability.holder(), capability, name, trunk.known_at)? {
+                Ok(rehearsal) => rehearsal,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        let at = rehearsal.batch.recorded_at;
+        let result = match preview {
+            Some(input) => {
+                scratch.match_bank_preview(capability, input, at, trunk.date_window_days)?
+            }
+            None => scratch.match_bank_statement(
+                capability,
+                BankMatchRequest {
+                    manifest_oid: trunk.manifest_oid,
+                    known_at: Some(at),
+                    date_window_days: trunk.date_window_days,
+                },
+            )?,
+        };
+        let rehearsed = match result {
+            Ok(report) => report,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = self.read_scope(capability.holder(), capability)? {
+            return Ok(Err(refusal));
+        }
+        if rehearsed.manifest != trunk.manifest
+            || rehearsed.lines != trunk.lines
+            || rehearsed.decision_epoch != trunk.decision_epoch
+            || rehearsed.confirmed_matches != trunk.confirmed_matches
+            || rehearsed.occupied_bank_lines != trunk.occupied_bank_lines
+            || rehearsed.consumed_cash_legs != trunk.consumed_cash_legs
+        {
+            return Ok(Err(closure_drift(
+                "draft rehearsal changed the statement, matching policy or active claims",
+            )));
+        }
+        Ok(Ok(BankDraftMatchReview {
+            supplied: preview.is_some(),
+            instrument,
+            source_digest: rehearsal.source.digest()?,
+            source: BankDraftSource::Planned(rehearsal.source),
+            draft_entries: rehearsal.batch.entries,
+            comparison: BankDraftComparison::compare(&trunk, Some(&rehearsed))?,
+            trunk,
+            rehearsed,
+        }))
+    }
+}
+
+fn manifest_conflict() -> Refusal {
+    Refusal::new(
+        code::IDEMPOTENCY_CONFLICT,
+        exit::CONFLICT,
+        "the bank statement interpretation differs from the reviewed manifest",
+        "plan §4.9 and §9.5 (immutable statement interpretation)",
+        "check the exact bytes, account, parser, layout and predecessor against the review. Repeat the review if any changed, then supply its manifest_oid as --expect-manifest",
+    )
+}
+
+fn instrument_currency_refusal() -> Refusal {
+    Refusal::new(
+        code::UNIT_POLICY,
+        exit::REFUSAL,
+        "the statement currency differs from the registered bank instrument's unit",
+        "plan §5.2 and §9.5 (explicit bank mapping without implicit conversion)",
+        "select a BankAccount instrument in the statement currency",
+    )
+}
+
+fn instrument_refusal(message: &str) -> Refusal {
+    Refusal::new(
+        code::UNKNOWN_ACCOUNT,
+        exit::REFUSAL,
+        message,
+        "plan §9.5 (explicit bank-to-GL account mapping)",
+        "check fa instrument list --json and select a unique BankAccount code matching the statement's account and unit at this prefix",
+    )
 }
 
 fn reconciliation_progress(
@@ -404,6 +866,17 @@ fn bank_lines(extract: &BankStatementExtract, statement_oid: Oid) -> Vec<BankSta
         .collect()
 }
 
+/// Constructible only from the canonical parser in this module. Never
+/// accepted by the native confirmation or retained evidence paths.
+pub(crate) struct BankPreview {
+    manifest_oid: Oid,
+    manifest: BankImportManifest,
+    lines: Vec<BankStatementLine>,
+    // Checked on the original book. Scratch commit positions are not
+    // the recorded coordinates of retained evidence.
+    verified_predecessors: usize,
+}
+
 struct VerifiedBankImport {
     manifest: BankImportManifest,
     extract: BankStatementExtract,
@@ -417,6 +890,28 @@ struct BankInterpretation {
     documents: Vec<Document>,
     manifest: BankImportManifest,
     manifest_document: Document,
+}
+
+#[derive(Default)]
+pub(crate) struct BankInputHistory {
+    predecessors: Vec<BankImportWitness>,
+    previous_source: Option<(String, String)>,
+}
+
+impl BankInputHistory {
+    fn verify_successor(
+        &self,
+        extract: &BankStatementExtract,
+        manifest: &BankImportManifest,
+    ) -> Result<(), Refusal> {
+        if let Some((instrument, currency)) = &self.previous_source {
+            same_bank_source(extract, instrument, currency)?;
+        }
+        if let Some(previous) = self.predecessors.first() {
+            manifest.verify_predecessor(previous)?;
+        }
+        Ok(())
+    }
 }
 
 fn predecessor_error(message: impl Into<String>) -> Refusal {
@@ -466,6 +961,30 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    pub(crate) async fn bank_review_instruments(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<(CommitSeq, fa_journal::ReaSnapshot)> {
+        let at = match self.admit_bank_match_history(cx, capability, known_at)? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        // A cold directory open can retire the delta from genesis even at
+        // HEAD. Hydrate after admission and verify the original prefix.
+        if let Err(refusal) = fa_journal::scratch::ensure_history(&mut self.db, cx).await? {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self.admit_bank_match_history(cx, capability, Some(at))? {
+            return Ok(Err(refusal));
+        }
+        self.query(cx, |db, book| {
+            fa_journal::entry_history::verify_entry_history(db, cx, book, Some(at))?;
+            Ok(Ok((at, fa_journal::read_rea_at(db, book, at)?)))
+        })
+    }
+
     fn bank_account(
         &self,
         cx: &PurposeContexts,
@@ -503,6 +1022,79 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    pub(crate) async fn bank_target(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        code: &str,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<(CommitSeq, fa_journal::InstrumentRow, BankImportTarget)> {
+        let (at, inventory) = match self
+            .bank_review_instruments(cx, capability, known_at)
+            .await?
+        {
+            Ok(snapshot) => snapshot,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let bank = match unique_bank(&inventory, code) {
+            Ok(bank) => bank,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(self
+            .bank_account(cx, bank.mirrors_account, bank.unit, at)?
+            .map(|account| {
+                (
+                    at,
+                    bank.clone(),
+                    BankImportTarget {
+                        account: account.vid,
+                        account_code: account.code,
+                        unit: bank.unit,
+                    },
+                )
+            }))
+    }
+
+    /// Check current intake authority and the complete bank mapping before a
+    /// caller opens a statement, a custom layout or a connector.
+    pub async fn bank_import_target(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        code: &str,
+    ) -> Outcome<BankImportTarget> {
+        if let Err(refusal) = self.preflight_intake(cx, capability, IntakeAction::BankImport)? {
+            return Ok(Err(refusal));
+        }
+        Ok(self
+            .bank_target(cx, capability, code, None)
+            .await?
+            .map(|(_, _, target)| target))
+    }
+
+    /// Revalidate the mapping on the writer. A previously selected account
+    /// cannot authorize an import after its instrument has become ambiguous.
+    pub async fn import_bank_statement_for_instrument(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        code: &str,
+        request: BankImportRequest,
+        layout: Option<BankCsvLayout>,
+    ) -> Outcome<BankImportRecorded> {
+        let target = match self.bank_import_target(cx, capability, code).await? {
+            Ok(target) => target,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if request.account != target.account {
+            return Ok(Err(instrument_refusal(
+                "the selected bank instrument mirrors a different ledger account",
+            )));
+        }
+        self.import_bank_statement_inner(cx, capability, request, layout, Some(target.unit))
+            .await
+    }
+
     /// One atomic intake. Linked v2 imports replay their explicit predecessor
     /// chain and publish one native, immutable choice for this account/source.
     /// Exact re-imports return the original receipt across authorized uploaders.
@@ -512,7 +1104,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &Capability,
         request: BankImportRequest,
     ) -> Outcome<BankImportRecorded> {
-        self.import_bank_statement_inner(cx, capability, request, None)
+        self.import_bank_statement_inner(cx, capability, request, None, None)
             .await
     }
 
@@ -525,12 +1117,42 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         request: BankImportRequest,
         layout: BankCsvLayout,
     ) -> Outcome<BankImportRecorded> {
-        self.import_bank_statement_inner(cx, capability, request, Some(layout))
+        self.import_bank_statement_inner(cx, capability, request, Some(layout), None)
             .await
     }
+}
 
-    fn interpret_bank_statement(
-        &self,
+fn statement_document(
+    book_id: fa_model::Id128,
+    capability: &Capability,
+    format: BankFormat,
+    bytes: Vec<u8>,
+    policy: &EvidencePolicy,
+) -> Outcome<Document> {
+    if u64::try_from(bytes.len()).map_or(true, |size| size > policy.max_document_bytes) {
+        return Ok(Err(intake_error(format!(
+            "bank statement exceeds max_document_bytes={}",
+            policy.max_document_bytes,
+        ))));
+    }
+    if format == BankFormat::OfxRevisionOne {
+        return Ok(Err(intake_error(
+            "OFX revision 1 is available only to replay retained evidence",
+        )));
+    }
+    Ok(Ok(Document {
+        book_id,
+        kind: policy_kind(policy, "BankStatement")?,
+        mime: format.mime().into(),
+        grade: fa_journal::upload::upload_grade(policy, capability.sod_profile())?,
+        retrieved_by: capability.holder(),
+        bytes,
+    }))
+}
+
+impl BankInterpretation {
+    fn parse(
+        book: &fa_journal::BookContext,
         source: &Document,
         format: BankFormat,
         account: VId,
@@ -542,7 +1164,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(extract) => extract,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let Some(unit) = self.context().units.lookup(&extract.currency) else {
+        let Some(unit) = book.units.lookup(&extract.currency) else {
             return Ok(Err(intake_error(
                 "the statement currency is not registered in this book",
             )));
@@ -561,7 +1183,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             let bytes = line.canonical_bytes().map_err(|e| corrupt(e.to_string()))?;
             BankStatementLine::decode(&bytes).map_err(|e| corrupt(e.to_string()))?;
             let document = Document {
-                book_id: self.context().book_id,
+                book_id: book.book_id,
                 kind: line_kind,
                 mime: LINE_MIME.into(),
                 grade: derived_grade,
@@ -572,7 +1194,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             documents.push(document);
         }
         let manifest = BankImportManifest {
-            book_id: self.context().book_id,
+            book_id: book.book_id,
             account,
             format,
             statement_oid: source.oid(),
@@ -603,83 +1225,53 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             manifest_document,
         }))
     }
+}
 
+impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     async fn import_bank_statement_inner(
         &mut self,
         cx: &PurposeContexts,
         capability: &Capability,
         request: BankImportRequest,
         csv_layout: Option<BankCsvLayout>,
+        instrument_unit: Option<UnitId>,
     ) -> Outcome<BankImportRecorded> {
         if let Err(refusal) = self.preflight_intake(cx, capability, IntakeAction::BankImport)? {
             return Ok(Err(refusal));
         }
         let policy = EvidencePolicy::embedded()?;
-        if u64::try_from(request.bytes.len()).map_or(true, |size| size > policy.max_document_bytes)
-        {
-            return Ok(Err(intake_error(format!(
-                "bank statement exceeds max_document_bytes={}",
-                policy.max_document_bytes,
-            ))));
-        }
-        if request.format == BankFormat::OfxRevisionOne {
-            return Ok(Err(intake_error(
-                "OFX revision 1 is available only to replay retained evidence",
-            )));
-        }
-        let source = Document {
-            book_id: self.context().book_id,
-            kind: policy_kind(&policy, "BankStatement")?,
-            mime: request.format.mime().into(),
-            grade: fa_journal::upload::upload_grade(&policy, capability.sod_profile())?,
-            retrieved_by: capability.holder(),
-            bytes: request.bytes,
+        let source = match statement_document(
+            self.context().book_id,
+            capability,
+            request.format,
+            request.bytes,
+            &policy,
+        )? {
+            Ok(source) => source,
+            Err(refusal) => return Ok(Err(refusal)),
         };
         let known_at = self.head(cx)?;
-        let (predecessors, previous_source) = if let Some(previous_oid) = request.previous_manifest
-        {
-            let previous = match self
-                .load_bank_import(cx, capability, previous_oid, known_at)
-                .await?
-            {
-                Ok(previous) => previous,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            let witnesses = match self
-                .verify_bank_predecessors(cx, capability, &previous, known_at)
-                .await?
-            {
-                Ok(witnesses) => witnesses,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            if witnesses.len() > fa_model::limits::MAX_BANK_PREDECESSOR_DEPTH {
-                return Ok(Err(chain_bound()));
-            }
-            if witnesses
-                .iter()
-                .any(|previous| previous.manifest().statement_oid == source.oid())
-            {
-                return Ok(Err(predecessor_error(
-                    "the selected predecessor history already contains this source statement",
-                )));
-            }
-            (
-                witnesses,
-                Some((
-                    previous.extract.instrument_account_id,
-                    previous.extract.currency,
-                )),
+        let history = match self
+            .bank_input_history(
+                cx,
+                capability,
+                request.previous_manifest,
+                source.oid(),
+                known_at,
             )
-        } else {
-            (Vec::new(), None)
+            .await?
+        {
+            Ok(history) => history,
+            Err(refusal) => return Ok(Err(refusal)),
         };
         let interpret = |format| {
-            self.interpret_bank_statement(
+            BankInterpretation::parse(
+                self.context(),
                 &source,
                 format,
                 request.account,
                 csv_layout.as_ref(),
-                predecessors.first(),
+                history.predecessors.first(),
                 &policy,
             )
         };
@@ -725,21 +1317,28 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(candidate) => candidate,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        // A multi-currency account can admit more than this instrument.
+        // Check before returning even a previously retained import receipt.
+        if instrument_unit.is_some_and(|unit| unit != manifest.unit) {
+            return Ok(Err(instrument_currency_refusal()));
+        }
         let account = match self.bank_account(cx, request.account, manifest.unit, known_at)? {
             Ok(account) => account,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        if let Some((instrument, currency)) = previous_source
-            && let Err(refusal) = same_bank_source(&extract, &instrument, &currency)
-        {
+        if let Err(refusal) = history.verify_successor(&extract, &manifest) {
             return Ok(Err(refusal));
         }
-        if let Some(previous) = predecessors.first()
-            && let Err(refusal) = manifest.verify_predecessor(previous)
-        {
-            return Ok(Err(refusal));
-        }
+        let predecessors = history.predecessors;
         let manifest_oid = manifest_document.oid();
+        // Check the interpretation selected by the native parser, including
+        // legacy OFX receipts, before either retry path or any publication.
+        if request
+            .expected_manifest
+            .is_some_and(|expected| expected != manifest_oid)
+        {
+            return Ok(Err(manifest_conflict()));
+        }
         let mut derivations = documents.clone();
         documents.push(source);
         derivations.push(manifest_document.clone());
@@ -1108,6 +1707,53 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         }))
     }
 
+    /// A preview and its eventual intake must build the very same manifest.
+    /// Obtain the binding only from the governed, replayed native chain.
+    pub(crate) async fn bank_input_history(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        previous_manifest: Option<Oid>,
+        statement_oid: Oid,
+        known_at: CommitSeq,
+    ) -> Outcome<BankInputHistory> {
+        let Some(previous_oid) = previous_manifest else {
+            return Ok(Ok(BankInputHistory::default()));
+        };
+        let previous = match self
+            .load_bank_import(cx, capability, previous_oid, known_at)
+            .await?
+        {
+            Ok(previous) => previous,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let predecessors = match self
+            .verify_bank_predecessors(cx, capability, &previous, known_at)
+            .await?
+        {
+            Ok(witnesses) => witnesses,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if predecessors.len() > fa_model::limits::MAX_BANK_PREDECESSOR_DEPTH {
+            return Ok(Err(chain_bound()));
+        }
+        if predecessors
+            .iter()
+            .any(|prior| prior.manifest().statement_oid == statement_oid)
+        {
+            return Ok(Err(predecessor_error(
+                "the selected predecessor history already contains this source statement",
+            )));
+        }
+        Ok(Ok(BankInputHistory {
+            predecessors,
+            previous_source: Some((
+                previous.extract.instrument_account_id,
+                previous.extract.currency,
+            )),
+        }))
+    }
+
     async fn verify_bank_predecessors(
         &mut self,
         cx: &PurposeContexts,
@@ -1182,6 +1828,35 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         request: BankMatchRequest,
         proposer: VId,
     ) -> Outcome<BankMatchReport> {
+        self.match_bank_source(cx, capability, request, proposer, None)
+            .await
+    }
+
+    pub(crate) async fn match_bank_preview(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        input: &BankPreview,
+        at: CommitSeq,
+        date_window_days: u32,
+    ) -> Outcome<BankMatchReport> {
+        let request = BankMatchRequest {
+            manifest_oid: input.manifest_oid,
+            known_at: Some(at),
+            date_window_days,
+        };
+        self.match_bank_source(cx, capability, request, capability.holder(), Some(input))
+            .await
+    }
+
+    async fn match_bank_source(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        request: BankMatchRequest,
+        proposer: VId,
+        preview: Option<&BankPreview>,
+    ) -> Outcome<BankMatchReport> {
         if let Err(refusal) = self.authorize_bank(cx, capability)? {
             return Ok(Err(refusal));
         }
@@ -1193,33 +1868,48 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let seq = self.query(cx, |db, _| {
             Ok(fa_registers::resolve_known_at(db, request.known_at)?)
         })?;
-        let verified = match self
-            .load_bank_import(cx, capability, request.manifest_oid, seq)
-            .await?
-        {
-            Ok(verified) => verified,
-            Err(refusal) => return Ok(Err(refusal)),
+        let (manifest, lines, verified_predecessors) = if let Some(input) = preview {
+            (
+                input.manifest.clone(),
+                input.lines.clone(),
+                input.verified_predecessors,
+            )
+        } else {
+            let verified = match self
+                .load_bank_import(cx, capability, request.manifest_oid, seq)
+                .await?
+            {
+                Ok(verified) => verified,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let predecessors = match self
+                .verify_bank_predecessors(cx, capability, &verified, seq)
+                .await?
+            {
+                Ok(witnesses) => witnesses,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            (
+                verified.manifest,
+                verified.lines,
+                predecessors.len().saturating_sub(1),
+            )
         };
-        let predecessors = match self
-            .verify_bank_predecessors(cx, capability, &verified, seq)
-            .await?
-        {
-            Ok(witnesses) => witnesses,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        let verified_predecessors = predecessors.len().saturating_sub(1);
-        let manifest = verified.manifest;
-        let lines = verified.lines;
         let context = self.context().clone();
-        let active_claims = match fa_journal::bank::read_bank_match_claims(
-            &mut self.db,
-            cx,
-            &context,
-            capability,
-            Some(seq),
-        )
-        .await?
-        {
+        let occupancy = if preview.is_some() {
+            fa_journal::bank::bank_preview_occupancy(&mut self.db, cx, &context, capability, seq)
+                .await?
+        } else {
+            fa_journal::bank::read_bank_match_claims(
+                &mut self.db,
+                cx,
+                &context,
+                capability,
+                Some(seq),
+            )
+            .await?
+        };
+        let active_claims = match occupancy {
             Ok(claims) => claims,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -1345,7 +2035,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             .verify_bank_match_claim_sources(
                 cx,
                 capability,
-                (request.manifest_oid, &manifest),
+                (preview.is_none().then_some(request.manifest_oid), &manifest),
                 &candidates,
                 &active_claims,
                 seq,

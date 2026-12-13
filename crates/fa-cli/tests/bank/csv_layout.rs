@@ -1,9 +1,62 @@
 //! Complete CLI layout -> original evidence -> replay workflow.
 use super::*;
 
-const LAYOUT: &str = r#"{"version":1,"name":"download-v1","headers":["Date","Description","Amount"],"delimiter":";","decimal_separator":",","date_format":"DD/MM/YYYY","booking_date":"Date","reference":"Description","amount":{"column":"Amount","positive":"credit"},"statement":{"instrument_id":"BANK-123","sequence_number":1,"currency":"USD","statement_date":"2026-03-31","opening_balance":"0,00","closing_balance":"100,00"}}"#;
-const SOURCE: &str =
+pub(super) const LAYOUT: &str = r#"{"version":1,"name":"download-v1","headers":["Date","Description","Amount"],"delimiter":";","decimal_separator":",","date_format":"DD/MM/YYYY","booking_date":"Date","reference":"Description","amount":{"column":"Amount","positive":"credit"},"statement":{"instrument_id":"BANK-123","sequence_number":1,"currency":"USD","statement_date":"2026-03-31","opening_balance":"0,00","closing_balance":"100,00"}}"#;
+pub(super) const SOURCE: &str =
     "Date;Description;Amount\r\n05/03/2026;SALE-1;150,00\r\n06/03/2026;BILL-1;-50,00\r\n";
+
+#[test]
+fn bound_import_admits_inline_layout_but_requires_a_files_root_for_a_layout_file() {
+    let f = Fixture::new();
+    let declaration = f.file("layout.json", LAYOUT);
+    let authority = LaunchAuthority::new(
+        f.book.clone(),
+        None,
+        "csv-preparer",
+        LaunchProfile::Preparer,
+        &["read", "post", "reconcile"],
+    )
+    .unwrap();
+    let before = head(&f.book);
+    let import = |layout: &str| {
+        let args = [
+            "bank",
+            "import",
+            "-",
+            "--bank-format",
+            "csv",
+            "--account",
+            "1000",
+            "--layout",
+            layout,
+            "--json",
+        ]
+        .map(str::to_owned);
+        fa_with_authority(
+            &args,
+            Files {
+                cwd: Some(f.dir.clone()),
+                stdin: Stdin::Forwarded(SOURCE.as_bytes().to_vec()),
+            },
+            &authority,
+            true,
+        )
+    };
+    let (exit, refused) = import(&declaration);
+    assert_eq!(exit, 2, "{refused:?}");
+    assert!(refused.stdout.contains("--layout"));
+    assert!(refused.stdout.contains("inline JSON"));
+    assert_eq!(head(&f.book), before);
+
+    let (exit, imported) = import(&format!("  {LAYOUT}"));
+    assert_eq!(exit, 0, "{imported:?}");
+    let event = json::parse(imported.stdout.lines().last().unwrap()).unwrap();
+    assert_eq!(text(data(&event), "layout_name"), "download-v1");
+    assert_eq!(
+        data(&event).get("already_recorded"),
+        Some(&Json::Bool(false))
+    );
+}
 
 #[test]
 fn custom_layout_import_is_atomic_replayable_and_content_idempotent() {

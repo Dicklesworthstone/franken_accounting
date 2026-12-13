@@ -1399,6 +1399,84 @@ fn asset_charge_tools_retain_inline_reviews_in_drafts_under_read_post_authority(
 }
 
 #[test]
+fn fiscal_population_selectors_preserve_the_explicit_pin_and_replay_guard() {
+    let (mcp, reg) = embedded();
+    let digest = "4c".repeat(32);
+    for (command, tool, flag) in [
+        ("jet", "fa_forensics_jet", "--known-at"),
+        (
+            "benford --scope expenses",
+            "fa_forensics_benford",
+            "--known-at",
+        ),
+        (
+            "sample mus --seed 20260115 --population ar-open --interval \"50000.00 USD\"",
+            "fa_audit_sample",
+            "--as-known-at",
+        ),
+    ] {
+        let call = mcp.command_to_call(reg, &format!(
+            "fa {command} --period FY2025 {flag} 19 --engagement firm-1 --expect-chain {digest} --expect-population {digest} --json"
+        )).unwrap();
+        assert_eq!(call.tool, tool);
+        // MCP accepts a scalar too, but the registry encodes repeatable
+        // CLI flags as arrays even when there is exactly one occurrence.
+        assert_eq!(call.arguments["period"], json!(["FY2025"]));
+        assert_eq!(call.arguments["engagement"], "firm-1");
+        assert_eq!(call.arguments["expect_population"], digest);
+        let verb = command.split_whitespace().next().unwrap();
+        let selected = mcp
+            .tool_for(verb, (verb == "sample").then_some("mus"))
+            .unwrap();
+        let invocation = selected.invocation(&mcp, reg, &call.arguments).unwrap();
+        let parsed =
+            fa_cli::args::parse(&invocation.argv, &reg.value_flags(), &reg.switches()).unwrap();
+        assert_eq!(parsed.flag(flag), Some("19"));
+        assert_eq!(parsed.flag("--expect-chain"), Some(digest.as_str()));
+        assert_eq!(parsed.flag("--expect-population"), Some(digest.as_str()));
+        assert_eq!(parsed.flag("--period"), Some("FY2025"));
+        assert_eq!(parsed.flag_all("--period"), ["FY2025"]);
+    }
+}
+
+#[test]
+fn bank_match_draft_round_trips_without_changing_the_launch_grants() {
+    let (mcp, reg) = embedded();
+    let tool = mcp.tool_for("bank", Some("match")).unwrap();
+    let manifest = "ab".repeat(32);
+    let args =
+        json!({"import": manifest, "draft":"march", "instrument":"BANK", "as_known_at":"17"});
+    let invocation = tool.invocation(&mcp, reg, &args).unwrap();
+    assert!(invocation.stdin.is_none());
+    let parsed =
+        fa_cli::args::parse(&invocation.argv, &reg.value_flags(), &reg.switches()).unwrap();
+    assert_eq!(parsed.positional, vec!["bank", "match"]);
+    assert_eq!(parsed.flag("--draft"), Some("march"));
+    assert_eq!(parsed.flag("--instrument"), Some("BANK"));
+    assert_eq!(parsed.flag("--import"), Some(manifest.as_str()));
+    assert_eq!(parsed.flag("--as-known-at"), Some("17"));
+    assert_eq!(
+        fa_cli::cli::bound_command_ops("bank", &parsed)
+            .map(|ops| ops.iter().map(|op| op.name()).collect::<Vec<_>>()),
+        Some(vec!["read", "reconcile"]),
+    );
+    let translated = mcp
+        .command_to_call(
+            reg,
+            &format!("fa bank match --import {manifest} --draft march --instrument BANK --as-known-at 17 --json"),
+        )
+        .unwrap();
+    assert_eq!(translated.tool, "fa_bank_match");
+    assert_eq!(translated.arguments, args);
+    for bad in [
+        json!({"import": manifest, "draft": true}),
+        json!({"import": manifest, "draft":"march", "grant":"privileged"}),
+    ] {
+        assert!(tool.invocation(&mcp, reg, &bad).is_err());
+    }
+}
+
+#[test]
 fn bank_history_preserves_existing_tools_and_keeps_unmatch_host_only() {
     let (mcp, reg) = embedded();
     assert!(mcp.cluster("fa.bank").unwrap().on_demand);

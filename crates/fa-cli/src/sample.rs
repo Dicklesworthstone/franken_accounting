@@ -238,7 +238,14 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     } else {
         None
     };
-    let as_of = args
+    let fiscal = crate::cli::FiscalSelection::parse(args, "--as-known-at")?;
+    if fiscal.is_some() && (population_role != Some("receivable") || method == "evaluate") {
+        return Err(usage(
+            "fiscal draws require the registered open receivables population",
+            "fa sample mus --population ar-open --period FY2025 --as-known-at <seq> --seed 20260115 --interval \"50000.00 USD\"",
+        ));
+    }
+    let mut as_of = args
         .flag("--as-of")
         .map(|date| {
             DateDay::parse(date).map_err(|e| {
@@ -258,7 +265,7 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let explicit_account = args.flag("--account");
     let mut requested = None;
     let out = &ctx.out;
-    let book = ctx.books.open_admitted_unstamped(args, |book| {
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         let (req, _) = known_at_read_flag(args, book, out, &capability)?;
         let scope = book.read_scope(who, &capability)??;
         let seq = if population_role.is_some() {
@@ -300,37 +307,67 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Ok(())
     })?;
     let requested = requested.flatten();
-    if let Some(seq) = requested {
-        ctx.out.at_prefix(&book, seq);
-    }
-    let code: String = match population_role {
-        None => explicit_account.unwrap_or_default().to_string(),
-        Some(role) => role_account(&book, &capability, requested, role)?,
-    };
-    let code = code.as_str();
-    let account = account_vid(book.context().book_id, code);
-    let (known_at, items) = match as_of {
-        Some(day) => {
-            // The snapshot reaches every period that starts by its day.
-            book.read_scope(who, &capability)??
-                .admit_as_of(day, requested)??;
-            let snapshot = book.open_items_as_of(Some(account), day, requested)?;
-            ctx.out.at_prefix(&book, snapshot.known_at);
-            ctx.out.effective(format!("as-of:{day}"));
-            (snapshot.known_at, snapshot.items)
+    let (checkpoint, row, known_at, items) = if let Some(selection) = &fiscal {
+        let ar = book.fiscal_receivables(&capability, &selection.request)??;
+        as_of = Some(ar.scope.through);
+        ctx.out.at_prefix(&book, ar.stock.known_at);
+        (
+            Some((selection, ar.scope)),
+            ar.account,
+            ar.stock.known_at,
+            ar.stock.items,
+        )
+    } else {
+        if let Some(seq) = requested {
+            ctx.out.at_prefix(&book, seq);
         }
-        None => {
-            // Open items reach the whole book.
-            book.read_scope(who, &capability)??.admit_report(
-                &fa::ReportSelection::OpenItems {
-                    account: Some(account),
-                },
-                requested,
-            )??;
-            let report = book.open_items_report(Some(account), requested)?;
-            ctx.out.at_prefix(&book, report.known_at);
-            (report.known_at, report.items)
-        }
+        let code: String = match population_role {
+            None => explicit_account.unwrap_or_default().to_string(),
+            Some(role) => role_account(&book, &capability, requested, role)?,
+        };
+        let code = code.as_str();
+        let account = account_vid(book.context().book_id, code);
+        let (known_at, items) = match as_of {
+            Some(day) => {
+                // The snapshot reaches every period that starts by its day.
+                book.read_scope(who, &capability)??
+                    .admit_as_of(day, requested)??;
+                let snapshot = book.open_items_as_of(Some(account), day, requested)?;
+                ctx.out.at_prefix(&book, snapshot.known_at);
+                ctx.out.effective(format!("as-of:{day}"));
+                (snapshot.known_at, snapshot.items)
+            }
+            None => {
+                // Open items reach the whole book.
+                book.read_scope(who, &capability)??.admit_report(
+                    &fa::ReportSelection::OpenItems {
+                        account: Some(account),
+                    },
+                    requested,
+                )??;
+                let report = book.open_items_report(Some(account), requested)?;
+                ctx.out.at_prefix(&book, report.known_at);
+                (report.known_at, report.items)
+            }
+        };
+        // An as-of sample reads the chart within the reach its snapshot was
+        // admitted under; a whole-book sample's admission already covers it.
+        let accounts = match as_of {
+            Some(day) => book
+                .read_scope(who, &capability)??
+                .accounts_as_of(day, Some(known_at))??,
+            None => book.accounts_at(known_at, &capability)??,
+        };
+        let row = accounts
+            .into_iter()
+            .find(|row| row.vid == account)
+            .ok_or_else(|| {
+                usage(
+                    format!("no account `{code}` at sequence {}", known_at.0),
+                    "fa chart list --json names the accounts",
+                )
+            })?;
+        (None, row, known_at, items)
     };
     // Authority precedes input consumption: the audited values are read
     // only once the capability's scope has admitted the sample's read.
@@ -338,23 +375,8 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some((confidence_bps, source)) => Some((confidence_bps, ctx.files.read_text(source)?)),
         None => None,
     };
-    // An as-of sample reads the chart within the reach its snapshot was
-    // admitted under; a whole-book sample's admission already covers it.
-    let accounts = match as_of {
-        Some(day) => book
-            .read_scope(who, &capability)??
-            .accounts_as_of(day, Some(known_at))??,
-        None => book.accounts_at(known_at, &capability)??,
-    };
-    let row = accounts
-        .into_iter()
-        .find(|row| row.vid == account)
-        .ok_or_else(|| {
-            usage(
-                format!("no account `{code}` at sequence {}", known_at.0),
-                "fa chart list --json names the accounts",
-            )
-        })?;
+    let code = row.code.as_str();
+    let account = row.vid;
     let normal = if row.normal_balance == 0 {
         Side::Debit
     } else {
@@ -569,8 +591,31 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ]))
         })
         .collect::<Result<Vec<_>, Fail>>()?;
+    let (source, selectors) = if let Some((selection, scope)) = &checkpoint {
+        let bound = scope.receivables(
+            population.items.len(),
+            &population.population_digest,
+            &digest.0,
+        );
+        selection.emit(&ctx.out, scope, &bound)?;
+        let mut selectors = format!(
+            " --period FY{:04} --expect-chain {} --expect-population {}",
+            scope.request.year,
+            hex(&scope.substrate_chain_commitment),
+            hex(&bound.population_digest)
+        );
+        if let Some(name) = &scope.request.engagement {
+            selectors.push_str(&format!(" --engagement {name}"));
+        }
+        ("--population ar-open".to_owned(), selectors)
+    } else {
+        (
+            format!("--account {code}"),
+            as_of.map_or(String::new(), |day| format!(" --as-of {day}")),
+        )
+    };
     let replay = format!(
-        "fa sample {method} --account {code} --seed {seed} {} --as-known-at {}{}",
+        "fa sample {method} {source} --seed {seed} {} --as-known-at {}{selectors}",
         match (size, interval, planning) {
             (Some(size), _, _) => {
                 let mut flags = format!("--size {size}");
@@ -589,7 +634,6 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             _ => return Err(Fail::Internal("sample replay without parameters".into())),
         },
         known_at.0,
-        as_of.map_or(String::new(), |day| format!(" --as-of {day}")),
     );
     let total = render(population.total_book_value)?;
     let human = format!(

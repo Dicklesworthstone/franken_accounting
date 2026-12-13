@@ -2084,6 +2084,14 @@ mod bound_tests {
     fn the_first_matching_rule_decides_and_an_undecided_command_is_not_admitted() {
         assert_eq!(ops("post", None, None, &[], &[]), names(&["post"]));
         assert_eq!(ops("help", None, None, &[], &[]), names(&[]));
+        assert_eq!(
+            ops("draft", Some("promote"), None, &[], &[]),
+            names(&["approve"])
+        );
+        assert_eq!(
+            ops("draft", Some("promote"), None, &["--expect-source"], &[]),
+            names(&["approve", "read"])
+        );
         // Planning matches the read rule before the transition's operation.
         // A commit names close or reopen for an issued operator token. An
         // issued Human operator runs period transitions (ead3caec5); a dry
@@ -2275,6 +2283,7 @@ mod bound_tests {
             // The CLI checks whole-book reach for unbranched readers.
             ("draft", Some("list")),
             ("draft", Some("show")),
+            ("draft", Some("promote")),
             // An account-subtree reader can replay scoped period-activity
             // certificates matching its authorized reach. The CLI checks
             // whole-book reach for non-account-scoped tokens.
@@ -2283,6 +2292,7 @@ mod bound_tests {
             assert_eq!(judged(verb, sub, &[]), Some(true), "{verb} {sub:?}");
         }
         for (verb, sub, present) in [
+            ("draft", Some("promote"), &["--expect-source"][..]),
             ("tb", None, &["--summary", "--certify"][..]),
             ("statement", Some("diff"), &[][..]),
             ("statement", Some("trace"), &["--certify"][..]),
@@ -2380,7 +2390,18 @@ mod bound_tests {
             ),
             (
                 "unregistered subcommand",
-                planted("subcommands = [\"promote\"]", "subcommands = [\"promot\"]"),
+                planted(
+                    "subcommands = [\"promote\"]\nops = [\"approve\"]",
+                    "subcommands = [\"promot\"]\nops = [\"approve\"]",
+                ),
+                "`promot` is not a subcommand of draft",
+            ),
+            (
+                "unregistered subcommand on reviewed promotion",
+                planted(
+                    "subcommands = [\"promote\"]\nwhen_all = [\"--expect-source\"]",
+                    "subcommands = [\"promot\"]\nwhen_all = [\"--expect-source\"]",
+                ),
                 "`promot` is not a subcommand of draft",
             ),
             (

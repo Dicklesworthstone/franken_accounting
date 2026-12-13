@@ -1125,12 +1125,12 @@ impl McpRegistry {
             "FrankenAccounting over MCP: each call runs the accounting dispatcher under one trusted launch-bound principal, profile, capability and book. Start with `fa_orient_capabilities`. Tool arguments cannot contain as, grant, yes, keys, book, principal, profile, via or token; even null or false is refused as forbidden_argument. Input content travels inline: file, intent_file, plan_file, plan_out, review_out and certificate_out are refused as forbidden_path before dispatch unless the operator launched the server with an explicit --files <dir> containment root (fa-yha). Use dry_run: true on a period transition to receive its sealed proposal bytes without writing a file or changing the book. The Agent default reads but cannot publish accounting entries to trunk (FA-REF-013); it may rehearse a post, reverse, reserve or resolve with dry_run: true, and that plan commits for no one; or it may plan the same call into its own draft with draft: \"<name>\" (open one with fa_draft_manage, action new), which reaches trunk only when a Human approver promotes the draft on the host. An operator may explicitly launch the bounded Preparer profile. Dangerous commits remain unavailable through MCP until a separate confirmation exchange exists; planning does not authorize a commit. This is launch-time trust unless the operator launched the session with --token, an issued capability the kernel admits only against its journaled issuance. With a fad-held book, --token routes calls through daemon admission; launch-config sessions are refused. Rules: amounts are strings with their unit (\"1500.00 USD\"), never JSON numbers; effective dates are civil YYYY-MM-DD; historical report instant selectors remain available; recorded time is assigned by the journal; corrections are new entries — nothing is edited in place; never invent balancing legs, re-date entries to dodge period law, approve your own proposal, or cite a placeholder. A tool's first content block is the robot envelope's data; the second adds book, coordinate, certificate, warnings, next_actions and authority. Resources retain their data first and return launch authority in a second JSON block. Tool errors carry {type, message, recoverable, fix_hint, suggested_tool_calls, exit, refusal_id, cite, detail, authority}. A different identity or stronger authority requires an operator to launch a separate appropriately bound session.\n\nClusters:\n",
         );
         text.push_str("Use tools/list for full tool schemas and guidance, and resources/list for resource descriptions.\n");
+        text.push_str(
+            "The operator enables on-demand clusters at launch with the indicated fa-mcp flags.\n",
+        );
         for c in &self.clusters {
             let on_demand = if c.on_demand {
-                format!(
-                    " (on demand: the operator launches fa-mcp with --cluster {})",
-                    c.name
-                )
+                format!(" (on demand: --cluster {})", c.name)
             } else {
                 String::new()
             };
@@ -1395,11 +1395,36 @@ impl ToolSpec {
         // `forbidden_argument` for FORBIDDEN_ARGUMENTS, the `arguments` usage
         // error otherwise, with a spelling hint or the tool's declared
         // properties.
-        json!({
+        let mut schema = json!({
             "type": "object",
             "properties": props,
             "required": required,
-        })
+        });
+        if self.verb == "bank" {
+            for key in ["expect_manifest", "previous_import"] {
+                if let Some(field) = schema["properties"].get_mut(key) {
+                    field["pattern"] = json!("^(D:)?[0-9a-fA-F]{64}$");
+                }
+            }
+        }
+        if self.wire_name() == "fa_bank_import" {
+            schema["oneOf"] = json!([{"required": ["account"]}, {"required": ["instrument"]}]);
+        } else if self.wire_name() == "fa_bank_match" {
+            schema["oneOf"] = json!([
+                {"required": ["import"], "not": {"anyOf": [{"required":["text"]}, {"required":["bank_format"]}, {"required":["layout"]},
+                    {"required":["expect_manifest"]}, {"required":["previous_import"]}, {"required":["instrument"], "not":{"required":["draft"]}}]}},
+                {"required": ["text", "bank_format", "draft", "instrument"],
+                 "not": {"anyOf": [{"required":["import"]}, {"required":["as_known_at"]}, {"required":["expect_manifest"]}]}},
+                {"required": ["text", "bank_format", "draft", "instrument", "as_known_at", "expect_manifest"],
+                 "not": {"required":["import"]}}
+            ]);
+        }
+        if self.verb == "bank" && self.flags.iter().any(|flag| flag == "--layout") {
+            schema["if"] = json!({"required":["layout"]});
+            schema["then"] =
+                json!({"required":["bank_format"], "properties":{"bank_format":{"const":"csv"}}});
+        }
+        schema
     }
 
     /// The `[[dangerous]]` rows the covered subcommands carry.
@@ -1728,7 +1753,7 @@ impl ToolSpec {
             }
         };
         let known = self.property_names_with_files(reg, allow_files);
-        for key in obj.keys() {
+        for (key, value) in obj {
             if !known.iter().any(|k| k == key) {
                 let candidates: Vec<&str> = known.iter().map(String::as_str).collect();
                 let fix = match args::nearest(key, &candidates) {
@@ -1738,6 +1763,14 @@ impl ToolSpec {
                 return Err(ArgError {
                     message: format!("{wire}: unknown argument `{key}`"),
                     fix,
+                });
+            }
+            // The generic argv builder omits nulls. Dropping a bank selector
+            // could silently change the draft, prefix or matching window.
+            if matches!(wire.as_str(), "fa_bank_match" | "fa_bank_import") && value.is_null() {
+                return Err(ArgError {
+                    message: format!("{wire}: bank argument `{key}` cannot be null"),
+                    fix: format!("supply a value for `{key}` or omit it if optional"),
                 });
             }
         }
@@ -1764,6 +1797,90 @@ impl ToolSpec {
                 _ => true,
             })
         };
+        // An omitted intent selects whole-draft validation. Never turn
+        // malformed append input into a successful preview by dropping it.
+        if wire == "fa_draft_manage" && str_of("action")?.as_deref() == Some("plan") {
+            let append = supplied("intent") || supplied("intent_file");
+            for key in [
+                "intent",
+                "intent_file",
+                "evidence",
+                "event",
+                "description",
+                "reason",
+            ] {
+                if obj.contains_key(key) && (!append || !supplied(key)) {
+                    return Err(ArgError {
+                        message: format!("{wire}: invalid draft plan argument `{key}`"),
+                        fix: "pass just action and name to validate, or supply a complete intent to append".into(),
+                    });
+                }
+            }
+        }
+        if wire == "fa_bank_import"
+            && !matches!((str_of("account")?, str_of("instrument")?),
+                (Some(code), None) | (None, Some(code)) if !code.trim().is_empty())
+        {
+            return Err(ArgError {
+                message: "fa_bank_import requires exactly one ledger destination".into(),
+                fix: "pass either account or a registered BankAccount instrument code".into(),
+            });
+        }
+        if self.verb == "bank" {
+            for (key, source) in [
+                ("expect_manifest", "review"),
+                ("previous_import", "prior import"),
+            ] {
+                if obj.contains_key(key)
+                    && !str_of(key)?.is_some_and(|oid| {
+                        let hex = oid.strip_prefix("D:").unwrap_or(&oid);
+                        hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                    })
+                {
+                    return Err(ArgError {
+                        message: format!("{wire} requires a valid {key} when supplied"),
+                        fix: format!("copy the 64 hex digits of manifest_oid from the {source}"),
+                    });
+                }
+            }
+        }
+        if self.verb == "bank"
+            && obj.contains_key("layout")
+            && (str_of("bank_format")?.as_deref() != Some("csv") || !supplied("layout"))
+        {
+            return Err(ArgError {
+                message: format!("{wire}: layout requires a supplied CSV statement"),
+                fix: "pass bank_format csv and the complete layout as an inline JSON string".into(),
+            });
+        }
+        if wire == "fa_bank_match" {
+            let nonempty = |key: &str| {
+                obj.get(key)
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+            };
+            let retained = nonempty("import")
+                && !obj.contains_key("text")
+                && !obj.contains_key("bank_format")
+                && !obj.contains_key("expect_manifest")
+                && !obj.contains_key("previous_import")
+                && (!obj.contains_key("draft") || nonempty("draft"))
+                && (!obj.contains_key("instrument")
+                    || (nonempty("instrument") && nonempty("draft")));
+            let preview = !obj.contains_key("import")
+                && obj.contains_key("as_known_at") == obj.contains_key("expect_manifest")
+                && ["text", "bank_format", "instrument", "draft"]
+                    .into_iter()
+                    .all(nonempty);
+            if (!retained && !preview)
+                || (obj.contains_key("as_known_at") && !nonempty("as_known_at"))
+            {
+                return Err(ArgError {
+                    message: "fa_bank_match requires one retained or supplied source".into(),
+                    fix: "pass import (instrument also requires draft), or pass text, bank_format, instrument and draft. Only supplied input accepts previous_import. To repeat a preview add both as_known_at and expect_manifest".into(),
+                });
+            }
+        }
         let mut argv = vec![self.verb.clone()];
         let mut stdin: Option<Vec<u8>> = None;
         if let Some(sel) = &self.selector {
@@ -3649,12 +3766,85 @@ mod tests {
     }
 
     #[test]
+    fn draft_validation_cannot_absorb_a_malformed_append() {
+        let (mcp, reg) = embedded();
+        let tool = mcp.tool_by_wire("fa_draft_manage").unwrap();
+        let request = json!({"action":"plan","name":"march"});
+        let preview = tool.invocation(&mcp, reg, &request).unwrap();
+        assert!(preview.stdin.is_none());
+        assert!(!preview.argv.iter().any(|arg| arg == "--intent"));
+        for (key, value) in [
+            ("intent", JsonValue::Null),
+            ("intent", json!([])),
+            ("intent", json!("")),
+            ("event", JsonValue::Null),
+            ("evidence", json!([])),
+            ("evidence", json!(["D:sample"])),
+            ("reason", json!("missing intent")),
+        ] {
+            let mut invalid = request.clone();
+            invalid[key] = value;
+            assert!(tool.invocation(&mcp, reg, &invalid).is_err(), "{invalid}");
+        }
+        let append = tool
+            .invocation(
+                &mcp,
+                reg,
+                &json!({
+                    "action":"plan","name":"march","intent":{"class":"Original"}
+                }),
+            )
+            .unwrap();
+        assert!(append.stdin.is_some());
+        assert!(append.argv.iter().any(|arg| arg == "--intent"));
+    }
+
+    #[test]
     fn bank_tools_forward_complete_sources_and_bind_reconciliation_authority() {
         let (mcp, reg) = embedded();
         let import = mcp.tool_by_wire("fa_bank_import").expect("bank import");
         let schema = import.input_schema(&mcp, reg);
         assert_eq!(schema["properties"]["text"]["type"], json!("string"));
         assert!(schema["properties"].get("file").is_none());
+        assert_eq!(schema["properties"]["instrument"]["type"], json!("string"));
+        assert_eq!(
+            schema["properties"]["expect_manifest"]["type"],
+            json!("string")
+        );
+        for invalid in [
+            JsonValue::Null,
+            json!(""),
+            json!("D:bad"),
+            json!("f".repeat(63)),
+            json!("z".repeat(64)),
+        ] {
+            let args = json!({"text":"source", "bank_format":"csv", "account":"1000", "expect_manifest":invalid});
+            assert!(import.invocation(&mcp, reg, &args).is_err(), "{args}");
+            let args = json!({"text":"source", "bank_format":"csv", "account":"1000", "previous_import":invalid});
+            assert!(import.invocation(&mcp, reg, &args).is_err(), "{args}");
+        }
+        assert!(
+            !schema["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("account"))
+        );
+        assert_eq!(
+            schema["oneOf"],
+            json!([{"required": ["account"]}, {"required": ["instrument"]}])
+        );
+        let by_bank = import
+            .invocation(
+                &mcp,
+                reg,
+                &json!({"text":"source","bank_format":"csv","instrument":"OPERATING"}),
+            )
+            .expect("registered bank selector");
+        let by_bank_args =
+            fa_cli::args::parse(&by_bank.argv, &reg.value_flags(), &reg.switches()).unwrap();
+        assert_eq!(by_bank_args.flag("--instrument"), Some("OPERATING"));
+        assert_eq!(by_bank_args.flag("--account"), None);
+        assert_eq!(by_bank.stdin.as_deref(), Some(b"source".as_slice()));
         let invocation = import
             .invocation(
                 &mcp,
@@ -3675,6 +3865,11 @@ mod tests {
             Some(vec!["read", "post", "reconcile"]),
         );
         for arguments in [
+            json!({"text":"source", "bank_format":"camt053"}),
+            json!({"text":"source", "bank_format":"camt053", "account":"1000", "instrument":"OPERATING"}),
+            json!({"text":"source", "bank_format":"camt053", "account":"1000", "instrument":null}),
+            json!({"text":"source", "bank_format":"camt053", "account":null, "instrument":"OPERATING"}),
+            json!({"text":"source", "bank_format":"camt053", "instrument":" "}),
             json!({"bank_format": "camt053", "account": "1000"}),
             json!({"file": "/etc/passwd", "bank_format": "camt053", "account": "1000"}),
             json!({"text": "source", "bank_format": "camt053", "account": "1000", "grant": ["reconcile"]}),
@@ -3685,6 +3880,106 @@ mod tests {
             );
         }
         let matching = mcp.tool_by_wire("fa_bank_match").expect("bank match");
+        let schema = matching.input_schema(&mcp, reg);
+        assert_eq!(
+            schema["properties"]["previous_import"]["pattern"],
+            json!("^(D:)?[0-9a-fA-F]{64}$")
+        );
+        assert!(schema["properties"].get("file").is_none());
+        assert_eq!(schema["properties"]["layout"]["type"], json!("string"));
+        assert_eq!(
+            schema["properties"]["expect_manifest"]["pattern"],
+            json!("^(D:)?[0-9a-fA-F]{64}$")
+        );
+        for invalid in [
+            json!({"import":"  "}),
+            json!({"import":"ab".repeat(32), "as_known_at":null}),
+            json!({"import":"ab".repeat(32), "as_known_at":" "}),
+            json!({"import":"ab".repeat(32), "draft":null}),
+            json!({"import":"ab".repeat(32), "draft":"march", "instrument":null}),
+            json!({"import":"ab".repeat(32), "date_window":null}),
+            json!({"import":"ab".repeat(32), "draft":"  "}),
+            json!({"import":"ab".repeat(32), "draft":"march", "instrument":" "}),
+            json!({"import":"ab".repeat(32), "layout":"{}"}),
+            json!({"import":"ab".repeat(32), "previous_import":"cd".repeat(32)}),
+            json!({"text":"source","bank_format":"csv","instrument":"OPERATING","draft":"march","previous_import":"bad"}),
+            json!({"text":"source","bank_format":"csv","instrument":"OPERATING","draft":"march","layout":"layout.json"}),
+            json!({"text":"source","bank_format":"ofx","instrument":"OPERATING","draft":"march","layout":"{}"}),
+        ] {
+            assert!(
+                matching.invocation(&mcp, reg, &invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(
+            matching
+                .invocation(
+                    &mcp,
+                    reg,
+                    &json!({"import":"ab".repeat(32), "instrument":"OPERATING"}),
+                )
+                .is_err()
+        );
+        let inline = json!({"text":"source", "bank_format":"csv", "instrument":"OPERATING", "draft":"march"});
+        let mut linked = inline.clone();
+        let previous = "ab".repeat(32);
+        linked["previous_import"] = json!(previous);
+        let linked_preview = matching.invocation(&mcp, reg, &linked).unwrap();
+        let linked_args =
+            fa_cli::args::parse(&linked_preview.argv, &reg.value_flags(), &reg.switches()).unwrap();
+        assert_eq!(
+            linked_args.flag("--previous-import"),
+            Some(previous.as_str())
+        );
+        assert_eq!(linked_preview.stdin.as_deref(), Some(b"source".as_slice()));
+        let preview = matching.invocation(&mcp, reg, &inline).expect("preview");
+        assert_eq!(preview.stdin.as_deref(), Some(b"source".as_slice()));
+        let parsed =
+            fa_cli::args::parse(&preview.argv, &reg.value_flags(), &reg.switches()).unwrap();
+        assert_eq!(parsed.positional, vec!["bank", "match", "-"]);
+        assert_eq!(parsed.flag("--instrument"), Some("OPERATING"));
+        assert_eq!(parsed.flag("--draft"), Some("march"));
+        for field in ["instrument", "bank_format", "draft", "text"] {
+            let mut missing = inline.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                matching.invocation(&mcp, reg, &missing).is_err(),
+                "{missing}"
+            );
+        }
+        for field in ["import", "as_known_at", "file"] {
+            let mut mixed = inline.clone();
+            mixed[field] = json!("17");
+            assert!(matching.invocation(&mcp, reg, &mixed).is_err(), "{mixed}");
+        }
+        let mut replay = inline.clone();
+        replay["expect_manifest"] = json!("ab".repeat(32));
+        assert!(matching.invocation(&mcp, reg, &replay).is_err());
+        replay["as_known_at"] = json!("17");
+        let mut no_window = replay.clone();
+        no_window["date_window"] = JsonValue::Null;
+        assert!(matching.invocation(&mcp, reg, &no_window).is_err());
+        let checked = matching.invocation(&mcp, reg, &replay).unwrap();
+        assert_eq!(checked.stdin, preview.stdin);
+        let parsed =
+            fa_cli::args::parse(&checked.argv, &reg.value_flags(), &reg.switches()).unwrap();
+        assert_eq!(parsed.flag("--as-known-at"), Some("17"));
+        assert_eq!(
+            parsed.flag("--expect-manifest"),
+            Some("ab".repeat(32).as_str())
+        );
+        for key in ["as_known_at", "expect_manifest"] {
+            for invalid in [JsonValue::Null, json!(""), json!(" ")] {
+                let mut bad = replay.clone();
+                bad[key] = invalid;
+                assert!(matching.invocation(&mcp, reg, &bad).is_err(), "{bad}");
+            }
+        }
+        replay["expect_manifest"] = json!("not-an-oid");
+        assert!(matching.invocation(&mcp, reg, &replay).is_err());
+        let mixed =
+            json!({"import":"ab".repeat(32),"expect_manifest":"ab".repeat(32),"as_known_at":"17"});
+        assert!(matching.invocation(&mcp, reg, &mixed).is_err());
         let invocation = matching
             .invocation(
                 &mcp,

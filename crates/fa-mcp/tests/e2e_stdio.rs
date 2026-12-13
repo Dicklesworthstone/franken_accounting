@@ -3476,6 +3476,24 @@ fn an_agent_plans_into_a_draft_and_a_host_controller_promotes_it() {
         .as_str()
         .expect("the entry promotion creates")
         .to_string();
+    let before = head(&b);
+    let (error, text, result) = call_tool(
+        &mut mcp,
+        "fa_draft_manage",
+        json!({"action": "plan", "name": "agent-close"}),
+    );
+    assert!(!error, "{text}");
+    let metadata: JsonValue =
+        fastmcp_rust::serde_json::from_str(result["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(metadata["events"], json!(["draft_preview"]));
+    let preview: JsonValue = fastmcp_rust::serde_json::from_str(&text).unwrap();
+    assert_eq!(preview["member_count"], json!(1));
+    assert_eq!(preview["snapshot_seq"], json!(before + 1));
+    assert_eq!(preview["plan_digest"].as_str().unwrap().len(), 64);
+    assert_eq!(
+        access_receipts_since(&b, before, "mcp-agent"),
+        ["draft plan"]
+    );
     let (error, text, _) = call_tool(
         &mut mcp,
         "fa_draft_manage",
@@ -3516,6 +3534,308 @@ fn an_agent_plans_into_a_draft_and_a_host_controller_promotes_it() {
         "the promoted entry is on trunk: {text}"
     );
     assert_eq!(mcp.finish(), 0);
+}
+
+fn bank_instrument_book(label: &str) -> (PathBuf, PathBuf, String) {
+    let dir = tmp(label);
+    let book = dir.join("book");
+    let b = book.display().to_string();
+    cli_data(&[
+        "book",
+        "create",
+        "--book",
+        &b,
+        "--name",
+        "MCP intake",
+        "--json",
+    ]);
+    for (verb, action, body) in [
+        (
+            "chart",
+            "import",
+            r#"{"accounts":[{"code":"1000","name":"Bank","type":"Asset","unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"}]}"#,
+        ),
+        (
+            "party",
+            "add",
+            r#"{"code":"BANK","kind":"Bank","name":"Bank"}"#,
+        ),
+        (
+            "instrument",
+            "add",
+            r#"{"code":"OPERATING","name":"Operating bank","kind":"BankAccount","unit":"USD","held_at":"BANK","mirrors":"1000"}"#,
+        ),
+    ] {
+        let path = dir.join(format!("{verb}.json"));
+        std::fs::write(&path, body).unwrap();
+        cli_data(&[verb, action, path.to_str().unwrap(), "--book", &b, "--json"]);
+    }
+    (dir, book, b)
+}
+
+const OPERATING_CSV: &str = "sequence_number,instrument_id,currency,statement_date,opening_balance,closing_balance,booking_date,value_date,side,amount,counterparty,reference\n1,EXT-1,USD,2026-03-31,0.00,50.00,2026-03-15,2026-03-15,CRDT,50.00,Payer,SALE-1\n";
+
+#[test]
+fn bank_preview_over_stdio_matches_a_draft_and_writes_only_an_access_receipt() {
+    let (dir, book, b) = bank_instrument_book("bank-preview");
+    cli_data(&[
+        "period",
+        "create",
+        "--fiscal-year",
+        "2026",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    cli_data(&["period", "open", "FY2026-P03", "--book", &b, "--json"]);
+    let evidence = source_document(&dir, &b);
+    cli_data(&[
+        "draft", "new", "march", "--as", "preparer", "--book", &b, "--json",
+    ]);
+    let intent = dir.join("cash.json");
+    std::fs::write(&intent,r#"{"class":"Original","effective_date":"2026-03-15","idempotency_key":"draft-sale","legs":[{"side":"debit","account":"1000","amount":"50.00 USD","memo":"SALE-1"},{"side":"credit","account":"4000","amount":"50.00 USD"}]}"#).unwrap();
+    let plan = cli_data(&[
+        "post",
+        "--draft",
+        "march",
+        "--intent",
+        intent.to_str().unwrap(),
+        "--as",
+        "preparer",
+        "--evidence",
+        &evidence,
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let plan: JsonValue = fastmcp_rust::serde_json::from_str(&plan).unwrap();
+    let before = head(&b);
+    let mut mcp = Mcp::start_with(
+        &book,
+        &[
+            "--cluster",
+            "fa.bank",
+            "--grant",
+            "read",
+            "--grant",
+            "reconcile",
+        ],
+    );
+    mcp.discover();
+    let (error, out, _) = call_tool(
+        &mut mcp,
+        "fa_bank_match",
+        json!({"text":OPERATING_CSV,"instrument":"OPERATING","bank_format":"csv","draft":"march"}),
+    );
+    assert!(!error, "{out}");
+    let review: JsonValue = fastmcp_rust::serde_json::from_str(&out).unwrap();
+    assert_eq!(review["continuity"], json!("unretained_preview"));
+    assert_eq!(review["trunk_closing_difference"], json!("50.00 USD"));
+    assert_eq!(review["closing_difference"], json!("0.00 USD"));
+    assert_eq!(review["proposed_count"], json!(1));
+    assert_eq!(review["unchanged_exact_lines"], json!([]));
+    assert_eq!(review["added_exact_lines"], json!([1]));
+    assert_eq!(review["lost_exact_lines"], json!([]));
+    let proposal = &review["proposals"][0];
+    assert_eq!(proposal["entry_ref"]["vid"], plan["entry"]);
+    assert_eq!(proposal.get("confirmation_command"), Some(&JsonValue::Null));
+    for field in ["counterparty", "reference"] {
+        assert_eq!(
+            proposal[field]["source"],
+            json!(format!(
+                "preview:{}",
+                proposal["line_document_oid"].as_str().unwrap()
+            ))
+        );
+    }
+    assert_eq!(mcp.finish(), 0);
+    assert_eq!(
+        access_receipts_since(&b, before, "mcp-agent"),
+        ["bank match"]
+    );
+    let lookup = cli_data(&[
+        "entry",
+        "show",
+        plan["entry"].as_str().unwrap(),
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let entry: JsonValue = fastmcp_rust::serde_json::from_str(&lookup).unwrap();
+    assert_eq!(entry["found"], json!(false));
+
+    // A second, declared interpretation exercises the hosted inline layout
+    // path. Both previews see the same cash leg without retaining evidence.
+    let layout = r#"{"version":1,"name":"download-v1","headers":["Date","Description","Amount"],"delimiter":";","decimal_separator":",","date_format":"DD/MM/YYYY","booking_date":"Date","reference":"Description","amount":{"column":"Amount","positive":"credit"},"statement":{"instrument_id":"EXT-1","sequence_number":1,"currency":"USD","statement_date":"2026-03-31","opening_balance":"0,00","closing_balance":"50,00"}}"#;
+    let csv = "Date;Description;Amount\r\n15/03/2026;SALE-1;50,00\r\n";
+    let before = head(&b);
+    let mut agent = Mcp::start_with(
+        &book,
+        &[
+            "--cluster",
+            "fa.bank",
+            "--grant",
+            "read",
+            "--grant",
+            "reconcile",
+        ],
+    );
+    agent.discover();
+    let (error, out, _) = call_tool(
+        &mut agent,
+        "fa_bank_match",
+        json!({"text":csv,"bank_format":"csv","layout":layout,"instrument":"OPERATING","draft":"march"}),
+    );
+    assert!(!error, "{out}");
+    let custom: JsonValue = fastmcp_rust::serde_json::from_str(&out).unwrap();
+    assert_eq!(custom["proposals"][0]["entry_ref"], proposal["entry_ref"]);
+    assert_ne!(custom["manifest_oid"], review["manifest_oid"]);
+    assert_eq!(agent.finish(), 0);
+    assert_eq!(
+        access_receipts_since(&b, before, "mcp-agent"),
+        ["bank match"]
+    );
+
+    // Reopening and logging another read advances the book. The historical
+    // review must still reproduce the complete original draft response.
+    let before = head(&b);
+    let mut reviewer = Mcp::start_with(
+        &book,
+        &[
+            "--cluster",
+            "fa.bank",
+            "--grant",
+            "read",
+            "--grant",
+            "reconcile",
+        ],
+    );
+    reviewer.discover();
+    let mut replay = json!({
+        "text": OPERATING_CSV, "bank_format": "csv", "instrument": "OPERATING",
+        "draft": "march", "as_known_at": review["known_at"].to_string(),
+        "expect_manifest": review["manifest_oid"]
+    });
+    // The read's own access receipt must not make a future prefix admissible.
+    let mut future = replay.clone();
+    future["as_known_at"] = json!((before + 1).to_string());
+    let (error, out, _) = call_tool(&mut reviewer, "fa_bank_match", future);
+    assert!(error, "{out}");
+    assert_eq!(structured_error(&out)["refusal_id"], "FA-REF-168");
+    assert!(!out.contains("SALE-1"));
+    let (error, out, _) = call_tool(&mut reviewer, "fa_bank_match", replay.clone());
+    assert!(!error, "{out}");
+    let repeated: JsonValue = fastmcp_rust::serde_json::from_str(&out).unwrap();
+    assert_eq!(repeated, review);
+    replay["expect_manifest"] = custom["manifest_oid"].clone();
+    let (error, out, _) = call_tool(&mut reviewer, "fa_bank_match", replay);
+    assert!(error, "{out}");
+    assert_eq!(structured_error(&out)["refusal_id"], "FA-REF-032");
+    assert!(!out.contains("SALE-1"));
+    assert_eq!(reviewer.finish(), 0);
+    assert_eq!(
+        access_receipts_since(&b, before, "mcp-agent"),
+        ["bank match", "bank match"]
+    );
+
+    // Keep the amount and reference identical. Only the exact reviewed
+    // bytes may cross the publication boundary under the preparer grant.
+    let mut preparer = Mcp::start_with(
+        &book,
+        &[
+            "--cluster",
+            "fa.bank",
+            "--profile",
+            "preparer",
+            "--grant",
+            "read",
+            "--grant",
+            "post",
+            "--grant",
+            "reconcile",
+        ],
+    );
+    preparer.discover();
+    let args = json!({"text":csv, "bank_format":"csv", "instrument":"OPERATING", "layout":layout, "expect_manifest":custom["manifest_oid"]});
+    let mut altered = args.clone();
+    altered["text"] = json!(csv.replace("\r\n", "\n"));
+    let (error, out, _) = call_tool(&mut preparer, "fa_bank_import", altered);
+    assert!(error, "{out}");
+    assert_eq!(structured_error(&out)["refusal_id"], json!("FA-REF-032"));
+    let (error, out, _) = call_tool(&mut preparer, "fa_bank_import", args.clone());
+    assert!(!error, "{out}");
+    let first: JsonValue = fastmcp_rust::serde_json::from_str(&out).unwrap();
+    assert_eq!(first["already_recorded"], json!(false));
+    assert_eq!(first["manifest_oid"], custom["manifest_oid"]);
+    let (error, out, _) = call_tool(&mut preparer, "fa_bank_import", args);
+    assert!(!error, "{out}");
+    let retry: JsonValue = fastmcp_rust::serde_json::from_str(&out).unwrap();
+    assert_eq!(retry["already_recorded"], json!(true));
+    assert_eq!(retry["receipt_hash"], first["receipt_hash"]);
+    // The launch grants allow intake but not full disclosure of an earlier
+    // source. Naming its real manifest cannot make that evidence readable.
+    let next = json!({
+        "text": OPERATING_CSV, "bank_format": "csv", "instrument": "OPERATING",
+        "previous_import": first["manifest_oid"], "draft": "march"
+    });
+    let (error, out, _) = call_tool(&mut preparer, "fa_bank_match", next.clone());
+    assert!(error, "{out}");
+    assert_eq!(structured_error(&out)["refusal_id"], json!("FA-REF-142"));
+    assert!(!out.contains("SALE-1"));
+    let mut intake = next;
+    intake.as_object_mut().unwrap().remove("draft");
+    let (error, out, _) = call_tool(&mut preparer, "fa_bank_import", intake);
+    assert!(error, "{out}");
+    assert_eq!(structured_error(&out)["refusal_id"], json!("FA-REF-142"));
+    assert!(!out.contains("SALE-1"));
+    assert_eq!(preparer.finish(), 0);
+}
+
+#[test]
+fn bank_import_over_stdio_uses_the_registered_ledger_destination() {
+    let (_dir, book, b) = bank_instrument_book("bank-instrument");
+    let source = OPERATING_CSV;
+    let launch = [
+        "--cluster",
+        "fa.bank",
+        "--grant",
+        "read",
+        "--grant",
+        "post",
+        "--grant",
+        "reconcile",
+    ];
+    let before = head(&b);
+    let mut agent = Mcp::start_with(&book, &launch);
+    agent.discover();
+    let (error, out, _) = call_tool(
+        &mut agent,
+        "fa_bank_import",
+        json!({"bank_format":"csv", "instrument":"ABSENT", "text":source}),
+    );
+    assert!(error, "{out}");
+    assert_eq!(structured_error(&out)["refusal_id"], json!("FA-REF-013"));
+    assert_eq!(agent.finish(), 0);
+    assert_eq!(head(&b), before);
+
+    let mut preparer = Mcp::start_with(
+        &book,
+        &[&launch[..], &["--profile", "preparer"][..]].concat(),
+    );
+    preparer.discover();
+    let mut import = |args| {
+        let (error, out, _) = call_tool(&mut preparer, "fa_bank_import", args);
+        assert!(!error, "{out}");
+        fastmcp_rust::serde_json::from_str::<JsonValue>(&out).unwrap()
+    };
+    let first = import(json!({"bank_format":"csv", "instrument":"OPERATING", "text":source}));
+    assert_eq!(first["account"], json!("1000"));
+    assert_eq!(first["unit"], json!("USD"));
+    assert_eq!(first["already_recorded"], json!(false));
+    let retry = import(json!({"bank_format":"csv", "account":"1000", "text":source}));
+    assert_eq!(retry["already_recorded"], json!(true));
+    assert_eq!(first["manifest_oid"], retry["manifest_oid"]);
+    assert_eq!(preparer.finish(), 0);
 }
 
 #[test]
@@ -3814,6 +4134,14 @@ fn bank_history_over_stdio_preserves_releases_and_source_authority() {
             "FA-REF-142",
             3,
         ),
+        // Even the existence of the draft is immaterial to this caller.
+        // The original governed statement must be authorized first.
+        (
+            "fa_bank_match",
+            json!({"import": manifest, "draft": "absent-draft"}),
+            "FA-REF-142",
+            3,
+        ),
         (
             "fa_bank_status",
             json!({"import": manifest}),
@@ -3876,6 +4204,7 @@ fn bank_history_over_stdio_preserves_releases_and_source_authority() {
             "bank reconciliation",
             "bank reconciliation",
             "bank match",
+            "bank match", // The draft review also admitted a read before FA-REF-142.
             "bank status",
         ],
         "each admitted read leaves one receipt; confirmation and forbidden arguments none"
@@ -5707,6 +6036,56 @@ fn the_audit_cluster_draws_and_evaluates_the_clis_sample() {
         access_receipts_since(&b, session_start, "mcp-agent"),
         ["sample uniform", "sample mus", "sample evaluate"]
     );
+
+    cli_data(&[
+        "chart",
+        "role",
+        "1200",
+        "receivable",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let pin = head(&b).to_string();
+    let mut audit = Mcp::start_with(&book, &["--cluster", "fa.audit"]);
+    audit.discover();
+    let fiscal = json!({
+        "method": "mus", "population": "ar-open", "seed": 20260115,
+        "interval": "300.00 USD", "as_known_at": pin, "period": "FY2026"
+    });
+    let (error, text, _) = call_tool(&mut audit, "fa_audit_sample", fiscal.clone());
+    assert!(!error, "{text}");
+    let reported = parse(&text);
+    assert_eq!(reported[0]["selection"], "ar-open", "{text}");
+    assert_eq!(reported[0]["population_count"], 3);
+    assert_eq!(reported[1]["population_total"], "1050.00 USD");
+    let mut altered = fiscal;
+    altered["expect_population"] = json!("00".repeat(32));
+    let (error, text, _) = call_tool(&mut audit, "fa_audit_sample", altered);
+    assert!(error && !text.contains("population_count"), "{text}");
+    assert_eq!(audit.finish(), 0);
+
+    let mut forensics = Mcp::start_with(&book, &["--cluster", "fa.forensics"]);
+    forensics.discover();
+    for (tool, name) in [
+        ("fa_forensics_jet", "jet"),
+        ("fa_forensics_benford", "benford"),
+    ] {
+        let (error, text, _) = call_tool(
+            &mut forensics,
+            tool,
+            json!({"known_at":pin,"period":"FY2026"}),
+        );
+        assert!(!error, "{text}");
+        let batch = parse(&text);
+        assert_eq!(batch[0]["scope_digest"], reported[0]["scope_digest"]);
+        assert_eq!(
+            batch[0]["population_count"],
+            if name == "jet" { 3 } else { 6 }
+        );
+        assert_eq!(batch.as_array().unwrap().last().unwrap()["family"], name);
+    }
+    assert_eq!(forensics.finish(), 0);
 }
 
 /// fa-5c1: the query cluster runs the CLI's `fa query`. The same statement

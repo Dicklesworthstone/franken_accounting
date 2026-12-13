@@ -1236,26 +1236,16 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         period: &str,
         known_at: Option<CommitSeq>,
     ) -> Outcome<crate::CertifiedReport> {
-        let at = match self
-            .prepare_functional_report(cx, principal, capability, known_at, true)
-            .await?
-        {
-            Ok(at) => at,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        let result = self.certify_report(
+        self.certify_report_with_history(
             cx,
+            principal,
+            capability,
             crate::ReportSelection::DeclaredFunctionalConsolidation {
                 period: period.to_string(),
             },
-            Some(at),
-        )?;
-        if let Err(refusal) =
-            self.admit_functional_report(cx, principal, capability, Some(at), true)?
-        {
-            return Ok(Err(refusal));
-        }
-        Ok(result)
+            known_at,
+        )
+        .await
     }
 
     /// Bind the original TimeEvidence observations as well as the resolved

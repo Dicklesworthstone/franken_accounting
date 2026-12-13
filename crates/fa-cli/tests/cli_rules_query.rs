@@ -3,6 +3,8 @@
 //! and automatic rule derivation (split from `tests/cli.rs`, fa-r8zg.5).
 #![forbid(unsafe_code)]
 
+#[path = "cli_rules_query/audit_scope.rs"]
+mod audit_scope;
 mod cli_support;
 use cli_support::*;
 
@@ -3581,6 +3583,108 @@ fn robot_docs_query_examples_run_on_the_example_book() -> std::io::Result<()> {
         let out = ok(&["query", statement, "--json"]);
         assert!(!out.trim().is_empty(), "{statement}");
     }
+    Ok(())
+}
+
+#[test]
+fn period_lineage_replays_the_open_control_and_original_after_reversal() -> std::io::Result<()> {
+    let (book, evidence, dir) = envelope_book("lineage-replay")?;
+    let ok = |args: &[&str]| {
+        let (exit, out, err) = fa(Some(&book), args);
+        assert_eq!(exit, 0, "{args:?}\n{out}\n{err}");
+        out
+    };
+    let intent = write(
+        &dir,
+        "rent.json",
+        r#"{"effective_date":"2026-03-01","idempotency_key":"rent","legs":[{"side":"debit","account":"6000","amount":"9.00 USD"},{"side":"credit","account":"1000","amount":"9.00 USD"}]}"#,
+    );
+    let posted = doc(&ok(&[
+        "post",
+        "--intent",
+        &intent,
+        "--evidence",
+        &evidence,
+        "--json",
+    ]));
+    let vid = text(&posted, "vid");
+    let controls = doc(&ok(&[
+        "query",
+        &format!(
+            "MATCH (e:Entry) WHERE e.class = {} RETURN e FOR PERIOD 'FY2026-P03'",
+            fa_model::EntryClass::PERIOD_CONTROL.0
+        ),
+        "--json",
+    ]));
+    let openings = arr(&controls, "rows");
+    assert_eq!(openings.len(), 1, "{controls:?}");
+    let control = &openings[0].as_arr().unwrap()[0];
+    assert_ne!(control, &json::s(vid));
+    let statement = "MATCH (e:Entry) CALL fa.lineage_net(e) YIELD net_legs RETURN e, net_legs FOR PERIOD 'FY2026-P03' EFFECTIVE AT '2026-03-01'";
+    let file = dir.join("lineage.cert").display().to_string();
+    let out = ok(&[
+        "query",
+        statement,
+        "--certify",
+        "--certificate-out",
+        &file,
+        "--json",
+    ]);
+    let lines = out.lines().collect::<Vec<_>>();
+    assert_eq!(lines.len(), 2);
+    let certified = doc(lines[0]);
+    let oid = text(&doc(lines[1]), "oid").to_owned();
+    let check = |result: &Json, expected: [&str; 2]| {
+        let records = arr(result, "rows");
+        assert_eq!(records.len(), 2);
+        assert!(records.contains(&Json::Arr(vec![control.clone(), Json::Arr(Vec::new())])));
+        let monetary = records
+            .iter()
+            .filter_map(Json::as_arr)
+            .find(|row| row[0] == json::s(vid))
+            .unwrap();
+        let legs = monetary[1].as_arr().unwrap();
+        assert_eq!(legs.len(), 2);
+        let mut positions = [text(&legs[0], "net"), text(&legs[1], "net")];
+        positions.sort_unstable();
+        assert_eq!(positions, expected);
+    };
+    check(&certified, ["-9.00 USD", "9.00 USD"]);
+    ok(&[
+        "reverse",
+        vid,
+        "--reason",
+        "Duplicate",
+        "--effective",
+        "2026-03-25",
+        "--json",
+    ]);
+    let before = ok(&["book", "info", "--json"]);
+    check(
+        &doc(&ok(&["query", statement, "--json"])),
+        ["0.00 USD", "0.00 USD"],
+    );
+    for source in [format!("C:{oid}"), file] {
+        assert_eq!(doc(&ok(&["replay", &source, "--json"])), certified);
+    }
+    let (exit, refused, _) = fa(
+        Some(&book),
+        &[
+            "query",
+            "MATCH (l:Leg) CALL fa.lineage_net(l) YIELD net_legs RETURN l, net_legs",
+            "--certify",
+            "--json",
+        ],
+    );
+    assert_eq!(exit, 3, "{refused}");
+    assert_eq!(field(&refused, "event"), Some("error"));
+    assert_eq!(
+        text(&doc(&refused), "refusal_id"),
+        "FA-REF-188",
+        "{refused}"
+    );
+    assert_eq!(refused.lines().count(), 1);
+    assert_eq!(ok(&["book", "info", "--json"]), before);
     Ok(())
 }
 

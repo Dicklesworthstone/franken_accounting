@@ -39,6 +39,7 @@ fn kite(f: &mut Fixture) -> Vec<BankMatchRecorded> {
                     format: BankFormat::Csv,
                     bytes: bytes.into_bytes(),
                     previous_manifest: None,
+                    expected_manifest: None,
                 },
             ))
             .unwrap()

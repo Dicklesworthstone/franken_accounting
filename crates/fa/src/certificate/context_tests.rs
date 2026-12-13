@@ -594,6 +594,90 @@ fn legal_tick_and_policy_updates_do_not_rewrite_the_original_symbol_evidence() {
 }
 
 #[test]
+fn reopened_functional_certificate_requires_authenticated_entry_births_even_at_head() {
+    let runtime = RuntimeBuilder::new().build().unwrap();
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let cx = PurposeContexts::narrow_runtime_root(&root);
+    let vfs = cx.commit().with_restriction(MemVfs::new).unwrap();
+    let directory = Path::new("functional-certificate-births");
+    let mut book = runtime
+        .block_on(AsyncBook::create_with_vfs(
+            &cx,
+            vfs.clone(),
+            directory,
+            BookKeys::for_development(SEED),
+            spec(),
+            Entropy::deterministic(u64::from(SEED)),
+        ))
+        .unwrap();
+    populate(&runtime, &cx, &mut book);
+    let at = book.head(&cx).unwrap();
+    let selection = crate::ReportSelection::FunctionalTrialBalance(
+        super::TrialBalanceSelection::Activity(vec![PERIOD.into()]),
+    );
+    let reference = book
+        .certify_report(&cx, selection.clone(), Some(at))
+        .unwrap()
+        .unwrap();
+    runtime.block_on(book.db.compact(&cx.commit())).unwrap();
+    drop(book);
+    let mut book = runtime
+        .block_on(AsyncBook::open_with_vfs(
+            &cx,
+            vfs,
+            directory,
+            BookKeys::for_development(SEED),
+            Entropy::deterministic(u64::from(SEED) + 2),
+        ))
+        .unwrap();
+    let root_before = book.db.partition_root().unwrap();
+    let cold = book
+        .certify_report(&cx, selection.clone(), Some(at))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(cold.code, fa_journal::refusal::code::REPLAY_UNSUPPORTED);
+    assert_eq!(cold.exit, fa_journal::exit::FOUNDATION);
+    let producer = cap(&["read", "produce"]);
+    for denied in [
+        cap(&["read"]),
+        cap(&["produce"]),
+        producer.clone().for_accounts(&["1000"]).unwrap(),
+        producer.clone().for_periods(&[PERIOD]).unwrap(),
+        producer.clone().known_at_most(CommitSeq(at.0 - 1)),
+        producer.clone().expiring_at(at),
+    ] {
+        let refusal = runtime
+            .block_on(book.certify_report_with_history(
+                &cx,
+                PRINCIPAL,
+                &denied,
+                selection.clone(),
+                Some(at),
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.exit, fa_journal::exit::SAFETY);
+        assert!(matches!(
+            book.db.delta_since(CommitSeq(0)),
+            Err(ReadError::DeltaCursorRetired { retained_after, frontier, .. })
+                if retained_after == at && frontier == at
+        ));
+    }
+    let certified = runtime
+        .block_on(book.certify_report_with_history(&cx, PRINCIPAL, &producer, selection, None))
+        .unwrap()
+        .unwrap();
+    assert!(book.db.delta_since(CommitSeq(0)).is_ok());
+    assert_eq!(certified.report, reference.report);
+    assert_eq!(
+        certified.certificate.canonical_bytes().unwrap(),
+        reference.certificate.canonical_bytes().unwrap()
+    );
+    assert_eq!(book.head(&cx).unwrap(), at);
+    assert_eq!(book.db.partition_root().unwrap(), root_before);
+}
+
+#[test]
 fn checkpointed_prefix_books_load_genesis_only_after_current_whole_book_admission() {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     for (original_digest, forge_current) in [

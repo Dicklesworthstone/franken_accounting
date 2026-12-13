@@ -1490,6 +1490,7 @@ fn run_small_importer_workload(
                     format: BankFormat::Mt940,
                     bytes: mt940_bytes,
                     previous_manifest: prev_bank_manifest,
+                    expected_manifest: None,
                 },
             )
             .unwrap()

@@ -24,6 +24,7 @@ fn close(f: &mut Fixture) -> (BankReconciliationRecorded, VId) {
                 format: BankFormat::Csv,
                 bytes: CSV.as_bytes().to_vec(),
                 previous_manifest: None,
+                expected_manifest: None,
             },
         ))
         .unwrap()

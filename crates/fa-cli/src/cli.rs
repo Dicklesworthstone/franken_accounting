@@ -2338,6 +2338,7 @@ fn access_record(
                     .is_some_and(|sub| matches!(sub.as_str(), "bank-coverage" | "fx-rates"))));
     let plan_delivery = period_plan_only(verb, args)
         || close_task_plan_only(verb, args)
+        || draft_preview_only(verb, args)
         || post_plan_only(verb, args);
     if !(read_only || ordinary_read || protected_read || reconciliation_read || plan_delivery) {
         return Ok(None);
@@ -2831,6 +2832,12 @@ fn close_task_plan_only(verb: &str, args: &Args) -> bool {
         && args.flag_all("--approval").is_empty()
 }
 
+fn draft_preview_only(verb: &str, args: &Args) -> bool {
+    verb == "draft"
+        && args.positional.get(1).is_some_and(|sub| sub == "plan")
+        && args.flag("--intent").is_none()
+}
+
 /// These concrete handlers prepare and abort the real posting transaction.
 /// No other verb may use a dry-run flag to bypass its confirmation gate.
 fn post_plan_only(verb: &str, args: &Args) -> bool {
@@ -3000,7 +3007,13 @@ fn bound_scope_refusal(
     }
     let mut reach = fa_policy::Reach::whole_book(true);
     if capability.known_at_pin().is_some() {
-        reach.observes = if matches!(args.positional.as_slice(), [verb, subcommand]
+        reach.observes = if matches!(args.positional.as_slice(), [verb] if verb == "jet" || verb == "benford")
+            && let Ok(Some(selection)) = FiscalSelection::parse(args, "--known-at")
+        {
+            // Only the fiscal execution path guarantees this exact prefix
+            // for every member. Keep all other whole-book caveats intact.
+            fa_policy::Observes::At(selection.request.known_at)
+        } else if matches!(args.positional.as_slice(), [verb, subcommand]
             if verb == "verify" && subcommand == "registers")
             && args.switch("--functional")
             && let [value] = args.flag_all("--as-known-at").as_slice()
@@ -3397,6 +3410,8 @@ enum HostPath {
     Content,
     /// A review event read from the file.
     Review,
+    /// A bank import layout. Stdin is reserved for the statement.
+    BankLayout,
     /// An input file of `fa document import run`.
     ImportRun,
     /// An input file: a positional chart, account, party, instrument, entity,
@@ -3405,8 +3420,8 @@ enum HostPath {
     /// `--from-source`, `--aging-certificate`, `--control-certificate`), or a
     /// rule's golden corpus (`--golden`, a file or directory).
     Input,
-    /// One of the fixed files read by `verify export ads`.
-    AdsMember,
+    /// One of the fixed files read by `verify export ads|part370`.
+    PackageMember,
 }
 
 /// Every host path a command line names, in argument order within each kind.
@@ -3488,6 +3503,13 @@ fn host_path_arguments<'a>(
     }
     let sub = args.positional.get(1).map(String::as_str);
     let detail = args.positional.get(2).map(String::as_str);
+    if (verb, sub) == ("bank", Some("import")) {
+        for value in args.flag_all("--layout") {
+            if value != "-" && !crate::bank::inline_layout(value) {
+                paths.push(("--layout", value.into(), HostPath::BankLayout));
+            }
+        }
+    }
     // Flags that read a host file only under one verb (elsewhere the same
     // spelling names something else, e.g. `capability issue --template`).
     let scoped: &[&'static str] = match (verb, sub, detail) {
@@ -3543,12 +3565,21 @@ fn host_path_arguments<'a>(
             && digits.len() == 64
             && digits.bytes().all(|byte| byte.is_ascii_hexdigit());
         if input != "-" && !retained {
-            if (verb, sub, detail) == ("verify", Some("export"), Some("ads")) {
-                for name in crate::export::ADS_FILES {
+            let package: Option<(&str, &[&str])> = match (verb, sub, detail) {
+                ("verify", Some("export"), Some("ads")) => {
+                    Some(("ADS package file", &crate::export::ADS_FILES))
+                }
+                ("verify", Some("export"), Some("part370")) => {
+                    Some(("Part 370 package file", &crate::export::PART370_FILES))
+                }
+                _ => None,
+            };
+            if let Some((label, members)) = package {
+                for name in members {
                     paths.push((
-                        "ADS package file",
+                        label,
                         format!("{input}/{name}").into(),
-                        HostPath::AdsMember,
+                        HostPath::PackageMember,
                     ));
                 }
             } else {
@@ -3595,13 +3626,14 @@ fn admit_bound_files(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Result<(), Fail
             HostPath::Review => {
                 "pass the review event's complete bytes hex string in review, or forward it on stdin with -; MCP accepts no host file paths (fa-yha)"
             }
+            HostPath::BankLayout => "pass the complete bank CSV layout as inline JSON",
             HostPath::ImportRun => {
                 "forward the complete input on stdin with -; MCP accepts no host file paths (fa-yha)"
             }
             HostPath::Input => {
                 "forward the complete input on stdin with -; report replay also accepts a retained C:<oid>. MCP uses inline chart, text, or certificate properties (fa-yha)"
             }
-            HostPath::AdsMember => "place the ADS package under a configured --files root (fa-yha)",
+            HostPath::PackageMember => "place the package under a configured --files root (fa-yha)",
         };
         check_path(argument, &value, kind == HostPath::Output, fix)?;
     }
@@ -3671,11 +3703,12 @@ fn admit_daemon_files(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Result<(), Fai
             HostPath::Review => {
                 "pass the review event's complete bytes hex string in --review, or forward it on stdin with -"
             }
+            HostPath::BankLayout => "pass the complete bank CSV layout as inline JSON",
             HostPath::ImportRun => "forward the complete input on stdin with -",
             HostPath::Input => {
                 "forward the complete input on stdin with -; report replay also accepts a retained C:<oid>"
             }
-            HostPath::AdsMember => "place the ADS package under the daemon's configured files root",
+            HostPath::PackageMember => "place the package under the daemon's configured files root",
         };
         check_path(argument, &value, kind == HostPath::Output, fix)?;
     }
@@ -4546,7 +4579,7 @@ const GUIDE: &str = "fa robot-docs guide\n\
 12. Corrections require a registered reason: `fa reverse <vid> --reason WrongAccount --json` derives the opposite legs and retains the target's date by default; --effective selects an explicit same-or-later admissible period. A Reversal passed to `fa post` likewise carries `reason`, for example \"WrongAmount\". `fa entry show <reversal vid> --json` reports the immutable supersession and its reason. Other requires a description; no reason code proves the explanation true.\n\
 13. Retain a report for replay: `fa tb --period FY2026-P03 --certify --json`, `fa explain balance 1000 --period FY2026-P03 --certify --json`, and `fa open-items --account 1000 --certify --json` retain the report's certificate in the book. Each emits its original report event followed by report_certificate, binding the selector, known-at, historical account metadata and native history. `fa replay C:<oid> --json` reproduces the original report, and `fa certificate status C:<oid> --json` names later relevant entries without changing it. --certificate-out report.cert also writes a new external copy, never overwriting one. File and complete inline hex remain accepted; MCP accepts the returned oid or bytes as certificate. Certification writes metadata, never accounting entries; uncertified reads do not write. Scope is fa-fold-over-prefix with embedded-owner authority.\n\
 14. Rehearse an entry before writing: add --dry-run to post, reverse, reserve or resolve. The actual posting laws run, their staged transaction is aborted, and one plan event returns the exact sealed proposal, native effects digest, snapshot and complete canonical bytes. --plan-out <new-file> saves a private binary copy without replacing a file. Review it, then `fa commit --plan <file|-> --json` with the same owner --as and --grant; stdin accepts the bytes hex string. MCP uses fa_post_commit_plan with plan set to that string and keeps its launch-bound capability unchanged: ordinary Preparer plans can commit, Agent trunk posting still refuses, and dangerous void commits remain unavailable until separate confirmation exists. A first commit atomically retains its graph Certificate and CITES edge; an exact retry returns plan_committed with already_recorded=true. Any intervening book publication invalidates this first same-snapshot plan and requires another dry run. --balancing works with --dry-run, --draft and --scenario: the request is retained and the preview shows its exact admitted amount; drafts retain the reviewed effects and refuse changed amounts on promotion. Planning collects no new approvals. A dry-run void releases nothing; the owner explicitly confirms its exact artifact, while MCP must ask the operator to separately prepare and confirm a release. Public plan digests are data fields, never native object-store OIDs in the envelope.\n\
-15. An Agent (or anyone) works on a draft (plan §15.2): `fa draft new <name>`, then the same post, reverse, reserve or resolve command with --draft <name> (or `fa draft plan <name> --intent <file|->`). Every append rehearses the whole ordered draft, so later intents can use earlier members' effects. The exact reviewed entries are retained; later members and --balancing requests see the staged availability. Nothing reaches trunk. `fa draft show <name> --json` lists the planned intents and the entries a promotion will create. A principal holding approve who is not the draft's owner runs `fa draft promote <name> --yes`: every intent is admitted again against current trunk (period law, ceilings, revocation, evidence) and its resolved entry must still match the retained review. All post in one batch, or none do; the planner stays each entry's principal. `fa draft discard <name>` closes a draft without posting. Over MCP the fa.draft cluster is on demand (`fa-mcp --cluster fa.draft`); promotion is host-only.\n\
+15. An Agent (or anyone) works on a draft (plan §15.2): `fa draft new <name>`, then the same post, reverse, reserve or resolve command with --draft <name> (or `fa draft plan <name> --intent <file|->`). Use `fa draft plan <name> --json` without --intent to validate the existing draft at the current head. Over MCP use fa_draft_manage with action plan and just the name. Every append rehearses the whole ordered draft, so later intents can use earlier members' effects. The exact reviewed entries are retained; later members and --balancing requests see the staged availability. Nothing reaches trunk. `fa draft show <name> --json` lists the planned intents and the entries a promotion will create. A principal holding approve who is not the draft's owner runs `fa draft promote <name> --yes`: every intent is admitted again against current trunk (period law, ceilings, revocation, evidence) and its resolved entry must still match the retained review. All post in one batch, or none do; the planner stays each entry's principal. `fa draft discard <name>` closes a draft without posting. Over MCP the fa.draft cluster is on demand (`fa-mcp --cluster fa.draft`); promotion is host-only.\n\
 16. Correct an entry in one step: `fa reverse <vid> --reason WrongAmount --replace-with corrected.json --json` posts the exact reversal and the corrected entry together, both or neither, citing the target under one reason (event corrected). corrected.json is an ordinary entry intent (legs, optional effective_date and description); its date and period default to the target's.\n\
 17. Export for an auditor or another ledger: `fa export ads|saft|csv-gl|beancount|hledger|ndjson --period FY2026-P03 [--out <new path>] --json` writes what the trial balance folds (pending holds excluded) with its export coordinate certificate; ads writes four tables into a new directory. It needs read and produce. Over MCP the fa.io cluster is on demand.\n\
 18. Maintain the chart and the REA graph: `fa chart open <account.json> --opened <day>`, `fa chart close <code> --on <day>`, `fa chart promote <code> --on <day>`; `fa party add <party.json>`, `fa party relate <from> <to> --kind owns --basis equity_voting --valid-from <day> --pct 51/100`, `fa instrument add <instrument.json>`, `fa entity add <entity.json>` (a legal entity's jurisdiction, functional unit and life span; a code declared at book creation is lifted), `fa party bind <code> --external-id qbo:55`, `fa party identifiers <code> --identifier bank_account=<value>... --key <change-id>` (replaces the party's identifier set under a named change; values sealed, never echoed; host-only over MCP). Each is a journaled schema change (schema_change authority) and no date defaults to today. Events then name parties with --participant and instruments with --resource <label>:<amount>:<instrument>.\n\
@@ -7500,11 +7533,89 @@ fn admit_named_draft_write(book: &Book, capability: &Capability, name: &str) -> 
     Ok(())
 }
 
+/// Validate the owner's retained requests at one head. No Plan record or
+/// promotion authority is produced. Bound delivery still journals access.
+fn preview_open_draft(ctx: &mut Ctx<'_>, args: &Args, name: &str) -> Result<(), Fail> {
+    for flag in [
+        "--evidence",
+        "--event",
+        "--date",
+        "--description",
+        "--reason",
+        "--balancing",
+    ] {
+        if args.flag(flag).is_some() {
+            return Err(usage(
+                format!("{flag} does not apply to whole-draft validation"),
+                "supply only the draft name to validate, or append with --intent <file|->",
+            ));
+        }
+    }
+    let capability = ctx.capability(args, &["post"])?;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        admit_named_draft_write(book, &capability, name)
+    })?;
+    let preview = book.preview_draft(&capability, name)??;
+    let at = match &preview {
+        Some(plan) => plan.snapshot_seq(),
+        None => book.head()?,
+    };
+    let (count, digest, human) = match preview {
+        Some(plan) => {
+            let count = plan.members().len();
+            let digest = hex(&plan.digest().map_err(fa::BookError::from)?);
+            (
+                count,
+                s(&digest),
+                format!(
+                    "draft {name} validated {count} intent(s) at {} without appending or posting\nplan digest {digest}",
+                    at.0
+                ),
+            )
+        }
+        None => (0, Json::Null, format!("draft {name} is empty at {}", at.0)),
+    };
+    ctx.out.at_prefix(&book, at);
+    ctx.out.event(
+        "draft_preview",
+        vec![
+            (
+                "draft",
+                s(format!(
+                    "{:032x}",
+                    fa_model::draft_vid(book.context().book_id, name).0
+                )),
+            ),
+            ("name", s(name)),
+            ("snapshot_seq", Json::Int(i128::from(at.0))),
+            ("member_count", Json::Int(count as i128)),
+            ("plan_digest", digest),
+        ],
+        &human,
+    );
+    Ok(())
+}
+
 /// `fa draft new|plan|list|show|promote|discard` (plan §15.2, bead fa-s7x):
 /// an intent log that reaches trunk only when a principal holding `approve`
 /// who is not its owner promotes it, replaying every intent in one batch.
 fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let sub = args.positional.get(1).map(String::as_str);
+    let source_hint =
+        "use the source_digest from the current close dry-run --draft or bank match --draft review";
+    let expected_source = match args.flag_all("--expect-source").as_slice() {
+        [] => None,
+        [digest] if sub == Some("promote") => Some(
+            parse_digest(digest, "--expect-source")
+                .map_err(|_| usage("--expect-source requires 64 hex digits", source_hint))?,
+        ),
+        _ => {
+            return Err(usage(
+                "--expect-source applies once to draft promote",
+                source_hint,
+            ));
+        }
+    };
     match sub {
         Some("new") => {
             let name = draft_name(args, "new")?.to_string();
@@ -7533,11 +7644,20 @@ fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Ok(())
         }
         Some("plan") => {
-            let name = draft_name(args, "plan")?.to_string();
+            let name = draft_name(args, "plan")?;
+            if draft_preview_only("draft", args) {
+                return preview_open_draft(ctx, args, name);
+            }
+            if args.flag_all("--intent").len() > 1 {
+                return Err(usage(
+                    "draft plan takes at most one --intent",
+                    "supply one intent or an atomic batch in a single file",
+                ));
+            }
             let path = args.require("--intent", "entry.json (or - for stdin)")?;
             let text = ctx.files.read_text(path)?;
             let doc = parse_json(path, &text)?;
-            plan_document_into_draft(ctx, args, &name, None, &doc)
+            plan_document_into_draft(ctx, args, name, None, &doc)
         }
         Some("list") => {
             let drafts = if ctx.authority.is_some() || args.flag("--token").is_some() {
@@ -7644,15 +7764,26 @@ fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         Some("promote") => {
             let name = draft_name(args, "promote")?.to_string();
-            let capability = ctx.capability(args, &["approve"])?;
+            let capability = if expected_source.is_some() {
+                ctx.capability(args, &["approve", "read"])?
+            } else {
+                ctx.capability(args, &["approve"])?
+            };
             let mut book = ctx.books.open_admitted(args, |book| {
                 book.admit_draft_promote(&capability, &name)??;
+                if expected_source.is_some() {
+                    admit_whole_book_read(book, &capability, &[], "promoting a reviewed draft")?;
+                }
                 Ok(())
             })?;
             let date = control_date(args, &book)?;
             let default_desc = format!("promote draft {name}");
             let description = args.flag("--description").unwrap_or(&default_desc);
-            let promoted = book.promote_draft(capability, &name, date, description)??;
+            let promoted = if let Some(source) = expected_source {
+                book.promote_reviewed_draft(capability, &name, date, description, source)??
+            } else {
+                book.promote_draft(capability, &name, date, description)??
+            };
             ctx.out.at_book(&book)?;
             ctx.out.event(
                 "draft_promoted",
@@ -13565,6 +13696,159 @@ pub(crate) fn known_at_flag(
                 Some(instant.unix_ns()),
             ))
         }
+    }
+}
+
+pub(crate) struct FiscalSelection {
+    pub request: fa::fiscal_audit::FiscalRequest,
+    expected: Option<[u8; 32]>,
+}
+
+impl FiscalSelection {
+    /// Parse before opening a book. An instant, HEAD or a second selector
+    /// cannot silently change the population under review.
+    pub(crate) fn parse(args: &Args, pin: &str) -> Result<Option<Self>, Fail> {
+        let fix = format!(
+            "--period FY2025 {pin} <seq> [--engagement <code>] [--expect-chain <digest>] [--expect-population <digest>]"
+        );
+        let Some(period) = args.flag("--period") else {
+            if args.flag("--engagement").is_some()
+                || args.flag("--expect-population").is_some()
+                || args.flag("--expect-chain").is_some()
+            {
+                return Err(usage("a fiscal population needs --period", &fix));
+            }
+            return Ok(None);
+        };
+        if [
+            "--period",
+            "--engagement",
+            "--expect-chain",
+            "--expect-population",
+            pin,
+            "--budget",
+        ]
+        .iter()
+        .any(|flag| args.flag_all(flag).len() > 1)
+            || [
+                "--effective-through",
+                "--as-of",
+                "--as-known-at",
+                "--known-at",
+            ]
+            .iter()
+            .any(|flag| *flag != pin && args.flag(flag).is_some())
+        {
+            return Err(usage("conflicting fiscal selectors", &fix));
+        }
+        let year = period
+            .strip_prefix("FY")
+            .filter(|y| y.len() == 4 && y.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|y| y.parse().ok())
+            .ok_or_else(|| usage("expected a fiscal year such as FY2025", &fix))?;
+        let known_at = args
+            .flag(pin)
+            .filter(|p| p.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|p| p.parse().ok())
+            .filter(|seq| *seq > 0)
+            .map(CommitSeq)
+            .ok_or_else(|| {
+                usage(
+                    "a fiscal population needs a positive recorded sequence",
+                    &fix,
+                )
+            })?;
+        let engagement = args.flag("--engagement").map(str::to_owned);
+        if engagement.as_ref().is_some_and(|name| {
+            name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        }) {
+            return Err(usage("expected a single engagement code", &fix));
+        }
+        let expected = args
+            .flag("--expect-population")
+            .map(|value| parse_digest(value, "--expect-population"))
+            .transpose()?;
+        Ok(Some(Self {
+            request: fa::fiscal_audit::FiscalRequest {
+                year,
+                known_at,
+                engagement,
+                expected_chain: args
+                    .flag("--expect-chain")
+                    .map(|value| parse_digest(value, "--expect-chain"))
+                    .transpose()?,
+            },
+            expected,
+        }))
+    }
+
+    pub(crate) fn emit(
+        &self,
+        out: &Out,
+        scope: &fa::fiscal_audit::FiscalScope,
+        population: &fa::fiscal_audit::FiscalPopulation,
+    ) -> Result<(), Fail> {
+        if self
+            .expected
+            .is_some_and(|digest| digest != population.population_digest)
+        {
+            return Err(Refusal::new(
+                fa::fiscal_audit::code::FISCAL_REPLAY_MISMATCH,
+                exit::REFUSAL,
+                "the fiscal population does not match the reviewed digest",
+                "plan §15.6",
+                "replay the original book, firm, engagement, year, sequence and selection",
+            )
+            .into());
+        }
+        let period = format!("FY{:04}", scope.request.year);
+        out.effective(format!("period:{period}"));
+        out.event(
+            "audit_scope",
+            vec![
+                ("period", s(&period)),
+                ("known_at", Json::Int(i128::from(scope.request.known_at.0))),
+                ("book_id", s(hex(&scope.book.0))),
+                ("branch", s("trunk")),
+                ("principal", s(format!("{:032x}", scope.principal.0))),
+                (
+                    "engagement",
+                    scope.request.engagement.as_deref().map_or(Json::Null, s),
+                ),
+                (
+                    "engagement_digest",
+                    scope.engagement_digest.map_or(Json::Null, |d| s(hex(&d))),
+                ),
+                ("calendar", s(&scope.calendar)),
+                ("calendar_digest", s(hex(&scope.calendar_digest))),
+                ("periods", Json::Arr(scope.periods.iter().map(s).collect())),
+                ("effective_from", s(scope.from.render())),
+                ("effective_through", s(scope.through.render())),
+                ("journal_digest", s(hex(&scope.journal_digest))),
+                (
+                    "substrate_chain_commitment",
+                    s(hex(&scope.substrate_chain_commitment)),
+                ),
+                ("scope_digest", s(hex(&scope.scope_digest))),
+                ("selection", s(&population.selection)),
+                ("population_count", Json::Int(population.count as i128)),
+                ("population_digest", s(hex(&population.population_digest))),
+                ("result_digest", s(hex(&population.result_digest))),
+            ],
+            &format!(
+                "{period} {} through {} at {} — {} {} — {}",
+                scope.from,
+                scope.through,
+                scope.request.known_at.0,
+                population.count,
+                population.selection,
+                hex(&population.population_digest)
+            ),
+        );
+        Ok(())
     }
 }
 

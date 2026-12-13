@@ -120,6 +120,16 @@ fa gl aging --reconcile --account 1200 --as-of 2026-03-31 --as-known-at 42 \
 fa gl cash-flow --account 1000 --from 2026-03-01 --to 2026-03-31 --policy cash-policy.json --book ./books/acme --json
 ```
 
+**Reading with a restricted token.** A reader limited to Cash can use
+`fa tb --period FY2026-P03 --activity` to see the March cash movement from a
+sale. The response says `mode: scoped_activity`. Its debits and credits can
+differ because the revenue leg is outside the reader's accounts. Cumulative
+and functional balances require broader authority. For that same reader,
+`fa entry show <vid>` returns `found: false` for the sale, just as it does
+for a missing entry. The reader needs visibility of every leg and the entry's
+period to see the whole sale. Entry lookup by ID reads HEAD and refuses a
+token pinned to a historical sequence.
+
 Omitting `--as-known-at` selects the current head; the response records the resolved sequence. A later backdated entry appears at head but cannot change a report at an earlier sequence. `--as-known-at` also accepts an RFC 3339 instant when the book contains retained TimeEvidence ticks. It resolves the latest recorded sequence in the matching tick bucket, reports the original frontier and both brackets under `coordinate.time_evidence`, and refuses an instant before the first tick. Numeric UTC offsets and up to nine fractional digits are exact. `--as-of` remains a civil-date selector. These reports are exact payload folds; `tb` can retain a replay certificate as described below. The [persistent CLI tests](./crates/fa-cli/tests/cli.rs) exercise book creation, chart installation, posting, reporting, retained replay, refusals and recovery with the actual binary.
 
 Functional-currency trial balances also review existing drafts and scenarios:
@@ -589,6 +599,28 @@ delivered every batch. For that, recipients can check a certified reconciliation
 against an independently retained source extract, including its batch keys, detail
 Workpapers, row count and gross debit and credit totals. See the
 [external-feed population manifest](docs/external_feed_manifest.md).
+
+### Checking a Part 370 delivery
+
+Two packages for April 10 can both replay correctly if a backdated deposit
+arrived between exports. With read and verify authority on the source book,
+check the delivery against the date, recorded sequence and deposit count
+from the request. If you retained the original export receipt independently,
+you can also require its package digest.
+
+```sh
+fa verify export part370 ./delivery --book ./bank --json \
+  --expect-as-of 2026-04-10 --expect-known-at "$appointment_seq" \
+  --expect-accounts 5 --expect-package "$package_digest"
+```
+
+Set `appointment_seq` from the order's `recorded_at` and `package_digest`
+from `part370_exported.data.certificate_digest`. The digest on
+`export_verified` identifies the journal. Copying expectations from the
+submitted directory defeats this check. Each flag is optional. A mismatch
+exits 8, and `--expect-accounts 0` requires an empty deposit population.
+With no expectations, verification replays the four files, owner rows and
+certificate at the package's own date and sequence.
 
 ### ADS export columns and text versions
 
@@ -2317,6 +2349,16 @@ for its synchronous operations and delegates to the same implementation. This le
 lab runtime supply cancellation, budgets, scheduling and filesystem faults
 without a second accounting implementation.
 
+After reopening a directory, call
+`book.certify_report_with_history(principal, &capability, selection, Some(seq))`
+on a mutable `Book` with whole-book Read and Produce authority. On
+`AsyncBook`, pass the purpose contexts first and await the result. The call
+loads retained history as needed without advancing the journal. Even a
+functional report at HEAD must authenticate the original entries behind its
+valuations. Use `certify_report` when that history is already resident.
+To replay supplied bytes, use `replay_report_artifact_for_with_history` with
+the expected report and independently obtained digest.
+
 Tick recording, bounded expiry and reversal sweeps, and their backlog reads
 also use this async core. The `Book` timing adapters accept the caller's
 context. The kernel takes automatic effects only from a corroborated committed
@@ -2791,8 +2833,21 @@ fa case determine 1 --on 2025-03-03 --authority <minutes-oid> --book acme.fabook
 # plans as one scratch batch and shows the stock trial-balance change; --branch draft:<name> reads that rehearsal in
 # tb, statement, explain and gl; fa diff compares two recorded frontiers of trunk today, and comparing a branch is
 # target fa-s7x).
-fa draft new close-2026-03 --book acme.fabook --json
-fa close dry-run --period FY2026-P03 --draft close-2026-03 --json
+fa draft new close-2026-03 --as preparer --book acme.fabook --json
+# After staging entries, the owner can recheck every member against the current book.
+# Omit --intent to validate without appending. An empty draft returns zero members
+# and a null plan_digest. A bound session still records access.
+fa draft plan close-2026-03 --as preparer --book acme.fabook --json
+# An independent controller reviews the effects before promotion.
+fa close dry-run --period FY2026-P03 --draft close-2026-03 --book acme.fabook --as controller --json
+# After reviewing the entries, paste data.source_digest from this review.
+# A bank match --draft review of the same plans at the same prefix also works.
+# An opening comparison with no planned entries cannot authorize promotion.
+read -r source_digest
+fa draft promote close-2026-03 --expect-source "$source_digest" --as controller --yes --book acme.fabook --json
+# This requires whole-book read and approve. Any intervening commit requires a fresh
+# review. A retry after promotion checks the original prefix and returns the same receipt.
+# The digest binds the draft and book prefix. Bank confirmations still require separate review.
 # Target (fa-s7x):
 fa diff --from draft:close-2026-03 --to trunk --json
 
@@ -2814,6 +2869,19 @@ fa procedure run graph.layering --budget 5000000 --book acme.fabook --json
 fa chart role 1950 suspense --book acme.fabook --json
 fa chart roles --book acme.fabook --json
 fa procedure run jet.suspense_aging --effective-through 2025-12-31 --book acme.fabook --json
+
+# Replace 812 with the recorded sequence under review. FY2025 follows the book's calendar.
+# For a witnessed audit, verify the checkpoint with fa-verify checkpoint first.
+# Use its through_seq for 812 and pass its substrate_chain_commitment via --expect-chain.
+# Add --engagement <code> to all three for the opening firm and its full-year engagement.
+fa jet --period FY2025 --known-at 812 --book acme.fabook --json
+fa benford --scope expenses --period FY2025 --known-at 812 --book acme.fabook --json
+fa sample mus --population ar-open --period FY2025 --as-known-at 812 --seed 20260115 --interval "50000.00 USD" --book acme.fabook --json
+# Compare audit_scope.scope_digest across the three. JET counts whole posted entries.
+# Benford counts live expense legs before each test's currency, side and magnitude filters.
+# Open AR includes earlier invoices less relief through the last fiscal day.
+# For replay, pass --expect-population with that command's audit_scope.population_digest.
+# These are advisory analyses. ADS extraction, checkpoint signatures and approval are separate.
 
 # Audit samples reproducible from a declared seed, over an account's open items at one recorded coordinate, and the Stringer bound over the audited values (available today).
 fa sample mus --account 1200 --seed 20260115 --interval "5000.00 USD" --as-of 2025-12-31 --book acme.fabook --json
@@ -2846,7 +2914,66 @@ fa-verify ads ads-cash-fy2025-12 --key <checkpoint_public_key> --through 20453 -
 
 # Reconcile the bank: retain the statement (camt.053/052, a bank's standard BAI2 file, OFX, SWIFT MT940, CSV) for its cash account, propose matches against cash-leg memos, confirm them one line at a time with `fa bank confirm`, and attest the statement close with `fa bank reconcile`; matching replays the complete statement, so the owner opts in with --grant privileged (available today).
 fa bank import stmt-2026-03.camt053.xml --bank-format camt053 --account 1010 --book acme.fabook --json
+# If a BankAccount is registered, replace --account 1010 with --instrument OPERATING.
+# Import and fetch resolve its unique ledger mapping before opening the source.
+# The statement must use the instrument currency, even on a multicurrency account.
+# The external account identifier remains a separate field in the source.
 fa bank match --import <manifest_oid> --grant privileged --book acme.fabook --json
+
+# Before intake, compare the statement with an open draft, even before planning the first entry.
+fa bank match - --bank-format camt053 --draft close-03 --instrument OPERATING --book acme.fabook --json < stmt-2026-03.camt053.xml
+# In MCP use fa_bank_match with text, bank_format, draft and instrument.
+# For a custom CSV, pass --bank-format csv and --layout with inline JSON.
+# The MCP layout property takes the same JSON as a string.
+# CLI import also accepts a layout file. Through fad the file must be under --files-root.
+# This needs whole-book read and reconcile. Existing claims still require full evidence access.
+# With continuity=unretained_preview the IDs describe an in-memory interpretation.
+# Text tagged preview:<line_oid> came from the supplied bytes. D:<line_oid> refers to retained evidence.
+# A bound session records access. Preview creates no import receipt, statement or confirmation.
+# With no plans, draft_entries is empty and rehearsal_known_at equals known_at.
+# The opening source_digest identifies the draft at that prefix and cannot promote a later plan.
+# Review unmatched lines, plan supported entries, then rerun the same comparison.
+# unchanged_exact_lines lists statement ordinals with the same unique cash leg in both views.
+# added_exact_lines lists lines that gain a unique match. Check lost_exact_lines for matches
+# that lose uniqueness, even when the draft brings the closing difference to zero.
+# These lists exclude active claims. A proposed match still needs independent confirmation.
+# To revisit a preview after the draft changes, resupply the exact bytes and options.
+# Copy known_at and manifest_oid from the earlier result. Keep the same actor and date window.
+fa bank match - --bank-format camt053 --draft close-03 --instrument OPERATING --as-known-at <known_at> --expect-manifest <manifest_oid> --book acme.fabook --json < stmt-2026-03.camt053.xml
+# Use HEAD in place of the sequence to compare later plans with the same statement.
+# In MCP supply as_known_at as a string and expect_manifest together.
+# The manifest pins the interpretation. Check source_digest for the draft and each
+# proposal_digest for the match. Current permissions and policy still apply.
+# A policy change can invalidate the review. Resupplying bytes cannot prove when they arrived.
+# With plans, the source_digest for promotion binds only the draft and book prefix.
+# An authorized importer can pin the interpretation to the preview's manifest_oid.
+fa bank import stmt-2026-03.camt053.xml --bank-format camt053 --instrument OPERATING --expect-manifest <manifest_oid> --book acme.fabook --json
+# In MCP pass expect_manifest to fa_bank_import. Changed bytes, ledger mapping, parser,
+# layout or predecessor conflict even on retry. This does not approve the draft or a match.
+
+# To continue a retained statement chain, use the same previous manifest for
+# preview, replay and import. Full access to every previous source is required.
+fa bank match - --bank-format camt053 --draft close-03 --instrument OPERATING --previous-import <february_manifest_oid> --grant privileged --book acme.fabook --json < stmt-2026-03.camt053.xml
+# Check predecessor.receipt_hash and verified_predecessors. March still has
+# continuity=unretained_preview until a separate import records its evidence.
+fa bank import stmt-2026-03.camt053.xml --bank-format camt053 --instrument OPERATING --previous-import <february_manifest_oid> --expect-manifest <march_manifest_oid> --grant privileged --book acme.fabook --json
+# MCP uses previous_import. Current launch profiles lack privileged access,
+# so a chain requiring full bank statement disclosure needs the authorized CLI.
+
+# Compare the same retained statement against every planned entry in an open March draft.
+fa bank match --import <manifest_oid> --draft close-03 --grant privileged --book acme.fabook --json
+# Add --instrument <code> to check the registered BankAccount before opening
+# the statement. The account and unit must match the manifest and identify
+# one instrument. This checks the ledger mapping, not external ownership.
+# To repeat the review, add --as-known-at with the returned known_at on trunk.
+# With plans, rehearsal_known_at and draft_entries describe the in-memory replay.
+# Before the first plan both views use the original prefix and draft_entries is empty.
+# Compare trunk_closing_difference with closing_difference to see the effect of the draft.
+# A zero difference can still hide unmatched lines. Review the individual proposals.
+# Draft proposal digests cannot confirm matches. After authorized promotion,
+# rerun bank match without --draft and review the fresh confirmation commands.
+# Statement intake still requires a separate authorized import. MCP launch
+# profiles cannot grant themselves access to a governed statement.
 
 # But for the breach: fork a scenario at the current trunk, run the receipts the contract would have produced in it (never on trunk), and diff it against trunk per account (available today; the scenario is a scratch replay of the trunk prefix plus its intents; reads take --branch scenario:<name>). --certify retains the diff as a certificate: trunk certified natively at the fork, the scenario bound to exactly the intents it held, so fa replay reproduces the damages schedule byte for byte later, and fa certificate status names the intents run since.
 fa scenario fork but-for-breach --from 2025-07-01 --evidence <contract_oid> --book acme.fabook --json

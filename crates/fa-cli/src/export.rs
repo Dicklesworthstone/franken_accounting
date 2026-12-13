@@ -651,7 +651,7 @@ fn files_json(files: &[ExportFile], inline: bool) -> Vec<Json> {
 const PART370_EXAMPLE: &str = "fa export part370 --as-of YYYY-MM-DD [--as-known-at HEAD|<seq>|<RFC3339>] [--out <new dir>] --json";
 
 /// The files of a Part 370 package, in the order they are written.
-const PART370_FILES: [&str; 5] = [
+pub(crate) const PART370_FILES: [&str; 5] = [
     "customer.txt",
     "account.txt",
     "account_participant.txt",
@@ -1472,6 +1472,132 @@ fn first_difference(expected: &[ExportFile], found: &[String]) -> Option<(&'stat
 
 const PART370_VERIFY_CITE: &str = "plan §15.6 workflow 3 (the Part 370 package reproduces each figure from the book) and its Part370_Certificate.toml (journal_certificate_digest over the journal coordinate; certificate_digest, fa.formats.fdic_part370.v1, over that coordinate, the four files and the owner aggregation)";
 
+const PART370_REQUEST: &str = "fa verify export part370 <dir> [--expect-as-of YYYY-MM-DD] [--expect-known-at <seq>] [--expect-accounts <count>] [--expect-package <64-hex package digest>] --book <dir> --json";
+
+/// The recipient supplies these independently. Never derive a missing
+/// expectation from the submitted certificate or use one to move a read.
+struct Part370Request {
+    as_of: Option<DateDay>,
+    known_at: Option<u64>,
+    accounts: Option<u64>,
+    package: Option<String>,
+}
+
+impl Part370Request {
+    fn parse(args: &Args) -> Result<Self, Fail> {
+        if args.flag("--period").is_some() || args.flag("--fiscal-year").is_some() {
+            return Err(usage(
+                "a Part 370 request selects an end-of-day date with --expect-as-of",
+                PART370_REQUEST,
+            ));
+        }
+        let once = |flag: &str| {
+            if args.flag_all(flag).len() > 1 {
+                return Err(usage(
+                    format!("{flag} may appear only once"),
+                    PART370_REQUEST,
+                ));
+            }
+            Ok(args.flag(flag))
+        };
+        let number = |flag: &str, minimum: u64| {
+            once(flag)?
+                .map(|value| {
+                    value
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| *n >= minimum && value.bytes().all(|b| b.is_ascii_digit()))
+                        .ok_or_else(|| {
+                            usage(
+                                format!("{flag} needs a decimal integer of at least {minimum}"),
+                                PART370_REQUEST,
+                            )
+                        })
+                })
+                .transpose()
+        };
+        let as_of = once("--expect-as-of")?
+            .map(|date| {
+                DateDay::parse(date)
+                    .map_err(|e| usage(format!("--expect-as-of: {e}"), PART370_REQUEST))
+            })
+            .transpose()?;
+        let package = once("--expect-package")?
+            .map(|digest| {
+                crate::cli::parse_digest(digest, "--expect-package")
+                    .map(|bytes| hex(&bytes))
+                    .map_err(|_| {
+                        usage(
+                            "--expect-package needs the 64-hex certificate_digest from a trusted part370_exported receipt",
+                            PART370_REQUEST,
+                        )
+                    })
+            })
+            .transpose()?;
+        Ok(Self {
+            as_of,
+            known_at: number("--expect-known-at", 1)?,
+            accounts: number("--expect-accounts", 0)?,
+            package,
+        })
+    }
+
+    fn check(
+        &self,
+        path: &str,
+        bank: &fa_formats::part370::Part370BankBook,
+        reproduced: &fa_formats::part370::Part370OutputBundle,
+    ) -> Result<(), Fail> {
+        let fix = "obtain the export for the requested date, recorded sequence and deposit population. Compare --expect-package with certificate_digest from the independently retained part370_exported receipt";
+        let mismatch = |flag: &str, actual: String| Fail::Verification {
+            message: format!(
+                "the replayed Part 370 package does not match {flag} (actual {actual})"
+            ),
+            detail: obj(vec![
+                ("format", s("part370")),
+                ("file", s(path)),
+                ("expectation", s(flag)),
+                ("actual", s(actual)),
+            ]),
+            cite: Some(PART370_VERIFY_CITE.into()),
+            fix: Some(fix.into()),
+        };
+        if self
+            .as_of
+            .is_some_and(|date| date != reproduced.effective_date)
+        {
+            return Err(mismatch(
+                "--expect-as-of",
+                reproduced.effective_date.render(),
+            ));
+        }
+        let seq = bank.coordinate.known_at_seq;
+        if self.known_at.is_some_and(|at| at != seq) {
+            return Err(mismatch("--expect-known-at", seq.to_string()));
+        }
+        if self
+            .accounts
+            .is_some_and(|n| usize::try_from(n).ok() != Some(bank.accounts.len()))
+        {
+            return Err(mismatch(
+                "--expect-accounts",
+                bank.accounts.len().to_string(),
+            ));
+        }
+        if self
+            .package
+            .as_ref()
+            .is_some_and(|digest| digest != &reproduced.certificate_digest_hex)
+        {
+            return Err(mismatch(
+                "--expect-package",
+                reproduced.certificate_digest_hex.clone(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// `fa verify export part370 <dir>` (plan §15.6 workflow 3, bead
 /// `fa-p370`). The package's certificate names its end-of-day effective
 /// date and known-at prefix; the book's deposits, parties, balances and
@@ -1489,6 +1615,7 @@ fn verify_part370_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result<(
             VERIFY_EXAMPLE,
         ));
     }
+    let request = Part370Request::parse(args)?;
     let capability = ctx.capability(args, &["read", "verify"])?;
     for op in [Op::Read, Op::Verify] {
         fa_policy::require(
@@ -1590,7 +1717,7 @@ fn verify_part370_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result<(
             effective_date.render(),
         )));
     }
-    let (_, expected, _) = part370_package(&bank)?;
+    let (reproduced, expected, _) = part370_package(&bank)?;
     let package = Part370OutputBundle {
         coordinate: coordinate.clone(),
         effective_date,
@@ -1623,6 +1750,7 @@ fn verify_part370_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result<(
             "the Part 370 coordinate is not the journal's at the same date and prefix".into(),
         ));
     }
+    request.check(path, &bank, &reproduced)?;
     let legs: usize = journal.entries.iter().map(|e| e.legs.len()).sum();
     let refold = journal
         .refold_digest()

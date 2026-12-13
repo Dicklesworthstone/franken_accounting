@@ -651,10 +651,40 @@ fn entry_show_admits_whole_entries_and_never_discloses_partial_legs() {
         &f.ok(&["--token", &accounts, "entry", "show", control_vid]),
         control_vid,
     );
+    // Account-scoped activity admits individual legs. The same mixed sale
+    // was invisible as an entry to cash_only above. April's 7.00 stays out.
+    let activity = |token: &str| {
+        let event = f.ok(&[
+            "--token",
+            token,
+            "tb",
+            "--period",
+            "FY2026-P03",
+            "--activity",
+        ]);
+        assert_eq!(text(&event, "event"), "trial_balance");
+        assert_eq!(text(data(&event), "mode"), "scoped_activity");
+        data(&event).get("rows").unwrap().clone()
+    };
+    let both = activity(&accounts);
+    assert_eq!(
+        both,
+        f.rows(&["tb", "--period", "FY2026-P03", "--activity"])
+    );
+    let rows = both.as_arr().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(text(&rows[0], "code"), "1000");
+    assert_eq!(text(&rows[0], "debits"), "5.00 USD");
+    assert_eq!(text(&rows[0], "credits"), "0.00 USD");
+    assert_eq!(text(&rows[1], "code"), "4000");
+    assert_eq!(text(&rows[1], "credits"), "5.00 USD");
+    assert_eq!(text(&rows[1], "debits"), "0.00 USD");
+    assert_eq!(activity(&cash_only), Json::Arr(vec![rows[0].clone()]));
     for command in [
         vec!["explain", "entry", march_vid],
         vec!["explain", "evidence", march_vid],
-        vec!["tb", "--period", "FY2026-P03", "--activity"],
+        vec!["tb", "--period", "FY2026-P03"],
+        vec!["tb", "--period", "FY2026-P03", "--activity", "--functional"],
         vec!["query", "MATCH (a:Account) RETURN a.code"],
     ] {
         let mut args = vec!["--token", accounts.as_str()];

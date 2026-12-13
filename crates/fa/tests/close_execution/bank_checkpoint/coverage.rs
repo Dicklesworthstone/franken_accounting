@@ -68,6 +68,7 @@ fn statement(f: &mut Fixture, account: &str) -> Oid {
                 )
                 .into_bytes(),
                 previous_manifest: None,
+                expected_manifest: None,
             },
         )
         .unwrap()

@@ -209,7 +209,7 @@ impl Harness {
         }
     }
 
-    fn request(&self, capability: Capability) -> DraftRequest {
+    pub(super) fn request(&self, capability: Capability) -> DraftRequest {
         DraftRequest {
             capability,
             effective_date: day(),

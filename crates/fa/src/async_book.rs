@@ -3114,6 +3114,29 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         Ok(fa_journal::promote_draft(&mut self.db, cx, &self.context, name, req).await?)
     }
 
+    /// Require the exact source digest from the draft diff or bank review.
+    /// The independent approver must also hold whole-book read authority.
+    pub async fn promote_reviewed_draft(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        name: &str,
+        effective_date: DateDay,
+        description: &str,
+        expected_source: [u8; 32],
+    ) -> Outcome<fa_journal::DraftPromoted> {
+        let req = self.draft_request(cx, capability, effective_date, description)?;
+        Ok(fa_journal::draft::promote_reviewed_draft(
+            &mut self.db,
+            cx,
+            &self.context,
+            name,
+            req,
+            expected_source,
+        )
+        .await?)
+    }
+
     /// Close the open draft `name` without promoting it.
     pub async fn discard_draft(
         &mut self,
@@ -8959,7 +8982,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
 
     /// Enforce Doctrine #8 (authorization precedes observation) for whole-book
     /// projection-index reads before touching the commit stream or snapshot.
-    fn admit_whole_book_projection_read(
+    pub(crate) fn admit_whole_book_projection_read(
         db: &fgdb::Database<V>,
         book: &fa_journal::BookContext,
         capability: &fa_policy::Capability,
@@ -9373,7 +9396,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
-    /// Certify any supported report against one retained historical sequence.
+    /// Certify against history already resident in this handle. After opening
+    /// a checkpoint, use [`Self::certify_report_with_history`] to load it.
     pub fn certify_report(
         &self,
         cx: &PurposeContexts,
@@ -9382,6 +9406,51 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     ) -> Outcome<crate::CertifiedReport> {
         self.query(cx, |db, book| {
             crate::certificate::certify_report(db, cx, book, selection, known_at)
+        })
+    }
+
+    /// Certify under current whole-book Read and Produce authority. Functional
+    /// source verification checks every entry birth, even for a HEAD report
+    /// whose compiled symbols are current. A checkpoint can serve the visible
+    /// rows without having those births in its resident delta window.
+    pub async fn certify_report_with_history(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        selection: crate::ReportSelection,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::CertifiedReport> {
+        if selection.uses_functional_valuations() {
+            let at = match self
+                .prepare_functional_report(cx, principal, capability, known_at, true)
+                .await?
+            {
+                Ok(at) => at,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let result = self.certify_report(cx, selection, Some(at))?;
+            if let Err(refusal) =
+                self.admit_functional_report(cx, principal, capability, Some(at), true)?
+            {
+                return Ok(Err(refusal));
+            }
+            return Ok(result);
+        }
+        if let Err(denial) =
+            fa_policy::require(capability, fa_policy::Op::Produce, "certifying a report")
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(refusal) = self
+            .prepare_report_history(cx, principal, capability, known_at)
+            .await?
+        {
+            return Ok(Err(refusal));
+        }
+        let result = self.certify_report(cx, selection, known_at)?;
+        self.query(cx, |db, book| {
+            Ok(fa_journal::policy::current_at(db, book, capability)?.and(result))
         })
     }
 

@@ -687,6 +687,27 @@ pub async fn verify_bank_match_sources<V: Vfs + Clone>(
     Ok(Ok(()))
 }
 
+/// For a supplied statement, authenticate occupancy using the same history
+/// available to a reconciliation reader and validate every active cash leg.
+/// This never opens a retained statement. An actual source comparison still
+/// requires governed replay and `verify_bank_match_sources`.
+pub async fn bank_preview_occupancy<V: Vfs + Clone>(
+    db: &mut Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    at: CommitSeq,
+) -> Outcome<Vec<BankMatchRecorded>> {
+    let history = match bank_match_history(db, cx, book, capability, Some(at), None).await? {
+        Ok(history) => history,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if let Err(refusal) = verify::verify_active_entries(db, cx, book, &history)? {
+        return Ok(Err(refusal));
+    }
+    Ok(Ok(history.active))
+}
+
 /// The complete immutable occupied-line/cash-leg set at a fixed prefix.
 /// Native births, canonical pair bindings, strong edge projections and cash
 /// Entry visibility are checked before any pair is returned. Missing or

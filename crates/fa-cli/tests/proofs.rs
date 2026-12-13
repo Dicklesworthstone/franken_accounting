@@ -2326,14 +2326,38 @@ fn a_saft_extract_with_proofs_is_exactly_its_proven_selection_offline() {
     let future = cli(&future_cutoff, true, &strict);
     assert_eq!(future.exit, 0, "{}", future.stdout);
     assert!(future.stdout.contains(r#""authenticated_entry_ids":2"#));
-    for altered in [
-        xml.replace(">USD<", ">EUR<"),
-        xml.replace(">12.34<", ">1.234<")
-            .replace(">2.00<", ">0.200<")
-            .replace(">14.34<", ">1.434<"),
-    ] {
-        assert_eq!(cli(&altered, true, &[]).exit, 0);
-        assert_eq!(cli(&altered, true, &definitions).exit, 8);
+    // The second posting and AuditFileVersion both contain "2.00".
+    // A version error must not stand in for a denomination mismatch.
+    let version = "<AuditFileVersion>2.00</AuditFileVersion>";
+    let wrong_version = xml.replace(version, "<AuditFileVersion>0.200</AuditFileVersion>");
+    fails_on(&wrong_version, "AuditFileVersion is not 2.00");
+    assert_eq!(cli(&wrong_version, true, &[]).exit, 8);
+
+    let mut rescaled = xml.replace("<Amount>14.34</Amount>", "<Amount>1.434</Amount>");
+    assert_eq!(rescaled.matches("<Amount>1.434</Amount>").count(), 2);
+    for tag in ["DebitAmount", "CreditAmount"] {
+        for (old, new) in [("12.34", "1.234"), ("2.00", "0.200")] {
+            let original = format!("<{tag}>{old}</{tag}>");
+            assert_eq!(rescaled.matches(&original).count(), 1);
+            rescaled = rescaled.replace(&original, &format!("<{tag}>{new}</{tag}>"));
+        }
+    }
+    let relabeled = xml.replace(
+        "<CurrencyCode>USD</CurrencyCode>",
+        "<CurrencyCode>EUR</CurrencyCode>",
+    );
+    assert_eq!(
+        relabeled
+            .matches("<CurrencyCode>EUR</CurrencyCode>")
+            .count(),
+        6
+    );
+    for altered in [relabeled, rescaled] {
+        assert!(altered.contains(version));
+        let ordinary = cli(&altered, true, &[]);
+        assert_eq!(ordinary.exit, 0, "{}", ordinary.stdout);
+        let bound = cli(&altered, true, &definitions);
+        assert_eq!(bound.exit, 8, "{}", bound.stdout);
     }
     let verified = cli(&xml, true, &[]);
     assert_eq!(verified.exit, 0, "{}{}", verified.stdout, verified.stderr);

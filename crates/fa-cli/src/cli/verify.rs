@@ -417,11 +417,21 @@ fn verify_fx_conversion(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 }
 
 pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    let target = args.positional.get(1).map(String::as_str);
+    if let Some(flag) = args.flags.keys().find(|flag| flag.starts_with("--expect-"))
+        && (target != Some("export")
+            || args.positional.get(2).map(String::as_str) != Some("part370")
+            || args.switch("--functional"))
+    {
+        return Err(usage(
+            format!("{flag} applies only to verify export part370"),
+            "fa verify export part370 <dir> --book <dir> --json",
+        ));
+    }
     if args.switch("--functional") {
         return verify_functional_registers_cmd(ctx, args);
     }
     let out = &ctx.out;
-    let target = args.positional.get(1).map(String::as_str);
     if args.switch("--require-materialized") && !matches!(target, Some("book" | "registers")) {
         return Err(usage(
             "--require-materialized is supported only by verify book and verify registers",

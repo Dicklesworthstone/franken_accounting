@@ -2880,8 +2880,39 @@ mod source_draft_tests {
         assert_eq!(exit, 0, "{result:?}");
         let planned_vid =
             VId(u128::from_str_radix(text(field(&result, "data"), "entry"), 16).unwrap());
+        let validate = ["draft", "plan", name];
+        let canonical = ["draft", "plan", name, "--json"];
+        let before = f.book.head().unwrap();
+        let journal = f.journal();
+        let (exit, reply) = f.bound(&authority, &validate, None);
+        assert_eq!(exit, 0, "{reply:?}");
+        assert_eq!(text(&reply, "event"), "draft_preview");
+        assert_eq!(field(field(&reply, "data"), "member_count"), &Json::Int(1));
+        f.assert_access_only(before, &journal, &authority, &canonical, "draft plan");
         let concurrent_payment = payment("trunk-thirty", "30.00", &f.evidence);
         f.owner(&["post", "--intent", "-"], Some(&concurrent_payment));
+        let before = f.book.head().unwrap();
+        let journal = f.journal();
+        let (exit, reply) = f.bound(&authority, &validate, None);
+        assert_eq!(exit, 3, "{reply:?}");
+        assert_eq!(text(field(&reply, "data"), "refusal_id"), "FA-REF-072");
+        assert!(!reply.render().contains("70.00"));
+        assert!(!reply.render().contains(&target));
+        f.assert_access_only(before, &journal, &authority, &canonical, "draft plan");
+        // Appending a small payment replays the earlier
+        // stale application. It cannot disclose more than validation did.
+        let extra = payment("next-payment", "1.00", &f.evidence);
+        let before_append = f.book.head().unwrap();
+        let (exit, denied) = f.bound(
+            &authority,
+            &["draft", "plan", name, "--intent", "-"],
+            Some(&extra),
+        );
+        assert_eq!(exit, 3, "{denied:?}");
+        assert_eq!(text(field(&denied, "data"), "refusal_id"), "FA-REF-072");
+        assert!(!denied.render().contains("70.00"));
+        assert!(!denied.render().contains(&target));
+        assert_eq!(f.book.head().unwrap(), before_append);
         let head = f.book.head().unwrap();
         let journal = f.journal();
         let reviewed = f.book.draft_entries(&cap, name).unwrap().unwrap();
@@ -2901,6 +2932,8 @@ mod source_draft_tests {
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, "FA-REF-072", "{refusal:?}");
+        assert!(refusal.message.contains("70.00"));
+        assert!(refusal.message.contains(&target));
         assert_eq!(f.book.head().unwrap(), head);
         assert_eq!(f.journal().rows, journal.rows);
         assert_eq!(f.book.draft_entries(&cap, name).unwrap().unwrap(), reviewed);

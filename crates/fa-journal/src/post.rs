@@ -1224,7 +1224,7 @@ pub(crate) enum Admission {
 }
 
 impl Admission {
-    fn effect_branch(self, proposal_branch: Id128) -> Id128 {
+    pub(crate) fn effect_branch(self, proposal_branch: Id128) -> Id128 {
         match self {
             Self::PlanDraft(token) => token.branch(),
             Self::Promote(token) => token.branch(),

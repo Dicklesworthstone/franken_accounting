@@ -274,6 +274,1580 @@ fn statement_csv(closing: &str) -> String {
     )
 }
 
+mod bank_draft {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn preview(f: &Fixture, args: &[&str], input: &str, expected: i32) -> Json {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .arg("--book")
+            .arg(&f.book)
+            .args(["bank", "match", "-"])
+            .args(args)
+            .arg("--json")
+            .env_remove("FA_BOOK")
+            .env_remove("FA_TOKEN")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{stdout}");
+        assert_eq!(stdout.lines().count(), 1);
+        fa_cli::verbs::registry()
+            .unwrap()
+            .check_line(stdout.trim())
+            .unwrap();
+        json::parse(stdout.trim()).unwrap()
+    }
+
+    #[test]
+    fn linked_preview_replays_the_chain_and_pins_the_actual_import() {
+        let f = close_run::portfolio_fixture();
+        close_run::register_bank(&f, "OPERATING", "1000");
+        ok(&f.book, &["draft", "new", "march", "--as", "preparer"]);
+        let first = f.import(
+            "first.csv",
+            "csv",
+            &continuity_csv(10, "MAIN", "2026-03-03", "0.00", "25.00", "FIRST"),
+        );
+        let before_previous = head(&f.book).to_string();
+        let second = linked_import(
+            &f,
+            "second.csv",
+            &continuity_csv(11, "MAIN", "2026-03-04", "25.00", "50.00", "SECOND"),
+            text(data(&first), "manifest_oid"),
+        );
+        let previous = text(data(&second), "manifest_oid");
+        let statement = continuity_csv(12, "MAIN", "2026-03-05", "50.00", "75.00", "THIRD");
+        let base = [
+            "--draft",
+            "march",
+            "--bank-format",
+            "csv",
+            "--instrument",
+            "OPERATING",
+        ];
+        let mut linked = base.to_vec();
+        linked.extend(["--previous-import", previous]);
+        let mut authorized = linked.clone();
+        authorized.extend(["--grant", "privileged"]);
+        let opening = head(&f.book);
+        let review = preview(&f, &authorized, &statement, 0);
+        let report = data(&review);
+        let manifest = text(report, "manifest_oid");
+        assert_eq!(text(report, "continuity"), "unretained_preview");
+        assert_eq!(integer(report, "verified_predecessors"), 2);
+        let prior = report.get("predecessor").unwrap();
+        assert_eq!(text(prior, "manifest_oid"), previous);
+        assert_eq!(prior.get("receipt_hash"), data(&second).get("receipt_hash"));
+        assert_ne!(
+            manifest,
+            text(data(&preview(&f, &base, &statement, 0)), "manifest_oid")
+        );
+        let denied = preview(&f, &linked, &statement, 3);
+        assert_eq!(text(data(&denied), "refusal_id"), "FA-REF-142");
+        assert!(!denied.render().contains("THIRD"));
+        for wrong in [
+            statement.replace("MAIN", "OTHER"),
+            statement.replace("12,MAIN", "14,MAIN"),
+            statement.replace("50.00,75.00", "51.00,76.00"),
+        ] {
+            let refused = preview(&f, &authorized, &wrong, 3);
+            assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-165");
+        }
+        let replay = |at: &str, rc| {
+            let mut args = authorized.clone();
+            args.extend(["--as-known-at", at, "--expect-manifest", manifest]);
+            preview(&f, &args, &statement, rc)
+        };
+        assert_eq!(
+            text(data(&replay(&before_previous, 2)), "refusal_id"),
+            "FA-REF-103"
+        );
+        assert_eq!(head(&f.book), opening);
+        let sale = plan(&f, "march", "third", "25.00", "THIRD");
+        let at = head(&f.book);
+        let planned = replay("HEAD", 0);
+        assert_eq!(rows(data(&planned), "added_exact_lines"), [Json::Int(1)]);
+        assert_eq!(
+            text(
+                rows(data(&planned), "proposals")[0]
+                    .get("entry_ref")
+                    .unwrap(),
+                "vid"
+            ),
+            sale
+        );
+        assert_eq!(integer(data(&planned), "verified_predecessors"), 2);
+        let path = f.file("third.csv", &statement);
+        let mut intake = vec![
+            "bank",
+            "import",
+            &path,
+            "--bank-format",
+            "csv",
+            "--instrument",
+            "OPERATING",
+            "--expect-manifest",
+            manifest,
+        ];
+        assert_eq!(
+            run_privileged(&f.book, &intake).0,
+            6,
+            "the link is part of the pin"
+        );
+        assert_eq!(head(&f.book), at);
+        intake.extend(["--previous-import", previous]);
+        let imported = ok_privileged(&f.book, &intake);
+        assert_eq!(text(data(&imported), "manifest_oid"), manifest);
+        assert_eq!(data(&imported).get("predecessor"), Some(prior));
+        let repeated = ok_privileged(&f.book, &intake);
+        assert_eq!(
+            data(&repeated).get("already_recorded"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(data(&replay(&at.to_string(), 0)), data(&planned));
+        assert_eq!(head(&f.book), at + 1);
+        let invalid = [
+            "bank",
+            "match",
+            "--import",
+            manifest,
+            "--previous-import",
+            previous,
+        ];
+        assert_eq!(run_privileged(&f.book, &invalid).0, 2);
+    }
+
+    #[test]
+    fn first_review_is_a_prefix_bound_comparison_without_a_posting_or_promotion() {
+        let f = close_run::portfolio_fixture();
+        close_run::register_bank(&f, "OPERATING", "1000");
+        let statement = statement_csv("95.00");
+        let args = [
+            "--draft",
+            "march",
+            "--bank-format",
+            "csv",
+            "--instrument",
+            "OPERATING",
+        ];
+        let missing = preview(&f, &args, &statement, 3);
+        assert!(!missing.render().contains("SALE-1"));
+        ok(&f.book, &["draft", "new", "march", "--as", "preparer"]);
+        ok(&f.book, &["draft", "new", "april", "--as", "preparer"]);
+        let at = head(&f.book);
+        let response = preview(&f, &args, &statement, 0);
+        let opening = data(&response);
+        assert_eq!(text(&response, "event"), "bank_draft_matches_proposed");
+        assert_eq!(integer(opening, "known_at"), at);
+        assert_eq!(integer(opening, "rehearsal_known_at"), at);
+        assert!(rows(opening, "draft_entries").is_empty());
+        assert_eq!(integer(opening, "unmatched_count"), 3);
+        assert_eq!(text(opening, "closing_difference"), "95.00 USD");
+        assert_eq!(
+            opening.get("closing_difference"),
+            opening.get("trunk_closing_difference")
+        );
+        assert_eq!(
+            opening.get("book_closing_balance"),
+            opening.get("trunk_closing_balance")
+        );
+        assert!(rows(opening, "proposals").iter().all(|line| {
+            text(line, "status") == "unmatched"
+                && line.get("confirmation_command") == Some(&Json::Null)
+        }));
+        let mut sibling = args;
+        sibling[1] = "april";
+        let other = preview(&f, &sibling, &statement, 0);
+        assert_eq!(
+            opening.get("manifest_oid"),
+            data(&other).get("manifest_oid")
+        );
+        assert_ne!(
+            opening.get("source_digest"),
+            data(&other).get("source_digest")
+        );
+        assert_ne!(
+            rows(opening, "proposals")[0].get("proposal_digest"),
+            rows(data(&other), "proposals")[0].get("proposal_digest")
+        );
+        assert_eq!(head(&f.book), at);
+
+        let retained = f.import("march.csv", "csv", &statement);
+        let manifest = text(data(&retained), "manifest_oid");
+        assert_eq!(manifest, text(opening, "manifest_oid"));
+        let review = [
+            "bank",
+            "match",
+            "--import",
+            manifest,
+            "--draft",
+            "march",
+            "--instrument",
+            "OPERATING",
+        ];
+        let before_plan = head(&f.book);
+        let baseline = ok_privileged(&f.book, &review);
+        let digest = text(data(&baseline), "source_digest");
+        assert_ne!(digest, text(opening, "source_digest"));
+        assert_eq!(integer(data(&baseline), "known_at"), before_plan);
+        assert_eq!(integer(data(&baseline), "unmatched_count"), 3);
+        assert!(rows(data(&baseline), "draft_entries").is_empty());
+        assert_eq!(head(&f.book), before_plan);
+        let sale = plan(&f, "march", "first", "150.00", "SALE-1");
+        let after_plan = head(&f.book);
+        let current = ok_privileged(&f.book, &review);
+        assert_ne!(text(data(&current), "source_digest"), digest);
+        assert_eq!(text(data(&current), "closing_difference"), "-55.00 USD");
+        assert_eq!(
+            text(
+                rows(data(&current), "proposals")[0]
+                    .get("entry_ref")
+                    .unwrap(),
+                "vid"
+            ),
+            sale
+        );
+        let seq = before_plan.to_string();
+        let mut historical = review.to_vec();
+        historical.extend(["--as-known-at", &seq]);
+        assert_eq!(data(&ok_privileged(&f.book, &historical)), data(&baseline));
+        let (rc, refused) = run(
+            &f.book,
+            &[
+                "draft",
+                "promote",
+                "march",
+                "--expect-source",
+                digest,
+                "--as",
+                "controller",
+                "--yes",
+            ],
+        );
+        assert_eq!(rc, 6, "{refused:?}");
+        assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-034");
+        assert_eq!(head(&f.book), after_plan);
+    }
+
+    #[test]
+    fn supplied_review_replays_the_selected_mapping_plans_and_exact_bytes() {
+        let f = close_run::portfolio_fixture();
+        let unmapped = head(&f.book).to_string();
+        close_run::register_bank(&f, "OPERATING", "1000");
+        ok(&f.book, &["draft", "new", "march", "--as", "preparer"]);
+        let statement = statement_csv("95.00");
+        let args = [
+            "--draft",
+            "march",
+            "--bank-format",
+            "csv",
+            "--instrument",
+            "OPERATING",
+        ];
+        let initial = preview(&f, &args, &statement, 0);
+        let manifest = text(data(&initial), "manifest_oid");
+        let opening = integer(data(&initial), "known_at").to_string();
+        plan(&f, "march", "sale", "150.00", "SALE-1");
+        let planned = preview(&f, &args, &statement, 0);
+        let prefix = integer(data(&planned), "known_at").to_string();
+        assert_ne!(prefix, opening);
+        assert_eq!(integer(data(&planned), "proposed_count"), 1);
+        let repeat = |seq: &str, oid: &str, bytes: &str, rc| {
+            let mut pinned = args.to_vec();
+            pinned.extend(["--as-known-at", seq, "--expect-manifest", oid]);
+            preview(&f, &pinned, bytes, rc)
+        };
+        assert_eq!(
+            data(&repeat("HEAD", manifest, &statement, 0)),
+            data(&planned)
+        );
+        plan(&f, "march", "later", "7.00", "OTHER");
+        close_run::register_bank(&f, "DUPLICATE", "1000");
+        let now = head(&f.book);
+        // These must resolve the instrument before parsing the invalid source.
+        for seq in [unmapped.as_str(), "HEAD"] {
+            let refused = repeat(seq, manifest, "broken", 3);
+            assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-004");
+        }
+        for (seq, original) in [(&opening, &initial), (&prefix, &planned)] {
+            let replay = repeat(seq, &format!("D:{manifest}"), &statement, 0);
+            assert_eq!(replay.get("coordinate"), original.get("coordinate"));
+            assert_eq!(data(&replay), data(original));
+        }
+        let changed = statement.replace("Customer", "Unreviewed");
+        let refused = repeat(&prefix, manifest, &changed, 6);
+        assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-032");
+        assert!(!refused.render().contains("Unreviewed"));
+        assert!(!refused.render().contains("SALE-1"));
+        let wrong = repeat(&prefix, &"ab".repeat(32), &statement, 6);
+        assert_eq!(text(data(&wrong), "refusal_id"), "FA-REF-032");
+        repeat(&prefix, "bad", &statement, 2);
+        let future = repeat(&(now + 1).to_string(), manifest, "broken", 3);
+        assert!(future.render().contains("future native prefix"));
+        assert_eq!(future.get("coordinate"), Some(&Json::Null));
+        assert_eq!(head(&f.book), now);
+    }
+
+    #[test]
+    fn supplied_statement_compares_two_drafts_without_intake_or_confirmation() {
+        let f = close_run::portfolio_fixture();
+        let bank = close_run::register_bank(&f, "OPERATING", "1000");
+        for name in ["march", "other"] {
+            ok(&f.book, &["draft", "new", name, "--as", "preparer"]);
+        }
+        let sale = plan(&f, "march", "sale", "150.00", "SALE-1");
+        let other = plan(&f, "other", "another", "7.00", "OTHER");
+        let before = head(&f.book);
+        let statement = statement_csv("95.00");
+        let args = [
+            "--draft",
+            "march",
+            "--bank-format",
+            "csv",
+            "--instrument",
+            "OPERATING",
+        ];
+        let first = preview(&f, &args, &statement, 0);
+        assert_eq!(text(&first, "event"), "bank_draft_matches_proposed");
+        let report = data(&first);
+        assert_eq!(text(report, "instrument_ref"), bank);
+        assert_eq!(text(report, "continuity"), "unretained_preview");
+        assert_eq!(integer(report, "known_at"), before);
+        assert_eq!(integer(report, "proposed_count"), 1);
+        assert_eq!(integer(report, "unmatched_count"), 2);
+        assert_eq!(text(report, "trunk_closing_difference"), "95.00 USD");
+        assert_eq!(text(report, "closing_difference"), "-55.00 USD");
+        let lines = rows(report, "proposals");
+        assert_eq!(text(lines[0].get("entry_ref").unwrap(), "vid"), sale);
+        for field in ["counterparty", "reference"] {
+            let tagged = lines[0].get(field).unwrap();
+            assert_eq!(
+                text(tagged, "source"),
+                format!("preview:{}", text(&lines[0], "line_document_oid"))
+            );
+            assert!(!text(tagged, "untrusted_content").is_empty());
+        }
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.get("confirmation_command") == Some(&Json::Null))
+        );
+        assert!(!first.render().contains(&other));
+        assert_eq!(data(&preview(&f, &args, &statement, 0)), report);
+        let mut sibling = args;
+        sibling[1] = "other";
+        let different = preview(&f, &sibling, &statement, 0);
+        assert_eq!(integer(data(&different), "proposed_count"), 0);
+        assert!(!different.render().contains(&sale));
+        assert_ne!(
+            data(&different).get("source_digest"),
+            report.get("source_digest")
+        );
+        let changed = preview(&f, &args, &statement.replace("Customer", "Different"), 0);
+        assert_ne!(
+            data(&changed).get("manifest_oid"),
+            report.get("manifest_oid")
+        );
+        assert_ne!(
+            rows(data(&changed), "proposals")[0].get("proposal_digest"),
+            lines[0].get("proposal_digest")
+        );
+        let manifest = text(report, "manifest_oid");
+        let (rc, missing) = run_privileged(&f.book, &["bank", "match", "--import", manifest]);
+        assert_eq!(rc, 3, "{}", missing.render());
+        assert_eq!(text(data(&missing), "refusal_id"), "FA-REF-081");
+        let mut excessive = args.to_vec();
+        excessive.extend(["--date-window", "2147483648"]);
+        let refused = preview(&f, &excessive, "malformed", 2);
+        assert!(refused.render().contains("--date-window must be"));
+        let changed_path = f.file("changed.csv", &statement.replace("Customer", "Different"));
+        let (rc, conflict) = run(
+            &f.book,
+            &[
+                "bank",
+                "import",
+                &changed_path,
+                "--bank-format",
+                "csv",
+                "--instrument",
+                "OPERATING",
+                "--expect-manifest",
+                manifest,
+            ],
+        );
+        assert_eq!(rc, 6, "{}", conflict.render());
+        assert_eq!(text(data(&conflict), "refusal_id"), "FA-REF-032");
+        assert!(!conflict.render().contains("Different"));
+        assert_eq!(head(&f.book), before);
+        for flag in [
+            "--import",
+            "--as-known-at",
+            "--bank-format",
+            "--expect-manifest",
+        ] {
+            let mut mixed = args.to_vec();
+            mixed.extend([flag, manifest]);
+            preview(&f, &mixed, "", 2);
+        }
+        let mut absent = args;
+        absent[5] = "UNKNOWN";
+        let denied = preview(&f, &absent, "broken", 3);
+        assert_eq!(text(data(&denied), "refusal_id"), "FA-REF-004");
+        let limit = fa_registry::evidence_policy::EvidencePolicy::embedded()
+            .unwrap()
+            .max_document_bytes;
+        let oversized = "x".repeat(usize::try_from(limit).unwrap() + 1);
+        let refused = preview(&f, &args, &oversized, 2);
+        assert!(
+            refused
+                .render()
+                .contains(&format!("document input budget of {limit} bytes"))
+        );
+        let unbalanced = preview(&f, &args, &statement_csv("96.00"), 2);
+        assert_eq!(text(data(&unbalanced), "refusal_id"), "FA-REF-083");
+        assert!(text(data(&unbalanced), "message").contains("computed 9500"));
+        let currency = preview(&f, &args, &statement.replace("USD", "EUR"), 3);
+        assert_eq!(text(data(&currency), "refusal_id"), "FA-REF-003");
+        assert_eq!(head(&f.book), before);
+        let imported = f.import("original.csv", "csv", &statement);
+        assert_eq!(
+            data(&imported).get("manifest_oid"),
+            report.get("manifest_oid")
+        );
+        assert_eq!(
+            data(&imported).get("already_recorded"),
+            Some(&Json::Bool(false))
+        );
+        let after = head(&f.book);
+        let original = f.dir.join("original.csv");
+        let mut retry = vec![
+            "bank",
+            "import",
+            original.to_str().unwrap(),
+            "--bank-format",
+            "csv",
+            "--account",
+            "1000",
+            "--expect-manifest",
+            text(data(&changed), "manifest_oid"),
+        ];
+        let (rc, conflict) = run(&f.book, &retry);
+        assert_eq!(rc, 6, "{}", conflict.render());
+        assert_eq!(text(data(&conflict), "refusal_id"), "FA-REF-032");
+        retry[8] = manifest;
+        let exact = ok(&f.book, &retry);
+        assert_eq!(
+            data(&exact).get("already_recorded"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(
+            text(data(&exact), "receipt_hash"),
+            text(data(&imported), "receipt_hash")
+        );
+        retry.extend(["--expect-manifest", manifest]);
+        assert_eq!(run(&f.book, &retry).0, 2);
+        assert_eq!(head(&f.book), after);
+        let retained = ok_privileged(
+            &f.book,
+            &[
+                "bank",
+                "match",
+                "--import",
+                manifest,
+                "--draft",
+                "march",
+                "--instrument",
+                "OPERATING",
+            ],
+        );
+        let again = preview(&f, &args, &statement, 0);
+        let retained_line = &rows(data(&retained), "proposals")[0];
+        let supplied_line = &rows(data(&again), "proposals")[0];
+        for field in ["counterparty", "reference"] {
+            assert_eq!(
+                text(retained_line.get(field).unwrap(), "source"),
+                format!("D:{}", text(retained_line, "line_document_oid"))
+            );
+            assert_eq!(
+                text(supplied_line.get(field).unwrap(), "source"),
+                format!("preview:{}", text(retained_line, "line_document_oid"))
+            );
+        }
+        assert_eq!(
+            data(&again).get("source_digest"),
+            data(&retained).get("source_digest")
+        );
+        assert_eq!(
+            data(&again).get("manifest_oid"),
+            data(&retained).get("manifest_oid")
+        );
+        assert_ne!(
+            rows(data(&again), "proposals")[0].get("proposal_digest"),
+            rows(data(&retained), "proposals")[0].get("proposal_digest")
+        );
+        assert_eq!(head(&f.book), after);
+    }
+
+    #[test]
+    fn custom_csv_preview_pins_the_interpretation_before_import_and_retry() {
+        use super::csv_layout::{LAYOUT, SOURCE};
+        let f = close_run::portfolio_fixture();
+        close_run::register_bank(&f, "OPERATING", "1000");
+        ok(&f.book, &["draft", "new", "march", "--as", "preparer"]);
+        let sale = plan(&f, "march", "sale", "150.00", "SALE-1");
+        let before = head(&f.book);
+        let file = f.file("download.csv", SOURCE);
+        let declaration = f.file("layout.json", LAYOUT);
+        let args = [
+            "--draft",
+            "march",
+            "--instrument",
+            "OPERATING",
+            "--bank-format",
+            "csv",
+            "--layout",
+            LAYOUT,
+        ];
+        let reviewed = preview(&f, &args, SOURCE, 0);
+        let manifest = text(data(&reviewed), "manifest_oid");
+        let lines = rows(data(&reviewed), "proposals");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(text(lines[0].get("entry_ref").unwrap(), "vid"), sale);
+        assert_eq!(text(data(&reviewed), "closing_difference"), "-50.00 USD");
+        let mut invalid = args;
+        invalid[7] = &declaration;
+        let path = preview(&f, &invalid, "", 2);
+        assert!(path.render().contains("inline JSON"));
+        invalid = args;
+        invalid[5] = "ofx";
+        preview(&f, &invalid, "", 2);
+        invalid = args;
+        invalid[7] = "{}";
+        assert!(
+            preview(&f, &invalid, "", 2)
+                .render()
+                .contains("bank CSV layout")
+        );
+
+        let changed = LAYOUT.replace("download-v1", "download-v2");
+        let mut other = args;
+        other[7] = &changed;
+        let alternate = preview(&f, &other, SOURCE, 0);
+        let other_manifest = text(data(&alternate), "manifest_oid");
+        assert_ne!(manifest, other_manifest);
+        let mut pinned = other.to_vec();
+        pinned.extend(["--as-known-at", "HEAD", "--expect-manifest", manifest]);
+        let conflict = preview(&f, &pinned, SOURCE, 6);
+        assert_eq!(text(data(&conflict), "refusal_id"), "FA-REF-032");
+        assert_eq!(head(&f.book), before);
+        assert_eq!(
+            data(&reviewed).get("statement_oid"),
+            data(&alternate).get("statement_oid")
+        );
+        assert_eq!(
+            data(&reviewed).get("source_digest"),
+            data(&alternate).get("source_digest")
+        );
+        assert_ne!(
+            lines[0].get("proposal_digest"),
+            rows(data(&alternate), "proposals")[0].get("proposal_digest")
+        );
+        let import = |layout: &str, expected: &str| {
+            run(
+                &f.book,
+                &[
+                    "bank",
+                    "import",
+                    &file,
+                    "--bank-format",
+                    "csv",
+                    "--instrument",
+                    "OPERATING",
+                    "--layout",
+                    layout,
+                    "--expect-manifest",
+                    expected,
+                ],
+            )
+        };
+        let (rc, mismatch) = import(&changed, manifest);
+        assert_eq!(rc, 6, "{}", mismatch.render());
+        assert_eq!(text(data(&mismatch), "refusal_id"), "FA-REF-032");
+        assert_eq!(import(LAYOUT, "bad").0, 2);
+        assert_eq!(head(&f.book), before);
+
+        let (rc, first) = import(&declaration, manifest);
+        assert_eq!(rc, 0, "{}", first.render());
+        assert_eq!(text(data(&first), "manifest_oid"), manifest);
+        assert_eq!(
+            data(&first).get("already_recorded"),
+            Some(&Json::Bool(false))
+        );
+        let (rc, conflict) = import(LAYOUT, other_manifest);
+        assert_eq!(rc, 6, "{}", conflict.render());
+        assert_eq!(text(data(&conflict), "refusal_id"), "FA-REF-032");
+        let (rc, again) = import(LAYOUT, manifest);
+        assert_eq!(rc, 0, "{}", again.render());
+        assert_eq!(
+            data(&again).get("already_recorded"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(
+            text(data(&again), "receipt_hash"),
+            text(data(&first), "receipt_hash")
+        );
+        assert_eq!(
+            run_privileged(
+                &f.book,
+                &["bank", "match", "--import", manifest, "--layout", LAYOUT]
+            )
+            .0,
+            2
+        );
+        assert_eq!(head(&f.book), before + 1);
+    }
+
+    #[test]
+    fn supplied_bytes_do_not_authorize_a_retained_claim_even_for_the_same_manifest() {
+        let f = close_run::portfolio_fixture();
+        close_run::register_bank(&f, "OPERATING", "1000");
+        f.post("sale", "2026-03-05", "debit", "150.00", "SALE-1");
+        let statement = statement_csv("95.00");
+        let imported = f.import("claimed.csv", "csv", &statement);
+        let manifest = text(data(&imported), "manifest_oid");
+        ok(&f.book, &["draft", "new", "march", "--as", "preparer"]);
+        plan(&f, "march", "extra", "7.00", "OTHER");
+        let native = ok_privileged(&f.book, &["bank", "match", "--import", manifest]);
+        confirm_selection(&f.book, &confirmation_args(&native, 0, "reviewer"));
+        let at = head(&f.book);
+        let mut args = vec![
+            "--draft",
+            "march",
+            "--bank-format",
+            "csv",
+            "--instrument",
+            "OPERATING",
+        ];
+        let denied = preview(&f, &args, &statement, 3);
+        assert_eq!(text(data(&denied), "refusal_id"), "FA-REF-142");
+        assert!(!denied.render().contains("SALE-1"));
+        let at_str = at.to_string();
+        let mut replay = args.clone();
+        replay.extend(["--as-known-at", &at_str, "--expect-manifest", manifest]);
+        let denied = preview(&f, &replay, &statement, 3);
+        assert_eq!(text(data(&denied), "refusal_id"), "FA-REF-142");
+        assert!(!denied.render().contains("SALE-1"));
+        args.extend(["--grant", "privileged"]);
+        let admitted = preview(&f, &args, &statement, 0);
+        assert_eq!(text(data(&admitted), "manifest_oid"), manifest);
+        assert_eq!(integer(data(&admitted), "confirmed_count"), 1);
+        assert_eq!(integer(data(&admitted), "proposed_count"), 0);
+        assert_eq!(head(&f.book), at);
+    }
+
+    fn plan(f: &Fixture, draft: &str, key: &str, amount: &str, reference: &str) -> String {
+        let file = f.file(
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"class":"Original","effective_date":"2026-03-05","idempotency_key":"{key}","legs":[{{"side":"debit","account":"1000","amount":"{amount} USD","memo":"{reference}"}},{{"side":"credit","account":"4000","amount":"{amount} USD"}}]}}"#
+            ),
+        );
+        let planned = ok(
+            &f.book,
+            &[
+                "post",
+                "--draft",
+                draft,
+                "--intent",
+                &file,
+                "--evidence",
+                &f.evidence,
+                "--as",
+                "preparer",
+            ],
+        );
+        text(data(&planned), "entry").into()
+    }
+
+    #[test]
+    fn owner_can_validate_all_plans_without_adding_an_intent_or_changing_trunk() {
+        let f = close_run::portfolio_fixture();
+        let args = ["draft", "plan", "march", "--as", "preparer"];
+        let trial = ["tb", "--period", "FY2026-P03"];
+        f.post("seed", "2026-03-02", "debit", "29.00", "SEED");
+        let before = ok(&f.book, &trial);
+        assert!(!rows(data(&before), "rows").is_empty());
+        let opened = ok(&f.book, &["draft", "new", "march", "--as", "preparer"]);
+        let start = head(&f.book);
+        let empty = ok(&f.book, &args);
+        assert_eq!(text(&empty, "event"), "draft_preview");
+        assert_eq!(text(data(&empty), "draft"), text(data(&opened), "draft"));
+        assert_eq!(integer(data(&empty), "member_count"), 0);
+        assert_eq!(data(&empty).get("plan_digest"), Some(&Json::Null));
+        assert_eq!(head(&f.book), start);
+
+        plan(&f, "march", "sale", "150.00", "SALE-1");
+        let first = ok(&f.book, &args);
+        assert_eq!(integer(data(&first), "member_count"), 1);
+        plan(&f, "march", "other", "7.00", "OTHER");
+        let at = head(&f.book);
+        let second = ok(&f.book, &args);
+        assert_eq!(integer(data(&second), "member_count"), 2);
+        assert_eq!(integer(data(&second), "snapshot_seq"), at);
+        assert_eq!(integer(second.get("coordinate").unwrap(), "known_at"), at);
+        let digest = text(data(&second), "plan_digest");
+        assert_eq!(digest.len(), 64);
+        assert_ne!(digest, text(data(&first), "plan_digest"));
+        assert_eq!(data(&ok(&f.book, &args)), data(&second));
+        let after = ok(&f.book, &trial);
+        // Draft controls advance the journal prefix. Only those controls
+        // moved it, and none of the balances or totals may have changed.
+        assert_eq!(integer(data(&before), "known_at") + 3, at);
+        assert_eq!(integer(data(&after), "known_at"), at);
+        for key in ["rows", "unit_totals", "pending_unit_totals", "balanced"] {
+            assert_eq!(data(&before).get(key), data(&after).get(key), "{key}");
+        }
+        let (exit, other) = run(&f.book, &["draft", "plan", "march", "--as", "someone-else"]);
+        assert_eq!(exit, 7, "{other:?}");
+        assert!(!other.render().contains(digest));
+        for extra in [
+            &["--event", "ignored"][..],
+            &["--balancing", "0"],
+            &["--description", "ignored"],
+            &["--reason", "ignored"],
+            &["--date", "2026-03-01"],
+            &["--evidence", &f.evidence],
+            &["--intent", "one", "--intent", "two"],
+            &["--expect-source", digest],
+            &["extra"],
+        ] {
+            let mut malformed = args.to_vec();
+            malformed.extend_from_slice(extra);
+            let (exit, reply) = run(&f.book, &malformed);
+            assert_eq!(exit, 2, "{malformed:?}: {reply:?}");
+        }
+        assert_eq!(head(&f.book), at);
+        ok(&f.book, &["draft", "discard", "march", "--as", "preparer"]);
+        let closed = head(&f.book);
+        let (exit, reply) = run(&f.book, &args);
+        assert_eq!(exit, 3, "{reply:?}");
+        assert_eq!(text(data(&reply), "refusal_id"), "FA-REF-158");
+        assert_eq!(head(&f.book), closed);
+    }
+
+    fn march_camt_with_eighteen_posted_sales(f: &Fixture) -> (String, Vec<String>) {
+        let mut statement = String::from(
+            r#"<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08">
+<BkToCstmrStmt><Stmt><Id>March</Id><ElctrncSeqNb>1</ElctrncSeqNb>
+<Acct><Id><IBAN>GB29NWBK60161331926819</IBAN></Id><Ccy>USD</Ccy></Acct>
+<Bal><Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">0.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><Dt><Dt>2026-03-01</Dt></Dt></Bal>
+<Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">23.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><Dt><Dt>2026-03-31</Dt></Dt></Bal>"#,
+        );
+        let mut expected = Vec::new();
+        for i in 1..=20 {
+            let reference = format!("SALE-{i}");
+            let amount = match i {
+                19 => "2.00",
+                20 => "3.00",
+                _ => "1.00",
+            };
+            if i <= 18 {
+                let posted = f.post(&reference, "2026-03-05", "debit", amount, &reference);
+                expected.push(text(data(&posted), "vid").to_owned());
+            }
+            statement.push_str(&format!(
+                r#"<Ntry><Amt Ccy="USD">{amount}</Amt><CdtDbtInd>CRDT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-03-05</Dt></BookgDt><ValDt><Dt>2026-03-05</Dt></ValDt><AcctSvcrRef>{reference}</AcctSvcrRef></Ntry>"#
+            ));
+        }
+        statement.push_str("</Stmt></BkToCstmrStmt></Document>");
+        (statement, expected)
+    }
+
+    #[test]
+    fn retained_camt_review_distinguishes_eighteen_native_and_two_planned_cash_legs() {
+        let f = Fixture::new();
+        close_run::register_bank(&f, "OPERATING", "1000");
+        let (statement, mut expected) = march_camt_with_eighteen_posted_sales(&f);
+        let imported = f.import("march.xml", "camt053", &statement);
+        let manifest = text(data(&imported), "manifest_oid");
+        let native = ["bank", "match", "--import", manifest, "--date-window", "0"];
+        for name in ["march-a", "march-b"] {
+            ok(&f.book, &["draft", "new", name, "--as", "preparer"]);
+        }
+        expected.push(plan(&f, "march-a", "plan-19", "2.00", "SALE-19"));
+        expected.push(plan(&f, "march-a", "plan-20", "3.00", "SALE-20"));
+        let other = plan(&f, "march-b", "other-19", "2.00", "SALE-19");
+        let at = head(&f.book);
+        let review = |name: &str| {
+            let mut args = native.to_vec();
+            args.extend(["--draft", name]);
+            ok_privileged(&f.book, &args)
+        };
+        let ordinary = ok_privileged(&f.book, &native);
+        assert_eq!(integer(data(&ordinary), "proposed_count"), 18);
+        assert_eq!(integer(data(&ordinary), "unmatched_count"), 2);
+        let first = review("march-a");
+        let a = data(&first);
+        let supplied = preview(
+            &f,
+            &[
+                "--draft",
+                "march-a",
+                "--instrument",
+                "OPERATING",
+                "--bank-format",
+                "camt053",
+                "--date-window",
+                "0",
+            ],
+            &statement,
+            0,
+        );
+        for key in [
+            "manifest_oid",
+            "source_digest",
+            "proposed_count",
+            "draft_entries",
+            "closing_difference",
+            "unchanged_exact_lines",
+            "added_exact_lines",
+            "lost_exact_lines",
+        ] {
+            assert_eq!(data(&supplied).get(key), a.get(key), "{key}");
+        }
+        for (line, vid) in rows(data(&supplied), "proposals").iter().zip(&expected) {
+            assert_eq!(text(line.get("entry_ref").unwrap(), "vid"), vid);
+            assert_eq!(line.get("confirmation_command"), Some(&Json::Null));
+        }
+        let second = review("march-b");
+        let b = data(&second);
+        assert_eq!(text(&first, "event"), "bank_draft_matches_proposed");
+        assert_eq!(integer(first.get("coordinate").unwrap(), "known_at"), at);
+        assert_eq!(integer(a, "known_at"), at);
+        assert_eq!(integer(a, "rehearsal_known_at"), at + 1);
+        assert_eq!(text(a, "name"), "march-a");
+        assert_eq!(text(a, "manifest_oid"), manifest);
+        assert_eq!(a.get("statement_oid"), data(&imported).get("statement_oid"));
+        assert_eq!(text(a, "trunk_closing_balance"), "18.00 USD");
+        assert_eq!(text(a, "trunk_closing_difference"), "5.00 USD");
+        assert_eq!(text(a, "book_closing_balance"), "23.00 USD");
+        assert_eq!(text(a, "closing_difference"), "0.00 USD");
+        assert_eq!(text(b, "closing_difference"), "3.00 USD");
+        assert_eq!(integer(a, "proposed_count"), 20);
+        assert_eq!(integer(a, "confirmed_count"), 0);
+        assert_eq!(integer(a, "ambiguous_count"), 0);
+        let native_lines: Vec<_> = (1..=18).map(Json::Int).collect();
+        assert_eq!(rows(a, "unchanged_exact_lines"), native_lines);
+        assert_eq!(rows(a, "added_exact_lines"), [Json::Int(19), Json::Int(20)]);
+        assert!(rows(a, "lost_exact_lines").is_empty());
+        assert_eq!(rows(b, "unchanged_exact_lines"), native_lines);
+        assert_eq!(rows(b, "added_exact_lines"), [Json::Int(19)]);
+        assert!(rows(b, "lost_exact_lines").is_empty());
+        assert_eq!(integer(b, "proposed_count"), 19);
+        assert_eq!(integer(b, "unmatched_count"), 1);
+        assert_eq!(text(&rows(b, "draft_entries")[0], "vid"), other);
+        assert_eq!(rows(a, "draft_entries").len(), 2);
+        assert_ne!(text(a, "source_digest"), text(b, "source_digest"));
+        let lines = rows(a, "proposals");
+        assert_eq!(lines.len(), expected.len());
+        for (i, (line, vid)) in lines.iter().zip(&expected).enumerate() {
+            assert_eq!(text(line, "status"), "proposed");
+            assert_eq!(text(line.get("entry_ref").unwrap(), "vid"), vid);
+            assert_eq!(integer(line, "leg_ordinal"), 0);
+            assert_eq!(line.get("confirmation_command"), Some(&Json::Null));
+            assert_eq!(text(line, "decision_card_digest").len(), 64);
+            assert_ne!(
+                line.get("proposal_digest"),
+                rows(b, "proposals")[i].get("proposal_digest")
+            );
+            if i >= 18 {
+                assert_eq!(
+                    line.get("entry_ref"),
+                    Some(&rows(a, "draft_entries")[i - 18])
+                );
+            }
+        }
+        // The first line really has a native counterpart. The hypothetical
+        // digest must fail even for that exact same eligible leg.
+        for hypothetical in [&first, &supplied] {
+            let forged = confirmation_args(hypothetical, 0, "controller");
+            let (rc, error) = run_privileged(
+                &f.book,
+                &forged.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+            assert_eq!(rc, 3, "{}", error.render());
+            assert!(error.render().contains("proposal digest does not replay"));
+            assert_eq!(head(&f.book), at);
+        }
+        assert_eq!(data(&ok_privileged(&f.book, &native)), data(&ordinary));
+
+        let confirmation = confirmation_args(&ordinary, 0, "controller");
+        confirm_selection(&f.book, &confirmation);
+        let after = review("march-a");
+        assert_eq!(integer(data(&after), "confirmed_count"), 1);
+        assert_eq!(integer(data(&after), "proposed_count"), 19);
+        assert_eq!(
+            rows(data(&after), "unchanged_exact_lines"),
+            &native_lines[1..]
+        );
+        assert_eq!(
+            rows(data(&after), "added_exact_lines"),
+            rows(a, "added_exact_lines")
+        );
+        assert!(rows(data(&after), "lost_exact_lines").is_empty());
+        assert_eq!(
+            text(&rows(data(&after), "proposals")[0], "status"),
+            "confirmed"
+        );
+        let mut historical = native.to_vec();
+        let seq = at.to_string();
+        historical.extend(["--draft", "march-a", "--as-known-at", &seq]);
+        ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
+        let before_replay = head(&f.book);
+        let replay = ok_privileged(&f.book, &historical);
+        assert_eq!(data(&replay), a);
+        assert_eq!(head(&f.book), before_replay);
+    }
+
+    #[test]
+    fn agent_cannot_confirm_or_promote_its_own_bank_work() {
+        let f = Fixture::new();
+        let imported = f.import("march.csv", "csv", &statement_csv("95.00"));
+        let manifest = text(data(&imported), "manifest_oid");
+        let authority = LaunchAuthority::new(
+            f.book.clone(),
+            None,
+            "reconciliation-preparer",
+            LaunchProfile::Agent,
+            &["read", "post", "reconcile"],
+        )
+        .unwrap();
+        let agent = |args: &[&str], stdin: Stdin, expected: u8| {
+            let mut argv: Vec<_> = args.iter().map(|arg| (*arg).to_owned()).collect();
+            argv.push("--json".into());
+            let (rc, captured) = fa_with_authority(
+                &argv,
+                Files {
+                    cwd: Some(f.dir.clone()),
+                    stdin,
+                },
+                &authority,
+                true,
+            );
+            assert_eq!(rc, expected, "{captured:?}");
+            let line = captured.stdout.lines().last().unwrap();
+            fa_cli::verbs::registry().unwrap().check_line(line).unwrap();
+            json::parse(line).unwrap()
+        };
+        agent(&["draft", "new", "march"], Stdin::Missing, 0);
+        let planned = agent(
+            &[
+                "post",
+                "--intent",
+                "-",
+                "--draft",
+                "march",
+                "--evidence",
+                &f.evidence,
+            ],
+            Stdin::Forwarded(
+                br#"{"effective_date":"2026-03-05","idempotency_key":"agent-sale","legs":[{"side":"debit","account":"1000","amount":"150.00 USD","memo":"SALE-1"},{"side":"credit","account":"4000","amount":"150.00 USD"}]}"#.to_vec(),
+            ),
+            0,
+        );
+        let entry = text(data(&planned), "entry");
+        let balance = || {
+            let tb = ok(&f.book, &["tb", "--period", "FY2026-P03"]);
+            data(&tb).get("rows").unwrap().clone()
+        };
+        let before = balance();
+        let args = ["bank", "match", "--import", manifest, "--draft", "march"];
+        let denied = agent(&args, Stdin::Missing, 3);
+        assert_eq!(text(data(&denied), "refusal_id"), "FA-REF-142");
+        assert!(!denied.render().contains("SALE-1"));
+        let preview = ok_privileged(&f.book, &args);
+        let row = &rows(data(&preview), "proposals")[0];
+        assert_eq!(text(row.get("entry_ref").unwrap(), "vid"), entry);
+        assert_eq!(row.get("confirmation_command"), Some(&Json::Null));
+        let mut confirm = confirmation_args(&preview, 0, "controller");
+        confirm.truncate(confirm.len() - 2); // Caller identity must come from the launch.
+        let denied = agent(
+            &confirm.iter().map(String::as_str).collect::<Vec<_>>(),
+            Stdin::Missing,
+            7,
+        );
+        assert_eq!(text(data(&denied), "refusal_id"), "FA-REF-008");
+        let override_attempt = agent(&["draft", "promote", "march", "--yes"], Stdin::Missing, 2);
+        assert!(text(data(&override_attempt), "message").contains("--yes cannot be supplied"));
+        let denied = agent(&["draft", "promote", "march"], Stdin::Missing, 7);
+        assert_eq!(text(data(&denied), "refusal_id"), "FA-REF-011");
+        let source = text(data(&preview), "source_digest");
+        let denied = agent(
+            &["draft", "promote", "march", "--expect-source", source],
+            Stdin::Missing,
+            7,
+        );
+        assert_eq!(text(data(&denied), "refusal_id"), "FA-REF-011");
+        assert!(!denied.render().contains(entry));
+        assert_eq!(balance(), before);
+        let native = ["bank", "match", "--import", manifest];
+        let unchanged = ok_privileged(&f.book, &native);
+        assert_eq!(integer(data(&unchanged), "proposed_count"), 0);
+        assert_eq!(integer(data(&unchanged), "confirmed_count"), 0);
+        let promote = ["draft", "promote", "march", "--as", "controller", "--yes"];
+        let promoted = ok(&f.book, &promote);
+        assert_eq!(rows(data(&promoted), "entries"), &[Json::Str(entry.into())]);
+        let posted_at = head(&f.book);
+        let retry = ok(&f.book, &promote);
+        assert_eq!(
+            data(&retry).get("already_recorded"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(data(&retry).get("outcome"), data(&promoted).get("outcome"));
+        assert_eq!(head(&f.book), posted_at);
+        assert_ne!(balance(), before);
+        let posted = ok_privileged(&f.book, &native);
+        let live = &rows(data(&posted), "proposals")[0];
+        assert_eq!(text(live.get("entry_ref").unwrap(), "vid"), entry);
+        assert_ne!(text(live, "proposal_digest"), text(row, "proposal_digest"));
+        assert!(text(live, "confirmation_command").contains("bank confirm"));
+        assert_eq!(text(data(&posted), "book_closing_balance"), "150.00 USD");
+        assert_eq!(integer(data(&posted), "confirmed_count"), 0);
+    }
+
+    #[test]
+    fn another_planned_leg_can_destroy_uniqueness_even_when_a_winner_is_proposed() {
+        let f = Fixture::new();
+        f.post("first-sale", "2026-03-05", "debit", "150.00", "SALE-1");
+        let imported = f.import("march.csv", "csv", &statement_csv("95.00"));
+        let manifest = text(data(&imported), "manifest_oid");
+        ok(&f.book, &["draft", "new", "march", "--as", "preparer"]);
+        let args = ["bank", "match", "--import", manifest, "--draft", "march"];
+        let before = ok_privileged(&f.book, &args);
+        assert_eq!(rows(data(&before), "unchanged_exact_lines"), [Json::Int(1)]);
+        assert!(rows(data(&before), "added_exact_lines").is_empty());
+        assert!(rows(data(&before), "lost_exact_lines").is_empty());
+        plan(&f, "march", "second-sale", "150.00", "SALE-1");
+        let at = head(&f.book);
+        let after = ok_privileged(&f.book, &args);
+        let line = &rows(data(&after), "proposals")[0];
+        assert_eq!(text(line, "status"), "proposed");
+        assert_eq!(integer(line, "eligible_candidate_count"), 2);
+        assert_eq!(line.get("confirmation_command"), Some(&Json::Null));
+        assert!(rows(data(&after), "unchanged_exact_lines").is_empty());
+        assert!(rows(data(&after), "added_exact_lines").is_empty());
+        assert_eq!(rows(data(&after), "lost_exact_lines"), [Json::Int(1)]);
+        assert_eq!(head(&f.book), at);
+    }
+
+    #[test]
+    fn equal_cash_legs_across_trunk_and_draft_remain_ambiguous_in_both_orders() {
+        let f = Fixture::new();
+        let left = f.post("posted", "2026-03-05", "debit", "100.00", "REPEAT");
+        let single = f.post("single", "2026-03-05", "debit", "25.00", "ONLY");
+        let manifests = cycle_statements(&f);
+        ok(&f.book, &["draft", "new", "cycle", "--as", "preparer"]);
+        let right = plan(&f, "cycle", "planned", "100.00", "REPEAT");
+        let mut expected = [text(data(&left), "vid"), right.as_str()];
+        expected.sort_unstable();
+        let at = head(&f.book);
+        let review = |manifest: &str| {
+            let args = [
+                "bank",
+                "match",
+                "--import",
+                manifest,
+                "--date-window",
+                "0",
+                "--draft",
+                "cycle",
+            ];
+            let (rc, denied) = run(&f.book, &args);
+            assert_eq!(rc, 3);
+            assert_eq!(text(data(&denied), "refusal_id"), "FA-REF-142");
+            assert!(expected.iter().all(|vid| !denied.render().contains(vid)));
+            ok_privileged(&f.book, &args)
+        };
+        for manifest in &manifests {
+            let result = review(manifest);
+            let report = data(&result);
+            assert_eq!(integer(report, "ambiguous_count"), 2);
+            // Two competing lines were already ambiguous on trunk.
+            assert!(rows(report, "lost_exact_lines").is_empty());
+            assert!(rows(report, "added_exact_lines").is_empty());
+            assert_eq!(rows(report, "unchanged_exact_lines").len(), 1);
+            assert_eq!(integer(report, "proposed_count"), 3);
+            assert_eq!(integer(report, "unmatched_count"), 1);
+            assert_eq!(integer(report, "confirmed_count"), 0);
+            assert_eq!(text(report, "trunk_closing_difference"), "125.01 USD");
+            assert_eq!(text(report, "closing_difference"), "25.01 USD");
+            let mut seen = Vec::new();
+            for row in rows(report, "proposals") {
+                assert_eq!(row.get("confirmation_command"), Some(&Json::Null));
+                let amount = text(row, "amount");
+                let competing = amount == "100.00 USD";
+                assert_eq!(row.get("ambiguous"), Some(&Json::Bool(competing)));
+                assert_eq!(
+                    row.get("competing_bank_lines"),
+                    Some(&Json::Bool(competing))
+                );
+                match amount {
+                    "100.00 USD" => {
+                        assert_eq!(integer(row, "eligible_candidate_count"), 2);
+                        seen.push(text(row.get("entry_ref").unwrap(), "vid"));
+                    }
+                    "25.00 USD" => {
+                        assert_eq!(integer(row, "eligible_candidate_count"), 1);
+                        assert_eq!(
+                            text(row.get("entry_ref").unwrap(), "vid"),
+                            text(data(&single), "vid")
+                        );
+                    }
+                    _ => {
+                        assert_eq!(amount, "25.01 USD");
+                        assert_eq!(integer(row, "eligible_candidate_count"), 0);
+                        assert_eq!(text(row, "status"), "unmatched");
+                    }
+                }
+            }
+            seen.sort_unstable();
+            assert_eq!(seen, expected);
+        }
+        assert_eq!(head(&f.book), at);
+        let native = ok_privileged(&f.book, &["bank", "match", "--import", &manifests[0]]);
+        confirm_selection(&f.book, &confirmation_args(&native, 2, "reviewer"));
+        let after = review(&manifests[1]);
+        assert_eq!(integer(data(&after), "ambiguous_count"), 2);
+        let occupied = &rows(data(&after), "proposals")[1];
+        assert_eq!(text(occupied, "amount"), "25.00 USD");
+        assert_eq!(integer(occupied, "eligible_candidate_count"), 0);
+        assert_eq!(occupied.get("entry_ref"), Some(&Json::Null));
+        assert_eq!(head(&f.book), at + 1);
+    }
+
+    #[test]
+    fn promotion_checks_the_reviewed_source_before_posting_and_on_retry() {
+        let f = Fixture::new();
+        let imported = f.import("march.csv", "csv", &statement_csv("95.00"));
+        let manifest = text(data(&imported), "manifest_oid");
+        ok(&f.book, &["draft", "new", "march", "--as", "preparer"]);
+        let first = plan(&f, "march", "first", "150.00", "SALE-1");
+        let review = || {
+            let result = ok_privileged(
+                &f.book,
+                &["bank", "match", "--import", manifest, "--draft", "march"],
+            );
+            text(data(&result), "source_digest").to_owned()
+        };
+        let promote = |digest: &str, actor: &str| {
+            run(
+                &f.book,
+                &[
+                    "draft",
+                    "promote",
+                    "march",
+                    "--expect-source",
+                    digest,
+                    "--as",
+                    actor,
+                    "--yes",
+                ],
+            )
+        };
+        let stale = |digest: &str| {
+            let before = head(&f.book);
+            let (rc, refusal) = promote(digest, "controller");
+            assert_eq!(rc, 6, "{refusal:?}");
+            assert_eq!(text(data(&refusal), "refusal_id"), "FA-REF-034");
+            assert_eq!(head(&f.book), before);
+        };
+        let initial = review();
+        let at = head(&f.book);
+        assert_eq!(promote("bad", "controller").0, 2);
+        assert_eq!(promote(&initial, "preparer").0, 7);
+        let mut duplicate = vec!["draft", "promote", "march", "--as", "controller", "--yes"];
+        duplicate.extend(["--expect-source", &initial, "--expect-source", &initial]);
+        assert_eq!(run(&f.book, &duplicate).0, 2);
+        let wrong = [
+            "draft",
+            "discard",
+            "march",
+            "--as",
+            "preparer",
+            "--expect-source",
+            &initial,
+        ];
+        assert_eq!(run(&f.book, &wrong).0, 2);
+        assert_eq!(head(&f.book), at);
+        stale(&"0".repeat(64));
+
+        // An extra plan and a change elsewhere in the book each invalidate
+        // the prior review, even if the original statement still matches.
+        let second = plan(&f, "march", "extra", "7.00", "EXTRA");
+        stale(&initial);
+        let expanded = review();
+        assert_ne!(initial, expanded);
+        ok(&f.book, &["draft", "new", "april", "--as", "preparer"]);
+        stale(&expanded);
+        let current = review();
+        assert_ne!(expanded, current);
+        let diff = ok(
+            &f.book,
+            &[
+                "close",
+                "dry-run",
+                "--period",
+                "FY2026-P03",
+                "--draft",
+                "march",
+                "--as",
+                "controller",
+            ],
+        );
+        assert_eq!(text(data(&diff), "source_digest"), current);
+        let at = head(&f.book);
+        let (rc, posted) = promote(&current, "controller");
+        assert_eq!(rc, 0, "{posted:?}");
+        assert_eq!(
+            rows(data(&posted), "entries"),
+            &[Json::Str(first), Json::Str(second)]
+        );
+        assert_eq!(head(&f.book), at + 1);
+        ok(&f.book, &["draft", "new", "may", "--as", "preparer"]);
+        let later = head(&f.book);
+        stale(&initial);
+        let (rc, retry) = promote(&current, "controller");
+        assert_eq!(rc, 0, "{retry:?}");
+        assert_eq!(
+            data(&retry).get("already_recorded"),
+            Some(&Json::Bool(true))
+        );
+        for field in ["recorded_at", "control_entry", "outcome", "entries"] {
+            assert_eq!(data(&retry).get(field), data(&posted).get(field));
+        }
+        assert_eq!(head(&f.book), later);
+    }
+
+    #[test]
+    fn registered_bank_selection_precedes_source_and_is_pinned_to_the_review() {
+        let f = close_run::portfolio_fixture();
+        let id = close_run::register_bank(&f, "OPERATING", "1000");
+        close_run::register_bank(&f, "PAYROLL", "1001");
+        let imported = f.import("march.csv", "csv", &statement_csv("95.00"));
+        let manifest = text(data(&imported), "manifest_oid");
+        ok(&f.book, &["draft", "new", "march", "--as", "preparer"]);
+        plan(&f, "march", "bank-sale", "150.00", "SALE-1");
+        let at = head(&f.book);
+        let base = ["bank", "match", "--import", manifest, "--draft", "march"];
+        let selected = |code: &str, source: &str, extra: &[&str]| {
+            let mut args = base.to_vec();
+            args[3] = source;
+            args.extend(["--instrument", code]);
+            args.extend_from_slice(extra);
+            run_privileged(&f.book, &args)
+        };
+        // An unknown code must fail before the absent source can be observed.
+        let (rc, refused) = selected("ABSENT", &"00".repeat(32), &[]);
+        assert_eq!(rc, 3, "{}", refused.render());
+        assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-004");
+        assert!(refused.render().contains("no such BankAccount"));
+        let (rc, refused) = selected("PAYROLL", manifest, &[]);
+        assert_eq!(rc, 3, "{}", refused.render());
+        assert!(refused.render().contains("different ledger account"));
+        let (rc, reviewed) = selected("OPERATING", manifest, &[]);
+        assert_eq!(rc, 0, "{}", reviewed.render());
+        assert_eq!(text(data(&reviewed), "instrument"), "OPERATING");
+        assert_eq!(text(data(&reviewed), "instrument_ref"), id);
+        let unspecified = ok_privileged(&f.book, &base);
+        assert_eq!(data(&unspecified).get("instrument"), Some(&Json::Null));
+        let first = &rows(data(&reviewed), "proposals")[0];
+        let other = &rows(data(&unspecified), "proposals")[0];
+        assert_eq!(text(first, "status"), "proposed");
+        assert_eq!(first.get("entry_ref"), other.get("entry_ref"));
+        assert_ne!(
+            text(first, "proposal_digest"),
+            text(other, "proposal_digest")
+        );
+        assert_eq!(head(&f.book), at);
+        close_run::register_bank(&f, "OTHER", "1000");
+        let now = head(&f.book);
+        let (rc, refused) = selected("OPERATING", manifest, &[]);
+        assert_eq!(rc, 3, "{}", refused.render());
+        assert!(refused.render().contains("unique account and unit"));
+        let (rc, historical) = selected("OPERATING", manifest, &["--as-known-at", &at.to_string()]);
+        assert_eq!(rc, 0, "{}", historical.render());
+        assert_eq!(data(&historical), data(&reviewed));
+        assert_eq!(head(&f.book), now);
+    }
+
+    #[test]
+    fn reviewed_march_close_replays_once_after_reopen() {
+        let f = Fixture::new();
+        close_run::register_bank(&f, "OPERATING", "1000");
+        let statement = format!(
+            "{CSV_HEADER}1,MAIN,USD,2026-03-31,0.00,150.00,2026-03-05,2026-03-05,CRDT,150.00,Customer,SALE-1\n"
+        );
+        let imported = f.import("march.csv", "csv", &statement);
+        let manifest = text(data(&imported), "manifest_oid");
+        ok(&f.book, &["draft", "new", "march", "--as", "preparer"]);
+        let entry = plan(&f, "march", "march-sale", "150.00", "SALE-1");
+        finish_reviewed_march_close(&f, manifest, &[entry]);
+    }
+
+    #[test]
+    fn supplied_camt_review_pins_intake_and_all_twenty_matches_through_march_close() {
+        let f = Fixture::new();
+        close_run::register_bank(&f, "OPERATING", "1000");
+        let (statement, mut entries) = march_camt_with_eighteen_posted_sales(&f);
+        ok(&f.book, &["draft", "new", "march", "--as", "preparer"]);
+        entries.push(plan(&f, "march", "plan-19", "2.00", "SALE-19"));
+        entries.push(plan(&f, "march", "plan-20", "3.00", "SALE-20"));
+        let before = head(&f.book);
+        let review = preview(
+            &f,
+            &[
+                "--draft",
+                "march",
+                "--bank-format",
+                "camt053",
+                "--instrument",
+                "OPERATING",
+            ],
+            &statement,
+            0,
+        );
+        assert_eq!(head(&f.book), before);
+        assert_eq!(text(data(&review), "continuity"), "unretained_preview");
+        assert_eq!(rows(data(&review), "unchanged_exact_lines").len(), 18);
+        assert_eq!(
+            rows(data(&review), "added_exact_lines"),
+            [Json::Int(19), Json::Int(20)]
+        );
+        let manifest = text(data(&review), "manifest_oid");
+        let path = f.file("march.xml", &statement);
+        let import = [
+            "bank",
+            "import",
+            &path,
+            "--bank-format",
+            "camt053",
+            "--instrument",
+            "OPERATING",
+            "--expect-manifest",
+            manifest,
+        ];
+        let imported = ok(&f.book, &import);
+        assert_eq!(text(data(&imported), "manifest_oid"), manifest);
+        let retry = ok(&f.book, &import);
+        assert_eq!(
+            data(&retry).get("already_recorded"),
+            Some(&Json::Bool(true))
+        );
+        assert_eq!(
+            text(data(&retry), "receipt_hash"),
+            text(data(&imported), "receipt_hash")
+        );
+        assert_eq!(head(&f.book), before + 1);
+        finish_reviewed_march_close(&f, manifest, &entries);
+    }
+
+    fn finish_reviewed_march_close(f: &Fixture, manifest: &str, entries: &[String]) {
+        use close_run::CONTROLLER;
+        let period = "FY2026-P03";
+        let trial = || {
+            let report = ok(&f.book, &["tb", "--period", period]);
+            data(&report).get("rows").unwrap().clone()
+        };
+        let before = trial();
+        let review = ok_privileged(
+            &f.book,
+            &[
+                "bank",
+                "match",
+                "--import",
+                manifest,
+                "--draft",
+                "march",
+                "--instrument",
+                "OPERATING",
+            ],
+        );
+        let proposals = rows(data(&review), "proposals");
+        assert_eq!(proposals.len(), entries.len());
+        for (proposal, entry) in proposals.iter().zip(entries) {
+            assert_eq!(text(proposal.get("entry_ref").unwrap(), "vid"), entry);
+            assert_eq!(proposal.get("confirmation_command"), Some(&Json::Null));
+        }
+        assert_eq!(text(data(&review), "closing_difference"), "0.00 USD");
+        let events = certified_events(
+            &f.book,
+            &[
+                "close",
+                "dry-run",
+                "--draft",
+                "march",
+                "--period",
+                period,
+                "--certify",
+            ],
+        );
+        let certificate = events
+            .iter()
+            .find(|event| text(event, "event") == "report_certificate")
+            .unwrap();
+        let oid = text(data(certificate), "oid");
+        let tasks = format!(
+            r#"[{{"id":"post","certificate":"C:{oid}"}},{{"id":"bank","depends_on":["post"],"verify_bank_reconciliation":"D:{manifest}"}},{{"id":"finish","depends_on":["bank"],"transition":"soft-close"}}]"#
+        );
+        ok(
+            &f.book,
+            &[
+                "close",
+                "start",
+                "--run",
+                "march-cash",
+                "--period",
+                period,
+                "--tasks",
+                &tasks,
+                "--as",
+                CONTROLLER,
+                "--grant",
+                "reconcile",
+            ],
+        );
+        assert_eq!(trial(), before);
+        let step = |task: &'static str| {
+            vec![
+                "close",
+                "step",
+                "--run",
+                "march-cash",
+                "--task",
+                task,
+                "--as",
+                CONTROLLER,
+                "--grant",
+                "reconcile",
+                "--yes",
+            ]
+        };
+        let once = |args: &[&str]| {
+            let at = head(&f.book);
+            let done = ok(&f.book, args);
+            assert_eq!(head(&f.book), at + 1);
+            let retried = ok(&f.book, args);
+            assert_eq!(
+                data(&retried).get("already_recorded"),
+                Some(&Json::Bool(true))
+            );
+            assert_eq!(data(&retried).get("receipt"), data(&done).get("receipt"));
+            assert_eq!(head(&f.book), at + 1);
+            done
+        };
+        once(&step("post"));
+        let posted = trial();
+        assert_ne!(posted, before);
+        let at = head(&f.book);
+        assert_ne!(run(&f.book, &step("bank")).0, 0);
+        assert_eq!(head(&f.book), at, "a balanced draft is no attestation");
+        let native = ok_privileged(&f.book, &["bank", "match", "--import", manifest]);
+        let live = rows(data(&native), "proposals");
+        assert_eq!(live.len(), entries.len());
+        let mut decisions = BTreeSet::new();
+        for (index, line) in live.iter().enumerate() {
+            assert_eq!(text(line.get("entry_ref").unwrap(), "vid"), entries[index]);
+            assert_ne!(
+                text(line, "proposal_digest"),
+                text(&proposals[index], "proposal_digest")
+            );
+            let args = confirmation_args(&native, index, "bank-reviewer");
+            let confirmed = confirm_selection(&f.book, &args);
+            assert!(decisions.insert(text(data(&confirmed), "match_vid").to_owned()));
+        }
+        let status = ok_privileged(&f.book, &["bank", "status", "--import", manifest]);
+        assert_eq!(
+            integer(data(&status), "confirmed_lines"),
+            entries.len() as i128
+        );
+        assert_eq!(integer(data(&status), "remaining_lines"), 0);
+        let closed = reconcile_selection(&f.book, &reconciliation_args(manifest, head(&f.book)));
+        let attestation = data(&closed).get("reconciliation").unwrap();
+        let matches = rows(attestation, "matches");
+        assert_eq!(matches.len(), entries.len());
+        assert_eq!(
+            matches
+                .iter()
+                .map(|reference| text(reference, "vid").to_owned())
+                .collect::<BTreeSet<_>>(),
+            decisions
+        );
+        let verified = once(&step("bank"));
+        assert_eq!(
+            text(data(&verified).get("receipt").unwrap(), "effect"),
+            text(attestation, "attestation_vid")
+        );
+        let at = head(&f.book);
+        let plan = close_run::portfolio_final_plan(f, "soft-close-march");
+        assert_eq!(head(&f.book), at);
+        let mut finish = step("finish");
+        finish.extend(["--plan", &plan]);
+        let done = once(&finish);
+        assert_eq!(
+            data(&done).get("run").unwrap().get("complete"),
+            Some(&Json::Bool(true))
+        );
+        let state = ok(&f.book, &["explain", "period", period]);
+        let transitions = rows(data(&state), "transitions");
+        assert_eq!(transitions.len(), 2);
+        assert_eq!(text(&transitions[1], "to"), "SoftClosed");
+        assert_eq!(text(&transitions[1], "effective_date"), "2026-03-31");
+        assert_eq!(trial(), posted);
+        ok(&f.book, &["verify", "registers", "--fiscal-year", "2026"]);
+    }
+
+    #[test]
+    fn draft_selection_never_turns_an_import_or_confirmation_into_a_native_write() {
+        let f = Fixture::new();
+        let imported = f.import("governed.csv", "csv", &statement_csv("95.00"));
+        let manifest = text(data(&imported), "manifest_oid");
+        let at = head(&f.book);
+        for args in [
+            vec!["bank", "import", "absent.xml", "--draft", "march"],
+            vec!["bank", "confirm", "--import", manifest, "--draft", "march"],
+            vec![
+                "bank", "match", "--import", manifest, "--draft", "a", "--draft", "b",
+            ],
+        ] {
+            let (rc, error) = run_privileged(&f.book, &args);
+            assert_eq!(rc, 2, "{}", error.render());
+            assert!(error.render().contains("--draft"));
+        }
+        let (rc, error) = run(
+            &f.book,
+            &["bank", "match", "--import", manifest, "--draft", "missing"],
+        );
+        assert_eq!(rc, 3, "{}", error.render());
+        assert_eq!(text(data(&error), "refusal_id"), "FA-REF-142");
+        assert!(!error.render().contains("SALE-1"));
+        assert_eq!(head(&f.book), at);
+    }
+}
+
 fn confirmation_args(matched: &Json, index: usize, confirmer: &str) -> Vec<String> {
     let report = data(matched);
     let proposal = &rows(report, "proposals")[index];
@@ -2182,6 +3756,128 @@ fn invalid_balances_float_syntax_and_wrong_account_unit_publish_nothing() {
 }
 
 #[test]
+fn bank_instrument_resolves_before_files_or_connector_and_reuses_account_receipt() {
+    let f = close_run::portfolio_fixture();
+    close_run::register_bank(&f, "OPERATING", "1000");
+    let at = head(&f.book);
+    let missing = ["bank", "import", "missing.csv", "--bank-format", "csv"];
+    for flags in [
+        vec![],
+        vec!["--instrument", " "],
+        vec!["--account", "1000", "--instrument", "OPERATING"],
+        vec!["--instrument", "OPERATING", "--instrument", "OPERATING"],
+    ] {
+        let (code, out) = run(&f.book, &[&missing[..], &flags].concat());
+        assert_eq!(code, 2, "{}", out.render());
+    }
+    for args in [
+        vec![
+            "bank",
+            "import",
+            "missing.csv",
+            "--bank-format",
+            "csv",
+            "--layout",
+            "missing.json",
+            "--instrument",
+            "ABSENT",
+        ],
+        vec![
+            "bank",
+            "fetch",
+            "--connector",
+            "plaid",
+            "--connector-account",
+            "unused",
+            "--since",
+            "2026-03-01",
+            "--instrument",
+            "ABSENT",
+        ],
+    ] {
+        let (code, out) = run(&f.book, &args);
+        assert_eq!(code, 3, "{}", out.render());
+        assert_eq!(text(data(&out), "refusal_id"), "FA-REF-004");
+        assert!(out.render().contains("no such BankAccount"));
+    }
+    assert_eq!(head(&f.book), at);
+    let path = f.file("march-instrument.csv", &statement_csv("95.00"));
+    let by_bank = [
+        "bank",
+        "import",
+        &path,
+        "--bank-format",
+        "csv",
+        "--instrument",
+        "OPERATING",
+    ];
+    let first = ok(&f.book, &by_bank);
+    assert_eq!(text(data(&first), "account"), "1000");
+    assert_eq!(text(data(&first), "unit"), "USD");
+    assert_eq!(integer(data(&first), "line_count"), 3);
+    assert_eq!(head(&f.book), at + 1);
+    let direct = ok(
+        &f.book,
+        &[
+            "bank",
+            "import",
+            &path,
+            "--bank-format",
+            "csv",
+            "--account",
+            "1000",
+        ],
+    );
+    for key in ["manifest_oid", "statement_oid", "line_oids", "receipt_hash"] {
+        assert_eq!(
+            data(&first).get(key).unwrap(),
+            data(&direct).get(key).unwrap()
+        );
+    }
+    assert_eq!(
+        data(&direct).get("already_recorded"),
+        Some(&Json::Bool(true))
+    );
+    assert_eq!(head(&f.book), at + 1);
+    close_run::register_bank(&f, "DUPLICATE", "1000");
+    let ambiguous_at = head(&f.book);
+    let (code, out) = run(&f.book, &by_bank);
+    assert_eq!(code, 3, "{}", out.render());
+    assert!(out.render().contains("unique account and unit"));
+    assert_eq!(head(&f.book), ambiguous_at);
+}
+
+#[test]
+fn instrument_currency_limits_even_an_existing_multicurrency_account_receipt() {
+    let f = Fixture::with_chart(
+        r#"{"accounts":[{"code":"1000","name":"Bank","type":"Asset","unit":"any"}]}"#,
+    );
+    close_run::register_bank(&f, "USD-BANK", "1000");
+    let euro = statement_csv("95.00").replace(",USD,", ",EUR,");
+    let path = f.file("euro.csv", &euro);
+    let select = [
+        "bank",
+        "import",
+        &path,
+        "--bank-format",
+        "csv",
+        "--instrument",
+        "USD-BANK",
+    ];
+    let refuse = || {
+        let before = head(&f.book);
+        let (code, out) = run(&f.book, &select);
+        assert_eq!(code, 3, "{}", out.render());
+        assert!(out.render().contains("registered bank instrument"));
+        assert_eq!(head(&f.book), before);
+    };
+    refuse();
+    let direct = f.import("euro-by-account.csv", "csv", &euro);
+    assert_eq!(text(data(&direct), "unit"), "EUR");
+    refuse();
+}
+
+#[test]
 fn missing_authority_and_agent_import_refuse_before_reading_missing_input() {
     let f = Fixture::new();
     let before = head(&f.book);
@@ -2207,6 +3903,16 @@ fn missing_authority_and_agent_import_refuse_before_reading_missing_input() {
                 "--json",
             ][..],
             &["import", "qbo", "-", "--account", "1000", "--json"][..],
+            &[
+                "bank",
+                "import",
+                "-",
+                "--bank-format",
+                "csv",
+                "--instrument",
+                "ABSENT",
+                "--json",
+            ][..],
         ] {
             let args: Vec<_> = words.iter().map(|word| (*word).to_string()).collect();
             let (code, captured) = fa_with_authority(
@@ -3109,6 +4815,159 @@ fn bank_ties_are_explicit_and_reference_selection_can_resolve_them() {
     assert!(text(row, "confirmation_command").contains("bank confirm"));
 }
 
+// Two identical bank observations can exchange both cash legs. A one-cent
+// difference cannot consume the independent leg, even with its reference.
+fn cycle_statements(f: &Fixture) -> Vec<String> {
+    let mut lines = [
+        "100.00,,REPEAT",
+        "100.00,,REPEAT",
+        "25.00,,ONLY",
+        "25.01,,ONLY",
+    ];
+    let mut manifests = Vec::new();
+    for sequence in [1, 2] {
+        let mut csv = CSV_HEADER.to_string();
+        for line in lines {
+            csv.push_str(&format!("{sequence},BANK-CYCLE,USD,2026-03-31,0.00,250.01,2026-03-05,2026-03-05,CRDT,{line}\n"));
+        }
+        let imported = f.import(&format!("cycle-{sequence}.csv"), "csv", &csv);
+        manifests.push(text(data(&imported), "manifest_oid").to_owned());
+        lines.reverse();
+    }
+    manifests
+}
+
+#[test]
+fn equal_amount_cycle_keeps_identity_ambiguous_and_forced_pair_separate() {
+    let f = Fixture::new();
+    let left = f.post("cycle-a", "2026-03-05", "debit", "100.00", "REPEAT");
+    let right = f.post("cycle-b", "2026-03-05", "debit", "100.00", "REPEAT");
+    let single = f.post("unrelated", "2026-03-05", "debit", "25.00", "ONLY");
+    let mut expected = [text(data(&left), "vid"), text(data(&right), "vid")];
+    expected.sort_unstable();
+    assert_ne!(expected[0], expected[1]);
+
+    let manifests = cycle_statements(&f);
+    let before = head(&f.book);
+    let mut reviews = Vec::new();
+    assert_ne!(manifests[0], manifests[1]);
+    let amounts = ["100.00 USD", "100.00 USD", "25.00 USD", "25.01 USD"];
+    for (order, manifest) in manifests.iter().enumerate() {
+        let args = ["bank", "match", "--import", manifest, "--date-window", "0"];
+        let (exit, refused) = run(&f.book, &args);
+        assert_eq!(exit, 3);
+        assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-142");
+        assert!(!refused.render().contains("REPEAT"));
+        assert!(expected.iter().all(|vid| !refused.render().contains(vid)));
+        let matched = ok_privileged(&f.book, &args);
+        assert_eq!(matched, ok_privileged(&f.book, &args));
+        let report = data(&matched);
+        assert_eq!(text(report, "manifest_oid"), manifest);
+        assert_eq!(integer(report, "known_at"), before);
+        assert_eq!(integer(report, "date_window"), 0);
+        assert_eq!(integer(report, "ambiguous_count"), 2);
+        assert_eq!(integer(report, "proposed_count"), 3);
+        assert_eq!(integer(report, "unmatched_count"), 1);
+        assert_eq!(integer(report, "confirmed_count"), 0);
+        let mut seen = Vec::new();
+        let proposals = rows(report, "proposals");
+        assert_eq!(proposals.len(), 4);
+        for (index, row) in proposals.iter().enumerate() {
+            let source = if order == 0 {
+                index
+            } else {
+                amounts.len() - 1 - index
+            };
+            assert_eq!(
+                integer(row, "line_ordinal"),
+                i128::try_from(index + 1).unwrap()
+            );
+            assert_eq!(text(row, "amount"), amounts[source]);
+            assert_eq!(text(row, "decision_card_digest").len(), 64);
+            assert!(!text(row, "decision_card").is_empty());
+            // In original row order against [left, right, single, absent],
+            // the reference graph has row masks 3, 3, 4 and 0.
+            eprintln!(
+                "bank reference_mask=0x0433 order={order} prefix={before} window=0 manifest={manifest} source={source} eligible={} competing={:?} proposed={:?} card={}",
+                integer(row, "eligible_candidate_count"),
+                row.get("competing_bank_lines"),
+                row.get("candidate_ordinal"),
+                text(row, "decision_card_digest")
+            );
+            match text(row, "amount") {
+                "100.00 USD" => {
+                    assert_eq!(text(row, "status"), "proposed");
+                    assert_eq!(integer(row, "eligible_candidate_count"), 2);
+                    assert_eq!(row.get("ambiguous"), Some(&Json::Bool(true)));
+                    assert_eq!(row.get("competing_bank_lines"), Some(&Json::Bool(true)));
+                    assert_eq!(row.get("confirmation_command"), Some(&Json::Null));
+                    seen.push(text(row.get("entry_ref").unwrap(), "vid"));
+                    let review = confirmation_args(&matched, index, "cycle-reviewer");
+                    let (exit, error) = run_privileged(
+                        &f.book,
+                        &review.iter().map(String::as_str).collect::<Vec<_>>(),
+                    );
+                    assert_eq!(exit, 3, "{error:?}");
+                    assert_eq!(text(data(&error), "refusal_id"), "FA-REF-168");
+                }
+                "25.00 USD" => {
+                    assert_eq!(integer(row, "eligible_candidate_count"), 1);
+                    assert_eq!(row.get("ambiguous"), Some(&Json::Bool(false)));
+                    assert_eq!(
+                        text(row.get("entry_ref").unwrap(), "vid"),
+                        text(data(&single), "vid")
+                    );
+                    assert!(text(row, "confirmation_command").contains("bank confirm"));
+                    reviews.push(confirmation_args(&matched, index, "cycle-reviewer"));
+                }
+                amount => {
+                    assert_eq!(amount, "25.01 USD");
+                    assert_eq!(text(row, "status"), "unmatched");
+                    assert_eq!(integer(row, "eligible_candidate_count"), 0);
+                    assert_eq!(row.get("entry_ref"), Some(&Json::Null));
+                    assert_eq!(row.get("confirmation_command"), Some(&Json::Null));
+                }
+            }
+        }
+        seen.sort_unstable();
+        assert_eq!(seen, expected);
+        assert_eq!(head(&f.book), before);
+    }
+    assert_eq!(reviews.len(), 2);
+    let confirmed = confirm_selection(&f.book, &reviews[0]);
+    assert_eq!(
+        text(data(&confirmed).get("entry_ref").unwrap(), "vid"),
+        text(data(&single), "vid")
+    );
+    let (exit, conflict) = run_privileged(
+        &f.book,
+        &reviews[1].iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    assert_eq!(exit, 6, "{conflict:?}");
+    assert_eq!(text(data(&conflict), "refusal_id"), "FA-REF-032");
+    let occupied = ok_privileged(
+        &f.book,
+        &[
+            "bank",
+            "match",
+            "--import",
+            &manifests[1],
+            "--date-window",
+            "0",
+        ],
+    );
+    assert_eq!(integer(data(&occupied), "ambiguous_count"), 2);
+    let prior = rows(data(&occupied), "proposals")
+        .iter()
+        .find(|row| text(row, "amount") == "25.00 USD")
+        .unwrap();
+    assert_eq!(integer(prior, "eligible_candidate_count"), 0);
+    assert_eq!(text(prior, "status"), "unmatched");
+    assert_eq!(prior.get("entry_ref"), Some(&Json::Null));
+    assert_eq!(prior.get("confirmation_command"), Some(&Json::Null));
+    assert_eq!(head(&f.book), before + 1);
+}
+
 #[test]
 fn a_consumed_cash_leg_does_not_hide_competition_between_statement_lines() {
     let f = Fixture::new();
@@ -3582,6 +5441,30 @@ fn an_unlinked_import_recorded_before_its_statement_was_linked_retries_to_its_re
     );
     assert_eq!(text(data(&repeated), "continuity"), "unlinked");
     assert_eq!(head(&f.book), after);
+
+    // The same source, account and parsed line have two valid receipts. Only
+    // the predecessor binding distinguishes their confirmation histories.
+    let original = text(data(&unlinked), "manifest_oid");
+    let successor = text(data(&linked), "manifest_oid");
+    ok(&f.book, &["period", "open", "FY2026-P04"]);
+    f.post("next", "2026-04-30", "debit", "25.00", "NEXT");
+    let matched = ok_privileged(&f.book, &["bank", "match", "--import", successor]);
+    let decision = confirm_selection(&f.book, &confirmation_args(&matched, 0, "reviewer"));
+    let recorded = head(&f.book);
+    let linked_status = ok_privileged(&f.book, &["bank", "status", "--import", successor]);
+    assert_eq!(integer(data(&linked_status), "confirmed_lines"), 1);
+    assert_eq!(
+        rows(data(&linked_status), "confirmations")[0].get("match_vid"),
+        data(&decision).get("match_vid")
+    );
+    let earlier = ok_privileged(&f.book, &["bank", "status", "--import", original]);
+    assert_eq!(integer(data(&earlier), "confirmed_lines"), 0);
+    assert_eq!(integer(data(&earlier), "remaining_lines"), 1);
+    assert!(rows(data(&earlier), "confirmations").is_empty());
+    let occupied = ok_privileged(&f.book, &["bank", "match", "--import", original]);
+    assert_eq!(integer(data(&occupied), "occupied_count"), 1);
+    assert_eq!(integer(data(&occupied), "proposed_count"), 0);
+    assert_eq!(head(&f.book), recorded);
 }
 
 fn unmatch_args(confirmed: &Json) -> Vec<String> {
@@ -4108,6 +5991,27 @@ fn the_same_statement_under_another_cash_mapping_remains_occupied_until_release(
         &f.book,
         &confirmation_args(&original, 0, "original-reviewer"),
     );
+    // Occupancy follows the source line across mappings. Recorded decisions
+    // belong to the specific interpretation that was actually confirmed.
+    let first_at = head(&f.book);
+    let status = |manifest: &str, at: i128| {
+        ok_privileged(
+            &f.book,
+            &[
+                "bank",
+                "status",
+                "--import",
+                manifest,
+                "--as-known-at",
+                &at.to_string(),
+            ],
+        )
+    };
+    let empty = status(alternate_manifest, first_at);
+    assert_eq!(integer(data(&empty), "confirmed_lines"), 0);
+    assert_eq!(integer(data(&empty), "remaining_lines"), 1);
+    assert!(rows(data(&empty), "confirmations").is_empty());
+    assert_eq!(head(&f.book), first_at);
     let occupied = ok_privileged(&f.book, &["bank", "match", "--import", alternate_manifest]);
     assert_eq!(text(data(&occupied), "account"), "1010");
     assert_eq!(integer(data(&occupied), "confirmed_count"), 0);
@@ -4151,6 +6055,21 @@ fn the_same_statement_under_another_cash_mapping_remains_occupied_until_release(
     let occupied_original =
         ok_privileged(&f.book, &["bank", "match", "--import", original_manifest]);
     assert_progress(&occupied_original, occupied_progress, 1, false, true);
+    let second_at = head(&f.book);
+    for (manifest, decision) in [(original_manifest, &first), (alternate_manifest, &second)] {
+        let recorded = status(manifest, second_at);
+        assert_eq!(integer(data(&recorded), "confirmed_lines"), 1);
+        assert_eq!(integer(data(&recorded), "remaining_lines"), 0);
+        let confirmations = rows(data(&recorded), "confirmations");
+        assert_eq!(confirmations.len(), 1);
+        assert_eq!(text(&confirmations[0], "manifest_oid"), manifest);
+        assert_eq!(
+            text(&confirmations[0], "match_vid"),
+            text(data(decision), "match_vid")
+        );
+    }
+    assert_eq!(data(&status(alternate_manifest, first_at)), data(&empty));
+    assert_eq!(head(&f.book), second_at);
     let money_after = ok(&f.book, &["tb", "--period", "FY2026-P03"]);
     for key in ["rows", "unit_totals", "pending_unit_totals", "balanced"] {
         assert_eq!(data(&money_after).get(key), data(&money_before).get(key));

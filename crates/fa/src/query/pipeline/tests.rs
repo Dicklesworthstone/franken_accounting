@@ -21,6 +21,8 @@ fn cap(ops: &[&str]) -> Capability {
 
 pub(crate) struct Fixture {
     pub(crate) book: Book,
+    chart_control: VId,
+    march_control: VId,
     evidence: EvidenceRef,
     pub(crate) usd: UnitId,
     eur: UnitId,
@@ -58,28 +60,30 @@ impl Fixture {
                 limit: None,
             })
             .collect::<Vec<_>>();
-        book.install_chart(
-            &chart,
-            PRINCIPAL,
-            day("2026-03-01"),
-            b"chart",
-            &cap(&["schema_change"]),
-        )
-        .unwrap()
-        .unwrap();
+        let installed = book
+            .install_chart(
+                &chart,
+                PRINCIPAL,
+                day("2026-03-01"),
+                b"chart",
+                &cap(&["schema_change"]),
+            )
+            .unwrap()
+            .unwrap();
         book.create_periods(2026, PRINCIPAL, &cap(&["schema_change"]))
             .unwrap()
             .unwrap();
-        book.transition_period(
-            "FY2026-P03",
-            PeriodTransition::Open,
-            PRINCIPAL,
-            1,
-            b"open",
-            &cap(&["close"]),
-        )
-        .unwrap()
-        .unwrap();
+        let opened = book
+            .transition_period(
+                "FY2026-P03",
+                PeriodTransition::Open,
+                PRINCIPAL,
+                1,
+                b"open",
+                &cap(&["close"]),
+            )
+            .unwrap()
+            .unwrap();
         let document = Document {
             book_id: BOOK,
             kind: 1,
@@ -91,6 +95,8 @@ impl Fixture {
         book.add_document(&document).unwrap().unwrap();
         Self {
             book,
+            chart_control: installed.control_entry,
+            march_control: opened.control_entry,
             evidence: document.evidence_ref(1),
             usd,
             eur,
@@ -204,6 +210,118 @@ fn lineage_position<'a>(net: &'a QueryCell, account: &str, unit: UnitId) -> &'a 
         .unwrap()
 }
 
+// Compare multisets so an extra occurrence cannot replace a missing target.
+// The expected identities come from the journal write receipts.
+fn same_targets(rows: &[Vec<QueryCell>], expected: &[VId]) -> bool {
+    let mut actual = Vec::new();
+    for row in rows {
+        let Some(QueryCell::Vertex(vid)) = row.first() else {
+            return false;
+        };
+        actual.push(*vid);
+    }
+    actual.sort_unstable();
+    let mut wanted = expected.to_vec();
+    wanted.sort_unstable();
+    actual == wanted
+}
+
+fn second_cell_for(rows: &QueryRows, target: VId) -> &QueryCell {
+    &rows
+        .rows
+        .iter()
+        .find(|row| row[0] == QueryCell::Vertex(target))
+        .unwrap()[1]
+}
+
+#[test]
+fn lineage_period_control_targets_match_the_independent_source_set() {
+    let mut f = Fixture::new();
+    let sale = f.post(f.proposal("first-day", "2026-03-01", f.usd, "ar", "sales", 910));
+    let april = f
+        .book
+        .transition_period(
+            "FY2026-P04",
+            PeriodTransition::Open,
+            PRINCIPAL,
+            1,
+            b"april-control",
+            &cap(&["close"]),
+        )
+        .unwrap()
+        .unwrap();
+    let later = f.post(f.proposal("next-month", "2026-04-01", f.usd, "ar", "sales", 320));
+    let at = f.book.head().unwrap();
+    for (vid, class, date) in [
+        (f.chart_control, EntryClass::SCHEMA_CONTROL, "2026-03-01"),
+        (f.march_control, EntryClass::PERIOD_CONTROL, "2026-03-01"),
+        (sale.vid, EntryClass::ORIGINAL, "2026-03-01"),
+        (
+            april.control_entry,
+            EntryClass::PERIOD_CONTROL,
+            "2026-04-01",
+        ),
+        (later.vid, EntryClass::ORIGINAL, "2026-04-01"),
+    ] {
+        let (entry, seq) = f.book.read_entry(vid).unwrap().unwrap();
+        assert_eq!(entry.proposal.class, class);
+        assert_eq!(entry.proposal.effective_date, day(date));
+        assert!(seq <= at);
+        if vid == f.chart_control {
+            assert_eq!(entry.proposal.effective_period, None);
+        }
+    }
+    // The chart shares the same date but has no IN_PERIOD relationship.
+    let bare = f.lineage(
+        "MATCH (e:Entry) RETURN e, e.class FOR PERIOD 'FY2026-P03'",
+        at,
+    );
+    let expected = [f.march_control, sale.vid];
+    assert!(same_targets(&bare.rows, &expected), "{bare:?}");
+    assert_eq!(
+        second_cell_for(&bare, f.march_control),
+        &QueryCell::Int(i128::from(EntryClass::PERIOD_CONTROL.0))
+    );
+    assert_eq!(
+        second_cell_for(&bare, sale.vid),
+        &QueryCell::Int(i128::from(EntryClass::ORIGINAL.0))
+    );
+    let all = f.lineage("MATCH (e:Entry) CALL fa.lineage_net(e) YIELD net_legs RETURN e, net_legs FOR PERIOD 'FY2026-P03'", at);
+    assert!(same_targets(&all.rows, &expected), "{all:?}");
+    assert_eq!(
+        second_cell_for(&all, f.march_control),
+        &QueryCell::List(Vec::new())
+    );
+    let ar = lineage_position(second_cell_for(&all, sale.vid), "ar", f.usd);
+    assert_eq!(
+        lineage_field(ar, "net"),
+        &QueryCell::Text("9.10 USD".into())
+    );
+    for (class, vid) in [
+        (EntryClass::PERIOD_CONTROL, f.march_control),
+        (EntryClass::ORIGINAL, sale.vid),
+    ] {
+        let single = f.lineage(&format!("MATCH (e:Entry) WHERE e.class = {} CALL fa.lineage_net(e) YIELD net_legs RETURN e, net_legs FOR PERIOD 'FY2026-P03'", class.0), at);
+        assert_eq!(
+            single.rows,
+            [vec![
+                QueryCell::Vertex(vid),
+                second_cell_for(&all, vid).clone()
+            ]]
+        );
+    }
+    let mut missing = all.rows.clone();
+    missing.retain(|row| row[0] != QueryCell::Vertex(f.march_control));
+    assert!(!same_targets(&missing, &expected));
+    let mut duplicate = all.rows.clone();
+    duplicate.push(missing[0].clone());
+    assert!(!same_targets(&duplicate, &expected));
+    // The original row count alone would accept two copies of the sale.
+    missing.push(missing[0].clone());
+    assert!(!same_targets(&missing, &expected));
+    assert_eq!(f.book.head().unwrap(), at);
+}
+
 #[test]
 fn lineage_pipeline_preserves_wide_exact_amounts_units_and_pending_exclusion() {
     let mut f = Fixture::new();
@@ -226,14 +344,18 @@ fn lineage_pipeline_preserves_wide_exact_amounts_units_and_pending_exclusion() {
         at,
     );
     assert_eq!(rows.columns, ["entry", "positions"]);
-    assert_eq!(rows.rows.len(), 3);
-    let positions = |entry: EntryRef| {
-        &rows
-            .rows
-            .iter()
-            .find(|row| row[0] == QueryCell::Vertex(entry.vid))
-            .unwrap()[1]
-    };
+    assert!(
+        same_targets(
+            &rows.rows,
+            &[f.march_control, invoice.vid, eur.vid, pending.vid]
+        ),
+        "{rows:?}"
+    );
+    assert_eq!(
+        second_cell_for(&rows, f.march_control),
+        &QueryCell::List(Vec::new())
+    );
+    let positions = |entry: EntryRef| second_cell_for(&rows, entry.vid);
     let ar = lineage_position(positions(invoice), "ar", f.usd);
     assert_eq!(
         lineage_field(ar, "net"),
@@ -265,10 +387,17 @@ fn lineage_selectors_choose_the_target_without_cutting_later_corrections() {
     let before = f.book.head().unwrap();
     let target_query = "MATCH (t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN t, net_legs FOR PERIOD 'FY2026-P03' EFFECTIVE AT '2026-03-31'";
     let before_rows = f.lineage(target_query, before);
-    assert_eq!(before_rows.rows.len(), 1);
+    assert!(
+        same_targets(&before_rows.rows, &[f.march_control, root.vid]),
+        "{before_rows:?}"
+    );
+    assert_eq!(
+        second_cell_for(&before_rows, f.march_control),
+        &QueryCell::List(Vec::new())
+    );
     assert_eq!(
         lineage_field(
-            lineage_position(&before_rows.rows[0][1], "ar", f.usd),
+            lineage_position(second_cell_for(&before_rows, root.vid), "ar", f.usd),
             "net"
         ),
         &QueryCell::Text("100.00 USD".into())

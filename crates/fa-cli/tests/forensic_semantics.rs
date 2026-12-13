@@ -775,6 +775,14 @@ fn obligation_maturity_declared_at_posting_decides_cash_flow_solvency() {
     // the schedule omits, so no maturity-based verdict is given.
     let (code, incomplete) = solvency(&book_with("2026-12-31", false, false));
     assert_eq!(code, 2, "{}", incomplete.render());
+    assert_eq!(text(&incomplete, "event"), "error");
+    let cause = data(&incomplete);
+    assert_eq!(text(cause, "class"), "usage");
+    assert!(cause.get("findings").is_none());
+    let fix = text(cause, "fix");
+    assert!(fix.contains("obligation_maturity"), "{fix}");
+    assert!(fix.contains("open liability"), "{fix}");
+    assert!(fix.contains("source documents"), "{fix}");
     assert!(
         incomplete
             .render()

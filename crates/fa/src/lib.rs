@@ -87,6 +87,7 @@ pub mod equity_diff;
 pub mod evidence_disclosure;
 pub mod external_subledger;
 pub mod findings;
+pub mod fiscal_audit;
 pub mod functional_trial_balance;
 pub mod fx;
 pub mod fx_revaluation;

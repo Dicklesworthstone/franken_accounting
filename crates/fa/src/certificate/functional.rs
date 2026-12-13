@@ -18,7 +18,25 @@ pub(crate) fn verify_sources<V: Vfs + Clone>(
     let query = cx.query();
     // A visible-row fold alone cannot detect a retired journal entry or an
     // incomplete resident history after reopening a checkpoint.
-    fa_journal::verify_entry_history(db, cx, book, Some(at))?;
+    match fa_journal::verify_entry_history(db, cx, book, Some(at)) {
+        Ok(_) => {}
+        Err(fa_journal::KernelError::Read(fgdb::ReadError::DeltaCursorRetired {
+            retained_after,
+            ..
+        })) => {
+            return Ok(Err(Refusal::new(
+                fa_journal::refusal::code::REPLAY_UNSUPPORTED,
+                exit::FOUNDATION,
+                format!(
+                    "functional report at {} needs entry births from genesis, but the resident window starts after {}",
+                    at.0, retained_after.0
+                ),
+                "plan §13.6 (authenticate the selected journal prefix)",
+                "use certify_report_with_history to certify or replay_report_artifact_for_with_history to replay with retained sources",
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    }
     let mut rates = BTreeMap::new();
     for row in fa_journal::op_witness::vertices_at(db, at).map_err(fa_journal::KernelError::from)? {
         query.checkpoint().map_err(BookError::Context)?;

@@ -304,7 +304,7 @@ fn scheduled_cash_flow_does_not_convert_receivable_maturity_into_expected_cash()
             .narrative
             .contains("expected_inflows=0")
     );
-    f.post(3, "2010", "6000", 1_000, false);
+    let (omitted, _) = f.post(3, "2010", "6000", 1_000, false);
     let before = f.head();
     let refusal = f
         .book
@@ -315,12 +315,21 @@ fn scheduled_cash_flow_does_not_convert_receivable_maturity_into_expected_cash()
             &cash_request(&f, 5, 15),
         )
         .expect_err("a surviving maturity declaration requires every open liability");
-    assert_eq!(refusal.exit(), fa_journal::exit::REFUSAL);
-    assert!(matches!(
-        refusal,
-        BookError::Lantern(fa_lantern::LanternError::Parameter { message, .. })
-            if message.contains("incomplete obligation schedule")
-    ));
+    // Incomplete obligations are an input error, as on the CLI. A missing
+    // cash role is a distinct RoleUnassigned refusal (covered in extended).
+    assert_eq!(refusal.exit(), fa_journal::exit::USAGE);
+    assert!(
+        matches!(
+            &refusal,
+            BookError::Lantern(fa_lantern::LanternError::Parameter { procedure, name, message })
+                if procedure == "solvency.cash_flow_test"
+                    && name == "obligations"
+                    && message.contains("incomplete obligation schedule")
+                    && message.contains(&format!("({:032x}, 0)", omitted.0))
+                    && message.contains("remaining amount 1000 is omitted")
+        ),
+        "{refusal:?}"
+    );
     assert_eq!(f.head(), before);
     let key = f.book.checkpoint_public_key();
     let produced = produce(&mut f, &certified.certificate);

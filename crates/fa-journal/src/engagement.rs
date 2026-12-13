@@ -3363,6 +3363,46 @@ pub fn read_engagement<V: asupersync::fs::Vfs + Clone>(
     }
 }
 
+/// The original terms authenticated by the engagement's Open record at
+/// this prefix. Do not resolve workpapers, confirmations or later changes
+/// through the current engagement view when pinning an audit population.
+pub fn engagement_profile_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    engagement: &str,
+    at: CommitSeq,
+) -> Result<Option<EngagementProfile>, KernelError> {
+    let vid = engagement_vid(book.book_id, engagement);
+    let Some(row) = db.vertex_at(vid, at)? else {
+        return Ok(None);
+    };
+    let profile = profile_of(&row)?;
+    let body = profile.canonical_bytes()?;
+    let mut openings = records_into(db, vid, at)?
+        .into_iter()
+        .filter(|(_, _, _, from, to)| *from == 0 && *to == EngagementState::Open.tag());
+    if !row.labels.contains(&label::ENGAGEMENT)
+        || profile.book_id != book.book_id
+        || profile.engagement != engagement
+        || !openings.next().is_some_and(|(_, entry, _, _, _)| {
+            entry.proposal.principal_ref == profile.firm_principal
+                && matches!(
+                    entry.proposal.control,
+                    Some(ControlPayload::LifecycleTransition { object_ref, .. }) if object_ref == vid
+                )
+                && entry.proposal.extensions.iter().any(|(tag, bytes)| {
+                    *tag == fa_model::entry::ENGAGEMENT_PROFILE_EXTENSION && bytes == &body
+                })
+        })
+        || openings.next().is_some()
+    {
+        return Err(KernelError::Corrupt(
+            "engagement profile disagrees with its unique opening record".into(),
+        ));
+    }
+    Ok(Some(profile))
+}
+
 /// Every engagement of the book, by opening sequence.
 pub fn list_engagements<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,

@@ -391,6 +391,9 @@ pub(super) fn trace_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// every registered `jet.*` procedure at its registered defaults, at one
 /// coordinate.
 pub(super) fn jet_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if let Some(selection) = super::FiscalSelection::parse(args, "--known-at")? {
+        return fiscal_family(ctx, args, selection, fa::fiscal_audit::FiscalFamily::Jet);
+    }
     procedure_family(
         ctx,
         args,
@@ -406,7 +409,16 @@ pub(super) fn jet_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// of one registered account type (their `account_type` parameter).
 pub(super) fn benford_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     const FIX: &str = "fa benford [--scope assets|liabilities|equity|revenue|expenses] [--known-at HEAD|<seq>] --json";
+    let fiscal = super::FiscalSelection::parse(args, "--known-at")?;
     let Some(scope) = args.flag("--scope") else {
+        if let Some(selection) = fiscal {
+            return fiscal_family(
+                ctx,
+                args,
+                selection,
+                fa::fiscal_audit::FiscalFamily::Benford(None),
+            );
+        }
         return procedure_family(ctx, args, "benford", FIX);
     };
     if args.flag_all("--scope").len() > 1 || args.flag("--param").is_some() {
@@ -434,12 +446,78 @@ pub(super) fn benford_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 FIX,
             )
         })?;
+    if let Some(selection) = fiscal {
+        return fiscal_family(
+            ctx,
+            args,
+            selection,
+            fa::fiscal_audit::FiscalFamily::Benford(Some(fa_model::AccountType(tag))),
+        );
+    }
     let mut scoped = args.clone();
     scoped.flags.remove("--scope");
     scoped
         .flags
         .insert("--param".into(), vec![format!("account_type={tag}")]);
     procedure_family(ctx, &scoped, "benford", FIX)
+}
+
+fn work_budget(args: &Args) -> Result<Option<u64>, Fail> {
+    args.flag("--budget")
+        .map(|text| {
+            text.parse::<u64>().ok().filter(|b| *b > 0).ok_or_else(|| {
+                usage(
+                    format!("--budget `{text}` is not a positive count of work units"),
+                    "--budget 1000000 (work units: entries, legs and comparisons)",
+                )
+            })
+        })
+        .transpose()
+}
+
+fn fiscal_family(
+    ctx: &mut Ctx<'_>,
+    args: &Args,
+    selection: super::FiscalSelection,
+    family: fa::fiscal_audit::FiscalFamily,
+) -> Result<(), Fail> {
+    if args.positional.len() != 1 {
+        return Err(usage(
+            "unexpected fiscal family argument",
+            "use --period FY2025 --known-at <seq>",
+        ));
+    }
+    let budget = work_budget(args)?;
+    let who = ctx.principal(args);
+    let cap = ctx.capability(args, &["read"])?;
+    let at = selection.request.known_at;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        book.read_scope(who, &cap)??.admit_whole_book(Some(at))??;
+        Ok(())
+    })?;
+    let batch = book.fiscal_procedures(&cap, &selection.request, family, budget)??;
+    ctx.out.at_prefix(&book, at);
+    selection.emit(&ctx.out, &batch.scope, &batch.population)?;
+    let mut ran = Vec::new();
+    for run in &batch.runs {
+        emit_run(&ctx.out, run, None);
+        ran.push(s(&run.procedure));
+    }
+    let refused = batch
+        .refused
+        .iter()
+        .map(|(id, error)| refusal_row(id, error))
+        .collect();
+    emit_family(&ctx.out, &args.positional[0], ran, refused);
+    Ok(())
+}
+
+fn refusal_row(id: &str, error: &fa_lantern::LanternError) -> Json {
+    obj(vec![
+        ("procedure", s(id)),
+        ("message", s(error.to_string())),
+        ("fix", error.fix_hint().map_or(Json::Null, s)),
+    ])
 }
 
 /// Run every registered procedure of `family` in registry order, each
@@ -480,20 +558,21 @@ fn procedure_family(ctx: &mut Ctx<'_>, args: &Args, family: &str, fix: &str) -> 
             Err(Fail::Book(BookError::Lantern(
                 error @ (fa_lantern::LanternError::RoleUnassigned { .. }
                 | fa_lantern::LanternError::Parameter { .. }),
-            ))) => refused.push(obj(vec![
-                ("procedure", s(&row.id)),
-                ("message", s(error.to_string())),
-                ("fix", error.fix_hint().map_or(Json::Null, s)),
-            ])),
+            ))) => refused.push(refusal_row(&row.id, &error)),
             Err(other) => return Err(other),
         }
     }
+    emit_family(&ctx.out, family, ran, refused);
+    Ok(())
+}
+
+fn emit_family(out: &super::Out, family: &str, ran: Vec<Json>, refused: Vec<Json>) {
     let human = format!(
         "fa {family}: {} procedure(s) ran, {} refused",
         ran.len(),
         refused.len()
     );
-    ctx.out.event(
+    out.event(
         "procedure_family",
         vec![
             ("family", s(family)),
@@ -502,7 +581,73 @@ fn procedure_family(ctx: &mut Ctx<'_>, args: &Args, family: &str, fix: &str) -> 
         ],
         &human,
     );
-    Ok(())
+}
+
+fn emit_run(out: &super::Out, run: &fa_lantern::ProcedureRun, digest: Option<&str>) {
+    // Human mode prints one finding per line; robot mode carries
+    // them in the event alone (stdout is one JSON object a line).
+    for f in run.findings.iter().filter(|_| !out.json) {
+        out.line(finding_text(&run.procedure, f));
+    }
+    let human = format!(
+        "{}: {} finding(s) over {} entries",
+        run.procedure,
+        run.findings.len(),
+        run.population
+    );
+    out.event_with_certificate(
+        "procedure_run",
+        vec![
+            ("procedure", s(&run.procedure)),
+            ("version", Json::Int(i128::from(run.version))),
+            ("claim", s(run.claim.name())),
+            ("evidence", s(&run.evidence)),
+            ("known_at", Json::Int(i128::from(run.coordinate.known_at.0))),
+            (
+                "effective_through",
+                run.coordinate
+                    .effective_through
+                    .map_or(Json::Null, |d| s(d.render())),
+            ),
+            (
+                "parameters",
+                Json::Arr(
+                    run.parameters
+                        .iter()
+                        .map(|(k, v)| obj(vec![("name", s(k.as_str())), ("value", Json::Int(*v))]))
+                        .collect(),
+                ),
+            ),
+            (
+                "inputs",
+                Json::Arr(
+                    run.inputs
+                        .iter()
+                        .map(|(k, v)| obj(vec![("name", s(k.as_str())), ("value", s(v.as_str()))]))
+                        .collect(),
+                ),
+            ),
+            ("parameters_digest", s(hex(&run.parameters_digest))),
+            ("inputs_digest", s(hex(&run.inputs_digest))),
+            ("population", Json::Int(i128::from(run.population))),
+            (
+                "work",
+                obj(vec![
+                    ("entries", Json::Int(i128::from(run.work.entries))),
+                    ("legs", Json::Int(i128::from(run.work.legs))),
+                    ("comparisons", Json::Int(i128::from(run.work.comparisons))),
+                ]),
+            ),
+            (
+                "findings",
+                Json::Arr(run.findings.iter().map(finding_json).collect()),
+            ),
+            ("finding_count", Json::Int(run.findings.len() as i128)),
+            ("findings_digest", s(hex(&run.findings_digest))),
+        ],
+        &human,
+        digest,
+    );
 }
 
 /// `fa procedure list`, `fa procedure run <id>`, and `fa procedure calibrate`:
@@ -625,17 +770,7 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             // The run's work budget (fa-1tvm): the procedure stops at the
             // first charge past it, and the run is refused with exit 3 and
             // no finding.
-            let budget = args
-                .flag("--budget")
-                .map(|text| {
-                    text.parse::<u64>().ok().filter(|b| *b > 0).ok_or_else(|| {
-                        usage(
-                            format!("--budget `{text}` is not a positive count of work units"),
-                            "--budget 1000000 (work units: entries, legs and comparisons)",
-                        )
-                    })
-                })
-                .transpose()?;
+            let budget = work_budget(args)?;
             let who = ctx.principal(args);
             let bank = matches!(id, "recon.bank_statement_drift" | "graph.kiting");
             // Declaration reconciliation validates retained pair and reversal
@@ -766,74 +901,7 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     .effective_through
                     .map_or_else(|| "all".into(), |day| format!("through:{}", day.render())),
             );
-            // Human mode prints one finding per line; robot mode carries
-            // them in the event alone (stdout is one JSON object a line).
-            for f in run.findings.iter().filter(|_| !out.json) {
-                out.line(finding_text(&run.procedure, f));
-            }
-            let human = format!(
-                "{}: {} finding(s) over {} entries",
-                run.procedure,
-                run.findings.len(),
-                run.population
-            );
-            out.event_with_certificate(
-                "procedure_run",
-                vec![
-                    ("procedure", s(&run.procedure)),
-                    ("version", Json::Int(i128::from(run.version))),
-                    ("claim", s(run.claim.name())),
-                    ("evidence", s(&run.evidence)),
-                    ("known_at", Json::Int(i128::from(run.coordinate.known_at.0))),
-                    (
-                        "effective_through",
-                        run.coordinate
-                            .effective_through
-                            .map_or(Json::Null, |d| s(d.render())),
-                    ),
-                    (
-                        "parameters",
-                        Json::Arr(
-                            run.parameters
-                                .iter()
-                                .map(|(k, v)| {
-                                    obj(vec![("name", s(k.as_str())), ("value", Json::Int(*v))])
-                                })
-                                .collect(),
-                        ),
-                    ),
-                    (
-                        "inputs",
-                        Json::Arr(
-                            run.inputs
-                                .iter()
-                                .map(|(k, v)| {
-                                    obj(vec![("name", s(k.as_str())), ("value", s(v.as_str()))])
-                                })
-                                .collect(),
-                        ),
-                    ),
-                    ("parameters_digest", s(hex(&run.parameters_digest))),
-                    ("inputs_digest", s(hex(&run.inputs_digest))),
-                    ("population", Json::Int(i128::from(run.population))),
-                    (
-                        "work",
-                        obj(vec![
-                            ("entries", Json::Int(i128::from(run.work.entries))),
-                            ("legs", Json::Int(i128::from(run.work.legs))),
-                            ("comparisons", Json::Int(i128::from(run.work.comparisons))),
-                        ]),
-                    ),
-                    (
-                        "findings",
-                        Json::Arr(run.findings.iter().map(finding_json).collect()),
-                    ),
-                    ("finding_count", Json::Int(run.findings.len() as i128)),
-                    ("findings_digest", s(hex(&run.findings_digest))),
-                ],
-                &human,
-                digest.as_deref(),
-            );
+            emit_run(out, &run, digest.as_deref());
             if let (Some(artifact), Some((bytes, retained))) = (artifact.as_ref(), retained) {
                 notary::emit_report_artifact(
                     out,

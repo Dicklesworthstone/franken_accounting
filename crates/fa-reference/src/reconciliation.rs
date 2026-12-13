@@ -196,6 +196,119 @@ pub fn naive_three_way_match(
     RefThreeWayVerdict::Matched
 }
 
+/// A maximum-cardinality assignment can contain both compulsory and
+/// interchangeable edges. This reference check makes no optimality claim
+/// for Teller's ordered, lowest-ordinal fallback. Bit i*n+j admits line i
+/// and leg j. A line can remain unmatched, including in an optimum.
+#[test]
+fn exhaustive_small_graphs_identify_forced_pairs() {
+    fn assignments(n: usize, line: usize, used: u32, edges: u32, out: &mut Vec<u32>) {
+        if line == n {
+            out.push(edges);
+            return;
+        }
+        assignments(n, line + 1, used, edges, out);
+        for leg in 0..n {
+            if used & (1 << leg) == 0 {
+                assignments(
+                    n,
+                    line + 1,
+                    used | (1 << leg),
+                    edges | (1 << (line * n + leg)),
+                    out,
+                );
+            }
+        }
+    }
+
+    fn augment(
+        n: usize,
+        graph: u32,
+        line: usize,
+        owners: &mut [Option<usize>],
+        seen: &mut u32,
+    ) -> bool {
+        for leg in 0..n {
+            if graph & (1 << (line * n + leg)) == 0 || *seen & (1 << leg) != 0 {
+                continue;
+            }
+            *seen |= 1 << leg;
+            if owners[leg].is_none_or(|other| augment(n, graph, other, owners, seen)) {
+                owners[leg] = Some(line);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn maximum(n: usize, graph: u32) -> u32 {
+        let mut owners = [None; 4];
+        for line in 0..n {
+            augment(n, graph, line, &mut owners, &mut 0);
+        }
+        owners.iter().enumerate().fold(0, |edges, (leg, line)| {
+            edges | line.map_or(0, |i| 1 << (i * n + leg))
+        })
+    }
+
+    for n in 1..=4 {
+        let mut legal = Vec::new();
+        assignments(n, 0, 0, 0, &mut legal);
+        let graphs = 1_u32 << (n * n);
+        let (mut ambiguous, mut mixed, mut chosen, mut forced) = (0, 0, 0, 0);
+        for graph in 0..graphs {
+            let (mut best, mut count, mut intersection) = (0, 0, graph);
+            for &matching in &legal {
+                if matching & !graph != 0 {
+                    continue;
+                }
+                let size = matching.count_ones();
+                if size > best {
+                    best = size;
+                    count = 0;
+                    intersection = graph;
+                }
+                if size == best {
+                    count += 1;
+                    intersection &= matching;
+                }
+            }
+            let mut remaining = maximum(n, graph);
+            assert_eq!(remaining.count_ones(), best, "n={n} mask={graph:#x}");
+            assert!(legal.contains(&remaining) && remaining & !graph == 0);
+            let mut required = 0;
+            while remaining != 0 {
+                let edge = 1 << remaining.trailing_zeros();
+                remaining ^= edge;
+                let alternate = maximum(n, graph ^ edge);
+                assert!(legal.contains(&alternate) && alternate & (!graph | edge) == 0);
+                if alternate.count_ones() < best {
+                    required |= edge;
+                } else {
+                    assert_eq!(alternate.count_ones(), best);
+                }
+            }
+            assert_eq!(required, intersection, "n={n} mask={graph:#x}");
+            ambiguous += u32::from(count > 1);
+            mixed += u32::from(count > 1 && required != 0);
+            chosen += best;
+            forced += required.count_ones();
+        }
+        eprintln!(
+            "n={n} graphs={graphs} ambiguous={ambiguous} mixed={mixed} chosen={chosen} forced={forced}"
+        );
+        if n == 3 {
+            assert_eq!((ambiguous, mixed), (298, 135));
+        }
+        if n == 4 {
+            assert_eq!(
+                (ambiguous, mixed, chosen, forced),
+                (49_871, 28_824, 231_308, 101_344)
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
