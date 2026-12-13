@@ -23,6 +23,9 @@ use crate::json::{Json, obj, s};
 mod layout;
 mod outstanding;
 
+const DRAFT_IMPORT_EXAMPLE: &str = "fa bank import - --draft march --instrument OPERATING --bank-format camt053 --json < march.xml";
+const DRAFT_READ_EXAMPLE: &str = "fa bank match --draft march --instrument OPERATING --import draft:<manifest_oid> --grant privileged --json";
+
 const IMPORT_EXAMPLE: &str = "fa bank import <statement|-> --bank-format camt053|camt052|bai2|ofx|mt940|csv|plaid-sync (--account <cash-account-code> | --instrument <bank-code>) [--layout <JSON-file|inline-JSON>] [--previous-import <manifest_oid> --grant privileged] [--expect-manifest <manifest_oid>] --json";
 const FETCH_EXAMPLE: &str = "fa bank fetch --connector plaid --connector-account <id> --since YYYY-MM-DD (--account <cash-account-code> | --instrument <bank-code>) [--previous-import <manifest_oid> --grant privileged] [--expect-manifest <manifest_oid>] --json (runs the host's `fwc` connector and retains its plaid-sync payload)";
 const MATCH_EXAMPLE: &str = "fa bank match --import <manifest_oid> --grant privileged [--draft <name> [--instrument <bank-code>]] [--date-window <days>] [--as-known-at HEAD|<seq>|<RFC3339>] --json (embedded-owner CLI with explicit full-source authority)";
@@ -39,6 +42,7 @@ pub(crate) fn bank_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let sub = args.positional.get(1).map(String::as_str);
     let allowed: &[&str] = match sub {
         Some("import") => &[
+            "--draft",
             "--bank-format",
             "--account",
             "--instrument",
@@ -87,10 +91,18 @@ pub(crate) fn bank_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             RECONCILE_EXAMPLE,
         ));
     }
-    if args.flag("--draft").is_some() && sub != Some("match") {
+    let draft_import = sub == Some("import")
+        && args.flag("--bank-format") == Some("camt053")
+        && args
+            .flag("--instrument")
+            .is_some_and(|code| !code.trim().is_empty())
+        && args.flag("--account").is_none()
+        && args.flag("--previous-import").is_none()
+        && args.flag("--layout").is_none();
+    if args.flag("--draft").is_some() && sub != Some("match") && !draft_import {
         return Err(usage(
-            "--draft is available only for bank match",
-            "use bank match --draft with a retained --import or supply a statement on stdin for review. Draft intake and confirmation are unavailable.",
+            "--draft requires bank match or an unlinked CAMT.053 import with --instrument",
+            DRAFT_IMPORT_EXAMPLE,
         ));
     }
     for flag in [
@@ -459,9 +471,20 @@ fn statement(
     }
     let previous_manifest = previous_manifest(args)?;
     let expected_manifest = expected_manifest(args)?;
+    let draft = args.flag("--draft");
+    if draft.is_some_and(|name| name.trim().is_empty()) {
+        return Err(usage(
+            "bank import requires a nonempty --draft",
+            DRAFT_IMPORT_EXAMPLE,
+        ));
+    }
     let capability = ctx.capability(args, &["read", "post", "reconcile"])?;
     admit(&capability, true)?;
-    let max_statement_bytes = statement_limit()?;
+    let max_statement_bytes = if draft.is_some() {
+        statement_limit()?.min(fa_journal::draft::bank::MAX_XML_BYTES as u64)
+    } else {
+        statement_limit()?
+    };
     let mut csv_layout = None;
     let mut bytes = None;
     let mut target = None;
@@ -469,7 +492,10 @@ fn statement(
     // and input/layout validation precedes committing an AccessEvent.
     // The import kernel checks authority again and retains its publication witnesses.
     let mut book = ctx.books.open_admitted(args, |book| {
-        if let Some(code) = instrument {
+        if let Some(name) = draft {
+            let code = required(args, "--instrument", DRAFT_IMPORT_EXAMPLE)?;
+            target = Some(book.draft_bank_target(&capability, name, code)??);
+        } else if let Some(code) = instrument {
             target = Some(book.bank_import_target(&capability, code)??);
         } else {
             book.preflight_intake(&capability, fa::IntakeAction::BankImport)??;
@@ -547,6 +573,27 @@ fn statement(
         previous_manifest,
         expected_manifest,
     };
+    if let Some(name) = draft {
+        let code = required(args, "--instrument", DRAFT_IMPORT_EXAMPLE)?;
+        let (receipt, manifest) = book.plan_bank_statement(&capability, name, code, request)??;
+        let oid = hex(&manifest.document_oid().map_err(fa::BookError::from)?.0);
+        ctx.out.at_book(&book)?;
+        ctx.out.event("bank_draft_imported", vec![
+            ("draft", s(format!("{:032x}", receipt.draft.0))),
+            ("name", s(name)),
+            ("instrument", s(code)),
+            ("account", s(account_code)),
+            ("owner", s(format!("{:032x}", capability.holder().0))),
+            ("control_entry", s(format!("{:032x}", receipt.control_entry.0))),
+            ("manifest_oid", s(&oid)),
+            ("statement_oid", s(hex(&manifest.statement_oid.0))),
+            ("line_count", Json::Int(manifest.line_oids.len() as i128)),
+            ("line_oids", Json::Arr(manifest.line_oids.iter().map(|oid| s(hex(&oid.0))).collect())),
+            ("recorded_at", Json::Int(i128::from(receipt.recorded_at.0))),
+            ("already_recorded", Json::Bool(receipt.already_recorded)),
+        ], &format!("{} CAMT.053 lines retained only in draft {name}. Review with bank match --draft {name} --instrument {code} --import draft:{oid} --grant privileged. No Docket import or cash posting.", manifest.line_oids.len()));
+        return Ok(());
+    }
     let recorded = if let Some(code) = instrument {
         book.import_bank_statement_for_instrument(&capability, code, request, csv_layout)
     } else if let Some(layout) = csv_layout {
@@ -622,6 +669,11 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     enum Input<'a> {
         Retained(Oid),
+        Sealed {
+            name: &'a str,
+            instrument: &'a str,
+            oid: Oid,
+        },
         Supplied {
             draft: &'a str,
             instrument: &'a str,
@@ -632,10 +684,22 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let previous_manifest = previous_manifest(args)?;
     let input = match (args.positional.as_slice(), args.flag("--bank-format")) {
         ([_, _], None) if expected.is_none() && previous_manifest.is_none() => {
-            Input::Retained(Oid(crate::document::hex32(
-                required(args, "--import", MATCH_EXAMPLE)?,
-                "--import",
-            )?))
+            let source = required(args, "--import", MATCH_EXAMPLE)?;
+            if let Some(oid) = source.strip_prefix("draft:") {
+                if oid.len() != 64 {
+                    return Err(usage(
+                        "draft: requires a manifest digest",
+                        DRAFT_READ_EXAMPLE,
+                    ));
+                }
+                Input::Sealed {
+                    name: required(args, "--draft", DRAFT_READ_EXAMPLE)?,
+                    instrument: required(args, "--instrument", DRAFT_READ_EXAMPLE)?,
+                    oid: Oid(crate::document::hex32(oid, "--import")?),
+                }
+            } else {
+                Input::Retained(Oid(crate::document::hex32(source, "--import")?))
+            }
         }
         ([_, _, path], Some(format)) if path == "-" && args.flag("--import").is_none() => {
             let selected = args
@@ -690,6 +754,9 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     })?;
     let capability = ctx.capability(args, &["read", "reconcile"])?;
     admit(&capability, false)?;
+    if matches!(input, Input::Sealed { .. }) {
+        fa_journal::draft::bank::admit_disclosure(&capability).map_err(fa::BookError::from)??;
+    }
     // Admit current authority and resolve --as-known-at before response
     // metadata or time evidence.
     let mut known_at = None;
@@ -749,6 +816,23 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let request = statement
                 .ok_or_else(|| Fail::Internal("missing admitted statement input".into()))?;
             rehearsal = book.review_draft_bank_input(&capability, draft, instrument, request)??;
+            (&rehearsal.rehearsed, Some(&rehearsal))
+        }
+        Input::Sealed {
+            name,
+            instrument,
+            oid,
+        } => {
+            rehearsal = book.review_sealed_bank_statement(
+                &capability,
+                name,
+                instrument,
+                BankMatchRequest {
+                    manifest_oid: oid,
+                    known_at,
+                    date_window_days,
+                },
+            )??;
             (&rehearsal.rehearsed, Some(&rehearsal))
         }
         Input::Retained(manifest_oid) => {
@@ -861,7 +945,9 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Json::Null
         };
         let line_oid = hex(&report.manifest.line_oids[index].0);
-        let source = if review.is_some_and(|r| r.supplied) {
+        let source = if review.is_some_and(|r| r.draft_source.is_some()) {
+            format!("draft:{line_oid}")
+        } else if review.is_some_and(|r| r.supplied) {
             format!("preview:{line_oid}")
         } else {
             format!("D:{line_oid}")
@@ -1032,13 +1118,17 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ("confirmed", Json::Bool(false)),
         (
             "continuity",
-            s(if review.is_some_and(|review| review.supplied) {
-                "unretained_preview"
-            } else if report.manifest.predecessor.is_some() {
-                "verified_predecessor"
-            } else {
-                "unlinked"
-            }),
+            s(
+                if review.is_some_and(|review| review.draft_source.is_some()) {
+                    "draft_only"
+                } else if review.is_some_and(|review| review.supplied) {
+                    "unretained_preview"
+                } else if report.manifest.predecessor.is_some() {
+                    "verified_predecessor"
+                } else {
+                    "unlinked"
+                },
+            ),
         ),
         (
             "verified_predecessors",
@@ -1158,7 +1248,12 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         _ => "none (the statement contains no bank lines)".into(),
     };
     if let Some(review) = review {
-        let next = if review.draft_entries.is_empty() && !review.supplied {
+        let next = if review.draft_source.is_some() {
+            format!(
+                "Statement retained in this draft only. Native confirmation requires separate authorized intake with --expect-manifest {}.",
+                hex(&report.manifest_oid.0)
+            )
+        } else if review.draft_entries.is_empty() && !review.supplied {
             "Review unmatched lines, then repeat after planning any supported entries.".to_owned()
         } else if review.supplied {
             let link = report

@@ -25,6 +25,8 @@
 //!   its event, batch key and ordered reviewed members. Every subsequent
 //!   preview, scratch rehearsal and promotion rechecks that complete group
 //!   against the active catalog without flattening away its selection claim.
+//!   V9 retains a sealed bank statement and its interpretation commitment.
+//!   It participates in membership and review, never in the posting batch.
 //! - **Promote** (`Open → Promoted`) replays the planned intents to trunk in
 //!   one `PostBatch`, or through the native correction-pair protocol, in the same transaction as the
 //!   record (FA-INV-09). The promoter holds `approve` (the `draft-promote`
@@ -63,6 +65,7 @@ use crate::post::Admission;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{bytes, edge_id, prop, scalar_bytes, scalar_text};
 
+pub mod bank;
 mod batch;
 mod correction;
 mod rehearsal;
@@ -638,6 +641,8 @@ pub struct DraftView {
     pub opened_at: CommitSeq,
     /// In planning order: the promotion's member order.
     pub intents: Vec<PlannedIntent>,
+    /// Authenticated, non-posting source records. No statement contents.
+    pub bank_sources: Vec<DraftSourceRecord>,
     /// The Promote or Discard record, and the principal who made it.
     pub closed: Option<DraftClosure>,
 }
@@ -772,6 +777,7 @@ enum Kind {
     Plan,
     PlanBatch,
     PlanCorrection,
+    PlanBank,
     Promote,
     Discard,
 }
@@ -780,7 +786,7 @@ impl Kind {
     fn transition(self) -> &'static str {
         match self {
             Self::Open => "Open",
-            Self::Plan | Self::PlanBatch | Self::PlanCorrection => "Plan",
+            Self::Plan | Self::PlanBatch | Self::PlanCorrection | Self::PlanBank => "Plan",
             Self::Promote => "Promote",
             Self::Discard => "Discard",
         }
@@ -794,13 +800,14 @@ impl Kind {
             Self::Discard => 3,
             Self::PlanBatch => 4,
             Self::PlanCorrection => 5,
+            Self::PlanBank => 6,
         }
     }
 
     fn states(self) -> (u8, DraftState) {
         match self {
             Self::Open => (0, DraftState::Open),
-            Self::Plan | Self::PlanBatch | Self::PlanCorrection => {
+            Self::Plan | Self::PlanBatch | Self::PlanCorrection | Self::PlanBank => {
                 (DraftState::Open.tag(), DraftState::Open)
             }
             Self::Promote => (DraftState::Open.tag(), DraftState::Promoted),
@@ -1344,6 +1351,7 @@ fn witness_membership<V: asupersync::fs::Vfs + Clone>(
     );
     let expected: std::collections::BTreeSet<_> = std::iter::once(open)
         .chain(view.intents.iter().map(|member| member.record))
+        .chain(view.bank_sources.iter().map(|source| source.entry_ref.vid))
         .collect();
     let actual: std::collections::BTreeSet<_> = txn
         .in_neighbours(db, view.vid, relation::IN_CASE)?
@@ -1901,7 +1909,9 @@ fn transition_view<V: asupersync::fs::Vfs + Clone>(
                 what: format!("discarding draft `{name}`, which another principal owns"),
             })));
         }
-        Kind::Plan | Kind::PlanBatch | Kind::PlanCorrection | Kind::Open if !owner => {
+        Kind::Plan | Kind::PlanBatch | Kind::PlanCorrection | Kind::PlanBank | Kind::Open
+            if !owner =>
+        {
             return Ok(Err(Refusal::new(
                 code::CAPABILITY,
                 exit::SAFETY,
@@ -1946,6 +1956,7 @@ async fn verify_plan_history<V: asupersync::fs::Vfs + Clone>(
         || original.body != view.body
         || original.opened_at != view.opened_at
         || original.intents != view.intents
+        || original.bank_sources != view.bank_sources
     {
         return Err(KernelError::Corrupt(
             "draft membership differs from the retained control history".into(),
@@ -2259,11 +2270,11 @@ async fn plan_into_draft_with_source<V: asupersync::fs::Vfs + Clone>(
             evid.0
         )));
     }
-    if view.intents.len() >= fa_model::limits::MAX_BATCH_ENTRIES {
+    if view.intents.len() + view.bank_sources.len() >= fa_model::limits::MAX_BATCH_ENTRIES {
         return Ok(Err(usage(
             format!(
-                "draft `{name}` already holds {} intents, the most one promotion batch commits",
-                view.intents.len()
+                "draft `{name}` already holds {} planned members, the most one review can bind",
+                view.intents.len() + view.bank_sources.len()
             ),
             "promote this draft, then plan the rest into a new one",
         )));
@@ -2310,9 +2321,33 @@ async fn plan_into_draft_with_source<V: asupersync::fs::Vfs + Clone>(
             "reduce the intent's size before planning it into a draft",
         )));
     }
+    let basis = balance_source.is_some().then_some(plan.snapshot_seq);
+    Ok(
+        append_plan_record(db, ctx, book, &req.capability, &view, proposal, basis)
+            .await?
+            .map(|recorded| DraftPlanned {
+                plan: (!recorded.already_recorded).then_some(plan),
+                recorded,
+            }),
+    )
+}
+
+/// Publish a single validated Plan under the same authority, membership,
+/// identity and optional aggregate witnesses for cash and non-cash inputs.
+async fn append_plan_record<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    view: &DraftView,
+    proposal: EntryPayload,
+    basis: Option<CommitSeq>,
+) -> Outcome<DraftRecorded> {
+    let draft = view.vid;
+    let evid = record_vid(book, &proposal);
     let txn_cx = ctx.txn();
     let mut txn = db.begin(&txn_cx)?;
-    if let Err(r) = capability_witness(&txn, db, book, &req.capability)? {
+    if let Err(r) = capability_witness(&txn, db, book, capability)? {
         txn.abort();
         return Ok(Err(r));
     }
@@ -2320,17 +2355,17 @@ async fn plan_into_draft_with_source<V: asupersync::fs::Vfs + Clone>(
         txn.abort();
         return Ok(Err(refusal));
     }
-    if let Err(r) = witness_open(&txn, db, book, Some(&req.capability), name)? {
+    if let Err(r) = witness_open(&txn, db, book, Some(capability), &view.body.name)? {
         txn.abort();
         return Ok(Err(r));
     }
-    if let Err(refusal) = witness_membership(&txn, db, book, &view)? {
+    if let Err(refusal) = witness_membership(&txn, db, book, view)? {
         txn.abort();
         return Ok(Err(refusal));
     }
     let entry = proposal.clone().seal(Vec::new(), None)?;
-    if balance_source.is_some()
-        && let Err(refusal) = crate::post::check_aggregate_basis(plan.snapshot_seq, db.frontier()?)
+    if let Some(seq) = basis
+        && let Err(refusal) = crate::post::check_aggregate_basis(seq, db.frontier()?)
     {
         txn.abort();
         return Ok(Err(refusal));
@@ -2340,12 +2375,7 @@ async fn plan_into_draft_with_source<V: asupersync::fs::Vfs + Clone>(
     crate::outcome::stage_control(&mut in_case, &entry, evid)?;
     in_case.add_edge(edge_id(relation::IN_CASE, evid, draft), evid, draft, vec![]);
     txn.write(db, in_case)?;
-    Ok(finish(db, ctx, book, txn, &proposal, draft, evid)
-        .await?
-        .map(|recorded| DraftPlanned {
-            plan: (!recorded.already_recorded).then_some(plan),
-            recorded,
-        }))
+    finish(db, ctx, book, txn, &proposal, draft, evid).await
 }
 
 /// Discard the open draft `name` (plan §15.2 `DiscardDraft`): its owner, or
@@ -2934,6 +2964,7 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
         .ok_or_else(|| KernelError::Corrupt(format!("draft {:032x} state mirror", draft.0)))?;
     let seq = db.frontier()?;
     let mut intents = Vec::new();
+    let mut bank_sources = Vec::new();
     let mut opened_at = None;
     let mut closed = None;
     for src_vid in db.in_neighbours_at(draft, relation::IN_CASE, seq)? {
@@ -3000,6 +3031,15 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
                     )));
                 };
                 let decoded = decode_plan_record(ext)?;
+                if matches!(decoded.kind, Kind::PlanBank) {
+                    if entry.proposal.principal_ref != body.owner {
+                        return Err(KernelError::Corrupt("wrong draft bank source owner".into()));
+                    }
+                    bank_sources.push(DraftSourceRecord {
+                        entry_ref: entry.entry_ref(src_vid),
+                        recorded_at,
+                    });
+                }
                 for (intent, capability, resolved_entry_digest, resolved_entry) in decoded.members {
                     intents.push(PlannedIntent {
                         record: src_vid,
@@ -3056,6 +3096,7 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
     // This sort must stay stable: members of a v4 batch share the record
     // and sequence, and their authenticated inner order is their execution order.
     intents.sort_by_key(|i| (i.recorded_at, i.record.0));
+    bank_sources.sort_by_key(|record| record.recorded_at);
     // The row's own created_at starts its current version, which a
     // promotion or discard moves; the Open record is the draft's birth.
     let opened_at = opened_at.ok_or_else(|| {
@@ -3072,6 +3113,7 @@ fn view_of<V: asupersync::fs::Vfs + Clone>(
         state,
         opened_at,
         intents,
+        bank_sources,
         closed,
     };
     correction::validate_view(&view)?;
@@ -3384,6 +3426,7 @@ mod tests {
             record_key(Kind::Plan, a, b"k1"),
             record_key(Kind::Plan, a, b"k2"),
             record_key(Kind::Plan, b, b"k1"),
+            record_key(Kind::PlanBank, a, b"k1"),
             record_key(Kind::Promote, a, &[]),
             record_key(Kind::Discard, a, &[]),
         ];

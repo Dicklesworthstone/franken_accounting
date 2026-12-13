@@ -1409,7 +1409,19 @@ impl ToolSpec {
         }
         if self.wire_name() == "fa_bank_import" {
             schema["oneOf"] = json!([{"required": ["account"]}, {"required": ["instrument"]}]);
+            schema["allOf"] = json!([{
+                "if": {"required":["draft"]},
+                "then": {"required":["instrument"],
+                    "properties":{"draft":{"pattern":"\\S"},"bank_format":{"const":"camt053"}},
+                    "not":{"anyOf":[{"required":["previous_import"]},{"required":["layout"]}]}}
+            }]);
         } else if self.wire_name() == "fa_bank_match" {
+            schema["allOf"] = json!([{
+                "if": {"required":["import"],"properties":{"import":{"pattern":"^draft:"}}},
+                "then": {"required":["draft","instrument"],
+                    "properties":{"import":{"pattern":"^draft:[0-9a-fA-F]{64}$"},
+                        "draft":{"pattern":"\\S"},"instrument":{"pattern":"\\S"}}}
+            }]);
             schema["oneOf"] = json!([
                 {"required": ["import"], "not": {"anyOf": [{"required":["text"]}, {"required":["bank_format"]}, {"required":["layout"]},
                     {"required":["expect_manifest"]}, {"required":["previous_import"]}, {"required":["instrument"], "not":{"required":["draft"]}}]}},
@@ -1826,6 +1838,19 @@ impl ToolSpec {
                 fix: "pass either account or a registered BankAccount instrument code".into(),
             });
         }
+        if wire == "fa_bank_import"
+            && obj.contains_key("draft")
+            && (!str_of("draft")?.is_some_and(|s| !s.trim().is_empty())
+                || !obj.contains_key("instrument")
+                || str_of("bank_format")?.as_deref() != Some("camt053")
+                || obj.contains_key("previous_import")
+                || obj.contains_key("layout"))
+        {
+            return Err(ArgError {
+                message: "draft bank intake requires an unlinked CAMT.053 statement".into(),
+                fix: "pass text, bank_format camt053, instrument and a draft you own".into(),
+            });
+        }
         if self.verb == "bank" {
             for (key, source) in [
                 ("expect_manifest", "review"),
@@ -1859,6 +1884,20 @@ impl ToolSpec {
                     .and_then(JsonValue::as_str)
                     .is_some_and(|s| !s.trim().is_empty())
             };
+            if let Some(oid) = obj
+                .get("import")
+                .and_then(JsonValue::as_str)
+                .and_then(|s| s.strip_prefix("draft:"))
+                && (!nonempty("draft")
+                    || !nonempty("instrument")
+                    || oid.len() != 64
+                    || !oid.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                return Err(ArgError {
+                    message: "incomplete draft statement selector".into(),
+                    fix: "pass the original draft, instrument and draft:<manifest_oid> under full source authority".into(),
+                });
+            }
             let retained = nonempty("import")
                 && !obj.contains_key("text")
                 && !obj.contains_key("bank_format")
@@ -3804,6 +3843,26 @@ mod tests {
         let (mcp, reg) = embedded();
         let import = mcp.tool_by_wire("fa_bank_import").expect("bank import");
         let schema = import.input_schema(&mcp, reg);
+        assert_eq!(schema["properties"]["draft"]["type"], json!("string"));
+        assert_eq!(
+            schema["allOf"][0]["then"]["properties"]["bank_format"]["const"],
+            json!("camt053")
+        );
+        let args = json!({"text":"source","draft":"march","instrument":"OPERATING","bank_format":"camt053"});
+        let call = import.invocation(&mcp, reg, &args).unwrap();
+        assert!(
+            call.argv
+                .windows(2)
+                .any(|pair| pair == ["--draft", "march"])
+        );
+        for invalid in [
+            json!({"text":"source","bank_format":"camt053","instrument":"OPERATING","draft":" "}),
+            json!({"text":"source","bank_format":"camt053","account":"1000","draft":"march"}),
+            json!({"text":"source","bank_format":"csv","instrument":"OPERATING","draft":"march"}),
+            json!({"text":"source","bank_format":"camt053","instrument":"OPERATING","draft":"march","previous_import":"cd".repeat(32)}),
+        ] {
+            assert!(import.invocation(&mcp, reg, &invalid).is_err(), "{invalid}");
+        }
         assert_eq!(schema["properties"]["text"]["type"], json!("string"));
         assert!(schema["properties"].get("file").is_none());
         assert_eq!(schema["properties"]["instrument"]["type"], json!("string"));
@@ -3893,6 +3952,8 @@ mod tests {
         );
         for invalid in [
             json!({"import":"  "}),
+            json!({"import":"draft:bad","draft":"march","instrument":"OPERATING"}),
+            json!({"import":format!("draft:{}", "dd".repeat(32)), "draft":"march"}),
             json!({"import":"ab".repeat(32), "as_known_at":null}),
             json!({"import":"ab".repeat(32), "as_known_at":" "}),
             json!({"import":"ab".repeat(32), "draft":null}),

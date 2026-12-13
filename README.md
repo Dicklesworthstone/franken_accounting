@@ -2945,7 +2945,17 @@ fa bank match - --bank-format camt053 --draft close-03 --instrument OPERATING --
 # The manifest pins the interpretation. Check source_digest for the draft and each
 # proposal_digest for the match. Current permissions and policy still apply.
 # A policy change can invalidate the review. Resupplying bytes cannot prove when they arrived.
-# With plans, the source_digest for promotion binds only the draft and book prefix.
+# A supplied preview leaves no statement in the draft. To keep the original bytes
+# for another reviewer, the draft owner can seal an unlinked UTF-8 CAMT.053 file
+# of at most 65,340 bytes. Use the same actor that opened the draft.
+fa bank import stmt-2026-03.camt053.xml --draft close-03 --instrument OPERATING --bank-format camt053 --expect-manifest <manifest_oid> --book acme.fabook --json
+# Copy manifest_oid from bank_draft_imported. The prefix selects only this draft.
+fa bank match --draft close-03 --instrument OPERATING --import draft:<manifest_oid> --grant privileged --book acme.fabook --json
+# This review needs no file. Add --as-known-at <known_at> for historical replay.
+# A draft_only statement contributes no posting. Its control joins the review
+# witness when the draft has monetary plans. MCP can supply text and draft to
+# fa_bank_import, but current launch profiles cannot disclose sealed statements.
+# For native confirmation, import the original file separately with the same pin.
 # An authorized importer can pin the interpretation to the preview's manifest_oid.
 fa bank import stmt-2026-03.camt053.xml --bank-format camt053 --instrument OPERATING --expect-manifest <manifest_oid> --book acme.fabook --json
 # In MCP pass expect_manifest to fa_bank_import. Changed bytes, ledger mapping, parser,
@@ -2972,7 +2982,7 @@ fa bank match --import <manifest_oid> --draft close-03 --grant privileged --book
 # A zero difference can still hide unmatched lines. Review the individual proposals.
 # Draft proposal digests cannot confirm matches. After authorized promotion,
 # rerun bank match without --draft and review the fresh confirmation commands.
-# Statement intake still requires a separate authorized import. MCP launch
+# Book-level evidence still requires a separate authorized import. MCP launch
 # profiles cannot grant themselves access to a governed statement.
 
 # But for the breach: fork a scenario at the current trunk, run the receipts the contract would have produced in it (never on trunk), and diff it against trunk per account (available today; the scenario is a scratch replay of the trunk prefix plus its intents; reads take --branch scenario:<name>). --certify retains the diff as a certificate: trunk certified natively at the fork, the scenario bound to exactly the intents it held, so fa replay reproduces the damages schedule byte for byte later, and fa certificate status names the intents run since.

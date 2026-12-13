@@ -3792,6 +3792,90 @@ fn bank_preview_over_stdio_matches_a_draft_and_writes_only_an_access_receipt() {
 }
 
 #[test]
+fn agent_can_retain_a_draft_statement_but_cannot_disclose_it_over_stdio() {
+    let (_dir, book, b) = bank_instrument_book("bank-draft-source");
+    cli_data(&[
+        "period",
+        "create",
+        "--fiscal-year",
+        "2026",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    cli_data(&["period", "open", "FY2026-P03", "--book", &b, "--json"]);
+    let mut agent = Mcp::start_with(
+        &book,
+        &[
+            "--cluster",
+            "fa.draft",
+            "--cluster",
+            "fa.bank",
+            "--grant",
+            "read",
+            "--grant",
+            "post",
+            "--grant",
+            "reconcile",
+        ],
+    );
+    agent.discover();
+    let (error, out, _) = call_tool(
+        &mut agent,
+        "fa_draft_manage",
+        json!({"action":"new","name":"march"}),
+    );
+    assert!(!error, "{out}");
+    let xml = r#"<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08">
+<BkToCstmrStmt><Stmt><Id>March</Id><ElctrncSeqNb>1</ElctrncSeqNb>
+<Acct><Id><IBAN>GB29NWBK60161331926819</IBAN></Id><Ccy>USD</Ccy></Acct>
+<Bal><Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">0.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><Dt><Dt>2026-03-01</Dt></Dt></Bal>
+<Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">1.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><Dt><Dt>2026-03-31</Dt></Dt></Bal>
+<Ntry><Amt Ccy="USD">1.00</Amt><CdtDbtInd>CRDT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-03-05</Dt></BookgDt><ValDt><Dt>2026-03-05</Dt></ValDt><AcctSvcrRef>PRIVATE-1</AcctSvcrRef></Ntry>
+</Stmt></BkToCstmrStmt></Document>"#;
+    let args = json!({"draft":"march","instrument":"OPERATING","bank_format":"camt053","text":xml});
+    let mut intake = || {
+        let (error, out, _) = call_tool(&mut agent, "fa_bank_import", args.clone());
+        assert!(!error, "{out}");
+        assert!(!out.contains("PRIVATE-1"));
+        fastmcp_rust::serde_json::from_str::<JsonValue>(&out).unwrap()
+    };
+    let first = intake();
+    let retry = intake();
+    assert_eq!(first["already_recorded"], json!(false));
+    assert_eq!(first["line_count"], json!(1));
+    assert_eq!(retry["already_recorded"], json!(true));
+    assert_eq!(retry["control_entry"], first["control_entry"]);
+    assert_eq!(retry["recorded_at"], first["recorded_at"]);
+    let selected = format!("draft:{}", first["manifest_oid"].as_str().unwrap());
+    let (error, denied, _) = call_tool(
+        &mut agent,
+        "fa_bank_match",
+        json!({"draft":"march","instrument":"OPERATING","import":selected}),
+    );
+    assert!(error, "{denied}");
+    assert_eq!(structured_error(&denied)["refusal_id"], json!("FA-REF-011"));
+    assert!(!denied.contains("PRIVATE-1"));
+    assert_eq!(agent.finish(), 0);
+    let authorized = cli_data(&[
+        "bank",
+        "match",
+        "--draft",
+        "march",
+        "--instrument",
+        "OPERATING",
+        "--import",
+        &selected,
+        "--grant",
+        "privileged",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    assert!(authorized.contains("PRIVATE-1"), "{authorized}");
+}
+
+#[test]
 fn bank_import_over_stdio_uses_the_registered_ledger_destination() {
     let (_dir, book, b) = bank_instrument_book("bank-instrument");
     let source = OPERATING_CSV;

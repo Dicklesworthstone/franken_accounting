@@ -117,7 +117,8 @@ pub(super) fn validate_view(view: &DraftView) -> Result<(), KernelError> {
             "a correction draft contains exactly one complete pair".into(),
         ));
     };
-    if first.record != last.record
+    if !view.bank_sources.is_empty()
+        || first.record != last.record
         || first.recorded_at != last.recorded_at
         || first.capability != last.capability
         || first.capability.holder() != view.body.owner
@@ -583,7 +584,7 @@ pub async fn plan_correction_into_draft<V: asupersync::fs::Vfs + Clone>(
     if view.state != DraftState::Open {
         return Ok(Err(not_open(&view.body, view.state, Some(&req.capability))));
     }
-    if !view.intents.is_empty() {
+    if !view.intents.is_empty() || !view.bank_sources.is_empty() {
         return Ok(Err(dedicated()));
     }
     if let Some(row) = db.vertex(evid)? {

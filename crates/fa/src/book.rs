@@ -5701,6 +5701,50 @@ impl Book {
         Ok(target.map(|(at, instrument, _)| (at, instrument)))
     }
 
+    /// Admit the open draft's owner and resolve its bank before opening
+    /// an input stream. A draft append does not require trunk write authority.
+    pub fn draft_bank_target(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        instrument: &str,
+    ) -> Outcome<crate::bank::BankImportTarget> {
+        let cx = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.draft_bank_target(
+            &cx, capability, name, instrument,
+        )))
+    }
+
+    /// Seal the statement as a draft source. The receipt refers to a
+    /// DraftControl entry, never an ordinary Docket import.
+    pub fn plan_bank_statement(
+        &mut self,
+        capability: &fa_journal::Capability,
+        name: &str,
+        instrument: &str,
+        request: crate::bank::BankImportRequest,
+    ) -> Outcome<(fa_journal::DraftRecorded, crate::bank::BankImportManifest)> {
+        let cx = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.plan_bank_statement(
+            &cx, capability, name, instrument, request,
+        )))
+    }
+
+    pub(crate) fn read_draft_bank_source(
+        &self,
+        capability: &fa_journal::Capability,
+        request: &fa_journal::DraftRehearsalRequest,
+        instrument: VId,
+        manifest: fa_model::Oid,
+    ) -> Outcome<(fa_journal::DraftSourceRecord, Vec<u8>)> {
+        let cx = self.purposes();
+        with_store!(&self.store, core => core.query(&cx, |db, book| {
+            Ok(fa_journal::draft::bank::read(
+                db, &cx, book, capability, request, instrument, manifest,
+            )?)
+        }))
+    }
+
     /// Called after bank matching has admitted the selected prefix and
     /// hydrated its history. The journal checks read authority again.
     pub(crate) fn bank_draft_opening(

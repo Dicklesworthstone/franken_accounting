@@ -1609,6 +1609,172 @@ mod bank_draft {
     }
 
     #[test]
+    fn instrument_and_manifest_are_confined_to_one_draft() {
+        let f = Fixture::new();
+        close_run::register_bank(&f, "OPERATING", "1000");
+        let (statement, mut entries) = march_camt_with_eighteen_posted_sales(&f);
+        for name in ["march", "other"] {
+            ok(&f.book, &["draft", "new", name, "--as", "preparer"]);
+        }
+        let trial = || {
+            let tb = ok(&f.book, &["tb", "--period", "FY2026-P03"]);
+            data(&tb).get("rows").unwrap().clone()
+        };
+        let balances = trial();
+        let before = head(&f.book);
+        let path = f.file("draft-march.xml", &statement);
+        let intake = [
+            "bank",
+            "import",
+            &path,
+            "--draft",
+            "march",
+            "--instrument",
+            "OPERATING",
+            "--bank-format",
+            "camt053",
+            "--as",
+            "preparer",
+        ];
+        let mut denied = intake;
+        denied[2] = "absent.xml";
+        denied[10] = "another";
+        let (exit, refusal) = run(&f.book, &denied);
+        assert_eq!(exit, 7, "{}", refusal.render());
+        assert_eq!(text(data(&refusal), "refusal_id"), "FA-REF-011");
+        denied[10] = "preparer";
+        denied[6] = "UNKNOWN";
+        assert_eq!(run(&f.book, &denied).0, 3);
+        let mut unsupported = intake;
+        unsupported[8] = "csv";
+        assert_eq!(run(&f.book, &unsupported).0, 2);
+        assert_eq!(head(&f.book), before);
+
+        let receipt = ok(&f.book, &intake);
+        assert_eq!(text(&receipt, "event"), "bank_draft_imported");
+        let recorded = data(&receipt);
+        assert_eq!(text(recorded, "account"), "1000");
+        assert_eq!(text(recorded, "name"), "march");
+        assert_eq!(text(recorded, "instrument"), "OPERATING");
+        assert_eq!(integer(recorded, "recorded_at"), before + 1);
+        assert_eq!(recorded.get("already_recorded"), Some(&Json::Bool(false)));
+        assert_eq!(integer(recorded, "line_count"), 20);
+        assert_eq!(rows(recorded, "line_oids").len(), 20);
+        assert!(!receipt.render().contains("SALE-1"));
+        let manifest = text(recorded, "manifest_oid");
+        let mut pinned = intake.to_vec();
+        pinned.extend(["--expect-manifest", manifest]);
+        let retry = ok(&f.book, &pinned);
+        assert_eq!(
+            data(&retry).get("already_recorded"),
+            Some(&Json::Bool(true))
+        );
+        for field in [
+            "draft",
+            "owner",
+            "control_entry",
+            "recorded_at",
+            "manifest_oid",
+            "statement_oid",
+            "line_oids",
+        ] {
+            assert_eq!(data(&retry).get(field), recorded.get(field), "{field}");
+        }
+        let changed = f.file("changed.xml", &statement.replace("SALE-20", "CHANGED"));
+        pinned[2] = &changed;
+        assert_eq!(run(&f.book, &pinned).0, 6);
+        let selected = format!("draft:{manifest}");
+        let review = [
+            "bank",
+            "match",
+            "--draft",
+            "march",
+            "--instrument",
+            "OPERATING",
+            "--import",
+            &selected,
+        ];
+        let mut other = review;
+        other[3] = "other";
+        assert_eq!(run_privileged(&f.book, &other).0, 2);
+        let mut historical = review.to_vec();
+        let early = before.to_string();
+        historical.extend(["--as-known-at", &early]);
+        assert_eq!(run_privileged(&f.book, &historical).0, 2);
+        let (exit, denied) = run(&f.book, &review);
+        assert_eq!(exit, 7, "{}", denied.render());
+        assert!(!denied.render().contains("SALE-1"));
+        let mut native = review;
+        native[7] = manifest;
+        let (exit, absent) = run_privileged(&f.book, &native);
+        assert_eq!(exit, 3, "{}", absent.render());
+        assert_eq!(text(data(&absent), "refusal_id"), "FA-REF-081");
+        let first = ok_privileged(&f.book, &review);
+        assert_eq!(text(data(&first), "continuity"), "draft_only");
+        assert!(rows(data(&first), "draft_entries").is_empty());
+        assert_eq!(integer(data(&first), "proposed_count"), 18);
+        assert_eq!(integer(data(&first), "unmatched_count"), 2);
+        assert_eq!(head(&f.book), before + 1);
+        entries.push(plan(&f, "march", "plan-19", "2.00", "SALE-19"));
+        entries.push(plan(&f, "march", "plan-20", "3.00", "SALE-20"));
+        let at = (before + 1).to_string();
+        historical[9] = &at;
+        assert_eq!(data(&ok_privileged(&f.book, &historical)), data(&first));
+        let full = ok_privileged(&f.book, &review);
+        let result = data(&full);
+        assert_eq!(
+            rows(result, "added_exact_lines"),
+            [Json::Int(19), Json::Int(20)]
+        );
+        assert_eq!(rows(result, "draft_entries").len(), 2);
+        assert_eq!(text(result, "closing_difference"), "0.00 USD");
+        assert_eq!(integer(result, "proposed_count"), 20);
+        assert_eq!(integer(result, "confirmed_count"), 0);
+        for (i, line) in rows(result, "proposals").iter().enumerate() {
+            assert_eq!(line.get("confirmation_command"), Some(&Json::Null));
+            assert_eq!(text(line.get("entry_ref").unwrap(), "vid"), entries[i]);
+            assert_eq!(
+                text(line.get("reference").unwrap(), "source"),
+                format!("draft:{}", text(line, "line_document_oid"))
+            );
+            assert_eq!(
+                line.get("line_document_oid"),
+                Some(&rows(recorded, "line_oids")[i])
+            );
+        }
+        assert_eq!(trial(), balances);
+        assert_eq!(head(&f.book), before + 3);
+
+        // A separate authorized import creates a distinct receipt. Even
+        // with the same manifest, it cannot satisfy another draft selector.
+        let imported = ok(
+            &f.book,
+            &[
+                "bank",
+                "import",
+                &path,
+                "--bank-format",
+                "camt053",
+                "--instrument",
+                "OPERATING",
+                "--expect-manifest",
+                manifest,
+            ],
+        );
+        assert_eq!(data(&imported).get("line_oids"), recorded.get("line_oids"));
+        assert_eq!(run_privileged(&f.book, &other).0, 2);
+        let scoped = ok_privileged(&f.book, &review);
+        let ordinary = ok_privileged(&f.book, &native);
+        assert_eq!(text(data(&scoped), "continuity"), "draft_only");
+        assert_eq!(text(data(&ordinary), "continuity"), "unlinked");
+        assert_ne!(
+            rows(data(&scoped), "proposals")[0].get("proposal_digest"),
+            rows(data(&ordinary), "proposals")[0].get("proposal_digest")
+        );
+        finish_reviewed_march_close(&f, manifest, &entries);
+    }
+
+    #[test]
     fn supplied_camt_review_pins_intake_and_all_twenty_matches_through_march_close() {
         let f = Fixture::new();
         close_run::register_bank(&f, "OPERATING", "1000");

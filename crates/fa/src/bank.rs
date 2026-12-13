@@ -42,6 +42,7 @@ pub use fa_journal::import::{BankFormat, BankImportManifest, BankImportPredecess
 pub use fa_model::bank_csv::{BankCsvAmounts, BankCsvDateFormat, BankCsvLayout};
 
 mod confirmation;
+mod draft;
 mod kiting;
 mod reconciliation;
 pub use confirmation::{
@@ -337,6 +338,8 @@ pub struct BankDraftMatchReview {
     /// True for caller-supplied bytes. The document identifiers then
     /// describe the interpretation only, never a receipt or publication.
     pub supplied: bool,
+    /// Set only when a sealed draft source was authenticated and reparsed.
+    pub draft_source: Option<fa_journal::DraftSourceRecord>,
     pub source: BankDraftSource,
     pub source_digest: [u8; 32],
     /// Explicit bank selector, when supplied. This proves the unique ledger
@@ -359,7 +362,7 @@ impl BankDraftMatchReview {
             .ok_or_else(|| corrupt("missing rehearsed bank proposal"))?;
         let oid = proposal.oid().map_err(|e| corrupt(e.to_string()))?;
         let instrument = self.instrument.as_ref().map(|i| i.vid.0.to_le_bytes());
-        Ok(domain_digest(
+        let digest = domain_digest(
             if self.supplied {
                 b"fa:supplied-draft-bank-proposal:v1"
             } else {
@@ -373,7 +376,19 @@ impl BankDraftMatchReview {
                 &self.rehearsed.date_window_days.to_le_bytes(),
                 &oid.0,
             ],
-        ))
+        );
+        Ok(match &self.draft_source {
+            None => digest,
+            Some(record) => domain_digest(
+                b"fa:sealed-draft-bank-proposal:v1",
+                &[
+                    &digest,
+                    &record.entry_ref.vid.0.to_le_bytes(),
+                    &record.entry_ref.entry_digest,
+                    &record.recorded_at.0.to_le_bytes(),
+                ],
+            ),
+        })
     }
 }
 
@@ -548,6 +563,7 @@ impl crate::Book {
                 };
                 return Ok(Ok(BankDraftMatchReview {
                     supplied: preview.is_some(),
+                    draft_source: None,
                     instrument,
                     source_digest: source.digest()?,
                     source,
@@ -598,6 +614,7 @@ impl crate::Book {
         }
         Ok(Ok(BankDraftMatchReview {
             supplied: preview.is_some(),
+            draft_source: None,
             instrument,
             source_digest: rehearsal.source.digest()?,
             source: BankDraftSource::Planned(rehearsal.source),
