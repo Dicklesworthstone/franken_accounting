@@ -1,0 +1,1605 @@
+//! Portable posting/replacement plan encoding, `fa commit`, stale-plan
+//! replanning, posted-entry emission, and bounded review-file I/O
+//! (extracted from `cli.rs`, `fa-r8zg.5`).
+
+use std::io::{Read, Write};
+
+use fa::book::Book;
+use fa::{
+    MAX_ALLOCATION_REVIEW_BYTES, MAX_BALANCE_ALLOCATION_REVIEW_BYTES, MAX_PLAN_BYTES,
+    MAX_REPLACEMENT_REVIEW_BYTES, MAX_SETTLEMENT_GROUP_REVIEW_BYTES, MAX_SETTLEMENT_REVIEW_BYTES,
+    PostPlan, ReplacementPlan, ReplacementReview,
+};
+use fa_journal::{Capability, Posted, Refusal};
+use fa_model::{ControlPayload, Disposition, EntryClass, EntryOrigin, EntryPayload};
+use fa_money::{Amount, Side};
+use fa_registry::reason_codes::{Reason, ReasonCodes};
+use fgdb_types::{CommitSeq, VId};
+
+use crate::args::Args;
+use crate::json::{Json, obj, s};
+use crate::verbs::Condition;
+
+use super::{
+    Ctx, Fail, Files, OPERATOR_PLAN_GUIDANCE, Out, Stdin, batch_plan, commit_grants, gate, hex,
+    lineage_json, operator_command, plan_dimensions_json, plan_dimensions_text, quoted_argument,
+    registered_unit_code, render_amount, side_name, usage,
+};
+
+/// A plan is portable canonical bytes, never an authority token supplied by
+/// the caller. Decode only within its format bound before the kernel checks
+/// its book authentication, capability binding, and current snapshot.
+enum CommitPlan {
+    Post(Box<PostPlan>),
+    Replacement(Box<ReplacementPlan>),
+    Batch(Box<fa::BatchPlan>),
+}
+
+fn read_post_plan(files: &Files, path: &str) -> Result<CommitPlan, Fail> {
+    let bytes = read_bounded_plan_bytes(
+        files,
+        path,
+        b"FA-",
+        "PostEntry, Replace or PostBatch",
+        fa::MAX_BATCH_PLAN_BYTES.max(MAX_PLAN_BYTES),
+    )?;
+    let decoded = if bytes.starts_with(fa::BatchPlan::MAGIC) {
+        fa::BatchPlan::decode(&bytes).map(|plan| CommitPlan::Batch(Box::new(plan)))
+    } else if bytes.starts_with(ReplacementPlan::MAGIC) {
+        ReplacementPlan::decode(&bytes).map(|plan| CommitPlan::Replacement(Box::new(plan)))
+    } else {
+        PostPlan::decode(&bytes).map(|plan| CommitPlan::Post(Box::new(plan)))
+    };
+    decoded.map_err(|e| {
+        usage(
+            format!("{path} is not a canonical posting plan: {e}"),
+            "use the complete binary plan file or bytes hex string from a successful --dry-run",
+        )
+    })
+}
+
+/// Both plan transports accept their existing canonical binary form and
+/// its complete hex encoding. Bound allocation before either codec runs.
+pub(crate) fn read_plan_bytes(
+    files: &Files,
+    path: &str,
+    domain: &[u8],
+    kind: &str,
+) -> Result<Vec<u8>, Fail> {
+    read_bounded_plan_bytes(files, path, domain, kind, MAX_PLAN_BYTES)
+}
+
+pub(crate) fn read_bounded_plan_bytes(
+    files: &Files,
+    path: &str,
+    domain: &[u8],
+    kind: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, Fail> {
+    let limit = max_bytes * 2 + 2; // hex, optionally followed by CRLF
+    let read = |reader: &mut dyn Read| -> Result<Vec<u8>, Fail> {
+        let mut bytes = Vec::new();
+        reader
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| {
+                usage(
+                    format!("{path}: {e}"),
+                    "pass a readable plan file or - for stdin",
+                )
+            })?;
+        Ok(bytes)
+    };
+    let bytes = if path == "-" {
+        match &files.stdin {
+            Stdin::Forwarded(bytes) => {
+                if bytes.len() > limit {
+                    return Err(usage(
+                        "plan input exceeds its bounded wire size",
+                        "pass the complete plan bytes from a successful --dry-run",
+                    ));
+                }
+                bytes.clone()
+            }
+            Stdin::Missing => {
+                return Err(usage(
+                    "- names plan stdin, but no bytes reached the command",
+                    "forward the plan event's bytes string, or pass its saved plan file",
+                ));
+            }
+            Stdin::Process => read(&mut std::io::stdin().lock())?,
+        }
+    } else {
+        let mut file = std::fs::File::open(files.resolve(path)).map_err(|e| {
+            usage(
+                format!("{path}: {e}"),
+                "pass the plan file saved with --dry-run --plan-out",
+            )
+        })?;
+        read(&mut file)?
+    };
+    if bytes.len() > limit {
+        return Err(usage(
+            "plan input exceeds its bounded wire size",
+            "pass the complete plan bytes from a successful --dry-run",
+        ));
+    }
+    if bytes.starts_with(domain) {
+        if bytes.len() > max_bytes {
+            return Err(usage(
+                "plan exceeds its bounded input size",
+                "pass the complete plan bytes from a successful --dry-run",
+            ));
+        }
+        return Ok(bytes);
+    }
+    let Some(text) = std::str::from_utf8(&bytes)
+        .ok()
+        .map(str::trim)
+        .filter(|text| {
+            !text.is_empty() && text.len() % 2 == 0 && text.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+    else {
+        return Err(usage(
+            format!("expected a canonical binary {kind} plan or its complete hex encoding"),
+            "pass --plan <file> or forward the plan event's bytes string on stdin with --plan -",
+        ));
+    };
+    if text.len() / 2 > max_bytes {
+        return Err(usage(
+            "plan exceeds its canonical format limit",
+            "pass the complete plan bytes from a successful --dry-run",
+        ));
+    }
+    let decoded = text
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let digits = std::str::from_utf8(pair)
+                .map_err(|_| usage("invalid plan hex", "pass the complete plan bytes string"))?;
+            u8::from_str_radix(digits, 16)
+                .map_err(|_| usage("invalid plan hex", "pass the complete plan bytes string"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(decoded)
+}
+
+pub(crate) fn write_new_output_file(
+    files: &Files,
+    path: &str,
+    bytes: &[u8],
+    what: &str,
+    flag: &str,
+) -> Result<(), Fail> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(files.resolve(path)).map_err(|e| {
+        usage(
+            format!("cannot create {what} file {path}: {e}"),
+            format!("choose a new {flag} path; an existing file is never overwritten"),
+        )
+    })?;
+    file.write_all(bytes).and_then(|()| file.sync_all()).map_err(|e| {
+        Fail::Environment(format!(
+            "could not finish {what} file {path}: {e}; preserve the partial file and retry with a new output path"
+        ))
+    })
+}
+
+pub(crate) fn write_post_plan(files: &Files, path: &str, bytes: &[u8]) -> Result<(), Fail> {
+    if path.is_empty() || path == "-" {
+        return Err(usage(
+            "--plan-out names a new file; - is not an output file",
+            "omit --plan-out or use --dry-run to receive the complete plan bytes as hex on stdout",
+        ));
+    }
+    write_new_output_file(files, path, bytes, "plan", "--plan-out")
+}
+
+/// A Reclassification's net effect for its plan: the target plus this
+/// entry's delta per (account, unit), the `Reclassifies` netting law
+/// (supersession_kinds.toml; bead fa-xvba), sorted by account code. Earlier
+/// reclassifications of the same target are not netted here: they may move
+/// amounts into accounts this caller does not reach, and `fa explain
+/// lineage` shows the whole component under read authority. `None` for
+/// every other class.
+fn reclass_net_effect(
+    book: &Book,
+    proposal: &EntryPayload,
+    accounts: &std::collections::BTreeMap<VId, fa_journal::AccountRow>,
+) -> Result<Option<(Json, Vec<String>)>, Fail> {
+    let target = match proposal.supersession.first() {
+        Some(link) if proposal.class == EntryClass::RECLASSIFICATION => link.target.vid,
+        _ => return Ok(None),
+    };
+    let Some((entry, _)) = book.read_entry(target)? else {
+        return Ok(None);
+    };
+    let overflow = || Fail::Internal("a reclassification's net effect overflows i128".into());
+    let mut cells: std::collections::BTreeMap<(VId, fa_money::UnitId), (i128, i128)> =
+        std::collections::BTreeMap::new();
+    for leg in entry.proposal.legs.iter().chain(&proposal.legs) {
+        let cell = cells
+            .entry((leg.account_ref, leg.amount.unit))
+            .or_insert((0, 0));
+        let total = if leg.side == Side::Debit {
+            &mut cell.0
+        } else {
+            &mut cell.1
+        };
+        *total = total
+            .checked_add(leg.amount.mantissa)
+            .ok_or_else(overflow)?;
+    }
+    let units = &book.context().units;
+    let mut rows = Vec::with_capacity(cells.len());
+    for ((account, unit), (debits, credits)) in cells {
+        let (code, name) = accounts
+            .get(&account)
+            .map_or(("?", "?"), |row| (row.code.as_str(), row.name.as_str()));
+        let net = render_amount(
+            Amount::new(unit, debits.checked_sub(credits).ok_or_else(overflow)?),
+            units,
+        )?;
+        rows.push((
+            (code.to_string(), unit),
+            obj(vec![
+                ("account", s(code)),
+                ("account_vid", s(format!("{:032x}", account.0))),
+                ("account_name", s(name)),
+                ("unit", s(registered_unit_code(unit, units)?)),
+                (
+                    "debits",
+                    s(render_amount(Amount::new(unit, debits), units)?),
+                ),
+                (
+                    "credits",
+                    s(render_amount(Amount::new(unit, credits), units)?),
+                ),
+                ("net", s(&net)),
+            ]),
+            format!("  {code} ({name}) net {net}"),
+        ));
+    }
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    let (json, human): (Vec<Json>, Vec<String>) = rows
+        .into_iter()
+        .map(|(_, json, human)| (json, human))
+        .unzip();
+    Ok(Some((Json::Arr(json), human)))
+}
+
+pub(crate) fn emit_post_plan(
+    out: &Out,
+    book: &Book,
+    files: &Files,
+    args: &Args,
+    plan: &PostPlan,
+    capability: &Capability,
+) -> Result<(), Fail> {
+    let certificate = plan.certificate();
+    let proposal = plan.proposal();
+    let rule_derived = matches!(&plan.intent().proposal().origin, EntryOrigin::Rule { .. });
+    let derivation = match &proposal.origin {
+        EntryOrigin::Rule {
+            rule_version_oid,
+            event_ref,
+            inputs_digest,
+        } => Some((
+            hex(&rule_version_oid.0),
+            format!("{:032x}", event_ref.0),
+            hex(inputs_digest),
+        )),
+        _ => None,
+    };
+    let reverse_on = fa_journal::schedule::auto_reverse(proposal)
+        .map_err(|error| Fail::Internal(format!("admitted plan reversal schedule: {error}")))?
+        .map(|(date, _)| date);
+    let encode_error = |e| Fail::Internal(format!("encode the admitted post plan: {e}"));
+    let bytes = plan.canonical_bytes().map_err(encode_error)?;
+    let plan_digest = hex(&plan.digest().map_err(encode_error)?);
+    let certificate_digest = hex(&certificate.digest().map_err(encode_error)?);
+    let accounts: std::collections::BTreeMap<_, _> =
+        book.accounts()?.into_iter().map(|a| (a.vid, a)).collect();
+    let mut human_legs = Vec::new();
+    let legs = proposal
+        .legs
+        .iter()
+        .enumerate()
+        .map(|(ordinal, leg)| {
+            let account = accounts.get(&leg.account_ref).ok_or_else(|| {
+                Fail::Internal(format!(
+                    "admitted plan leg {ordinal} names a missing account {:032x}",
+                    leg.account_ref.0
+                ))
+            })?;
+            let amount = render_amount(leg.amount, &book.context().units)?;
+            let side = side_name(leg.side);
+            let base = leg
+                .base_amount
+                .map(|amount| render_amount(amount, &book.context().units))
+                .transpose()?
+                .map_or_else(String::new, |amount| format!("; functional {amount}"));
+            human_legs.push(format!(
+                "  {ordinal}: {side} {} ({}) {amount}{base}{}",
+                account.code,
+                account.name,
+                plan_dimensions_text(&leg.dimension_set)
+            ));
+            Ok(obj(vec![
+                ("ordinal", Json::Int(ordinal as i128)),
+                ("account", s(&account.code)),
+                ("account_vid", s(format!("{:032x}", leg.account_ref.0))),
+                ("side", s(side)),
+                ("amount", s(amount)),
+                ("dimensions", plan_dimensions_json(&leg.dimension_set)),
+            ]))
+        })
+        .collect::<Result<Vec<_>, Fail>>()?;
+    let balancing = fa_journal::limit::balancing_request(plan.intent().proposal())
+        .map_err(|error| Fail::Internal(format!("admitted plan balancing request: {error}")))?
+        .map(|(ordinal, requested)| {
+            let leg = proposal.legs.get(usize::from(ordinal)).ok_or_else(|| {
+                Fail::Internal("admitted balancing plan lost its selected leg".into())
+            })?;
+            Ok::<_, Fail>((
+                ordinal,
+                render_amount(
+                    Amount::new(leg.amount.unit, requested),
+                    &book.context().units,
+                )?,
+                render_amount(leg.amount, &book.context().units)?,
+            ))
+        })
+        .transpose()?;
+    let valuation = if let Some(totals) = &proposal.base_totals {
+        let unit = fa_money::UnitId(totals.unit_id);
+        let law = fa::FxLawId::from_oid(&totals.fx_law_oid)
+            .ok_or_else(|| Fail::Internal("admitted plan has an unknown FX law".into()))?;
+        let amounts = proposal
+            .legs
+            .iter()
+            .enumerate()
+            .map(|(ordinal, leg)| {
+                let amount = leg.base_amount.ok_or_else(|| {
+                    Fail::Internal("admitted valued plan has an unvalued leg".into())
+                })?;
+                Ok(obj(vec![
+                    ("ordinal", Json::Int(ordinal as i128)),
+                    (
+                        "base_amount",
+                        s(render_amount(amount, &book.context().units)?),
+                    ),
+                ]))
+            })
+            .collect::<Result<Vec<_>, Fail>>()?;
+        obj(vec![
+            (
+                "base_unit",
+                s(registered_unit_code(unit, &book.context().units)?),
+            ),
+            ("law", s(law.name())),
+            ("law_oid", s(hex(&totals.fx_law_oid.0))),
+            (
+                "debits",
+                s(render_amount(
+                    Amount::new(unit, totals.debits),
+                    &book.context().units,
+                )?),
+            ),
+            (
+                "credits",
+                s(render_amount(
+                    Amount::new(unit, totals.credits),
+                    &book.context().units,
+                )?),
+            ),
+            ("legs", Json::Arr(amounts)),
+        ])
+    } else {
+        Json::Null
+    };
+    let net_effect = reclass_net_effect(book, proposal, &accounts)?;
+    let (application, application_lines) = crate::application::review(proposal)?;
+    let (fx_differences, fx_difference_lines) = crate::fx::settlement_difference_review(proposal)?;
+    // What journal-entry testing would flag, said before the commit (plan
+    // §5.1, fa-d5un): data only, never a refusal or a change to the plan.
+    // The duplicate scan reads other entries. A launch-bound session's own
+    // token decides whether it may; the embedded posture's operator acts
+    // with the owner's authority, so it reads as the planning principal.
+    let embedded_reader;
+    let reader = if out.is_bound() {
+        capability
+    } else {
+        embedded_reader = Capability::embedded(capability.holder(), &["read"])
+            .map_err(|e| Fail::Internal(format!("the embedded read capability: {e}")))?;
+        &embedded_reader
+    };
+    let warned = book.plan_warnings(plan, reader)?;
+    let warnings = Json::Arr(
+        warned
+            .warnings
+            .iter()
+            .map(|warning| {
+                obj(vec![
+                    ("kind", s(warning.kind.name())),
+                    (
+                        "legs",
+                        Json::Arr(
+                            warning
+                                .legs
+                                .iter()
+                                .map(|leg| Json::Int(i128::from(*leg)))
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "entries",
+                        Json::Arr(
+                            warning
+                                .entries
+                                .iter()
+                                .map(|vid| s(format!("{:032x}", vid.0)))
+                                .collect(),
+                        ),
+                    ),
+                    ("message", s(&warning.message)),
+                ])
+            })
+            .collect(),
+    );
+    let unchecked = Json::Arr(
+        warned
+            .unchecked
+            .iter()
+            .map(|(kind, reason)| obj(vec![("kind", s(kind.name())), ("reason", s(reason))]))
+            .collect(),
+    );
+    let reasons =
+        ReasonCodes::embedded().map_err(|e| Fail::Internal(format!("reason_codes.toml: {e}")))?;
+    let resolves = proposal
+        .pending
+        .as_ref()
+        .and_then(|pending| pending.resolution_of.as_ref());
+    let disposition = proposal
+        .pending
+        .as_ref()
+        .and_then(|pending| pending.disposition.as_ref())
+        .map(|disposition| match disposition {
+            Disposition::Posts { .. } => "posts",
+            Disposition::Voids => "voids",
+            Disposition::Expires { .. } => "expires",
+        });
+    let proportional = book.proportional_post_basis(proposal)?;
+    let proportional_json = proportional.as_ref().map_or(Json::Null, |(law, rate)| {
+        let source_ordinals = match proposal
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.disposition.as_ref())
+        {
+            Some(Disposition::Posts { source_ordinals }) => source_ordinals
+                .iter()
+                .map(|ordinal| Json::Int(i128::from(*ordinal)))
+                .collect(),
+            _ => Vec::new(),
+        };
+        obj(vec![
+            ("law", s(law.name())),
+            ("version", Json::Int(i128::from(law.version()))),
+            ("rate_numerator", s(rate.numerator().to_string())),
+            ("rate_denominator", s(rate.denominator().to_string())),
+            ("source_ordinals", Json::Arr(source_ordinals)),
+        ])
+    });
+    // A lot disposal's cost relief was priced by its account's lot law
+    // (fa-0hs4.9): the rehearsal names that law beside the legs it derived.
+    let lot_disposal = proposal
+        .lot_disposal_basis()
+        .map_err(|error| Fail::Internal(format!("admitted plan lot-disposal basis: {error}")))?
+        .map(|basis| {
+            let account = accounts.get(&basis.account).ok_or_else(|| {
+                Fail::Internal(format!(
+                    "admitted lot disposal names a missing account {:032x}",
+                    basis.account.0
+                ))
+            })?;
+            let quantity = render_amount(basis.quantity, &book.context().units)?;
+            let line = format!(
+                "\nLot disposal: {quantity} from {} under {} ({}, {} rounding) over the lots recorded through sequence {}; policy entry {:032x}",
+                account.code,
+                basis.law.name(),
+                basis.regime.as_str(),
+                basis.rounding_law.name(),
+                basis.known_at.0,
+                basis.policy.vid.0,
+            );
+            let json = obj(vec![
+                ("account", s(&account.code)),
+                ("account_vid", s(format!("{:032x}", basis.account.0))),
+                ("quantity", s(quantity)),
+                ("law", s(basis.law.name())),
+                ("regime", s(basis.regime.as_str())),
+                ("rounding_law", s(basis.rounding_law.name())),
+                ("known_at", Json::Int(i128::from(basis.known_at.0))),
+                ("policy_entry", s(format!("{:032x}", basis.policy.vid.0))),
+                ("policy_digest", s(hex(&basis.policy.entry_digest))),
+            ]);
+            Ok::<_, Fail>((json, line))
+        })
+        .transpose()?;
+    let bound = out.is_bound();
+    let authority_posture = out.authority_posture();
+    let bound_void = !out.can_confirm() && disposition == Some("voids");
+    // An Agent's trunk plan is a rehearsal (plan §15.3): it binds the
+    // Agent's capability, which commit_plan refuses (FA-REF-013), so no
+    // commit is suggested; a Human principal posts the intent.
+    let rehearsal = out.is_bound_agent();
+    let command = if !out.can_confirm() {
+        "fa_post_commit_plan".to_string()
+    } else if bound {
+        operator_command(
+            args,
+            &format!(
+                "commit --plan {}",
+                quoted_argument(args.flag("--plan-out").unwrap_or("-"))
+            ),
+        )
+    } else {
+        let quoted = |word: &str| format!("'{}'", word.replace('\'', "'\\''"));
+        let mut command = format!(
+            "fa commit --plan {}",
+            quoted(args.flag("--plan-out").unwrap_or("-"))
+        );
+        for flag in ["--book", "--keys", "--as"] {
+            if let Some(value) = args.flag(flag) {
+                command.push_str(&format!(" {flag} {}", quoted(value)));
+            }
+        }
+        // The verb's implied operations (a disposal's or allocation's read,
+        // a year-end close's read and close) and every --grant: a restored
+        // plan never grants them, so the commit caller supplies the same
+        // capability through these ordinary command arguments.
+        command.push_str(&commit_grants(capability));
+        command.push_str(" --json");
+        command
+    };
+    let commit_guidance = if rehearsal {
+        if rule_derived {
+            "This Agent-profile plan is a rehearsal: it commits for no one (FA-REF-013). A Human holding read and post must independently prepare the same rule derivation with --dry-run, review the new single-entry plan, and commit it under that same capability."
+        } else {
+            "This Agent-profile plan is a rehearsal: it commits for no one (FA-REF-013). Plan the same intent into a draft with --draft <name> (open one with `fa draft new <name>`); a Human holding approve promotes the draft."
+        }.to_string()
+    } else if bound_void {
+        "MCP cannot commit this void plan. Ask the operator to separately prepare, review and confirm the release.".to_string()
+    } else {
+        command.clone()
+    };
+    let next_actions = if bound_void || rehearsal {
+        Vec::new()
+    } else {
+        vec![(command, if !out.can_confirm() {
+            "review this exact plan, then call fa_post_commit_plan with plan set to data.bytes in the same launch-bound session"
+        } else if bound {
+            OPERATOR_PLAN_GUIDANCE
+        } else {
+            "review this exact plan, then commit it with the same caller capability; when --plan is -, forward data.bytes on stdin"
+        }.to_string())]
+    };
+    let mut human = format!(
+        "Planned {} effective {} in {} at sequence {}; nothing was written to the book.\nPreparer {:032x}\nProposal {}\nNative effects {}\nCertificate {}\n{}\nScope: same-snapshot-post; any intervening publication requires another dry run. Authority: {authority_posture}.\n{commit_guidance}",
+        proposal.class.name().unwrap_or("?"),
+        proposal.effective_date.render(),
+        certificate.period,
+        certificate.snapshot_seq.0,
+        certificate.principal.0,
+        hex(&certificate.proposal_digest),
+        hex(&certificate.effects_digest),
+        certificate_digest,
+        human_legs.join("\n"),
+    );
+    if let Some((rule, event, inputs)) = &derivation {
+        human.push_str(&format!(
+            "\nRule {rule} over event {event}; inputs {inputs}"
+        ));
+    }
+    if let Some(date) = reverse_on {
+        human.push_str(&format!("\nScheduled exact reversal on {}", date.render()));
+    }
+    if let Some((ordinal, requested, moved)) = &balancing {
+        human.push_str(&format!(
+            "\nBalancing leg {ordinal}: requested {requested}, planned {moved}"
+        ));
+    }
+    if let Some(disposition) = disposition {
+        human.push_str(&format!("\nResolution disposition: {disposition}"));
+    }
+    if let Some((law, rate)) = &proportional {
+        human.push_str(&format!(
+            "\nProportional post: {} v{} at exact rate {}/{}; unposted held amounts are released",
+            law.name(),
+            law.version(),
+            rate.numerator(),
+            rate.denominator(),
+        ));
+    }
+    if let Some((_, line)) = &lot_disposal {
+        human.push_str(line);
+    }
+    if !application_lines.is_empty() {
+        human.push('\n');
+        human.push_str(&application_lines.join("\n"));
+    }
+    if !fx_difference_lines.is_empty() {
+        human.push('\n');
+        human.push_str(&fx_difference_lines.join("\n"));
+    }
+    if let Some((_, lines)) = &net_effect {
+        human.push_str("\nNet effect (the target plus this entry):\n");
+        human.push_str(&lines.join("\n"));
+    }
+    if let Some(target) = resolves {
+        human.push_str(&format!("\nResolves hold {:032x}", target.vid.0));
+    }
+    for link in &proposal.supersession {
+        let reason = reasons
+            .get("supersession", link.reason_code)
+            .map_or("unregistered historical reason", |reason| {
+                reason.name.as_str()
+            });
+        human.push_str(&format!(
+            "\n{:?} {:032x}; reason {} ({reason})",
+            link.kind, link.target.vid.0, link.reason_code,
+        ));
+    }
+    let encoded = hex(&bytes);
+    if args.flag("--plan-out").is_none() {
+        human.push_str(&format!(
+            "\nComplete canonical plan bytes (hex):\n{encoded}"
+        ));
+    }
+    // Complete rendering and encoding before creating a file, and create
+    // the entire optional file before publishing any successful plan event.
+    if let Some(path) = args.flag("--plan-out") {
+        write_post_plan(files, path, &bytes)?;
+    }
+    for warning in &warned.warnings {
+        out.warn(format!("{}: {}", warning.kind.name(), warning.message));
+    }
+    for (kind, reason) in &warned.unchecked {
+        out.warn(format!("{} not checked: {reason}", kind.name()));
+    }
+    if bound_void || rehearsal {
+        out.warn(&commit_guidance);
+    }
+    out.known_at(certificate.snapshot_seq);
+    out.effective(format!("period:{}", certificate.period));
+    out.event_with_actions(
+        "plan",
+        vec![
+            (
+                "intent_kind",
+                s(if rule_derived {
+                    "RuleDerived"
+                } else {
+                    "PostEntry"
+                }),
+            ),
+            ("class", s(proposal.class.name().unwrap_or("?"))),
+            (
+                "derivation",
+                derivation.map_or(Json::Null, |(rule, event, inputs)| {
+                    obj(vec![
+                        ("ir_digest", s(rule)),
+                        ("event", s(event)),
+                        ("inputs_digest", s(inputs)),
+                    ])
+                }),
+            ),
+            ("effective_date", s(proposal.effective_date.render())),
+            (
+                "reverse_on",
+                reverse_on.map_or(Json::Null, |date| s(date.render())),
+            ),
+            ("period", s(&certificate.period)),
+            ("principal", s(format!("{:032x}", certificate.principal.0))),
+            ("idempotency_key", s(hex(&proposal.idempotency_key))),
+            ("intent_digest", s(hex(&certificate.intent_digest))),
+            ("proposal_digest", s(hex(&certificate.proposal_digest))),
+            ("effects_digest", s(hex(&certificate.effects_digest))),
+            (
+                "snapshot_seq",
+                Json::Int(i128::from(certificate.snapshot_seq.0)),
+            ),
+            (
+                "security_policy_epoch",
+                Json::Int(i128::from(certificate.security_policy_epoch)),
+            ),
+            (
+                "expires_at",
+                certificate
+                    .expires_at
+                    .map_or(Json::Null, |seq| Json::Int(i128::from(seq.0))),
+            ),
+            (
+                "capability_commitment",
+                s(hex(&certificate.capability_commitment)),
+            ),
+            ("certificate_digest", s(certificate_digest)),
+            ("plan_digest", s(plan_digest)),
+            ("legs", Json::Arr(legs)),
+            (
+                "requested",
+                balancing
+                    .as_ref()
+                    .map_or(Json::Null, |(_, requested, _)| s(requested)),
+            ),
+            (
+                "moved",
+                balancing
+                    .as_ref()
+                    .map_or(Json::Null, |(_, _, moved)| s(moved)),
+            ),
+            ("valuation", valuation),
+            ("application", application),
+            ("fx_differences", fx_differences),
+            (
+                "resolves",
+                resolves.map_or(Json::Null, |entry| s(format!("{:032x}", entry.vid.0))),
+            ),
+            ("disposition", disposition.map_or(Json::Null, s)),
+            ("proportional_post", proportional_json),
+            (
+                "lot_disposal",
+                lot_disposal.map_or(Json::Null, |(json, _)| json),
+            ),
+            (
+                "supersedes",
+                Json::Arr(
+                    proposal
+                        .supersession
+                        .iter()
+                        .map(|link| lineage_json(link, &reasons))
+                        .collect(),
+                ),
+            ),
+            (
+                "evidence",
+                Json::Arr(
+                    proposal
+                        .evidence
+                        .iter()
+                        .map(|evidence| {
+                            obj(vec![
+                                ("document_oid", s(hex(&evidence.document_oid.0))),
+                                ("doc_commit", s(hex(&evidence.doc_commit))),
+                                ("role", Json::Int(i128::from(evidence.role))),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "net_effect",
+                net_effect.map_or(Json::Null, |(json, _)| json),
+            ),
+            ("approvals", Json::Int(plan.approvals().len() as i128)),
+            ("warnings", warnings),
+            ("unchecked", unchecked),
+            ("bytes", s(encoded)),
+            ("file", args.flag("--plan-out").map_or(Json::Null, s)),
+            ("scope", s("same-snapshot-post")),
+            ("authority", s(authority_posture)),
+        ],
+        &human,
+        &next_actions,
+    );
+    Ok(())
+}
+
+pub(super) fn emit_replacement_plan(
+    out: &Out,
+    book: &Book,
+    files: &Files,
+    args: &Args,
+    plan: &ReplacementPlan,
+    capability: &Capability,
+) -> Result<(), Fail> {
+    let encode = |e| Fail::Internal(format!("encode admitted correction plan: {e}"));
+    let bytes = plan.canonical_bytes().map_err(encode)?;
+    let digest = hex(&plan.digest().map_err(encode)?);
+    let certificate_digest = hex(&plan.certificate_digest().map_err(encode)?);
+    let certificate = plan.replacement().certificate();
+    let target = plan.reversal().proposal().supersession[0].target;
+    let accounts: std::collections::BTreeMap<_, _> =
+        book.accounts()?.into_iter().map(|a| (a.vid, a)).collect();
+    let reasons = ReasonCodes::embedded().map_err(|e| Fail::Internal(e.to_string()))?;
+    let mut human = format!(
+        "Planned atomic correction of {:032x} at sequence {}; nothing was written.\nCertificate {certificate_digest}",
+        target.vid.0, certificate.snapshot_seq.0
+    );
+    let mut members = Vec::new();
+    for member in [plan.reversal(), plan.replacement()] {
+        let proposal = member.proposal();
+        let mut legs = Vec::new();
+        human.push_str(&format!(
+            "\n{} effective {} in {}:",
+            proposal.class.name().unwrap_or("?"),
+            proposal.effective_date,
+            member.certificate().period
+        ));
+        for (ordinal, leg) in proposal.legs.iter().enumerate() {
+            let account = accounts
+                .get(&leg.account_ref)
+                .ok_or_else(|| Fail::Internal("an admitted correction account is absent".into()))?;
+            let amount = render_amount(leg.amount, &book.context().units)?;
+            human.push_str(&format!(
+                "\n  {} {} {amount}{}",
+                side_name(leg.side),
+                account.code,
+                plan_dimensions_text(&leg.dimension_set)
+            ));
+            legs.push(obj(vec![
+                ("ordinal", Json::Int(ordinal as i128)),
+                ("account", s(&account.code)),
+                ("account_vid", s(format!("{:032x}", leg.account_ref.0))),
+                ("side", s(side_name(leg.side))),
+                ("amount", s(amount)),
+                ("dimensions", plan_dimensions_json(&leg.dimension_set)),
+            ]));
+        }
+        members.push(obj(vec![
+            ("class", s(proposal.class.name().unwrap_or("?"))),
+            ("effective_date", s(proposal.effective_date.render())),
+            ("period", s(&member.certificate().period)),
+            ("idempotency_key", s(hex(&proposal.idempotency_key))),
+            ("intent_digest", s(hex(&member.certificate().intent_digest))),
+            (
+                "proposal_digest",
+                s(hex(&member.certificate().proposal_digest)),
+            ),
+            (
+                "entry_digest",
+                s(hex(&member.prepared_entry().entry_digest)),
+            ),
+            ("legs", Json::Arr(legs)),
+            (
+                "supersedes",
+                Json::Arr(
+                    proposal
+                        .supersession
+                        .iter()
+                        .map(|link| lineage_json(link, &reasons))
+                        .collect(),
+                ),
+            ),
+            (
+                "evidence",
+                Json::Arr(
+                    proposal
+                        .evidence
+                        .iter()
+                        .map(|e| {
+                            obj(vec![
+                                ("document_oid", s(hex(&e.document_oid.0))),
+                                ("doc_commit", s(hex(&e.doc_commit))),
+                                ("role", Json::Int(i128::from(e.role))),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            ("approvals", Json::Int(member.approvals().len() as i128)),
+        ]));
+    }
+    let encoded = hex(&bytes);
+    let rehearsal = out.is_bound_agent();
+    let command = if !out.can_confirm() {
+        "fa_post_commit_plan".to_string()
+    } else if out.is_bound() {
+        operator_command(
+            args,
+            &format!(
+                "commit --plan {}",
+                quoted_argument(args.flag("--plan-out").unwrap_or("-"))
+            ),
+        )
+    } else {
+        let quoted = |word: &str| format!("'{}'", word.replace('\'', "'\\''"));
+        let mut command = format!(
+            "fa commit --plan {}",
+            quoted(args.flag("--plan-out").unwrap_or("-"))
+        );
+        for flag in ["--book", "--keys", "--as"] {
+            if let Some(value) = args.flag(flag) {
+                command.push_str(&format!(" {flag} {}", quoted(value)));
+            }
+        }
+        command.push_str(&commit_grants(capability));
+        command.push_str(" --json");
+        command
+    };
+    let actions = if rehearsal {
+        let warning = "This Agent-profile correction plan is a rehearsal and cannot commit to trunk (FA-REF-013). To retain both reviewed entries, repeat the correction with --draft <empty draft> for independent promotion.";
+        out.warn(warning);
+        human.push_str(&format!("\n{warning}"));
+        Vec::new()
+    } else {
+        human.push_str(&format!("\nReview both entries, then {command}"));
+        vec![(command, if out.is_bound() && out.can_confirm() {
+            OPERATOR_PLAN_GUIDANCE
+        } else {
+            "commit the complete artifact with the same independently supplied capability; forward data.bytes when the input is stdin"
+        }.into())]
+    };
+    if args.flag("--plan-out").is_none() {
+        human.push_str(&format!(
+            "\nComplete canonical plan bytes (hex):\n{encoded}"
+        ));
+    }
+    if let Some(path) = args.flag("--plan-out") {
+        write_post_plan(files, path, &bytes)?;
+    }
+    out.at_book(book)?;
+    out.known_at(certificate.snapshot_seq);
+    out.event_with_actions(
+        "replacement_plan",
+        vec![
+            ("intent_kind", s("Replace")),
+            ("target", s(format!("{:032x}", target.vid.0))),
+            ("principal", s(format!("{:032x}", certificate.principal.0))),
+            ("effects_digest", s(hex(&certificate.effects_digest))),
+            (
+                "snapshot_seq",
+                Json::Int(i128::from(certificate.snapshot_seq.0)),
+            ),
+            (
+                "security_policy_epoch",
+                Json::Int(i128::from(certificate.security_policy_epoch)),
+            ),
+            (
+                "expires_at",
+                certificate
+                    .expires_at
+                    .map_or(Json::Null, |seq| Json::Int(i128::from(seq.0))),
+            ),
+            (
+                "capability_commitment",
+                s(hex(&certificate.capability_commitment)),
+            ),
+            ("certificate_digest", s(certificate_digest)),
+            ("plan_digest", s(digest)),
+            ("members", Json::Arr(members)),
+            ("bytes", s(encoded)),
+            ("file", args.flag("--plan-out").map_or(Json::Null, s)),
+            ("scope", s("same-snapshot-replacement")),
+            ("authority", s(out.authority_posture())),
+        ],
+        &human,
+        &actions,
+    );
+    Ok(())
+}
+
+fn commit_replacement_cmd(
+    ctx: &mut Ctx<'_>,
+    args: &Args,
+    plan: ReplacementPlan,
+) -> Result<(), Fail> {
+    let encode = |e| {
+        usage(
+            format!("correction plan: {e}"),
+            "pass the unchanged artifact from a successful correction dry-run",
+        )
+    };
+    let plan_digest = hex(&plan.digest().map_err(encode)?);
+    let certificate_digest = hex(&plan.certificate_digest().map_err(encode)?);
+    let capability = ctx.capability(args, &["post"])?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_for_post(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::Post,
+                book: book.context().book_id,
+                legs: &[],
+            },
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
+    let (reversal, replacement) = match book.commit_replacement_plan(plan.clone(), &capability)? {
+        Ok(pair) => pair,
+        Err(refusal) if refusal.code == fa_journal::refusal::code::PLAN_INVALIDATED => {
+            let replanned = match book.replan_replacement(&plan, &capability)? {
+                Ok(replanned) => Ok(fresh_replacement(replanned)?),
+                Err(replan) => Err(replan),
+            };
+            return Err(stale_plan(refusal, replanned, &ctx.out, args));
+        }
+        Err(refusal) => return Err(refusal.into()),
+    };
+    ctx.out.at_book(&book)?;
+    let already = matches!(replacement, Posted::AlreadyRecorded { .. });
+    ctx.out.event("replacement_plan_committed", vec![
+        ("reversal", s(format!("{:032x}", reversal.entry_ref().vid.0))),
+        ("reversal_digest", s(hex(&reversal.entry_ref().entry_digest))),
+        ("replacement", s(format!("{:032x}", replacement.entry_ref().vid.0))),
+        ("replacement_digest", s(hex(&replacement.entry_ref().entry_digest))),
+        ("recorded_at", Json::Int(i128::from(replacement.recorded_at().0))),
+        ("reversal_period", reversal.period().map_or(Json::Null, s)),
+        ("replacement_period", replacement.period().map_or(Json::Null, s)),
+        ("already_recorded", Json::Bool(already)),
+        ("plan_digest", s(&plan_digest)), ("certificate_digest", s(&certificate_digest)),
+    ], &format!("{} correction plan {plan_digest}: reversal {:032x} and replacement {:032x} at sequence {}", if already { "Already committed" } else { "Committed" }, reversal.entry_ref().vid.0, replacement.entry_ref().vid.0, replacement.recorded_at().0));
+    Ok(())
+}
+
+pub(super) fn commit_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if args.positional.len() != 1 || args.flag_all("--plan").len() != 1 {
+        return Err(usage(
+            "commit requires exactly one --plan and no positional arguments",
+            if !ctx.out.can_confirm() {
+                "call fa_post_commit_plan with exactly one of plan or plan_file; this session's authority stays fixed"
+            } else if ctx.out.is_bound() {
+                "fa --token '<same-token-file>' commit --plan <file|-> --json; replace <same-token-file> with the original token file and keep the same book"
+            } else {
+                "fa commit --plan <file|-> [--as <principal>] [--grant <op>]... --json"
+            },
+        ));
+    }
+    let path = args.require("--plan", "the exact reviewed plan file, or - for stdin")?;
+    let preflight_cap = ctx.capability(args, &["post"])?;
+    fa_policy::require(&preflight_cap, fa_policy::Op::Post, "committing a plan")
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    if preflight_cap.profile() == fa_policy::Profile::Agent {
+        return Err(Fail::Refusal(fa_journal::policy::refusal(
+            &fa_policy::Denial::AgentOnTrunk,
+        )));
+    }
+    ctx.books.admit_current_before_input(args, &preflight_cap)?;
+    let plan = match read_post_plan(&ctx.files, path)? {
+        CommitPlan::Post(plan) => *plan,
+        CommitPlan::Replacement(plan) => return commit_replacement_cmd(ctx, args, *plan),
+        CommitPlan::Batch(plan) => return batch_plan::commit(ctx, args, *plan),
+    };
+    let plan_digest = hex(&plan.digest().map_err(|e| {
+        usage(
+            format!("cannot identify plan: {e}"),
+            "pass the unchanged plan from --dry-run",
+        )
+    })?);
+    let certificate_digest = hex(&plan.certificate().digest().map_err(|e| {
+        usage(
+            format!("cannot identify plan certificate: {e}"),
+            "pass the unchanged plan from --dry-run",
+        )
+    })?);
+    // The artifact is never confirmation for a bound MCP host's dangerous
+    // release, even when its capability exactly matches an owner's plan.
+    // This check runs before the book is opened and before retry lookup.
+    let voids = matches!(
+        plan.proposal()
+            .pending
+            .as_ref()
+            .and_then(|pending| pending.disposition.as_ref()),
+        Some(Disposition::Voids)
+    ) || matches!(
+        plan.proposal().control.as_ref(),
+        Some(ControlPayload::ReservationRelease)
+    );
+    if !ctx.out.can_confirm() && voids {
+        gate(&ctx.out, args, "resolve", None, &Condition::Voids)?;
+    }
+    if plan.proposal().class == EntryClass::CLOSING {
+        gate(
+            &ctx.out,
+            args,
+            "close",
+            Some("year-end"),
+            &Condition::Always,
+        )?;
+    }
+    let capability = ctx.capability(args, &["post"])?;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_for_post(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::Post,
+                book: book.context().book_id,
+                legs: &[],
+            },
+        )
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        Ok(())
+    })?;
+    let posted = match book.commit_plan(plan.clone(), &capability)? {
+        Ok(posted) => posted,
+        Err(refusal) if refusal.code == fa_journal::refusal::code::PLAN_INVALIDATED => {
+            let replanned = match book.replan(&plan, &capability)? {
+                Ok(replanned) => Ok(fresh_post(replanned)?),
+                Err(replan) => Err(replan),
+            };
+            return Err(stale_plan(refusal, replanned, &ctx.out, args));
+        }
+        Err(refusal) => return Err(refusal.into()),
+    };
+    let (entry_ref, recorded_at, period, already_recorded) = match posted {
+        Posted::Committed {
+            entry_ref,
+            recorded_at,
+            period,
+        } => (entry_ref, recorded_at, Some(period), false),
+        Posted::AlreadyRecorded {
+            entry_ref,
+            recorded_at,
+        } => (entry_ref, recorded_at, None, true),
+    };
+    ctx.out.at_book(&book)?;
+    if let Some(period) = &period {
+        ctx.out.effective(format!("period:{period}"));
+    }
+    ctx.out.event(
+        "plan_committed",
+        vec![
+            ("vid", s(format!("{:032x}", entry_ref.vid.0))),
+            ("entry_digest", s(hex(&entry_ref.entry_digest))),
+            ("recorded_at", Json::Int(i128::from(recorded_at.0))),
+            ("period", period.as_ref().map_or(Json::Null, s)),
+            ("already_recorded", Json::Bool(already_recorded)),
+            ("plan_digest", s(&plan_digest)),
+            ("certificate_digest", s(&certificate_digest)),
+        ],
+        &format!(
+            "{} plan {plan_digest} as entry {:032x}, recorded at {} (certificate {certificate_digest})",
+            if already_recorded {
+                "Already committed"
+            } else {
+                "Committed"
+            },
+            entry_ref.vid.0,
+            recorded_at.0,
+        ),
+    );
+    Ok(())
+}
+
+/// A fresh plan in a stale plan's refusal detail (fa-we7).
+pub(super) struct FreshPlan {
+    plan_digest: [u8; 32],
+    certificate_digest: [u8; 32],
+    snapshot_seq: CommitSeq,
+    security_policy_epoch: u64,
+    /// A PostEntry plan's period; null for a correction or a batch.
+    period: Option<String>,
+    /// For a correction, its replacement member's, as its dry run shows.
+    effects_digest: [u8; 32],
+    bytes: Vec<u8>,
+}
+
+fn fresh_error(error: fa::IntentError) -> Fail {
+    Fail::Internal(format!("fresh plan: {error}"))
+}
+
+fn fresh_post(replanned: fa::Replanned) -> Result<(Vec<&'static str>, FreshPlan), Fail> {
+    let plan = &replanned.plan;
+    let certificate = plan.certificate();
+    Ok((
+        replanned.changed,
+        FreshPlan {
+            plan_digest: plan.digest().map_err(fresh_error)?,
+            certificate_digest: certificate.digest().map_err(fresh_error)?,
+            snapshot_seq: certificate.snapshot_seq,
+            security_policy_epoch: certificate.security_policy_epoch,
+            period: Some(certificate.period.clone()),
+            effects_digest: certificate.effects_digest,
+            bytes: plan.canonical_bytes().map_err(fresh_error)?,
+        },
+    ))
+}
+
+fn fresh_replacement(
+    replanned: fa::Replanned<ReplacementPlan>,
+) -> Result<(Vec<&'static str>, FreshPlan), Fail> {
+    let plan = &replanned.plan;
+    let certificate = plan.replacement().certificate();
+    Ok((
+        replanned.changed,
+        FreshPlan {
+            plan_digest: plan.digest().map_err(fresh_error)?,
+            certificate_digest: plan.certificate_digest().map_err(fresh_error)?,
+            snapshot_seq: certificate.snapshot_seq,
+            security_policy_epoch: certificate.security_policy_epoch,
+            period: None,
+            effects_digest: certificate.effects_digest,
+            bytes: plan.canonical_bytes().map_err(fresh_error)?,
+        },
+    ))
+}
+
+pub(super) fn fresh_batch(
+    replanned: fa::Replanned<fa::BatchPlan>,
+) -> Result<(Vec<&'static str>, FreshPlan), Fail> {
+    let plan = &replanned.plan;
+    let certificate = plan.certificate();
+    Ok((
+        replanned.changed,
+        FreshPlan {
+            plan_digest: plan.digest().map_err(fresh_error)?,
+            certificate_digest: plan.certificate_digest().map_err(fresh_error)?,
+            snapshot_seq: certificate.snapshot_seq,
+            security_policy_epoch: certificate.security_policy_epoch,
+            period: None,
+            effects_digest: certificate.effects_digest,
+            bytes: plan.canonical_bytes().map_err(fresh_error)?,
+        },
+    ))
+}
+
+/// A stale plan's PlanInvalidated (plan §10.4, fa-we7): the refusal names
+/// what changed and carries a fresh plan of the same intent at the current
+/// head in its `detail`, never committed here. When the intent can no
+/// longer be planned (the period closed, its key recorded meanwhile), the
+/// detail carries that refusal instead.
+pub(super) fn stale_plan(
+    mut refusal: Refusal,
+    replanned: Result<(Vec<&'static str>, FreshPlan), Refusal>,
+    out: &Out,
+    args: &Args,
+) -> Fail {
+    let detail = match replanned {
+        Ok((changed, fresh)) => {
+            refusal.fix = if !out.can_confirm() {
+                "review detail.fresh_plan (detail.changed names what differs from the refused plan); to commit it unchanged, call fa_post_commit_plan with plan set to detail.fresh_plan.bytes"
+                    .to_string()
+            } else if out.is_bound() {
+                format!(
+                    "review detail.fresh_plan (detail.changed names what differs from the refused plan); pass detail.fresh_plan.bytes on stdin to {}; replace <same-token-file> with the original token file and reuse the same holder capability",
+                    operator_command(args, "commit --plan -")
+                )
+            } else {
+                "review detail.fresh_plan (detail.changed names what differs from the refused plan); to commit it unchanged, pass its bytes: fa commit --plan - (the hex on stdin)"
+                    .to_string()
+            };
+            obj(vec![
+                ("changed", Json::Arr(changed.into_iter().map(s).collect())),
+                (
+                    "fresh_plan",
+                    obj(vec![
+                        ("plan_digest", s(hex(&fresh.plan_digest))),
+                        ("certificate_digest", s(hex(&fresh.certificate_digest))),
+                        ("snapshot_seq", Json::Int(i128::from(fresh.snapshot_seq.0))),
+                        (
+                            "security_policy_epoch",
+                            Json::Int(i128::from(fresh.security_policy_epoch)),
+                        ),
+                        ("period", fresh.period.map_or(Json::Null, s)),
+                        ("effects_digest", s(hex(&fresh.effects_digest))),
+                        ("bytes", s(hex(&fresh.bytes))),
+                    ]),
+                ),
+                ("replan_refusal", Json::Null),
+            ])
+        }
+        Err(replan) => obj(vec![
+            ("changed", Json::Null),
+            ("fresh_plan", Json::Null),
+            (
+                "replan_refusal",
+                obj(vec![
+                    ("refusal_id", s(replan.code)),
+                    ("exit", Json::Int(i128::from(replan.exit))),
+                    ("message", s(&replan.message)),
+                    ("fix", s(&replan.fix)),
+                ]),
+            ),
+        ]),
+    };
+    Fail::RefusalDetail(Box::new((refusal, detail)))
+}
+
+pub(crate) fn emit_posted(
+    out: &Out,
+    posted: Posted,
+    class_name: &str,
+    typed_reversal: bool,
+    reversal_detail: Option<(String, Reason)>,
+    amounts: Option<(String, String)>,
+) -> Result<(), Fail> {
+    let (requested, moved) = match &amounts {
+        Some((r, m)) => (s(r), s(m)),
+        None => (Json::Null, Json::Null),
+    };
+    let balancing_text = amounts.as_ref().map_or(String::new(), |(r, m)| {
+        format!(" · balancing: requested {r}, moved {m}")
+    });
+    match posted {
+        Posted::Committed {
+            entry_ref,
+            recorded_at,
+            period,
+        } => {
+            if typed_reversal {
+                let (target, reason) = reversal_detail.ok_or_else(|| {
+                    Fail::Internal("an admitted typed reversal has no supersession".into())
+                })?;
+                out.event(
+                    "reversed",
+                    vec![
+                        ("vid", s(format!("{:032x}", entry_ref.vid.0))),
+                        ("entry_digest", s(hex(&entry_ref.entry_digest))),
+                        ("recorded_at", Json::Int(i128::from(recorded_at.0))),
+                        ("period", s(&period)),
+                        ("target", s(&target)),
+                        ("reason_code", Json::Int(i128::from(reason.code))),
+                        ("reason", s(&reason.name)),
+                    ],
+                    &format!(
+                        "reversed {target} as {:032x} in {period}, recorded at {} · reason {}",
+                        entry_ref.vid.0, recorded_at.0, reason.name
+                    ),
+                );
+                return Ok(());
+            }
+            out.event(
+                "posted",
+                vec![
+                    ("class", s(class_name)),
+                    ("vid", s(format!("{:032x}", entry_ref.vid.0))),
+                    ("entry_digest", s(hex(&entry_ref.entry_digest))),
+                    ("recorded_at", Json::Int(i128::from(recorded_at.0))),
+                    ("period", s(&period)),
+                    ("requested", requested),
+                    ("moved", moved),
+                ],
+                &format!(
+                    "posted {:032x} in {period}, recorded at {} (entry_digest {}){balancing_text}",
+                    entry_ref.vid.0,
+                    recorded_at.0,
+                    hex(&entry_ref.entry_digest)
+                ),
+            );
+        }
+        Posted::AlreadyRecorded {
+            entry_ref,
+            recorded_at,
+        } => {
+            out.event(
+                "recorded",
+                vec![
+                    ("vid", s(format!("{:032x}", entry_ref.vid.0))),
+                    ("entry_digest", s(hex(&entry_ref.entry_digest))),
+                    ("recorded_at", Json::Int(i128::from(recorded_at.0))),
+                    ("requested", requested),
+                    ("moved", moved),
+                ],
+                &format!(
+                    "already recorded as {:032x} at {} (same idempotency_key); nothing new was written{balancing_text}",
+                    entry_ref.vid.0, recorded_at.0
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+const MAX_REVIEW_BYTES: usize = {
+    let a = if MAX_ALLOCATION_REVIEW_BYTES > MAX_BALANCE_ALLOCATION_REVIEW_BYTES {
+        MAX_ALLOCATION_REVIEW_BYTES
+    } else {
+        MAX_BALANCE_ALLOCATION_REVIEW_BYTES
+    };
+    let b = if MAX_SETTLEMENT_REVIEW_BYTES > MAX_SETTLEMENT_GROUP_REVIEW_BYTES {
+        MAX_SETTLEMENT_REVIEW_BYTES
+    } else {
+        MAX_SETTLEMENT_GROUP_REVIEW_BYTES
+    };
+    let existing = if a > b { a } else { b };
+    if existing > MAX_REPLACEMENT_REVIEW_BYTES {
+        existing
+    } else {
+        MAX_REPLACEMENT_REVIEW_BYTES
+    }
+};
+
+pub(crate) fn decode_hex_bytes(text: &str, what: &str) -> Result<Vec<u8>, Fail> {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || !trimmed.len().is_multiple_of(2)
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(usage(
+            format!("expected a canonical binary {what} or its complete hex encoding"),
+            format!("pass --review <file> or the {what} event's complete bytes hex string"),
+        ));
+    }
+    if trimmed.len() / 2 > MAX_REVIEW_BYTES {
+        return Err(usage(
+            format!("{what} exceeds its canonical format limit"),
+            format!("pass the complete {what} bytes from a successful review"),
+        ));
+    }
+    trimmed
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            let digits = std::str::from_utf8(pair).map_err(|_| {
+                usage(
+                    "invalid review hex",
+                    "pass the complete review bytes string",
+                )
+            })?;
+            u8::from_str_radix(digits, 16).map_err(|_| {
+                usage(
+                    "invalid review hex",
+                    "pass the complete review bytes string",
+                )
+            })
+        })
+        .collect()
+}
+
+/// An approval-free retained review a typed command restores unchanged: a
+/// PostEntry intent, or a schema-control proposal (lot policy, asset
+/// schedule), which keeps its own Control-origin codec.
+pub(crate) trait RetainedReview: Sized {
+    fn decode_review(bytes: &[u8]) -> Result<Self, fa::IntentError>;
+    fn review_bytes(&self) -> Result<Vec<u8>, fa::IntentError>;
+    fn review_digest(&self) -> Result<[u8; 32], fa::IntentError>;
+    fn reviewed(&self) -> &fa_model::EntryPayload;
+    fn approval_free(&self) -> bool;
+}
+
+impl RetainedReview for fa::PostIntent {
+    fn decode_review(bytes: &[u8]) -> Result<Self, fa::IntentError> {
+        let review = Self::decode(bytes)?;
+        if !matches!(&review.proposal().origin, EntryOrigin::Intent { .. }) {
+            return Err(fa::IntentError::Invalid(
+                "a PostEntry review requires an Intent-origin request; use a single native rule plan",
+            ));
+        }
+        Ok(review)
+    }
+    fn review_bytes(&self) -> Result<Vec<u8>, fa::IntentError> {
+        self.canonical_bytes()
+    }
+    fn review_digest(&self) -> Result<[u8; 32], fa::IntentError> {
+        self.digest()
+    }
+    fn reviewed(&self) -> &fa_model::EntryPayload {
+        self.proposal()
+    }
+    fn approval_free(&self) -> bool {
+        self.approvals().is_empty()
+    }
+}
+
+impl RetainedReview for fa::SchemaControlReview {
+    fn decode_review(bytes: &[u8]) -> Result<Self, fa::IntentError> {
+        Self::decode(bytes)
+    }
+    fn review_bytes(&self) -> Result<Vec<u8>, fa::IntentError> {
+        self.canonical_bytes()
+    }
+    fn review_digest(&self) -> Result<[u8; 32], fa::IntentError> {
+        self.digest()
+    }
+    fn reviewed(&self) -> &fa_model::EntryPayload {
+        self.proposal()
+    }
+    fn approval_free(&self) -> bool {
+        // The codec never carries approvals; they are cited on restore.
+        true
+    }
+}
+
+pub(crate) fn read_review_bytes(files: &Files, path: &str, bound: bool) -> Result<Vec<u8>, Fail> {
+    let is_inline_hex = path != "-"
+        && path.len() >= 28
+        && path.len().is_multiple_of(2)
+        && path.bytes().all(|b| b.is_ascii_hexdigit());
+    if is_inline_hex {
+        return decode_hex_bytes(path, "review");
+    }
+    if bound && path != "-" {
+        return Err(usage(
+            "--review cannot name a host filesystem path in a launch-bound request",
+            "pass the review event's complete bytes hex string in review, or forward it on stdin with -",
+        ));
+    }
+    let limit = MAX_REVIEW_BYTES * 2 + 2;
+    let read = |reader: &mut dyn Read| -> Result<Vec<u8>, Fail> {
+        let mut bytes = Vec::new();
+        reader
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| {
+                usage(
+                    format!("{path}: {e}"),
+                    "pass a readable review file, - for stdin, or complete review bytes in hex",
+                )
+            })?;
+        Ok(bytes)
+    };
+    let bytes = if path == "-" {
+        match &files.stdin {
+            Stdin::Forwarded(bytes) => {
+                if bytes.len() > limit {
+                    return Err(usage(
+                        "review input exceeds its bounded wire size",
+                        "pass the complete review bytes from a successful review",
+                    ));
+                }
+                bytes.clone()
+            }
+            Stdin::Missing => {
+                return Err(usage(
+                    "- names review stdin, but no bytes reached the command",
+                    "forward the review event's bytes string, or pass its saved review file",
+                ));
+            }
+            Stdin::Process => read(&mut std::io::stdin().lock())?,
+        }
+    } else {
+        let mut file = std::fs::File::open(files.resolve(path)).map_err(|e| {
+            usage(
+                format!("{path}: {e}"),
+                "pass the review file saved with --review-out, or its complete hex bytes",
+            )
+        })?;
+        read(&mut file)?
+    };
+    if bytes.len() > limit {
+        return Err(usage(
+            "review input exceeds its bounded wire size",
+            "pass the complete review bytes from a successful review",
+        ));
+    }
+    if bytes.starts_with(b"FA-INTENT\0")
+        || bytes.starts_with(ReplacementReview::MAGIC)
+        || bytes.starts_with(fa::SchemaControlReview::MAGIC)
+        || bytes.starts_with(fa::RecurringPlan::MAGIC)
+        || bytes.starts_with(b"FA-ALLOC-REVIEW\0")
+        || bytes.starts_with(b"FA-BAL-REVIEW\0")
+        || bytes.starts_with(b"FA-SETTLEMENT-REVIEW\0")
+        || bytes.starts_with(b"FA-SETTLEMENT-GROUP-REVIEW\0")
+    {
+        if bytes.len() > MAX_REVIEW_BYTES {
+            return Err(usage(
+                "review exceeds its bounded input size",
+                "pass the complete review bytes from a successful review",
+            ));
+        }
+        return Ok(bytes);
+    }
+    let text = std::str::from_utf8(&bytes).map_err(|_| {
+        usage(
+            "expected a canonical binary review or its complete hex encoding",
+            "pass --review <file> or the review event's complete bytes hex string",
+        )
+    })?;
+    decode_hex_bytes(text, "review")
+}
+
+pub(crate) fn write_review_file(files: &Files, path: &str, bytes: &[u8]) -> Result<(), Fail> {
+    if path.is_empty() || path == "-" {
+        return Err(usage(
+            "--review-out names a new file; - is not an output file",
+            "use --review-only to receive the complete review bytes as hex on stdout without writing a file",
+        ));
+    }
+    write_new_output_file(files, path, bytes, "review", "--review-out")
+}
