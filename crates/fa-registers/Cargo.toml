@@ -48,6 +48,14 @@ name = "migration"
 path = "tests/migration.rs"
 
 [[test]]
+name = "migration_detail_and_limits"
+path = "tests/migration_detail_and_limits.rs"
+
+[[test]]
+name = "migration_scratch_replay"
+path = "tests/migration_scratch_replay.rs"
+
+[[test]]
 name = "registers"
 path = "tests/registers.rs"
 
