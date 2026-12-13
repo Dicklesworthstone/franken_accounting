@@ -444,6 +444,15 @@ def evaluate_discovery(
             if not isinstance(rec, dict):
                 errors.append(dict(code="invalid_observed_response", line=idx, detail="observed response must be a JSON object"))
                 continue
+            if rec.get("v") != 1:
+                errors.append(dict(
+                    code="invalid_observed_response",
+                    line=idx,
+                    v=rec.get("v"),
+                    detail=f"observed response envelope version {rec.get('v')!r} != 1",
+                ))
+                response_checks.append(dict(line=idx, event=rec.get("event"), result="FAIL"))
+                continue
             ev_name = rec.get("event")
             ev_data = rec.get("data")
             if not isinstance(ev_name, str) or ev_name not in s_events:
@@ -1274,6 +1283,16 @@ def main() -> int:
             )
             failed_steps.append("aggregate")
             unexpected_failures.insert(0, forged_err)
+        elif missing_required_positive and not failed_steps and not unrun_steps:
+            if step_verdicts["status"] == "NOT_SUPPLIED":
+                unrun_steps.append("positive_coverage")
+            else:
+                missing_pos_err = dict(
+                    code="missing_positive_coverage",
+                    detail="positive coverage required (--require-positive-coverage) but no PASS step earned positive credit",
+                )
+                failed_steps.append("positive_coverage")
+                unexpected_failures.insert(0, missing_pos_err)
 
         if failed_steps:
             result = "FAIL"
@@ -1281,18 +1300,26 @@ def main() -> int:
             reason = (
                 "forged_aggregate_verdict"
                 if (forged_plane_aggregate or (step_verdicts["status"] == "FAIL" and step_verdicts.get("reason") == "forged_aggregate_verdict"))
-                else next(
-                    (p["reason"] for p in (discovery, topology, rwg, step_verdicts) if p["status"] == "FAIL"),
-                    "composed_candidate_failed",
+                else (
+                    "missing_positive_coverage"
+                    if "positive_coverage" in failed_steps
+                    else next(
+                        (p["reason"] for p in (discovery, topology, rwg, step_verdicts) if p["status"] == "FAIL"),
+                        "composed_candidate_failed",
+                    )
                 )
             )
             product_correctness = "FAIL"
         elif unrun_steps:
             result = "UNRUN"
             exit_code = 2
-            reason = next(
-                (p["reason"] for p in (discovery, topology, rwg, step_verdicts) if p["status"] == "UNRUN"),
-                "composed_candidate_unrun",
+            reason = (
+                "missing_positive_coverage"
+                if "positive_coverage" in unrun_steps
+                else next(
+                    (p["reason"] for p in (discovery, topology, rwg, step_verdicts) if p["status"] == "UNRUN"),
+                    "composed_candidate_unrun",
+                )
             )
             product_correctness = "UNRUN"
         else:

@@ -701,6 +701,23 @@ fields = ["allocation_id:hex", "fair_value_minor:i128"]
         )
         self.assertEqual(r_bad_shape["reason"], "observed_response_schema_mismatch")
 
+        # 9c. Wrong envelope version on observed response -> FAIL (invalid_observed_response).
+        obs_bad_ver = self.work / "obs-bad-ver.jsonl"
+        obs_bad_ver.write_text(
+            json.dumps({
+                "v": 2, "event": "completed_close_statements",
+                "book": "book-alpha",
+                "coordinate": {"branch": "trunk", "period": "2026-01"},
+                "data": {"close_id": "aa11", "statements": [{"statement_id": "bb22", "kind": "balance_sheet"}]},
+            }) + "\n",
+            encoding="utf-8",
+        )
+        r_bad_ver = self.run_composed(
+            commit_a, meta_ok, 1,
+            extra_args=("--observed-responses", str(obs_bad_ver)),
+        )
+        self.assertEqual(r_bad_ver["reason"], "invalid_observed_response")
+
         # 10. Negative runs never write git verdict notes.
         notes = self.git("notes", "--ref=fa-verdict", "list")
         self.assertEqual(notes, "")
@@ -888,6 +905,20 @@ fields = ["allocation_id:hex", "fair_value_minor:i128"]
             ),
         )
         self.assertEqual(r_ref_forged["reason"], "forged_aggregate_verdict")
+
+        # Requiring positive coverage WITHOUT --claimed-aggregate PASS still refuses refusal-only (exit 1)
+        # and returns UNRUN (exit 2) when step verdicts were omitted altogether.
+        r_ref_req_pos = self.run_composed(
+            commit_a, meta_ok, 1,
+            extra_args=("--step-verdicts", str(steps_refusal), "--require-positive-coverage"),
+        )
+        self.assertEqual(r_ref_req_pos["reason"], "missing_positive_coverage")
+
+        r_omitted_req_pos = self.run_composed(
+            commit_a, meta_ok, 2,
+            extra_args=("--require-positive-coverage",),
+        )
+        self.assertEqual(r_omitted_req_pos["reason"], "missing_positive_coverage")
 
         # Undocumented EXPECTED_REFUSAL (missing code) -> FAIL (exit 1).
         steps_bad_ref = self.work / "steps-undoc-refusal.jsonl"
