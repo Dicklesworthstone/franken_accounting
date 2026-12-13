@@ -153,6 +153,46 @@ else
   gate_fail "gate-evidence-negative — dropped listed test gave exit $RC (expected FAIL exit 1); see $OUT"
 fi
 
+# 3b. Real Rust libtest forms: `#[should_panic]` and `#[ignore = "reason"]` pass,
+#     while `FAILED` and malformed `ignored_forged` still FAIL.
+cat >"$WORK/reason-and-panic.log" <<'LOG'
+running 3 tests
+test alpha::computes_exact_balance ... ok
+test alpha::refuses_bad_input - should panic ... ok
+test alpha::retains_lineage ... ignored, tier-2 timing artifact: release profile
+
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Remote command finished: exit=0
+LOG
+
+run_case reason-and-panic "$CURR_TREE" "$WORK/valid-list.log" "$WORK/reason-and-panic.log" "$WORK/case-reason-and-panic" \
+  --base-root "$BASE_TREE" --commit-msg-file "$WORK/empty-msg.txt"
+if [ "$RC" -eq 0 ]; then
+  gate_pass "gate-evidence-negative — libtest should-panic and ignored-with-reason lines match listed inventory"
+else
+  gate_fail "gate-evidence-negative — libtest should-panic/ignored-with-reason gave exit $RC (expected PASS); see $OUT"
+fi
+
+cat >"$WORK/forged-ignored-status.log" <<'LOG'
+running 3 tests
+test alpha::computes_exact_balance ... ok
+test alpha::refuses_bad_input ... ok
+test alpha::retains_lineage ... ignored_forged
+
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Remote command finished: exit=0
+LOG
+
+run_case forged-ignored-status "$CURR_TREE" "$WORK/valid-list.log" "$WORK/forged-ignored-status.log" "$WORK/case-forged-ignored" \
+  --base-root "$BASE_TREE" --commit-msg-file "$WORK/empty-msg.txt"
+if [ "$RC" -eq 1 ] && grep -q '^FAIL ' "$OUT" && grep -Fq 'alpha::retains_lineage' "$OUT"; then
+  gate_pass "gate-evidence-negative — malformed status 'ignored_forged' is rejected as dropped"
+else
+  gate_fail "gate-evidence-negative — malformed status 'ignored_forged' gave exit $RC (expected FAIL exit 1); see $OUT"
+fi
+
 # 4. Commit removing an assert without a `Weakened-tests:` trailer -> FAIL;
 #    with `Weakened-tests:` trailer -> PASS.
 WEAK_TREE="$WORK/weak_tree"

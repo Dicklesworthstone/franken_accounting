@@ -88,7 +88,7 @@ if ! grep -Fq 'Remote command finished: exit=0' "$TEST_LOG"; then
   gate_abort_unrun "gate-evidence — test log lacks 'Remote command finished: exit=0' completion marker; log: $TEST_LOG"
 fi
 
-awk '/: test$/ { line = $0; sub(/: test$/, "", line); sub(/^[[:space:]]+/, "", line); if (line != "") print line }' "$LIST_LOG" \
+awk '{ sub(/\r$/, ""); if (/: test$/) { line = $0; sub(/: test$/, "", line); sub(/^[[:space:]]+/, "", line); if (line != "") print line } }' "$LIST_LOG" \
   | LC_ALL=C sort >"$WORK/listed-tests.txt"
 LISTED_COUNT="$(wc -l <"$WORK/listed-tests.txt" | tr -d ' ')"
 if [ "${LISTED_COUNT:-0}" -le 0 ]; then
@@ -103,7 +103,7 @@ fi
 gate_pass "gate-evidence — positive completion markers present ($LISTED_COUNT listed, $PASSED_TOTAL passed)"
 
 # ---- 2. Executed vs listed test-inventory witness ---------------------------
-awk '/^test .+ \.\.\. (ok|ignored)$/ { line = $0; sub(/^test /, "", line); sub(/ \.\.\. (ok|ignored)$/, "", line); if (line != "") print line }' "$TEST_LOG" \
+awk '{ sub(/\r$/, ""); if (/^test .+ \.\.\. (ok|ignored(, .*)?)$/) { line = $0; sub(/^test /, "", line); sub(/ \.\.\. (ok|ignored(, .*)?)$/, "", line); sub(/ - should panic$/, "", line); if (line != "") print line } }' "$TEST_LOG" \
   | LC_ALL=C sort >"$WORK/executed-tests.txt"
 EXECUTED_COUNT="$(wc -l <"$WORK/executed-tests.txt" | tr -d ' ')"
 

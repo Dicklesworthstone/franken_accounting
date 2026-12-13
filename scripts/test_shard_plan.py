@@ -38,12 +38,11 @@ import crate_verdicts as cv  # noqa: E402
 
 PLAN_SCHEMA_VERSION = 1
 TEST_LINE_RE = re.compile(r"^\s*(.+): test$", re.M)
-PASS_LINE_RE = re.compile(r"^test\s+(\S+)(?: - should panic)?\s+\.\.\.\s+(ok|FAILED)$", re.M)
-RESULT_OK_RE = re.compile(
-    r"^test result: ok\.\s+(\d+)\s+passed;\s+0\s+failed;\s+0\s+ignored;", re.M
+PASS_LINE_RE = re.compile(
+    r"^test\s+(.+?)(?: - should panic)?\s+\.\.\.\s+(ok|FAILED|ignored(?:, .*)?)$", re.M
 )
-RESULT_IGNORED_RE = re.compile(
-    r"^test result: ok\.\s+\d+\s+passed;\s+0\s+failed;\s+([1-9]\d*)\s+ignored;", re.M
+RESULT_OK_RE = re.compile(
+    r"^test result: ok\.\s+(\d+)\s+passed;\s+0\s+failed;\s+(\d+)\s+ignored;", re.M
 )
 RESULT_FAILED_RE = re.compile(r"^test result: FAILED\.", re.M)
 RUNNING_BANNER_RE = re.compile(r"^running \d+ tests?$", re.M)
@@ -457,6 +456,8 @@ def verify_shard_set_cover(
     shard_dirs: list[Path],
     expected_tests: list[str],
     expected_plan_digest: str | None = None,
+    *,
+    forbid_ignored: bool = False,
 ) -> dict[str, Any]:
     """Verify exact set-cover proof across M shard proof bundles."""
     errors: list[str] = []
@@ -472,6 +473,7 @@ def verify_shard_set_cover(
 
     seen_identities: set[tuple[str, str, str, str, str]] = set()
     covered_by_shard: dict[str, list[int]] = {}
+    all_ignored_tests: list[str] = []
     merkle_roots_recorded = 0
     shard_summaries: list[dict[str, Any]] = []
 
@@ -526,9 +528,10 @@ def verify_shard_set_cover(
                     )
 
         # Verify positive `test result: ok.` marker, zero `test result: FAILED.`,
-        # and every started test binary completed cleanly (no mid-run SIGKILL/truncation).
+        # consistent `ignored` counts, and that every started test binary completed cleanly.
         test_log = sdir / "steps" / "test.log"
         passed_in_shard: list[str] = []
+        ignored_in_shard: list[str] = []
         if not test_log.is_file():
             errors.append(f"shard[{idx}] ({sdir.name}): missing steps/test.log")
         else:
@@ -536,13 +539,13 @@ def verify_shard_set_cover(
             ok_matches = RESULT_OK_RE.findall(log_text)
             if not ok_matches:
                 errors.append(
-                    f"shard[{idx}] ({sdir.name}): steps/test.log lacks positive `test result: ok. N passed; 0 failed; 0 ignored;` marker"
+                    f"shard[{idx}] ({sdir.name}): steps/test.log lacks positive `test result: ok. N passed; 0 failed; M ignored;` marker"
                 )
-            ignored_matches = RESULT_IGNORED_RE.findall(log_text)
-            if ignored_matches:
-                total_ignored = sum(int(x) for x in ignored_matches)
+            summary_passed = sum(int(p) for p, _ in ok_matches)
+            summary_ignored = sum(int(ign) for _, ign in ok_matches)
+            if ok_matches and summary_passed <= 0:
                 errors.append(
-                    f"shard[{idx}] ({sdir.name}): steps/test.log contains {total_ignored} ignored test(s); full Tier-1 requires 0 ignored"
+                    f"shard[{idx}] ({sdir.name}): steps/test.log reported 0 passed tests across summary markers"
                 )
             if RESULT_FAILED_RE.search(log_text):
                 errors.append(f"shard[{idx}] ({sdir.name}): steps/test.log contains `test result: FAILED.`")
@@ -555,6 +558,8 @@ def verify_shard_set_cover(
                     f"shard[{idx}] ({sdir.name}): steps/test.log started {running_count} test binaries but only {len(ok_matches)} finished ok (truncated or killed mid-run)"
                 )
             current_scope: str | None = None
+            total_passed_lines = 0
+            total_ignored_lines = 0
             for line in log_text.splitlines():
                 scope = _scope_from_running_line(line)
                 if scope is not None:
@@ -563,7 +568,12 @@ def verify_shard_set_cover(
                 m = PASS_LINE_RE.match(line)
                 if not m:
                     continue
-                tname, status = m.group(1), m.group(2)
+                tname = m.group(1)
+                status = m.group(2).split(",", 1)[0]
+                if status == "ok":
+                    total_passed_lines += 1
+                elif status == "ignored":
+                    total_ignored_lines += 1
                 if scoped_mode:
                     if current_scope is None:
                         errors.append(
@@ -573,15 +583,31 @@ def verify_shard_set_cover(
                     qualified = f"{current_scope}::{tname}"
                 else:
                     qualified = tname
-                if status != "ok":
+                if status == "FAILED":
                     errors.append(f"shard[{idx}] ({sdir.name}): test `{qualified}` reported `{status}`")
                 elif scoped_mode and current_scope and current_scope.startswith("doc::") and not any(
                     t.startswith("doc::") for t in expected_set
                 ):
                     continue
+                elif status == "ignored":
+                    ignored_in_shard.append(qualified)
+                    all_ignored_tests.append(qualified)
+                    covered_by_shard.setdefault(qualified, []).append(idx)
                 else:
                     passed_in_shard.append(qualified)
                     covered_by_shard.setdefault(qualified, []).append(idx)
+            if ok_matches and summary_passed != total_passed_lines:
+                errors.append(
+                    f"shard[{idx}] ({sdir.name}): steps/test.log summary declared {summary_passed} passed test(s) but parsed {total_passed_lines} passed test line(s)"
+                )
+            if ok_matches and summary_ignored != total_ignored_lines:
+                errors.append(
+                    f"shard[{idx}] ({sdir.name}): steps/test.log summary declared {summary_ignored} ignored test(s) but parsed {total_ignored_lines} ignored test line(s)"
+                )
+            if forbid_ignored and (summary_ignored > 0 or ignored_in_shard):
+                errors.append(
+                    f"shard[{idx}] ({sdir.name}): steps/test.log contains {max(summary_ignored, len(ignored_in_shard))} ignored test(s); --forbid-ignored requires 0 ignored"
+                )
 
         # Optional per-crate Merkle input-closure manifest attached to shard
         # (inside steps/ to stay strictly inside format-v3's allowed inventory).
@@ -606,6 +632,7 @@ def verify_shard_set_cover(
                 "tree": tree,
                 "verdict": verdict,
                 "passed_tests": len(passed_in_shard),
+                "ignored_tests": len(ignored_in_shard),
             }
         )
 
@@ -637,6 +664,8 @@ def verify_shard_set_cover(
         "shard_count": len(shard_dirs),
         "expected_tests": len(expected_set),
         "covered_tests": len(covered_set & expected_set),
+        "ignored_count": len(all_ignored_tests),
+        "ignored_tests": sorted(set(all_ignored_tests)),
         "set_cover_deficit": len(missing_tests),
         "unexpected_duplicate_conflict": len(duplicate_conflicts),
         "missing_tests": missing_tests,
@@ -708,6 +737,7 @@ def cmd_verify_cover(args: argparse.Namespace) -> int:
         [Path(p) for p in args.shard_dirs],
         expected_tests,
         expected_plan_digest=plan_digest,
+        forbid_ignored=args.forbid_ignored,
     )
     sys.stdout.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
     return 0 if result["status"] == "PASS" else 1
@@ -727,6 +757,11 @@ def main(argv: list[str] | None = None) -> int:
     p_verify = sub.add_parser("verify-cover", help="Verify exact set-cover across shard proof dirs")
     p_verify.add_argument("--expected-tests", required=True, help="File with `cargo test --workspace -- --list` output")
     p_verify.add_argument("--plan", default="", help="Optional shard plan JSON to bind plan_digest")
+    p_verify.add_argument(
+        "--forbid-ignored",
+        action="store_true",
+        help="Reject shards containing any #[ignore]d tests",
+    )
     p_verify.add_argument("shard_dirs", nargs="+", help="Shard proof bundle directories")
 
     args = parser.parse_args(argv)

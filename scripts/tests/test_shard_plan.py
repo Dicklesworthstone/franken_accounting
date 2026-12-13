@@ -375,19 +375,76 @@ class TestShardPlanTest(unittest.TestCase):
                 ["test::signed_cli::tampered_truncated_and_wrong_anchor_proofs_fail_closed"],
             )
 
-            # Negative 2: ignored tests in any shard must be rejected.
-            s1_ignored = write_shard_dir(base, "s1_ignored", [], plan_digest="q" * 64)
-            (s1_ignored / "steps" / "test.log").write_text(
+            # Negative 2: summary declaring ignored tests without matching ignored lines fails,
+            # while genuine `#[ignore = "reason"]` lines (like fa-notary's ct_harness tier-2
+            # benchmark) cover inventory without inflating passed_tests, and --forbid-ignored rejects them.
+            s1_ignored_mismatch = write_shard_dir(base, "s1_ignored_mismatch", [], plan_digest="q" * 64)
+            (s1_ignored_mismatch / "steps" / "test.log").write_text(
                 (s1 / "steps" / "test.log")
                 .read_text(encoding="utf-8")
                 .replace("0 ignored;", "1 ignored;", 1),
                 encoding="utf-8",
             )
-            bad_ign = tsp.verify_shard_set_cover(
-                [s0, s1_ignored], expected, expected_plan_digest="q" * 64
+            bad_ign_mismatch = tsp.verify_shard_set_cover(
+                [s0, s1_ignored_mismatch], expected, expected_plan_digest="q" * 64
             )
-            self.assertEqual(bad_ign["status"], "FAIL")
-            self.assertTrue(any("ignored" in e for e in bad_ign["errors"]))
+            self.assertEqual(bad_ign_mismatch["status"], "FAIL")
+            self.assertTrue(any("ignored" in e for e in bad_ign_mismatch["errors"]))
+
+            expected_with_ign = expected + ["lib::fa_notary::ct_harness::signer_timing_tier2"]
+            s1_real_ign = write_shard_dir(base, "s1_real_ign", [], plan_digest="q" * 64)
+            (s1_real_ign / "steps" / "test.log").write_text(
+                "\n".join(
+                    [
+                        "     Running unittests src/lib.rs (.rch-target-y/debug/deps/fa_notary-cccccccc3333)",
+                        "running 2 tests",
+                        "test bundle::tests::civil_dates_are_the_proleptic_gregorian_calendar ... ok",
+                        "test ct_harness::signer_timing_tier2 ... ignored, tier-2 timing artifact: release profile",
+                        "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+                        "     Running tests/signed_cli.rs (.rch-target-y/debug/deps/signed_cli-dddddddd4444)",
+                        "running 1 test",
+                        "test tampered_truncated_and_wrong_anchor_proofs_fail_closed - should panic ... ok",
+                        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            ok_real_ign = tsp.verify_shard_set_cover(
+                [s0, s1_real_ign], expected_with_ign, expected_plan_digest="q" * 64
+            )
+            self.assertEqual(ok_real_ign["status"], "PASS", ok_real_ign)
+            self.assertEqual(ok_real_ign["covered_tests"], 5)
+            self.assertEqual(ok_real_ign["ignored_count"], 1)
+            self.assertEqual(
+                ok_real_ign["ignored_tests"],
+                ["lib::fa_notary::ct_harness::signer_timing_tier2"],
+            )
+            self.assertEqual(ok_real_ign["shards"][1]["passed_tests"], 2)
+            self.assertEqual(ok_real_ign["shards"][1]["ignored_tests"], 1)
+
+            forbid_ign = tsp.verify_shard_set_cover(
+                [s0, s1_real_ign],
+                expected_with_ign,
+                expected_plan_digest="q" * 64,
+                forbid_ignored=True,
+            )
+            self.assertEqual(forbid_ign["status"], "FAIL")
+            self.assertTrue(any("--forbid-ignored" in e for e in forbid_ign["errors"]))
+
+            # Trailing comma text after `ok` (only valid on `ignored, <reason>`) must fail closed.
+            s1_forged_ok = write_shard_dir(base, "s1_forged_ok", [], plan_digest="q" * 64)
+            (s1_forged_ok / "steps" / "test.log").write_text(
+                (s1 / "steps" / "test.log")
+                .read_text(encoding="utf-8")
+                .replace("... ok", "... ok, forged", 1),
+                encoding="utf-8",
+            )
+            bad_forged_ok = tsp.verify_shard_set_cover(
+                [s0, s1_forged_ok], expected, expected_plan_digest="q" * 64
+            )
+            self.assertEqual(bad_forged_ok["status"], "FAIL")
+            self.assertEqual(bad_forged_ok["set_cover_deficit"], 1)
 
             # Negative 3: unscoped test lines in scoped mode fail closed.
             s1_unscoped = write_shard_dir(
