@@ -90,6 +90,10 @@ name = "regulatory"
 path = "tests/regulatory.rs"
 
 [[test]]
+name = "scenario_report"
+path = "tests/scenario_report.rs"
+
+[[test]]
 name = "scope_payload_index"
 path = "tests/scope_payload_index.rs"
 
