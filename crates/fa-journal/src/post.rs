@@ -47,14 +47,12 @@
 use std::collections::btree_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet};
 
-use fa_model::Id128;
 use fa_model::SealKey;
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
     ApprovalRef, Disposition, Entry, EntryClass, EntryOrigin, EntryPayload, EntryRef, Pending,
     SupersessionKind, entry_vid, migration_entry_vid, period_vid,
 };
-use fa_money::Side;
 use fa_registry::evidence_policy::EvidencePolicy;
 use fa_registry::{Admissibility, Decision};
 use fa_time::resolve_period;
@@ -70,7 +68,7 @@ use crate::migration;
 use crate::policy;
 use crate::refusal::{KernelError, Outcome, Refusal, Why, code, exit};
 use crate::rows::{
-    applied_witness, edge_id, leg_vid, mantissa_scalar, prop, replacement_vid, resolution_vid,
+    applied_witness, edge_id, leg_vid, mantissa_scalar, replacement_vid, resolution_vid,
     reversal_vid, state_from_scalar,
 };
 use crate::schedule;
@@ -101,12 +99,12 @@ pub use lineage::{explain_entry_lineage, post_replacement_pair, superseded_by};
 use accounts::shown;
 use authorize::{
     checked_entry_staged_counted, entry_is_reversed, footprint_refusal, identity_conflict,
-    no_resolution_target, no_reversal_target, no_settle_target, not_implemented,
+    no_resolution_target, no_reversal_target, no_settle_target, not_implemented, reaches,
     validate_post_coordinate,
 };
 use lineage::{
-    delta_shape, reclassification_admissible, reclassification_shape, reversal_fx_origin,
-    reversal_shape, revision_admissible,
+    delta_shape, reclassification_admissible, reclassification_shape, replacement_shape,
+    reversal_fx_origin, reversal_shape, revision_admissible,
 };
 
 /// The capability a post is authorized under: Steward's typed object

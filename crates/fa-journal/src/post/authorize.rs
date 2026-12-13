@@ -212,7 +212,7 @@ pub(super) fn no_settle_target(i: usize, vid: VId) -> Refusal {
 /// metadata alone ([`policy::entry_in_scope_by_metadata`]), so an entry
 /// outside the scope is never loaded or decoded. `false` for an absent
 /// vertex or a non-entry too: one answer for all three.
-fn reaches<V: asupersync::fs::Vfs + Clone>(
+pub(super) fn reaches<V: asupersync::fs::Vfs + Clone>(
     txn: &fgdb::WriteTxn,
     db: &Database<V>,
     book: &BookContext,

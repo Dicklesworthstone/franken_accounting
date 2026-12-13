@@ -8,9 +8,9 @@ use fa_model::symbols::{label, property, relation};
 use fa_model::{EntryClass, EntryPayload, EntryRef, Id128, SupersessionKind};
 use fa_money::Side;
 use fa_time::resolve_period;
-use fgdb::{Database, WriteTxn, WriteTxnError};
+use fgdb::{Database, VertexRow, WriteTxn, WriteTxnError};
 use fgdb_types::context::PurposeContexts;
-use fgdb_types::{CommitSeq, VId};
+use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
 use super::accounts::shown;
 use super::authorize::{
@@ -728,7 +728,7 @@ pub(super) fn revision_admissible<V: asupersync::fs::Vfs + Clone>(
     Ok(Ok(()))
 }
 
-fn replacement_shape() -> Refusal {
+pub(super) fn replacement_shape() -> Refusal {
     Refusal::new(
         code::REVERSAL_SHAPE,
         exit::REFUSAL,
