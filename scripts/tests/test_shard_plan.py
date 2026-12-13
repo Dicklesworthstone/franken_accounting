@@ -281,6 +281,154 @@ class TestShardPlanTest(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("FA_TEST_SHARD_PLAN", proc.stderr + proc.stdout)
 
+    def test_scoped_target_disambiguation_ignored_rejection_and_autotest_discovery(self) -> None:
+        # Real workspace targets (e.g., fa-verify tests/cli.rs vs tests/signed_cli.rs,
+        # and fa-verify vs fa-notary lib tests) share identical bare test names.
+        list_output = "\n".join(
+            [
+                "     Running unittests src/lib.rs (target/debug/deps/fa_verify-0123456789abcdef)",
+                "bundle::tests::civil_dates_are_the_proleptic_gregorian_calendar: test",
+                "     Running unittests src/lib.rs (target/debug/deps/fa_notary-fedcba9876543210)",
+                "bundle::tests::civil_dates_are_the_proleptic_gregorian_calendar: test",
+                "     Running tests/cli.rs (target/debug/deps/cli-1111222233334444)",
+                "tampered_truncated_and_wrong_anchor_proofs_fail_closed: test",
+                "     Running tests/signed_cli.rs (target/debug/deps/signed_cli-5555666677778888)",
+                "tampered_truncated_and_wrong_anchor_proofs_fail_closed: test",
+            ]
+        )
+        expected = tsp.parse_cargo_list_inventory(list_output)
+        self.assertEqual(
+            expected,
+            [
+                "lib::fa_notary::bundle::tests::civil_dates_are_the_proleptic_gregorian_calendar",
+                "lib::fa_verify::bundle::tests::civil_dates_are_the_proleptic_gregorian_calendar",
+                "test::cli::tampered_truncated_and_wrong_anchor_proofs_fail_closed",
+                "test::signed_cli::tampered_truncated_and_wrong_anchor_proofs_fail_closed",
+            ],
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            s0 = write_shard_dir(base, "s0", [], plan_digest="q" * 64)
+            (s0 / "steps" / "test.log").write_text(
+                "\n".join(
+                    [
+                        "     Running unittests src/lib.rs (.rch-target-x/debug/deps/fa_verify-aaaaaaaa1111)",
+                        "running 1 test",
+                        "test bundle::tests::civil_dates_are_the_proleptic_gregorian_calendar ... ok",
+                        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+                        "     Running tests/cli.rs (.rch-target-x/debug/deps/cli-bbbbbbbb2222)",
+                        "running 1 test",
+                        "test tampered_truncated_and_wrong_anchor_proofs_fail_closed ... ok",
+                        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            s1 = write_shard_dir(base, "s1", [], plan_digest="q" * 64)
+            (s1 / "steps" / "test.log").write_text(
+                "\n".join(
+                    [
+                        "     Running unittests src/lib.rs (.rch-target-y/debug/deps/fa_notary-cccccccc3333)",
+                        "running 1 test",
+                        "test bundle::tests::civil_dates_are_the_proleptic_gregorian_calendar ... ok",
+                        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+                        "     Running tests/signed_cli.rs (.rch-target-y/debug/deps/signed_cli-dddddddd4444)",
+                        "running 1 test",
+                        "test tampered_truncated_and_wrong_anchor_proofs_fail_closed ... ok",
+                        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Positive: distinct targets sharing bare names pass with 0 deficit and 0 duplicates.
+            ok = tsp.verify_shard_set_cover([s0, s1], expected, expected_plan_digest="q" * 64)
+            self.assertEqual(ok["status"], "PASS", ok)
+            self.assertEqual(ok["covered_tests"], 4)
+            self.assertEqual(ok["set_cover_deficit"], 0)
+            self.assertEqual(ok["unexpected_duplicate_conflict"], 0)
+
+            # Negative 1: omitting signed_cli MUST NOT be masked by cli's same bare test name.
+            s1_omitted = write_shard_dir(base, "s1_omitted", [], plan_digest="q" * 64)
+            (s1_omitted / "steps" / "test.log").write_text(
+                "\n".join(
+                    [
+                        "     Running unittests src/lib.rs (.rch-target-y/debug/deps/fa_notary-cccccccc3333)",
+                        "running 1 test",
+                        "test bundle::tests::civil_dates_are_the_proleptic_gregorian_calendar ... ok",
+                        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            bad_omit = tsp.verify_shard_set_cover(
+                [s0, s1_omitted], expected, expected_plan_digest="q" * 64
+            )
+            self.assertEqual(bad_omit["status"], "FAIL")
+            self.assertEqual(bad_omit["set_cover_deficit"], 1)
+            self.assertEqual(
+                bad_omit["missing_tests"],
+                ["test::signed_cli::tampered_truncated_and_wrong_anchor_proofs_fail_closed"],
+            )
+
+            # Negative 2: ignored tests in any shard must be rejected.
+            s1_ignored = write_shard_dir(base, "s1_ignored", [], plan_digest="q" * 64)
+            (s1_ignored / "steps" / "test.log").write_text(
+                (s1 / "steps" / "test.log")
+                .read_text(encoding="utf-8")
+                .replace("0 ignored;", "1 ignored;", 1),
+                encoding="utf-8",
+            )
+            bad_ign = tsp.verify_shard_set_cover(
+                [s0, s1_ignored], expected, expected_plan_digest="q" * 64
+            )
+            self.assertEqual(bad_ign["status"], "FAIL")
+            self.assertTrue(any("ignored" in e for e in bad_ign["errors"]))
+
+            # Negative 3: unscoped test lines in scoped mode fail closed.
+            s1_unscoped = write_shard_dir(
+                base,
+                "s1_unscoped",
+                ["tampered_truncated_and_wrong_anchor_proofs_fail_closed"],
+                plan_digest="q" * 64,
+            )
+            bad_unscoped = tsp.verify_shard_set_cover(
+                [s0, s1_unscoped], expected, expected_plan_digest="q" * 64
+            )
+            self.assertEqual(bad_unscoped["status"], "FAIL")
+            self.assertTrue(any("without a preceding Cargo" in e for e in bad_unscoped["errors"]))
+
+            # Manifest discovery: tests/*/main.rs, test=false exclusions, and qualified #[foo::test].
+            repo = base / "mini_ws"
+            crate = repo / "crates" / "demo"
+            (crate / "src").mkdir(parents=True)
+            (crate / "tests" / "nested_suite").mkdir(parents=True)
+            (repo / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/demo"]\n', encoding="utf-8"
+            )
+            (crate / "Cargo.toml").write_text(
+                '[package]\nname = "demo"\nversion = "0.1.0"\n\n'
+                '[[test]]\nname = "disabled_suite"\ntest = false\n',
+                encoding="utf-8",
+            )
+            (crate / "src" / "lib.rs").write_text(
+                "#[asupersync::test]\nfn async_unit() {}\n", encoding="utf-8"
+            )
+            (crate / "tests" / "disabled_suite.rs").write_text(
+                "#[test]\nfn skipped() {}\n", encoding="utf-8"
+            )
+            (crate / "tests" / "nested_suite" / "main.rs").write_text(
+                "#[test]\nfn nested_case() {}\n", encoding="utf-8"
+            )
+            discovered = tsp.parse_manifest_test_targets(repo)
+            ids = [t.target_id for t in discovered]
+            self.assertEqual(ids, ["demo::lib::demo", "demo::test::nested_suite"])
+            self.assertEqual(discovered[0].test_count, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

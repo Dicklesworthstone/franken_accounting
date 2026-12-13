@@ -39,11 +39,22 @@ import crate_verdicts as cv  # noqa: E402
 PLAN_SCHEMA_VERSION = 1
 TEST_LINE_RE = re.compile(r"^\s*(.+): test$", re.M)
 PASS_LINE_RE = re.compile(r"^test\s+(\S+)(?: - should panic)?\s+\.\.\.\s+(ok|FAILED)$", re.M)
-RESULT_OK_RE = re.compile(r"^test result: ok\.\s+(\d+)\s+passed;\s+0\s+failed;", re.M)
+RESULT_OK_RE = re.compile(
+    r"^test result: ok\.\s+(\d+)\s+passed;\s+0\s+failed;\s+0\s+ignored;", re.M
+)
+RESULT_IGNORED_RE = re.compile(
+    r"^test result: ok\.\s+\d+\s+passed;\s+0\s+failed;\s+([1-9]\d*)\s+ignored;", re.M
+)
 RESULT_FAILED_RE = re.compile(r"^test result: FAILED\.", re.M)
 RUNNING_BANNER_RE = re.compile(r"^running \d+ tests?$", re.M)
-RUNNING_TARGET_RE = re.compile(r"^\s*Running\s+(?:unittests\s+src/(\S+)|tests/(\S+)\.rs)\s+\(([^)]+)\)", re.M)
+RUNNING_TARGET_RE = re.compile(
+    r"^\s*Running\s+(?:unittests\s+(\S+)|tests/(\S+)\.rs)\s+\(([^)]+)\)", re.M
+)
+DOCTEST_BANNER_RE = re.compile(r"^\s*Doc-tests\s+(\S+)\s*$", re.M)
 FINISHED_IN_RE = re.compile(r"finished in ([0-9]+(?:\.[0-9]+)?)s")
+TEST_ATTR_RE = re.compile(r"#\[(?:[\w:]+::)?test(?:\([^\)]*\))?\]")
+BIN_HASH_SUFFIX_RE = re.compile(r"-[0-9a-f]{8,}$")
+SCOPED_PREFIXES = ("lib::", "bin::", "test::", "doc::")
 
 
 @dataclass(frozen=True)
@@ -74,9 +85,53 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _scope_from_running_line(line: str) -> str | None:
+    """Derive a canonical target scope (`lib::...`, `bin::...`, `test::...`, `doc::...`)
+    from Cargo's `Running ...` or `Doc-tests ...` banner line."""
+    rm = RUNNING_TARGET_RE.match(line)
+    if rm:
+        unit_src, test_stem, bin_path = rm.groups()
+        if test_stem:
+            norm = test_stem[:-5] if test_stem.endswith("/main") else test_stem
+            return f"test::{norm}"
+        bin_name = Path(bin_path).name
+        if bin_name.endswith(".exe"):
+            bin_name = bin_name[:-4]
+        bin_stem = BIN_HASH_SUFFIX_RE.sub("", bin_name)
+        if unit_src and unit_src.endswith("lib.rs"):
+            return f"lib::{bin_stem}"
+        return f"bin::{bin_stem}"
+    dm = DOCTEST_BANNER_RE.match(line)
+    if dm:
+        return f"doc::{dm.group(1)}"
+    return None
+
+
 def parse_cargo_list_inventory(text: str) -> list[str]:
-    """Extract sorted unique test names from `cargo test -- --list` output."""
-    return sorted(set(TEST_LINE_RE.findall(text)))
+    """Extract sorted unique test identities from `cargo test -- --list` output.
+
+    When Cargo's `Running ...` target banners are present, each test is qualified
+    by its target scope (`lib::<crate>::<test>`, `test::<target>::<test>`, etc.)
+    so distinct targets sharing a bare function name never silently collapse or
+    trigger false duplicate conflicts across shards. Flat lists without banners
+    retain bare test names for backward compatibility.
+    """
+    has_scopes = any(_scope_from_running_line(line) is not None for line in text.splitlines())
+    if not has_scopes:
+        return sorted(set(TEST_LINE_RE.findall(text)))
+
+    items: set[str] = set()
+    current_scope: str | None = None
+    for line in text.splitlines():
+        scope = _scope_from_running_line(line)
+        if scope is not None:
+            current_scope = scope
+            continue
+        tm = TEST_LINE_RE.match(line)
+        if tm:
+            tname = tm.group(1).strip()
+            items.add(f"{current_scope}::{tname}" if current_scope else tname)
+    return sorted(items)
 
 
 def parse_manifest_test_targets(repo: Path) -> list[TestTarget]:
@@ -97,14 +152,15 @@ def parse_manifest_test_targets(repo: Path) -> list[TestTarget]:
             continue
 
         # Library target
-        lib_path = crate_dir / manifest.get("lib", {}).get("path", "src/lib.rs")
-        if lib_path.is_file():
+        lib_tbl = manifest.get("lib", {})
+        lib_path = crate_dir / lib_tbl.get("path", "src/lib.rs")
+        if lib_tbl.get("test", True) is not False and lib_path.is_file():
             est = estimate_static_duration(lib_path.parent)
             targets.append(
                 TestTarget(
                     package=pkg_name,
                     target_kind="lib",
-                    target_name=pkg_name.replace("-", "_"),
+                    target_name=lib_tbl.get("name", pkg_name.replace("-", "_")),
                     test_count=count_test_attrs(lib_path.parent),
                     estimated_sec=est,
                 )
@@ -115,6 +171,8 @@ def parse_manifest_test_targets(repo: Path) -> list[TestTarget]:
         if not bins and (crate_dir / "src" / "main.rs").is_file():
             bins = [{"name": pkg_name, "path": "src/main.rs"}]
         for b in sorted(bins, key=lambda x: x.get("name", "")):
+            if b.get("test", True) is False:
+                continue
             bname = b.get("name")
             bpath = crate_dir / b.get("path", "src/main.rs")
             if bname and bpath.is_file():
@@ -130,39 +188,43 @@ def parse_manifest_test_targets(repo: Path) -> list[TestTarget]:
                         )
                     )
 
-        # Integration tests
+        # Integration tests: honor explicit [[test]] rows (including test=false overrides)
+        # and, when autotests is enabled, Cargo's tests/*.rs and tests/*/main.rs discovery.
         autotests = pkg.get("autotests", True)
-        if autotests is False:
-            test_rows = manifest.get("test", [])
-            for row in sorted(test_rows, key=lambda x: x.get("name", "")):
-                tname = row.get("name")
-                tpath = crate_dir / row.get("path", f"tests/{tname}.rs")
-                if tname and tpath.is_file():
-                    tcount = max(1, count_test_attrs_in_file(tpath))
-                    targets.append(
-                        TestTarget(
-                            package=pkg_name,
-                            target_kind="test",
-                            target_name=tname,
-                            test_count=tcount,
-                            estimated_sec=max(1.0, round(tcount * 0.5, 3)),
-                        )
-                    )
-        else:
+        discovered_tests: dict[str, Path] = {}
+        disabled_tests: set[str] = set()
+        if autotests is not False:
             tests_dir = crate_dir / "tests"
             if tests_dir.is_dir():
                 for rs_file in sorted(tests_dir.glob("*.rs")):
-                    tname = rs_file.stem
-                    tcount = max(1, count_test_attrs_in_file(rs_file))
-                    targets.append(
-                        TestTarget(
-                            package=pkg_name,
-                            target_kind="test",
-                            target_name=tname,
-                            test_count=tcount,
-                            estimated_sec=max(1.0, round(tcount * 0.5, 3)),
-                        )
-                    )
+                    discovered_tests[rs_file.stem] = rs_file
+                for main_rs in sorted(tests_dir.glob("*/main.rs")):
+                    discovered_tests.setdefault(main_rs.parent.name, main_rs)
+        for row in manifest.get("test", []):
+            tname = row.get("name")
+            if not tname:
+                continue
+            if row.get("test", True) is False or row.get("harness", True) is False:
+                disabled_tests.add(tname)
+                discovered_tests.pop(tname, None)
+                continue
+            tpath = crate_dir / row.get("path", f"tests/{tname}.rs")
+            if tpath.is_file():
+                discovered_tests[tname] = tpath
+        for tname in sorted(discovered_tests):
+            if tname in disabled_tests:
+                continue
+            tpath = discovered_tests[tname]
+            tcount = max(1, count_test_attrs_in_file(tpath))
+            targets.append(
+                TestTarget(
+                    package=pkg_name,
+                    target_kind="test",
+                    target_name=tname,
+                    test_count=tcount,
+                    estimated_sec=max(1.0, round(tcount * 0.5, 3)),
+                )
+            )
 
     return sorted(targets, key=lambda t: (t.package, t.target_kind, t.target_name))
 
@@ -182,7 +244,7 @@ def count_test_attrs_in_file(path: Path, visited: set[Path] | None = None) -> in
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return 0
-    total = len(re.findall(r"#\[(?:core::prelude::v1::)?test\b", text))
+    total = len(TEST_ATTR_RE.findall(text))
     parent = path.parent
     stem_dir = parent / path.stem
     pending_path: str | None = None
@@ -244,9 +306,14 @@ def load_empirical_timings(path: Path) -> dict[str, float]:
                     unit_src, test_stem, bin_path = rm.groups()
                     pkg = Path(bin_path).parent.parent.parent.name if "/" in bin_path else "unknown"
                     if test_stem:
-                        current_target = f"{pkg}::test::{test_stem}"
+                        norm = test_stem[:-5] if test_stem.endswith("/main") else test_stem
+                        current_target = f"{pkg}::test::{norm}"
                     elif unit_src:
-                        current_target = f"{pkg}::lib::{pkg.replace('-', '_')}"
+                        if unit_src.endswith("lib.rs"):
+                            current_target = f"{pkg}::lib::{pkg.replace('-', '_')}"
+                        else:
+                            bname = BIN_HASH_SUFFIX_RE.sub("", Path(bin_path).name)
+                            current_target = f"{pkg}::bin::{bname}"
                     continue
                 fm = FINISHED_IN_RE.search(line)
                 if fm and current_target:
@@ -399,6 +466,7 @@ def verify_shard_set_cover(
     expected_set = set(expected_tests)
     if not expected_set:
         errors.append("expected test inventory is empty")
+    scoped_mode = any(t.startswith(SCOPED_PREFIXES) for t in expected_set)
 
     seen_identities: set[tuple[str, str, str, str, str]] = set()
     covered_by_shard: dict[str, list[int]] = {}
@@ -465,7 +533,15 @@ def verify_shard_set_cover(
             log_text = test_log.read_text(encoding="utf-8", errors="replace")
             ok_matches = RESULT_OK_RE.findall(log_text)
             if not ok_matches:
-                errors.append(f"shard[{idx}] ({sdir.name}): steps/test.log lacks positive `test result: ok. N passed; 0 failed;` marker")
+                errors.append(
+                    f"shard[{idx}] ({sdir.name}): steps/test.log lacks positive `test result: ok. N passed; 0 failed; 0 ignored;` marker"
+                )
+            ignored_matches = RESULT_IGNORED_RE.findall(log_text)
+            if ignored_matches:
+                total_ignored = sum(int(x) for x in ignored_matches)
+                errors.append(
+                    f"shard[{idx}] ({sdir.name}): steps/test.log contains {total_ignored} ignored test(s); full Tier-1 requires 0 ignored"
+                )
             if RESULT_FAILED_RE.search(log_text):
                 errors.append(f"shard[{idx}] ({sdir.name}): steps/test.log contains `test result: FAILED.`")
             running_count = max(
@@ -476,13 +552,34 @@ def verify_shard_set_cover(
                 errors.append(
                     f"shard[{idx}] ({sdir.name}): steps/test.log started {running_count} test binaries but only {len(ok_matches)} finished ok (truncated or killed mid-run)"
                 )
-            for m in PASS_LINE_RE.finditer(log_text):
+            current_scope: str | None = None
+            for line in log_text.splitlines():
+                scope = _scope_from_running_line(line)
+                if scope is not None:
+                    current_scope = scope
+                    continue
+                m = PASS_LINE_RE.match(line)
+                if not m:
+                    continue
                 tname, status = m.group(1), m.group(2)
-                if status != "ok":
-                    errors.append(f"shard[{idx}] ({sdir.name}): test `{tname}` reported `{status}`")
+                if scoped_mode:
+                    if current_scope is None:
+                        errors.append(
+                            f"shard[{idx}] ({sdir.name}): test `{tname}` appeared without a preceding Cargo `Running ...` target header"
+                        )
+                        continue
+                    qualified = f"{current_scope}::{tname}"
                 else:
-                    passed_in_shard.append(tname)
-                    covered_by_shard.setdefault(tname, []).append(idx)
+                    qualified = tname
+                if status != "ok":
+                    errors.append(f"shard[{idx}] ({sdir.name}): test `{qualified}` reported `{status}`")
+                elif scoped_mode and current_scope and current_scope.startswith("doc::") and not any(
+                    t.startswith("doc::") for t in expected_set
+                ):
+                    continue
+                else:
+                    passed_in_shard.append(qualified)
+                    covered_by_shard.setdefault(qualified, []).append(idx)
 
         # Optional per-crate Merkle input-closure manifest attached to shard
         # (inside steps/ to stay strictly inside format-v3's allowed inventory).
@@ -524,7 +621,7 @@ def verify_shard_set_cover(
         errors.append(f"set_cover_deficit={len(missing_tests)} missing tests (first: {missing_tests[:5]})")
     if duplicate_conflicts:
         errors.append(
-            f"unexpected_duplicate_conflict={len(duplicate_conflicts)} tests executed in multiple shards (first: {duplicate_conflicts[:5]})"
+            f"unexpected_duplicate_conflict={len(duplicate_conflicts)} tests executed more than once across/within shards (first: {duplicate_conflicts[:5]})"
         )
     if unexpected_tests:
         errors.append(
