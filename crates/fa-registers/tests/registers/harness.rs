@@ -8,7 +8,9 @@ pub(crate) use fa_journal::evidence::{Document, add_document};
 pub(crate) use fa_journal::fx::FxRateTerms;
 pub(crate) use fa_journal::rows::edge_id;
 pub(crate) use fa_journal::*;
-pub(crate) use fa_model::obligation::{InlineObligationTerms, ObligationInstallment, ObligationStatus};
+pub(crate) use fa_model::obligation::{
+    InlineObligationTerms, ObligationInstallment, ObligationStatus,
+};
 pub(crate) use fa_model::symbols::{label, property, relation};
 pub(crate) use fa_model::{
     AccountType, ControlPayload, Disposition, EntryClass, EntryOrigin, EntryPayload, Erasable,
@@ -32,9 +34,7 @@ pub(crate) use fgdb_types::context::PurposeContexts;
 pub(crate) use fgdb_types::ids::DatabaseSecurityNamespaceId;
 pub(crate) use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
-
 pub(crate) const PRINCIPAL: VId = VId(7);
-
 
 pub(crate) struct Harness {
     pub(crate) runtime: Runtime,
@@ -163,7 +163,12 @@ impl Harness {
         self.commit(self.proposal(legs, key, EntryClass::ORIGINAL))
     }
 
-    pub(crate) fn proposal(&self, legs: Vec<LegPayload>, key: &[u8], class: EntryClass) -> EntryPayload {
+    pub(crate) fn proposal(
+        &self,
+        legs: Vec<LegPayload>,
+        key: &[u8],
+        class: EntryClass,
+    ) -> EntryPayload {
         EntryPayload {
             schema_minor: 0,
             book_id: self.book.book_id,
