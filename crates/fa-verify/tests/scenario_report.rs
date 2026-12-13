@@ -340,16 +340,38 @@ impl BundleParts {
     }
 }
 
-/// Remove the final row from a canonical `fa:scenario-diff:v1` output blob
-/// (layout: `bytes("fa:scenario-diff:v1") || u32(row_count) || rows...`),
-/// returning a well-framed diff output with one genuine row omitted.
+/// Remove the final row from a canonical `fa:scenario-diff:v1` output blob,
+/// preserving every header field and returning a well-framed diff output with
+/// one genuine row omitted.
 fn omit_last_output_row(output: &[u8]) -> Vec<u8> {
     let mut r = WireReader::new(output);
     let magic = r.bytes();
     assert_eq!(magic, b"fa:scenario-diff:v1");
+    let _name = r.bytes();
+    let _scenario = r.u128();
+    let _body_digest = r.fixed32();
+    let _intents_digest = r.fixed32();
+    let _intents_len = r.u64();
+    let _fork_at = r.u64();
+    if r.u8() == 1 {
+        let _from = r.u32();
+    }
+    let assumption_count = r.u32() as usize;
+    for _ in 0..assumption_count {
+        let _oid = r.fixed32();
+    }
+    let period_count = r.u32() as usize;
+    for _ in 0..period_count {
+        let _period = r.bytes();
+    }
+    let _activity = r.u8();
+    let _map_digest = r.fixed32();
+    let _head = r.u64();
+    let count_offset = r.at;
     let count = r.u32() as usize;
     assert!(count >= 2, "fixture must contain multiple diff rows");
-    let mut kept_rows_end = r.at;
+    let rows_start = r.at;
+    let mut kept_rows_end = rows_start;
     for index in 0..count {
         let _account = r.u128();
         let _code = r.bytes();
@@ -363,9 +385,9 @@ fn omit_last_output_row(output: &[u8]) -> Vec<u8> {
     }
     r.finish();
     let mut w = WireWriter::default();
-    w.bytes(magic).u32(u32::try_from(count - 1).unwrap());
-    let header_len = 4 + magic.len() + 4;
-    w.fixed(&output[header_len..kept_rows_end]);
+    w.fixed(&output[..count_offset])
+        .u32(u32::try_from(count - 1).unwrap())
+        .fixed(&output[rows_start..kept_rows_end]);
     w.0
 }
 
