@@ -1,0 +1,441 @@
+//! Account, unit-policy, dimension, subledger, and bank-reconciliation
+//! cutoff admission helpers for [`super::post`].
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fa_model::EntryClass;
+use fa_model::symbols::{label, property, relation};
+use fgdb::{Database, VertexRow, WriteBatch, WriteTxn};
+use fgdb_types::context::PurposeContexts;
+use fgdb_types::{CanonicalScalar, VId};
+
+use super::Capability;
+use crate::genesis::{BookContext, UnitPolicy};
+use crate::policy;
+use crate::refusal::{KernelError, Outcome, Refusal, Why, code, exit};
+use crate::rows::{AccountRow, edge_id, prop};
+
+/// An exact amount as the book renders it ("500.00 USD") for refusal text,
+/// so a fix that names an amount can be pasted back; the raw mantissa only
+/// when the unit is not registered.
+pub(super) fn shown(book: &BookContext, unit: fa_money::UnitId, mantissa: i128) -> String {
+    fa_money::Amount::new(unit, mantissa)
+        .try_render(&book.units)
+        .unwrap_or_else(|_| mantissa.to_string())
+}
+
+/// The open posting leaves below a summary account, nearest by name first,
+/// for a NOT_A_LEAF refusal's fix (plan §15.3 "errors that teach"). Read from
+/// `CHILD_OF` edges at the head: a suggestion only, since the post that uses
+/// one is admitted on its own. Nearest means most name words shared with the
+/// summary, then code order; at most [`LEAF_SUGGESTIONS`] are named.
+fn leaf_suggestions<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    summary: &AccountRow,
+    on: fa_time::DateDay,
+) -> Result<Vec<String>, KernelError> {
+    let words = |name: &str| -> BTreeSet<String> {
+        name.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let near = words(&summary.name);
+    let mut seen = BTreeSet::new();
+    let mut pending = vec![summary.vid];
+    let mut leaves: Vec<(usize, String)> = Vec::new();
+    while let Some(vid) = pending.pop() {
+        if !seen.insert(vid) {
+            continue;
+        }
+        let Some(row) = db.vertex(vid)? else {
+            continue;
+        };
+        if !row.labels.contains(&label::ACCOUNT) || row.retired_at.is_some() {
+            continue;
+        }
+        let account = AccountRow::decode(&row)?;
+        if !account.is_leaf {
+            pending.extend(db.in_neighbours(vid, relation::CHILD_OF)?);
+            continue;
+        }
+        if crate::chart::AccountEffectivity::decode_from_row(&row)?.is_effective_at(on) {
+            let shared = words(&account.name).intersection(&near).count();
+            leaves.push((shared, account.code));
+        }
+    }
+    leaves.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    Ok(leaves
+        .into_iter()
+        .take(LEAF_SUGGESTIONS)
+        .map(|(_, code)| code)
+        .collect())
+}
+
+/// How many leaves a NOT_A_LEAF refusal names.
+const LEAF_SUGGESTIONS: usize = 20;
+
+/// Whether an account's unit policy admits `unit` (plan §4.3).
+fn admits_unit(book: &BookContext, policy: UnitPolicy, unit: fa_money::UnitId) -> bool {
+    match policy {
+        UnitPolicy::Single(u) => u == unit,
+        UnitPolicy::AnyCurrency => book
+            .units
+            .get(unit)
+            .is_some_and(|u| matches!(u.kind, fa_money::UnitKind::Currency { .. })),
+        UnitPolicy::AnyUnit => true,
+    }
+}
+
+/// The open leaves whose unit policy admits `unit`, for a UNIT_POLICY
+/// refusal: the refused account's type first, then most name words shared
+/// with it, then code order; at most [`LEAF_SUGGESTIONS`]. Read from the
+/// chart at the head (a suggestion; the post that uses one is admitted on
+/// its own).
+fn unit_account_suggestions<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    refused: &AccountRow,
+    unit: fa_money::UnitId,
+    on: fa_time::DateDay,
+) -> Result<Vec<String>, KernelError> {
+    let words = |name: &str| -> BTreeSet<String> {
+        name.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    };
+    let near = words(&refused.name);
+    let mut found: Vec<(bool, usize, String)> = Vec::new();
+    for vid in db.in_neighbours(crate::rows::book_root(), relation::IN_BOOK)? {
+        let Some(row) = db.vertex(vid)? else {
+            continue;
+        };
+        if !row.labels.contains(&label::ACCOUNT) || row.retired_at.is_some() {
+            continue;
+        }
+        let account = AccountRow::decode(&row)?;
+        if !account.is_leaf
+            || !admits_unit(book, account.unit_policy, unit)
+            || !crate::chart::AccountEffectivity::decode_from_row(&row)?.is_effective_at(on)
+        {
+            continue;
+        }
+        let same_type = account.account_type == refused.account_type;
+        let shared = words(&account.name).intersection(&near).count();
+        found.push((same_type, shared, account.code));
+    }
+    found.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    Ok(found
+        .into_iter()
+        .take(LEAF_SUGGESTIONS)
+        .map(|(_, _, code)| code)
+        .collect())
+}
+
+/// A reconciled account's cutoff protects every later leg at or before that
+/// date. The account endpoint is a real native absence witness: publishing a
+/// new attestation's mandatory ATTESTS edge conflicts with a prepared posting.
+/// The immutable claim remains protected even after its live balance drifts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reconciliation_citations<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    effective_date: fa_time::DateDay,
+    legs: &[fa_model::LegPayload],
+    history: &mut Option<crate::bank::ReconciliationHistory>,
+) -> Outcome<Vec<crate::bank::BankDecisionRef>> {
+    let accounts = legs
+        .iter()
+        .map(|leg| ((leg.account_ref, leg.amount.unit), effective_date))
+        .collect();
+    reconciliation_citations_for_accounts(txn, db, ctx, book, capability, &accounts, history)
+}
+
+/// A migration activation can touch several dates. The earliest new effective
+/// day on each account and currency is sufficient to judge every cutoff once.
+pub(crate) fn reconciliation_citations_for_accounts<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    account_dates: &BTreeMap<(VId, fa_money::UnitId), fa_time::DateDay>,
+    history: &mut Option<crate::bank::ReconciliationHistory>,
+) -> Outcome<Vec<crate::bank::BankDecisionRef>> {
+    if account_dates.is_empty() {
+        return Ok(Ok(Vec::new()));
+    }
+    let accounts: Vec<_> = account_dates
+        .keys()
+        .map(|(account, _)| *account)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let locks =
+        match crate::bank::witness_reconciliation_locks(db, ctx, book, txn, &accounts, history)? {
+            Ok(locks) => locks,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+    let mut citations = BTreeSet::new();
+    for lock in locks {
+        let Some(effective_date) = account_dates.get(&(lock.account, lock.unit)) else {
+            // Multi-currency leaves may have independent statement closes;
+            // another currency does not contribute to this exact cash fold.
+            continue;
+        };
+        if *effective_date > lock.reconciled_through {
+            continue;
+        }
+        if let Err(denial) = fa_policy::require(
+            capability,
+            fa_policy::Op::Reconcile,
+            "posting into an attested bank reconciliation",
+        ) {
+            let mut refusal = policy::refusal(&denial);
+            refusal.message = format!(
+                "{}; account {:032x} in unit {} is reconciled through {} by attestation {:032x}, and this entry is effective {}",
+                refusal.message,
+                lock.account.0,
+                lock.unit.0,
+                lock.reconciled_through.render(),
+                lock.attestation.vid.0,
+                effective_date.render(),
+            );
+            refusal.cite = "plan §9.4 (postings on or before an attested cash cutoff require reconcile; historical assertions remain immutable)".into();
+            refusal.fix = "have an authorized reconciler review and post the backdated change; the new entry will retain a citation to the affected attestation and bank status will report its live drift".into();
+            return Ok(Err(refusal));
+        }
+        citations.insert(lock.attestation);
+    }
+    Ok(Ok(citations.into_iter().collect()))
+}
+
+/// Retain every affected assertion in the same publication as its authorized
+/// late change. These edges are evidence for the live reconciliation monitor,
+/// not a mutable replacement for the assertion or a separately stored balance.
+pub(crate) fn reconciliation_edges(
+    entry: VId,
+    citations: &[crate::bank::BankDecisionRef],
+) -> Option<WriteBatch> {
+    if citations.is_empty() {
+        return None;
+    }
+    let mut batch = WriteBatch::new(relation::CITES);
+    for citation in citations {
+        batch.add_edge(
+            edge_id(relation::CITES, entry, citation.vid),
+            entry,
+            citation.vid,
+            vec![],
+        );
+    }
+    Some(batch)
+}
+
+/// Ordinary and automatic postings share every account, unit and native
+/// subledger law. Callers supply transaction point reads for publication;
+/// retained Open retries supply the exact pre-transition prefix instead.
+pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    class: EntryClass,
+    effective_date: fa_time::DateDay,
+    legs: &[fa_model::LegPayload],
+    mut read_vertex: impl FnMut(VId) -> Result<Option<VertexRow>, KernelError>,
+) -> Outcome<Vec<AccountRow>> {
+    let mut accounts: Vec<AccountRow> = Vec::with_capacity(legs.len());
+    // Each registered dimension's requiring accounts, by one point read of
+    // its Dimension vertex per entry (fa-ficc); none bind legs the law
+    // dictates.
+    let chooses = crate::dimension::preparer_chooses_legs(class);
+    let required = if chooses {
+        crate::dimension::required_dimensions(book, &mut read_vertex)?
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    for (i, leg) in legs.iter().enumerate() {
+        let Some(row) = read_vertex(leg.account_ref)? else {
+            return Ok(Err(Refusal::new(
+                code::UNKNOWN_ACCOUNT,
+                exit::REFUSAL,
+                format!("leg {i} names an account this book does not have"),
+                "plan §4.3",
+                "fa chart list --json to find the account, or fa chart import to add it",
+            )
+            .at("leg", i)));
+        };
+        // A caller-supplied vid that names some other vertex (an entry, a
+        // period, a document) is the same lawful mistake as a missing one,
+        // never a corrupt Account row (fa-l93 D9).
+        if !row.labels.contains(&label::ACCOUNT) {
+            return Ok(Err(Refusal::new(
+                code::UNKNOWN_ACCOUNT,
+                exit::REFUSAL,
+                format!("leg {i} names a vertex that is not an account of this book"),
+                "plan §4.3",
+                "fa chart list --json to find the account, or fa chart import to add it",
+            )
+            .at("leg", i)));
+        }
+        let account = AccountRow::decode(&row)?;
+        if !account.is_leaf {
+            let leaves = leaf_suggestions(db, &account, effective_date)?;
+            let fix = match leaves.first() {
+                Some(nearest) => format!(
+                    "post to a leaf under `{}`: `{nearest}` is the nearest by name (fa chart list --json lists them all)",
+                    account.code
+                ),
+                None => format!(
+                    "post to a leaf under `{}`; none is open on {} (fa chart list --json)",
+                    account.code, effective_date
+                ),
+            };
+            return Ok(Err(Refusal::new(
+                code::NOT_A_LEAF,
+                exit::REFUSAL,
+                format!("leg {i} posts to `{}`, a summary account", account.code),
+                "plan §4.3 (only leaves accept legs)",
+                fix,
+            )
+            .at("leg", i)
+            .at("account", account.code.clone())
+            .because(Why::Law("FA-INV-01.leaf-only".to_string()))
+            .or_field_change(format!("legs[{i}].account"), leaves)));
+        }
+        let effectivity = crate::chart::AccountEffectivity::decode_from_row(&row)?;
+        if !effectivity.is_effective_at(effective_date) {
+            return Ok(Err(Refusal::new(
+                code::NOT_A_LEAF,
+                exit::REFUSAL,
+                format!(
+                    "leg {i} posts to `{}` on {}, outside its effective interval [opened: {:?}, closed: {:?})",
+                    account.code, effective_date, effectivity.opened, effectivity.closed
+                ),
+                "FA-INV-01.account-effective (plan §4.3, §5.6: every leg's account is open at the entry's effective date)",
+                format!(
+                    "choose an effective date within `{}`'s open interval or post to an open leaf account",
+                    account.code
+                ),
+            )));
+        }
+        if book.units.get(leg.amount.unit).is_none() {
+            return Ok(Err(Refusal::new(
+                code::UNIT_UNREGISTERED,
+                exit::REFUSAL,
+                format!(
+                    "leg {i}: unit id {} is not registered in this book",
+                    leg.amount.unit.0
+                ),
+                "plan §4.4 (amounts are mantissas at a registered unit version's scale)",
+                "post in a unit registered in registries/units.toml (fa book info --json reports units_registered)",
+            )
+            .at("leg", i)));
+        }
+        if !admits_unit(book, account.unit_policy, leg.amount.unit) {
+            let unit_code = |u: fa_money::UnitId| {
+                book.units
+                    .get(u)
+                    .map_or_else(|| u.0.to_string(), |unit| unit.code.clone())
+            };
+            let admits = match account.unit_policy {
+                UnitPolicy::Single(u) => unit_code(u),
+                UnitPolicy::AnyCurrency => "any currency".to_string(),
+                UnitPolicy::AnyUnit => "any unit".to_string(),
+            };
+            // Changing one leg's unit would unbalance the entry; the
+            // field that fixes it is the leg's account.
+            let accounts =
+                unit_account_suggestions(db, book, &account, leg.amount.unit, effective_date)?;
+            return Ok(Err(Refusal::new(
+                code::UNIT_POLICY,
+                exit::REFUSAL,
+                format!(
+                    "leg {i}: account `{}` does not accept unit {}",
+                    account.code,
+                    unit_code(leg.amount.unit)
+                ),
+                "plan §4.3 unit_policy",
+                format!(
+                    "post in the account's unit ({admits}) or choose an account whose policy admits {}",
+                    unit_code(leg.amount.unit)
+                ),
+            )
+            .at("leg", i)
+            .at("account", account.code.clone())
+            .at("unit", unit_code(leg.amount.unit))
+            .because(Why::Law("FA-INV-01.unit-policy".to_string()))
+            .or_field_change(format!("legs[{i}].account"), accounts)));
+        }
+        if let Some(refusal) =
+            crate::subledger::validate_leg_with(&mut read_vertex, book, &row, leg, i)?
+        {
+            return Ok(Err(refusal));
+        }
+        for (dim_id, dim_val_vid) in &leg.dimension_set {
+            if *dim_id == fa_model::PARTY_DIMENSION {
+                let valid_party_dim = read_vertex(*dim_val_vid)?.is_some_and(|drow| {
+                    drow.labels.contains(&label::DIMENSION_VALUE)
+                        && prop(&drow, property::DIMENSION_ID)
+                            == Some(&CanonicalScalar::Int(i64::from(fa_model::PARTY_DIMENSION)))
+                });
+                if !valid_party_dim {
+                    return Ok(Err(Refusal::new(
+                        code::STRUCTURE,
+                        exit::USAGE,
+                        format!(
+                            "leg {i} names party dimension value {:032x}, which does not exist in this book",
+                            dim_val_vid.0
+                        ),
+                        "plan §4.1, §4.5 (Party dimension values are bound to created Party vertices)",
+                        "create the Party first (`fa party add <party.json>`) or use party_value_vid(book_id, party_code)",
+                    )));
+                }
+            }
+        }
+        // An applying leg carries its open item's values as dictated
+        // (they must match the target's), so like a dictated class it is not
+        // judged against windows or requirements; each value must exist.
+        let chosen = chooses && leg.settles.is_empty();
+        if let Some(refusal) = crate::dimension::admit_leg_dimensions(
+            leg,
+            i,
+            effective_date,
+            chosen,
+            &mut read_vertex,
+        )? {
+            return Ok(Err(refusal));
+        }
+        if chosen
+            && let Some(refusal) = crate::dimension::admit_required_dimensions(
+                leg,
+                i,
+                &account.code,
+                effective_date,
+                &required,
+            )
+        {
+            return Ok(Err(refusal));
+        }
+        if chosen
+            && let Some(refusal) = crate::dimension::admit_dimension_constraints(
+                book,
+                leg,
+                i,
+                &account.code,
+                &mut read_vertex,
+            )?
+        {
+            return Ok(Err(refusal));
+        }
+        accounts.push(account);
+    }
+    Ok(Ok(accounts))
+}
