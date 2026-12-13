@@ -2790,24 +2790,197 @@ fn check_scoped_draft(
     assert_eq!(after.as_str(), Some("135.00 USD"));
 }
 
-#[test]
-fn hosted_bank_preview_preserves_trunk_and_pins_the_twenty_line_statement() {
-    use fa_cli::json::{Json, obj, parse, s};
-    let dir = tmp("bank-preview");
-    let (book, evidence) = book(&dir);
+fn operating_bank_book(dir: &Path) -> (PathBuf, String) {
+    let (book, evidence) = book(dir);
     let b = book.to_str().unwrap();
     let bank = write(
-        &dir,
+        dir,
         "party.json",
         r#"{"code":"BANK","kind":"Bank","name":"Bank"}"#,
     );
     ok(&["party", "add", &bank, "--book", b, "--json"]);
     let instrument = write(
-        &dir,
+        dir,
         "instrument.json",
         r#"{"code":"OPERATING","name":"Cash","kind":"BankAccount","unit":"USD","held_at":"BANK","mirrors":"1000"}"#,
     );
     ok(&["instrument", "add", &instrument, "--book", b, "--json"]);
+    (book, evidence)
+}
+
+#[test]
+fn hosted_agent_seals_march_and_reviewer_reopens_the_same_twenty_lines() {
+    use fa_cli::json::{Json, obj, parse, s};
+    let dir = tmp("hosted-bank-intake");
+    let (book, evidence) = operating_bank_book(&dir);
+    let b = book.to_str().unwrap();
+    let token = dir.join("bank.token");
+    let token = token.to_str().unwrap();
+    ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "bank-agent",
+        "--profile",
+        "agent",
+        "--op",
+        "read",
+        "--op",
+        "post",
+        "--op",
+        "reconcile",
+        "--out",
+        token,
+        "--as",
+        "steward",
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--grant",
+        "post",
+        "--grant",
+        "reconcile",
+        "--book",
+        b,
+        "--json",
+    ]);
+    let intent = |i| {
+        format!(
+            r#"{{"class":"Original","effective_date":"2026-03-19","idempotency_key":"rent-{i}","legs":[{{"side":"debit","account":"6000","amount":"1.00 USD"}},{{"side":"credit","account":"1000","amount":"1.00 USD","memo":"RENT-{i}"}}]}}"#
+        )
+    };
+    let mut xml = String::from(
+        r#"<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08">
+<BkToCstmrStmt><Stmt><Id>March</Id><ElctrncSeqNb>1</ElctrncSeqNb>
+<Acct><Id><IBAN>GB29NWBK60161331926819</IBAN></Id><Ccy>USD</Ccy></Acct>
+<Bal><Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">10.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><Dt><Dt>2026-03-16</Dt></Dt></Bal>
+<Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="USD">30.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><Dt><Dt>2026-03-31</Dt></Dt></Bal>"#,
+    );
+    for i in 1..=20 {
+        xml.push_str(&format!(r#"<Ntry><Amt Ccy="USD">1.00</Amt><CdtDbtInd>DBIT</CdtDbtInd><Sts><Cd>BOOK</Cd></Sts><BookgDt><Dt>2026-03-19</Dt></BookgDt><ValDt><Dt>2026-03-19</Dt></ValDt><AcctSvcrRef>RENT-{i}</AcctSvcrRef></Ntry>"#));
+        if i <= 18 {
+            let file = write(&dir, &format!("posted-{i}.json"), &intent(i));
+            ok(&[
+                "post",
+                "--intent",
+                &file,
+                "--evidence",
+                &evidence,
+                "--book",
+                b,
+                "--json",
+            ]);
+        }
+    }
+    xml.push_str("</Stmt></BkToCstmrStmt></Document>");
+    let balances = || {
+        let output = ok(&["tb", "--period", "FY2026-P03", "--book", b, "--json"]);
+        parse(output.trim())
+            .unwrap()
+            .get("data")
+            .unwrap()
+            .get("rows")
+            .unwrap()
+            .clone()
+    };
+    let before = balances();
+    let (receipt, entries) = with_hosted_mcp(b, "all", token, |tool| {
+        let call = |response: Json| {
+            assert_ne!(
+                response.get("isError"),
+                Some(&Json::Bool(true)),
+                "{response:?}"
+            );
+            read_content(&response)
+        };
+        call(tool(
+            "fa_draft_manage",
+            obj(vec![("action", s("new")), ("name", s("march"))]),
+        ));
+        let args = obj(vec![
+            ("draft", s("march")),
+            ("instrument", s("OPERATING")),
+            ("bank_format", s("camt053")),
+            ("text", s(&xml)),
+        ]);
+        let first = call(tool("fa_bank_import", args.clone()));
+        assert_eq!(first.get("line_count"), Some(&Json::Int(20)));
+        assert_eq!(first.get("already_recorded"), Some(&Json::Bool(false)));
+        let mut entries = Vec::new();
+        for i in [19, 20] {
+            let planned = call(tool(
+                "fa_post_post",
+                obj(vec![
+                    ("draft", s("march")),
+                    ("evidence", Json::Arr(vec![s(&evidence)])),
+                    ("intent", parse(&intent(i)).unwrap()),
+                ]),
+            ));
+            entries.push(planned.get("entry").unwrap().clone());
+        }
+        let retry = call(tool("fa_bank_import", args));
+        assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+        for key in ["control_entry", "manifest_oid", "line_oids", "recorded_at"] {
+            assert_eq!(retry.get(key), first.get(key), "{key}");
+        }
+        (first, entries)
+    });
+    let selector = format!(
+        "draft:{}",
+        receipt.get("manifest_oid").unwrap().as_str().unwrap()
+    );
+    let result = ok(&[
+        "bank",
+        "match",
+        "--draft",
+        "march",
+        "--instrument",
+        "OPERATING",
+        "--import",
+        &selector,
+        "--date-window",
+        "0",
+        "--grant",
+        "privileged",
+        "--book",
+        b,
+        "--json",
+    ]);
+    let event = parse(result.trim()).unwrap();
+    let review = event.get("data").unwrap();
+    assert_eq!(review.get("continuity"), Some(&s("draft_only")));
+    assert_eq!(review.get("closing_difference"), Some(&s("0.00 USD")));
+    assert_eq!(
+        review.get("unchanged_exact_lines"),
+        Some(&Json::Arr((1..=18).map(Json::Int).collect()))
+    );
+    assert_eq!(
+        review.get("added_exact_lines"),
+        Some(&Json::Arr(vec![Json::Int(19), Json::Int(20)]))
+    );
+    let lines = review.get("proposals").unwrap().as_arr().unwrap();
+    assert_eq!(lines.len(), 20);
+    let ids = receipt.get("line_oids").unwrap().as_arr().unwrap();
+    for (i, line) in lines.iter().enumerate() {
+        assert_eq!(line.get("line_document_oid"), Some(&ids[i]));
+        assert_eq!(line.get("confirmation_command"), Some(&Json::Null));
+        if i >= 18 {
+            assert_eq!(
+                line.get("entry_ref").unwrap().get("vid"),
+                Some(&entries[i - 18])
+            );
+        }
+    }
+    assert_eq!(balances(), before);
+}
+
+#[test]
+fn hosted_bank_preview_preserves_trunk_and_pins_the_twenty_line_statement() {
+    use fa_cli::json::{Json, obj, parse, s};
+    let dir = tmp("bank-preview");
+    let (book, evidence) = operating_bank_book(&dir);
+    let b = book.to_str().unwrap();
     let token = dir.join("review.token");
     let token = token.to_str().unwrap();
     ok(&[
