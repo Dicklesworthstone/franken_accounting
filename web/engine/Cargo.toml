@@ -42,6 +42,7 @@ fa-gen = { path = "../../crates/fa-gen" }
 fa-verify = { path = "../../crates/fa-verify" }
 # Production crates that compile to wasm32 (the journal, registers, Lantern and
 # the CLI need fgdb's storage layer, which has no wasm32 build yet).
+fa-concordat = { path = "../../crates/fa-concordat" }
 fa-statements = { path = "../../crates/fa-statements" }
 fa-policy = { path = "../../crates/fa-policy" }
 fa-palimpsest = { path = "../../crates/fa-palimpsest" }

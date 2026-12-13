@@ -78,50 +78,69 @@ const fn a(code: &'static str, name: &'static str, ty: u8, role: Role) -> Acct {
     Acct { code, name, ty, role }
 }
 
-const CHART: &[Acct] = &[
-    a("1010", "Operating account", 1, Role::Cash),
-    a("1020", "Payroll account", 1, Role::Cash),
-    a("1030", "Money-market sweep", 1, Role::Cash),
-    a("1110", "Trade receivables", 1, Role::Working),
-    a("1190", "Allowance for doubtful accounts", 1, Role::Working),
-    a("1210", "Merchandise inventory", 1, Role::Working),
-    a("1220", "Service parts", 1, Role::Working),
-    a("1310", "Prepaid insurance", 1, Role::Working),
-    a("1320", "Income taxes receivable", 1, Role::Working),
-    a("1510", "Shop and warehouse equipment", 1, Role::Fixed),
-    a("1520", "Delivery vehicles", 1, Role::Fixed),
-    a("1590", "Accumulated depreciation", 1, Role::Fixed),
-    a("2010", "Trade payables", 2, Role::Working),
-    a("2110", "Accrued wages", 2, Role::Working),
-    a("2120", "Payroll taxes payable", 2, Role::Working),
-    a("2140", "Income taxes payable", 2, Role::Working),
-    a("2150", "Contract liabilities: maintenance plans", 2, Role::Working),
-    a("2405", "Term loan, current portion", 2, Role::Debt),
-    a("2410", "Term loan", 2, Role::Debt),
-    a("2420", "Revolving credit facility", 2, Role::Debt),
-    a("3010", "Common stock", 3, Role::Equity),
-    a("3020", "Additional paid-in capital", 3, Role::Equity),
-    a("3100", "Retained earnings", 3, Role::Equity),
-    a("4010", "Product sales", 4, Role::Income),
-    a("4020", "Repair and service revenue", 4, Role::Income),
-    a("4900", "Gain on equipment disposals", 4, Role::Income),
-    a("4910", "Interest income", 4, Role::Income),
-    a("5010", "Cost of products sold", 5, Role::Income),
-    a("5020", "Cost of service parts", 5, Role::Income),
-    a("5050", "Inventory shrink", 5, Role::Income),
-    a("6010", "Salaries and wages", 5, Role::Income),
-    a("6020", "Payroll taxes and benefits", 5, Role::Income),
-    a("6030", "Stock-based compensation", 5, Role::NonCash),
-    a("6110", "Rent", 5, Role::Income),
-    a("6120", "Utilities", 5, Role::Income),
-    a("6130", "Insurance", 5, Role::Income),
-    a("6210", "Depreciation", 5, Role::NonCash),
-    a("6310", "Bad debt expense", 5, Role::NonCash),
-    a("6410", "Freight out", 5, Role::Income),
-    a("6590", "Other operating expenses (opened Nov 2026)", 5, Role::Income),
-    a("6910", "Income tax expense", 5, Role::Income),
-    a("7010", "Interest expense", 5, Role::Income),
-];
+macro_rules! define_chart {
+    ( $( $slot:ident => ($code:literal, $name:literal, $ty:literal, $role:expr) ),* $(,)? ) => {
+        #[allow(dead_code, clippy::upper_case_acronyms)]
+        #[repr(usize)]
+        enum ChartSlot {
+            $( $slot, )*
+        }
+
+        const CHART: &[Acct] = &[
+            $( a($code, $name, $ty, $role), )*
+        ];
+
+        $(
+            #[allow(dead_code)]
+            const $slot: usize = ChartSlot::$slot as usize;
+        )*
+    };
+}
+
+define_chart! {
+    OPER      => ("1010", "Operating account", 1, Role::Cash),
+    PAYROLL   => ("1020", "Payroll account", 1, Role::Cash),
+    MM        => ("1030", "Money-market sweep", 1, Role::Cash),
+    AR        => ("1110", "Trade receivables", 1, Role::Working),
+    ALLOW     => ("1190", "Allowance for doubtful accounts", 1, Role::Working),
+    INV       => ("1210", "Merchandise inventory", 1, Role::Working),
+    PARTS     => ("1220", "Service parts", 1, Role::Working),
+    PREPAID   => ("1310", "Prepaid insurance", 1, Role::Working),
+    TAXREC    => ("1320", "Income taxes receivable", 1, Role::Working),
+    EQUIP     => ("1510", "Shop and warehouse equipment", 1, Role::Fixed),
+    VEH       => ("1520", "Delivery vehicles", 1, Role::Fixed),
+    ACCDEP    => ("1590", "Accumulated depreciation", 1, Role::Fixed),
+    AP        => ("2010", "Trade payables", 2, Role::Working),
+    WAGES     => ("2110", "Accrued wages", 2, Role::Working),
+    PTAX      => ("2120", "Payroll taxes payable", 2, Role::Working),
+    ITAX      => ("2140", "Income taxes payable", 2, Role::Working),
+    DEPOSITS  => ("2150", "Contract liabilities: maintenance plans", 2, Role::Working),
+    LOANCUR   => ("2405", "Term loan, current portion", 2, Role::Debt),
+    LOAN      => ("2410", "Term loan", 2, Role::Debt),
+    REVOLVER  => ("2420", "Revolving credit facility", 2, Role::Debt),
+    COMMON    => ("3010", "Common stock", 3, Role::Equity),
+    APIC      => ("3020", "Additional paid-in capital", 3, Role::Equity),
+    RE        => ("3100", "Retained earnings", 3, Role::Equity),
+    SALES     => ("4010", "Product sales", 4, Role::Income),
+    SERVICE   => ("4020", "Repair and service revenue", 4, Role::Income),
+    GAIN      => ("4900", "Gain on equipment disposals", 4, Role::Income),
+    INTINC    => ("4910", "Interest income", 4, Role::Income),
+    COGS      => ("5010", "Cost of products sold", 5, Role::Income),
+    PARTSCOST => ("5020", "Cost of service parts", 5, Role::Income),
+    SHRINK    => ("5050", "Inventory shrink", 5, Role::Income),
+    SALARIES  => ("6010", "Salaries and wages", 5, Role::Income),
+    PAYTAXEXP => ("6020", "Payroll taxes and benefits", 5, Role::Income),
+    SBC       => ("6030", "Stock-based compensation", 5, Role::NonCash),
+    RENT      => ("6110", "Rent", 5, Role::Income),
+    UTIL      => ("6120", "Utilities", 5, Role::Income),
+    INSURANCE => ("6130", "Insurance", 5, Role::Income),
+    DEPN      => ("6210", "Depreciation", 5, Role::NonCash),
+    BADDEBT   => ("6310", "Bad debt expense", 5, Role::NonCash),
+    FREIGHT   => ("6410", "Freight out", 5, Role::Income),
+    OTHEROP   => ("6590", "Other operating expenses (opened Nov 2026)", 5, Role::Income),
+    TAXEXP    => ("6910", "Income tax expense", 5, Role::Income),
+    INTEXP    => ("7010", "Interest expense", 5, Role::Income),
+}
 
 /// Summary accounts: part of the chart, never posted to, never mapped.
 const SUMMARIES: &[(&str, &str, u8)] = &[
@@ -137,68 +156,6 @@ const SUMMARIES: &[(&str, &str, u8)] = &[
     ("6000", "Operating expenses", 5),
     ("7000", "Other expense", 5),
 ];
-
-/// Chart positions, looked up by account code when the crate compiles.
-const fn idx(code: &str) -> usize {
-    let want = code.as_bytes();
-    let mut i = 0;
-    while i < CHART.len() {
-        let have = CHART[i].code.as_bytes();
-        if have.len() == want.len() {
-            let mut k = 0;
-            while k < want.len() && have[k] == want[k] {
-                k += 1;
-            }
-            if k == want.len() {
-                return i;
-            }
-        }
-        i += 1;
-    }
-    panic!("no such account code in the chart")
-}
-
-const OPER: usize = idx("1010");
-const PAYROLL: usize = idx("1020");
-const MM: usize = idx("1030");
-const AR: usize = idx("1110");
-const ALLOW: usize = idx("1190");
-const INV: usize = idx("1210");
-const PARTS: usize = idx("1220");
-const PREPAID: usize = idx("1310");
-const EQUIP: usize = idx("1510");
-const VEH: usize = idx("1520");
-const ACCDEP: usize = idx("1590");
-const AP: usize = idx("2010");
-const WAGES: usize = idx("2110");
-const PTAX: usize = idx("2120");
-const ITAX: usize = idx("2140");
-const DEPOSITS: usize = idx("2150");
-const LOAN: usize = idx("2410");
-const REVOLVER: usize = idx("2420");
-const COMMON: usize = idx("3010");
-const APIC: usize = idx("3020");
-const RE: usize = idx("3100");
-const SALES: usize = idx("4010");
-const SERVICE: usize = idx("4020");
-const GAIN: usize = idx("4900");
-const INTINC: usize = idx("4910");
-const COGS: usize = idx("5010");
-const PARTSCOST: usize = idx("5020");
-const SHRINK: usize = idx("5050");
-const SALARIES: usize = idx("6010");
-const PAYTAXEXP: usize = idx("6020");
-const SBC: usize = idx("6030");
-const RENT: usize = idx("6110");
-const UTIL: usize = idx("6120");
-const INSURANCE: usize = idx("6130");
-const DEPN: usize = idx("6210");
-const BADDEBT: usize = idx("6310");
-const FREIGHT: usize = idx("6410");
-const TAXEXP: usize = idx("6910");
-const INTEXP: usize = idx("7010");
-const TAXREC: usize = idx("1320");
-const LOANCUR: usize = idx("2405");
 
 /// Annual insurance premium for the policy year starting 1 July.
 const fn policy(year: i32) -> i128 {

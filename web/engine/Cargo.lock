@@ -467,6 +467,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fa-concordat"
+version = "0.0.1"
+dependencies = [
+ "fa-model",
+ "fa-money",
+ "fa-statements",
+ "fa-time",
+]
+
+[[package]]
 name = "fa-gen"
 version = "0.0.1"
 dependencies = [
@@ -577,6 +587,7 @@ version = "0.0.1"
 dependencies = [
  "asupersync",
  "fa-canon",
+ "fa-concordat",
  "fa-gen",
  "fa-model",
  "fa-money",
