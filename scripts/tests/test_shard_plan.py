@@ -429,6 +429,24 @@ class TestShardPlanTest(unittest.TestCase):
             self.assertEqual(ids, ["demo::lib::demo", "demo::test::nested_suite"])
             self.assertEqual(discovered[0].test_count, 1)
 
+            # Flat-list compatibility: a bare test named `test::smoke` must NOT falsely trigger scoped mode.
+            flat_expected = ["test::smoke", "other::case"]
+            s_flat = write_shard_dir(base, "s_flat", flat_expected, plan_digest="f" * 64)
+            flat_ok = tsp.verify_shard_set_cover([s_flat], flat_expected, expected_plan_digest="f" * 64)
+            self.assertEqual(flat_ok["status"], "PASS", flat_ok)
+
+            # Killed doc-test banner without completion must fail closed.
+            s_killed_doc = write_shard_dir(base, "s_killed_doc", [], plan_digest="q" * 64)
+            (s_killed_doc / "steps" / "test.log").write_text(
+                (s1 / "steps" / "test.log").read_text(encoding="utf-8") + "   Doc-tests fa_notary\n",
+                encoding="utf-8",
+            )
+            bad_doc = tsp.verify_shard_set_cover(
+                [s0, s_killed_doc], expected, expected_plan_digest="q" * 64
+            )
+            self.assertEqual(bad_doc["status"], "FAIL")
+            self.assertTrue(any("mid-run" in e for e in bad_doc["errors"]))
+
 
 if __name__ == "__main__":
     unittest.main()

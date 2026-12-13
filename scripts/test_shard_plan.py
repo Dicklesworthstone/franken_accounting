@@ -466,7 +466,9 @@ def verify_shard_set_cover(
     expected_set = set(expected_tests)
     if not expected_set:
         errors.append("expected test inventory is empty")
-    scoped_mode = any(t.startswith(SCOPED_PREFIXES) for t in expected_set)
+    scoped_mode = bool(expected_set) and all(
+        t.startswith(SCOPED_PREFIXES) and t.count("::") >= 2 for t in expected_set
+    )
 
     seen_identities: set[tuple[str, str, str, str, str]] = set()
     covered_by_shard: dict[str, list[int]] = {}
@@ -545,7 +547,7 @@ def verify_shard_set_cover(
             if RESULT_FAILED_RE.search(log_text):
                 errors.append(f"shard[{idx}] ({sdir.name}): steps/test.log contains `test result: FAILED.`")
             running_count = max(
-                len(RUNNING_TARGET_RE.findall(log_text)),
+                len(RUNNING_TARGET_RE.findall(log_text)) + len(DOCTEST_BANNER_RE.findall(log_text)),
                 len(RUNNING_BANNER_RE.findall(log_text)),
             )
             if running_count > len(ok_matches):
