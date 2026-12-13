@@ -58,5 +58,17 @@ name = "notary"
 path = "tests/notary.rs"
 
 [[test]]
+name = "notary_bundles_and_production"
+path = "tests/notary_bundles_and_production.rs"
+
+[[test]]
+name = "notary_checkpoints_and_time"
+path = "tests/notary_checkpoints_and_time.rs"
+
+[[test]]
+name = "notary_evidence_and_carry"
+path = "tests/notary_evidence_and_carry.rs"
+
+[[test]]
 name = "production_prefix"
 path = "tests/production_prefix.rs"
