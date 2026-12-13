@@ -1131,9 +1131,15 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
         // The root pointer is a projection. A well-formed pointer to an
         // earlier publication (or a cleared pointer) cannot authorize a fork
         // past a state or checkpoint already present in this snapshot.
+        // An in-place mutation of the head's own checkpoint vertex is NOT an
+        // omitted later publication: leave it for the predecessor checkpoint
+        // verification below so it reports FA-REF-127 (CHECKPOINT_INVALID).
         if let Some(later) = rows.iter().find(|row| {
+            let is_head_checkpoint = prev
+                .as_ref()
+                .is_some_and(|head| row.vid == checkpoint_vid(&head.oid));
             (row.labels.contains(&label::ACCUMULATOR_STATE)
-                || row.labels.contains(&label::TRANSPARENCY_CHECKPOINT))
+                || (row.labels.contains(&label::TRANSPARENCY_CHECKPOINT) && !is_head_checkpoint))
                 && prev
                     .as_ref()
                     .is_none_or(|head| row.created_at > head.recorded_at)
