@@ -7,27 +7,17 @@
 //! caller can keep both stores on the same lab-controlled I/O plane.
 
 use core::fmt;
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use asupersync::fs::{Vfs, VfsFile};
 use fa_journal::blob::DurableDirectory;
-use fa_journal::rows::{AccountRow, PeriodRow};
-use fa_journal::{
-    AccountSpec, BookContext, BookSpec, ChartInstalled, KernelError, PostRequest, Posted,
-    Transitioned,
-};
-use fa_model::{Entry, EntryClass, Erasable, SealKey, SymbolTable};
-use fa_registers::{
-    AvailabilityVerification, BalanceExplanation, Fold, OpenItem, OpenItemVerification,
-    TrialBalance, Verification,
-};
-use fa_time::{DateDay, PeriodDef, PeriodTransition};
+use fa_journal::{BookContext, BookSpec, KernelError};
+use fa_model::{Erasable, SealKey, SymbolTable};
 use fgdb::Database;
+use fgdb_types::CommitSeq;
 use fgdb_types::context::PurposeContexts;
-use fgdb_types::{CommitSeq, VId};
 
-use crate::book::{BookError, BookKeys, Entropy, Outcome, ProducedBundle};
+use crate::book::{BookError, BookKeys, Entropy, Outcome};
 
 #[cfg(test)]
 #[path = "async_book/accumulator_tests.rs"]

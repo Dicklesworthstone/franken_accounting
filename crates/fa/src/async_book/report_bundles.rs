@@ -1,4 +1,11 @@
-use super::*;
+use asupersync::fs::Vfs;
+use fa_journal::KernelError;
+use fa_model::EntryClass;
+use fgdb_types::context::PurposeContexts;
+use fgdb_types::{CommitSeq, VId};
+
+use super::{AsyncBook, bundle_basis_at};
+use crate::book::{BookError, Outcome, ProducedBundle};
 
 /// Borrow the exact certificate being exported while sharing its native
 /// source closure. A composed report always keeps its outer bytes and digest.

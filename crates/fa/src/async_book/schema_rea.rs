@@ -1,7 +1,14 @@
 //! Schema, closing routes, chart, REA entities/parties/instruments/relationships,
 //! and period-lifecycle methods for [`AsyncBook`].
 
-use super::*;
+use asupersync::fs::Vfs;
+use fa_journal::{AccountSpec, ChartInstalled, KernelError, Transitioned};
+use fa_time::{DateDay, PeriodDef, PeriodTransition};
+use fgdb_types::context::PurposeContexts;
+use fgdb_types::{CommitSeq, VId};
+
+use super::AsyncBook;
+use crate::book::{BookError, Outcome};
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// Journal a complete effective-dated Revenue/Expense-to-Equity routing map.

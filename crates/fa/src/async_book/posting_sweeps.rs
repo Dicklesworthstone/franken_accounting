@@ -1,4 +1,12 @@
-use super::*;
+use asupersync::fs::Vfs;
+use fa_journal::{PostRequest, Posted};
+use fa_model::Erasable;
+use fgdb::Database;
+use fgdb_types::context::PurposeContexts;
+use fgdb_types::{CommitSeq, VId};
+
+use super::{AsyncBook, ScratchReplayMode, seal, sweep_request};
+use crate::book::{BookError, BookKeys, Entropy, Outcome};
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     pub async fn post(&mut self, cx: &PurposeContexts, req: PostRequest) -> Outcome<Posted> {

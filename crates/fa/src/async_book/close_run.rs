@@ -1,4 +1,11 @@
-use super::*;
+use asupersync::fs::Vfs;
+use fa_journal::KernelError;
+use fgdb::Database;
+use fgdb_types::CommitSeq;
+use fgdb_types::context::PurposeContexts;
+
+use super::AsyncBook;
+use crate::book::{BookKeys, Entropy, Outcome};
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// Admit a selected task or combined close from declaration/state metadata

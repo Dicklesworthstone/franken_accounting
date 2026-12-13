@@ -8,6 +8,7 @@ use fa_model::Id128;
 use fa_policy::Capability;
 use fa_time::FiscalCalendar;
 use fgdb::{MemVfs, WriteBatch};
+use fgdb_types::VId;
 
 const PRINCIPAL: VId = VId(177);
 const DIRECTORY: &str = "accumulator-history";

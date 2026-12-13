@@ -1,4 +1,12 @@
-use super::*;
+use std::collections::BTreeMap;
+
+use asupersync::fs::Vfs;
+use fa_journal::KernelError;
+use fgdb_types::context::PurposeContexts;
+use fgdb_types::{CommitSeq, VId};
+
+use super::{AsyncBook, bundle_basis_at};
+use crate::book::{BookError, Outcome, ProducedBundle};
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     pub(crate) fn scenario_dimension_history_at(
