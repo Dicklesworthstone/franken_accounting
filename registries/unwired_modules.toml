@@ -221,8 +221,8 @@ reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-lante
 
 [[verification_item]]
 path = "fa_money::lot::convert_with_law"
-consumer = "crates/fa-registers/tests/registers.rs"
-reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/registers.rs."
+consumer = "crates/fa-registers/tests/registers_lots_and_translation.rs"
+reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/registers_lots_and_translation.rs."
 
 [[verification_item]]
 path = "fa_notary::migration_balance::prove_balance"
@@ -256,8 +256,8 @@ reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-regis
 
 [[verification_item]]
 path = "fa_registers::fx::verify_functional_fold_excluding_classes"
-consumer = "crates/fa-registers/tests/registers.rs"
-reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/registers.rs."
+consumer = "crates/fa-registers/tests/registers_aging_and_rebuild.rs"
+reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/registers_aging_and_rebuild.rs."
 
 [[verification_item]]
 path = "fa_registers::fx::verify_functional_stock"
@@ -276,8 +276,8 @@ reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-regis
 
 [[verification_item]]
 path = "fa_registers::maintainer::rebuild_reads_are_shared"
-consumer = "crates/fa-registers/tests/registers.rs"
-reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/registers.rs."
+consumer = "crates/fa-registers/tests/registers_aging_and_rebuild.rs"
+reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/registers_aging_and_rebuild.rs."
 
 [[verification_item]]
 path = "fa_registers::period_activity_served"

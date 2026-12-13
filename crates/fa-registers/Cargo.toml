@@ -50,3 +50,11 @@ path = "tests/migration.rs"
 [[test]]
 name = "registers"
 path = "tests/registers.rs"
+
+[[test]]
+name = "registers_aging_and_rebuild"
+path = "tests/registers_aging_and_rebuild.rs"
+
+[[test]]
+name = "registers_lots_and_translation"
+path = "tests/registers_lots_and_translation.rs"
