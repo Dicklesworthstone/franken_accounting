@@ -10,6 +10,11 @@
 
 set -euo pipefail
 
+# macOS Homebrew Bash 5.1-5.3 deadlocks on pipe-backed heredocs/here-strings.
+if [[ "${OSTYPE:-}" == darwin* ]] && (( ${BASH_VERSINFO[0]:-0} < 4 || (${BASH_VERSINFO[0]:-0} == 5 && ${BASH_VERSINFO[1]:-0} >= 1) )); then
+  export BASH_COMPAT=5.0
+fi
+
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 repo="$root"
 strict=0

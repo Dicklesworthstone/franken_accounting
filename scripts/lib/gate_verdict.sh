@@ -91,6 +91,15 @@
 # the instrument that is authoritative.
 # =============================================================================
 
+# macOS Homebrew Bash 5.1-5.3 deadlocks on pipe-backed heredocs/here-strings
+# (>= ~4 KiB on Darwin, e.g. owner_watch_selftest.sh's 4,059-byte stub-rch
+# heredoc). Exporting BASH_COMPAT=5.0 switches heredocs to temp files for
+# every gate and selftest that sources this library (and any Bash 5.x child
+# spawned from Apple Bash 3.2).
+if [[ "${OSTYPE:-}" == darwin* ]] && (( ${BASH_VERSINFO[0]:-0} < 4 || (${BASH_VERSINFO[0]:-0} == 5 && ${BASH_VERSINFO[1]:-0} >= 1) )); then
+  export BASH_COMPAT=5.0
+fi
+
 GATE_NAME=""
 GATE_PASS=0
 GATE_FAIL=0
