@@ -188,10 +188,10 @@ fn module_path_from_rel(rel: &Path) -> String {
         .components()
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect();
-    if let Some(last) = parts.last_mut() {
-        if let Some(stem) = last.strip_suffix(".rs") {
-            *last = stem.to_string();
-        }
+    if let Some(last) = parts.last_mut()
+        && let Some(stem) = last.strip_suffix(".rs")
+    {
+        *last = stem.to_string();
     }
     if matches!(parts.as_slice(), [one] if one == "lib" || one == "main") {
         return "crate".to_string();
@@ -383,17 +383,17 @@ fn tarjan_non_trivial_sccs(edges: &BTreeMap<String, BTreeSet<String>>) -> Vec<Ve
             if !st.indices.contains_key(&w) {
                 strongconnect(&w, st);
                 let low_w = st.lowlink[&w];
-                if let Some(low_v) = st.lowlink.get_mut(v) {
-                    if low_w < *low_v {
-                        *low_v = low_w;
-                    }
+                if let Some(low_v) = st.lowlink.get_mut(v)
+                    && low_w < *low_v
+                {
+                    *low_v = low_w;
                 }
             } else if st.on_stack.contains(&w) {
                 let idx_w = st.indices[&w];
-                if let Some(low_v) = st.lowlink.get_mut(v) {
-                    if idx_w < *low_v {
-                        *low_v = idx_w;
-                    }
+                if let Some(low_v) = st.lowlink.get_mut(v)
+                    && idx_w < *low_v
+                {
+                    *low_v = idx_w;
                 }
             }
         }

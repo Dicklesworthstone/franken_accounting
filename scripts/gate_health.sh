@@ -125,7 +125,6 @@ fi
 
 # Pass the fixed program as an argument and keep telemetry in the evaluator.
 EVAL_OUT="$(python3 -B -c '
-import io
 import json
 from datetime import datetime
 import math
@@ -177,15 +176,25 @@ def note_bodies(ref):
     notes = [row for row in rows if len(row) == 2]
     if not notes:
         return
-    # Read all listed note blobs in one Git process. Spawning a notes-show
-    # process for every historical receipt makes telemetry scale with process starts.
-    requested = "".join(f"{blob}\n" for blob, _ in notes).encode("ascii")
-    batch = subprocess.run(["git", "-C", repo_path, "cat-file", "--batch"],
-                           input=requested, stdout=subprocess.PIPE, check=True)
-    response = io.BytesIO(batch.stdout)
+    # Use one Git process per ref. On macOS a long request can block in
+    # write while Git is itself blocked writing the first replies. Drain
+    # each length-framed reply before sending the next object name.
+    with subprocess.Popen(["git", "-C", repo_path, "cat-file", "--batch"],
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE) as batch:
+        yield from read_notes(batch, notes)
+        batch.stdin.close()
+        if batch.stdout.read(1):
+            raise ValueError("unexpected trailing Git note data")
+        if batch.wait():
+            raise subprocess.CalledProcessError(batch.returncode, batch.args)
+
+def read_notes(batch, notes):
+    response = batch.stdout
     for blob, commit in notes:
-        header = response.readline().split()
         expected = blob.encode("ascii")
+        batch.stdin.write(expected + b"\n")
+        batch.stdin.flush()
+        header = response.readline().split()
         if header == [expected, b"missing"]:
             continue
         if len(header) != 3 or header[0] != expected:

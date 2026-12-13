@@ -200,6 +200,8 @@ res_selftest_pass = subprocess.run(
     cwd=source, text=True, capture_output=True
 )
 # Authentic Rust PASS control + stale-PASS-vs-HEAD-commit-date negative control (fa-r8zg.7).
+# Finish after the selftest-only note above. Equal timestamps would let
+# random fixture commit hashes select the wrong control on some runs.
 env_old = dict(os.environ, GIT_AUTHOR_DATE="2026-10-25T12:00:00Z", GIT_COMMITTER_DATE="2026-10-25T12:00:00Z")
 subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "authentic-pass-base"], cwd=note_fixture, env=env_old, check=True)
 auth_commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=note_fixture, text=True).strip()
@@ -207,7 +209,7 @@ auth_note = (
     f"fa-verdict v3\nverdict=pass\ncommit={auth_commit}\n"
     "test_inventory_digest=deadbeef0123456789\n"
     'step_verdict={"step":"test","status":"PASS"}\n'
-    "finished_utc=2026-10-25T12:00:00Z\n"
+    "finished_utc=2026-10-25T12:00:01Z\n"
 )
 subprocess.run(
     ["git", "notes", "--ref=refs/notes/fa-verdict", "add", "-f", "-m", auth_note, auth_commit],
@@ -278,6 +280,7 @@ fi
 evaluate_docs() {
   python3 - "$TARGET_ROOT" "$REQUIRE_FRESH_VERDICT" <<'PY'
 import datetime
+import json
 import os
 import pathlib
 import re
@@ -445,6 +448,21 @@ else:
     print(f"PASS\treadme-commands\tall {cmd_count} present-tense `fa` commands above `## TL;DR` resolve against verbs.toml")
 
 # (c) README status line date within 7 days of last verdict note / Verified-at line
+def rust_test_pass(note):
+    """Read the actual test step. Nested diagnostic statuses are unrelated."""
+    statuses = []
+    for line in note.splitlines():
+        if not line.startswith(("step_verdict=", "{")):
+            continue
+        try:
+            step = json.loads(line.removeprefix("step_verdict="))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(step, dict) and step.get("step") == "test":
+            statuses.append(step.get("status"))
+    return statuses == ["PASS"]
+
+
 status_line_no = 0
 status_date_str = ""
 verified_line_no = 0
@@ -473,6 +491,15 @@ else:
     latest_note_verdict = None
     latest_note_commit = None
     latest_note_has_rust_test_pass = False
+    cited_commit = None
+    cited_pass = False
+    if verified_status_str == "PASS":
+        resolved = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", verified_sha_str + "^{commit}"],
+            capture_output=True, text=True,
+        )
+        if resolved.returncode == 0:
+            cited_commit = resolved.stdout.strip()
     head_dt = None
     p_head = subprocess.run(
         ["git", "-C", str(root), "show", "-s", "--format=%cs", "HEAD"],
@@ -501,10 +528,7 @@ else:
             verdict_val = m_vd.group(1).lower() if m_vd else "unknown"
             m_inv = re.search(r"^test_inventory_digest=(\S+)", p2.stdout, re.M)
             inv_val = m_inv.group(1).lower() if m_inv else "none"
-            has_rust_test_pass = (
-                inv_val != "none"
-                and bool(re.search(r'"step"\s*:\s*"test"[^}\n]*"status"\s*:\s*"PASS"', p2.stdout))
-            )
+            has_rust_test_pass = inv_val != "none" and rust_test_pass(p2.stdout)
             stamp = m_ts.group(1)
             try:
                 when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
@@ -517,6 +541,11 @@ else:
                 when = datetime.datetime.combine(day, datetime.time.min, tzinfo=datetime.timezone.utc)
             if when.tzinfo is None:
                 when = when.replace(tzinfo=datetime.timezone.utc)
+            if commit == cited_commit:
+                cited_pass = (
+                    verdict_val == "pass" and has_rust_test_pass
+                    and f"commit={commit}" in p2.stdout.splitlines()
+                )
             cand = (when, commit, day, verdict_val, has_rust_test_pass)
             if latest_note is None or cand[:2] > latest_note[:2]:
                 latest_note = cand
@@ -560,6 +589,10 @@ else:
         print(f"FAIL\treadme-status-date\t{msg}")
     elif verified_status_str == "PASS" and anchor_commit and head_dt is not None and not verified_is_ancestor:
         msg = f"README.md:{verified_line_no}: claims PASS for commit {anchor_commit[:12]} which is not an ancestor of HEAD"
+        print(f"LOG\tDOCS_SYNC_MISMATCH {msg}")
+        print(f"FAIL\treadme-status-date\t{msg}")
+    elif verified_status_str == "PASS" and not cited_pass:
+        msg = f"README.md:{verified_line_no}: cited commit {verified_sha_str} lacks its own matching fa-verdict PASS with a Rust test witness"
         print(f"LOG\tDOCS_SYNC_MISMATCH {msg}")
         print(f"FAIL\treadme-status-date\t{msg}")
     elif verified_status_str == "PASS" and head_dt is not None and head_drift_days > 7:

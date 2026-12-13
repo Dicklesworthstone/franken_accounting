@@ -440,7 +440,7 @@ mod tests {
         assert_eq!(ok_report.module_count, 3);
         assert_eq!(ok_report.non_trivial_scc_count(), 0);
         assert_eq!(ok_report.boundary_edge_count, 2);
-        scc_check::enforce_acyclic(&[ok_report.clone()]).expect("acyclic DAG passes");
+        scc_check::enforce_acyclic(std::slice::from_ref(&ok_report)).expect("acyclic DAG passes");
         assert!(ok_report.to_json().contains("\"non_trivial_scc_count\":0"));
 
         // Planted negative control: mutual cycle `mod_a <-> mod_b` MUST fail naming both modules.

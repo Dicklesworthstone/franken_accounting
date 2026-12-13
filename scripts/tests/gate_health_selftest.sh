@@ -257,6 +257,24 @@ note(repo, "fa-verdict", passed,
      "verdict=pass\nfinished_utc=2026-11-10T12:00:00Z\nstep_verdict={\"duration_ms\":0}")
 expected("zero_duration", last_tier0_duration_ms=0, last_tier1_duration_ms=0)
 
+# More than 64 KiB of object names and over 1 MiB of replies. Make the
+# chronologically newest PASS the final object in Git note order.
+repo, _ = fixture("large_history")
+git(repo, "fast-import", "--quiet", input="".join(
+    "commit refs/heads/main\ncommitter Test <test@example.invalid> 1700000000 +0000\n"
+    f"data {len(str(i))}\n{i}\n\n" for i in range(1800)))
+commits = sorted(git(repo, "rev-list", "main").splitlines())
+assert len(commits) == 1800
+note(repo, "fa-tier0", commits[0],
+     "verdict=pass\nrecorded_utc=2026-11-10T10:00:00Z\ncontext=" + "x" * 1024)
+git(repo, "notes", "--ref=fa-tier0", "copy", "--stdin",
+    input="".join(f"{commits[0]} {target}\n" for target in commits[1:-1]))
+note(repo, "fa-tier0", commits[-1],
+     "verdict=pass\nrecorded_utc=2026-11-10T11:00:00Z\nduration_ms=97")
+assert len(git(repo, "notes", "--ref=fa-tier0", "list").splitlines()) == len(commits)
+expected("large_history", last_tier0_commit=commits[-1][:12],
+         last_tier0_utc="2026-11-10T11:00:00Z")
+
 repo, (red, _, _) = fixture("only_red_history")
 note(repo, "fa-tier0", red, "verdict=red\nrecorded_utc=2026-11-10T12:00:00Z")
 note(repo, "fa-verdict", red, "verdict=red\nfinished_utc=2026-11-10T12:00:00Z")
@@ -408,6 +426,11 @@ history = json.loads((root / "history_chronology.expected.json").read_text())
 expected_tier0 = "last_tier0={last_tier0_commit}@{last_tier0_utc}".format(**history)
 check("explicit-repo-ignores-inherited-git-context", base, 0,
       expected_tier0, env=foreign_git)
+
+large = json.loads((root / "large_history.expected.json").read_text())
+check("large-note-history", ["--status-json", str(root / "healthy.json"),
+                            "--repo", str(root / "large_history")], 0,
+      "last_tier0={last_tier0_commit}@{last_tier0_utc}".format(**large), timeout=15)
 
 pressure_status = copy.deepcopy(healthy)
 pressure_worker = pressure_status["data"]["daemon"]["workers"][0]

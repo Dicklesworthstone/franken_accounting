@@ -16,6 +16,12 @@
 
 set -euo pipefail
 
+# As in docs_sync_check.sh, keep the embedded Python helper file-backed.
+# A pipe-backed here-document can stall before Python starts on macOS.
+if [[ "$OSTYPE" == darwin* ]] && (( BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1 )); then
+  BASH_COMPAT=5.0
+fi
+
 fail() {
   printf 'close-bead: REFUSED — %s\n' "$*" >&2
   exit 2

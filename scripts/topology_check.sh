@@ -25,6 +25,13 @@
 # =============================================================================
 set -u
 
+# On macOS the Bash 5.1+ here-string pipe can fill before the reading
+# loop starts. Use file-backed inputs so even the last row is checked in
+# this shell, where gate_pass and gate_fail update the verdict counters.
+if [[ "$OSTYPE" == darwin* ]] && (( BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1 )); then
+  BASH_COMPAT=5.0
+fi
+
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=lib/gate_verdict.sh
 . "$ROOT/scripts/lib/gate_verdict.sh"
@@ -100,7 +107,8 @@ ROWS="$(awk '
   in_row && /^planned = / { planned = $3 }
   in_row && /^allowlist = / { line = $0; sub(/^allowlist = \[/, "", line); sub(/\]$/, "", line); gsub(/[" ]/, "", line); allow = line }
   END { flush() }
-' "$REGISTRY")"
+' "$REGISTRY")" || gate_abort_unrun "topology — could not read crate rows from $REGISTRY"
+[ -n "$ROWS" ] || gate_abort_unrun "topology — no crate rows in $REGISTRY"
 
 declare -A RANK LAYER_OF PLANNED ALLOW
 rank=0
@@ -120,6 +128,7 @@ done <<<"$ROWS"
 # with a Cargo.toml (a crate not yet added to the workspace still needs a row).
 MEMBERS="$(jq -r '.workspace_members as $ws | .packages[] | select(.id as $id | $ws | index($id)) | .name' "$META")" \
   || gate_abort_unrun "topology — $META is not cargo metadata"
+[ -n "$MEMBERS" ] || gate_abort_unrun "topology — no workspace members in $META"
 DIRS="$(for manifest in "$ROOT"/crates/*/Cargo.toml "$ROOT"/tools/*/Cargo.toml; do
   [ -f "$manifest" ] && awk '/^\[package\]/ { p = 1; next } /^\[/ { p = 0 } p && /^name = / { gsub(/"/, "", $3); print $3; exit }' "$manifest"
 done)"
@@ -130,7 +139,8 @@ while read -r crate; do IS_PRESENT["$crate"]=1; done <<<"$PRESENT"
 
 # First-party edges: path dependencies of members, as "from to kind".
 EDGES="$(jq -r '.workspace_members as $ws | .packages[] | select(.id as $id | $ws | index($id)) | .name as $p
-  | .dependencies[] | select(.path != null) | "\($p) \(.name) \(.kind // "normal")"' "$META")"
+  | .dependencies[] | select(.path != null) | "\($p) \(.name) \(.kind // "normal")"' "$META")" \
+  || gate_abort_unrun "topology — could not enumerate dependencies in $META"
 
 while read -r crate; do
   [ -n "$crate" ] || continue

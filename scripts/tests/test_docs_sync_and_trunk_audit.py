@@ -54,6 +54,45 @@ def _init_fixture(base: pathlib.Path, status_line: str, commit_date: str) -> pat
 
 
 class DocsSyncAndTrunkAuditTest(unittest.TestCase):
+    def test_pass_cannot_borrow_a_different_ancestors_test_witness(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fa-r8zg7-citation-") as td:
+            repo = _init_fixture(
+                pathlib.Path(td), "> **Status (2026-12-09):** fixture", "2026-12-09T12:00:00Z"
+            )
+            cited = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "commit", "-q", "--allow-empty", "-m", "next", date="2026-12-09T12:01:00Z")
+            newer = _git(repo, "rev-parse", "HEAD")
+            (repo / "README.md").write_text(
+                f"Verified at {cited[:12]} (2026-12-09): PASS\n> **Status (2026-12-09):** fixture\n## TL;DR\n",
+                encoding="utf-8",
+            )
+
+            def note(commit: str, minute: int, witness: str) -> None:
+                _git(
+                    repo, "notes", "--ref=refs/notes/fa-verdict", "add", "-f", "-m",
+                    f"fa-verdict v3\nverdict=pass\ncommit={commit}\n"
+                    f"finished_utc=2026-12-09T12:{minute:02}:00Z\ntest_inventory_digest=abc123\n"
+                    f"step_verdict={witness}\n", commit,
+                )
+
+            def check(expected: int) -> None:
+                res = subprocess.run(["bash", str(DOCS_SYNC), str(repo)], capture_output=True, text=True)
+                self.assertEqual(res.returncode, expected, res.stdout + res.stderr)
+                if expected:
+                    self.assertIn(cited[:12], res.stdout + res.stderr)
+
+            # Keep the latest genuine witness and both commit dates fixed.
+            # Only the evidence on the cited revision varies.
+            passed = '{"step":"test","status":"PASS"}'
+            note(newer, 10, passed)
+            check(1)
+            note(cited, 5, '{"step":"docs-sync","status":"PASS"}')
+            check(1)
+            note(cited, 5, '{"step":"test","status":"FAIL","detail":{"status":"PASS"}}')
+            check(1)
+            note(cited, 5, passed)
+            check(0)
+
     def test_docs_sync_head_staleness_and_selftest_only_pass_controls(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fa-r8zg7-docs-") as td:
             base = pathlib.Path(td)

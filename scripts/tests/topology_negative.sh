@@ -32,11 +32,22 @@ gate_init "topology-negative"
 mkdir -p "$WORK" || gate_abort_unrun "topology-negative — cannot create $WORK"
 CHECK="$ROOT/scripts/topology_check.sh"
 
-# run_case <name> <registry> -> sets RC and OUT (the case's stdout transcript)
+# Bound the real input too. A stalled reader must never count as a caught fault.
+command -v python3 >/dev/null 2>&1 || gate_abort_unrun "topology-negative — python3 is unavailable"
+# run_case <name> <registry> [metadata] -> sets RC and OUT (the case's stdout transcript)
 run_case() {
   OUT="$WORK/$1.transcript"
-  bash "$CHECK" "$2" "$META" >"$OUT" 2>"$WORK/$1.stderr"
+  python3 -c '
+import subprocess, sys
+try:
+    sys.exit(subprocess.run(sys.argv[1:], timeout=60).returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+' bash "$CHECK" "$2" "${3:-$META}" >"$OUT" 2>"$WORK/$1.stderr"
   RC=$?
+  if [ "$RC" -eq 124 ]; then
+    gate_abort_unrun "topology-negative — $1 did not complete within 60s"
+  fi
 }
 
 run_case positive "$REGISTRY"
@@ -63,6 +74,50 @@ expect_fail() {
     gate_fail "topology-negative — planted $name was not caught (exit $RC); see $OUT"
   fi
 }
+
+# Grow the row, member and edge lists together. The extra package is last
+# in both inputs and its only illegal edge is the final record of the twin.
+python3 - "$REGISTRY" "$META" "$WORK" <<'PY' || gate_abort_unrun "topology-negative — cannot build large fixture"
+import json, sys
+from pathlib import Path
+
+registry, metadata, work = map(Path, sys.argv[1:])
+graph = json.loads(metadata.read_text())
+names = [f"topology-probe-foundation-{i:03}" for i in range(160)]
+with (work / "large.toml").open("w") as out:
+    print(registry.read_text(), file=out)
+    for name in names:
+        print(f'\n[[crate]]\nname = "{name}"\nlayer = "foundation"\nplanned = false', file=out)
+        graph["workspace_members"].append(name)
+        graph["packages"].append({"name": name, "id": name, "dependencies": []})
+deps = graph["packages"][-1]["dependencies"]
+deps.extend({"name": name, "path": f"/{name}", "kind": None} for name in names[:-1])
+(work / "large.json").write_text(json.dumps(graph))
+deps[-1].update(name="fa-cli", path="/fa-cli")
+(work / "last-edge.json").write_text(json.dumps(graph))
+PY
+run_case large "$WORK/large.toml" "$WORK/large.json"
+if [ "$RC" -eq 0 ] && grep -q '^PASS topology .*topology-probe-foundation-159 (foundation): 159 first-party edges' "$OUT"; then
+  gate_pass "topology-negative — all 159 edges of the last package reached the gate"
+else
+  gate_fail "topology-negative — incomplete large positive control (exit $RC); see $OUT"
+fi
+run_case last-edge "$WORK/large.toml" "$WORK/last-edge.json"
+expect_fail "last upward edge" "topology-probe-foundation-159" "fa-cli" "normal edge up the layer order"
+
+for case in empty malformed; do
+  if [ "$case" = empty ]; then
+    printf '%s\n' '{"packages":[],"workspace_members":[]}' >"$WORK/$case.json"
+  else
+    printf '%s\n' '{"packages":[{"id":"p","name":"fa-cli","dependencies":null}],"workspace_members":["p"]}' >"$WORK/$case.json"
+  fi
+  run_case "$case" "$REGISTRY" "$WORK/$case.json"
+  if [ "$RC" -eq 2 ] && grep -q '^UNRUN topology ' "$OUT"; then
+    gate_pass "topology-negative — $case input cannot qualify a partial graph"
+  else
+    gate_fail "topology-negative — $case input returned $RC instead of UNRUN; see $OUT"
+  fi
+done
 
 # 1. fa-verify exists but its row is gone.
 awk 'BEGIN { RS = ""; ORS = "\n\n" } !/name = "fa-verify"/' "$REGISTRY" >"$WORK/no-row.toml"
