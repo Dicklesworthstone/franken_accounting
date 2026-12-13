@@ -80,6 +80,126 @@ fn bank_step() -> Vec<&'static str> {
 }
 
 #[test]
+fn pinned_reviewer_sees_the_original_bank_decisions_but_not_a_later_release() {
+    let f = Fixture::new();
+    let (manifest, confirmed) = imported(&f, "2026-03-31");
+    let attestation = reconcile(&f, &manifest);
+    let pin = head(&f.book);
+    let at = pin.to_string();
+    let mut release = unmatch_args(&confirmed);
+    release.push("--yes".into());
+    ok(
+        &f.book,
+        &release.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    let later = head(&f.book).to_string();
+    let token = f.dir.join("reviewer.token").display().to_string();
+    let issued = ok(
+        &f.book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "bank-history-reviewer",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--op",
+            "reconcile",
+            "--known-at-most",
+            &at,
+            "--out",
+            &token,
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--grant",
+            "reconcile",
+        ],
+    );
+    let before = head(&f.book);
+    for (command, count, expected) in [
+        ("history", "active_count", 1),
+        ("reconciliation", "drifted_count", 0),
+    ] {
+        let args = ["bank", command, "--import", &manifest, "--as-known-at", &at];
+        let mut scoped = vec!["--token", token.as_str()];
+        scoped.extend(args);
+        let event = ok(&f.book, &scoped);
+        assert_eq!(integer(event.get("coordinate").unwrap(), "known_at"), pin);
+        assert_eq!(integer(data(&event), "known_at"), pin);
+        assert_eq!(data(&event), data(&ok(&f.book, &args)));
+        assert_eq!(integer(data(&event), count), expected);
+        assert_ne!(integer(data(&ok(&f.book, &args[..4])), count), expected);
+        if command == "reconciliation" {
+            let receipt = reconciliation_state(&event).get("reconciliation").unwrap();
+            assert_eq!(text(receipt, "attestation_vid"), attestation);
+        }
+        assert!(!event.render().contains("SALE"));
+    }
+    assert_eq!(access_events_since(&f.book, before), 2);
+    let settled = head(&f.book);
+    for command in ["history", "reconciliation", "match", "status"] {
+        for selector in ["HEAD", later.as_str(), "2026-03-31T00:00:00Z", at.as_str()] {
+            if selector == at && matches!(command, "history" | "reconciliation") {
+                continue;
+            }
+            let (exit, event) = run(
+                &f.book,
+                &[
+                    "--token",
+                    &token,
+                    "bank",
+                    command,
+                    "--import",
+                    &manifest,
+                    "--as-known-at",
+                    selector,
+                ],
+            );
+            assert_eq!(exit, 7, "{event:?}");
+            assert_eq!(event.get("book"), Some(&Json::Null));
+            assert_eq!(event.get("coordinate"), Some(&Json::Null));
+        }
+    }
+    assert_eq!(head(&f.book), settled);
+    ok(
+        &f.book,
+        &[
+            "capability",
+            "revoke",
+            "--commitment",
+            text(data(&issued), "commitment"),
+            "--grant",
+            "issue_capability",
+            "--yes",
+        ],
+    );
+    let revoked = head(&f.book);
+    for command in ["history", "reconciliation"] {
+        let (exit, event) = run(
+            &f.book,
+            &[
+                "--token",
+                &token,
+                "bank",
+                command,
+                "--import",
+                &manifest,
+                "--as-known-at",
+                &at,
+            ],
+        );
+        assert_eq!(exit, 7, "{event:?}");
+        assert_eq!(text(data(&event), "refusal_id"), "FA-REF-023");
+        assert_eq!(event.get("coordinate"), Some(&Json::Null));
+    }
+    assert_eq!(head(&f.book), revoked);
+}
+
+#[test]
 fn close_bank_checkpoint_rehearses_retries_and_allows_unrelated_later_cash() {
     let f = Fixture::new();
     let (manifest, _) = imported(&f, "2026-03-31");

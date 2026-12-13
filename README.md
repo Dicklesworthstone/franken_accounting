@@ -2952,9 +2952,16 @@ fa bank import stmt-2026-03.camt053.xml --draft close-03 --instrument OPERATING 
 # An authorized reviewer can reopen the only sealed statement by draft name.
 fa bank match --draft close-03 --grant privileged --book acme.fabook --json
 # If several banks are present, narrow the selection with --instrument.
-# For multiple statements on one bank, use manifest_oid from bank_draft_imported.
+# If the selection is ambiguous, exit 2 returns data.refusal.fix.or_field_change.
+# Choose an instrument from one_of and retry at --as-known-at data.refusal.where.known_at.
+# If that bank has several statements, one_of now lists its exact draft: selectors
+# in receipt order. Pass one unchanged as --import or use the original receipt.
+fa bank match --draft close-03 --instrument OPERATING --grant privileged --book acme.fabook --json
 fa bank match --draft close-03 --instrument OPERATING --import draft:<manifest_oid> --grant privileged --book acme.fabook --json
 # This review needs no file. Add --as-known-at <known_at> for historical replay.
+# For draft_only, compare draft_source.entry_ref.vid and draft_source.recorded_at
+# with control_entry and recorded_at on the original draft import. A supplied
+# preview or book-level statement has draft_source=null, even with the same bytes.
 # A draft_only statement contributes no posting. Its control joins the review
 # witness when the draft has monetary plans. MCP can supply text and draft to
 # fa_bank_import, but current launch profiles cannot disclose sealed statements.

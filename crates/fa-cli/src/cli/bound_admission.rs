@@ -213,21 +213,27 @@ pub(super) fn bound_scope_refusal(
     }
     let mut reach = fa_policy::Reach::whole_book(true);
     if capability.known_at_pin().is_some() {
+        // Both metadata readers recheck current Read + Reconcile authority
+        // and the selected prefix before and after history hydration. Source
+        // replay and writes do not share this admission path.
+        let bank_metadata = matches!(args.positional.as_slice(), [verb, subcommand]
+            if verb == "bank" && matches!(subcommand.as_str(), "history" | "reconciliation"));
+        let functional_registers = matches!(args.positional.as_slice(), [verb, subcommand]
+            if verb == "verify" && subcommand == "registers")
+            && args.switch("--functional");
         reach.observes = if matches!(args.positional.as_slice(), [verb] if verb == "jet" || verb == "benford")
             && let Ok(Some(selection)) = FiscalSelection::parse(args, "--known-at")
         {
             // Only the fiscal execution path guarantees this exact prefix
             // for every member. Keep all other whole-book caveats intact.
             fa_policy::Observes::At(selection.request.known_at)
-        } else if matches!(args.positional.as_slice(), [verb, subcommand]
-            if verb == "verify" && subcommand == "registers")
-            && args.switch("--functional")
+        } else if (bank_metadata || functional_registers)
             && let [value] = args.flag_all("--as-known-at").as_slice()
             && value.bytes().all(|byte| byte.is_ascii_digit())
             && let Ok(sequence) = value.parse::<u64>()
         {
-            // Functional verification binds a recorded snapshot. Instants
-            // still reach HEAD when resolving their TimeEvidence.
+            // Only a single explicit numeric selector binds the snapshot.
+            // Resolving an instant would require HEAD for TimeEvidence.
             fa_policy::Observes::At(CommitSeq(sequence))
         } else {
             crate::query::bound_observation(args)

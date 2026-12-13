@@ -1817,13 +1817,27 @@ mod bank_draft {
 
     #[test]
     fn draft_name_selects_only_one_authorized_statement_at_the_review_prefix() {
+        fn choices<'a>(event: &'a Json, at: i128, field: &str) -> Vec<&'a str> {
+            let refusal = data(event).get("refusal").unwrap();
+            assert_eq!(integer(refusal.get("where").unwrap(), "known_at"), at);
+            let fix = refusal.get("fix").unwrap();
+            assert_eq!(fix.get("rerun_with"), Some(&Json::Null));
+            let change = fix.get("or_field_change").unwrap();
+            assert_eq!(text(change, "field"), field);
+            rows(change, "one_of")
+                .iter()
+                .map(|value| value.as_str().unwrap())
+                .collect()
+        }
+
         let f = close_run::portfolio_fixture();
         close_run::register_bank(&f, "OPERATING", "1000");
         close_run::register_bank(&f, "PAYROLL", "1001");
         let (xml, _) = march_camt_with_eighteen_posted_sales(&f);
         let first = f.file("first.xml", &xml);
         let second = f.file("second.xml", &xml.replace("SALE-20", "ADJUSTED"));
-        let seal = |bank: &str, file: &str| {
+        let third = f.file("third.xml", &xml.replace("SALE-20", "REVISED"));
+        let seal = |draft: &str, bank: &str, file: &str| {
             let event = ok(
                 &f.book,
                 &[
@@ -1833,7 +1847,7 @@ mod bank_draft {
                     "--bank-format",
                     "camt053",
                     "--draft",
-                    "march",
+                    draft,
                     "--instrument",
                     bank,
                     "--as",
@@ -1852,22 +1866,32 @@ mod bank_draft {
             "OPERATING",
         ];
         ok(&f.book, &["draft", "new", "march", "--as", "preparer"]);
+        ok(&f.book, &["draft", "new", "other", "--as", "preparer"]);
+        let outside = seal("other", "OPERATING", &third);
         let empty = head(&f.book);
-        assert_eq!(run_privileged(&f.book, &lookup).0, 2);
+        let (exit, absent) = run_privileged(&f.book, &lookup);
+        assert_eq!(exit, 2);
+        assert!(!absent.render().contains(&outside));
         assert_eq!(head(&f.book), empty);
-        let operating = seal("OPERATING", &first);
+        let operating = seal("march", "OPERATING", &first);
         let first_at = head(&f.book).to_string();
         let original = ok_privileged(&f.book, &lookup);
         assert_eq!(text(data(&original), "instrument"), "OPERATING");
         assert_eq!(text(data(&original), "manifest_oid"), operating);
         assert_eq!(text(data(&original), "continuity"), "draft_only");
         assert_eq!(integer(data(&original), "proposed_count"), 18);
-        let payroll = seal("PAYROLL", &first);
+        let payroll = seal("march", "PAYROLL", &first);
         assert_ne!(operating, payroll);
         let (exit, ambiguous) = run_privileged(&f.book, &lookup);
         assert_eq!(exit, 2);
         assert!(text(data(&ambiguous), "message").contains("more than one"));
         assert!(!ambiguous.render().contains("SALE-"));
+        assert_eq!(
+            choices(&ambiguous, head(&f.book), "instrument"),
+            ["OPERATING", "PAYROLL"]
+        );
+        assert!(!ambiguous.render().contains(&operating));
+        assert!(!ambiguous.render().contains(&payroll));
         let scoped = ok_privileged(&f.book, &by_bank);
         assert_eq!(text(data(&scoped), "manifest_oid"), operating);
         let mut pay = by_bank;
@@ -1875,19 +1899,48 @@ mod bank_draft {
         let scoped = ok_privileged(&f.book, &pay);
         assert_eq!(text(data(&scoped), "manifest_oid"), payroll);
         assert_eq!(integer(data(&scoped), "proposed_count"), 0);
-        let adjusted = seal("OPERATING", &second);
+        let adjusted = seal("march", "OPERATING", &second);
         assert_ne!(operating, adjusted);
-        let after = head(&f.book);
+        let pair_at = head(&f.book);
         let (exit, ambiguous) = run_privileged(&f.book, &by_bank);
         assert_eq!(exit, 2);
         assert!(ambiguous.render().contains("--import draft:"));
-        for manifest in [&operating, &adjusted] {
-            let pin = format!("draft:{manifest}");
+        let pair = choices(&ambiguous, pair_at, "import");
+        assert_eq!(
+            pair,
+            [format!("draft:{operating}"), format!("draft:{adjusted}")]
+        );
+        assert!(!ambiguous.render().contains(&outside));
+        assert!(!ambiguous.render().contains(&payroll));
+        assert_eq!(head(&f.book), pair_at);
+        let revised = seal("march", "OPERATING", &third);
+        let after = head(&f.book);
+        let (exit, all) = run_privileged(&f.book, &by_bank);
+        assert_eq!(exit, 2);
+        let pins = choices(&all, after, "import");
+        assert_eq!(pins, [pair[0], pair[1], &format!("draft:{revised}")]);
+        let (exit, banks) = run_privileged(&f.book, &lookup);
+        assert_eq!(exit, 2);
+        assert_eq!(
+            choices(&banks, after, "instrument"),
+            ["OPERATING", "PAYROLL"]
+        );
+        for (pin, manifest) in pins.into_iter().zip([&operating, &adjusted, &revised]) {
             let mut args = by_bank.to_vec();
-            args.extend(["--import", &pin]);
+            args.extend(["--import", pin]);
             let review = ok_privileged(&f.book, &args);
             assert_eq!(text(data(&review), "manifest_oid"), manifest);
         }
+        let pair_prefix = pair_at.to_string();
+        let mut earlier = by_bank.to_vec();
+        earlier.extend(["--as-known-at", &pair_prefix]);
+        let (exit, prior) = run_privileged(&f.book, &earlier);
+        assert_eq!(exit, 2);
+        assert_eq!(choices(&prior, pair_at, "import"), pair);
+        assert!(!prior.render().contains(&revised));
+        earlier.extend(["--import", pair[1]]);
+        let pinned = ok_privileged(&f.book, &earlier);
+        assert_eq!(text(data(&pinned), "manifest_oid"), adjusted);
         let mut historical = lookup.to_vec();
         historical.extend(["--as-known-at", &first_at]);
         let replay = ok_privileged(&f.book, &historical);
@@ -1899,6 +1952,13 @@ mod bank_draft {
             assert!(!denied.render().contains("SALE-"));
             assert!(!denied.render().contains(&operating));
             assert!(!denied.render().contains("more than one"));
+            assert!(!denied.render().contains("PAYROLL"));
+            assert!(!denied.render().contains("OPERATING"));
+            let refusal = data(&denied).get("refusal").unwrap();
+            assert_eq!(
+                refusal.get("fix").unwrap().get("or_field_change"),
+                Some(&Json::Null)
+            );
         }
         assert_eq!(head(&f.book), after);
     }
@@ -2006,6 +2066,15 @@ mod bank_draft {
         assert_eq!(text(data(&absent), "refusal_id"), "FA-REF-081");
         let first = ok_privileged(&f.book, &review);
         assert_eq!(text(data(&first), "continuity"), "draft_only");
+        let source = data(&first).get("draft_source").unwrap();
+        let reference = source.get("entry_ref").unwrap();
+        assert_eq!(text(reference, "vid"), text(recorded, "control_entry"));
+        assert_eq!(text(reference, "entry_digest").len(), 64);
+        assert_eq!(
+            integer(source, "recorded_at"),
+            integer(recorded, "recorded_at")
+        );
+        assert!(!denied.render().contains(text(reference, "vid")));
         assert!(rows(data(&first), "draft_entries").is_empty());
         assert_eq!(integer(data(&first), "proposed_count"), 18);
         assert_eq!(integer(data(&first), "unmatched_count"), 2);
@@ -2017,6 +2086,7 @@ mod bank_draft {
         assert_eq!(data(&ok_privileged(&f.book, &historical)), data(&first));
         let full = ok_privileged(&f.book, &review);
         let result = data(&full);
+        assert_eq!(result.get("draft_source"), Some(source));
         assert_eq!(
             rows(result, "added_exact_lines"),
             [Json::Int(19), Json::Int(20)]
@@ -2065,6 +2135,8 @@ mod bank_draft {
         let ordinary = ok_privileged(&f.book, &native);
         assert_eq!(text(data(&scoped), "continuity"), "draft_only");
         assert_eq!(text(data(&ordinary), "continuity"), "unlinked");
+        assert_eq!(data(&scoped).get("draft_source"), Some(source));
+        assert_eq!(data(&ordinary).get("draft_source"), Some(&Json::Null));
         assert_ne!(
             rows(data(&scoped), "proposals")[0].get("proposal_digest"),
             rows(data(&ordinary), "proposals")[0].get("proposal_digest")
@@ -2096,6 +2168,7 @@ mod bank_draft {
         );
         assert_eq!(head(&f.book), before);
         assert_eq!(text(data(&review), "continuity"), "unretained_preview");
+        assert_eq!(data(&review).get("draft_source"), Some(&Json::Null));
         assert_eq!(rows(data(&review), "unchanged_exact_lines").len(), 18);
         assert_eq!(
             rows(data(&review), "added_exact_lines"),
@@ -2290,9 +2363,20 @@ mod bank_draft {
         let imported = f.import("governed.csv", "csv", &statement_csv("95.00"));
         let manifest = text(data(&imported), "manifest_oid");
         let at = head(&f.book);
+        let selector = format!("draft:{manifest}");
+        for args in [
+            vec!["bank", "confirm", "--import", manifest, "--draft", "march"],
+            vec!["bank", "confirm", "--import", &selector],
+        ] {
+            let (rc, error) = run_privileged(&f.book, &args);
+            assert_eq!(rc, 2, "{}", error.render());
+            assert!(text(data(&error), "message").contains("--draft"));
+            assert!(error.render().contains("--expect-manifest"));
+            assert!(error.render().contains("without --draft"));
+            assert!(!error.render().contains(manifest));
+        }
         for args in [
             vec!["bank", "import", "absent.xml", "--draft", "march"],
-            vec!["bank", "confirm", "--import", manifest, "--draft", "march"],
             vec![
                 "bank", "match", "--import", manifest, "--draft", "a", "--draft", "b",
             ],

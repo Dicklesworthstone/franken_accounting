@@ -99,6 +99,17 @@ pub(crate) fn bank_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         && args.flag("--account").is_none()
         && args.flag("--previous-import").is_none()
         && args.flag("--layout").is_none();
+    if sub == Some("confirm")
+        && (args.flag("--draft").is_some()
+            || args
+                .flag("--import")
+                .is_some_and(|s| s.starts_with("draft:")))
+    {
+        return Err(usage(
+            "bank confirm cannot use --draft or a draft: receipt",
+            "ask an authorized reviewer to verify the draft and promote any required postings. A separate bank import of the original statement with --expect-manifest must exist. Run bank match on that import without --draft and use its fresh confirmation command for a unique match",
+        ));
+    }
     if args.flag("--draft").is_some() && sub != Some("match") && !draft_import {
         return Err(usage(
             "--draft requires bank match or an unlinked CAMT.053 import with --instrument",
@@ -1273,6 +1284,15 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ordinals(&review.comparison.lost_exact_lines),
             ),
             ("date_suggestions", Json::Arr(suggestions)),
+            (
+                "draft_source",
+                review.draft_source.as_ref().map_or(Json::Null, |record| {
+                    obj(vec![
+                        ("entry_ref", entry_ref_json(&record.entry_ref)),
+                        ("recorded_at", Json::Int(i128::from(record.recorded_at.0))),
+                    ])
+                }),
+            ),
         ]);
     }
     let max_inline = crate::verbs::registry()
@@ -1298,9 +1318,11 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         _ => "none (the statement contains no bank lines)".into(),
     };
     if let Some(review) = review {
-        let next = if review.draft_source.is_some() {
+        let next = if let Some(record) = &review.draft_source {
             format!(
-                "Statement retained in this draft only. Native confirmation requires separate authorized intake with --expect-manifest {}.",
+                "Draft statement control {:032x} recorded at {}. Native confirmation requires separate authorized intake with --expect-manifest {}.",
+                record.entry_ref.vid.0,
+                record.recorded_at.0,
                 hex(&report.manifest_oid.0)
             )
         } else if review.draft_entries.is_empty() && !review.supplied {

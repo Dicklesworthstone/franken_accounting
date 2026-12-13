@@ -203,7 +203,9 @@ pub fn unique_source<V: asupersync::fs::Vfs + Clone>(
         Ok(view) => view,
         Err(r) => return Ok(Err(r)),
     };
-    let mut selected = None;
+    // Keep only selectors, never the sealed payloads. Draft membership is
+    // bounded by MAX_BATCH_ENTRIES and ordered by recording sequence.
+    let mut matches = Vec::new();
     for record in &view.bank_sources {
         ctx.query()
             .checkpoint()
@@ -212,18 +214,51 @@ pub fn unique_source<V: asupersync::fs::Vfs + Clone>(
         if instrument.is_some_and(|vid| vid != source.instrument) {
             continue;
         }
-        if selected.is_some() {
+        matches.push((source.instrument, source.manifest));
+    }
+    match matches.as_slice() {
+        [] => {
             return Ok(Err(usage(
-                "more than one sealed statement matches this draft selection",
-                "narrow by --instrument or use --instrument and --import draft:<manifest_oid> from bank_draft_imported",
+                "no sealed statement matches this open draft at the selected prefix",
+                "check the draft, instrument and prefix, or seal a statement with bank import --draft and --instrument",
             )));
         }
-        selected = Some((source.instrument, source.manifest));
+        [only] => return Ok(Ok(*only)),
+        _ => {}
     }
-    Ok(selected.ok_or_else(|| usage(
-        "no sealed statement matches this open draft at the selected prefix",
-        "check the draft, instrument and prefix, or seal a statement with bank import --draft and --instrument",
-    )))
+
+    // Explicit replay requires both selectors. Offer one field at a time
+    // so a caller cannot pair one bank's code with another bank's receipt.
+    let message = "more than one sealed statement matches this draft selection";
+    let refusal = if instrument.is_some() {
+        let pins = matches
+            .into_iter()
+            .map(|(_, oid)| format!("draft:{}", crate::evidence::hex(&oid.0)))
+            .collect();
+        usage(message, "use --import draft:<manifest_oid> with one of the values in --json refusal.fix.or_field_change.one_of")
+            .or_field_change("import", pins)
+    } else {
+        let mut codes = std::collections::BTreeSet::new();
+        let banks: std::collections::BTreeSet<_> = matches.iter().map(|(vid, _)| *vid).collect();
+        for vid in banks {
+            ctx.query()
+                .checkpoint()
+                .map_err(WriteTxnError::Interrupted)?;
+            let row = db
+                .vertex_at(vid, request.known_at)?
+                .ok_or_else(corrupt_source)?;
+            let code = crate::rows::text(&row, property::CODE, "instrument.code")?;
+            if !row.labels.contains(&label::INSTRUMENT)
+                || fa_model::instrument_vid(book.book_id, &code) != vid
+            {
+                return Err(corrupt_source());
+            }
+            codes.insert(code);
+        }
+        usage(message, "narrow by --instrument using --json refusal.fix.or_field_change.one_of, then select --import draft:<manifest_oid> if needed")
+            .or_field_change("instrument", codes.into_iter().collect())
+    };
+    Ok(Err(refusal.at("known_at", request.known_at.0)))
 }
 
 /// Replay requires full BankStatement disclosure even for the original uploader.

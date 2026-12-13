@@ -2950,6 +2950,13 @@ fn hosted_agent_seals_march_and_reviewer_reopens_the_same_twenty_lines() {
     let event = parse(result.trim()).unwrap();
     let review = event.get("data").unwrap();
     assert_eq!(review.get("continuity"), Some(&s("draft_only")));
+    let source = review.get("draft_source").unwrap();
+    assert_eq!(
+        source.get("entry_ref").unwrap().get("vid"),
+        receipt.get("control_entry")
+    );
+    assert_eq!(source.get("recorded_at"), receipt.get("recorded_at"));
+    assert_eq!(review.get("owner"), receipt.get("owner"));
     let by_name = ok(&[
         "bank",
         "match",
@@ -3264,6 +3271,7 @@ fn hosted_bank_preview_preserves_trunk_and_pins_the_twenty_line_statement() {
             );
             let review = read_content(&response);
             assert_eq!(review.get("continuity"), Some(&s("unretained_preview")));
+            assert_eq!(review.get("draft_source"), Some(&Json::Null));
             assert_eq!(
                 review.get("trunk_closing_difference"),
                 Some(&s("-2.00 USD"))
