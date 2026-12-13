@@ -412,3 +412,150 @@ fn shared_outcome_keys_preserve_authorization_and_atomic_refusals() {
     history.post(&ordinary("changed-resolution"));
     history.verify();
 }
+
+#[test]
+fn raced_reversal_commits_preserve_target_vs_key_conflict_precedence() {
+    let mut history = History::new();
+    let source_a = history.post(&ordinary("race-source-a"));
+    // Give the winning reversal an extra approval so recorded.approvals !=
+    // request.approvals on the losing FCW race (proving post.rs returns
+    // ALREADY_REVERSED rather than obscuring it as IDEMPOTENCY_CONFLICT).
+    let mut rev_a1 = kernel_request(
+        &history.kernel,
+        &reversal(source_a, "race-rev-a1"),
+        history.usd,
+        &history.refs,
+    );
+    let approval_digest = rev_a1.proposal.proposal_digest().expect("digest");
+    let approval = kernel_approve(&mut history.kernel, approval_digest);
+    rev_a1.approvals.push(approval);
+    let rev_a2 = kernel_request(
+        &history.kernel,
+        &reversal(source_a, "race-rev-a2"),
+        history.usd,
+        &history.refs,
+    );
+    let rev_a2_retry = rev_a2.clone();
+    let ctx = history.kernel.ctx();
+    let prep_a1 = match prepare_post(&mut history.kernel.db, &ctx, &history.kernel.book, rev_a1)
+        .expect("prepare rev_a1")
+        .expect("admit rev_a1")
+    {
+        PostPreparation::Ready(prepared) => prepared,
+        PostPreparation::AlreadyRecorded(_) => panic!("fresh reversal must be Ready"),
+    };
+    let prep_a2 = match prepare_post(&mut history.kernel.db, &ctx, &history.kernel.book, rev_a2)
+        .expect("prepare rev_a2")
+        .expect("admit rev_a2")
+    {
+        PostPreparation::Ready(prepared) => prepared,
+        PostPreparation::AlreadyRecorded(_) => panic!("fresh competing reversal must be Ready"),
+    };
+    let db = &mut history.kernel.db;
+    let won = history
+        .kernel
+        .runtime
+        .block_on(prep_a1.commit(db, &ctx))
+        .expect("commit rev_a1")
+        .expect("rev_a1 wins the race");
+    assert!(matches!(won, Posted::Committed { .. }));
+    let head_after_a1 = history.kernel.db.frontier().unwrap();
+    let ctx = history.kernel.ctx();
+    let db = &mut history.kernel.db;
+    let lost = history
+        .kernel
+        .runtime
+        .block_on(prep_a2.commit(db, &ctx))
+        .expect("commit rev_a2")
+        .expect_err("losing reversal with unused key must refuse");
+    assert_eq!(lost.exit, fa_journal::exit::CONFLICT, "{lost}");
+    assert_eq!(history.kernel.db.frontier().unwrap(), head_after_a1);
+    let ctx = history.kernel.ctx();
+    let retried_a = prepare_post(
+        &mut history.kernel.db,
+        &ctx,
+        &history.kernel.book,
+        rev_a2_retry,
+    )
+    .expect("retry rev_a2")
+    .expect_err("retried distinct-key reversal against winner with extra approval must refuse");
+    assert_eq!(
+        retried_a.code,
+        reference_code::ALREADY_REVERSED,
+        "{retried_a}"
+    );
+    assert_eq!(history.kernel.db.frontier().unwrap(), head_after_a1);
+
+    // Simultaneous double-race: target reversed by another key AND loser's own
+    // key occupied by an unrelated commit before loser commits -> FCW conflict
+    // on the stale commit, then key conflict wins on re-plan/retry.
+    let source_b = history.post(&ordinary("race-source-b"));
+    let rev_b1 = kernel_request(
+        &history.kernel,
+        &reversal(source_b, "race-rev-b1"),
+        history.usd,
+        &history.refs,
+    );
+    let rev_b2 = kernel_request(
+        &history.kernel,
+        &reversal(source_b, "race-key-taken"),
+        history.usd,
+        &history.refs,
+    );
+    let rev_b2_retry = rev_b2.clone();
+    let ctx = history.kernel.ctx();
+    let prep_b1 = match prepare_post(&mut history.kernel.db, &ctx, &history.kernel.book, rev_b1)
+        .expect("prepare rev_b1")
+        .expect("admit rev_b1")
+    {
+        PostPreparation::Ready(prepared) => prepared,
+        PostPreparation::AlreadyRecorded(_) => panic!("fresh rev_b1 must be Ready"),
+    };
+    let prep_b2 = match prepare_post(&mut history.kernel.db, &ctx, &history.kernel.book, rev_b2)
+        .expect("prepare rev_b2")
+        .expect("admit rev_b2")
+    {
+        PostPreparation::Ready(prepared) => prepared,
+        PostPreparation::AlreadyRecorded(_) => panic!("fresh rev_b2 must be Ready"),
+    };
+    let db = &mut history.kernel.db;
+    history
+        .kernel
+        .runtime
+        .block_on(prep_b1.commit(db, &ctx))
+        .expect("commit rev_b1")
+        .expect("rev_b1 wins");
+    kernel_post(
+        &mut history.kernel,
+        &ordinary("race-key-taken"),
+        history.usd,
+        &history.refs,
+    )
+    .expect("unrelated key commit succeeds");
+    let head_after_b = history.kernel.db.frontier().unwrap();
+    let ctx = history.kernel.ctx();
+    let db = &mut history.kernel.db;
+    let lost_b = history
+        .kernel
+        .runtime
+        .block_on(prep_b2.commit(db, &ctx))
+        .expect("commit rev_b2")
+        .expect_err("losing reversal whose own key was concurrently taken must refuse");
+    assert_eq!(lost_b.exit, fa_journal::exit::CONFLICT, "{lost_b}");
+    assert_eq!(history.kernel.db.frontier().unwrap(), head_after_b);
+    let ctx = history.kernel.ctx();
+    let retried_b = prepare_post(
+        &mut history.kernel.db,
+        &ctx,
+        &history.kernel.book,
+        rev_b2_retry,
+    )
+    .expect("retry rev_b2")
+    .expect_err("retried reversal whose own key is occupied must report IDEMPOTENCY_CONFLICT");
+    assert_eq!(
+        retried_b.code,
+        reference_code::IDEMPOTENCY_CONFLICT,
+        "{retried_b}"
+    );
+    assert_eq!(history.kernel.db.frontier().unwrap(), head_after_b);
+}
