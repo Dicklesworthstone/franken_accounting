@@ -64,7 +64,7 @@ fn run_fa_one(cwd: &Path, book: &Path, args: &[&str]) -> Result<Json> {
         .ok_or_else(|| format!("fa {args:?} emitted no lines"))
 }
 
-fn data<'a>(event: &'a Json) -> Result<&'a Json> {
+fn data(event: &Json) -> Result<&Json> {
     event
         .get("data")
         .ok_or_else(|| format!("missing data: {event:?}"))
@@ -95,7 +95,7 @@ fn head_seq(cwd: &Path, book: &Path) -> Result<u64> {
 }
 
 fn unhex(text: &str) -> Result<Vec<u8>> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err(format!("odd hex length: {}", text.len()));
     }
     (0..text.len() / 2)
