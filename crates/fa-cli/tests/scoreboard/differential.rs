@@ -11,7 +11,7 @@
 //! proves via a planted divergence + `ddmin` shrinker that disagreement fails
 //! loudly and reduces to a minimal counterexample.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 use asupersync::{Budget, Cx};
@@ -375,21 +375,35 @@ fn transition_both(
                     )
                     .proposal_digest()
                     .expect("digest");
-                    let ctx = k.ctx();
-                    let db = &mut k.db;
-                    let book = &k.book;
-                    let req = ApprovalRequest {
-                        capability: Capability::embedded(VId(70), &["approve"]).expect("approve"),
-                        approved_proposal_digest: digest,
-                        role: 0,
+                    // Match the oracle's full quorum. A missing second approval
+                    // would mask the case exclusion on a locked-period reopen.
+                    let count = if matches!(t, PeriodTransition::Reopen { .. })
+                        && matches!(from, PeriodState::Closed | PeriodState::Locked)
+                    {
+                        2
+                    } else {
+                        1
                     };
-                    let app = k
-                        .runtime
-                        .block_on(async move { record_approval(db, &ctx, book, req).await })
-                        .expect("kernel")
-                        .expect("approval")
-                        .approval();
-                    vec![app]
+                    let mut approvals = Vec::new();
+                    for approver in 70..70 + count {
+                        let ctx = k.ctx();
+                        let db = &mut k.db;
+                        let book = &k.book;
+                        let req = ApprovalRequest {
+                            capability: Capability::embedded(VId(approver), &["approve"])
+                                .expect("approve"),
+                            approved_proposal_digest: digest,
+                            role: 0,
+                        };
+                        let app = k
+                            .runtime
+                            .block_on(async move { record_approval(db, &ctx, book, req).await })
+                            .expect("kernel")
+                            .expect("approval")
+                            .approval();
+                        approvals.push(app);
+                    }
+                    approvals
                 }
                 Err(_) => Vec::new(),
             }
@@ -421,6 +435,14 @@ fn transition_both(
         })
         .expect("kernel");
     let mr = oracle.transition_with_reason(code, t, 1);
+    if from == Some(PeriodState::Locked)
+        && matches!(t, PeriodTransition::Reopen { .. })
+        && mr != Err(fa_reference::code::SOD)
+    {
+        return Err(format!(
+            "step {step}: expected a case-bound reopen refusal for {code}, got {mr:?}"
+        ));
+    }
     match (kr, mr) {
         (Ok(done), Ok((of, ot))) => {
             if done.from != of || done.to != ot {
@@ -548,7 +570,7 @@ fn run_seed(
     let mut cov = Coverage::default();
     let mut replay_log: Vec<RecordedOp> = Vec::new();
 
-    // Open Feb and Mar up front; Jan starts Future and opens on step 0, Apr stays Future initially.
+    // Open Feb and Mar up front. Jan opens on step 8. Apr stays Future.
     for (idx, code) in ["FY2026-P02", "FY2026-P03"].iter().enumerate() {
         let t_id = 10_000 + idx as u64;
         if transition_both(&mut k, &mut oracle, code, PeriodTransition::Open, t_id)? {
@@ -656,13 +678,19 @@ fn run_seed(
                     PeriodTransition::Lock,
                     step as u64,
                 ));
+            } else if subset.is_none() {
+                return Err(format!(
+                    "step {step}: failed to lock FY2026-P02 before the reopen probe"
+                ));
             }
             // Also attempt illegal Reopen without case on Locked period.
             let _ = transition_both(
                 &mut k,
                 &mut oracle,
                 "FY2026-P02",
-                PeriodTransition::Reopen { has_case: false },
+                PeriodTransition::Reopen {
+                    to: PeriodState::Open,
+                },
                 step as u64 + 1000,
             )?;
             continue;
