@@ -1956,6 +1956,24 @@ fa-verify report liquidity.fab --key <trusted-checkpoint-public-key> \
   --receipt liquidity.receipt --json
 ```
 
+To find the first unfunded installment, read `data.liquidity_envelopes` on
+`procedure_run` or `detail.liquidity_envelopes` on the verifier's procedure
+check. Each unit and legal entity has its own row, including funded scopes.
+The v6 inline schedule applies outflows first and assumes no future receipts.
+`first_breach_date` is the first day cash falls below zero. For arrears this
+can be the as-of date. `triggering_entry`, `triggering_ordinal` and
+`triggering_due_date` identify the original journal leg and installment.
+`triggering_amount_mantissa` gives its unpaid amount after settlement relief.
+`peak_deficit_mantissa` measures the largest shortfall through the horizon,
+which can occur later. Mantissas are exact decimal strings in the unit's
+minor units.
+
+A funded schedule has a null breach date and zero peak deficit. An unscheduled
+book screen has a null list. The verifier recomputes the path from the signed
+report's disclosed journal inputs. Each row's `certificate_digest` identifies
+the liquidity calculation. Use the outer report certificate to authenticate
+the book, scope and evidence. Neither result determines legal insolvency.
+
 This portable profile requires a historical `cash` role and a positive checked
 `horizon_days` value. Live original entries carrying `obligation_maturity`
 select contractual replay: every open liability must have complete declared

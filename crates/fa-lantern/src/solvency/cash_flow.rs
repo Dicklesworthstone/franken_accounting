@@ -192,6 +192,9 @@ pub struct UnitCashFlowSolvency {
     pub shortfall: i128,
     pub surplus: i128,
     pub selected_obligations: Vec<(VId, u16, DateDay, i128)>,
+    /// Entry, leg, contractual due date and remaining amount of the first
+    /// unfunded booked installment. External commitments have no booked leg.
+    pub triggering_installment: Option<(VId, u16, DateDay, i128)>,
     pub liquidity_envelope: LiquidityEnvelope,
     pub closure_documents: Vec<Oid>,
     pub certificate_digest: [u8; 32],
@@ -1115,6 +1118,18 @@ pub(crate) fn evaluate_cash_flow_position(
             &[],
         )?;
 
+        // Only the leading selected obligations have journal coordinates.
+        // The evaluator sorts its own copy, leaving these pairs intact.
+        let triggering_installment = liquidity_envelope
+            .triggering_obligation_oid
+            .and_then(|oid| {
+                envelope_outflows
+                    .iter()
+                    .zip(&acc.selected_obligations)
+                    .find_map(|(outflow, installment)| {
+                        (outflow.obligation_oid == oid).then_some(*installment)
+                    })
+            });
         units.insert(
             key,
             UnitCashFlowSolvency {
@@ -1132,6 +1147,7 @@ pub(crate) fn evaluate_cash_flow_position(
                 shortfall,
                 surplus,
                 selected_obligations: acc.selected_obligations,
+                triggering_installment,
                 liquidity_envelope,
                 closure_documents,
                 certificate_digest,

@@ -2671,6 +2671,122 @@ fn read_content(response: &fa_cli::json::Json) -> fa_cli::json::Json {
 }
 
 #[test]
+fn hosted_cash_flow_keeps_the_socket_and_mcp_liquidity_paths_identical() {
+    use fa_cli::json::{Json, obj, parse, s};
+
+    let dir = tmp("hosted-liquidity");
+    let (book, evidence) = book(&dir);
+    let b = book.to_str().unwrap();
+    let payable = write(
+        &dir,
+        "payable.json",
+        r#"{"code":"2000","name":"Payables","type":"Liability","unit":"USD"}"#,
+    );
+    ok(&[
+        "chart",
+        "open",
+        &payable,
+        "--opened",
+        "2026-03-01",
+        "--book",
+        b,
+        "--json",
+    ]);
+    ok(&["chart", "role", "1000", "cash", "--book", b, "--json"]);
+    // The March fixture has a 10.00 overdraft. Booking the payable funds
+    // cash by 30.00, leaving 20.00 to meet the two installments.
+    let obligation = write(
+        &dir,
+        "payable-intent.json",
+        r#"{"effective_date":"2026-03-21","idempotency_key":"loan","legs":[
+        {"side":"debit","account":"1000","amount":"30.00 USD"},
+        {"side":"credit","account":"2000","amount":"30.00 USD"}],
+        "obligation_maturity":[{"ordinal":1,"status":"contractual","installments":[
+        {"due_date":"2026-04-10","amount":"20.00 USD"},
+        {"due_date":"2026-04-30","amount":"10.00 USD"}]}]}"#,
+    );
+    ok(&[
+        "post",
+        "--intent",
+        &obligation,
+        "--evidence",
+        &evidence,
+        "--book",
+        b,
+        "--json",
+    ]);
+    let token = dir.join("forensics.token");
+    let token = token.to_str().unwrap();
+    ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "liquidity-reader",
+        "--profile",
+        "agent",
+        "--op",
+        "read",
+        "--out",
+        token,
+        "--as",
+        "steward",
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--book",
+        b,
+        "--json",
+    ]);
+    let cli = || {
+        let line = ok(&[
+            "procedure",
+            "run",
+            "solvency.cash_flow_test",
+            "--effective-through",
+            "2026-03-31",
+            "--param",
+            "horizon_days=30",
+            "--book",
+            b,
+            "--json",
+        ]);
+        parse(line.trim())
+            .unwrap()
+            .get("data")
+            .unwrap()
+            .get("liquidity_envelopes")
+            .unwrap()
+            .clone()
+    };
+    let expected = cli();
+    let paths = expected.as_arr().unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0].get("first_breach_date"), Some(&s("2026-04-30")));
+    assert_eq!(paths[0].get("peak_deficit_mantissa"), Some(&s("1000")));
+    assert_eq!(paths[0].get("point_count"), Some(&Json::Int(3)));
+    with_hosted_mcp(b, "fa.forensics", token, None, |tool| {
+        let response = tool(
+            "fa_forensics_procedure",
+            obj(vec![
+                ("action", s("run")),
+                ("id", s("solvency.cash_flow_test")),
+                ("effective_through", s("2026-03-31")),
+                ("param", Json::Arr(vec![s("horizon_days=30")])),
+            ]),
+        );
+        assert_ne!(
+            response.get("isError"),
+            Some(&Json::Bool(true)),
+            "{response:?}"
+        );
+        let hosted = read_content(&response);
+        assert_eq!(hosted.get("liquidity_envelopes"), Some(&expected));
+        assert_eq!(cli(), expected);
+    });
+}
+
+#[test]
 fn hosted_consolidation_and_socket_replay_the_same_pinned_native_books() {
     use fa_cli::cli::{Files, Stdin};
     use fa_cli::json::{Json, obj, parse, s};
