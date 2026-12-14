@@ -4,7 +4,7 @@ use fa_money::rounding::RoundingLaw;
 use fa_statements::{Account, AccountBalance, Statement};
 use fa_time::DateDay;
 
-use crate::consolidation::totals_with;
+use crate::consolidation::{consolidate_declared_with_openings, totals_with};
 use crate::intercompany::push_reversing_leg;
 use crate::nci::{attribute_nci, ownership_attribution_order};
 use crate::{
@@ -13,9 +13,8 @@ use crate::{
     BridgeExplanation, ConcordatError, ConsolidationInput, EliminationEntry, EntityMemberInput,
     IncomeInput, IntercompanyPairKind, IntercompanyPairSpec, MatchedIntercompanyPair,
     OpeningIntercompanyPair, OwnershipSpec, StockIntercompanyEndpoint, StockIntercompanyPair,
-    consolidate, consolidate_declared, consolidate_declared_with_openings,
-    consolidate_declared_with_stock_attribution, match_intercompany_pairs, nets_of,
-    reconcile_book_to_book, round_bps_share,
+    consolidate, consolidate_declared, consolidate_declared_with_stock_attribution,
+    match_intercompany_pairs, nets_of, reconcile_book_to_book, round_bps_share,
 };
 
 fn account(id: u128, code: &str, name: &str, account_type: u8) -> Account {

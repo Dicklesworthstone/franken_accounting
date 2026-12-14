@@ -519,7 +519,7 @@ fn ownership_accounts(
 ) -> Result<(), ConcordatError> {
     let mut sorted: Vec<_> = ownership.iter().collect();
     sorted.sort_by_key(|owner| (owner.parent_entity, owner.subsidiary_entity));
-    super::ownership_attribution_order(&sorted, entities)?;
+    crate::nci::ownership_attribution_order(&sorted, entities)?;
     let nci_accounts: BTreeSet<_> = ownership
         .iter()
         .filter_map(|owner| owner.nci_equity_account_id)

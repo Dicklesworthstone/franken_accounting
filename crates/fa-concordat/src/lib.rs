@@ -26,10 +26,8 @@ pub use book_to_book::{
     AdjustmentLayerLeg, BookKind, BookToBookBridge, BookToBookBridgeRow, BookToBookInput,
     BookToBookReasonCode, BridgeExplanation, reconcile_book_to_book,
 };
+pub(crate) use consolidation::consolidate_declared_with_stock_attribution;
 pub use consolidation::{consolidate, consolidate_declared};
-pub(crate) use consolidation::{
-    consolidate_declared_with_openings, consolidate_declared_with_stock_attribution,
-};
 pub use intercompany::match_intercompany_pairs;
 
 use core::fmt;
