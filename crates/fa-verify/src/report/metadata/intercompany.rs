@@ -65,7 +65,7 @@ pub(in crate::report) fn validate_pairs(
     };
     let unit = legs.first().map(|leg| leg.unit);
     let mut entities = Vec::with_capacity(details.len());
-    let mut unit_totals = BTreeMap::<(u128, u16), (i128, i128)>::new();
+    let mut unit_totals = BTreeMap::<(u128, u32), (i128, i128)>::new();
     let mut base_totals = BTreeMap::<u128, (i128, i128)>::new();
     for (leg, detail) in legs.iter().zip(details) {
         if leg.mantissa < 0 {
@@ -400,6 +400,13 @@ mod tests {
         let parsed = validate_pairs(&v2, &legs, &details).unwrap();
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].difference, Some(4));
+        // Unit IDs are wider than leg ordinals. Even with balanced base
+        // amounts, two native units sharing their low 16 bits cannot net.
+        let mut wide = legs.clone();
+        wide[0].unit = 65_537;
+        assert!(validate_pairs(&v2, &wide, &details).is_err());
+        wide[1].unit = 65_537;
+        assert_eq!(validate_pairs(&v2, &wide, &details).unwrap(), parsed);
         for end in 0..v2.len() {
             assert!(validate_pairs(&v2[..end], &legs, &details).is_err());
         }
