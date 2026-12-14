@@ -58,7 +58,7 @@
 
 > **Gate rule:** Gate met only when every row is `works`.
 
-- **Plan §19 transcription BLAKE3:** `1b846fd2e9fead56d46bc81eec807e23aec956c64c17ac57097916189078568a` (55 verbatim clauses: `works`: **40**, `refused`: **2**, `absent`: **13**)
+- **Plan §19 transcription BLAKE3:** `1b846fd2e9fead56d46bc81eec807e23aec956c64c17ac57097916189078568a` (55 verbatim clauses: `works`: **41**, `refused`: **2**, `absent`: **12**)
 
 | Gate | Works | Lawful Refusal | Absent | Total | Gate Status |
 |---|---:|---:|---:|---:|---|
@@ -66,7 +66,7 @@
 | `Genesis` | 9 | 2 | 0 | 11 | **UNMET** |
 | `G1` | 7 | 0 | 0 | 7 | **MET** |
 | `G2` | 7 | 0 | 3 | 10 | **UNMET** |
-| `G3` | 4 | 0 | 4 | 8 | **UNMET** |
+| `G3` | 5 | 0 | 3 | 8 | **UNMET** |
 | `G4` | 0 | 0 | 6 | 6 | **UNMET** |
 
 ### Gate Criteria Detail
@@ -117,7 +117,7 @@
 | `G3-01` | `G3` | `registry` | `registry` | `—` | `absent` | `2` | `error` | `fa-z5u` | the full verb registry across CLI/daemon/MCP with the parity gate green |
 | `G3-02` | `G3` | `agent-campaign` | `agent-campaign` | `—` | `absent` | `2` | `error` | `fa-y6eu` | fresh-context simulated agents complete every §15.6 workflow with zero `useless_error` outcomes in the intent corpus |
 | `G3-03` | `G3` | `registry` | `registry` | `—` | `works` | `0` | `registry_ok` | `—` | SoD and caveats enforced at commit (FA-INV-10 full) |
-| `G3-04` | `G3` | `cli` | `cli` | `—` | `absent` | `2` | `error` | `fa-bwri` | statements and consolidation certified |
+| `G3-04` | `G3` | `cli` | `cli` | `—` | `works` | `0` | `statements_and_consolidation_certified` | `—` | statements and consolidation certified |
 | `G3-05` | `G3` | `measurement` | `measurement` | `FA-ART-CAL-01` | `works` | `0` | `measurement_ok` | `—` | Lantern's procedures with evidence rows and measured precision/recall |
 | `G3-06` | `G3` | `cli` | `cli` | `—` | `works` | `0` | `exports_with_proofs_ok` | `—` | ADS/SAF-T exports with proofs |
 | `G3-07` | `G3` | `cli` | `cli` | `—` | `works` | `0` | `demo_initialized` | `—` | `fa demo init` scenarios |

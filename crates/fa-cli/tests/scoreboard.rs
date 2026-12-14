@@ -47,6 +47,8 @@ mod differential;
 mod genesis;
 #[path = "scoreboard/recipient.rs"]
 mod recipient;
+#[path = "scoreboard/statements_consolidation.rs"]
+mod statements_consolidation;
 
 const SCOREBOARD_DOC: &str = include_str!("../../../docs/VISION_AND_GATE_SCOREBOARD.md");
 const SCOREBOARD_TOML: &str = include_str!("../../../registries/scoreboard.toml");
@@ -943,6 +945,9 @@ fn run_typed_probe(
             "g2_witnessed_extension" => recipient::witnessed_extension(),
             "g1_polish_bar_suite" => polish_bar_suite(&argv[1..]),
             "g2_restatement_cases_with_diff_certificates" => restatement_cases_suite(),
+            "g3_statements_and_consolidation_certified" => {
+                statements_consolidation::g3_statements_and_consolidation_certified()
+            }
             "g3_ads_saft_exports_with_proofs" => exports_with_proofs_suite(),
             name if argv.len() == 1 && name.starts_with('g') && name.contains('_') => {
                 ProbeOutcome::err(format!("absent CLI gate suite `{name}`"))

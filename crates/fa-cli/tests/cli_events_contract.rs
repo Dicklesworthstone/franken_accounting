@@ -5481,6 +5481,24 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
         "2026-02-02",
     ]));
     assert_eq!(arr(&forecast, "periods").len(), 2);
+    let progress = doc(&run_assets(&[
+        "schedule",
+        "recognize",
+        "--account",
+        "2300",
+        "--source",
+        field(&prepaid, "vid").unwrap(),
+        "--leg",
+        "1",
+        "--start",
+        "2026-01-31",
+        "--end",
+        "2026-02-02",
+        "--progress",
+        "--revenue",
+        "4000",
+    ]));
+    assert_eq!(text(&progress, "revenue"), "4000");
     run_assets(&["chart", "lot-policy", "show", "--account", "1400"]);
     let lot_policy = |account: &'static str, key: &'static str| {
         [

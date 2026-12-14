@@ -960,10 +960,9 @@ criterion = "statements and consolidation certified"
 evidence_class = "cli"
 probe_kind = "cli"
 argv = ["g3_statements_and_consolidation_certified"]
-expected = "absent"
-expected_exit = 2
-expected_event = "error"
-bead = "fa-bwri"
+expected = "works"
+expected_exit = 0
+expected_event = "statements_and_consolidation_certified"
 
 [[gate_criterion]]
 id = "G3-05"
