@@ -27,11 +27,21 @@ use crate::json::{Json, obj, s};
 
 const EXAMPLE: &str = "fa consolidate --period FY2026-P03 [--functional] [--branch trunk|draft:<name>|scenario:<name>] [--as-known-at HEAD|<seq>|<RFC3339>] [--certify] [--certificate-out <new-file>] --book <dir> --json";
 
-pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    if ["--input", "--review-out", "--review", "--digest"]
+fn multi_book_request(args: &Args) -> bool {
+    ["--input", "--review-out", "--review", "--digest"]
         .iter()
         .any(|flag| args.flag(flag).is_some())
-    {
+}
+
+pub(crate) fn admit_member_access(ctx: &Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if multi_book_request(args) {
+        multi_book::admit_host(ctx)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if multi_book_request(args) {
         return multi_book::command(ctx, args);
     }
     if args.flag("--output").is_some() {

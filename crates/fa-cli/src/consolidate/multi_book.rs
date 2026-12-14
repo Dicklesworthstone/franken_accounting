@@ -196,15 +196,18 @@ struct MemberReader<'a> {
     previous: Option<&'a NativeMultiBookConsolidation>,
 }
 
-fn host_only() -> Fail {
-    Refusal::new(
+pub(super) fn admit_host(ctx: &Ctx<'_>) -> Result<(), Fail> {
+    if ctx.authority().is_none() && !ctx.routed_through_daemon() {
+        return Ok(());
+    }
+    Err(Refusal::new(
         fa_journal::refusal::code::CAPABILITY,
         exit::SAFETY,
         "native multi-book consolidation opens member directories only in the unbound host CLI",
         "plan §14.2 (a bound book or daemon request cannot acquire authority over arbitrary host books)",
         "run fa consolidate --input members.json --book <group-dir> directly on the host without a token or daemon",
     )
-    .into()
+    .into())
 }
 
 fn options(args: &Args) -> Result<(), Fail> {
@@ -927,9 +930,7 @@ fn run_period(
 }
 
 pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    if ctx.authority().is_some() || ctx.routed_through_daemon() {
-        return Err(host_only());
-    }
+    admit_host(ctx)?;
     options(args)?;
     let input = args.require("--input", "members.json or -")?;
     let period = args.require("--period", "one group period")?;

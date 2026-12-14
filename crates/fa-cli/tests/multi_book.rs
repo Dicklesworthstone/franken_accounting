@@ -1684,22 +1684,32 @@ fn native_multi_book_cli_denies_bound_and_daemon_host_paths_before_input() {
         .clone()
         .with_files(missing.parent().map(Path::to_owned))
         .unwrap();
-    let (exit, output) = run_with_authority(
-        &export,
-        Books::Dir,
-        Files {
-            cwd: missing.parent().map(Path::to_owned),
-            stdin: Stdin::Missing,
-        },
-        &rooted,
-        true,
-    );
-    assert_eq!(exit, 7, "{output:?}");
-    assert!(
-        output.stdout.contains("native multi-book consolidation"),
-        "{output:?}"
-    );
-    assert!(!missing.exists());
+    let check_rooted = |request: &[String]| {
+        let (exit, output) = run_with_authority(
+            request,
+            Books::Dir,
+            Files {
+                cwd: missing.parent().map(Path::to_owned),
+                stdin: Stdin::Missing,
+            },
+            &rooted,
+            true,
+        );
+        assert_eq!(exit, 7, "{output:?}");
+        let event = json::parse(output.stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(event.get("book"), Some(&Json::Null));
+        assert_eq!(event.get("coordinate"), Some(&Json::Null));
+        assert_eq!(text(&data(&output.stdout), "refusal_id"), "FA-REF-011");
+        assert!(
+            output.stdout.contains("native multi-book consolidation"),
+            "{output:?}"
+        );
+        assert!(!missing.exists());
+    };
+    check_rooted(&export);
+    let mut manifest = argv.clone();
+    *manifest.iter_mut().find(|v| *v == "-").unwrap() = "missing.json".to_owned();
+    check_rooted(&manifest);
     assert!(!missing.parent().unwrap().join("forbidden.bin").exists());
 
     let f = Fixture::new();
@@ -1741,6 +1751,8 @@ fn native_multi_book_cli_denies_bound_and_daemon_host_paths_before_input() {
     ] {
         let mut request = argv.clone();
         request.extend(flags.into_iter().map(str::to_string));
+        check_rooted(&request);
+        assert!(!missing.parent().unwrap().join("forbidden.review").exists());
         let (exit, output) = run_with_authority(
             &request,
             Books::Dir,

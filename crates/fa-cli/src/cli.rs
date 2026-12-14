@@ -1970,6 +1970,18 @@ fn dispatch_with(
     if !admitted {
         admit_bound_command(ctx, verb, args)?;
     }
+    // A files root grants no authority over member books. Refuse before
+    // opening a cold group or resolving any paths. Without a root, retain
+    // the argument-only path errors below.
+    if verb.name == "consolidate"
+        && (ctx.authority().is_some_and(|a| a.files().is_some())
+            || ctx
+                .daemon_files
+                .as_ref()
+                .is_some_and(|d| d.files_root.is_some()))
+    {
+        crate::consolidate::admit_member_access(ctx, args)?;
+    }
     if !host_path_arguments(&verb.name, args).is_empty()
         && let Some(authority) = &ctx.authority
         // Without a files root, the next check rejects the request from its
