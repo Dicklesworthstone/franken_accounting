@@ -60,6 +60,7 @@ pub mod period_history;
 pub mod plan;
 pub mod policy;
 pub mod post;
+pub mod principal;
 pub mod principal_key;
 pub mod production;
 pub mod projections;
@@ -227,6 +228,11 @@ pub use post::{
     Capability, CarriedHistory, PostPreparation, PostRequest, Posted, PreparedPost,
     decide_admissibility_cell, explain_entry_lineage, post, post_carrying, post_replacement_pair,
     prepare_post, superseded_by,
+};
+pub use principal::{
+    PrincipalRecorded, PrincipalRegistrationRequest, RegisteredPrincipal, SCHEMA_CHANGE_PRINCIPAL,
+    current_principal, current_principal_at, principal_generation_vid, principal_vertex_vid,
+    register_principal,
 };
 pub use principal_key::{
     KeyGeneration, KeyRegistered, PrincipalKeyRequest, principal_key_vid, read_principal_keys,

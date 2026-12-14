@@ -29,6 +29,7 @@ pub mod capability;
 pub mod decision;
 pub mod denial;
 pub mod op;
+pub mod principal;
 pub mod principal_key;
 pub mod sod;
 
@@ -51,6 +52,11 @@ pub use decision::{
 };
 pub use denial::Denial;
 pub use op::Op;
+pub use principal::{
+    MAX_MODEL_FAMILY_BYTES, MAX_PRINCIPAL_GENERATIONS, MAX_PRINCIPAL_TEXT_BYTES,
+    PRINCIPAL_DIGEST_DOMAIN, PRINCIPAL_FORMAT_VERSION, PrincipalError, PrincipalKind,
+    PrincipalRecord,
+};
 pub use principal_key::{PrincipalKey, PrincipalSignature, PrincipalSigner, SignatureVerifier};
 pub use sod::{
     Approver, AuthorityGraph, AuthorityVertex, CachedJudgment, ConservedRightsPool,

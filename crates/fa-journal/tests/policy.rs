@@ -4631,3 +4631,372 @@ fn session_lineage_exclusion_refuses_shared_lineage() {
         .unwrap()
         .expect("issued restate token is admitted");
 }
+
+/// fa-651f: Journaled `Principal` vertices (Human/Service/Agent with
+/// `model_family`) materialize `label::PRINCIPAL` vertices with append-only
+/// generations and drive live `model_family` SoD enforcement at commit time.
+#[test]
+fn principal_vertices_journal_and_enforce_live_model_family_sod() {
+    use fa_journal::{
+        PrincipalRegistrationRequest, current_principal, principal_vertex_vid, register_principal,
+    };
+    use fa_model::symbols::{label, relation};
+    use fa_policy::{PrincipalKind, PrincipalRecord};
+
+    let mut h = harness();
+    h.close_march();
+
+    let steward_cap = human(PREPARER, &["issue_capability"]);
+    let agent_cap = Capability::new(AGENT, Profile::Agent, &[Op::Post], PREPARER).unwrap();
+
+    // Named principals whose VIds match `principal_vid(display_name)`.
+    let prep_name = "svc-claude-preparer";
+    let same_fam_name = "svc-claude-approver";
+    let diff_fam_name = "svc-gpt-approver";
+    let human_name = "human-controller";
+    let prep_vid = fa_model::principal_vid(prep_name);
+    let same_fam_vid = fa_model::principal_vid(same_fam_name);
+    let diff_fam_vid = fa_model::principal_vid(diff_fam_name);
+    let human_vid = fa_model::principal_vid(human_name);
+
+    let reg = |db: &mut fgdb::Database<fgdb::MemVfs>,
+               ctx: &PurposeContexts,
+               book: &fa_journal::BookContext,
+               cap: Capability,
+               record: PrincipalRecord,
+               key: &[u8]| {
+        run(register_principal(
+            db,
+            ctx,
+            book,
+            PrincipalRegistrationRequest {
+                capability: cap,
+                record,
+                effective_date: DateDay(20_520),
+                idempotency_key: key.to_vec(),
+                description: "register principal".into(),
+            },
+        ))
+        .unwrap()
+    };
+
+    // Planted negative 1: an Agent capability cannot register Principal vertices.
+    let agent_rec = PrincipalRecord::new(
+        h.book.book_id,
+        PrincipalKind::Agent,
+        "self-declared-agent",
+        Some("cli".into()),
+        Some("claude-4".into()),
+        None,
+        0,
+    );
+    let before = h.db.frontier().unwrap();
+    let refused = reg(
+        &mut h.db,
+        &h.ctx,
+        &h.book,
+        agent_cap,
+        agent_rec,
+        b"agent-reg-1",
+    )
+    .unwrap_err();
+    assert_eq!((refused.code, refused.exit), ("FA-REF-013", exit::SAFETY));
+    assert_eq!(h.db.frontier().unwrap(), before);
+
+    // Register generation 0 for preparer (Service, claude-4), same-family approver (Service, claude-4),
+    // distinct-family approver (Service, gpt-5), and Human controller (no model_family).
+    let prep_rec = PrincipalRecord::new(
+        h.book.book_id,
+        PrincipalKind::Service,
+        prep_name,
+        Some("fa-daemon".into()),
+        Some("claude-4".into()),
+        Some("sess-p".into()),
+        0,
+    );
+    let r0 = reg(
+        &mut h.db,
+        &h.ctx,
+        &h.book,
+        steward_cap.clone(),
+        prep_rec.clone(),
+        b"reg-prep-0",
+    )
+    .expect("register preparer gen 0");
+    assert!(!r0.already_recorded);
+    assert_eq!(r0.generation, 0);
+    assert_eq!(r0.principal, prep_vid);
+    assert_eq!(
+        r0.principal_vertex,
+        principal_vertex_vid(h.book.book_id, prep_vid, 0)
+    );
+    let vrow =
+        h.db.vertex(r0.principal_vertex)
+            .unwrap()
+            .expect("label::PRINCIPAL vertex materialized");
+    assert_eq!(vrow.labels, vec![label::PRINCIPAL]);
+
+    // Idempotent retry returns already_recorded = true without moving frontier.
+    let head = h.db.frontier().unwrap();
+    let retry = reg(
+        &mut h.db,
+        &h.ctx,
+        &h.book,
+        steward_cap.clone(),
+        prep_rec.clone(),
+        b"reg-prep-0",
+    )
+    .expect("idempotent retry");
+    assert!(retry.already_recorded);
+    assert_eq!(retry.recorded_at, r0.recorded_at);
+    assert_eq!(h.db.frontier().unwrap(), head);
+
+    // Conflicting retry on the same slot refuses with IDEMPOTENCY_CONFLICT (FA-REF-006).
+    let conflict_rec = PrincipalRecord::new(
+        h.book.book_id,
+        PrincipalKind::Service,
+        prep_name,
+        Some("fa-daemon".into()),
+        Some("gpt-5".into()),
+        None,
+        0,
+    );
+    let conflict = reg(
+        &mut h.db,
+        &h.ctx,
+        &h.book,
+        steward_cap.clone(),
+        conflict_rec,
+        b"reg-prep-conflict",
+    )
+    .unwrap_err();
+    assert_eq!(
+        (conflict.code, conflict.exit),
+        ("FA-REF-006", exit::CONFLICT)
+    );
+
+    // Register the remaining principals.
+    let same_fam_rec = PrincipalRecord::new(
+        h.book.book_id,
+        PrincipalKind::Service,
+        same_fam_name,
+        Some("fa-reviewer".into()),
+        Some("claude-4".into()),
+        None,
+        0,
+    );
+    reg(
+        &mut h.db,
+        &h.ctx,
+        &h.book,
+        steward_cap.clone(),
+        same_fam_rec,
+        b"reg-same-0",
+    )
+    .expect("register same-family");
+
+    let diff_fam_rec = PrincipalRecord::new(
+        h.book.book_id,
+        PrincipalKind::Service,
+        diff_fam_name,
+        Some("fa-reviewer".into()),
+        Some("gpt-5".into()),
+        None,
+        0,
+    );
+    reg(
+        &mut h.db,
+        &h.ctx,
+        &h.book,
+        steward_cap.clone(),
+        diff_fam_rec,
+        b"reg-diff-0",
+    )
+    .expect("register diff-family");
+
+    let human_rec = PrincipalRecord::new(
+        h.book.book_id,
+        PrincipalKind::Human,
+        human_name,
+        None,
+        None,
+        None,
+        0,
+    );
+    reg(
+        &mut h.db,
+        &h.ctx,
+        &h.book,
+        steward_cap.clone(),
+        human_rec,
+        b"reg-human-0",
+    )
+    .expect("register human");
+
+    // Live SoD enforcement on `adjusting-closed` (which declares `model_family`):
+    let adj = h.proposal(prep_vid, 7_500, b"mf-adj-1", EntryClass::ADJUSTING);
+    let digest = adj.proposal_digest().unwrap();
+    let prep_post_cap = human(prep_vid, &["post", "post_closed"]);
+    let same_app = h.approve(same_fam_vid, digest).unwrap().approval();
+    let diff_app = h.approve(diff_fam_vid, digest).unwrap().approval();
+    let human_app = h.approve(human_vid, digest).unwrap().approval();
+
+    // Planted negative 2: approver sharing `model_family = "claude-4"` with preparer is refused FA-REF-008!
+    let before = h.db.frontier().unwrap();
+    let refused = h
+        .post(adj.clone(), prep_post_cap.clone(), vec![same_app])
+        .unwrap_err();
+    assert_eq!((refused.code, refused.exit), ("FA-REF-008", exit::SAFETY));
+    assert!(
+        refused.message.contains("claude-4") && refused.message.contains("model family"),
+        "expected SharedModelFamily refusal naming claude-4, got: {refused}"
+    );
+    assert_eq!(refused.cite, "sod_policy.toml#adjusting-closed");
+    assert_eq!(h.db.frontier().unwrap(), before);
+
+    // Positive 1: approver with distinct model family (`gpt-5`) is admitted!
+    let posted = h
+        .post(adj, prep_post_cap.clone(), vec![diff_app])
+        .expect("distinct model_family approver admitted");
+    assert!(posted.recorded_at() > before);
+
+    // Positive 2: Human approver (no model_family) also admits a second adjusting entry!
+    let adj2 = h.proposal(prep_vid, 7_500, b"mf-adj-2", EntryClass::ADJUSTING);
+    let d2 = adj2.proposal_digest().unwrap();
+    let human_app2 = h.approve(human_vid, d2).unwrap().approval();
+    let posted2 = h
+        .post(adj2, prep_post_cap.clone(), vec![human_app2])
+        .expect("human approver admitted");
+    assert!(posted2.recorded_at() > posted.recorded_at());
+    let _ = human_app;
+
+    // Append-only generation 1 rotation: update `same_fam_vid` from `claude-4` -> `gemini-3`
+    // and verify `SUPERSEDES` edge + live SoD now admits `same_fam_vid`!
+    let rotated_rec = PrincipalRecord::new(
+        h.book.book_id,
+        PrincipalKind::Service,
+        same_fam_name,
+        Some("fa-reviewer".into()),
+        Some("gemini-3".into()),
+        None,
+        1,
+    );
+    let r1 = reg(
+        &mut h.db,
+        &h.ctx,
+        &h.book,
+        steward_cap,
+        rotated_rec,
+        b"reg-same-1",
+    )
+    .expect("rotate principal gen 1");
+    assert_eq!(r1.generation, 1);
+    let current = current_principal(&h.db, &h.book, same_fam_vid)
+        .unwrap()
+        .expect("current principal");
+    assert_eq!(current.record.generation, 1);
+    assert_eq!(current.record.model_family.as_deref(), Some("gemini-3"));
+    let gen0_vertex = principal_vertex_vid(h.book.book_id, same_fam_vid, 0);
+    let out_edges = h.db.out_edges(r1.principal_vertex, None).unwrap();
+    assert!(
+        out_edges
+            .iter()
+            .any(|e| e.relation == relation::SUPERSEDES && e.dst == gen0_vertex),
+        "generation 1 Principal vertex must SUPERSEDES generation 0"
+    );
+
+    // Now that `same_fam_vid` rotated to `gemini-3`, approving `prep_vid` (`claude-4`) succeeds!
+    let adj3 = h.proposal(prep_vid, 7_500, b"mf-adj-3", EntryClass::ADJUSTING);
+    let d3 = adj3.proposal_digest().unwrap();
+    let rotated_app = h.approve(same_fam_vid, d3).unwrap().approval();
+    h.post(adj3, prep_post_cap, vec![rotated_app])
+        .expect("rotated principal with distinct model_family is now admitted");
+
+    // Planted negative 3: two co-approvers sharing `model_family` on `capability-issue-restate`
+    // are refused FA-REF-008 even when the issuer is Human!
+    let issuer = human(PREPARER, &["issue_capability"]);
+    let co_a_name = "svc-co-approver-a";
+    let co_b_name = "svc-co-approver-b";
+    let co_a = fa_model::principal_vid(co_a_name);
+    let co_b = fa_model::principal_vid(co_b_name);
+    for (name, key) in [
+        (co_a_name, b"reg-coa-0".as_slice()),
+        (co_b_name, b"reg-cob-0".as_slice()),
+    ] {
+        reg(
+            &mut h.db,
+            &h.ctx,
+            &h.book,
+            issuer.clone(),
+            PrincipalRecord::new(
+                h.book.book_id,
+                PrincipalKind::Service,
+                name,
+                Some("fa-reviewer".into()),
+                Some("llama-4".into()),
+                None,
+                0,
+            ),
+            key,
+        )
+        .expect("register co-approver");
+    }
+    let restate_tok = Capability::new(ALICE, Profile::Human, &[Op::Read, Op::Restate], PREPARER)
+        .unwrap()
+        .holder_bound(possession_digest(&[0x91; 32]));
+    let rkey = b"restate-shared-model-family";
+    let rdigest = h.issuance_proposal_digest(&issuer, &restate_tok, rkey);
+    let app_a = h.approve(co_a, rdigest).unwrap().approval();
+    let app_b = h.approve(co_b, rdigest).unwrap().approval();
+    let before_restate = h.db.frontier().unwrap();
+    let refused = h
+        .issue_with_approvals(&issuer, &restate_tok, rkey, vec![app_a, app_b])
+        .unwrap_err();
+    assert_eq!((refused.code, refused.exit), ("FA-REF-008", exit::SAFETY));
+    assert!(
+        refused.message.contains("llama-4") && refused.message.contains("model family"),
+        "expected co-approver SharedModelFamily refusal naming llama-4, got: {refused}"
+    );
+    assert_eq!(refused.cite, "sod_policy.toml#capability-issue-restate");
+    assert_eq!(h.db.frontier().unwrap(), before_restate);
+
+    // Planted negative 4: an unregistered Agent-profile party under a
+    // `model_family`-governed rule fails closed (UnsupportedExclusion), never
+    // silently exempting an agent that lacks a journaled Principal record.
+    let unreg_agent = fa_model::principal_vid("unregistered-agent-99");
+    let unreg_adj = h.proposal(unreg_agent, 7_500, b"mf-unreg-agent", EntryClass::ADJUSTING);
+    let unreg_digest = unreg_adj.proposal_digest().unwrap();
+    let unreg_app = h.approve(human_vid, unreg_digest).unwrap().approval();
+    let txn_cx = h.ctx.txn();
+    let txn = h.db.begin(&txn_cx).unwrap();
+    let epoch = security_policy_epoch(&h.db).unwrap();
+    let unreg_err = fa_journal::policy::authorize_approvals(
+        &txn,
+        &h.db,
+        &h.book,
+        &[unreg_app],
+        &unreg_digest,
+        epoch,
+        &fa_registry::sod_policy::SodKey::posting(
+            EntryClass::ADJUSTING,
+            fa_time::PeriodState::Closed,
+            None,
+        ),
+        1,
+        fa_policy::Party {
+            principal: unreg_agent,
+            profile: Profile::Agent,
+        },
+    )
+    .unwrap()
+    .unwrap_err();
+    txn.abort();
+    assert_eq!(
+        (unreg_err.code, unreg_err.exit),
+        ("FA-REF-008", exit::SAFETY)
+    );
+    assert!(
+        unreg_err.message.contains("model_family"),
+        "expected fail-closed model_family exclusion refusal, got: {unreg_err}"
+    );
+}

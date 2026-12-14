@@ -154,10 +154,12 @@ fn engine_and_oracle_agree_on_case_bound_rules_with_known_preparers() {
         .into_iter()
         .filter(|(_, r)| r.exclusions.iter().any(|e| e == "case_preparer"))
         .map(|(name, mut r)| {
-            // No lineages are supplied here, so session_lineage would refuse
-            // every transcript; drop it so the case exclusion itself is
-            // exercised (the next test decides session_lineage).
-            r.exclusions.retain(|e| e != "session_lineage");
+            // No lineages or model_families are supplied here, so those
+            // exclusions would refuse every transcript; drop them so
+            // case_preparer itself is exercised (dedicated tests below
+            // decide session_lineage and model_family).
+            r.exclusions
+                .retain(|e| e != "session_lineage" && e != "model_family");
             (name, r)
         })
         .collect();
@@ -232,7 +234,11 @@ fn engine_and_oracle_agree_on_session_lineage() {
                 .iter()
                 .any(|e| e == "session_lineage")
         })
-        .map(|r| (r.name.clone(), r.requirement.clone()))
+        .map(|r| {
+            let mut req = r.requirement.clone();
+            req.exclusions.retain(|e| e != "model_family");
+            (r.name.clone(), req)
+        })
         .collect();
     assert!(!reqs.is_empty(), "the registry has lineage-bound rules");
     for approvers in 0..=2u8 {

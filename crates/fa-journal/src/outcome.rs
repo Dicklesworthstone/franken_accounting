@@ -1302,6 +1302,79 @@ pub(crate) fn verify_principal_key_recorded_at<V: Vfs + Clone>(
     verify_control_claim_at(db, row, entry, at)
 }
 
+fn principal_record_control(entry: &Entry, vid: VId) -> bool {
+    let proposal = &entry.proposal;
+    if proposal.branch_id != Id128::TRUNK
+        || !entry.approvals.is_empty()
+        || entry.plan_certificate.is_some()
+        || !proposal.extensions.is_empty()
+    {
+        return false;
+    }
+    let Some(record) = crate::principal::record_of(proposal) else {
+        return false;
+    };
+    let Ok(expected_digest) = record.record_digest() else {
+        return false;
+    };
+    let expected_vid = crate::principal::principal_generation_vid(
+        record.book_id,
+        record.principal,
+        record.generation,
+    );
+    matches!(
+        &proposal.origin,
+        fa_model::EntryOrigin::Control {
+            control_kind,
+            spec_body_digest,
+        } if *control_kind == fa_model::ControlKind::POLICY_ACTIVATION
+            && *spec_body_digest == expected_digest
+    ) && record.book_id == proposal.book_id
+        && vid == expected_vid
+}
+
+/// Called only by the principal-record writer after admitting a validated
+/// generation. The control entry, Principal vertex, and outcome publish atomically.
+pub(crate) fn stage_principal_record_control(
+    batch: &mut WriteBatch,
+    entry: &Entry,
+    vid: VId,
+) -> Result<(), KernelError> {
+    if !principal_record_control(entry, vid) {
+        return Err(KernelError::Corrupt(
+            "principal-record outcome claim requires its registered target-derived control".into(),
+        ));
+    }
+    stage_claim(batch, entry, vid).map(|_| ())
+}
+
+/// Check the atomic claim after authenticating a journaled Principal control.
+pub(crate) fn verify_principal_record_recorded<V: Vfs + Clone>(
+    db: &Database<V>,
+    row: &VertexRow,
+    entry: &Entry,
+) -> Result<bool, KernelError> {
+    verify_principal_record_recorded_at(db, row, entry, db.frontier()?)
+}
+
+pub(crate) fn verify_principal_record_recorded_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    row: &VertexRow,
+    entry: &Entry,
+    at: CommitSeq,
+) -> Result<bool, KernelError> {
+    if !principal_record_control(entry, row.vid) {
+        return Ok(false);
+    }
+    if db
+        .vertex_at(entry_outcome_vid(&entry.proposal), at)?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    verify_control_claim_at(db, row, entry, at)
+}
+
 fn verify_control_claim<V: Vfs + Clone>(
     db: &Database<V>,
     row: &VertexRow,

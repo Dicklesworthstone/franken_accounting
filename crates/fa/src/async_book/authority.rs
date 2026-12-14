@@ -1011,4 +1011,59 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(fa_journal::read_issued(db, context, commitment)?)
         })
     }
+
+    /// Journal a new `Principal` metadata generation (plan §4.6, §14.3,
+    /// bead fa-651f), materializing its immutable `PolicyControl` entry and
+    /// `label::PRINCIPAL` graph vertex atomically.
+    pub async fn register_principal(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        record: fa_policy::PrincipalRecord,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+        description: &str,
+    ) -> Outcome<fa_journal::PrincipalRecorded> {
+        let description = self.seal_text(cx, description)?;
+        Ok(fa_journal::register_principal(
+            &mut self.db,
+            cx,
+            &self.context,
+            fa_journal::PrincipalRegistrationRequest {
+                capability,
+                record,
+                effective_date,
+                idempotency_key: idempotency_key.to_vec(),
+                description,
+            },
+        )
+        .await?)
+    }
+
+    /// The latest journaled `Principal` metadata generation for `principal` at
+    /// the current frontier.
+    pub fn current_principal(
+        &self,
+        cx: &PurposeContexts,
+        principal: VId,
+    ) -> Result<Option<fa_journal::RegisteredPrincipal>, BookError> {
+        self.query(cx, |db, context| {
+            Ok(fa_journal::current_principal(db, context, principal)?)
+        })
+    }
+
+    /// The latest journaled `Principal` metadata generation for `principal` as
+    /// of `at`.
+    pub fn principal_at(
+        &self,
+        cx: &PurposeContexts,
+        principal: VId,
+        at: CommitSeq,
+    ) -> Result<Option<fa_journal::RegisteredPrincipal>, BookError> {
+        self.query(cx, |db, context| {
+            Ok(fa_journal::current_principal_at(
+                db, context, principal, at,
+            )?)
+        })
+    }
 }

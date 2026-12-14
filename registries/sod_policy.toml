@@ -135,7 +135,7 @@ approvers = 1
 approver_op = "approve"
 approver_profiles = ["Human"]
 agent_prepared_human_approvers = 1
-exclusions = ["preparer", "duplicate"]
+exclusions = ["preparer", "duplicate", "model_family"]
 cite = "Appendix C W(post_closed, 1)"
 
 [[rule]]
@@ -169,7 +169,7 @@ approvers = 2
 approver_op = "approve"
 approver_profiles = ["Human"]
 agent_prepared_human_approvers = 2
-exclusions = ["preparer", "duplicate", "case_preparer", "session_lineage"]
+exclusions = ["preparer", "duplicate", "case_preparer", "session_lineage", "model_family"]
 cite = "plan §14.3 (two approvers sharing no session lineage)"
 
 [[rule]]
@@ -180,7 +180,7 @@ approvers = 2
 approver_op = "approve"
 approver_profiles = ["Human"]
 agent_prepared_human_approvers = 2
-exclusions = ["preparer", "duplicate", "case_preparer", "session_lineage"]
+exclusions = ["preparer", "duplicate", "case_preparer", "session_lineage", "model_family"]
 cite = "plan §14.3 (two approvers sharing no session lineage)"
 
 [[rule]]
@@ -479,7 +479,7 @@ approvers = 2
 approver_op = "approve"
 approver_profiles = ["Human"]
 agent_prepared_human_approvers = 2
-exclusions = ["preparer", "duplicate", "session_lineage"]
+exclusions = ["preparer", "duplicate", "session_lineage", "model_family"]
 cite = "plan §14.3 (issuing a capability holding restate requires dual control by independent principals; fa-651f)"
 
 [[rule]]

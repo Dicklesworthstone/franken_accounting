@@ -382,10 +382,17 @@ fn authorize_approvals_target<V: asupersync::fs::Vfs + Clone>(
     if steward.excludes(key, "session_lineage") {
         lineages = approval_lineages(txn, db, book, &witnessed.commitments)?;
     }
+    let mut model_families = None;
+    if steward.excludes(key, "model_family") {
+        model_families = principal_model_families(txn, db, book, preparer, &witnessed.approvers)?;
+    }
+    let model_family_pair = model_families
+        .as_ref()
+        .map(|(prep, approvers)| (prep.clone(), approvers.as_slice()));
     let witnesses = fa_policy::Witnessed {
         case_preparers,
         lineages: lineages.as_deref(),
-        model_families: None,
+        model_families: model_family_pair,
     };
     if let Err(denial) = steward.segregate_in(
         key,
@@ -734,6 +741,41 @@ fn approval_lineages<V: asupersync::fs::Vfs + Clone>(
         }
     }
     Ok(Some(read))
+}
+
+/// Witness the preparer's and every approver's declared `model_family` from
+/// their journaled `Principal` metadata chains inside `txn` (plan §14.3,
+/// fa-651f). Fail closed (`Ok(None)`) if an `Agent`-profile party lacks a
+/// journaled `Principal` record so an unregistered agent can never bypass
+/// `model_family` SoD. Registered principals always contribute their declared
+/// `model_family`; unregistered `Human`/`System` principals carry `None`.
+fn principal_model_families<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+    preparer: Party,
+    approvers: &[Approver],
+) -> Result<Option<(Option<String>, Vec<Option<String>>)>, KernelError> {
+    let resolve = |principal: VId,
+                   profile: fa_policy::Profile|
+     -> Result<Option<Option<String>>, KernelError> {
+        match crate::principal::current_principal_in(txn, db, book, principal)? {
+            Some(registered) => Ok(Some(registered.record.model_family)),
+            None if profile == fa_policy::Profile::Agent => Ok(None),
+            None => Ok(Some(None)),
+        }
+    };
+    let Some(prep_family) = resolve(preparer.principal, preparer.profile)? else {
+        return Ok(None);
+    };
+    let mut approver_families = Vec::with_capacity(approvers.len());
+    for approver in approvers {
+        let Some(family) = resolve(approver.principal, approver.profile)? else {
+            return Ok(None);
+        };
+        approver_families.push(family);
+    }
+    Ok(Some((prep_family, approver_families)))
 }
 
 fn rewritten_approval(vid: VId) -> Refusal {
