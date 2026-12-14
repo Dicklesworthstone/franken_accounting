@@ -360,11 +360,9 @@ pub fn fa_with_authority(
             capture,
         );
     }
-    let note = format!(
-        "fa-mcp pid={} principal={}",
-        std::process::id(),
-        authority.principal()
-    );
+    // A valid principal can occupy 256 bytes by itself. Keep identity in
+    // the access event, outside the bounded, single-line lease note.
+    let note = format!("fa-mcp pid={}", std::process::id());
     // The writer lease is taken when the handler opens the book, after the
     // command's authority admission: a refused call never touches the book.
     let books = Books::LeasedOnOpen {

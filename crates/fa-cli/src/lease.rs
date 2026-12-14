@@ -147,16 +147,16 @@ fn is_existing_lease_note(text: &[u8]) -> bool {
     if text.is_empty() {
         return true;
     }
-    if text.len() > 256 {
-        return false;
-    }
     let Ok(s) = core::str::from_utf8(text) else {
         return false;
     };
-    let Some(line) = s.strip_suffix('\n') else {
-        return false;
-    };
-    if line.is_empty() || line.contains('\n') || line.contains('\r') || line.contains('\0') {
+    s.strip_suffix('\n').is_some_and(valid_holder_note)
+}
+
+// The next writer must recognize every note we publish. The 256-byte
+// on-disk limit includes the newline added by acquire.
+fn valid_holder_note(line: &str) -> bool {
+    if line.len() >= 256 || line.contains(['\n', '\r', '\0']) {
         return false;
     }
     line.starts_with("fa pid=")
@@ -208,10 +208,21 @@ impl Lease {
     }
 
     /// Take the lease of the book directory `dir` (which must exist) without
-    /// waiting, recording `note` as the holder's description.
+    /// waiting. The holder's note must be a single line of at most 255 bytes
+    /// beginning with `fa pid=`, `fad pid=` or `fa-mcp pid=`, or ending in
+    /// ` writer` or ` creator`.
     pub fn acquire(dir: &Path, lease_file: &str, note: &str) -> Result<Self, LeaseError> {
         let path = dir.join(lease_file);
         validate_lease_file_name(&path, lease_file)?;
+        if !valid_holder_note(note) {
+            return Err(LeaseError::Io {
+                path,
+                error: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "invalid writer lease holder note",
+                ),
+            });
+        }
 
         let dir_meta = vfs_symlink_metadata(dir).map_err(io_error(&path))?;
         if dir_meta.is_symlink() || !dir_meta.is_dir() {
@@ -340,7 +351,7 @@ mod tests {
     fn a_missing_directory_is_an_io_error_not_a_hold() {
         let d = dir("missing").join("not-there");
         assert!(matches!(
-            Lease::acquire(&d, "fad.lease", "x"),
+            Lease::acquire(&d, "fad.lease", "missing writer"),
             Err(LeaseError::Io { .. })
         ));
     }

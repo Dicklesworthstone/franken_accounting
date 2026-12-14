@@ -438,7 +438,7 @@ fn serve(
     if !Lease::is_book_dir(dir) {
         return cli::book_error(argv, fa::book::BookError::NoBook, false).0;
     }
-    let note = format!("fad pid={} socket={}", std::process::id(), socket.display());
+    let note = format!("fad pid={}", std::process::id());
     let lease = match Lease::acquire(dir, &d.lease, &note) {
         Ok(l) => l,
         Err(e @ LeaseError::Held { .. }) => return cli::refuse(argv, e.refusal(dir), false).0,

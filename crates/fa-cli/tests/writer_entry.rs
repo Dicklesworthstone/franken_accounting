@@ -73,6 +73,34 @@ fn genesis_creates_and_releases_the_same_lease_used_by_later_writers() {
 }
 
 #[test]
+fn longest_launch_principal_leaves_the_book_available_to_the_next_writer() {
+    use fa_cli::authority::{LaunchAuthority, LaunchProfile};
+    use fa_cli::entry::fa_with_authority;
+
+    let dir = created("long-principal");
+    let principal = "p".repeat(256);
+    let authority = LaunchAuthority::new(
+        dir.clone(),
+        None,
+        &principal,
+        LaunchProfile::Agent,
+        &["read"],
+    )
+    .unwrap();
+    let argv = ["book", "info", "--json"].map(String::from);
+    let (status, output) = fa_with_authority(&argv, Files::default(), &authority, true);
+    assert_eq!(status, exit::SUCCESS, "{output:?}");
+    assert!(output.stdout.contains(&principal));
+    let path = dir.join(&verbs::registry().unwrap().daemon.lease);
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        format!("fa-mcp pid={}\n", std::process::id())
+    );
+    let (status, output) = call(&dir, &["book", "info"], true);
+    assert_eq!(status, exit::SUCCESS, "{output:?}");
+}
+
+#[test]
 fn lease_io_failure_refuses_both_reads_and_writes_without_publication() {
     let dir = created("io-failure");
     let before = head(&dir);

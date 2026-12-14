@@ -683,7 +683,7 @@ fn issued_reader_replays_translated_history_only_for_authorized_member_ids() {
     let lease = fa_cli::lease::Lease::acquire(
         &f.parent,
         &registry().unwrap().daemon.lease,
-        "private writer note",
+        "fad pid=123 private writer note",
     )
     .unwrap();
     let (code, out) = request(&reader, &input, &[]);

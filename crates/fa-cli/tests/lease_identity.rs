@@ -146,6 +146,37 @@ fn public_admission_never_rewrites_symlink_targets_or_repairs_foreign_modes() {
 }
 
 #[test]
+fn invalid_holder_notes_cannot_strand_the_next_writer() {
+    let dir = book_dir();
+    let path = dir.join(NAME);
+    let longest = format!("fa pid=1{}", "x".repeat(247));
+    assert_eq!(longest.len(), 255);
+    let invalid = [
+        "",
+        "private writer note",
+        "fa pid=1\n",
+        "fad pid=2\rnext",
+        "fa-mcp pid=3\0other",
+        &format!("{longest}x"),
+    ];
+    for note in invalid {
+        let error = Lease::acquire(&dir, NAME, note).unwrap_err();
+        assert!(matches!(error, LeaseError::Io { error, .. }
+            if error.kind() == std::io::ErrorKind::InvalidInput));
+        assert!(!path.try_exists().unwrap());
+    }
+    drop(Lease::acquire(&dir, NAME, &longest).unwrap());
+    let expected = format!("{longest}\n");
+    assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+    for note in invalid {
+        assert!(Lease::acquire(&dir, NAME, note).is_err());
+        assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+    }
+    let next = Lease::acquire(&dir, NAME, "next writer").unwrap();
+    assert_eq!(fs::read(next.path()).unwrap(), b"next writer\n");
+}
+
+#[test]
 fn simultaneous_first_creators_return_one_lease_and_one_held_refusal() {
     let dir = book_dir();
     let barrier = Arc::new(Barrier::new(3));
