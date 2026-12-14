@@ -10,6 +10,7 @@ use crate::codec::{DecodeError, Reader};
 use crate::report::GroupCoordinate;
 
 mod plan;
+mod sources;
 
 pub const TRANSLATED_MULTI_BOOK_FORMAT: &[u8] = b"fa:translated-multi-book-consolidation:v1";
 pub const INTERCOMPANY_CARRY_FORMAT: &[u8] = b"fa:intercompany-translation-carry:v1";
@@ -159,6 +160,9 @@ pub struct VerifiedTranslatedMultiBook {
     /// Every line was repriced from the disclosed plan. Its authenticity
     /// still depends on an independent run or plan commitment.
     pub plan_checked: bool,
+    /// The original folds, member coordinates and direct stakes were checked
+    /// against the committed input. The original journals are not present.
+    pub sources_checked: bool,
     pub run_digest: [u8; 32],
     pub source_input_digest: [u8; 32],
     pub translation_plan_digest: [u8; 32],
@@ -416,6 +420,7 @@ fn check_group(
     through: i32,
     unit: u32,
     carries: &[VerifiedIntercompanyCarry],
+    sources: Option<&sources::Sources<'_>>,
 ) -> Result<CheckedGroup, MultiBookVerifyError> {
     // Only keep the source mappings used by the extension, even on a very
     // large chart. Several pairs may share one nominal account.
@@ -436,6 +441,7 @@ fn check_group(
     let mut books = BTreeSet::new();
     for _ in 0..outer.count(1024, 112, "group.members")? {
         let entity = outer.fixed::<16>("member.entity")?;
+        let start_snapshot = bytes.len() - outer.remaining();
         let book = outer.fixed::<16>("member.book")?;
         let _branch = outer.fixed::<16>("member.branch")?;
         let known_at = outer.u64("member.known_at")?;
@@ -444,6 +450,7 @@ fn check_group(
         let start = outer.i32("member.from")?;
         let end = outer.i32("member.through")?;
         let digest = outer.fixed::<32>("member.source_digest")?;
+        let snapshot = &bytes[start_snapshot..bytes.len() - outer.remaining()];
         let version = outer.u64("member.mapping_version")?;
         if entity == [0; 16]
             || !entities.insert(entity)
@@ -465,9 +472,20 @@ fn check_group(
         previous_book = book;
         books.insert(book);
         let mut previous = None;
-        for _ in 0..outer.count(1_000_000, 32, "member.mapping")? {
+        let count = outer.count(1_000_000, 32, "member.mapping")?;
+        let original = sources
+            .map(|s| s.mapping(entity, snapshot, version, count))
+            .transpose()?;
+        for _ in 0..count {
             let source = outer.u128("mapping.source")?;
             let target = outer.u128("mapping.target")?;
+            if original.is_some_and(|map| map.get(&source) != Some(&target)) {
+                return Err(fail(
+                    "multi_book_sources",
+                    "group mapping differs from source chart",
+                )
+                .member(entity));
+            }
             if let Some(slot) = targets.get_mut(&(entity, source)) {
                 *slot = Some(target);
             }
@@ -490,6 +508,9 @@ fn check_group(
         through,
         unit,
     };
+    if let Some(sources) = sources {
+        sources.check_group(&coordinate, entities.len())?;
+    }
     if coordinate.book == [0; 16]
         || books.contains(&coordinate.book)
         || coordinate.known_at == 0
@@ -606,19 +627,12 @@ pub fn verify_translated_multi_book_cocycle(
     bytes: &[u8],
     expectation: &MultiBookCocycleExpectation,
 ) -> Result<VerifiedTranslatedMultiBook, MultiBookVerifyError> {
-    let (bytes, plan_bytes) = plan::unpack(bytes)?;
+    let evidence = plan::unpack(bytes)?;
+    let bytes = evidence.run;
     let run_digest = domain_digest_one(TRANSLATED_MULTI_BOOK_FORMAT, bytes);
     let mut member = None;
     let mut rate = None;
-    verify_run(
-        bytes,
-        plan_bytes,
-        expectation,
-        run_digest,
-        &mut member,
-        &mut rate,
-    )
-    .map_err(|mut err| {
+    verify_run(evidence, expectation, run_digest, &mut member, &mut rate).map_err(|mut err| {
         let at = &mut err.coordinates;
         at.run_digest = Some(run_digest);
         at.input_digest = bytes
@@ -632,13 +646,13 @@ pub fn verify_translated_multi_book_cocycle(
 }
 
 fn verify_run(
-    bytes: &[u8],
-    plan_bytes: Option<&[u8]>,
+    evidence: plan::Evidence<'_>,
     expectation: &MultiBookCocycleExpectation,
     run_digest: [u8; 32],
     member: &mut Option<[u8; 16]>,
     rate: &mut Option<[u8; 32]>,
 ) -> Result<VerifiedTranslatedMultiBook, MultiBookVerifyError> {
+    let bytes = evidence.run;
     if let Some(expected) = expectation.expected_run_digest
         && run_digest != expected
     {
@@ -652,7 +666,7 @@ fn verify_run(
         ));
     }
 
-    let ownership_nci_bps =
+    let mut ownership_nci_bps =
         verify_ownership_partition_bps(&expectation.ownership_bps_by_subsidiary)?;
 
     let mut r = Reader::new(bytes);
@@ -696,9 +710,33 @@ fn verify_run(
     if member_count == 0 {
         return Err(fail("multi_book_members", "missing translated members"));
     }
-    let mut plan = plan_bytes
+    let mut plan = evidence
+        .plan
         .map(|bytes| plan::Plan::decode(bytes, translation_plan_digest, member_count))
         .transpose()?;
+    let mut sources = match (evidence.sources, plan.as_ref()) {
+        (Some(body), Some(plan)) => {
+            let data = sources::Sources::decode(body, source_input_digest, plan)?;
+            for (id, shares) in &expectation.ownership_bps_by_subsidiary {
+                if shares.len() != 1 || data.nci.get(id) != ownership_nci_bps.get(id) {
+                    return Err(fail(
+                        "multi_book_ownership_partition",
+                        "expected direct stake differs from source ownership",
+                    )
+                    .member(*id));
+                }
+            }
+            ownership_nci_bps.clone_from(&data.nci);
+            Some(data)
+        }
+        (Some(_), None) => {
+            return Err(fail(
+                "multi_book_sources",
+                "source evidence requires a plan",
+            ));
+        }
+        (None, _) => None,
+    };
     let mut members = Vec::with_capacity(member_count);
     let mut seen_members = BTreeSet::new();
     let mut coordinate = None;
@@ -862,6 +900,20 @@ fn verify_run(
                 }
                 rate_pinned_line_count += 1;
             }
+            if let Some(data) = &mut sources
+                && !matches!(kind_tag, 3 | 6)
+            {
+                data.take_line(
+                    entity_id,
+                    account,
+                    kind_tag,
+                    if side == 1 {
+                        -func_mantissa
+                    } else {
+                        func_mantissa
+                    },
+                )?;
+            }
             if let Some(pricing) = &mut pricing {
                 pricing.check_line(plan::Line {
                     account,
@@ -916,6 +968,9 @@ fn verify_run(
             *rate = None;
         }
 
+        if let Some(data) = &sources {
+            data.finish_lines(entity_id, functional_unit)?;
+        }
         if functional_equity != ending_re_functional_credit {
             return Err(fail(
                 "multi_book_functional_equity",
@@ -1178,7 +1233,14 @@ fn verify_run(
         }
     }
     r.finish("translated multi-book run")?;
-    let group = check_group(group_bytes, period, through, unit, &intercompany_carries)?;
+    let group = check_group(
+        group_bytes,
+        period,
+        through,
+        unit,
+        &intercompany_carries,
+        sources.as_ref(),
+    )?;
     if let Some(plan) = &plan {
         plan.finish(&members, group.from, through)?;
     }
@@ -1194,6 +1256,7 @@ fn verify_run(
 
     Ok(VerifiedTranslatedMultiBook {
         plan_checked: plan.is_some(),
+        sources_checked: sources.is_some(),
         run_digest,
         source_input_digest,
         translation_plan_digest,

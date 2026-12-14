@@ -253,6 +253,14 @@ pub(super) fn bind_source(
     if closings.is_empty() {
         return Ok(original);
     }
+    let bytes = source_bytes(original, closings)?;
+    Ok(Oid(domain_digest(CLOSING_INPUT_FORMAT, &[&bytes])))
+}
+
+pub(super) fn source_bytes(
+    original: Oid,
+    closings: &[MemberIncomeClosing],
+) -> Result<Vec<u8>, ConcordatError> {
     let mut ordered: Vec<_> = closings.iter().collect();
     ordered.sort_by_key(|closing| closing.entity_id);
     let mut writer = Writer::new();
@@ -273,10 +281,7 @@ pub(super) fn bind_source(
                 .i128(row.current_closed_net);
         });
     });
-    let bytes = writer
-        .finish()
-        .map_err(|error| invalid(error.to_string()))?;
-    Ok(Oid(domain_digest(CLOSING_INPUT_FORMAT, &[&bytes])))
+    writer.finish().map_err(|error| invalid(error.to_string()))
 }
 
 /// Source selections for reporting-currency members. Attribution is derived

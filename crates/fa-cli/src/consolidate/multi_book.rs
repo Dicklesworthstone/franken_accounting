@@ -286,6 +286,7 @@ pub(super) fn admit_request(ctx: &Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .iter()
         .all(|flag| args.flag(flag).is_none())
         && !args.switch("--include-plan")
+        && !args.switch("--include-sources")
         && !args.switch("--certify")
         && !args.switch("--dry-run")
     {
@@ -302,6 +303,12 @@ fn options(args: &Args) -> Result<(), Fail> {
         return Err(usage(
             "multi-book consolidation requires one --input and one --period",
             HELP,
+        ));
+    }
+    if args.switch("--include-sources") && args.flag("--output").is_none() {
+        return Err(usage(
+            "--include-sources requires --output and discloses member charts, balances, ownership and the FX plan",
+            "use --output translated.bin --include-sources only for an authorized recipient",
         ));
     }
     if args.switch("--include-plan") && args.flag("--output").is_none() {
@@ -366,6 +373,7 @@ fn options(args: &Args) -> Result<(), Fail> {
             "--functional",
             "--no-color",
             "--include-plan",
+            "--include-sources",
             "--certify",
             "--dry-run",
         ]
@@ -728,6 +736,7 @@ fn group_selection(value: &Json) -> Result<NativeGroupSelection, Fail> {
     Ok(NativeGroupSelection {
         ownership: Some(ownership),
         export_translation: false,
+        export_sources: false,
     })
 }
 
@@ -1184,6 +1193,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             action = saved_action;
             let (known_at, time) = cutoff.resolve(&book, &capability, group_head)?;
             manifest.selection.export_translation = output.is_some();
+            manifest.selection.export_sources = args.switch("--include-sources");
             (manifest, known_at, time)
         } else {
             let (known_at, time) = match selected {
@@ -1199,6 +1209,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 action.is_some(),
             )?;
             manifest.selection.export_translation = output.is_some();
+            manifest.selection.export_sources = args.switch("--include-sources");
             (manifest, known_at.unwrap_or(book.head()?), time)
         };
     ctx.out.time_selection(group_time.as_ref());
@@ -1411,10 +1422,21 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })?;
         // Keep the bare run and its pins identical. The additional evidence
         // is disclosed only on an explicit host export, in the same file.
-        const PACKAGE: &[u8] = b"fa:translated-multi-book-evidence:v1";
-        let include_plan = args.switch("--include-plan");
+        let sources = if args.switch("--include-sources") {
+            Some(artifact.source_bytes.as_deref().ok_or_else(|| {
+                Fail::Internal("native consolidation omitted the requested sources".into())
+            })?)
+        } else {
+            None
+        };
+        let format: &[u8] = if sources.is_some() {
+            b"fa:translated-multi-book-sources:v1"
+        } else {
+            b"fa:translated-multi-book-evidence:v1"
+        };
+        let include_plan = args.switch("--include-plan") || sources.is_some();
         let extra = if include_plan {
-            PACKAGE.len() + 8 + artifact.plan_bytes.len()
+            format.len() + 8 + artifact.plan_bytes.len() + sources.map_or(0, |s| 4 + s.len())
         } else {
             0
         };
@@ -1427,9 +1449,12 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let package;
         let bytes = if include_plan {
             let mut w = fa_model::Writer::new();
-            w.fixed(PACKAGE)
+            w.fixed(format)
                 .bytes(&artifact.bytes)
                 .bytes(&artifact.plan_bytes);
+            if let Some(sources) = sources {
+                w.bytes(sources);
+            }
             package = w
                 .finish()
                 .map_err(|error| Fail::Internal(error.to_string()))?;

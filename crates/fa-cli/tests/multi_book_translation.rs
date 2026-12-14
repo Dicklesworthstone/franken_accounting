@@ -489,6 +489,10 @@ impl Fixture {
                 ("credit", "S400", "1000.00"),
             ],
         );
+        self.april_snapshot()
+    }
+
+    fn april_snapshot(&self) -> Snapshot {
         let closing = self.rate("april-close", "period_close", "2026-04-30", "4", "5");
         let average = self.rate("april-average", "period_average", "2026-04-30", "39", "50");
         let [group_at, parent_at, subsidiary_at] = self.heads();
@@ -582,6 +586,57 @@ impl Fixture {
             "{}",
             result.stdout
         );
+        self.check_sources(manifest, current, original);
+        bytes
+    }
+
+    fn check_sources(&self, manifest: &str, current: &Snapshot, original: &Json) -> Vec<u8> {
+        let file = format!("{manifest}.sources");
+        let exported = self.ok(
+            &self.group,
+            &[
+                "consolidate",
+                "--period",
+                current.period,
+                "--as-known-at",
+                &current.group_at.to_string(),
+                "--input",
+                manifest,
+                "--output",
+                &file,
+                "--include-sources",
+            ],
+        );
+        assert_eq!(text(&exported, "run_digest"), text(original, "run_digest"));
+        let bytes = std::fs::read(self.dir.join(&file)).unwrap();
+        let args = [
+            "multi-book",
+            &file,
+            "--json",
+            "--require-sources",
+            "--require-plan",
+            "--expect-run-digest",
+            text(&exported, "translation_run_digest"),
+            "--expect-input-digest",
+            text(&exported, "translation_source_input_digest"),
+            "--expect-plan-digest",
+            text(&exported, "translation_plan_digest"),
+        ]
+        .map(str::to_owned);
+        let result = fa_verify::cli::run(&args, &|path| {
+            assert_eq!(path, file);
+            Ok(bytes.clone())
+        });
+        assert_eq!(result.exit, 0, "{}", result.stdout);
+        for field in [
+            r#""sources_checked":true"#,
+            r#""plan_checked":true"#,
+            r#""ownership_source":"source-input""#,
+            r#""nci_bps":2000"#,
+            r#""journal_replayed":false"#,
+        ] {
+            assert!(result.stdout.contains(field), "{}", result.stdout);
+        }
         bytes
     }
 }
@@ -746,6 +801,16 @@ fn issued_reader_replays_translated_history_only_for_authorized_member_ids() {
     assert_eq!(text(&data(&out.stdout), "refusal_id"), "FA-REF-011");
     assert!(!out.stdout.contains("unauthorized.bin"));
     assert!(!f.dir.join("unauthorized.bin").exists());
+    for options in [
+        &["--include-sources"][..],
+        &["--output", "secret.bin", "--include-sources"],
+    ] {
+        let (code, out) = request(&reader, &input, options);
+        assert_eq!(code, 7, "{out:?}");
+        assert_eq!(text(&data(&out.stdout), "refusal_id"), "FA-REF-011");
+        assert!(!out.stdout.contains("secret.bin"));
+    }
+    assert!(!f.dir.join("secret.bin").exists());
     assert_eq!(
         heads(),
         before,
@@ -981,6 +1046,125 @@ fn assert_april(report: &Json) {
 }
 
 #[test]
+fn source_evidence_distinguishes_quiet_activity_from_carried_stock() {
+    let f = Fixture::new();
+    let april = f.april_snapshot();
+    let before = f.heads();
+    let report = f.report("quiet.json", &april, std::slice::from_ref(&f.march));
+    let member = translation(&report);
+    // March cash and contributed capital remain. Neither March income leg
+    // belongs in April's activity, even though it still exists in stock.
+    assert_eq!(rows(member, "lines").len(), 2);
+    assert_eq!(text(member, "average_rate"), april.average);
+    f.reprice("quiet.json", &april, &report);
+    assert_eq!(f.heads(), before);
+}
+
+#[test]
+fn source_evidence_binds_direct_ownership_and_rejects_balanced_income_substitution() {
+    use fa_verify::multi_book::{
+        TRANSLATED_MULTI_BOOK_FORMAT, verify_translated_multi_book_cocycle,
+    };
+
+    fn frame(bytes: &[u8], pos: &mut usize) -> std::ops::Range<usize> {
+        let n = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap()) as usize;
+        *pos += 4;
+        let start = *pos;
+        *pos += n;
+        start..*pos
+    }
+
+    let f = Fixture::new();
+    let before = f.heads();
+    let report = f.report("sources.json", &f.march, &[]);
+    let bytes = f.check_sources("sources.json", &f.march, &report);
+    let verify = |bytes: &[u8]| verify_translated_multi_book_cocycle(bytes, &Default::default());
+    let checked = verify(&bytes).unwrap();
+    let foreign = &checked.members[0];
+    let entity = fa_model::Id128(foreign.entity_id).to_hex();
+    for (stake, expected) in [("8000", 0), ("7999", 8), ("4000,4000", 8)] {
+        let args = [
+            "multi-book",
+            "file",
+            "--require-sources",
+            "--json",
+            "--ownership",
+            &format!("{entity}:{stake}"),
+        ]
+        .map(str::to_owned);
+        let result = fa_verify::cli::run(&args, &|_| Ok(bytes.clone()));
+        assert_eq!(result.exit, expected, "{}", result.stdout);
+        if expected != 0 {
+            assert!(
+                result.stdout.contains("multi_book_ownership_partition"),
+                "{}",
+                result.stdout
+            );
+        }
+    }
+
+    // Change both March activity rows by one cent. This preserves net
+    // income, the balanced fold and every translated amount in the file.
+    let mut cursor = b"fa:translated-multi-book-sources:v1".len();
+    let run = frame(&bytes, &mut cursor);
+    let _plan = frame(&bytes, &mut cursor);
+    let packet = frame(&bytes, &mut cursor);
+    let mut cursor = packet.start;
+    let input = frame(&bytes, &mut cursor);
+    assert!(frame(&bytes, &mut cursor).is_empty());
+    assert!(frame(&bytes, &mut cursor).is_empty());
+    let mut altered = bytes.clone();
+    for (debit, credit, side) in [(100_000i128, 0i128, 0), (0, 300_000, 16)] {
+        let row = [
+            &foreign.functional_unit.to_le_bytes()[..],
+            &debit.to_le_bytes(),
+            &credit.to_le_bytes(),
+        ]
+        .concat();
+        // Activity follows stock in each source.
+        let offset = bytes[input.clone()]
+            .windows(row.len())
+            .rposition(|w| w == row)
+            .unwrap();
+        let at = input.start + offset + 4 + side;
+        altered[at..at + 16].copy_from_slice(&(debit + credit + 1).to_le_bytes());
+    }
+    assert_eq!(
+        verify(&altered).unwrap_err().predicate,
+        "multi_book_input_digest"
+    );
+    // Even without a trusted pin, recomputing the input commitment cannot
+    // disguise the disagreement with the individual translated lines.
+    let new = fa_model::domain_digest(b"fa:multi-book-consolidation-input:v1", &[&altered[input]]);
+    let slot = run.start + TRANSLATED_MULTI_BOOK_FORMAT.len();
+    altered[slot..slot + 32].copy_from_slice(&new);
+    let error = verify(&altered).unwrap_err();
+    assert_eq!(error.predicate, "multi_book_sources", "{error}");
+    assert_eq!(error.coordinates.member_id, Some(foreign.entity_id));
+    assert!(
+        error.message.contains("functional contribution differs"),
+        "{error}"
+    );
+    // Preserve the original input, plan and amounts but redirect just one
+    // member's first account in the embedded group vector.
+    let magic = b"fa:multi-book-consolidation-run:v1";
+    let group = run.start
+        + bytes[run.clone()]
+            .windows(magic.len())
+            .position(|w| w == magic)
+            .unwrap();
+    let mut cursor = group + magic.len() + 32 + 4 + 16 + 16 + 16 + 8;
+    let _period = frame(&bytes, &mut cursor);
+    let first_target = cursor + 8 + 32 + 8 + 4 + 16;
+    let mut redirected = bytes;
+    redirected[first_target] ^= 1;
+    let error = verify(&redirected).unwrap_err();
+    assert_eq!(error.predicate, "multi_book_sources", "{error}");
+    assert!(error.message.contains("group mapping"), "{error}");
+    assert_eq!(f.heads(), before);
+}
+
+#[test]
 fn native_pins_check_the_replayed_sources_before_export_or_retention() {
     let f = Fixture::new();
     let before = f.heads();
@@ -1028,6 +1212,7 @@ fn native_pins_check_the_replayed_sources_before_export_or_retention() {
     }
     for invalid in [
         vec!["--include-plan"],
+        vec!["--include-sources"],
         vec!["--expect-run", "xyz"],
         vec!["--expect-input", source],
         vec!["--expect-run", run, "--expect-run", run],
@@ -1048,6 +1233,15 @@ fn native_pins_check_the_replayed_sources_before_export_or_retention() {
         fa_verify::multi_book::verify_translated_multi_book_cocycle(&bytes, &Default::default())
             .unwrap();
     assert!(!bare_run.plan_checked && full_run.plan_checked);
+    assert!(!bare_run.sources_checked && !full_run.sources_checked);
+    for stripped in [&bare, &bytes] {
+        let result = fa_verify::cli::run(
+            &["multi-book", "stripped", "--require-sources", "--json"].map(str::to_owned),
+            &|_| Ok(stripped.clone()),
+        );
+        assert_eq!(result.exit, 8);
+        assert!(result.stdout.contains("multi_book_sources_required"));
+    }
     assert_eq!(bare_run.run_digest, full_run.run_digest);
     assert_eq!(bare_run.members, full_run.members);
     let (code, _) = check(&["--output", "bare.bin", "--include-plan"]);
@@ -1880,6 +2074,7 @@ fn native_current_rate_cli_keeps_reviewed_group_adjustments_in_usd_across_period
     let mut april_adjusted = april.clone();
     april_adjusted.group_at = adjusted_heads[0];
     let march = f.report("march-group-adjustment.json", &march_adjusted, &[]);
+    f.check_sources("march-group-adjustment.json", &march_adjusted, &march);
     // USD 50 is added after CAD translation, then 80/20 ownership is
     // applied. It must not be multiplied by either CAD translation rate.
     assert_group(&march, "13350.00 USD", "1790.00 USD", "1112.00 USD");

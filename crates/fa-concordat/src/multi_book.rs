@@ -343,6 +343,19 @@ impl MultiBookConsolidationInput {
         &self,
         adjustments: &GroupAdjustments,
     ) -> Result<Oid, ConcordatError> {
+        let bytes = self.canonical_adjustments(adjustments)?;
+        Ok(Oid(domain_digest(
+            ADJUSTED_INPUT_FORMAT,
+            &[&self.digest()?.0, &bytes],
+        )))
+    }
+
+    /// The second, reporting-currency part of the adjusted input commitment.
+    /// Use the same encoder for offline evidence and native consolidation.
+    pub fn canonical_adjustments(
+        &self,
+        adjustments: &GroupAdjustments,
+    ) -> Result<Vec<u8>, ConcordatError> {
         check_bounds_with_adjustments(self, Some(adjustments))?;
         let mut w = Writer::new();
         w.fixed(GROUP_ADJUSTMENTS_FORMAT);
@@ -354,11 +367,7 @@ impl MultiBookConsolidationInput {
             write_balances(w, &member.stock);
             write_balances(w, &member.income);
         });
-        let bytes = w.finish().map_err(|error| invalid(error.to_string()))?;
-        Ok(Oid(domain_digest(
-            ADJUSTED_INPUT_FORMAT,
-            &[&self.digest()?.0, &bytes],
-        )))
+        w.finish().map_err(|error| invalid(error.to_string()))
     }
 }
 

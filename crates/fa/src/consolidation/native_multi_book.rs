@@ -75,6 +75,9 @@ const TRANSLATED_INPUT_DOMAIN: &[u8] = b"fa:native-translated-consolidation-inpu
 #[derive(Clone, Debug)]
 pub struct NativeConsolidationSource {
     snapshot: BookSnapshot,
+    // Authority at extraction belongs to this reader. Group Produce cannot
+    // upgrade a read-only source after its member handle has closed.
+    producer: Option<VId>,
     functional_unit: UnitId,
     accounts: Vec<Account>,
     stock: Vec<AccountBalance>,
@@ -161,6 +164,15 @@ pub struct NativeGroupSelection {
     /// Requires Produce in addition to Read. Ordinary reviews and historical
     /// predecessors do not retain a second copy of the run.
     pub export_translation: bool,
+    /// Also disclose the original member charts, folds, ownership and
+    /// contributions. This implies export_translation and its authority.
+    pub export_sources: bool,
+}
+
+impl NativeGroupSelection {
+    fn exporting(&self) -> bool {
+        self.export_translation || self.export_sources
+    }
 }
 
 /// Exact input to `fa-verify multi-book`. Its digest covers the shared
@@ -172,6 +184,8 @@ pub struct NativeTranslationArtifact {
     /// Opening values, currency scales and complete Rate payloads. Only
     /// disclose these to recipients authorized for the additional evidence.
     pub plan_bytes: Vec<u8>,
+    /// Present only on explicit source disclosure.
+    pub source_bytes: Option<Vec<u8>>,
     pub run_digest: Oid,
     pub source_input_digest: Oid,
     pub translation_plan_digest: Oid,
@@ -432,6 +446,9 @@ fn source_at<V: Vfs + Clone>(
     };
     let source_digest = intercompany.source_digest(source_digest)?;
     Ok(Ok(NativeConsolidationSource {
+        producer: capability
+            .holds(fa_policy::Op::Produce)
+            .then_some(capability.holder()),
         snapshot: BookSnapshot {
             book_id: book.book_id,
             branch_id: Id128::TRUNK,
@@ -895,13 +912,33 @@ fn group_at<V: Vfs + Clone>(
         }
     };
     let (shared_digest, translation_artifact) = match &mut translated {
-        Some((translated, run_digest, plan_bytes)) if selection.export_translation => {
+        Some((translated, run_digest, plan_bytes)) if selection.exporting() => {
             // Capture the exact bytes before splitting off the display rows and
             // private predecessor carries. Do not reconstruct them from JSON.
             let bytes = translated.canonical_bytes().map_err(encoding)?;
+            let source_bytes = if selection.export_sources {
+                match super::multi_book::source_evidence(
+                    &input,
+                    adjustments.as_ref(),
+                    &intercompany.closings,
+                ) {
+                    Ok(bytes) => Some(bytes),
+                    Err(error) => {
+                        return Ok(Err(super::concordat_refusal(
+                            &error,
+                            &entity_codes,
+                            &account_names,
+                            &book.units,
+                        )));
+                    }
+                }
+            } else {
+                None
+            };
             let artifact = NativeTranslationArtifact {
                 bytes,
                 plan_bytes: std::mem::take(plan_bytes),
+                source_bytes,
                 run_digest: *run_digest,
                 source_input_digest: translated.source_input_digest,
                 translation_plan_digest: translated.translation_plan_digest,
@@ -909,7 +946,7 @@ fn group_at<V: Vfs + Clone>(
             (*run_digest, Some(artifact))
         }
         Some((_, run_digest, _)) => (*run_digest, None),
-        None if selection.export_translation => {
+        None if selection.exporting() => {
             return Ok(Err(refused(
                 "exporting a translated run requires a foreign-functional member",
             )));
@@ -1084,14 +1121,21 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         selection: &NativeGroupSelection,
         documents: &[Oid],
     ) -> Outcome<NativeMultiBookConsolidation> {
+        if selection.exporting()
+            && members
+                .iter()
+                .any(|member| member.source.producer != Some(principal))
+        {
+            return Ok(Err(Refusal::new(
+                fa_journal::refusal::code::CAPABILITY,
+                fa_journal::refusal::exit::SAFETY,
+                "export requires Produce authority on every member source",
+                "plan §12.4 (governed translation evidence)",
+                "reload every member with Read and Produce for the exporting principal",
+            )));
+        }
         let at = match self
-            .prepare_functional_report(
-                cx,
-                principal,
-                capability,
-                known_at,
-                selection.export_translation,
-            )
+            .prepare_functional_report(cx, principal, capability, known_at, selection.exporting())
             .await?
         {
             Ok(at) => at,
@@ -1129,7 +1173,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             principal,
             capability,
             Some(at),
-            selection.export_translation,
+            selection.exporting(),
         )? {
             return Ok(Err(refusal));
         }

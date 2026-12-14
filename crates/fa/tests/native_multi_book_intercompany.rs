@@ -3,8 +3,8 @@
 
 use fa::consolidation::native_multi_book::{
     IntercompanyPairKind, NativeConsolidationMember, NativeConsolidationSelection,
-    NativeConsolidationSource, NativeCurrentRateSelection, NativeIntercompanySelection,
-    NativeMultiBookConsolidation,
+    NativeConsolidationSource, NativeCurrentRateSelection, NativeGroupSelection,
+    NativeIntercompanySelection, NativeMultiBookConsolidation,
 };
 use fa::{Book, BookKeys, Entropy};
 use fa_journal::{
@@ -1100,6 +1100,85 @@ fn intrinsic_closing_attributes_current_foreign_income_to_retained_equity_and_pi
     ];
     let members = fixture.members(DECEMBER, &selections, [Some(heads[1]), Some(heads[2])]);
     let report = fixture.run(DECEMBER, &members);
+    let mut export = members.clone();
+    let producer = cap(&["read", "produce"]);
+    for (i, ledger) in [&mut fixture.parent, &mut fixture.subsidiary]
+        .into_iter()
+        .enumerate()
+    {
+        export[i].source = ledger
+            .book
+            .consolidation_source_selected(
+                PRINCIPAL,
+                &producer,
+                DECEMBER,
+                Some(heads[i + 1]),
+                &selections[i],
+            )
+            .unwrap()
+            .unwrap();
+    }
+    let exported = fixture
+        .group
+        .book
+        .consolidate_member_books_selected(
+            PRINCIPAL,
+            &producer,
+            DECEMBER,
+            Some(heads[0]),
+            &export,
+            &NativeGroupSelection {
+                export_sources: true,
+                ..NativeGroupSelection::default()
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(exported.group, report.group);
+    let artifact = exported.translation_artifact.unwrap();
+    let mut writer = fa_model::Writer::new();
+    writer
+        .fixed(b"fa:translated-multi-book-sources:v1")
+        .bytes(&artifact.bytes)
+        .bytes(&artifact.plan_bytes)
+        .bytes(artifact.source_bytes.as_deref().unwrap());
+    let mut file = writer.finish().unwrap();
+    let verify = |bytes: &[u8]| {
+        fa_verify::multi_book::verify_translated_multi_book_cocycle(bytes, &Default::default())
+    };
+    let verified = verify(&file).unwrap();
+    assert!(verified.sources_checked);
+    assert_eq!(verified.source_input_digest, artifact.source_input_digest.0);
+    // The final field is the last fee's current Closing allocation.
+    *file.last_mut().unwrap() ^= 1;
+    assert_eq!(
+        verify(&file).unwrap_err().predicate,
+        "multi_book_input_digest"
+    );
+    // Redirect the final retained allocation to a nonexistent account,
+    // then rebind the Closing digest. The identity check must still fail.
+    *file.last_mut().unwrap() ^= 1;
+    let end = file.len();
+    file[end - 48..end - 32].fill(0);
+    let mut cursor = end - artifact.source_bytes.as_ref().unwrap().len();
+    for _ in 0..2 {
+        let size = u32::from_le_bytes(file[cursor..cursor + 4].try_into().unwrap());
+        cursor += 4 + size as usize;
+    }
+    let forged = fa_model::domain_digest(
+        b"fa:multi-book-income-closing-source:v1",
+        &[&file[cursor + 4..]],
+    );
+    let at = b"fa:translated-multi-book-sources:v1".len()
+        + 4
+        + fa_verify::multi_book::TRANSLATED_MULTI_BOOK_FORMAT.len();
+    file[at..at + 32].copy_from_slice(&forged);
+    let error = verify(&file).unwrap_err();
+    assert_eq!(error.predicate, "multi_book_sources", "{error}");
+    assert_eq!(error.coordinates.pair_id.as_deref(), Some("closed-fee"));
+    assert_eq!(fixture.group.book.head().unwrap(), heads[0]);
+    assert_eq!(fixture.parent.book.head().unwrap(), heads[1]);
+    assert_eq!(fixture.subsidiary.book.head().unwrap(), heads[2]);
     let fee = &report.intercompany[0];
     assert_eq!((fee.left.stock_net, fee.right.stock_net), (0, 0));
     assert_eq!(

@@ -34,7 +34,8 @@ fn multi_book_request(args: &Args) -> bool {
 }
 
 pub(crate) fn admit_member_access(ctx: &Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    if args.switch("--include-plan") || multi_book_request(args) {
+    if args.switch("--include-plan") || args.switch("--include-sources") || multi_book_request(args)
+    {
         multi_book::admit_request(ctx, args)?;
     }
     Ok(())
@@ -50,7 +51,10 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
             "fa consolidate --period <code> --input members.json --as-known-at <seq> --expect-run <run_digest> --expect-input <input_digest>",
         ));
     }
-    if args.flag("--output").is_some() || args.switch("--include-plan") {
+    if args.flag("--output").is_some()
+        || args.switch("--include-plan")
+        || args.switch("--include-sources")
+    {
         return Err(usage(
             "--output requires --input with a foreign-functional member",
             "fa consolidate --period FY2026-P03 --input members.json --output translated.bin --book <group-dir>",

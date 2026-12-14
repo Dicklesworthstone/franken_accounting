@@ -203,7 +203,7 @@ commands:
                                                 require the whole chart at your effective cutoff
                                                 and signed checkpoint (D is days since 1970-01-01)
   multi-book   <run> [--expect-run-digest H | --expect H]
-               [--expect-input-digest H] [--expect-plan-digest H] [--require-plan]
+               [--expect-input-digest H] [--expect-plan-digest H] [--require-plan] [--require-sources]
                [--allow-rate ENTITY:PURPOSE:COMMIT ...] [--ownership ENTITY:BPS[,BPS...] ...]
                                                 check a translated run from fa consolidate --input
                                                 with --output. Checks CTA, pairs, eliminations, group
@@ -211,8 +211,11 @@ commands:
                                                 With --include-plan at export, also reprice all lines
                                                 and check opening balances and CTA spreads. Use
                                                 --require-plan to refuse a bare run.
-                                                Ownership shares are caller inputs. The file omits
-                                                source journals and proof of the historical stakes.
+                                                --require-sources requires an --include-sources export.
+                                                Check member folds and direct stakes against the input
+                                                digest. --ownership then checks a direct stake. Without
+                                                sources it checks caller-supplied partitions only.
+                                                Original journals and ownership history are omitted.
   solvency     <envelope> [--expect H] [--pin-maturity OID:DAY ...]
                [--pin-credit OID:MANTISSA ...]
                                                 independently replay a min-plus cash-flow liquidity
@@ -376,12 +379,13 @@ pub const VALUE_FLAGS: [&str; 46] = [
     "--pin-maturity",
     "--pin-credit",
 ];
-const SWITCHES: [&str; 5] = [
+const SWITCHES: [&str; 6] = [
     "--json",
     "--hex",
     "--unsigned-checkpoint",
     "--require-entry-ids",
     "--require-plan",
+    "--require-sources",
 ];
 
 /// The flags each command admits beyond `--json` and `--hex`. Anything else
@@ -482,6 +486,7 @@ fn admitted(command: &str) -> &'static [&'static str] {
         ],
         "multi-book" => &[
             "--require-plan",
+            "--require-sources",
             "--expect",
             "--expect-run-digest",
             "--expect-input-digest",

@@ -10,6 +10,7 @@ use crate::report::{RateTerms, convert_magnitude, law_oid, rate_terms};
 use std::collections::{BTreeMap, BTreeSet};
 
 const PACKAGE: &[u8] = b"fa:translated-multi-book-evidence:v1";
+const SOURCES: &[u8] = b"fa:translated-multi-book-sources:v1";
 const FORMAT: &[u8] = b"fa:multi-book-translation-plan:v1";
 const MOVEMENTS: &[u8] = b"fa:equity-translation-movement-dates:v1";
 const MAX_LAYERS: usize = 65_536;
@@ -20,9 +21,20 @@ fn invalid(message: &'static str) -> Error {
     fail("multi_book_plan", message)
 }
 
-pub(super) fn unpack(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), Error> {
-    let Some(body) = bytes.strip_prefix(PACKAGE) else {
-        return Ok((bytes, None));
+pub(super) struct Evidence<'a> {
+    pub run: &'a [u8],
+    pub plan: Option<&'a [u8]>,
+    pub sources: Option<&'a [u8]>,
+}
+
+pub(super) fn unpack(bytes: &[u8]) -> Result<Evidence<'_>, Error> {
+    let with_sources = bytes.starts_with(SOURCES);
+    let Some(body) = bytes.strip_prefix(if with_sources { SOURCES } else { PACKAGE }) else {
+        return Ok(Evidence {
+            run: bytes,
+            plan: None,
+            sources: None,
+        });
     };
     if bytes.len() > MAX_GROUP_BYTES {
         return Err(invalid("translation package exceeds 64 MiB"));
@@ -30,8 +42,15 @@ pub(super) fn unpack(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), Error> {
     let mut r = Reader::new(body);
     let run = r.bytes(MAX_GROUP_BYTES, "evidence.run")?;
     let plan = r.bytes(MAX_GROUP_BYTES, "evidence.plan")?;
+    let sources = with_sources
+        .then(|| r.bytes(MAX_GROUP_BYTES, "evidence.sources"))
+        .transpose()?;
     r.finish("translation evidence")?;
-    Ok((run, Some(plan)))
+    Ok(Evidence {
+        run,
+        plan: Some(plan),
+        sources,
+    })
 }
 
 struct Unit<'a> {
@@ -123,6 +142,9 @@ struct Lots {
 }
 
 pub(super) struct Member {
+    pub retained: u128,
+    pub cta: u128,
+    pub closed: bool,
     opening: [i128; 3],
     layers: BTreeMap<Layer, Lots>,
     closing: Rate,
@@ -151,8 +173,8 @@ impl Member {
         total: &mut usize,
     ) -> Result<Self, Error> {
         let retained = r.u128("plan.retained_account")?;
-        r.u128("plan.cta_account")?;
-        r.present("plan.closed")?;
+        let cta = r.u128("plan.cta_account")?;
+        let closed = r.present("plan.closed")?;
         if r.fixed::<32>("plan.opening_source")? == [0; 32] {
             return Err(invalid("missing opening source digest"));
         }
@@ -215,6 +237,9 @@ impl Member {
             ));
         }
         Ok(Self {
+            retained,
+            cta,
+            closed,
             opening,
             layers,
             closing,
@@ -353,6 +378,14 @@ impl Member {
         }
         self.equity_spread = equity_spread;
         Ok(())
+    }
+
+    /// Gross stock includes every historical dividend, including distributions
+    /// already reflected in opening retained earnings.
+    pub(super) fn equity_lots(&self) -> impl Iterator<Item = (u128, i128)> {
+        self.layers
+            .iter()
+            .flat_map(|(layer, lots)| std::iter::repeat_n((layer.account, layer.net), lots.count))
     }
 
     fn check_layers(&self, from: i32, through: i32) -> Result<(), Error> {

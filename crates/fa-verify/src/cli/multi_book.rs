@@ -110,6 +110,17 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
 
     let bytes = load(read, path, args.hex)?;
     let check = match verify_translated_multi_book_cocycle(&bytes, &expectation) {
+        Ok(verified) if args.has("--require-sources") && !verified.sources_checked => Check {
+            name: "multi_book",
+            scope: SCOPE_MULTI_BOOK,
+            verdict: Verdict::Fail,
+            detail: vec![
+                ("predicate", s("multi_book_sources_required")),
+                ("run_digest", h(&verified.run_digest)),
+                ("input_digest", h(&verified.source_input_digest)),
+            ],
+            reason: Some("missing member inputs. Export with fa consolidate --output <file> --include-sources".into()),
+        },
         Ok(verified) if args.has("--require-plan") && !verified.plan_checked => Check {
             name: "multi_book",
             scope: SCOPE_MULTI_BOOK,
@@ -222,6 +233,7 @@ fn checked(v: VerifiedTranslatedMultiBook, expected: &MultiBookCocycleExpectatio
             ("source_input_digest", h(&v.source_input_digest)),
             ("translation_plan_digest", h(&v.translation_plan_digest)),
             ("plan_checked", Json::Bool(v.plan_checked)),
+            ("sources_checked", Json::Bool(v.sources_checked)),
             // A computed identifier alone says nothing about which independent
             // commitments the caller supplied for this invocation.
             (
@@ -248,7 +260,9 @@ fn checked(v: VerifiedTranslatedMultiBook, expected: &MultiBookCocycleExpectatio
             ),
             (
                 "ownership_source",
-                s(if v.ownership_nci_bps.is_empty() {
+                s(if v.sources_checked {
+                    "source-input"
+                } else if v.ownership_nci_bps.is_empty() {
                     "none"
                 } else {
                     "caller-supplied"

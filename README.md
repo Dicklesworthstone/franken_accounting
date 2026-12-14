@@ -3588,19 +3588,33 @@ For a reviewer authorized to see **rate terms and sources, currency scales,
 opening balances, intercompany carry and equity layers**, add `--include-plan`
 to that same export. This packages the exact plan with the run in one file.
 Add `--require-plan` to the verifier command above to reject a stripped file.
-The same three digest pins work with either export. The native `run_digest`
+The same three digest pins work with every export. The native `run_digest`
 also binds source evidence and cannot replace `translation_run_digest`.
 
-Both formats check line totals, the CTA roll-forward, group statement
+All formats check line totals, the CTA roll-forward, group statement
 formulas and equity reconciliation. With the plan, the verifier also
 recalculates each translated amount with the selected Rate and rounding
 law, checks opening earnings and CTA against the plan, and recomputes the
 income, equity and dividend spreads. Even an inactive period supplies its
 closing and average rates. Look for `plan_checked` and each member's
-`repriced_line_count` in `--json` output. Without an independent pin, a
-consistent replacement of the run and plan could pass. Neither format
-replays the source journals or authenticates the historical ownership graph.
-Ownership percentages supplied to the verifier are caller assertions.
+`repriced_line_count` in `--json` output.
+
+For a reviewer who can also see **member charts, gross account balances,
+activity, intercompany contributions, direct stakes and group adjustments**,
+use `--output translated.bin --include-sources`. This includes the plan.
+Use `--require-sources` with the three independent pins above. The verifier
+recomputes the input digest, including any group adjustment and Closing
+allocations, checks member snapshots and mappings, and reconciles each
+foreign member's functional amounts to the translation lines. Contributions
+that round separately stay separate. Look for `sources_checked: true`.
+
+With sources, `--ownership ENTITY_HEX32:8000` checks an 80% direct stake
+against the included input. The verifier reports the complementary 20%
+noncontrolling interest. Without sources it checks only the arithmetic
+of caller-supplied percentages. These checks do not replay the journals,
+authenticate ownership history or independently recalculate monetary NCI.
+Keep the pins separately. A consistent replacement of the complete file
+could otherwise pass.
 
 Group-book Adjusting and Reclassification entries contribute in the reporting
 currency after translation and before NCI. Every such entry and reversal needs

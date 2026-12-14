@@ -1983,6 +1983,7 @@ fn dispatch_with(
     // or checking paths. Plain unrooted paths keep their usage errors.
     if verb.name == "consolidate"
         && (args.switch("--include-plan")
+            || args.switch("--include-sources")
             || ctx.authority().is_some_and(|a| a.files().is_some())
             || ctx
                 .daemon_files

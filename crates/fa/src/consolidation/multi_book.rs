@@ -70,6 +70,33 @@ const MAX_INTERCOMPANY_OPENINGS: usize = 4096;
 const INTERCOMPANY_CARRY_FORMAT: &[u8] = b"fa:intercompany-translation-carry:v1";
 const EQUITY_MOVEMENT_FORMAT: &[u8] = b"fa:equity-translation-movement-dates:v1";
 
+/// The exact inputs to the source commitment, before translation changes
+/// balances and introduces a synthetic CTA account. Empty frames denote
+/// absent layers. The native run already validated these same inputs.
+pub(super) fn source_evidence(
+    input: &MultiBookConsolidationInput,
+    adjustments: Option<&GroupAdjustments>,
+    closings: &[MemberIncomeClosing],
+) -> Result<Vec<u8>, ConcordatError> {
+    let mut writer = Writer::new();
+    writer.bytes(&input.canonical_bytes()?);
+    if let Some(rows) = adjustments {
+        writer.bytes(&input.canonical_adjustments(rows)?);
+    } else {
+        writer.bytes(&[]);
+    }
+    if closings.is_empty() {
+        writer.bytes(&[]);
+    } else {
+        let prior = match adjustments {
+            Some(rows) => input.digest_with_adjustments(rows)?,
+            None => input.digest()?,
+        };
+        writer.bytes(&closing::source_bytes(prior, closings)?);
+    }
+    writer.finish().map_err(|error| invalid(error.to_string()))
+}
+
 /// Whether the member's selected income has already been closed to retained
 /// earnings in its stock fold. Closing entries never enter the income fold.
 /// Prior unclosed earnings join the opening carrying value and are presented

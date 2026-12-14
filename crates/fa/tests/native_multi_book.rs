@@ -881,11 +881,40 @@ fn native_source_requires_read_authority_before_resolving_period_or_amounts() {
 #[test]
 fn translation_export_requires_produce_before_observation_and_a_foreign_member() {
     let mut fixture = Fixture::new();
-    let members = fixture.members();
+    let mut members = fixture.members();
     let group = &mut fixture.group.book;
     let at = group.head().unwrap();
     let export = NativeGroupSelection {
         export_translation: true,
+        ..NativeGroupSelection::default()
+    };
+    let producer = capability(&["read", "produce"]);
+    for (member, ledger) in members
+        .iter_mut()
+        .zip([&mut fixture.parent, &mut fixture.subsidiary])
+    {
+        member.source = ledger
+            .book
+            .consolidation_source(PRINCIPAL, &producer, PERIOD, None)
+            .unwrap()
+            .unwrap();
+    }
+    let denied = group
+        .consolidate_member_books_selected(
+            PRINCIPAL,
+            &capability(&["read"]),
+            "not-a-period",
+            None,
+            &members,
+            &export,
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(denied.code, fa_journal::refusal::code::CAPABILITY);
+    // A library caller can request the source packet independently of the
+    // CLI export flag. Both paths must refuse before period lookup.
+    let sources = NativeGroupSelection {
+        export_sources: true,
         ..NativeGroupSelection::default()
     };
     let denied = group
@@ -895,7 +924,7 @@ fn translation_export_requires_produce_before_observation_and_a_foreign_member()
             "not-a-period",
             None,
             &members,
-            &export,
+            &sources,
         )
         .unwrap()
         .unwrap_err();
@@ -912,6 +941,21 @@ fn translation_export_requires_produce_before_observation_and_a_foreign_member()
         .unwrap()
         .unwrap_err();
     assert_eq!(same_currency.code, fa::consolidation::CONSOLIDATION_REFUSED);
+    members[1].source = fixture.subsidiary.source(PERIOD, None);
+    for selection in [&export, &sources] {
+        let missing = group
+            .consolidate_member_books_selected(
+                PRINCIPAL,
+                &producer,
+                "not-a-period",
+                None,
+                &members,
+                selection,
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(missing.code, fa_journal::refusal::code::CAPABILITY);
+    }
     assert_eq!(group.head().unwrap(), at);
 }
 
@@ -1361,6 +1405,7 @@ impl OwnershipFixture {
 fn ownership_selection(bindings: &[(&str, &str, &str)]) -> NativeGroupSelection {
     NativeGroupSelection {
         export_translation: false,
+        export_sources: false,
         ownership: Some(
             bindings
                 .iter()
