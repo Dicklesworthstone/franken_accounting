@@ -2306,3 +2306,653 @@ fn commodity_entry_lookup_recognize_and_audit_manifest_wire_cleanly() {
         "fa_audit_verify_external_feed_manifest"
     );
 }
+
+#[derive(Debug, PartialEq, Eq)]
+struct IndependentPropSchema {
+    ty: JsonValue,
+    items_ty: Option<JsonValue>,
+    enum_values: Option<Vec<String>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct IndependentToolSchema {
+    properties: BTreeMap<String, IndependentPropSchema>,
+    required: BTreeSet<String>,
+}
+
+/// Independently parse raw `registries/verbs.toml` (without calling
+/// `McpRegistry` or `ToolSpec::input_schema`) and derive the expected JSON
+/// Schema contract for every `[[mcp.tool]]` (fa-z5u criterion 7).
+fn independent_schemas_from_raw_verbs_toml(
+    raw_toml: &str,
+) -> Result<BTreeMap<String, IndependentToolSchema>, String> {
+    use fa_registry::toml::{self, Table, Value};
+
+    fn req_str<'a>(t: &'a Table, k: &str) -> Result<&'a str, String> {
+        t.get(k)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("missing string `{k}`"))
+    }
+    fn req_strs(t: &Table, k: &str) -> Result<Vec<String>, String> {
+        t.get(k)
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("missing array `{k}`"))?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("`{k}` entry is not a string"))
+            })
+            .collect()
+    }
+    fn opt_strs(t: &Table, k: &str) -> Result<Option<Vec<String>>, String> {
+        if t.contains_key(k) {
+            req_strs(t, k).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+    fn flag_to_prop(flag: &str) -> String {
+        flag.trim_start_matches("--").replace('-', "_")
+    }
+    fn is_host_path(prop: &str, via_prop: Option<&str>) -> bool {
+        matches!(
+            prop,
+            "file"
+                | "intent_file"
+                | "plan_file"
+                | "plan_out"
+                | "review_out"
+                | "certificate_out"
+                | "output"
+        ) || via_prop.is_some_and(|vp| vp == prop)
+    }
+
+    let doc = toml::parse(raw_toml).map_err(|e| format!("parse verbs.toml: {e}"))?;
+    let mcp_table = doc.tables.get("mcp").ok_or("missing [mcp]")?;
+    let hidden: BTreeSet<String> = req_strs(mcp_table, "hidden_flags")?.into_iter().collect();
+    let repeats: BTreeSet<String> = req_strs(mcp_table, "repeat_flags")?.into_iter().collect();
+    let integers: BTreeSet<String> = req_strs(mcp_table, "integer_flags")?.into_iter().collect();
+
+    let mut verb_flags: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut verb_switches: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for v in doc
+        .arrays
+        .get("verb")
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let name = req_str(v, "name")?.to_string();
+        verb_flags.insert(name.clone(), opt_strs(v, "flags")?.unwrap_or_default());
+        verb_switches.insert(name, opt_strs(v, "switches")?.unwrap_or_default());
+    }
+
+    let mut out = BTreeMap::new();
+    for t in doc
+        .arrays
+        .get("mcp.tool")
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+    {
+        let cluster = req_str(t, "cluster")?;
+        let name = req_str(t, "name")?;
+        let verb = req_str(t, "verb")?;
+        let wire = format!("{}_{}", cluster.replace('.', "_"), name);
+        let subcommands = req_strs(t, "subcommands")?;
+        let selector = t
+            .get("selector")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let positionals = req_strs(t, "positionals")?;
+        let stdin = match t.get("stdin_property") {
+            None => None,
+            Some(_) => Some((
+                req_str(t, "stdin_property")?.to_string(),
+                req_str(t, "stdin_kind")?.to_string(),
+                req_str(t, "stdin_via")?.to_string(),
+            )),
+        };
+        let via_prop = stdin.as_ref().map(|(_, _, via)| {
+            if via.starts_with("--") {
+                format!("{}_file", flag_to_prop(via))
+            } else {
+                via.clone()
+            }
+        });
+        let flags = opt_strs(t, "flags")?.unwrap_or_else(|| {
+            verb_flags
+                .get(verb)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| !hidden.contains(f))
+                .collect()
+        });
+        let switches = opt_strs(t, "switches")?.unwrap_or_else(|| {
+            verb_switches
+                .get(verb)
+                .cloned()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|f| !hidden.contains(f))
+                .collect()
+        });
+        let raw_required = req_strs(t, "required")?;
+
+        let mut properties = BTreeMap::new();
+        let mut required = BTreeSet::new();
+
+        if let Some(sel) = &selector {
+            properties.insert(
+                sel.clone(),
+                IndependentPropSchema {
+                    ty: json!("string"),
+                    items_ty: None,
+                    enum_values: Some(subcommands.clone()),
+                },
+            );
+            if name != "advance_registers" {
+                required.insert(sel.clone());
+            }
+        }
+        for raw_pos in &positionals {
+            let (pos_name, is_req) = match raw_pos.strip_suffix('?') {
+                Some(n) => (n, false),
+                None => (raw_pos.as_str(), true),
+            };
+            if is_host_path(pos_name, via_prop.as_deref()) {
+                continue;
+            }
+            properties.insert(
+                pos_name.to_string(),
+                IndependentPropSchema {
+                    ty: json!("string"),
+                    items_ty: None,
+                    enum_values: None,
+                },
+            );
+            if is_req {
+                required.insert(pos_name.to_string());
+            }
+        }
+        if let Some((stdin_prop, stdin_kind, _)) = &stdin {
+            let ty = match stdin_kind.as_str() {
+                "object" => json!("object"),
+                "string" => json!("string"),
+                other => return Err(format!("{wire}: unexpected stdin_kind `{other}`")),
+            };
+            properties.insert(
+                stdin_prop.clone(),
+                IndependentPropSchema {
+                    ty,
+                    items_ty: None,
+                    enum_values: None,
+                },
+            );
+        }
+        for flag in &flags {
+            let prop =
+                if verb == "migrate" && selector.as_deref() == Some("action") && flag == "--action"
+                {
+                    "import_action".to_string()
+                } else if stdin.as_ref().is_some_and(|(_, _, via)| via == flag) {
+                    format!("{}_file", flag_to_prop(flag))
+                } else {
+                    flag_to_prop(flag)
+                };
+            if is_host_path(&prop, via_prop.as_deref()) {
+                continue;
+            }
+            let is_rep = repeats.contains(flag);
+            let is_int = integers.contains(flag);
+            let (ty, items_ty) = match (is_rep, is_int) {
+                (true, true) => (
+                    json!(["string", "integer", "array"]),
+                    Some(json!(["string", "integer"])),
+                ),
+                (true, false) => (json!(["string", "array"]), Some(json!("string"))),
+                (false, true) => (json!(["string", "integer"]), None),
+                (false, false) => (json!("string"), None),
+            };
+            properties.insert(
+                prop,
+                IndependentPropSchema {
+                    ty,
+                    items_ty,
+                    enum_values: None,
+                },
+            );
+        }
+        for sw in &switches {
+            properties.insert(
+                flag_to_prop(sw),
+                IndependentPropSchema {
+                    ty: json!("boolean"),
+                    items_ty: None,
+                    enum_values: None,
+                },
+            );
+        }
+        for req in &raw_required {
+            if let Some((stdin_prop, _, via)) = &stdin
+                && via == req
+            {
+                required.insert(stdin_prop.clone());
+                continue;
+            }
+            let prop = if req.starts_with("--") {
+                flag_to_prop(req)
+            } else {
+                req.clone()
+            };
+            required.insert(prop);
+        }
+
+        if out
+            .insert(
+                wire.clone(),
+                IndependentToolSchema {
+                    properties,
+                    required,
+                },
+            )
+            .is_some()
+        {
+            return Err(format!("duplicate tool `{wire}` in raw verbs.toml"));
+        }
+    }
+    Ok(out)
+}
+
+fn verify_fastmcp_schemas_against_raw_toml(
+    actual_tools: &BTreeMap<String, fastmcp_rust::Tool>,
+    raw_toml: &str,
+) -> Result<(), String> {
+    let expected_tools = independent_schemas_from_raw_verbs_toml(raw_toml)?;
+    let actual_names: BTreeSet<&String> = actual_tools.keys().collect();
+    let expected_names: BTreeSet<&String> = expected_tools.keys().collect();
+    if actual_names != expected_names {
+        return Err(format!(
+            "tool set mismatch: actual {} vs expected {}",
+            actual_names.len(),
+            expected_names.len()
+        ));
+    }
+
+    for (wire, expected) in &expected_tools {
+        let tool = actual_tools
+            .get(wire)
+            .ok_or_else(|| format!("missing fastmcp Tool `{wire}`"))?;
+        let schema = &tool.input_schema;
+        if schema.get("type") != Some(&json!("object")) {
+            return Err(format!(
+                "{wire}: input_schema.type must be \"object\", got {:?}",
+                schema.get("type")
+            ));
+        }
+        if schema.get("additionalProperties").is_some() {
+            return Err(format!(
+                "{wire}: input_schema must not set additionalProperties"
+            ));
+        }
+        let props = schema
+            .get("properties")
+            .and_then(JsonValue::as_object)
+            .ok_or_else(|| format!("{wire}: input_schema missing properties object"))?;
+        let actual_keys: BTreeSet<String> = props.keys().cloned().collect();
+        let expected_keys: BTreeSet<String> = expected.properties.keys().cloned().collect();
+        if actual_keys != expected_keys {
+            let missing: Vec<&String> = expected_keys.difference(&actual_keys).collect();
+            let extra: Vec<&String> = actual_keys.difference(&expected_keys).collect();
+            return Err(format!(
+                "{wire}: property set drift (missing={missing:?}, extra={extra:?})"
+            ));
+        }
+        for (prop_name, exp_prop) in &expected.properties {
+            let actual_prop = &props[prop_name];
+            if actual_prop.get("type") != Some(&exp_prop.ty) {
+                return Err(format!(
+                    "{wire}.{prop_name}: type mismatch (fastmcp={:?}, raw_verbs_toml={:?})",
+                    actual_prop.get("type"),
+                    exp_prop.ty
+                ));
+            }
+            let actual_items_ty = actual_prop
+                .get("items")
+                .and_then(|i| i.get("type"))
+                .cloned();
+            if actual_items_ty != exp_prop.items_ty {
+                return Err(format!(
+                    "{wire}.{prop_name}: items.type mismatch (fastmcp={actual_items_ty:?}, raw_verbs_toml={:?})",
+                    exp_prop.items_ty
+                ));
+            }
+            let actual_enum = actual_prop
+                .get("enum")
+                .and_then(JsonValue::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(JsonValue::as_str)
+                        .map(str::to_string)
+                        .collect::<Vec<_>>()
+                });
+            if actual_enum != exp_prop.enum_values {
+                return Err(format!(
+                    "{wire}.{prop_name}: enum mismatch (fastmcp={actual_enum:?}, raw_verbs_toml={:?})",
+                    exp_prop.enum_values
+                ));
+            }
+        }
+        let actual_required: BTreeSet<String> = schema
+            .get("required")
+            .and_then(JsonValue::as_array)
+            .ok_or_else(|| format!("{wire}: input_schema missing required array"))?
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("{wire}: non-string required entry {v}"))
+            })
+            .collect::<Result<_, _>>()?;
+        if actual_required != expected.required {
+            return Err(format!(
+                "{wire}: required set drift (fastmcp={actual_required:?}, raw_verbs_toml={:?})",
+                expected.required
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn live_fastmcp_verb_tools() -> BTreeMap<String, fastmcp_rust::Tool> {
+    use fa_mcp::server::{Adapter, ServerConfig, VerbTool};
+    use fastmcp_rust::server::ToolHandler;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let adapter = Arc::new(
+        Adapter::new(ServerConfig {
+            book: Some(PathBuf::from("/nonexistent/book")),
+            ..ServerConfig::default()
+        })
+        .expect("adapter"),
+    );
+    let mut map = BTreeMap::new();
+    for spec in &adapter.mcp.tools {
+        let def = VerbTool::new(Arc::clone(&adapter), spec.clone()).definition();
+        assert!(
+            map.insert(def.name.clone(), def).is_none(),
+            "duplicate fastmcp Tool wire name"
+        );
+    }
+    map
+}
+
+/// fa-z5u criterion (7): generate JSON Schema independently from raw
+/// `registries/verbs.toml` and verify exact parity (types, items, enums,
+/// required, property sets) against every live `fastmcp_rust::Tool.input_schema`
+/// produced by `VerbTool` and `MacroTool`, plus full `build_server` registration.
+#[test]
+fn fastmcp_tool_input_schemas_match_independent_verbs_toml_generation() {
+    use fa_mcp::registry::MacroProperty;
+    use fa_mcp::server::{Adapter, MacroTool, ServerConfig, build_server};
+    use fastmcp_rust::server::ToolHandler;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    let actual_tools = live_fastmcp_verb_tools();
+    verify_fastmcp_schemas_against_raw_toml(&actual_tools, SOURCE)
+        .expect("every live fastmcp Tool.input_schema must match raw verbs.toml");
+
+    // Verify repeat+integer intersection (`--chunk`) on both schema and invocation.
+    let (mcp, reg) = embedded();
+    let chunk_tool = actual_tools
+        .get("fa_proof_export")
+        .expect("fa_proof_export tool");
+    assert_eq!(
+        chunk_tool.input_schema["properties"]["chunk"]["type"],
+        json!(["string", "integer", "array"])
+    );
+    assert_eq!(
+        chunk_tool.input_schema["properties"]["chunk"]["items"]["type"],
+        json!(["string", "integer"])
+    );
+    let proof_spec = mcp.tool_for("proof", Some("evidence-disclosure")).unwrap();
+    for valid_chunk in [json!(0), json!("0"), json!([0, 1]), json!(["0", "1"])] {
+        let call = proof_spec
+            .invocation(
+                &mcp,
+                reg,
+                &json!({
+                    "kind": "evidence-disclosure",
+                    "entry": "11".repeat(16),
+                    "document": "22".repeat(32),
+                    "chunk": valid_chunk,
+                }),
+            )
+            .expect("repeat+integer --chunk accepts strings, integers, and arrays of either");
+        assert!(call.argv.contains(&"--chunk".to_string()));
+    }
+    for bad_chunk in [json!(0.5), json!([0.5])] {
+        assert!(
+            proof_spec
+                .invocation(
+                    &mcp,
+                    reg,
+                    &json!({
+                        "kind": "evidence-disclosure",
+                        "entry": "11".repeat(16),
+                        "document": "22".repeat(32),
+                        "chunk": bad_chunk,
+                    }),
+                )
+                .is_err(),
+            "non-integer float must never be accepted for --chunk"
+        );
+    }
+
+    // Verify every MacroTool's live fastmcp Tool.input_schema matches MacroSpec.
+    let adapter = Arc::new(
+        Adapter::new(ServerConfig {
+            book: Some(PathBuf::from("/nonexistent/book")),
+            ..ServerConfig::default()
+        })
+        .expect("adapter"),
+    );
+    for spec in MACROS {
+        let def = MacroTool::new(Arc::clone(&adapter), spec).definition();
+        assert_eq!(def.name, spec.wire_name());
+        assert_eq!(def.input_schema["type"], json!("object"));
+        assert!(def.input_schema.get("additionalProperties").is_none());
+        let props = def.input_schema["properties"]
+            .as_object()
+            .expect("macro properties");
+        assert_eq!(props.len(), spec.properties.len(), "{}", def.name);
+        for (prop_name, kind, _) in spec.properties {
+            let prop = props.get(*prop_name).expect("macro property");
+            match kind {
+                MacroProperty::Text => assert_eq!(prop["type"], json!("string")),
+                MacroProperty::Boolean => assert_eq!(prop["type"], json!("boolean")),
+                MacroProperty::TextList => {
+                    assert_eq!(prop["type"], json!("array"));
+                    assert_eq!(prop["items"]["type"], json!("string"));
+                }
+            }
+        }
+        let req: BTreeSet<&str> = def.input_schema["required"]
+            .as_array()
+            .expect("macro required")
+            .iter()
+            .map(|v| v.as_str().expect("string"))
+            .collect();
+        let exp_req: BTreeSet<&str> = spec.required.iter().copied().collect();
+        assert_eq!(req, exp_req, "{}", def.name);
+        for forbidden in FORBIDDEN_ARGUMENTS {
+            assert!(!props.contains_key(*forbidden), "{}: {forbidden}", def.name);
+        }
+    }
+
+    // Full server build with all on-demand clusters validates discovery & tool registration.
+    let all_on_demand: Vec<String> = mcp
+        .clusters
+        .iter()
+        .filter(|c| c.on_demand)
+        .map(|c| c.name.clone())
+        .collect();
+    let server = build_server(ServerConfig {
+        book: Some(PathBuf::from("/nonexistent/book")),
+        clusters: all_on_demand,
+        ..ServerConfig::default()
+    })
+    .expect("build_server with full cluster surface");
+    assert!(server.server_discovery().is_ok());
+}
+
+/// fa-z5u planted negatives: mutating argument types, repeats, enums, switches,
+/// or required fields in `verbs.toml` without regenerating `fastmcp::Tool.input_schema`
+/// must fail schema parity naming the exact drifted tool and field.
+#[test]
+fn planted_verbs_toml_schema_drift_fails_fastmcp_input_schema_parity() {
+    let actual_tools = live_fastmcp_verb_tools();
+
+    let int_line = SOURCE
+        .lines()
+        .find(|l| l.starts_with("integer_flags = "))
+        .expect("integer_flags line");
+    let rep_line = SOURCE
+        .lines()
+        .find(|l| l.starts_with("repeat_flags = "))
+        .expect("repeat_flags line");
+
+    // 1. Type drift: remove `--fiscal-year` from integer_flags.
+    let drifted_int = SOURCE.replacen(int_line, &int_line.replace(", \"--fiscal-year\"", ""), 1);
+    assert_ne!(drifted_int, SOURCE);
+    let err = verify_fastmcp_schemas_against_raw_toml(&actual_tools, &drifted_int)
+        .expect_err("integer flag type drift must fail parity");
+    assert!(
+        err.contains("fiscal_year") && err.contains("type mismatch"),
+        "expected fiscal_year type mismatch, got: {err}"
+    );
+
+    // 2. Repeat-array drift: remove `--evidence` from repeat_flags.
+    let drifted_rep = SOURCE.replacen(rep_line, &rep_line.replace("\"--evidence\", ", ""), 1);
+    assert_ne!(drifted_rep, SOURCE);
+    let err = verify_fastmcp_schemas_against_raw_toml(&actual_tools, &drifted_rep)
+        .expect_err("repeat flag type drift must fail parity");
+    assert!(
+        err.contains("evidence") && err.contains("type mismatch"),
+        "expected evidence type mismatch, got: {err}"
+    );
+
+    // 3. Repeat+integer intersection drift: add `--period` into integer_flags.
+    let drifted_both = SOURCE.replacen(
+        int_line,
+        &format!("{}, \"--period\"]", &int_line[..int_line.len() - 1]),
+        1,
+    );
+    assert_ne!(drifted_both, SOURCE);
+    let err = verify_fastmcp_schemas_against_raw_toml(&actual_tools, &drifted_both)
+        .expect_err("repeat+integer union drift must fail parity");
+    assert!(
+        err.contains("period") && err.contains("type mismatch"),
+        "expected period type mismatch, got: {err}"
+    );
+
+    // 4. Enum drift: change a tool's subcommands list without regenerating Tool.input_schema.
+    let period_subs = "subcommands = [\"close\", \"reopen\", \"lock\", \"restate\"]";
+    assert!(SOURCE.contains(period_subs));
+    let drifted_enum = SOURCE.replacen(
+        period_subs,
+        "subcommands = [\"close\", \"reopen\", \"lock\", \"restate\", \"freeze\"]",
+        1,
+    );
+    let err = verify_fastmcp_schemas_against_raw_toml(&actual_tools, &drifted_enum)
+        .expect_err("selector enum drift must fail parity");
+    assert!(
+        err.contains("enum mismatch"),
+        "expected selector enum mismatch, got: {err}"
+    );
+
+    // 5. Required drift: make `--description` required on `fa_post_post`.
+    let post_req = "name = \"post\"\nverb = \"post\"\nsubcommands = []\npositionals = []";
+    let start = SOURCE.find(post_req).expect("post tool block");
+    let req_idx = start + SOURCE[start..].find("required = [").expect("post required");
+    let req_end = req_idx + SOURCE[req_idx..].find('\n').expect("end of required line");
+    let old_req_line = &SOURCE[req_idx..req_end];
+    let new_req_line = format!(
+        "{}, \"--description\"]",
+        &old_req_line[..old_req_line.len() - 1]
+    );
+    let mut drifted_req = String::with_capacity(SOURCE.len() + 32);
+    drifted_req.push_str(&SOURCE[..req_idx]);
+    drifted_req.push_str(&new_req_line);
+    drifted_req.push_str(&SOURCE[req_end..]);
+    let err = verify_fastmcp_schemas_against_raw_toml(&actual_tools, &drifted_req)
+        .expect_err("required field drift must fail parity");
+    assert!(
+        err.contains("fa_post_post") && err.contains("required set drift"),
+        "expected fa_post_post required drift, got: {err}"
+    );
+}
+
+/// fa-z5u planted negative: broadcast/wildcard scopes on write tools are caught
+/// before dispatch, while legitimate read calls and prose descriptions pass.
+#[test]
+fn broadcast_scope_writes_are_refused_before_dispatch() {
+    let (mcp, reg) = embedded();
+    let post = mcp.tool_for("post", None).expect("fa_post_post");
+    let period_transition = mcp
+        .tool_for("period", Some("close"))
+        .expect("fa_time_period_transition");
+
+    for bad_account in ["*", "all", "everything", "6*", "all accounts"] {
+        let args = json!({
+            "intent": {
+                "idempotency_key": "k-1",
+                "effective_date": "2026-03-15",
+                "legs": [
+                    {"account": bad_account, "side": "Debit", "amount": "10.00 USD"},
+                    {"account": "1000", "side": "Credit", "amount": "10.00 USD"}
+                ]
+            }
+        });
+        let err = fa_mcp::detect::broadcast_scope(post, &mcp, reg, &args)
+            .unwrap_or_else(|| panic!("expected broadcast_scope refusal for `{bad_account}`"));
+        assert_eq!(err.detector.as_deref(), Some("broadcast_scope"));
+        assert_eq!(err.exit, 2);
+        assert!(err.recoverable);
+    }
+
+    let bad_period = json!({ "transition": "close", "period": "*" });
+    let err = fa_mcp::detect::broadcast_scope(period_transition, &mcp, reg, &bad_period)
+        .expect("wildcard period close must be refused");
+    assert_eq!(err.detector.as_deref(), Some("broadcast_scope"));
+    assert_eq!(err.exit, 2);
+
+    // Control: prose description containing "all" on a valid write is not falsely refused.
+    let valid_write = json!({
+        "intent": {
+            "idempotency_key": "k-2",
+            "effective_date": "2026-03-15",
+            "description": "all",
+            "legs": [
+                {"account": "5000", "side": "Debit", "amount": "10.00 USD"},
+                {"account": "1000", "side": "Credit", "amount": "10.00 USD"}
+            ]
+        }
+    });
+    assert!(
+        fa_mcp::detect::broadcast_scope(post, &mcp, reg, &valid_write).is_none(),
+        "prose description should not trigger broadcast_scope"
+    );
+
+    // Control: read tool naming "all" is not a write call.
+    let open_items = mcp
+        .tool_for("open-items", None)
+        .expect("fa_read_open_items");
+    assert!(
+        fa_mcp::detect::broadcast_scope(open_items, &mcp, reg, &json!({"account": "all"}))
+            .is_none(),
+        "read-only open-items should not trigger broadcast_scope"
+    );
+}

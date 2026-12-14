@@ -1352,7 +1352,10 @@ impl ToolSpec {
                 continue;
             }
             let mut schema = JsonMap::new();
-            if mcp.is_repeat(f) {
+            if mcp.is_repeat(f) && mcp.is_integer(f) {
+                schema.insert("type".into(), json!(["string", "integer", "array"]));
+                schema.insert("items".into(), json!({ "type": ["string", "integer"] }));
+            } else if mcp.is_repeat(f) {
                 schema.insert("type".into(), json!(["string", "array"]));
                 schema.insert("items".into(), json!({ "type": "string" }));
             } else if mcp.is_integer(f) {
@@ -2074,16 +2077,29 @@ impl ToolSpec {
                 }
                 Some(JsonValue::Array(items)) if mcp.is_repeat(f) => {
                     for item in items {
-                        let JsonValue::String(v) = item else {
-                            return Err(ArgError {
-                                message: format!(
-                                    "{wire}: `{prop}` holds a {} where a string is required",
-                                    kind_of(item)
-                                ),
-                                fix: format!("`{prop}`: [\"…\", …]"),
-                            });
-                        };
-                        push_value_flag(&mut argv, f, v);
+                        match item {
+                            JsonValue::String(v) => push_value_flag(&mut argv, f, v),
+                            JsonValue::Number(n)
+                                if mcp.is_integer(f) && (n.is_i64() || n.is_u64()) =>
+                            {
+                                argv.push(f.clone());
+                                argv.push(n.to_string());
+                            }
+                            _ => {
+                                let want = if mcp.is_integer(f) {
+                                    "a string or integer"
+                                } else {
+                                    "a string"
+                                };
+                                return Err(ArgError {
+                                    message: format!(
+                                        "{wire}: `{prop}` holds a {} where {want} is required",
+                                        kind_of(item)
+                                    ),
+                                    fix: format!("`{prop}`: [\"…\", …]"),
+                                });
+                            }
+                        }
                     }
                 }
                 Some(JsonValue::Array(_)) => {
