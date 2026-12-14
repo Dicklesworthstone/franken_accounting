@@ -862,6 +862,7 @@ version = "0.0.1"
 dependencies = [
  "asupersync",
  "fa",
+ "fa-canon",
  "fa-demo",
  "fa-formats",
  "fa-journal",
@@ -871,6 +872,7 @@ dependencies = [
  "fa-notary",
  "fa-oracles",
  "fa-policy",
+ "fa-reference",
  "fa-registers",
  "fa-registry",
  "fa-time",

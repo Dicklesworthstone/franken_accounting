@@ -39,6 +39,10 @@ use fa_registry::scoreboard::{
 use fa_registry::threat_model::ThreatModel;
 use fa_registry::{Admissibility, CapabilityCaveats, EntryClasses, ExitCodes, Registries};
 
+#[path = "scoreboard/canon.rs"]
+mod canon;
+#[path = "scoreboard/differential.rs"]
+mod differential;
 #[path = "scoreboard/genesis.rs"]
 mod genesis;
 #[path = "scoreboard/recipient.rs"]
@@ -1006,6 +1010,10 @@ fn run_typed_probe(
                 }
                 ProbeOutcome::ok("differential_ok")
             }
+            "g1_reference_differential_model_histories" => {
+                differential::g1_reference_differential_model_histories()
+            }
+            "g2_canon_rules_golden_and_backtests" => canon::g2_canon_rules_golden_and_backtests(),
             other => ProbeOutcome::err(format!("unmet differential campaign `{other}`")),
         },
         EvidenceClass::LabCampaign => {
