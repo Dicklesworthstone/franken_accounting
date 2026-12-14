@@ -336,7 +336,7 @@ const COMMANDS: [&str; 16] = [
 ];
 
 /// Flags that take a value, and the switches.
-pub const VALUE_FLAGS: [&str; 46] = [
+pub const VALUE_FLAGS: [&str; 47] = [
     "--state",
     "--book",
     "--branch",
