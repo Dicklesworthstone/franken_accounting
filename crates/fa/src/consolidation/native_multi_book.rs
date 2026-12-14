@@ -59,7 +59,7 @@ use fgdb_types::{CommitSeq, VId};
 
 use super::multi_book::{
     AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, MemberBinding,
-    MultiBookConsolidationInput, TRANSLATED_MULTI_BOOK_FORMAT, audit_translated_cocycle,
+    MultiBookConsolidationInput, TRANSLATED_MULTI_BOOK_FORMAT, TranslatedConsolidationOptions,
     consolidate_multi_book_with_closing_and_acquisitions, consolidate_translated_group,
 };
 use super::{BookKind, CONSOLIDATION_ROUNDING, Consolidation, GroupMember};
@@ -857,13 +857,12 @@ fn group_at<V: Vfs + Clone>(
             &input,
             &translation_plans,
             &book.units,
-            adjustments.as_ref(),
-            &intercompany.closings,
+            TranslatedConsolidationOptions {
+                adjustments: adjustments.as_ref(),
+                closings: &intercompany.closings,
+            },
         )
-        .and_then(|(translated, prepared)| {
-            audit_translated_cocycle(&translated)?;
-            Ok((translated.group.clone(), Some(translated), prepared))
-        })
+        .map(|(translated, prepared)| (translated.group.clone(), Some(translated), prepared))
     };
     let (run, translated, prepared) = match evaluated {
         Ok(run) => run,

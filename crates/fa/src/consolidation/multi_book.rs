@@ -300,62 +300,6 @@ pub struct CocycleAuditReport {
     pub members: Vec<CocycleMemberAudit>,
 }
 
-/// Translate foreign members, map local charts, match exact reciprocal pairs,
-/// and derive shared elimination/NCI/statement results. A plan is required for
-/// every foreign member and forbidden for a reporting-currency member.
-///
-/// The input digest binds ORIGINAL functional-currency folds, while the nested
-/// group digest binds their derived reporting-currency population. Replaying
-/// requires the same source evidence, mappings, opening amounts and rate docs.
-pub fn consolidate_multi_book_with_translation(
-    budget: &mut ArithmeticBudget<'_, impl Sized>,
-    input: &MultiBookConsolidationInput,
-    plans: &[CurrentRateMemberTranslation],
-    units: &UnitRegistry,
-) -> Result<TranslatedMultiBookRun, ConcordatError> {
-    consolidate_translated_group(budget, input, plans, units, None, &[]).map(|(run, _)| run)
-}
-
-/// Translate the original member folds, then include independently admitted
-/// group adjustments already denominated in reporting currency. Adjustments
-/// affect ownership/NCI but never change member translation carry or CTA.
-pub fn consolidate_multi_book_with_translation_and_adjustments(
-    budget: &mut ArithmeticBudget<'_, impl Sized>,
-    input: &MultiBookConsolidationInput,
-    plans: &[CurrentRateMemberTranslation],
-    units: &UnitRegistry,
-    adjustments: &GroupAdjustments,
-) -> Result<TranslatedMultiBookRun, ConcordatError> {
-    consolidate_translated_group(budget, input, plans, units, Some(adjustments), &[])
-        .map(|(run, _)| run)
-}
-
-/// Translate members while retaining authenticated Closing allocations on
-/// their actual nominal/retained accounts. Closing never enters period income.
-pub fn consolidate_multi_book_with_translation_and_closing(
-    budget: &mut ArithmeticBudget<'_, impl Sized>,
-    input: &MultiBookConsolidationInput,
-    plans: &[CurrentRateMemberTranslation],
-    units: &UnitRegistry,
-    closings: &[MemberIncomeClosing],
-) -> Result<TranslatedMultiBookRun, ConcordatError> {
-    consolidate_translated_group(budget, input, plans, units, None, closings).map(|(run, _)| run)
-}
-
-/// Translate members, retain authenticated Closing allocations, and include
-/// reporting-currency group adjustments. Adjustments never change CTA carry.
-pub fn consolidate_multi_book_with_translation_closing_and_adjustments(
-    budget: &mut ArithmeticBudget<'_, impl Sized>,
-    input: &MultiBookConsolidationInput,
-    plans: &[CurrentRateMemberTranslation],
-    units: &UnitRegistry,
-    closings: &[MemberIncomeClosing],
-    adjustments: &GroupAdjustments,
-) -> Result<TranslatedMultiBookRun, ConcordatError> {
-    consolidate_translated_group(budget, input, plans, units, Some(adjustments), closings)
-        .map(|(run, _)| run)
-}
-
 /// Independently audit exact Čech cocycle / CTA conservation across every
 /// translated member of a [`TranslatedMultiBookRun`] (`fa-r8zg.2`), checking:
 /// 1. Exact per-kind line footing (`Asset`, `Liability`, `ContributedEquity`,
@@ -502,9 +446,12 @@ pub fn audit_translated_cocycle(
     })
 }
 
-/// Canonical unified translated multi-book consolidation entry point (`fa-r8zg.2`).
-/// Translates foreign members, maps local charts, matches exact reciprocal pairs,
-/// derives eliminations/NCI/statements, and proves Čech cocycle conservation.
+/// Translate each foreign member under its own plan, map charts, match
+/// reciprocal pairs and check CTA conservation. A reporting-currency member
+/// must have no translation plan. The source digest binds functional folds
+/// and the nested group digest binds the translated reporting population.
+/// Closing placement never enters period income. Group adjustments affect
+/// ownership and NCI without changing the member's translation carry.
 pub fn consolidate_multi_book_translated(
     budget: &mut ArithmeticBudget<'_, impl Sized>,
     input: &MultiBookConsolidationInput,
@@ -512,16 +459,7 @@ pub fn consolidate_multi_book_translated(
     units: &UnitRegistry,
     options: TranslatedConsolidationOptions<'_>,
 ) -> Result<TranslatedMultiBookRun, ConcordatError> {
-    let (run, _prepared) = consolidate_translated_group(
-        budget,
-        input,
-        plans,
-        units,
-        options.adjustments,
-        options.closings,
-    )?;
-    audit_translated_cocycle(&run)?;
-    Ok(run)
+    consolidate_translated_group(budget, input, plans, units, options).map(|(run, _)| run)
 }
 
 struct IntercompanyPlacement<'a> {
@@ -538,9 +476,12 @@ pub(super) fn consolidate_translated_group(
     input: &MultiBookConsolidationInput,
     plans: &[CurrentRateMemberTranslation],
     units: &UnitRegistry,
-    adjustments: Option<&GroupAdjustments>,
-    closings: &[MemberIncomeClosing],
+    options: TranslatedConsolidationOptions<'_>,
 ) -> Result<(TranslatedMultiBookRun, Vec<BookMemberInput>), ConcordatError> {
+    let TranslatedConsolidationOptions {
+        adjustments,
+        closings,
+    } = options;
     input.validate_sources()?;
     let mut placement = IntercompanyPlacement {
         closing: closing::prepare(input, closings)?,
@@ -685,28 +626,23 @@ pub(super) fn consolidate_translated_group(
     placement
         .openings
         .retain(|opening| nonzero_openings.contains(&opening.pair_key));
-    let group = match adjustments {
-        Some(adjustments) => consolidate_multi_book_with_stock_attribution_and_adjustments(
-            &prepared,
-            &placement.openings,
-            &placement.stock_attributions,
+    let group = consolidate_multi_book_with_options(
+        &prepared,
+        MultiBookConsolidationOptions {
             adjustments,
-        )?,
-        None => consolidate_multi_book_with_stock_attribution(
-            &prepared,
-            &placement.openings,
-            &placement.stock_attributions,
-        )?,
-    };
-    Ok((
-        TranslatedMultiBookRun {
-            source_input_digest,
-            translation_plan_digest,
-            translations,
-            group,
+            openings: &placement.openings,
+            stock_attributions: &placement.stock_attributions,
+            acquisitions: &[],
         },
-        prepared.members,
-    ))
+    )?;
+    let run = TranslatedMultiBookRun {
+        source_input_digest,
+        translation_plan_digest,
+        translations,
+        group,
+    };
+    audit_translated_cocycle(&run)?;
+    Ok((run, prepared.members))
 }
 
 fn translate_member(
@@ -1562,7 +1498,7 @@ impl TranslatedMultiBookRun {
 /// (`fa-r8zg.2`). Recomputes every normalized amount, source binding, FX
 /// schedule, ownership partition, and CTA decomposition before comparing the
 /// complete result byte-for-byte.
-pub fn verify_translated_multi_book_run_with_options(
+pub fn verify_translated_multi_book_run(
     budget: &mut ArithmeticBudget<'_, impl Sized>,
     input: &MultiBookConsolidationInput,
     plans: &[CurrentRateMemberTranslation],
@@ -1581,96 +1517,6 @@ pub fn verify_translated_multi_book_run_with_options(
         )));
     }
     Ok(audit)
-}
-
-/// Recompute every normalized amount, source binding and FX schedule before
-/// comparing the complete result. A digest copied onto changed output fails.
-pub fn verify_translated_multi_book_run(
-    budget: &mut ArithmeticBudget<'_, impl Sized>,
-    input: &MultiBookConsolidationInput,
-    plans: &[CurrentRateMemberTranslation],
-    units: &UnitRegistry,
-    claimed: &TranslatedMultiBookRun,
-) -> Result<(), ConcordatError> {
-    verify_translated_multi_book_run_with_options(
-        budget,
-        input,
-        plans,
-        units,
-        TranslatedConsolidationOptions::default(),
-        claimed,
-    )?;
-    Ok(())
-}
-
-/// Replay translation and the independently bound group adjustment source.
-pub fn verify_translated_multi_book_run_with_adjustments(
-    budget: &mut ArithmeticBudget<'_, impl Sized>,
-    input: &MultiBookConsolidationInput,
-    plans: &[CurrentRateMemberTranslation],
-    units: &UnitRegistry,
-    adjustments: &GroupAdjustments,
-    claimed: &TranslatedMultiBookRun,
-) -> Result<(), ConcordatError> {
-    verify_translated_multi_book_run_with_options(
-        budget,
-        input,
-        plans,
-        units,
-        TranslatedConsolidationOptions {
-            adjustments: Some(adjustments),
-            closings: &[],
-        },
-        claimed,
-    )?;
-    Ok(())
-}
-
-/// Replay retained Closing placement together with original member currencies,
-/// historical rates and opaque predecessor amounts.
-pub fn verify_translated_multi_book_run_with_closing(
-    budget: &mut ArithmeticBudget<'_, impl Sized>,
-    input: &MultiBookConsolidationInput,
-    plans: &[CurrentRateMemberTranslation],
-    units: &UnitRegistry,
-    closings: &[MemberIncomeClosing],
-    claimed: &TranslatedMultiBookRun,
-) -> Result<(), ConcordatError> {
-    verify_translated_multi_book_run_with_options(
-        budget,
-        input,
-        plans,
-        units,
-        TranslatedConsolidationOptions {
-            adjustments: None,
-            closings,
-        },
-        claimed,
-    )?;
-    Ok(())
-}
-
-pub fn verify_translated_multi_book_run_with_closing_and_adjustments(
-    budget: &mut ArithmeticBudget<'_, impl Sized>,
-    input: &MultiBookConsolidationInput,
-    plans: &[CurrentRateMemberTranslation],
-    units: &UnitRegistry,
-    closings: &[MemberIncomeClosing],
-    adjustments: &GroupAdjustments,
-    claimed: &TranslatedMultiBookRun,
-) -> Result<(), ConcordatError> {
-    verify_translated_multi_book_run_with_options(
-        budget,
-        input,
-        plans,
-        units,
-        TranslatedConsolidationOptions {
-            adjustments: Some(adjustments),
-            closings,
-        },
-        claimed,
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1864,7 +1710,7 @@ mod tests {
             opts,
         )
         .expect("translated multi-book consolidation must succeed");
-        let audit = verify_translated_multi_book_run_with_options(
+        let audit = verify_translated_multi_book_run(
             &mut budget,
             &input,
             std::slice::from_ref(&plan),
@@ -1888,7 +1734,7 @@ mod tests {
         zero_net.members[1].income[0].credits = 5_200;
         zero_net.members[1].income[1].debits = 3_200;
         assert!(
-            verify_translated_multi_book_run_with_options(
+            verify_translated_multi_book_run(
                 &mut budget,
                 &zero_net,
                 std::slice::from_ref(&plan),
@@ -1905,7 +1751,7 @@ mod tests {
         wrong_rate.historical_rates[0] =
             make_rate(7, 10, d_open, FxRatePurpose::SpotClose, "rogue-source");
         assert!(
-            verify_translated_multi_book_run_with_options(
+            verify_translated_multi_book_run(
                 &mut budget,
                 &input,
                 std::slice::from_ref(&wrong_rate),

@@ -26,6 +26,32 @@ const TRANSLATION_CERTIFICATE_DOMAIN: &[u8] = b"fa:fx-translation-cert:v1";
 pub struct MultiBookVerifyError {
     pub predicate: &'static str,
     pub message: String,
+    pub coordinates: Box<MultiBookFailureCoordinates>,
+}
+
+/// Observed values from the failed check. None means the coordinate was
+/// unavailable or unrelated, never a placeholder identity or a zero amount.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MultiBookFailureCoordinates {
+    pub member_id: Option<[u8; 16]>,
+    pub pair_id: Option<String>,
+    pub rate_oid: Option<[u8; 32]>,
+    pub expected_cta_mantissa: Option<i128>,
+    pub observed_cta_mantissa: Option<i128>,
+    pub input_digest: Option<[u8; 32]>,
+    pub run_digest: Option<[u8; 32]>,
+}
+
+impl MultiBookVerifyError {
+    fn member(mut self, id: [u8; 16]) -> Self {
+        self.coordinates.member_id = Some(id);
+        self
+    }
+
+    fn pair(mut self, key: &str) -> Self {
+        self.coordinates.pair_id = Some(key.to_owned());
+        self
+    }
 }
 
 impl fmt::Display for MultiBookVerifyError {
@@ -38,10 +64,7 @@ impl core::error::Error for MultiBookVerifyError {}
 
 impl From<DecodeError> for MultiBookVerifyError {
     fn from(err: DecodeError) -> Self {
-        Self {
-            predicate: "multi_book_decode",
-            message: err.to_string(),
-        }
+        fail("multi_book_decode", err.to_string())
     }
 }
 
@@ -49,6 +72,7 @@ fn fail(predicate: &'static str, message: impl Into<String>) -> MultiBookVerifyE
     MultiBookVerifyError {
         predicate,
         message: message.into(),
+        coordinates: Box::default(),
     }
 }
 
@@ -149,6 +173,11 @@ pub fn verify_ownership_partition_bps(
 ) -> Result<BTreeMap<[u8; 16], u16>, MultiBookVerifyError> {
     let mut nci_by_sub = BTreeMap::new();
     for (&sub, shares) in ownership_bps_by_subsidiary {
+        if shares.is_empty() {
+            return Err(
+                fail("multi_book_ownership_partition", "missing ownership shares").member(sub),
+            );
+        }
         let mut sum: u32 = 0;
         for &bps in shares {
             if bps == 0 || bps > 10_000 {
@@ -159,7 +188,8 @@ pub fn verify_ownership_partition_bps(
                         hex16(&sub),
                         bps
                     ),
-                ));
+                )
+                .member(sub));
             }
             sum = sum
                 .checked_add(u32::from(bps))
@@ -172,7 +202,8 @@ pub fn verify_ownership_partition_bps(
                         hex16(&sub),
                         sum
                     ),
-                ));
+                )
+                .member(sub));
             }
         }
         let controlling = u16::try_from(sum)
@@ -216,8 +247,8 @@ fn check_eliminations(
     stock: Option<&[StockPair<'_>]>,
 ) -> Result<(), MultiBookVerifyError> {
     let count = r.count(MAX_LINES, 16, "eliminations")?;
-    if stock.is_some_and(|pairs| count < pairs.len()) {
-        return Err(group_error("missing declared stock eliminations"));
+    if let Some(missing) = stock.and_then(|pairs| pairs.get(count)) {
+        return Err(group_error("missing declared stock eliminations").pair(missing.key));
     }
     for index in 0..count {
         let code = core::str::from_utf8(r.bytes(MAX_TEXT, "elimination.code")?)
@@ -238,7 +269,8 @@ fn check_eliminations(
                 return Err(group_error(format!(
                     "missing stock reversal for pair_id={}",
                     pair.key
-                )));
+                ))
+                .pair(pair.key));
             }
         } else if stock.is_some() && code.starts_with("ELIM-IC-DECLARED-") {
             return Err(group_error(format!("unexpected stock reversal {code}")));
@@ -256,7 +288,12 @@ fn check_eliminations(
                 || credit < 0
                 || (debit != 0 && credit != 0)
             {
-                return Err(group_error(format!("invalid elimination leg for {code}")));
+                let err = group_error(format!("invalid elimination leg for {code}")).member(entity);
+                return Err(if let Some(pair) = pair {
+                    err.pair(pair.key)
+                } else {
+                    err
+                });
             }
             debits = add(debits, debit, "elimination debits")?;
             credits = add(credits, credit, "elimination credits")?;
@@ -266,17 +303,22 @@ fn check_eliminations(
             }
         }
         if debits != credits {
-            return Err(group_error(format!(
+            let err = group_error(format!(
                 "unbalanced elimination {code}: debits={debits} credits={credits}"
-            )));
+            ));
+            return Err(if let Some(pair) = pair {
+                err.pair(pair.key)
+            } else {
+                err
+            });
         }
         if let Some(pair) = pair
             && mismatch
         {
-            return Err(group_error(format!(
-                "stock reversal differs from pair_id={}",
-                pair.key
-            )));
+            return Err(
+                group_error(format!("stock reversal differs from pair_id={}", pair.key))
+                    .pair(pair.key),
+            );
         }
     }
     Ok(())
@@ -324,7 +366,8 @@ fn check_group(
             return Err(group_error(format!(
                 "invalid member snapshot for member_id={}",
                 hex16(&entity)
-            )));
+            ))
+            .member(entity));
         }
         previous_book = book;
         books.insert(book);
@@ -386,7 +429,8 @@ fn check_group(
         {
             return Err(group_error(format!(
                 "invalid reciprocal pair_id={key} left={net_a} right={net_b}"
-            )));
+            ))
+            .pair(key));
         }
         pairs.push(StockPair {
             key,
@@ -436,7 +480,8 @@ fn check_group(
             return Err(group_error(format!(
                 "pair_id={} does not match reciprocal group accounts",
                 pair.key
-            )));
+            ))
+            .pair(pair.key));
         }
     }
     Ok(CheckedGroup {
@@ -453,6 +498,28 @@ pub fn verify_translated_multi_book_cocycle(
     expectation: &MultiBookCocycleExpectation,
 ) -> Result<VerifiedTranslatedMultiBook, MultiBookVerifyError> {
     let run_digest = domain_digest_one(TRANSLATED_MULTI_BOOK_FORMAT, bytes);
+    let mut member = None;
+    let mut rate = None;
+    verify_run(bytes, expectation, run_digest, &mut member, &mut rate).map_err(|mut err| {
+        let at = &mut err.coordinates;
+        at.run_digest = Some(run_digest);
+        at.input_digest = bytes
+            .strip_prefix(TRANSLATED_MULTI_BOOK_FORMAT)
+            .and_then(|header| header.first_chunk::<32>())
+            .copied();
+        at.member_id = at.member_id.or(member);
+        at.rate_oid = rate;
+        err
+    })
+}
+
+fn verify_run(
+    bytes: &[u8],
+    expectation: &MultiBookCocycleExpectation,
+    run_digest: [u8; 32],
+    member: &mut Option<[u8; 16]>,
+    rate: &mut Option<[u8; 32]>,
+) -> Result<VerifiedTranslatedMultiBook, MultiBookVerifyError> {
     if let Some(expected) = expectation.expected_run_digest
         && run_digest != expected
     {
@@ -515,6 +582,7 @@ pub fn verify_translated_multi_book_cocycle(
     let mut coordinate = None;
     for _ in 0..member_count {
         let entity_id = r.fixed::<16>("translated.member.entity_id")?;
+        *member = Some(entity_id);
         if entity_id == [0; 16] || seen_members.last().is_some_and(|last| *last > entity_id) {
             return Err(fail(
                 "multi_book_members",
@@ -582,6 +650,7 @@ pub fn verify_translated_multi_book_cocycle(
             let rep_unit = r.u32("translated.line.reporting_unit")?;
             let rep_mantissa = r.i128("translated.line.reporting_mantissa")?;
             let rate_commit = r.fixed::<32>("translated.line.rate_doc_commit")?;
+            *rate = Some(rate_commit);
             let rate_purpose = r.u8("translated.line.rate_purpose")?;
 
             // The line kind determines the rate, never the supplied purpose
@@ -686,6 +755,7 @@ pub fn verify_translated_multi_book_cocycle(
                     ));
                 }
             }
+            *rate = None;
         }
 
         if functional_equity != ending_re_functional_credit {
@@ -760,7 +830,7 @@ pub fn verify_translated_multi_book_cocycle(
         let non_cta_equity = add(contributed, expected_re, "non_cta_equity")?;
         let expected_cta = sub(net_assets, non_cta_equity, "expected_cta")?;
         if expected_cta != ending_cumulative_cta_credit {
-            return Err(fail(
+            let mut err = fail(
                 "multi_book_cocycle_cta",
                 format!(
                     "member_id={} expected_cta_mantissa={expected_cta} observed_cta_mantissa={ending_cumulative_cta_credit} input_digest={} run_digest={}",
@@ -768,7 +838,10 @@ pub fn verify_translated_multi_book_cocycle(
                     hex32(&source_input_digest),
                     hex32(&run_digest)
                 ),
-            ));
+            );
+            err.coordinates.expected_cta_mantissa = Some(expected_cta);
+            err.coordinates.observed_cta_mantissa = Some(ending_cumulative_cta_credit);
+            return Err(err);
         }
 
         let expected_delta = sub(
@@ -786,13 +859,21 @@ pub fn verify_translated_multi_book_cocycle(
             "cta_components",
         )?;
         if delta_cta_credit != expected_delta || delta_cta_credit != decomposed {
-            return Err(fail(
+            let observed = if expected_delta != delta_cta_credit {
+                delta_cta_credit
+            } else {
+                decomposed
+            };
+            let mut err = fail(
                 "multi_book_cocycle_decomposition",
                 format!(
-                    "member_id={} expected_cta_mantissa={expected_delta} observed_cta_mantissa={delta_cta_credit} decomposed={decomposed}",
+                    "member_id={} expected_cta_mantissa={expected_delta} observed_cta_mantissa={observed} delta={delta_cta_credit} decomposed={decomposed}",
                     hex16(&entity_id)
                 ),
-            ));
+            );
+            err.coordinates.expected_cta_mantissa = Some(expected_delta);
+            err.coordinates.observed_cta_mantissa = Some(observed);
+            return Err(err);
         }
 
         // The FX certificate hashes the canonical header, both rate commits,
@@ -844,6 +925,7 @@ pub fn verify_translated_multi_book_cocycle(
             delta_cta_credit,
             ending_cumulative_cta_credit,
         });
+        *member = None;
     }
 
     for (entity, purpose) in expectation.allowed_rate_commits.keys() {
@@ -854,21 +936,21 @@ pub fn verify_translated_multi_book_cocycle(
                     "rate expectation has no translated member or applicable purpose: member_id={} rate_purpose={purpose}",
                     hex16(entity)
                 ),
-            ));
+            ).member(*entity));
         }
     }
     let group_bytes = r.bytes(MAX_GROUP_BYTES, "translated.group_bytes")?;
     let (period, through, unit) =
         coordinate.ok_or_else(|| group_error("missing group coordinate"))?;
     let group = check_group(group_bytes, period, through, unit)?;
-    if !seen_members.is_subset(&group.entities)
-        || ownership_nci_bps
-            .keys()
-            .any(|id| !group.entities.contains(id))
+    if let Some(id) = seen_members
+        .iter()
+        .chain(ownership_nci_bps.keys())
+        .find(|id| !group.entities.contains(*id))
     {
-        return Err(group_error(
-            "translation or ownership names a member outside the group",
-        ));
+        return Err(
+            group_error("translation or ownership names a member outside the group").member(*id),
+        );
     }
     let group_bytes_digest = hash_parts(b"fa:multi-book-group-bytes:v1", &[group_bytes]);
 
@@ -889,6 +971,7 @@ pub fn verify_translated_multi_book_cocycle(
         let mut previous = None;
         for _ in 0..carry_member_count {
             let entity_id = r.fixed::<16>("translated.carry.entity_id")?;
+            *member = Some(entity_id);
             let row_count = r.count(MAX_CARRIES, 16, "translated.carry.rows")?;
             if !seen_members.contains(&entity_id)
                 || row_count == 0
@@ -918,7 +1001,8 @@ pub fn verify_translated_multi_book_cocycle(
                 {
                     return Err(group_error(format!(
                         "invalid intercompany carry pair_id={pair_key}"
-                    )));
+                    ))
+                    .pair(&pair_key));
                 }
                 let functional_net = r.i128("translated.carry.functional_net")?;
                 let reporting_net = r.i128("translated.carry.reporting_net")?;
@@ -931,6 +1015,7 @@ pub fn verify_translated_multi_book_cocycle(
                     reporting_net,
                 });
             }
+            *member = None;
         }
     }
     r.finish("translated multi-book run")?;
@@ -1180,6 +1265,8 @@ mod tests {
             r#""translation_plan_digest_pinned":false"#,
             r#""journal_replayed":false"#,
             r#""ownership_source":"none""#,
+            r#""translation_certificate_checked":true"#,
+            r#""rate_pinned_line_count":0"#,
         ] {
             assert!(no_pins.stdout.contains(field), "{}", no_pins.stdout);
         }
@@ -1191,6 +1278,8 @@ mod tests {
             &hex32(&[0x11; 32]),
             "--ownership",
             &format!("{}:8000", hex16(&[2; 16])),
+            "--allow-rate",
+            &format!("{}:2:{}", hex16(&[2; 16]), hex32(&[49; 32])),
         ]);
         assert_eq!(checked.exit, 0, "{}", checked.stdout);
         for field in [
@@ -1199,6 +1288,7 @@ mod tests {
             r#""translation_plan_digest_pinned":false"#,
             r#""ownership_source":"caller-supplied""#,
             r#""nci_bps":2000"#,
+            r#""rate_pinned_line_count":2"#,
         ] {
             assert!(checked.stdout.contains(field), "{}", checked.stdout);
         }
@@ -1211,6 +1301,37 @@ mod tests {
         );
         let settlement = format!("{}:4:{}", hex16(&[2; 16]), hex32(&[0x33; 32]));
         assert_eq!(verify(&["--allow-rate", &settlement]).exit, 2);
+        let wrong = verify(&[
+            "--allow-rate",
+            &format!("{}:1:{}", hex16(&[2; 16]), hex32(&[0xfe; 32])),
+        ]);
+        assert_eq!(wrong.exit, 8);
+        for (key, expected) in [
+            ("member_id", hex16(&[2; 16])),
+            ("rate_oid", hex32(&[0x33; 32])),
+            ("run_digest", hex32(&digest)),
+            ("input_digest", hex32(&[0x11; 32])),
+        ] {
+            assert!(
+                wrong.stdout.contains(&format!(r#""{key}":"{expected}""#)),
+                "{}",
+                wrong.stdout
+            );
+        }
+        assert!(wrong.stdout.contains(r#""pair_id":null"#));
+
+        let cta =
+            build_translated_wire([17; 32], [34; 32], [2; 16], 3600, 2160, [51; 32], 560, 100);
+        let args = ["multi-book", "group.bin", "--json"].map(str::to_owned);
+        let wrong = crate::cli::run(&args, &|_| Ok(cta.clone()));
+        assert_eq!(wrong.exit, 8);
+        assert!(wrong.stdout.contains(r#""expected_cta_mantissa":"460""#));
+        assert!(wrong.stdout.contains(r#""observed_cta_mantissa":"560""#));
+        assert!(wrong.stdout.contains(r#""rate_oid":null"#));
+        let truncated = crate::cli::run(&args, &|_| Ok(vec![0]));
+        assert_eq!(truncated.exit, 8);
+        assert!(truncated.stdout.contains(r#""input_digest":null"#));
+        assert!(truncated.stdout.contains(r#""member_id":null"#));
     }
 
     /// Acceptance test for `fa-r8zg.2`: pure-`std` offline translated multi-book
@@ -1318,6 +1439,8 @@ mod tests {
         let err = verify_translated_multi_book_cocycle(&valid_bytes, &bad_own)
             .expect_err("1-bps ownership partition defect must fail");
         assert_eq!(err.predicate, "multi_book_ownership_partition");
+        assert_eq!(err.coordinates.member_id, Some(entity));
+        assert!(verify_ownership_partition_bps(&BTreeMap::from([(entity, vec![])])).is_err());
 
         // Negative control 4: perturbed opening retained earnings without recomputing CTA
         // breaks exact CTA balance-sheet closure (caught offline even without digest check!).
@@ -1361,34 +1484,43 @@ mod tests {
     #[test]
     fn quiet_period_needs_the_unused_average_commit_to_check_the_certificate() {
         let entity = [2; 16];
-        let active = build_translated_wire(
-            [17; 32], [34; 32], entity, 3600, 2160, [51; 32], 560, 0,
-        );
+        let active =
+            build_translated_wire([17; 32], [34; 32], entity, 3600, 2160, [51; 32], 560, 0);
         // Keep the same closing balances. All retained earnings now come
         // from the opening. There are no revenue or expense lines.
         let cert = TRANSLATED_MULTI_BOOK_FORMAT.len() + 64 + 4 + 16 + 16 + 4 + 10 + 12;
         let first_line = cert + 32 + 4;
         let mut quiet = Writer::default();
-        quiet.fixed(&active[..cert])
+        quiet
+            .fixed(&active[..cert])
             .fixed(&[
-                162, 41, 123, 40, 104, 242, 64, 157, 193, 243, 221, 64, 229, 139, 192, 130,
-                148, 238, 55, 61, 166, 139, 0, 229, 29, 20, 56, 229, 6, 13, 233, 164,
+                162, 41, 123, 40, 104, 242, 64, 157, 193, 243, 221, 64, 229, 139, 192, 130, 148,
+                238, 55, 61, 166, 139, 0, 229, 29, 20, 56, 229, 6, 13, 233, 164,
             ])
             .count(3)
             .fixed(&active[first_line..first_line + 3 * 92 + 4]);
-        for v in [10500, 1500, 7000, 0, 0, 0, 0, 1440, 1440, 0, 560, 0, 0, 560, 560] {
+        for v in [
+            10500, 1500, 7000, 0, 0, 0, 0, 1440, 1440, 0, 560, 0, 0, 560, 560,
+        ] {
             quiet.i128(v);
         }
         quiet.bytes(&group_fixture(entity));
         let mut expected = MultiBookCocycleExpectation::default();
         let check = |e| verify_translated_multi_book_cocycle(&quiet.buf, e);
         assert!(!check(&expected).unwrap().members[0].translation_certificate_checked);
-        expected.allowed_rate_commits.insert((entity, 3), BTreeSet::from([[50; 32]]));
+        expected
+            .allowed_rate_commits
+            .insert((entity, 3), BTreeSet::from([[50; 32]]));
         let checked = check(&expected).unwrap();
         assert!(checked.members[0].translation_certificate_checked);
         assert_eq!(checked.members[0].rate_pinned_line_count, 0);
-        expected.allowed_rate_commits.insert((entity, 3), BTreeSet::from([[99; 32]]));
-        assert_eq!(check(&expected).unwrap_err().predicate, "multi_book_translation_certificate");
+        expected
+            .allowed_rate_commits
+            .insert((entity, 3), BTreeSet::from([[99; 32]]));
+        assert_eq!(
+            check(&expected).unwrap_err().predicate,
+            "multi_book_translation_certificate"
+        );
     }
 
     #[test]
@@ -1496,6 +1628,13 @@ mod tests {
         }
         let err = verify_translated_multi_book_cocycle(&balanced, &unpinned).unwrap_err();
         assert_eq!(err.predicate, "multi_book_group");
+        assert_eq!(err.coordinates.pair_id.as_deref(), Some("service"));
+        assert_eq!(err.coordinates.member_id, None);
+        assert_eq!(err.coordinates.rate_oid, None);
+        let args = ["multi-book", "paired.bin", "--json"].map(str::to_owned);
+        let failed = crate::cli::run(&args, &|_| Ok(balanced.clone()));
+        assert_eq!(failed.exit, 8);
+        assert!(failed.stdout.contains(r#""pair_id":"service""#));
         assert!(
             err.message
                 .contains("stock reversal differs from pair_id=service")

@@ -115,7 +115,37 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
             name: "multi_book",
             scope: SCOPE_MULTI_BOOK,
             verdict: Verdict::Fail,
-            detail: vec![("predicate", s(err.predicate))],
+            detail: {
+                let at = &err.coordinates;
+                vec![
+                    ("predicate", s(err.predicate)),
+                    (
+                        "member_id",
+                        at.member_id.as_ref().map_or(Json::Null, |id| h(id)),
+                    ),
+                    ("pair_id", at.pair_id.as_deref().map_or(Json::Null, s)),
+                    (
+                        "rate_oid",
+                        at.rate_oid.as_ref().map_or(Json::Null, |id| h(id)),
+                    ),
+                    (
+                        "expected_cta_mantissa",
+                        at.expected_cta_mantissa.map_or(Json::Null, amount),
+                    ),
+                    (
+                        "observed_cta_mantissa",
+                        at.observed_cta_mantissa.map_or(Json::Null, amount),
+                    ),
+                    (
+                        "input_digest",
+                        at.input_digest.as_ref().map_or(Json::Null, |id| h(id)),
+                    ),
+                    (
+                        "run_digest",
+                        at.run_digest.as_ref().map_or(Json::Null, |id| h(id)),
+                    ),
+                ]
+            },
             reason: Some(err.to_string()),
         },
     };
