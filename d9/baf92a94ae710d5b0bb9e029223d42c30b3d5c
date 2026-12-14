@@ -1,0 +1,14 @@
+tier0 v1
+verdict=pass
+commit=d9baf92a94ae710d5b0bb9e029223d42c30b3d5c
+tree=b692d98c922b96d6ce12c1cd32c33d1917cc5e79
+lane=remote
+host=mac-studio:Darwin-arm64
+worker=vmi1152480
+toolchain=rustc 1.100.0-nightly (908501772 2026-08-30)
+fmt_status=PASS
+fmt_seconds=8
+check_status=PASS
+check_seconds=701
+log_dir=/Volumes/SANDISK_SSD/scratch/fa-r8zg2.Ncnv9uwV/plan-tier0-vmi-steps
+recorded_utc=2026-12-14T09:25:39Z
