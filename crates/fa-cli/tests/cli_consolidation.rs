@@ -658,7 +658,7 @@ fn multi_book_consolidation_and_verify_e2e() {
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
     let opts = TranslatedConsolidationOptions::default();
-    let run = consolidate_multi_book_translated(
+    let computed = consolidate_multi_book_translated(
         &mut budget,
         &input,
         std::slice::from_ref(&plan),
@@ -666,6 +666,7 @@ fn multi_book_consolidation_and_verify_e2e() {
         opts,
     )
     .expect("translated consolidation must succeed");
+    let run = computed.run;
     let audit = verify_translated_multi_book_run(
         &mut budget,
         &input,
@@ -675,6 +676,7 @@ fn multi_book_consolidation_and_verify_e2e() {
         &run,
     )
     .expect("producer replay and cocycle audit must verify");
+    assert_eq!(computed.audit, audit);
     assert_eq!(audit.members.len(), 1);
     assert_eq!(
         audit.members[0].expected_cta_mantissa,

@@ -1604,35 +1604,6 @@ pub fn consolidate_multi_book_with_stock_attribution_and_adjustments(
     )
 }
 
-/// Include independently retained prior income-pair attribution in stock.
-pub fn consolidate_multi_book_with_openings(
-    input: &MultiBookConsolidationInput,
-    openings: &[OpeningIntercompanyContribution],
-) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_with_options(
-        input,
-        MultiBookConsolidationOptions {
-            openings,
-            ..MultiBookConsolidationOptions::default()
-        },
-    )
-}
-
-pub fn consolidate_multi_book_with_openings_and_adjustments(
-    input: &MultiBookConsolidationInput,
-    openings: &[OpeningIntercompanyContribution],
-    adjustments: &GroupAdjustments,
-) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_with_options(
-        input,
-        MultiBookConsolidationOptions {
-            adjustments: Some(adjustments),
-            openings,
-            ..MultiBookConsolidationOptions::default()
-        },
-    )
-}
-
 /// Include reviewed purchase allocations for direct, wholly owned subsidiaries.
 /// The adapter authenticates the acquisition-date basis, account roles and
 /// approvals. The engine proves the bound amounts against the mapped member

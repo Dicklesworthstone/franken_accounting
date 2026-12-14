@@ -281,32 +281,28 @@ pub(super) fn bind_source(
     Ok(Oid(domain_digest(CLOSING_INPUT_FORMAT, &[&bytes])))
 }
 
-/// Consolidate reporting-currency members with verified Closing allocations.
-/// Actual source stock, including its retained/nominal split, is left intact.
-pub fn consolidate_multi_book_with_closing(
-    input: &MultiBookConsolidationInput,
-    closings: &[MemberIncomeClosing],
-) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_with_closing_and_acquisitions(input, closings, None, &[])
-}
-
-pub fn consolidate_multi_book_with_closing_and_adjustments(
-    input: &MultiBookConsolidationInput,
-    closings: &[MemberIncomeClosing],
-    adjustments: &GroupAdjustments,
-) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_with_closing_and_acquisitions(input, closings, Some(adjustments), &[])
+/// Source selections for reporting-currency members. Attribution is derived
+/// from Closing evidence, never supplied a second time as a stock override.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ReportingConsolidationOptions<'a> {
+    pub closings: &'a [MemberIncomeClosing],
+    pub adjustments: Option<&'a GroupAdjustments>,
+    pub acquisitions: &'a [super::AcquisitionAllocation],
 }
 
 /// Apply evidenced acquisition differences to reporting-currency members.
 /// Closing attribution and the group's top-side journal remain part of the run.
-pub fn consolidate_multi_book_with_closing_and_acquisitions(
+/// Actual source stock, including its retained/nominal split, is left intact.
+pub fn consolidate_multi_book_with_closing(
     input: &MultiBookConsolidationInput,
-    closings: &[MemberIncomeClosing],
-    adjustments: Option<&GroupAdjustments>,
-    acquisitions: &[super::AcquisitionAllocation],
+    options: ReportingConsolidationOptions<'_>,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
     use fa_concordat::multi_book::consolidate_multi_book_with_acquisitions;
+    let ReportingConsolidationOptions {
+        closings,
+        adjustments,
+        acquisitions,
+    } = options;
     input.validate_sources()?;
     let prepared = prepare(input, closings)?;
     if closings.is_empty() {
@@ -361,29 +357,13 @@ pub fn consolidate_multi_book_with_closing_and_acquisitions(
 
 pub fn verify_multi_book_run_with_closing(
     input: &MultiBookConsolidationInput,
-    closings: &[MemberIncomeClosing],
+    options: ReportingConsolidationOptions<'_>,
     claimed: &MultiBookConsolidationRun,
 ) -> Result<(), ConcordatError> {
-    let replayed = consolidate_multi_book_with_closing(input, closings)?;
+    let replayed = consolidate_multi_book_with_closing(input, options)?;
     if replayed != *claimed {
         return Err(invalid(
-            "multi-book run differs from its replayed Closing sources",
-        ));
-    }
-    Ok(())
-}
-
-pub fn verify_multi_book_run_with_closing_and_adjustments(
-    input: &MultiBookConsolidationInput,
-    closings: &[MemberIncomeClosing],
-    adjustments: &GroupAdjustments,
-    claimed: &MultiBookConsolidationRun,
-) -> Result<(), ConcordatError> {
-    let replayed =
-        consolidate_multi_book_with_closing_and_adjustments(input, closings, adjustments)?;
-    if replayed != *claimed {
-        return Err(invalid(
-            "multi-book run differs from its replayed Closing sources and adjustments",
+            "multi-book run differs from its replayed Closing, adjustment or acquisition sources",
         ));
     }
     Ok(())

@@ -47,10 +47,8 @@ use fgdb_types::VId;
 mod closing;
 
 pub use closing::{
-    IntercompanyClosingAttribution, MemberIncomeClosing, consolidate_multi_book_with_closing,
-    consolidate_multi_book_with_closing_and_acquisitions,
-    consolidate_multi_book_with_closing_and_adjustments, verify_multi_book_run_with_closing,
-    verify_multi_book_run_with_closing_and_adjustments,
+    IntercompanyClosingAttribution, MemberIncomeClosing, ReportingConsolidationOptions,
+    consolidate_multi_book_with_closing, verify_multi_book_run_with_closing,
 };
 
 pub use fa_concordat::OwnershipSpec;
@@ -60,8 +58,7 @@ pub use fa_concordat::multi_book::{
     MemberBinding, MemberIntercompanyContribution, MultiBookConsolidationInput,
     MultiBookConsolidationOptions, MultiBookConsolidationRun, OpeningIntercompanyContribution,
     OwnershipPartitionWitness, consolidate_multi_book, consolidate_multi_book_with_acquisitions,
-    consolidate_multi_book_with_adjustments, consolidate_multi_book_with_openings,
-    consolidate_multi_book_with_openings_and_adjustments, consolidate_multi_book_with_options,
+    consolidate_multi_book_with_adjustments, consolidate_multi_book_with_options,
     consolidate_multi_book_with_stock_attribution,
     consolidate_multi_book_with_stock_attribution_and_adjustments, verify_multi_book_run,
     verify_multi_book_run_with_adjustments, verify_multi_book_run_with_options,
@@ -446,6 +443,23 @@ pub fn audit_translated_cocycle(
     })
 }
 
+/// A translated computation and the audit of its exact run bytes. Native
+/// reporting also consumes the pre-adjustment stock, including the synthetic
+/// CTA leaf and retained/nominal Closing placement. That intermediate stays
+/// private and is never serialized as part of the public run.
+#[derive(Debug)]
+pub struct TranslatedConsolidation {
+    pub run: TranslatedMultiBookRun,
+    pub audit: CocycleAuditReport,
+    pub(super) reporting_members: Vec<BookMemberInput>,
+}
+
+struct IntercompanyPlacement<'a> {
+    closing: closing::PreparedClosings<'a>,
+    openings: Vec<OpeningIntercompanyContribution>,
+    stock_attributions: Vec<IntercompanyStockAttribution>,
+}
+
 /// Translate each foreign member under its own plan, map charts, match
 /// reciprocal pairs and check CTA conservation. A reporting-currency member
 /// must have no translation plan. The source digest binds functional folds
@@ -458,26 +472,7 @@ pub fn consolidate_multi_book_translated(
     plans: &[CurrentRateMemberTranslation],
     units: &UnitRegistry,
     options: TranslatedConsolidationOptions<'_>,
-) -> Result<TranslatedMultiBookRun, ConcordatError> {
-    consolidate_translated_group(budget, input, plans, units, options).map(|(run, _)| run)
-}
-
-struct IntercompanyPlacement<'a> {
-    closing: closing::PreparedClosings<'a>,
-    openings: Vec<OpeningIntercompanyContribution>,
-    stock_attributions: Vec<IntercompanyStockAttribution>,
-}
-
-/// Return the actual post-translation, pre-adjustment source population as
-/// well as the report. Native journals use this stock directly, including
-/// its synthetic CTA leaf and the exact retained/nominal Closing placement.
-pub(super) fn consolidate_translated_group(
-    budget: &mut ArithmeticBudget<'_, impl Sized>,
-    input: &MultiBookConsolidationInput,
-    plans: &[CurrentRateMemberTranslation],
-    units: &UnitRegistry,
-    options: TranslatedConsolidationOptions<'_>,
-) -> Result<(TranslatedMultiBookRun, Vec<BookMemberInput>), ConcordatError> {
+) -> Result<TranslatedConsolidation, ConcordatError> {
     let TranslatedConsolidationOptions {
         adjustments,
         closings,
@@ -641,8 +636,11 @@ pub(super) fn consolidate_translated_group(
         translations,
         group,
     };
-    audit_translated_cocycle(&run)?;
-    Ok((run, prepared.members))
+    Ok(TranslatedConsolidation {
+        audit: audit_translated_cocycle(&run)?,
+        run,
+        reporting_members: prepared.members,
+    })
 }
 
 fn translate_member(
@@ -1507,7 +1505,7 @@ pub fn verify_translated_multi_book_run(
     claimed: &TranslatedMultiBookRun,
 ) -> Result<CocycleAuditReport, ConcordatError> {
     let audit = audit_translated_cocycle(claimed)?;
-    let replayed = consolidate_multi_book_translated(budget, input, plans, units, options)?;
+    let replayed = consolidate_multi_book_translated(budget, input, plans, units, options)?.run;
     if replayed != *claimed {
         return Err(invalid(format!(
             "translated multi-book run differs from its replayed sources (expected input_digest={:02x?} observed={:02x?} run_digest={:02x?})",
@@ -1702,7 +1700,7 @@ mod tests {
         let cx = asupersync::Cx::detached_cancel_context();
         let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
         let opts = TranslatedConsolidationOptions::default();
-        let run = consolidate_multi_book_translated(
+        let computed = consolidate_multi_book_translated(
             &mut budget,
             &input,
             std::slice::from_ref(&plan),
@@ -1710,6 +1708,7 @@ mod tests {
             opts,
         )
         .expect("translated multi-book consolidation must succeed");
+        let run = computed.run;
         let audit = verify_translated_multi_book_run(
             &mut budget,
             &input,
@@ -1719,6 +1718,7 @@ mod tests {
             &run,
         )
         .expect("cocycle audit and full replay must verify");
+        assert_eq!(audit, computed.audit);
         assert_eq!(audit.members.len(), 1);
         assert_eq!(
             audit.members[0].expected_cta_mantissa,

@@ -251,6 +251,7 @@ fn run(
         units,
         TranslatedConsolidationOptions::default(),
     )
+    .map(|computed| computed.run)
 }
 fn value(statement: &Statement, code: &str) -> i128 {
     statement
@@ -332,6 +333,7 @@ fn adjusted_run(
             closings: &[],
         },
     )
+    .map(|computed| computed.run)
 }
 
 fn group_expense(input: &MultiBookConsolidationInput) -> GroupAdjustments {
@@ -1860,6 +1862,7 @@ fn run_with_closings(
             closings,
         },
     )
+    .map(|computed| computed.run)
 }
 
 fn run_with_closings_and_adjustments(
@@ -1881,6 +1884,7 @@ fn run_with_closings_and_adjustments(
             closings,
         },
     )
+    .map(|computed| computed.run)
 }
 
 fn closing_pair_stock_legs(output: &MultiBookConsolidationRun) -> Vec<(Id128, u128, i128, i128)> {
@@ -2380,7 +2384,14 @@ fn at_par_closing_keeps_the_unclosed_peer_on_its_nominal_account() {
     }
     let closing = close_fixture_income(&mut input.members[0]);
     let original = input.clone();
-    let output = consolidate_multi_book_with_closing(&input, &[closing]).unwrap();
+    let output = consolidate_multi_book_with_closing(
+        &input,
+        ReportingConsolidationOptions {
+            closings: &[closing],
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert_eq!(input, original);
     assert_eq!(
         closing_pair_stock_legs(&output),
@@ -2417,7 +2428,8 @@ fn verify_translated_multi_book_with_closing_and_adjustments_rejects_tamper() {
         &units,
         options,
     )
-    .unwrap();
+    .unwrap()
+    .run;
     let audit = verify_translated_multi_book_run(
         &mut budget,
         &input,
@@ -2458,7 +2470,8 @@ fn verify_translated_multi_book_with_closing_and_adjustments_rejects_tamper() {
         &units,
         adjusted_options,
     )
-    .unwrap();
+    .unwrap()
+    .run;
     let adjusted_audit = verify_translated_multi_book_run(
         &mut budget,
         &input,
@@ -2508,40 +2521,70 @@ fn verify_base_currency_multi_book_with_closing_and_adjustments_rejects_tamper()
     let closing = close_fixture_income(&mut input.members[1]);
     let adjustments = group_expense(&input);
 
-    let run = consolidate_multi_book_with_closing(&input, std::slice::from_ref(&closing)).unwrap();
-    verify_multi_book_run_with_closing(&input, std::slice::from_ref(&closing), &run).unwrap();
+    let options = ReportingConsolidationOptions {
+        closings: std::slice::from_ref(&closing),
+        ..Default::default()
+    };
+    let run = consolidate_multi_book_with_closing(&input, options).unwrap();
+    verify_multi_book_run_with_closing(&input, options, &run).unwrap();
 
     // Negative control: tampering with a claimed base-currency closing run digest must fail replay.
     let mut tampered = run.clone();
     tampered.input_digest.0[0] ^= 1;
-    assert!(
-        verify_multi_book_run_with_closing(&input, std::slice::from_ref(&closing), &tampered)
-            .is_err()
-    );
+    assert!(verify_multi_book_run_with_closing(&input, options, &tampered).is_err());
 
-    let adjusted = consolidate_multi_book_with_closing_and_adjustments(
-        &input,
-        std::slice::from_ref(&closing),
-        &adjustments,
-    )
-    .unwrap();
-    verify_multi_book_run_with_closing_and_adjustments(
-        &input,
-        std::slice::from_ref(&closing),
-        &adjustments,
-        &adjusted,
-    )
-    .unwrap();
+    let adjusted_options = ReportingConsolidationOptions {
+        adjustments: Some(&adjustments),
+        ..options
+    };
+    let adjusted = consolidate_multi_book_with_closing(&input, adjusted_options).unwrap();
+    verify_multi_book_run_with_closing(&input, adjusted_options, &adjusted).unwrap();
+    assert!(verify_multi_book_run_with_closing(&input, options, &adjusted).is_err());
 
     let mut tampered_adjusted = adjusted.clone();
     tampered_adjusted.input_digest.0[0] ^= 1;
     assert!(
-        verify_multi_book_run_with_closing_and_adjustments(
-            &input,
-            &[closing],
-            &adjustments,
-            &tampered_adjusted,
-        )
-        .is_err()
+        verify_multi_book_run_with_closing(&input, adjusted_options, &tampered_adjusted).is_err()
     );
+
+    // A full purchase binds the approved allocation as well as Closing and
+    // the expense. Swapping evidence alone must fail replay at equal amounts.
+    input.ownership[0].ownership_bps = 10_000;
+    input.members[0].stock[0] = row(1, usd, 7_500, 0);
+    input.members[0].stock[1] = row(2, usd, 10_500, 0);
+    input.accounts.push(account(1700, "Goodwill", 1));
+    let purchase = AcquisitionAllocation {
+        parent_entity: id(1),
+        subsidiary_entity: id(2),
+        investment_account_id: 1500,
+        acquisition_date: date(1, 1),
+        consideration: 10_500,
+        historical_capital: 10_000,
+        ownership_bps: 10_000,
+        components: vec![AcquisitionComponent {
+            account_id: 1700,
+            debit_net: 500,
+            goodwill: true,
+        }],
+        evidence_digest: Oid([91; 32]),
+    };
+    let acquired = ReportingConsolidationOptions {
+        acquisitions: std::slice::from_ref(&purchase),
+        ..adjusted_options
+    };
+    let claim = consolidate_multi_book_with_closing(&input, acquired).unwrap();
+    assert_eq!(value(&claim.run.balance_sheet, "assets"), 21_950);
+    verify_multi_book_run_with_closing(&input, acquired, &claim).unwrap();
+    let other = AcquisitionAllocation {
+        evidence_digest: Oid([92; 32]),
+        ..purchase
+    };
+    let substituted = ReportingConsolidationOptions {
+        acquisitions: std::slice::from_ref(&other),
+        ..adjusted_options
+    };
+    let same_amounts = consolidate_multi_book_with_closing(&input, substituted).unwrap();
+    assert_eq!(claim.run, same_amounts.run);
+    assert_ne!(claim.input_digest, same_amounts.input_digest);
+    assert!(verify_multi_book_run_with_closing(&input, substituted, &claim).is_err());
 }

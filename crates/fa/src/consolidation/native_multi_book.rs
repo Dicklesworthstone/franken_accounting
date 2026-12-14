@@ -59,8 +59,9 @@ use fgdb_types::{CommitSeq, VId};
 
 use super::multi_book::{
     AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, MemberBinding,
-    MultiBookConsolidationInput, TRANSLATED_MULTI_BOOK_FORMAT, TranslatedConsolidationOptions,
-    consolidate_multi_book_with_closing_and_acquisitions, consolidate_translated_group,
+    MultiBookConsolidationInput, ReportingConsolidationOptions, TranslatedConsolidation,
+    TranslatedConsolidationOptions, consolidate_multi_book_translated,
+    consolidate_multi_book_with_closing,
 };
 use super::{BookKind, CONSOLIDATION_ROUNDING, Consolidation, GroupMember};
 use crate::{AsyncBook, BookError, Outcome};
@@ -830,11 +831,13 @@ fn group_at<V: Vfs + Clone>(
             Ok(value) => value,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        consolidate_multi_book_with_closing_and_acquisitions(
+        consolidate_multi_book_with_closing(
             &input,
-            &intercompany.closings,
-            adjustments.as_ref(),
-            &allocations,
+            ReportingConsolidationOptions {
+                closings: &intercompany.closings,
+                adjustments: adjustments.as_ref(),
+                acquisitions: &allocations,
+            },
         )
         .map(|run| (run, None, Vec::new()))
     } else {
@@ -852,7 +855,7 @@ fn group_at<V: Vfs + Clone>(
             fa_money::rate::BudgetLimits::uniform(10_000_000, 0),
             4096,
         );
-        consolidate_translated_group(
+        consolidate_multi_book_translated(
             &mut budget,
             &input,
             &translation_plans,
@@ -862,7 +865,19 @@ fn group_at<V: Vfs + Clone>(
                 closings: &intercompany.closings,
             },
         )
-        .map(|(translated, prepared)| (translated.group.clone(), Some(translated), prepared))
+        .map(
+            |TranslatedConsolidation {
+                 run,
+                 audit,
+                 reporting_members,
+             }| {
+                (
+                    run.group.clone(),
+                    Some((run, audit.run_digest)),
+                    reporting_members,
+                )
+            },
+        )
     };
     let (run, translated, prepared) = match evaluated {
         Ok(run) => run,
@@ -876,20 +891,19 @@ fn group_at<V: Vfs + Clone>(
         }
     };
     let (shared_digest, translation_artifact) = match &translated {
-        Some(translated) if selection.export_translation => {
+        Some((translated, run_digest)) if selection.export_translation => {
             // Capture the exact bytes before splitting off the display rows and
             // private predecessor carries. Do not reconstruct them from JSON.
             let bytes = translated.canonical_bytes().map_err(encoding)?;
-            let run_digest = Oid(domain_digest(TRANSLATED_MULTI_BOOK_FORMAT, &[&bytes]));
             let artifact = NativeTranslationArtifact {
                 bytes,
-                run_digest,
+                run_digest: *run_digest,
                 source_input_digest: translated.source_input_digest,
                 translation_plan_digest: translated.translation_plan_digest,
             };
-            (run_digest, Some(artifact))
+            (*run_digest, Some(artifact))
         }
-        Some(translated) => (translated.digest().map_err(encoding)?, None),
+        Some((_, run_digest)) => (*run_digest, None),
         None if selection.export_translation => {
             return Ok(Err(refused(
                 "exporting a translated run requires a foreign-functional member",
@@ -924,7 +938,7 @@ fn group_at<V: Vfs + Clone>(
     let group_bytes = group.canonical_bytes().map_err(encoding)?;
     let evidence_digest = translation::evidence_digest(selected)?;
     let input_digest = match &translated {
-        Some(translated) => {
+        Some((translated, _)) => {
             let evidence = evidence_digest.as_ref().ok_or_else(|| {
                 KernelError::Corrupt("native translation evidence commitment is missing".into())
             })?;
@@ -953,7 +967,7 @@ fn group_at<V: Vfs + Clone>(
     )?;
     let (translations, translation_carries) = translation::reports_and_carries(
         selected,
-        translated.map_or_else(Vec::new, |run| run.translations),
+        translated.map_or_else(Vec::new, |(run, _)| run.translations),
         &group.entity_codes,
         at,
         run_digest,
