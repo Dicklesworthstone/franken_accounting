@@ -896,6 +896,10 @@ run_invariant_gates() {
 
 public_ledger_unit() {
   local rc
+  python3 -B -m unittest discover -v \
+    -s "$ROOT/scripts/tests" -p 'test_foundation_closure.py'
+  rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
   python3 -B -m unittest discover \
     -s "$ROOT/scripts/tests" -p 'test_g1_release_check.py'
   rc=$?
@@ -980,7 +984,10 @@ if [ "$QUICK" -eq 0 ]; then
   # FA_CONFORMANCE_INVERT and proves that exactly that test fails.
   run_gate "conformance-mutation" "$ROOT/scripts/conformance_mutation.sh"
   if cargo deny --version >/dev/null 2>&1; then
-    run_step "deny" cargo deny check
+    # Full cargo deny --locked check plus source, registry and Cx parity.
+    # The JSON verdict points at the unabridged cargo-deny diagnostics.
+    run_step "deny" python3 -B "$ROOT/scripts/foundation_closure_check.py" \
+      --json --receipts-dir "$LOG_DIR"
   else
     record_step_verdict "deny" "UNRUN" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" 0 "$LOG_DIR/deny.log"
     gate_unrun "deny — cargo-deny is not installed; the dependency allowlists in deny.toml were not checked"

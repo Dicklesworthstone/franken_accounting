@@ -4,11 +4,10 @@
 Checks in one structured JSON verdict:
   1. Single shared-type identity across production postures (|asupersync IDs| == 1,
      |fgdb-types IDs| == 1, |fnx-classes IDs| == 1) via `foundation_check.py`.
-  2. Exact Git revision parity between `franken-stack.lock`, `Cargo.lock`, and
-     workspace `Cargo.toml`.
-  3. Zero RUSTSEC advisories and zero yanked crates from `cargo deny --locked
-     check advisories --format json`, with reverse dependency attribution back to
-     the owning foundation crate in `Cargo.lock`.
+  2. Exact Git revision parity across both locks, the workspace manifest
+     (including the Cx patch) and the foundation capability registry.
+  3. All four groups of `cargo deny --locked --format json check`, with
+     advisory and yank attribution back to owning foundation crates.
 
 Usage:
   python3 -B scripts/foundation_closure_check.py [--repo DIR] [--json]
@@ -17,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import importlib.util
 import json
@@ -75,30 +75,42 @@ def _reverse_dep_owners(
     return {pkg["name"]: owners_of(pkg["name"]) for pkg in cargo_lock.get("package", [])}
 
 
-def parse_deny_advisories_ndjson(
-    ndjson_text: str, cargo_lock: dict[str, Any]
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Parse `cargo deny check advisories --format json` NDJSON output."""
+def parse_deny_report(ndjson_text: str, cargo_lock: dict[str, Any]):
+    """Require positive completion evidence even when the process exits zero."""
+    failures = []
+    summaries = []
     advisories: list[dict[str, Any]] = []
     yanked: list[dict[str, Any]] = []
     owners = _reverse_dep_owners(
         cargo_lock, ("fastmcp", "asupersync", "fgdb", "fnx", "fsym")
     )
-    for raw_line in ndjson_text.splitlines():
+    for number, raw_line in enumerate(ndjson_text.splitlines(), 1):
         line = raw_line.strip()
-        if not line or not line.startswith("{"):
+        if not line:
             continue
         try:
             obj = json.loads(line)
         except json.JSONDecodeError:
+            failures.append(f"cargo deny line {number}: invalid JSON: {line[:250]}")
             continue
-        if obj.get("type") != "diagnostic":
+        if not isinstance(obj, dict) or not isinstance(obj.get("fields"), dict):
+            failures.append(f"cargo deny line {number}: missing fields")
             continue
-        fields = obj.get("fields", {})
-        if fields.get("severity") != "error":
+        fields = obj["fields"]
+        if obj.get("type") == "summary":
+            summaries.append(fields)
+            continue
+        if obj.get("type") == "log":
+            if fields.get("level") == "ERROR":
+                failures.append(f"cargo deny: {fields.get('message')}")
+            continue
+        if obj.get("type") != "diagnostic" or not fields.get("severity"):
+            failures.append(f"cargo deny line {number}: unknown record")
             continue
         code = fields.get("code", "")
         advisory = fields.get("advisory")
+        if fields["severity"] != "error" and not advisory and code != "yanked":
+            continue
         graphs = fields.get("graphs") or []
         crate_name = ""
         crate_version = ""
@@ -139,59 +151,90 @@ def parse_deny_advisories_ndjson(
                     "foundation_owners": owners.get(crate_name, []),
                 }
             )
-    return advisories, yanked
+        else:
+            failures.append(f"cargo deny {code}: {fields.get('message', '')}")
+    if len(summaries) != 1:
+        failures.append(f"cargo deny: expected one complete summary, found {len(summaries)}")
+    else:
+        for group in ("advisories", "bans", "licenses", "sources"):
+            counts = summaries[0].get(group)
+            errors = counts.get("errors") if isinstance(counts, dict) else None
+            if type(errors) is not int or errors < 0:
+                failures.append(f"cargo deny: missing or invalid {group} error count")
+            elif errors:
+                failures.append(f"cargo deny: {group} reported {errors} errors")
+    return advisories, yanked, failures
 
 
 def check_stack_lock_parity(
-    policy: dict[str, Any], cargo_lock: dict[str, Any], cargo_toml_text: str | None = None
+    policy: dict[str, Any], cargo_lock: dict[str, Any], cargo_toml_text: str,
+    registry: dict[str, Any],
 ) -> list[str]:
-    """Verify every git foundation in franken-stack.lock matches Cargo.lock (and Cargo.toml)."""
+    """Resolve package names independently of TOML formatting and key order."""
     errors: list[str] = []
-    lock_packages = cargo_lock.get("package", [])
-    for f in policy.get("foundation", []):
-        source = f.get("source", "")
-        if not source.startswith("git+"):
-            continue
-        expected_rev = f["rev"]
-        name = f["name"]
-        patterns = f.get("package_patterns", [name])
-        matched = []
-        for pkg in lock_packages:
-            pname = pkg["name"]
-            if any(
-                (pname == pat)
-                or (pat.endswith("*") and pname.startswith(pat[:-1]))
-                for pat in patterns
-            ):
-                matched.append(pkg)
-        if not matched:
+    rows = [f for f in policy["foundation"] if f["source"].startswith("git+")]
+    revisions = {f["name"]: f["rev"] for f in rows}
+    if not rows or len(revisions) != len(rows):
+        errors.append("franken-stack.lock: missing or duplicate Git foundations")
+    registered = registry.get("revisions", {})
+    for name in sorted(revisions.keys() | registered.keys()):
+        if name not in revisions or revisions[name] != registered.get(name):
             errors.append(
-                f"{name}: franken-stack.lock rev {expected_rev} has no matching Cargo.lock package"
+                f"{name}: foundation_dependencies.toml rev {registered.get(name)} "
+                f"!= franken-stack.lock rev {revisions.get(name)}"
             )
+    if not registry.get("capability"):
+        errors.append("foundation_dependencies.toml: missing capability rows")
+    names = {f["name"] for f in policy["foundation"]}
+    for row in registry.get("capability", []):
+        if row["foundation"] not in names:
+            errors.append(f"foundation_dependencies.toml: unknown foundation {row['foundation']}")
+
+    def owner(package):
+        return next((f for f in rows if any(fnmatch.fnmatchcase(package, p)
+                                            for p in f["package_patterns"])), None)
+
+    locked = set()
+    for pkg in cargo_lock["package"]:
+        name, source = pkg["name"], pkg.get("source", "")
+        f = owner(name)
+        if not f:
+            if source.startswith("git+"):
+                errors.append(f"{name}: unregistered Git source in Cargo.lock")
             continue
-        for pkg in matched:
-            pkg_src = pkg.get("source", "")
-            if not pkg_src.startswith("git+"):
-                errors.append(
-                    f"{pkg['name']}: expected git source rev {expected_rev}, found {pkg_src!r}"
-                )
+        locked.add(f["name"])
+        rev = f["rev"]
+        origin, _, suffix = source.partition("?")
+        if origin.removesuffix(".git") != f["source"].removesuffix(".git") or suffix != f"rev={rev}#{rev}":
+            errors.append(f"{name}: Cargo.lock source {source} != {f['source']} rev {rev}")
+    for name in sorted(revisions.keys() - locked):
+        errors.append(f"{name}: no matching Cargo.lock package for rev {revisions[name]}")
+
+    manifest = tomllib.loads(cargo_toml_text)
+    deps = manifest.get("workspace", {}).get("dependencies", {})
+    patch = manifest.get("patch", {}).get("crates-io", {})
+    if "asupersync" not in patch or "asupersync" not in deps:
+        errors.append("Cargo.toml: asupersync requires both a workspace pin and a crates.io patch")
+    declared = set()
+    for section, entries in (("workspace.dependencies", deps), ("patch.crates-io", patch)):
+        for alias, spec in entries.items():
+            spec = spec if isinstance(spec, dict) else {}
+            name = spec.get("package", alias)
+            f = owner(name)
+            if not f:
+                if "git" in spec:
+                    errors.append(f"Cargo.toml {section}: unregistered Git dependency {name}")
                 continue
-            actual_rev = pkg_src.rsplit("#", 1)[-1]
-            if actual_rev != expected_rev:
-                errors.append(
-                    f"{pkg['name']}: Cargo.lock rev {actual_rev} != franken-stack.lock rev {expected_rev}"
-                )
-        if cargo_toml_text is not None:
-            repo_tail = source.removeprefix("git+").rstrip("/").rsplit("/", 1)[-1]
-            for m in re.finditer(
-                rf'{re.escape(repo_tail)}[^"\n]*"[^}}\n]*rev\s*=\s*"([0-9a-f]{{7,40}})"',
-                cargo_toml_text,
-            ):
-                toml_rev = m.group(1)
-                if toml_rev != expected_rev:
-                    errors.append(
-                        f"{name}: Cargo.toml rev {toml_rev} != franken-stack.lock rev {expected_rev}"
-                    )
+            source = "git+" + spec.get("git", "").removesuffix(".git")
+            if source != f["source"].removesuffix(".git") or spec.get("rev") != f["rev"]:
+                errors.append(f"Cargo.toml {section} {name}: {source} rev {spec.get('rev')} "
+                              f"!= {f['source']} rev {f['rev']}")
+            if section == "workspace.dependencies":
+                declared.add((source, spec.get("rev")))
+    # Transitive siblings such as fmd-math share the direct repository pin.
+    for f in rows:
+        if (f["source"].removesuffix(".git"), f["rev"]) not in declared:
+            errors.append(f"Cargo.toml: missing workspace pin for {f['name']} at {f['rev']}")
     return errors
 
 
@@ -203,8 +246,10 @@ def evaluate_closure(
     trees: dict[str, str],
     license_policy: dict[str, Any],
     deny_ndjson: str,
-    cargo_toml_text: str | None = None,
-    deny_exit_code: int = 0,
+    *,
+    cargo_toml_text: str,
+    registry: dict[str, Any],
+    deny_exit_code: int,
 ) -> dict[str, Any]:
     fc = _load_foundation_check()
     failures: list[str] = []
@@ -223,10 +268,11 @@ def evaluate_closure(
             f"asupersync single-Cx violation: expected 1 package ID, found {len(asupersync_ids)}: {asupersync_ids}"
         )
 
-    parity_errors = check_stack_lock_parity(policy, cargo_lock, cargo_toml_text)
+    parity_errors = check_stack_lock_parity(policy, cargo_lock, cargo_toml_text, registry)
     failures.extend(parity_errors)
 
-    advisories, yanked = parse_deny_advisories_ndjson(deny_ndjson, cargo_lock)
+    advisories, yanked, deny_errors = parse_deny_report(deny_ndjson, cargo_lock)
+    failures.extend(deny_errors)
     for adv in advisories:
         failures.append(
             f"advisory {adv['id']} on {adv['crate']} {adv['version']} (owners={adv['foundation_owners']})"
@@ -235,10 +281,8 @@ def evaluate_closure(
         failures.append(
             f"yanked crate {y['crate']} {y['version']} (owners={y['foundation_owners']})"
         )
-    if deny_exit_code != 0 and not advisories and not yanked:
-        failures.append(
-            f"cargo deny exited {deny_exit_code} without structured advisory/yanked diagnostics (fail-closed)"
-        )
+    if deny_exit_code != 0:
+        failures.append(f"cargo deny exited {deny_exit_code} (fail-closed)")
 
     failures = list(dict.fromkeys(failures))
     return {
@@ -247,6 +291,7 @@ def evaluate_closure(
         "asupersync_ids": asupersync_ids,
         "stack_lock_match": len(parity_errors) == 0,
         "lock_digest": hashlib.sha256(cargo_lock_bytes).hexdigest(),
+        "deny_exit_code": deny_exit_code,
         "advisory_count": len(advisories),
         "yanked_count": len(yanked),
         "advisories": advisories,
@@ -255,86 +300,71 @@ def evaluate_closure(
     }
 
 
-def collect_live_report(repo: Path) -> dict[str, Any]:
+def collect_live_report(repo: Path, receipts: Path) -> dict[str, Any]:
     policy = tomllib.loads((repo / "franken-stack.lock").read_text(encoding="utf-8"))
     lock_bytes = (repo / "Cargo.lock").read_bytes()
     cargo_lock = tomllib.loads(lock_bytes.decode("utf-8"))
     license_policy = tomllib.loads((repo / "deny.toml").read_text(encoding="utf-8"))
     cargo_toml_text = (repo / "Cargo.toml").read_text(encoding="utf-8")
-
-    host_line = subprocess.check_output(["rustc", "-vV"], cwd=repo, text=True)
-    host = next(
-        line.split(":", 1)[1].strip()
-        for line in host_line.splitlines()
-        if line.startswith("host:")
+    registry = tomllib.loads((repo / "registries/foundation_dependencies.toml").read_text())
+    # Consume the ordinary gate's unfiltered metadata and separate per-posture
+    # trees. Never substitute a workspace-wide feature union or stale receipts.
+    foundation = subprocess.run(
+        ["bash", "scripts/check-forbidden-deps.sh", str(receipts)],
+        cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
-    meta_out = subprocess.check_output(
-        ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", host],
-        cwd=repo,
-        text=True,
-    )
-    metadata = json.loads(meta_out)
-    trees: dict[str, str] = {}
-    for posture in policy["production_gate"]["postures"]:
-        trees[posture] = subprocess.check_output(
-            [
-                "cargo",
-                "tree",
-                "--locked",
-                "-p",
-                posture,
-                "--edges",
-                "normal,build",
-                "--target",
-                host,
-                "--prefix",
-                "none",
-                "--color",
-                "never",
-                "--format",
-                "{p}|{f}",
-            ],
-            cwd=repo,
-            text=True,
-        )
-
+    (receipts / "foundations.log").write_text(foundation.stdout)
     deny_proc = subprocess.run(
-        ["cargo", "deny", "--format", "json", "--locked", "check", "advisories"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
+        ["cargo", "deny", "--locked", "--format", "json", "check"],
+        cwd=repo, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
-    deny_ndjson = deny_proc.stdout + "\n" + deny_proc.stderr
-    return evaluate_closure(
+    (receipts / "deny.ndjson").write_text(deny_proc.stdout)
+    metadata = json.loads((receipts / "metadata.json").read_text())
+    trees = {p: (receipts / f"{p}.tree").read_text() for p in policy["production_gate"]["postures"]}
+    report = evaluate_closure(
         policy=policy,
         metadata=metadata,
         cargo_lock=cargo_lock,
         cargo_lock_bytes=lock_bytes,
         trees=trees,
         license_policy=license_policy,
-        deny_ndjson=deny_ndjson,
+        deny_ndjson=deny_proc.stdout,
         cargo_toml_text=cargo_toml_text,
+        registry=registry,
         deny_exit_code=deny_proc.returncode,
     )
+    report["foundations_exit_code"] = foundation.returncode
+    if foundation.returncode:
+        report["failures"].append(f"check-forbidden-deps.sh exited {foundation.returncode}")
+    if (repo / "Cargo.lock").read_bytes() != lock_bytes:
+        report["failures"].append("Cargo.lock changed during qualification")
+    if report["failures"]:
+        report["status"] = "FAIL"
+    return report
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Foundation-closure qualification harness")
     parser.add_argument("--repo", default=str(ROOT))
+    parser.add_argument("--receipts-dir", type=Path, help="Parent directory for fresh Cargo receipts")
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
 
-    report = collect_live_report(Path(args.repo))
+    receipts = Path(tempfile.mkdtemp(prefix="fa-closure-", dir=args.receipts_dir)).resolve()
+    try:
+        report = collect_live_report(Path(args.repo).resolve(), receipts)
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        report = {"event": "foundation_closure_check", "status": "UNRUN",
+                  "failures": [f"incomplete evidence: {err}"]}
+    report["receipts"] = str(receipts)
     if args.json:
         print(json.dumps(report, indent=2))
     else:
-        print(
-            f"foundation-closure: {report['status']} "
-            f"(asupersync_ids={len(report['asupersync_ids'])}, "
-            f"stack_lock_match={report['stack_lock_match']}, "
-            f"advisories={report['advisory_count']}, "
-            f"yanked={report['yanked_count']})"
-        )
+        print(f"foundation-closure: {report['status']} (receipts: {receipts})")
+        if "asupersync_ids" in report:
+            print(f"asupersync_ids={len(report['asupersync_ids'])}, "
+                  f"stack_lock_match={report['stack_lock_match']}, "
+                  f"advisories={report['advisory_count']}, yanked={report['yanked_count']}")
         for fail in report["failures"]:
             print(f"FAIL foundation-closure — {fail}")
     return 0 if report["status"] == "PASS" else 1

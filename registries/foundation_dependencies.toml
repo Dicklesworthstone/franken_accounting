@@ -24,6 +24,19 @@
 
 schema_version = 1
 
+# Exact Git inputs for this capability ledger, including runtime and
+# transitive foundations. The closure check compares the entire set with
+# franken-stack.lock, the workspace manifest and Cargo's resolved sources.
+[revisions]
+asupersync = "78b64636e99fea4ea2d868096576021dd3b8e519"
+frankengraphdb = "1f854205dae212914a8a41ef53053b8b4d8e201a"
+franken_networkx = "9d710b1c33e99412c94de7fa4de2f7ce4954110f"
+fastmcp-rust = "1fd4b6c4f874ae05b8d34ecb5a334fe22d28dad6"
+frankensympy = "9fd3a317ab1ca9225559e130a4ef7bd907fbe3be"
+franken_markdown = "7d0472b240372922384b9e19765f5c785d78ae3a"
+franken_markdown-icc = "7d0472b240372922384b9e19765f5c785d78ae3a"
+franken_markdown-math = "7d0472b240372922384b9e19765f5c785d78ae3a"
+
 [[capability]]
 row = "R-ICC"
 capability = "FrankenMarkdown `pdfa::compact_srgb_icc` at the exact `franken-stack.lock` revision"

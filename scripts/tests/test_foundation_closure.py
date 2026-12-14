@@ -15,6 +15,29 @@ MOD = importlib.util.module_from_spec(SPEC)
 assert SPEC.loader is not None
 SPEC.loader.exec_module(MOD)
 
+MANIFEST = """
+[workspace.dependencies]
+asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "78b64636e99fea4ea2d868096576021dd3b8e519" }
+fgdb-types = { git = "https://github.com/Dicklesworthstone/frankengraphdb", rev = "1f854205dae212914a8a41ef53053b8b4d8e201a" }
+fnx-classes = { rev = '9d710b1c33e99412c94de7fa4de2f7ce4954110f', git = 'https://github.com/Dicklesworthstone/franken_networkx.git' }
+[patch.crates-io.asupersync]
+rev = "78b64636e99fea4ea2d868096576021dd3b8e519"
+git = "https://github.com/Dicklesworthstone/asupersync"
+"""
+REGISTRY = {
+    "revisions": {
+        "asupersync": "78b64636e99fea4ea2d868096576021dd3b8e519",
+        "frankengraphdb": "1f854205dae212914a8a41ef53053b8b4d8e201a",
+        "franken_networkx": "9d710b1c33e99412c94de7fa4de2f7ce4954110f",
+    },
+    "capability": [{"row": "R-API", "foundation": "frankengraphdb"}],
+}
+SUMMARY = {
+    "type": "summary",
+    "fields": {group: {"errors": 0} for group in ("advisories", "bans", "licenses", "sources")},
+}
+CLEAN = json.dumps(SUMMARY)
+
 
 def _synthetic_clean_inputs():
     policy = {
@@ -149,13 +172,19 @@ def _synthetic_clean_inputs():
 
 
 class FoundationClosureTest(unittest.TestCase):
+    def evaluate(self, inputs, deny=CLEAN, manifest=MANIFEST, registry=REGISTRY, rc=0):
+        policy, metadata, locked, trees, licenses = inputs
+        return MOD.evaluate_closure(
+            policy, metadata, locked, b"lock-bytes", trees, licenses, deny,
+            cargo_toml_text=manifest, registry=registry, deny_exit_code=rc,
+        )
+
     def test_foundation_closure_single_cx_and_yanked_controls(self) -> None:
         policy, metadata, cargo_lock, trees, license_policy = _synthetic_clean_inputs()
 
         # Positive control: clean single-Cx closure with 0 advisories and 0 yanked crates -> PASS.
-        ok = MOD.evaluate_closure(
-            policy, metadata, cargo_lock, b"lock-bytes", trees, license_policy, ""
-        )
+        inputs = policy, metadata, cargo_lock, trees, license_policy
+        ok = self.evaluate(inputs)
         self.assertEqual(ok["status"], "PASS", ok)
         self.assertEqual(len(ok["asupersync_ids"]), 1)
         self.assertEqual(ok["advisory_count"], 0)
@@ -174,16 +203,9 @@ class FoundationClosureTest(unittest.TestCase):
                 },
             }
         )
-        res_yanked = MOD.evaluate_closure(
-            policy,
-            metadata,
-            cargo_lock,
-            b"lock-bytes",
-            trees,
-            license_policy,
-            yanked_ndjson,
-            deny_exit_code=1,
-        )
+        summary = copy.deepcopy(SUMMARY)
+        summary["fields"]["advisories"]["errors"] = 1
+        res_yanked = self.evaluate(inputs, yanked_ndjson + "\n" + json.dumps(summary), rc=1)
         self.assertEqual(res_yanked["status"], "FAIL")
         self.assertEqual(res_yanked["yanked_count"], 1)
         self.assertEqual(res_yanked["yanked_crates"][0]["crate"], "serde")
@@ -191,16 +213,7 @@ class FoundationClosureTest(unittest.TestCase):
         self.assertIn("asupersync", res_yanked["yanked_crates"][0]["foundation_owners"])
 
         # Planted negative control 1b: fail-closed when cargo-deny exits non-zero without structured output.
-        res_fail_closed = MOD.evaluate_closure(
-            policy,
-            metadata,
-            cargo_lock,
-            b"lock-bytes",
-            trees,
-            license_policy,
-            "error: unexpected argument",
-            deny_exit_code=2,
-        )
+        res_fail_closed = self.evaluate(inputs, "error: unexpected argument", rc=2)
         self.assertEqual(res_fail_closed["status"], "FAIL")
         self.assertTrue(
             any("fail-closed" in f for f in res_fail_closed["failures"]),
@@ -215,9 +228,7 @@ class FoundationClosureTest(unittest.TestCase):
         dup["id"] = "registry+https://github.com/rust-lang/crates.io-index#asupersync@0.7.0"
         meta_dual["packages"].append(dup)
         meta_dual["resolve"]["nodes"].append({"id": dup["id"], "deps": [], "features": []})
-        res_dual = MOD.evaluate_closure(
-            policy, meta_dual, cargo_lock, b"lock-bytes", trees, license_policy, ""
-        )
+        res_dual = self.evaluate((policy, meta_dual, cargo_lock, trees, license_policy))
         self.assertEqual(res_dual["status"], "FAIL")
         self.assertEqual(len(res_dual["asupersync_ids"]), 2)
         self.assertTrue(any("single-Cx violation" in f for f in res_dual["failures"]), res_dual["failures"])
@@ -227,15 +238,92 @@ class FoundationClosureTest(unittest.TestCase):
         lock_drift["package"][1]["source"] = (
             "git+https://github.com/Dicklesworthstone/frankengraphdb?rev=b323bd17ceaf81e97ce89e43d8d9f6d5151695cf#b323bd17ceaf81e97ce89e43d8d9f6d5151695cf"
         )
-        res_drift = MOD.evaluate_closure(
-            policy, metadata, lock_drift, b"lock-bytes", trees, license_policy, ""
-        )
+        res_drift = self.evaluate((policy, metadata, lock_drift, trees, license_policy))
         self.assertEqual(res_drift["status"], "FAIL")
         self.assertFalse(res_drift["stack_lock_match"])
         self.assertTrue(
             any("fgdb-types" in f and "b323bd17" in f and "1f854205" in f for f in res_drift["failures"]),
             res_drift["failures"],
         )
+
+    def test_incomplete_or_contradictory_deny_receipts_never_pass(self):
+        inputs = _synthetic_clean_inputs()
+        partial = copy.deepcopy(SUMMARY)
+        del partial["fields"]["licenses"]
+        failed = copy.deepcopy(SUMMARY)
+        failed["fields"]["bans"]["errors"] = 1
+        diagnostic = json.dumps({"type": "diagnostic", "fields": {
+            "severity": "error", "code": "banned", "message": "disallowed dependency",
+        }})
+        for receipt in ("", "{", CLEAN + "\n{", CLEAN + "\n" + CLEAN,
+                        json.dumps(partial), json.dumps(failed), diagnostic + "\n" + CLEAN):
+            with self.subTest(receipt=receipt):
+                self.assertEqual(self.evaluate(inputs, receipt)["status"], "FAIL")
+        self.assertEqual(self.evaluate(inputs, rc=1)["status"], "FAIL")
+        self.assertIn("disallowed dependency", str(self.evaluate(inputs, diagnostic)["failures"]))
+
+    def test_manifest_requires_workspace_and_patch_pins_even_when_reordered(self):
+        inputs = _synthetic_clean_inputs()
+        workspace, patch = MANIFEST.split("[patch.crates-io.asupersync]")
+        for bad in (workspace, MANIFEST.replace("9d710b1c", "00000000"),
+                    MANIFEST.replace("78b64636", "bad", 1),
+                    workspace + "[patch.crates-io.asupersync]" + patch.replace("rev =", "branch ="),
+                    MANIFEST.replace("/frankengraphdb", "/different-repository"),
+                    "# " + MANIFEST.strip().splitlines()[1]):
+            with self.subTest(manifest=bad):
+                report = self.evaluate(inputs, manifest=bad)
+                self.assertFalse(report["stack_lock_match"])
+                self.assertEqual(report["status"], "FAIL")
+
+    def test_capability_registry_requires_the_whole_revision_set(self):
+        inputs = _synthetic_clean_inputs()
+        for mutation in ("extra", "missing", "stale", "unregistered"):
+            ledger = copy.deepcopy(REGISTRY)
+            if mutation == "extra":
+                ledger["revisions"]["other"] = "b" * 40
+            elif mutation == "missing":
+                del ledger["revisions"]["frankengraphdb"]
+            elif mutation == "stale":
+                ledger["revisions"]["frankengraphdb"] = "b" * 40
+            else:
+                ledger["capability"][0]["foundation"] = "other"
+            with self.subTest(mutation=mutation):
+                report = self.evaluate(inputs, registry=ledger)
+                self.assertFalse(report["stack_lock_match"])
+                self.assertIn("foundation_dependencies.toml", str(report["failures"]))
+
+    def test_lock_source_and_rev_query_are_checked_even_with_the_correct_fragment(self):
+        for old, new in (("/asupersync?", "/other?"), ("rev=78b64636", "rev=11111111")):
+            inputs = _synthetic_clean_inputs()
+            runtime = inputs[2]["package"][0]
+            runtime["source"] = runtime["source"].replace(old, new)
+            self.assertFalse(self.evaluate(inputs)["stack_lock_match"])
+
+    def test_real_registry_and_workspace_sources_match_both_locks(self):
+        def read(name):
+            return (ROOT / name).read_text(encoding="utf-8")
+
+        errors = MOD.check_stack_lock_parity(
+            tomllib.loads(read("franken-stack.lock")), tomllib.loads(read("Cargo.lock")),
+            read("Cargo.toml"), tomllib.loads(read("registries/foundation_dependencies.toml")),
+        )
+        self.assertEqual(errors, [])
+
+    def test_rustsec_diagnostics_survive_other_failing_groups(self):
+        inputs = _synthetic_clean_inputs()
+        summary = copy.deepcopy(SUMMARY)
+        summary["fields"]["advisories"]["errors"] = 1
+        summary["fields"]["sources"]["errors"] = 1
+        diagnostic = {"type": "diagnostic", "fields": {
+            "severity": "error", "code": "vulnerability",
+            "advisory": {"id": "RUSTSEC-2026-0659", "package": "serde_json"},
+            "graphs": [{"Krate": {"name": "serde_json", "version": "1.0.151"}}],
+        }}
+        report = self.evaluate(inputs, json.dumps(diagnostic) + "\n" + json.dumps(summary), rc=1)
+        self.assertEqual(report["status"], "FAIL")
+        self.assertEqual(report["advisory_count"], 1)
+        self.assertEqual(report["advisories"][0]["id"], "RUSTSEC-2026-0659")
+        self.assertIn("sources reported 1", str(report["failures"]))
 
 
 if __name__ == "__main__":
