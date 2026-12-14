@@ -730,6 +730,56 @@ fn lineage_metadata_filters_remain_native_conjunctions_with_carried_values() {
 }
 
 #[test]
+fn pipeline_orders_direct_projections_by_their_output_names() {
+    let lineage = "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry)-[:IN_PERIOD]->(p:Period) \
+        CALL fa.lineage_net(t) YIELD net_legs";
+    let (_, query) = native(&format!(
+        "{lineage} WHERE s.reason_code >= 2 \
+         RETURN s.reason_code AS reason, p.code AS period, s.kind AS kind, \
+         'ORDER BY s.reason_code' AS literal, net_legs \
+         ORDER BY s.reason_code DESC, p.code ASC, kind SKIP 1 LIMIT 2"
+    ));
+    let stage = query.lineage_net().unwrap();
+    assert_eq!(
+        stage.columns(),
+        ["reason", "period", "kind", "literal", "net_legs"]
+    );
+    assert!(stage.statement(9).ends_with(
+        "WHERE __fa_s0_reason_code >= 2 RETURN __fa_s0_reason_code AS reason, \
+         __fa_c3 AS period, __fa_s0_kind AS kind, 'ORDER BY s.reason_code' AS literal, net_legs \
+         ORDER BY reason DESC, period ASC, kind SKIP 1 LIMIT 2"
+    ));
+
+    // An existing bare output remains a valid key. A different expression
+    // containing that field is never a substitute for the field itself.
+    for projection in [
+        "s.reason_code AS reason, s.reason_code",
+        "s.reason_code + 1 AS next_reason",
+    ] {
+        let (_, query) = native(&format!(
+            "{lineage} RETURN {projection}, net_legs ORDER BY s.reason_code DESC"
+        ));
+        assert!(
+            query
+                .lineage_net()
+                .unwrap()
+                .statement(9)
+                .ends_with("ORDER BY __fa_s0_reason_code DESC")
+        );
+    }
+
+    let (_, query) = native(
+        "MATCH (l:Leg)-[:POSTS_TO]->(a:Account) CALL fa.open_amount(l) YIELD open, age_days \
+         WHERE age_days > 1 RETURN a.code AS account, age_days AS days, open \
+         ORDER BY age_days DESC, a.code LIMIT 3 EFFECTIVE AT '2026-03-31'",
+    );
+    assert!(query.open_amount().unwrap().statement(9).ends_with(
+        "WHERE age_days > 1 RETURN __fa_c1 AS account, age_days AS days, open \
+         ORDER BY days DESC, account LIMIT 3"
+    ));
+}
+
+#[test]
 fn lineage_metadata_binds_each_directed_edge_and_reuses_shared_entry_columns() {
     let (_, query) = native(
         "MATCH (e:Entry)-[sa:SUPERSEDES {kind:'Reverses'}]->(t:Entry), \

@@ -2,7 +2,7 @@
 //! splits and rewrites GQL; predicates, projections, ordering and limits
 //! remain the substrate's, and accounting remains the historical journal fold.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fa_time::{DateDay, EffectiveSelector};
 
@@ -402,6 +402,13 @@ pub(crate) fn compile(
         )
     };
     let continuation = carry(&continuation, &bindings, &mut inputs, procedure)?;
+    let continuation = if (returned + 1..lexed.tokens.len())
+        .any(|i| clause_word(lexed, i) && lexed.word(i, "ORDER"))
+    {
+        order_by_outputs(continuation)?
+    } else {
+        continuation
+    };
     let source = format!(
         "{} RETURN {}",
         prefix,
@@ -468,6 +475,56 @@ fn return_items(
     }
     ranges.push(from..end);
     ranges
+}
+
+/// A carried property becomes a scalar variable. Native ORDER BY resolves
+/// bare variables against the RETURN schema, so a renamed scalar must use
+/// its output name there. Keep the original name if it is also projected.
+fn order_by_outputs(text: String) -> Result<String, Refusal> {
+    let lexed = lex::lex(&text)?;
+    let clause = |name: &str| {
+        (0..lexed.tokens.len()).find(|&i| clause_word(&lexed, i) && lexed.word(i, name))
+    };
+    let (Some(returned), Some(order)) = (clause("RETURN"), clause("ORDER")) else {
+        return Ok(text);
+    };
+    if order <= returned || !lexed.word(order + 1, "BY") {
+        return Ok(text);
+    }
+    let mut names = BTreeMap::new();
+    for item in return_items(&lexed, returned, true) {
+        if lexed.kind(item.start) != Some(Kind::Word) {
+            continue;
+        }
+        let source = lexed.str(item.start);
+        if item.len() == 1 {
+            names.insert(source, source);
+        } else if item.len() == 3
+            && lexed.word(item.start + 1, "AS")
+            && lexed.kind(item.start + 2) == Some(Kind::Word)
+        {
+            names.entry(source).or_insert(lexed.str(item.start + 2));
+        }
+    }
+    let mut result = String::new();
+    let mut copied = 0;
+    for i in order + 2..lexed.tokens.len() {
+        if clause_word(&lexed, i) || lexed.punct(i, ';') {
+            break;
+        }
+        if lexed.root(i)
+            && (i == order + 2 || lexed.punct(i - 1, ','))
+            && !lexed.punct(i + 1, '.')
+            && let Some(&output) = names.get(lexed.str(i))
+            && output != lexed.str(i)
+        {
+            result.push_str(&text[copied..lexed.tokens[i].start]);
+            result.push_str(output);
+            copied = lexed.tokens[i].end;
+        }
+    }
+    result.push_str(&text[copied..]);
+    Ok(result)
 }
 
 fn output_columns(
