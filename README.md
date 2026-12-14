@@ -1974,6 +1974,14 @@ report's disclosed journal inputs. Each row's `certificate_digest` identifies
 the liquidity calculation. Use the outer report certificate to authenticate
 the book, scope and evidence. Neither result determines legal insolvency.
 
+For a standalone liquidity envelope, `fa-verify solvency envelope.bin`
+accepts independent `--pin-maturity OID:DAY` and `--pin-credit OID:CEILING`
+checks. Use civil days since 1970-01-01 and exact minor units. A changed
+value exits 8 and names the affected obligation or facility. The reported
+`headroom_delta` is observed daily headroom minus the pinned alternative,
+holding other inputs fixed. Its day range is inclusive. Two different
+overdue dates can produce a zero delta and still fail the pin.
+
 This portable profile requires a historical `cash` role and a positive checked
 `horizon_days` value. Live original entries carrying `obligation_maturity`
 select contractual replay: every open liability must have complete declared

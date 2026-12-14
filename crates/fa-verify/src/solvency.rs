@@ -52,6 +52,15 @@ fn sub(a: i128, b: i128, what: &'static str) -> Result<i128, SolvencyVerifyError
         .ok_or_else(|| fail("solvency_arithmetic", format!("{what} overflow")))
 }
 
+// Observed minus pinned daily headroom, holding the other inputs fixed.
+// This is a local effect, not a change in the minimum over the entire horizon.
+fn headroom_effect(from: i32, through: i32, delta: i128) -> String {
+    if from > through {
+        return "headroom_delta=0".into();
+    }
+    format!("headroom_delta={delta} headroom_from_day={from} headroom_through_day={through}")
+}
+
 fn hex32(bytes: &[u8; 32]) -> String {
     let mut s = String::with_capacity(64);
     for b in bytes {
@@ -188,11 +197,22 @@ pub fn verify_cash_flow_liquidity_envelope(
         if let Some(&pinned_due) = expectation.pinned_obligation_due_dates.get(&obligation_oid)
             && pinned_due != due_date
         {
+            // Both paths pay overdue amounts on the opening day. From the
+            // later payment onward the two balances agree again.
+            let from = as_of.max(due_date.min(pinned_due));
+            // The larger of two distinct civil days is strictly above i32::MIN.
+            let through = horizon_end.min(due_date.max(pinned_due) - 1);
+            let delta = if due_date < pinned_due {
+                sub(0, amount_mantissa, "earlier maturity headroom")?
+            } else {
+                amount_mantissa
+            };
             return Err(fail(
                 "solvency_maturity_tamper",
                 format!(
-                    "obligation_oid={} due_date mismatch: expected_due_date={pinned_due} observed_due_date={due_date}",
-                    hex32(&obligation_oid)
+                    "obligation_oid={} due_date mismatch: expected_due_date={pinned_due} observed_due_date={due_date} {}",
+                    hex32(&obligation_oid),
+                    headroom_effect(from, through, delta)
                 ),
             ));
         }
@@ -252,8 +272,13 @@ pub fn verify_cash_flow_liquidity_envelope(
             return Err(fail(
                 "solvency_credit_ceiling_tamper",
                 format!(
-                    "facility_oid={} ceiling mismatch: expected={pinned_ceiling} observed={ceiling_mantissa} headroom_delta={delta}",
-                    hex32(&facility_oid)
+                    "facility_oid={} ceiling mismatch: expected={pinned_ceiling} observed={ceiling_mantissa} {}",
+                    hex32(&facility_oid),
+                    headroom_effect(
+                        as_of.max(available_from),
+                        horizon_end.min(expires_on),
+                        delta
+                    )
                 ),
             ));
         }
@@ -855,6 +880,51 @@ mod tests {
             .expect_err("+1-day maturity perturbation must be rejected");
         assert_eq!(err.predicate, "solvency_maturity_tamper");
         assert!(err.message.contains("obligation_oid="), "{}", err.message);
+        assert!(err.message.contains(&hex32(&ob_oid)));
+        assert!(
+            err.message
+                .contains("headroom_delta=500 headroom_from_day=105 headroom_through_day=105")
+        );
+
+        // Date changes remain a pin failure even if both installments
+        // are already due on the opening day and liquidity is unchanged.
+        let overdue = [EnvelopeOutflow {
+            due_date: 99,
+            ..outflows[0]
+        }];
+        let (overdue_bytes, _) = build_envelope_wire(
+            100,
+            130,
+            1,
+            100,
+            &overdue,
+            &inflows,
+            &lines,
+            &[],
+            Some(105),
+            -200,
+            200,
+            Some(ob_oid),
+            &points,
+        );
+        for (pinned_due, impact) in [
+            (i32::MIN, "headroom_delta=0"),
+            (100, "headroom_delta=0"),
+            (
+                101,
+                "headroom_delta=-500 headroom_from_day=100 headroom_through_day=100",
+            ),
+            (
+                i32::MAX,
+                "headroom_delta=-500 headroom_from_day=100 headroom_through_day=130",
+            ),
+        ] {
+            let mut pin = expect.clone();
+            pin.pinned_obligation_due_dates.insert(ob_oid, pinned_due);
+            let err = verify_cash_flow_liquidity_envelope(&overdue_bytes, &pin).unwrap_err();
+            assert_eq!(err.predicate, "solvency_maturity_tamper");
+            assert!(err.message.ends_with(impact), "{}", err.message);
+        }
 
         // Negative control 2: reduce credit-line ceiling by 1 cent (200 -> 199).
         let trimmed_lines = [EnvelopeCreditLine {

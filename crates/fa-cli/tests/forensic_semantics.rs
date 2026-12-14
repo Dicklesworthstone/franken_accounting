@@ -1136,10 +1136,16 @@ fn cash_flow_liquidity_envelope_producer_to_verify_roundtrip() {
         .output()
         .expect("spawn fa-verify shifted maturity");
     assert_eq!(cli_shifted.status.code(), Some(8));
+    let shifted_json = String::from_utf8(cli_shifted.stdout).unwrap();
     assert!(
-        String::from_utf8(cli_shifted.stdout)
-            .unwrap()
-            .contains("\"predicate\":\"solvency_maturity_tamper\"")
+        shifted_json.contains("\"predicate\":\"solvency_maturity_tamper\"")
+            && shifted_json.contains(&format!("obligation_oid={ob_hex}"))
+            && shifted_json.contains(&format!(
+                "headroom_delta=-600 headroom_from_day={} headroom_through_day={}",
+                d5.0,
+                d10.0 - 1
+            )),
+        "{shifted_json}"
     );
 
     // Binary negative control 2: inflated credit ceiling -> exit 8.
@@ -1154,11 +1160,84 @@ fn cash_flow_liquidity_envelope_producer_to_verify_roundtrip() {
         .output()
         .expect("spawn fa-verify inflated credit");
     assert_eq!(cli_inflated.status.code(), Some(8));
+    let credit_json = String::from_utf8(cli_inflated.stdout).unwrap();
     assert!(
-        String::from_utf8(cli_inflated.stdout)
-            .unwrap()
-            .contains("\"predicate\":\"solvency_credit_ceiling_tamper\"")
+        credit_json.contains("\"predicate\":\"solvency_credit_ceiling_tamper\"")
+            && credit_json.contains(&format!("facility_oid={line_hex}"))
+            && credit_json.contains(&format!(
+                "headroom_delta=-500 headroom_from_day={} headroom_through_day={}",
+                d0.0, d10.0
+            )),
+        "{credit_json}"
     );
+
+    // Recompute valid envelopes with changed inputs. Both still replay
+    // internally and have the same peak deficit after the line expires.
+    // Only the independent pins expose the local change in headroom.
+    for (due, ceiling, predicate, impact) in [
+        (
+            DateDay::from_ymd(2026, 5, 7).unwrap(),
+            400,
+            "solvency_maturity_tamper",
+            format!(
+                "headroom_delta=600 headroom_from_day={} headroom_through_day={}",
+                d5.0, d5.0
+            ),
+        ),
+        (
+            d5,
+            399,
+            "solvency_credit_ceiling_tamper",
+            format!(
+                "headroom_delta=-1 headroom_from_day={} headroom_through_day={}",
+                d0.0, d10.0
+            ),
+        ),
+    ] {
+        let changed = evaluate_liquidity_envelope(
+            "solvency.cash_flow_test",
+            d0,
+            d30,
+            env.ordering,
+            env.initial_cash,
+            &[ScheduledCashOutflow {
+                due_date: due,
+                ..env.outflows[0].clone()
+            }],
+            &env.inflows,
+            &[CreditLineFacility {
+                ceiling_mantissa: ceiling,
+                ..env.credit_lines[0].clone()
+            }],
+            &env.covenants,
+        )
+        .unwrap();
+        assert_ne!(changed.certificate_digest, env.certificate_digest);
+        let artifact = changed.canonical_bytes().unwrap();
+        let replay =
+            verify_cash_flow_liquidity_envelope(&artifact, &SolvencyEnvelopeExpectation::default())
+                .unwrap();
+        assert_eq!(replay.peak_deficit_mantissa, 200);
+        std::fs::write(&env_bin, artifact).unwrap();
+        let refused = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+            .args([
+                "solvency",
+                env_bin.to_str().unwrap(),
+                "--pin-maturity",
+                &format!("{ob_hex}:{}", d5.0),
+                "--pin-credit",
+                &format!("{line_hex}:400"),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(refused.status.code(), Some(8));
+        let report = String::from_utf8(refused.stdout).unwrap();
+        assert!(
+            report.contains(predicate) && report.contains(&impact),
+            "{report}"
+        );
+    }
 
     // Binary usage control: malformed --pin-maturity refused before file I/O -> exit 2.
     let cli_usage = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
