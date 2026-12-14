@@ -1090,11 +1090,6 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             return Ok(Err(r));
         }
     };
-    // The complete native intercompany declaration is judged before any
-    // write; ordinary per-entity balance remains mandatory below.
-    if let Err(refusal) = crate::intercompany::admit(proposal, spec.base_unit, &leg_entities) {
-        return Ok(Err(refusal));
-    }
     // 1d. FX valuations (plan §5.2, §6.4; fa-s3c): unregistered FX laws or
     //     unvalued claims are refused as not implemented; registered FX laws
     //     are checked structurally and per-entity here and recomputed against
@@ -1103,6 +1098,12 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         Ok(claim) => claim,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    // The complete native intercompany declaration (base-unit or FX-valued)
+    // is judged before any write; ordinary per-entity balance remains
+    // mandatory below and difference-leg account roles are witnessed in txn.
+    if let Err(refusal) = crate::intercompany::admit(proposal, spec.base_unit, &leg_entities) {
+        return Ok(Err(refusal));
+    }
     // 1e. Application structure (plan §5.7), decided from the payload alone:
     //     only a posting entry applies (a Reversal's undo is derived; a hold
     //     reserves), every settlement is positive in the leg's unit, a leg
@@ -2562,6 +2563,17 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         admission,
         &period,
         &accounts,
+    )? {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
+    if let Err(refusal) = crate::intercompany::validate_difference_roles_in_txn(
+        &txn,
+        db,
+        ctx,
+        book,
+        proposal,
+        &req.capability,
     )? {
         txn.abort();
         return Ok(Err(refusal));

@@ -39,6 +39,7 @@ fn proposal(h: &mut Harness, date: DateDay, key: Option<&str>) -> EntryPayload {
                     pair_key: key.into(),
                     left_leg: 1,
                     right_leg: 3,
+                    difference_leg: None,
                 }],
             })
             .unwrap();
@@ -337,6 +338,7 @@ fn invalid_pair_history_refuses_instead_of_returning_a_clean_reconciliation() {
                         pair_key: "changed-key".into(),
                         left_leg: 1,
                         right_leg: 3,
+                        difference_leg: None,
                     }],
                 };
                 altered.entries[reversal_index]

@@ -1,9 +1,16 @@
-//! Atomic reciprocal intercompany posting (plan §12.3, fa-22v5).
+//! Atomic reciprocal intercompany posting (plan §12.3, FA-INV-13, fa-22v5).
 //!
-//! The bounded native profile declares both legs in one complete entry, in
-//! the book's base unit. Ordinary posting still enforces every per-entity
-//! balance, account, authority and period law. Cross-book, FX and asynchronous
-//! matching are not admitted by this profile.
+//! Both reciprocal legs are declared in one complete entry:
+//! - Pure base-unit entries require equal positive base-unit amounts on
+//!   opposite sides across distinct legal entities and accounts (v1 wire).
+//! - FX-valued entries (validated under a registered FX law and witnessed
+//!   `Rate` documents) match in the book's base unit: either the signed base
+//!   amounts sum to zero, or the pair names an explicit `difference_leg` on an
+//!   account carrying the registered `intercompany_difference` role whose
+//!   exact base-unit posting closes the difference to zero (v2 wire).
+//!
+//! Ordinary posting still enforces every per-entity native and base balance,
+//! account, authority, FX and period law.
 //!
 //! A point-witnessed INTERCOMPANY_WITH edge claims each book-wide pair key in
 //! the same transaction. Its endpoints and key are a projection of the
@@ -11,13 +18,20 @@
 
 use fa_model::symbols::{property, relation};
 use fa_model::{EntryClass, EntryPayload, Id128, domain_digest};
-use fa_money::UnitId;
-use fgdb::{Database, WriteTxn};
+use fa_money::{Side, UnitId};
+use fa_policy::Capability;
+use fgdb::{Database, WriteTxn, WriteTxnError};
 use fgdb_delta_types::PropertyKeyId;
+use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CanonicalScalar, EId, VId};
 
-use crate::refusal::{KernelError, Refusal, code, exit};
+use crate::genesis::BookContext;
+use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{leg_vid, scalar_text};
+
+/// Registered account role required on any declared intercompany FX difference
+/// leg (`registries/account_roles.toml`, plan §12.3, FA-INV-13).
+pub(crate) const INTERCOMPANY_DIFFERENCE_ROLE: &str = "intercompany_difference";
 
 fn invalid_declaration(error: impl std::fmt::Display) -> Refusal {
     Refusal::new(
@@ -25,7 +39,7 @@ fn invalid_declaration(error: impl std::fmt::Display) -> Refusal {
         exit::USAGE,
         error.to_string(),
         "plan §12.3, Appendix A (canonical intercompany pair declaration)",
-        "supply strictly ordered, unique pair keys and two distinct in-range leg ordinals per pair; each leg may occur only once",
+        "supply strictly ordered, unique pair keys and two distinct in-range leg ordinals per pair (plus an optional distinct difference_leg for FX differences); each leg may occur only once",
     )
 }
 
@@ -34,9 +48,16 @@ fn nonreciprocal_pair(message: impl Into<String>) -> Refusal {
         code::INTERCOMPANY_PAIR,
         exit::REFUSAL,
         message,
-        "plan §12.3 (declared intercompany pairs are complete and reciprocal at commit)",
-        "declare two distinct entities' equal positive base-unit legs with opposite sides in one complete Original/Adjusting entry; balance each entity separately and use a fresh book-wide pair_key",
+        "plan §12.3, FA-INV-13 (declared intercompany pairs match under the FX law or post the exact difference to a registered intercompany_difference account)",
+        "declare two distinct entities' opposite-side reciprocal legs in one complete Original/Adjusting entry; for FX differences, name an exact base-unit difference_leg on an account holding role `intercompany_difference` and balance each entity separately",
     )
+}
+
+fn signed_amount(side: Side, mantissa: i128) -> Option<i128> {
+    match side {
+        Side::Debit => Some(mantissa),
+        Side::Credit => mantissa.checked_neg(),
+    }
 }
 
 pub(crate) fn admit(
@@ -50,8 +71,9 @@ pub(crate) fn admit(
     pairs
         .validate_shape(proposal.legs.len())
         .map_err(invalid_declaration)?;
-    if proposal.base_totals.is_some()
-        || proposal
+    let fx_valued = proposal.base_totals.is_some();
+    if !fx_valued
+        && proposal
             .legs
             .iter()
             .any(|leg| leg.amount.unit != base_unit || leg.base_amount.is_some())
@@ -59,9 +81,9 @@ pub(crate) fn admit(
         return Err(Refusal::new(
             code::CLASS_NOT_IMPLEMENTED,
             exit::REFUSAL,
-            "intercompany pairs v1 require the book's base unit without FX valuations",
-            "plan §12.3 (FX differences require a declared executable matching law)",
-            "post both reciprocal base-unit legs in this book; cross-currency and cross-book matching are not implemented",
+            "foreign-currency intercompany pairs require a registered FX law valuation (`base_totals` and per-leg `base_amount`)",
+            "plan §12.3, FA-INV-13 (FX matching requires a declared executable FX law)",
+            "value the foreign legs under a registered FX law with a witnessed Rate document, or post reciprocal base-unit legs",
         ));
     }
     for pair in &pairs.pairs {
@@ -70,12 +92,12 @@ pub(crate) fn admit(
         let lhs = &proposal.legs[left];
         let rhs = &proposal.legs[right];
         if lhs.amount.mantissa <= 0
-            || lhs.amount != rhs.amount
+            || rhs.amount.mantissa <= 0
             || lhs.side == rhs.side
             || lhs.account_ref == rhs.account_ref
         {
             return Err(nonreciprocal_pair(
-                "an intercompany pair requires distinct accounts, equal positive amounts and opposite debit/credit sides",
+                "an intercompany pair requires distinct accounts, positive amounts and opposite debit/credit sides",
             )
             .at("pair_key", pair.pair_key.as_str())
             .at("left_leg", left)
@@ -95,8 +117,176 @@ pub(crate) fn admit(
             )
             .at("pair_key", pair.pair_key.as_str()));
         }
+        if !fx_valued {
+            if pair.difference_leg.is_some() {
+                return Err(nonreciprocal_pair(
+                    "pure base-unit intercompany pairs must match exactly without a difference_leg",
+                )
+                .at("pair_key", pair.pair_key.as_str()));
+            }
+            if lhs.amount != rhs.amount {
+                return Err(nonreciprocal_pair(
+                    "an intercompany pair requires distinct accounts, equal positive amounts and opposite debit/credit sides",
+                )
+                .at("pair_key", pair.pair_key.as_str())
+                .at("left_leg", left)
+                .at("right_leg", right));
+            }
+            continue;
+        }
+        // FX-valued pair: both legs carry validated base-unit valuations.
+        let (Some(lhs_base), Some(rhs_base)) = (lhs.base_amount, rhs.base_amount) else {
+            return Err(nonreciprocal_pair(
+                "FX-valued intercompany pair legs must both carry base-unit valuations",
+            )
+            .at("pair_key", pair.pair_key.as_str()));
+        };
+        if lhs_base.unit != base_unit
+            || rhs_base.unit != base_unit
+            || lhs_base.mantissa <= 0
+            || rhs_base.mantissa <= 0
+        {
+            return Err(nonreciprocal_pair(
+                "FX-valued intercompany pair legs must have positive base-unit valuations",
+            )
+            .at("pair_key", pair.pair_key.as_str()));
+        }
+        let Some(net_base) = signed_amount(lhs.side, lhs_base.mantissa).and_then(|a| {
+            signed_amount(rhs.side, rhs_base.mantissa).and_then(|b| a.checked_add(b))
+        }) else {
+            return Err(nonreciprocal_pair(
+                "intercompany FX base-unit matching overflowed exact i128 arithmetic",
+            )
+            .at("pair_key", pair.pair_key.as_str()));
+        };
+        match (net_base == 0, pair.difference_leg) {
+            (true, None) => {}
+            (true, Some(diff_ord)) => {
+                return Err(nonreciprocal_pair(
+                    "FX-valued intercompany pair matches exactly in base currency and must not attach a difference_leg",
+                )
+                .at("pair_key", pair.pair_key.as_str())
+                .at("difference_leg", usize::from(diff_ord)));
+            }
+            (false, None) => {
+                return Err(nonreciprocal_pair(
+                    "FX-valued intercompany pair has a non-zero base-unit difference and requires an explicit difference_leg on an intercompany_difference account",
+                )
+                .at("pair_key", pair.pair_key.as_str())
+                .at("difference_base_mantissa", net_base.abs()));
+            }
+            (false, Some(diff_ord)) => {
+                let diff_idx = usize::from(diff_ord);
+                let diff = &proposal.legs[diff_idx];
+                let Some(Some(diff_entity)) = entities.get(diff_idx) else {
+                    return Err(nonreciprocal_pair(
+                        "intercompany difference_leg must belong to a declared legal entity",
+                    )
+                    .at("pair_key", pair.pair_key.as_str())
+                    .at("difference_leg", diff_idx));
+                };
+                if diff_entity != left_entity && diff_entity != right_entity {
+                    return Err(nonreciprocal_pair(
+                        "intercompany difference_leg must belong to one of the pair's two legal entities",
+                    )
+                    .at("pair_key", pair.pair_key.as_str())
+                    .at("difference_leg", diff_idx));
+                }
+                if diff.account_ref == lhs.account_ref || diff.account_ref == rhs.account_ref {
+                    return Err(nonreciprocal_pair(
+                        "intercompany difference_leg must post to a distinct intercompany_difference account, not either reciprocal leg account",
+                    )
+                    .at("pair_key", pair.pair_key.as_str())
+                    .at("difference_leg", diff_idx));
+                }
+                if diff.amount.unit != base_unit
+                    || diff.amount.mantissa <= 0
+                    || diff.base_amount != Some(diff.amount)
+                {
+                    return Err(nonreciprocal_pair(
+                        "intercompany difference_leg must be a positive base-unit leg at par",
+                    )
+                    .at("pair_key", pair.pair_key.as_str())
+                    .at("difference_leg", diff_idx));
+                }
+                let balanced = signed_amount(diff.side, diff.amount.mantissa)
+                    .and_then(|d| net_base.checked_add(d))
+                    == Some(0);
+                if !balanced {
+                    return Err(nonreciprocal_pair(
+                        "intercompany difference_leg does not exactly absorb the FX base-unit difference between the pair legs",
+                    )
+                    .at("pair_key", pair.pair_key.as_str())
+                    .at("difference_leg", diff_idx));
+                }
+            }
+        }
     }
     Ok(())
+}
+
+/// Witness inside the posting transaction that every declared FX
+/// `difference_leg` posts to an account currently holding the registered
+/// `intercompany_difference` role (plan §12.3, FA-INV-13). Exact reversals
+/// preserve their immutable target declaration and skip current-role gating.
+pub(crate) fn validate_difference_roles_in_txn<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    proposal: &EntryPayload,
+    capability: &Capability,
+) -> Outcome<()> {
+    if proposal.class == EntryClass::REVERSAL {
+        return Ok(Ok(()));
+    }
+    let Some(pairs) = proposal.intercompany_pairs()? else {
+        return Ok(Ok(()));
+    };
+    let diff_pairs: Vec<(&str, usize)> = pairs
+        .pairs
+        .iter()
+        .filter_map(|p| {
+            p.difference_leg
+                .map(|ord| (p.pair_key.as_str(), usize::from(ord)))
+        })
+        .collect();
+    if diff_pairs.is_empty() {
+        return Ok(Ok(()));
+    }
+    if capability.is_scoped() {
+        return Ok(Err(Refusal::new(
+            code::CAPABILITY,
+            exit::SAFETY,
+            "intercompany FX difference declarations require an unscoped capability",
+            "plan §4.5, §12.3 (authority precedes whole-book role observation)",
+            "post this FX-matched intercompany pair with an unscoped operator capability",
+        )));
+    }
+    ctx.query()
+        .checkpoint()
+        .map_err(WriteTxnError::Interrupted)?;
+    let roles = crate::account_role::account_roles_at(db, book, txn.basis())?;
+    for (pair_key, diff_idx) in diff_pairs {
+        let leg = &proposal.legs[diff_idx];
+        if !roles.holds(leg.account_ref, INTERCOMPANY_DIFFERENCE_ROLE) {
+            return Ok(Err(Refusal::new(
+                code::INTERCOMPANY_PAIR,
+                exit::REFUSAL,
+                format!(
+                    "intercompany difference_leg {diff_idx} for pair `{pair_key}` targets account {:032x}, which does not hold the registered `{INTERCOMPANY_DIFFERENCE_ROLE}` role",
+                    leg.account_ref.0
+                ),
+                "plan §12.3, FA-INV-13 (FX matching differences must post to a registered intercompany-difference account)",
+                format!(
+                    "assign the role with `fa chart role <account> {INTERCOMPANY_DIFFERENCE_ROLE}` or target an account already holding `{INTERCOMPANY_DIFFERENCE_ROLE}`"
+                ),
+            )
+            .at("pair_key", pair_key)
+            .at("difference_leg", diff_idx)));
+        }
+    }
+    Ok(Ok(()))
 }
 
 /// Original claims remain spent after reversal. A reversal projects the

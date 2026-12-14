@@ -1947,11 +1947,25 @@ impl Procedure for SolvencyCashFlowTest {
         book: &BookContext,
         work: &mut Meter<'_>,
     ) -> Result<Vec<Finding>, LanternError> {
+        self.run_detailed(snapshot, book, work)
+            .map(|(findings, _)| findings)
+    }
+    fn run_detailed(
+        &self,
+        snapshot: &Snapshot,
+        book: &BookContext,
+        work: &mut Meter<'_>,
+    ) -> Result<(Vec<Finding>, crate::ProcedureDetail), LanternError> {
         let horizon_days = self.params.get_u32("horizon_days")?;
         let position = crate::solvency::CashFlowPosition::select(snapshot, self.version)?;
         crate::solvency::checked_horizon_end(Self::ID, position.as_of, horizon_days)?;
 
-        if let Some(schedule) = &self.schedule {
+        let inline = if self.schedule.is_none() {
+            crate::solvency::inline_obligations(Self::ID, snapshot, &position)?
+        } else {
+            None
+        };
+        if let Some(schedule) = self.schedule.as_ref().or(inline.as_ref()) {
             let report = crate::solvency::evaluate_cash_flow_position(
                 Self::ID,
                 snapshot,
@@ -1961,21 +1975,10 @@ impl Procedure for SolvencyCashFlowTest {
                 work,
                 position,
             )?;
-            return Ok(self.findings_with_version(report.findings));
-        }
-        if let Some(inline_schedule) =
-            crate::solvency::inline_obligations(Self::ID, snapshot, &position)?
-        {
-            let report = crate::solvency::evaluate_cash_flow_position(
-                Self::ID,
-                snapshot,
-                book,
-                horizon_days,
-                &inline_schedule,
-                work,
-                position,
-            )?;
-            return Ok(self.findings_with_version(report.findings));
+            return Ok((
+                self.findings_with_version(report.findings),
+                crate::ProcedureDetail::ScheduledCashFlow(report.units),
+            ));
         }
 
         crate::solvency::run_unscheduled_book_screen(
@@ -1987,7 +1990,12 @@ impl Procedure for SolvencyCashFlowTest {
             work,
             position,
         )
-        .map(|findings| self.findings_with_version(findings))
+        .map(|findings| {
+            (
+                self.findings_with_version(findings),
+                crate::ProcedureDetail::None,
+            )
+        })
     }
 }
 

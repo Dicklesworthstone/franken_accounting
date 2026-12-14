@@ -1139,6 +1139,16 @@ impl Work {
     }
 }
 
+/// Additional calculations available from a live evaluation. The v1 findings
+/// certificate stays unchanged. A recipient reconstructs these from the
+/// authenticated inputs even when no finding crossed a threshold.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ProcedureDetail {
+    #[default]
+    None,
+    ScheduledCashFlow(BTreeMap<(u32, Option<VId>), solvency::UnitCashFlowSolvency>),
+}
+
 /// A registered procedure (plan §11.1).
 pub trait Procedure {
     /// The registry id (`family.name`).
@@ -1160,6 +1170,16 @@ pub trait Procedure {
         book: &BookContext,
         work: &mut Meter<'_>,
     ) -> Result<Vec<Finding>, LanternError>;
+
+    /// Return any supporting calculation from the same metered pass.
+    fn run_detailed(
+        &self,
+        snapshot: &Snapshot,
+        book: &BookContext,
+        work: &mut Meter<'_>,
+    ) -> Result<(Vec<Finding>, ProcedureDetail), LanternError> {
+        Ok((self.run(snapshot, book, work)?, ProcedureDetail::None))
+    }
 }
 
 /// The certified result of one run: what was computed, over what, with what,
@@ -1323,6 +1343,17 @@ pub fn run_over_metered(
     budget: Option<u64>,
     cancellation: Option<&dyn Cancellation>,
 ) -> Result<ProcedureRun, LanternError> {
+    run_over_detailed(snapshot, book, procedure, budget, cancellation).map(|(run, _)| run)
+}
+
+/// Evaluate once, returning both the canonical findings and their supporting detail.
+pub fn run_over_detailed(
+    snapshot: &Snapshot,
+    book: &BookContext,
+    procedure: &dyn Procedure,
+    budget: Option<u64>,
+    cancellation: Option<&dyn Cancellation>,
+) -> Result<(ProcedureRun, ProcedureDetail), LanternError> {
     let mut meter = Meter::new(procedure.id(), budget, cancellation);
     meter.checkpoint()?;
     let row = bind_version(procedure.id(), procedure.version())?;
@@ -1356,7 +1387,7 @@ pub fn run_over_metered(
         });
         digest(PARAMETERS_DIGEST_DOMAIN, &w.finish()?)
     };
-    let mut findings = procedure.run(snapshot, book, &mut meter)?;
+    let (mut findings, detail) = procedure.run_detailed(snapshot, book, &mut meter)?;
     meter.checkpoint()?;
     let inputs_digest = if procedure.id() == kiting::Kiting::ID {
         kiting::inputs_digest(snapshot, &mut meter)?
@@ -1408,7 +1439,7 @@ pub fn run_over_metered(
     );
     let decision_card_digest = decision_card.digest()?;
     meter.checkpoint()?;
-    Ok(ProcedureRun {
+    let run = ProcedureRun {
         procedure: row.id,
         version: row.version,
         claim: row.claim,
@@ -1424,7 +1455,8 @@ pub fn run_over_metered(
         findings_digest,
         decision_card,
         decision_card_digest,
-    })
+    };
+    Ok((run, detail))
 }
 
 /// A finding's canonical bytes, for callers that want to store or compare it.

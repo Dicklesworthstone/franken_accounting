@@ -385,6 +385,7 @@ fn entity_transfer(f: &mut Fixture, date: u8, key: &[u8], pair: Option<&str>) ->
                     pair_key: pair_key.into(),
                     left_leg: 1,
                     right_leg: 3,
+                    difference_leg: None,
                 }],
             })
             .unwrap();

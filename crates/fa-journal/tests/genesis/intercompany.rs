@@ -32,6 +32,7 @@ fn paired(h: &Harness, key: &[u8], pair_key: &str) -> EntryPayload {
                 pair_key: pair_key.into(),
                 left_leg: 1,
                 right_leg: 2,
+                difference_leg: None,
             }],
         })
         .unwrap();
@@ -151,6 +152,7 @@ fn mismatched_pairs_and_cross_entity_netting_refuse_without_any_write() {
                             pair_key: "same-side".into(),
                             left_leg: 0,
                             right_leg: 2,
+                            difference_leg: None,
                         }],
                     })
                     .unwrap();
@@ -371,4 +373,393 @@ fn scoped_fresh_claims_refuse_before_global_key_lookup_but_exact_retries_work() 
         Posted::AlreadyRecorded { .. }
     ));
     assert_eq!(h.db.frontier().unwrap(), before);
+}
+
+fn setup_fx_intercompany_harness() -> (
+    Harness,
+    UnitId,
+    VId,
+    VId,
+    VId,
+    VId,
+    fa_journal::fx::FxRateDocument,
+) {
+    use fa_journal::account_role::{AccountRoleSpec, record_account_role};
+    use fa_journal::fx::{FxRateDocument, FxRatePurpose, FxRateTerms};
+    use fa_money::RoundingLaw;
+
+    let mut h = harness_with_entities(
+        ["A", "B", "C"]
+            .into_iter()
+            .map(|code| LegalEntitySpec {
+                code: code.into(),
+                name: code.into(),
+                functional_unit: UnitId(0),
+            })
+            .collect(),
+    );
+    let eur = h.book.units.lookup("EUR").unwrap();
+    let specs = vec![
+        AccountSpec {
+            code: "1290".into(),
+            name: "FX IC Receivable".into(),
+            account_type: 1,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: UnitPolicy::Any,
+            parent_code: None,
+            limit: None,
+        },
+        AccountSpec {
+            code: "4090".into(),
+            name: "FX IC Revenue".into(),
+            account_type: 4,
+            normal_balance: 1,
+            is_leaf: true,
+            unit_policy: UnitPolicy::Any,
+            parent_code: None,
+            limit: None,
+        },
+        AccountSpec {
+            code: "6990".into(),
+            name: "IC FX Difference".into(),
+            account_type: 5,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: UnitPolicy::Single(h.usd),
+            parent_code: None,
+            limit: None,
+        },
+        AccountSpec {
+            code: "6991".into(),
+            name: "Unroled Expense".into(),
+            account_type: 5,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: UnitPolicy::Single(h.usd),
+            parent_code: None,
+            limit: None,
+        },
+    ];
+    let ctx = h.ctx();
+    let schema_cap = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+    let installed = h
+        .runtime
+        .block_on(install_chart(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            &specs,
+            PRINCIPAL,
+            h.day(),
+            b"fx-ic-chart",
+            Erasable::plaintext("fx intercompany accounts", &h.book.seal_key),
+            &schema_cap,
+        ))
+        .unwrap()
+        .unwrap();
+    let fx_ar = installed.accounts["1290"];
+    let fx_rev = installed.accounts["4090"];
+    let ic_diff = installed.accounts["6990"];
+    let unroled = installed.accounts["6991"];
+    let role_spec = AccountRoleSpec {
+        account: ic_diff,
+        role: "intercompany_difference".into(),
+        assigned: true,
+    };
+    let ctx = h.ctx();
+    h.runtime
+        .block_on(record_account_role(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            &role_spec,
+            PRINCIPAL,
+            b"role-ic-diff",
+            Erasable::plaintext("assign intercompany_difference", &h.book.seal_key),
+            &schema_cap,
+        ))
+        .unwrap()
+        .unwrap();
+    let rate = FxRateDocument::new(
+        FxRateTerms {
+            base_unit: h.usd,
+            quote_unit: eur,
+            rate_num: 110,
+            rate_den: 100,
+            rounding: RoundingLaw::HalfEven,
+        },
+        h.day(),
+        1_700_000_000_000_000_000,
+        FxRatePurpose::SpotClose,
+        "FX IC test spot rate EUR/USD = 1.10".into(),
+    )
+    .unwrap();
+    h.add_document(
+        &rate
+            .document(h.book.book_id, PRINCIPAL, HUMAN_UPLOAD)
+            .unwrap(),
+    )
+    .unwrap();
+    (h, eur, fx_ar, fx_rev, ic_diff, unroled, rate)
+}
+
+fn value_fx_entry(
+    h: &Harness,
+    proposal: EntryPayload,
+    rate: &fa_journal::fx::FxRateDocument,
+) -> EntryPayload {
+    use fa_journal::fx::{FxLawId, value_proposal};
+    use fa_money::rate::{ArithmeticBudget, BudgetLimits};
+
+    let root = Cx::detached_cancel_context();
+    let mut budget = ArithmeticBudget::new(&root, BudgetLimits::uniform(1_000_000, 0), 4096);
+    let spec = fa_journal::genesis::read_book_spec(&h.db).unwrap().unwrap();
+    value_proposal(
+        &mut budget,
+        proposal,
+        &spec,
+        &h.book.units,
+        FxLawId::SpotClose,
+        std::slice::from_ref(rate),
+    )
+    .unwrap()
+}
+
+fn entity_dim(h: &Harness, code: &str) -> Vec<(u16, VId)> {
+    vec![(
+        fa_model::LEGAL_ENTITY_DIMENSION,
+        fa_model::entity_value_vid(h.book.book_id, code),
+    )]
+}
+
+#[test]
+fn fx_matched_pair_and_difference_leg_post_verify_and_reverse_cleanly() {
+    let (mut h, eur, fx_ar, fx_rev, ic_diff, _unroled, rate) = setup_fx_intercompany_harness();
+
+    // 1. Exact FX match (100.00 EUR @ 1.10 = 110.00 USD vs 110.00 USD), no difference_leg.
+    let mut exact_legs = vec![
+        LegPayload::simple(Side::Debit, fx_ar, Amount::new(eur, 10_000)),
+        LegPayload::simple(Side::Credit, fx_rev, Amount::new(eur, 10_000)),
+        LegPayload::simple(Side::Debit, h.rent, Amount::new(h.usd, 11_000)),
+        LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, 11_000)),
+    ];
+    for (leg, ent) in exact_legs.iter_mut().zip(["A", "A", "B", "B"]) {
+        leg.dimension_set = entity_dim(&h, ent);
+    }
+    let mut exact = value_fx_entry(
+        &h,
+        h.proposal(exact_legs, b"fx-exact", EntryClass::ORIGINAL),
+        &rate,
+    );
+    exact
+        .set_intercompany_pairs(&fa_model::IntercompanyPairs {
+            pairs: vec![fa_model::IntercompanyPair {
+                pair_key: "fx-exact-A-B".into(),
+                left_leg: 1,
+                right_leg: 2,
+                difference_leg: None,
+            }],
+        })
+        .unwrap();
+    let posted_exact = h.post(h.request(exact, &["post"])).unwrap();
+    assert!(verify_projections(&h.db, &h.book, None).unwrap().is_green());
+    assert_eq!(pairs(&h).len(), 1);
+
+    // 2. FX match with exact difference_leg: A bills 100.00 EUR (= 110.00 USD);
+    //    B books 112.00 USD expense, 110.00 USD cash, and 2.00 USD credit to ic_diff.
+    let mut diff_legs = vec![
+        LegPayload::simple(Side::Debit, fx_ar, Amount::new(eur, 10_000)),
+        LegPayload::simple(Side::Credit, fx_rev, Amount::new(eur, 10_000)),
+        LegPayload::simple(Side::Debit, h.rent, Amount::new(h.usd, 11_200)),
+        LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, 11_000)),
+        LegPayload::simple(Side::Credit, ic_diff, Amount::new(h.usd, 200)),
+    ];
+    for (leg, ent) in diff_legs.iter_mut().zip(["A", "A", "B", "B", "B"]) {
+        leg.dimension_set = entity_dim(&h, ent);
+    }
+    let mut with_diff = value_fx_entry(
+        &h,
+        h.proposal(diff_legs, b"fx-diff", EntryClass::ORIGINAL),
+        &rate,
+    );
+    with_diff
+        .set_intercompany_pairs(&fa_model::IntercompanyPairs {
+            pairs: vec![fa_model::IntercompanyPair {
+                pair_key: "fx-diff-A-B".into(),
+                left_leg: 1,
+                right_leg: 2,
+                difference_leg: Some(4),
+            }],
+        })
+        .unwrap();
+    let posted_diff = h.post(h.request(with_diff.clone(), &["post"])).unwrap();
+    assert_ne!(posted_diff.entry_ref(), posted_exact.entry_ref());
+    assert_eq!(pairs(&h).len(), 2);
+    assert!(verify_projections(&h.db, &h.book, None).unwrap().is_green());
+
+    // Exact retry returns AlreadyRecorded without writing.
+    let head_after = h.db.frontier().unwrap();
+    assert!(matches!(
+        h.post(h.request(with_diff, &["post"])).unwrap(),
+        Posted::AlreadyRecorded { .. }
+    ));
+    assert_eq!(h.db.frontier().unwrap(), head_after);
+
+    // Exact reversal preserves v2 declaration + base_totals and keeps key spent.
+    let (orig, _) = read_entry(&h.db, posted_diff.entry_ref().vid)
+        .unwrap()
+        .unwrap();
+    let mut rev = reverse_pair(&h, posted_diff.entry_ref(), b"fx-diff-rev");
+    rev.base_totals = orig.proposal.base_totals.clone();
+    rev.evidence = orig.proposal.evidence.clone();
+    h.post(h.request(rev, &["post"])).unwrap();
+    assert_eq!(pairs(&h).len(), 3);
+    assert!(verify_projections(&h.db, &h.book, None).unwrap().is_green());
+}
+
+#[test]
+fn fx_intercompany_pair_refuses_missing_wrong_or_unroled_difference_leg_without_write() {
+    let (mut h, eur, fx_ar, fx_rev, ic_diff, unroled, rate) = setup_fx_intercompany_harness();
+    let frontier = h.db.frontier().unwrap();
+
+    let build = |h: &Harness,
+                 key: &[u8],
+                 legs: Vec<(Side, VId, Amount, &str)>,
+                 pair: fa_model::IntercompanyPair| {
+        let raw_legs: Vec<LegPayload> = legs
+            .into_iter()
+            .map(|(side, acct, amt, ent)| {
+                let mut l = LegPayload::simple(side, acct, amt);
+                l.dimension_set = entity_dim(h, ent);
+                l
+            })
+            .collect();
+        let mut p = value_fx_entry(h, h.proposal(raw_legs, key, EntryClass::ORIGINAL), &rate);
+        p.set_intercompany_pairs(&fa_model::IntercompanyPairs { pairs: vec![pair] })
+            .unwrap();
+        p
+    };
+
+    let cases = [
+        // 0: FX difference (110 vs 112) without any difference_leg.
+        build(
+            &h,
+            b"neg-missing-diff",
+            vec![
+                (Side::Debit, fx_ar, Amount::new(eur, 10_000), "A"),
+                (Side::Credit, fx_rev, Amount::new(eur, 10_000), "A"),
+                (Side::Debit, h.rent, Amount::new(h.usd, 11_200), "B"),
+                (Side::Credit, h.cash, Amount::new(h.usd, 11_200), "B"),
+            ],
+            fa_model::IntercompanyPair {
+                pair_key: "neg-0".into(),
+                left_leg: 1,
+                right_leg: 2,
+                difference_leg: None,
+            },
+        ),
+        // 1: difference_leg targets an account WITHOUT the intercompany_difference role.
+        build(
+            &h,
+            b"neg-unroled",
+            vec![
+                (Side::Debit, fx_ar, Amount::new(eur, 10_000), "A"),
+                (Side::Credit, fx_rev, Amount::new(eur, 10_000), "A"),
+                (Side::Debit, h.rent, Amount::new(h.usd, 11_200), "B"),
+                (Side::Credit, h.cash, Amount::new(h.usd, 11_000), "B"),
+                (Side::Credit, unroled, Amount::new(h.usd, 200), "B"),
+            ],
+            fa_model::IntercompanyPair {
+                pair_key: "neg-1".into(),
+                left_leg: 1,
+                right_leg: 2,
+                difference_leg: Some(4),
+            },
+        ),
+        // 2: difference_leg off by 1 minor unit (1.99 instead of 2.00).
+        build(
+            &h,
+            b"neg-off-by-one",
+            vec![
+                (Side::Debit, fx_ar, Amount::new(eur, 10_000), "A"),
+                (Side::Credit, fx_rev, Amount::new(eur, 10_000), "A"),
+                (Side::Debit, h.rent, Amount::new(h.usd, 11_200), "B"),
+                (Side::Credit, h.cash, Amount::new(h.usd, 11_001), "B"),
+                (Side::Credit, ic_diff, Amount::new(h.usd, 199), "B"),
+            ],
+            fa_model::IntercompanyPair {
+                pair_key: "neg-2".into(),
+                left_leg: 1,
+                right_leg: 2,
+                difference_leg: Some(4),
+            },
+        ),
+        // 3: difference_leg on wrong side (Debit instead of Credit).
+        build(
+            &h,
+            b"neg-wrong-side",
+            vec![
+                (Side::Debit, fx_ar, Amount::new(eur, 10_000), "A"),
+                (Side::Credit, fx_rev, Amount::new(eur, 10_000), "A"),
+                (Side::Debit, h.rent, Amount::new(h.usd, 11_200), "B"),
+                (Side::Debit, ic_diff, Amount::new(h.usd, 200), "B"),
+                (Side::Credit, h.cash, Amount::new(h.usd, 11_400), "B"),
+            ],
+            fa_model::IntercompanyPair {
+                pair_key: "neg-3".into(),
+                left_leg: 1,
+                right_leg: 2,
+                difference_leg: Some(3),
+            },
+        ),
+        // 4: spurious difference_leg on exact-match FX pair (110 vs 110).
+        build(
+            &h,
+            b"neg-spurious-diff",
+            vec![
+                (Side::Debit, fx_ar, Amount::new(eur, 10_000), "A"),
+                (Side::Credit, fx_rev, Amount::new(eur, 10_000), "A"),
+                (Side::Debit, h.rent, Amount::new(h.usd, 11_000), "B"),
+                (Side::Credit, h.cash, Amount::new(h.usd, 10_900), "B"),
+                (Side::Credit, ic_diff, Amount::new(h.usd, 100), "B"),
+            ],
+            fa_model::IntercompanyPair {
+                pair_key: "neg-4".into(),
+                left_leg: 1,
+                right_leg: 2,
+                difference_leg: Some(4),
+            },
+        ),
+        // 5: difference_leg parked on a third legal entity C.
+        build(
+            &h,
+            b"neg-third-entity",
+            vec![
+                (Side::Debit, fx_ar, Amount::new(eur, 10_000), "A"),
+                (Side::Credit, fx_rev, Amount::new(eur, 10_000), "A"),
+                (Side::Debit, h.rent, Amount::new(h.usd, 11_200), "B"),
+                (Side::Credit, h.cash, Amount::new(h.usd, 11_200), "B"),
+                (Side::Debit, h.cash, Amount::new(h.usd, 200), "C"),
+                (Side::Credit, ic_diff, Amount::new(h.usd, 200), "C"),
+            ],
+            fa_model::IntercompanyPair {
+                pair_key: "neg-5".into(),
+                left_leg: 1,
+                right_leg: 2,
+                difference_leg: Some(5),
+            },
+        ),
+    ];
+
+    for (idx, proposal) in cases.into_iter().enumerate() {
+        let refusal = h.post(h.request(proposal, &["post"])).unwrap_err();
+        assert_eq!(
+            (refusal.code, refusal.exit),
+            ("FA-REF-209", exit::REFUSAL),
+            "case {idx}: {refusal}"
+        );
+        assert_eq!(h.db.frontier().unwrap(), frontier, "case {idx}");
+        assert!(pairs(&h).is_empty(), "case {idx}");
+    }
 }

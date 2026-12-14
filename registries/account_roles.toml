@@ -132,3 +132,10 @@ account_types = ["Equity"]
 meaning = "Declared distributions of earnings recorded on a dedicated equity account, separate from contributed capital and retained earnings: native current-rate translation uses the original declaration's historical rate and carries prior distributions in translated retained earnings. This role does not establish an intragroup dividend-income elimination."
 consumers = []
 verbs = ["consolidate"]
+
+[[role]]
+name = "intercompany_difference"
+account_types = ["Revenue", "Expense"]
+meaning = "An intercompany FX-matching difference account (gain or loss): absorbs the exact base-unit difference between FX-valued reciprocal intercompany legs at commit under a declared pair (plan §12.3, FA-INV-13)."
+consumers = []
+verbs = ["post"]

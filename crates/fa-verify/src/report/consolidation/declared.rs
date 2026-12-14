@@ -137,7 +137,9 @@ pub(super) fn fold(
             .ok_or_else(|| invalid("declared intercompany legs are absent"))?;
         let details = dimensions(index, records)?;
         let pairs = metadata::intercompany::validate_pairs(bytes, source, &details)?;
-        if source.iter().any(|leg| leg.unit != spec.base) {
+        if source.iter().any(|leg| leg.unit != spec.base)
+            || pairs.iter().any(|pair| pair.difference.is_some())
+        {
             return Err(invalid(
                 "native declared intercompany pairs require the book's base unit",
             ));

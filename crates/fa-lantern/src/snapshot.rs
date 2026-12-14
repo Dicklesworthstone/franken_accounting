@@ -674,6 +674,13 @@ impl Snapshot {
                     {
                         pair.left_leg = left;
                         pair.right_leg = right;
+                        if let Some(diff) = pair.difference_leg {
+                            if let Some(mapped) = remap(diff) {
+                                pair.difference_leg = Some(mapped);
+                            } else {
+                                valid = false;
+                            }
+                        }
                     } else {
                         valid = false;
                     }
