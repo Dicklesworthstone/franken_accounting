@@ -2954,6 +2954,48 @@ pub(super) fn run_cash_flow_solvency_min_plus_envelope() {
     let d11 = day(2026, 5, 12);
     assert_eq!(expiry_env.first_breach_date, Some(d11));
     assert_eq!(expiry_env.peak_deficit_mantissa, 200);
+    assert_eq!(expiry_env.triggering_obligation_oid, None);
+
+    // Expiry has already left cash 200 short before the next 50 is due.
+    // Only a receipt that first restores net headroom can make the new
+    // obligation the cause of the breach.
+    let next = ScheduledCashOutflow {
+        obligation_oid: ob_b,
+        due_date: d11,
+        amount_mantissa: 50,
+    };
+    let after_expiry = [outflows[0].clone(), next];
+    let receipt = [ScheduledCashInflow {
+        inflow_oid: inf_a,
+        due_date: d11,
+        amount_mantissa: 200,
+    }];
+    for (order, arrivals, peak, trigger) in [
+        (SameDayOrder::EndOfDayNet, &[][..], 250, None),
+        (
+            SameDayOrder::ConservativeOutflowsFirst,
+            &receipt[..],
+            250,
+            None,
+        ),
+        (SameDayOrder::EndOfDayNet, &receipt[..], 50, Some(ob_b)),
+    ] {
+        let path = evaluate_liquidity_envelope(
+            "solvency.cash_flow_test",
+            d0,
+            d30,
+            order,
+            300,
+            &after_expiry,
+            arrivals,
+            &credit,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(path.first_breach_date, Some(d11));
+        assert_eq!(path.peak_deficit_mantissa, peak);
+        assert_eq!(path.triggering_obligation_oid, trigger);
+    }
 
     // 3. Covenant minimum-cash floor (250) breached on Day 5 by second obligation ob_b.
     let cov = vec![CovenantFloor {
@@ -3006,4 +3048,63 @@ pub(super) fn run_cash_flow_solvency_min_plus_envelope() {
     assert_eq!(empty.peak_deficit_mantissa, 0);
     assert_eq!(empty.min_headroom_mantissa, 750);
     assert_eq!(empty.points.len(), 1);
+}
+
+#[test]
+fn cash_flow_rejects_double_counting_and_accepts_disjoint_credit_windows() {
+    let d0 = day(2026, 5, 1);
+    let d1 = day(2026, 5, 2);
+    let d2 = day(2026, 5, 3);
+    let calculate = |outflows: &[ScheduledCashOutflow],
+                     inflows: &[ScheduledCashInflow],
+                     lines: &[CreditLineFacility]| {
+        evaluate_liquidity_envelope(
+            "solvency.cash_flow_test",
+            d0,
+            d2,
+            SameDayOrder::EndOfDayNet,
+            0,
+            outflows,
+            inflows,
+            lines,
+            &[],
+        )
+    };
+    let pay = ScheduledCashOutflow {
+        obligation_oid: Oid([1; 32]),
+        due_date: d1,
+        amount_mantissa: 150,
+    };
+    let receipt = ScheduledCashInflow {
+        inflow_oid: Oid([2; 32]),
+        due_date: d1,
+        amount_mantissa: 100,
+    };
+    let line = CreditLineFacility {
+        facility_oid: Oid([3; 32]),
+        ceiling_mantissa: 100,
+        available_from: d0,
+        expires_on: d1,
+    };
+    let due = std::slice::from_ref(&pay);
+    let mut renewal = CreditLineFacility {
+        available_from: d1,
+        expires_on: d2,
+        ..line.clone()
+    };
+    for (result, field) in [
+        (calculate(&[pay.clone(), pay.clone()], &[], &[]), "outflows"),
+        (calculate(due, &[receipt.clone(), receipt], &[]), "inflows"),
+        (
+            calculate(due, &[], &[renewal.clone(), line.clone()]),
+            "credit_lines",
+        ),
+    ] {
+        assert!(matches!(result, Err(LanternError::Parameter { name, .. }) if name == field));
+    }
+    renewal.available_from = d2;
+    let path = calculate(due, &[], &[renewal, line]).unwrap();
+    assert_eq!(path.first_breach_date, Some(d1));
+    assert_eq!(path.peak_deficit_mantissa, 50);
+    assert!(path.points.iter().all(|p| p.credit_ceiling == 100));
 }

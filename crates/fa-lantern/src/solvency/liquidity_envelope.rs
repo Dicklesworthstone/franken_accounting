@@ -94,6 +94,8 @@ pub struct LiquidityEnvelope {
     pub first_breach_date: Option<DateDay>,
     pub min_headroom_mantissa: i128,
     pub peak_deficit_mantissa: i128,
+    /// The payment that crossed zero. Absent if headroom was already
+    /// negative before the first payment, e.g. after a facility expired.
     pub triggering_obligation_oid: Option<Oid>,
     pub certificate_digest: [u8; 32],
 }
@@ -220,6 +222,7 @@ pub fn evaluate_liquidity_envelope(
         });
     }
     let mut norm_outflows: Vec<ScheduledCashOutflow> = Vec::with_capacity(outflows.len());
+    let mut obligations = BTreeSet::new();
     for o in outflows {
         if o.amount_mantissa <= 0 {
             return Err(LanternError::Parameter {
@@ -229,12 +232,20 @@ pub fn evaluate_liquidity_envelope(
             });
         }
         if o.due_date <= horizon_end {
+            if !obligations.insert(o.obligation_oid) {
+                return Err(LanternError::Parameter {
+                    procedure: procedure.into(),
+                    name: "outflows".into(),
+                    message: format!("duplicate installment {:?}", o.obligation_oid),
+                });
+            }
             norm_outflows.push(o.clone());
         }
     }
     norm_outflows.sort_by_key(|o| (o.due_date.max(as_of), o.obligation_oid));
 
     let mut norm_inflows: Vec<ScheduledCashInflow> = Vec::with_capacity(inflows.len());
+    let mut receipts = BTreeSet::new();
     for i in inflows {
         if i.amount_mantissa <= 0 {
             return Err(LanternError::Parameter {
@@ -244,6 +255,13 @@ pub fn evaluate_liquidity_envelope(
             });
         }
         if i.due_date >= as_of && i.due_date <= horizon_end {
+            if !receipts.insert(i.inflow_oid) {
+                return Err(LanternError::Parameter {
+                    procedure: procedure.into(),
+                    name: "inflows".into(),
+                    message: format!("duplicate receipt {:?}", i.inflow_oid),
+                });
+            }
             norm_inflows.push(i.clone());
         }
     }
@@ -260,6 +278,20 @@ pub fn evaluate_liquidity_envelope(
         }
     }
     norm_lines.sort_by_key(|c| (c.available_from, c.expires_on, c.facility_oid));
+    // Availability is inclusive. A renewed facility can resume on the
+    // following day, but must never contribute twice on the same day.
+    let mut expires = BTreeMap::new();
+    for c in &norm_lines {
+        if let Some(last) = expires.insert(c.facility_oid, c.expires_on)
+            && last >= c.available_from
+        {
+            return Err(LanternError::Parameter {
+                procedure: procedure.into(),
+                name: "credit_lines".into(),
+                message: format!("overlapping availability for facility {:?}", c.facility_oid),
+            });
+        }
+    }
 
     let mut norm_covenants = covenants.to_vec();
     for f in &norm_covenants {
@@ -365,7 +397,7 @@ pub fn evaluate_liquidity_envelope(
                     running =
                         amount_difference(running, o.amount_mantissa, "envelope outflow step")?;
                     let h = headroom_of(running)?;
-                    if h < 0 && day_trigger.is_none() {
+                    if worst >= 0 && h < 0 {
                         day_trigger = Some(o.obligation_oid);
                     }
                     worst = worst.min(h);
@@ -382,7 +414,9 @@ pub fn evaluate_liquidity_envelope(
                     running =
                         amount_difference(running, o.amount_mantissa, "envelope net outflow")?;
                     let h = headroom_of(running)?;
-                    if h < 0 && day_trigger.is_none() {
+                    // The post-payment deficit must fit inside this payment.
+                    // Avoid forming a possibly overflowing pre-payment sum.
+                    if h < 0 && h.unsigned_abs() <= o.amount_mantissa.unsigned_abs() {
                         day_trigger = Some(o.obligation_oid);
                     }
                 }

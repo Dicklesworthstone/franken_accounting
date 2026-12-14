@@ -1996,6 +1996,12 @@ the old OID disappear. An absent OID fails verification without guessing a
 replacement. A date mismatch on a matched OID reports the daily headroom
 difference using the amount still unpaid after settlement.
 
+In a standalone liquidity envelope, each installment and receipt must have a
+unique ID within its schedule. Availability windows for a single facility
+cannot overlap, including their endpoints. A facility can resume the day
+after it expires. If expiry or a covenant puts headroom below zero before
+any payment, the report gives the breach date without blaming an obligation.
+
 For a standalone liquidity envelope, `fa-verify solvency envelope.bin`
 accepts independent `--pin-maturity OID:DAY` and `--pin-credit OID:CEILING`
 checks. Use civil days since 1970-01-01 and exact minor units. A changed

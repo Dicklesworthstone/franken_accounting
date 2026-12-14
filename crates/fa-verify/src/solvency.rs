@@ -233,7 +233,12 @@ pub fn verify_cash_flow_liquidity_envelope(
         if let Some(&pinned_due) = expectation.pinned_obligation_due_dates.get(&obligation_oid) {
             outflow.check_maturity(pinned_due, as_of, horizon_end)?;
         }
-        seen_obligations.insert(obligation_oid);
+        if !seen_obligations.insert(obligation_oid) {
+            return Err(fail(
+                "solvency_outflow",
+                format!("duplicate obligation_oid={}", hex32(&obligation_oid)),
+            ));
+        }
         outflows.push(outflow);
     }
     for (&oid, &pinned_due) in &expectation.pinned_obligation_due_dates {
@@ -250,12 +255,19 @@ pub fn verify_cash_flow_liquidity_envelope(
 
     let inflow_count = r.count(MAX_ITEMS, 52, "envelope.inflows")?;
     let mut inflows = Vec::with_capacity(inflow_count);
+    let mut seen_inflows = BTreeSet::new();
     for _ in 0..inflow_count {
         let inflow_oid = r.fixed::<32>("envelope.inflow.oid")?;
         let due_date = r.i32("envelope.inflow.due_date")?;
         let amount_mantissa = r.i128("envelope.inflow.amount")?;
         if amount_mantissa <= 0 {
             return Err(fail("solvency_inflow", "scheduled inflow must be positive"));
+        }
+        if !seen_inflows.insert(inflow_oid) {
+            return Err(fail(
+                "solvency_inflow",
+                format!("duplicate inflow_oid={}", hex32(&inflow_oid)),
+            ));
         }
         inflows.push(EnvelopeInflow {
             inflow_oid,
@@ -266,7 +278,7 @@ pub fn verify_cash_flow_liquidity_envelope(
 
     let line_count = r.count(MAX_ITEMS, 56, "envelope.credit_lines")?;
     let mut credit_lines = Vec::with_capacity(line_count);
-    let mut seen_facilities = BTreeSet::new();
+    let mut facility_expiries = BTreeMap::new();
     for _ in 0..line_count {
         let facility_oid = r.fixed::<32>("envelope.credit_line.oid")?;
         let ceiling_mantissa = r.i128("envelope.credit_line.ceiling")?;
@@ -295,7 +307,18 @@ pub fn verify_cash_flow_liquidity_envelope(
                 ),
             ));
         }
-        seen_facilities.insert(facility_oid);
+        // The wire order below requires nondecreasing start dates.
+        if let Some(previous_end) = facility_expiries.insert(facility_oid, expires_on)
+            && previous_end >= available_from
+        {
+            return Err(fail(
+                "solvency_credit_line",
+                format!(
+                    "overlapping availability for facility_oid={}",
+                    hex32(&facility_oid)
+                ),
+            ));
+        }
         credit_lines.push(EnvelopeCreditLine {
             facility_oid,
             ceiling_mantissa,
@@ -304,7 +327,7 @@ pub fn verify_cash_flow_liquidity_envelope(
         });
     }
     for (&oid, &pinned_ceiling) in &expectation.pinned_credit_ceilings {
-        if !seen_facilities.contains(&oid) {
+        if !facility_expiries.contains_key(&oid) {
             return Err(fail(
                 "solvency_credit_ceiling_tamper",
                 format!(
@@ -617,7 +640,7 @@ pub(crate) fn replay(
                 for o in day_outflows {
                     running = sub(running, o.amount_mantissa, "outflow step")?;
                     let h = headroom_of(running)?;
-                    if h < 0 && day_trigger.is_none() {
+                    if h < 0 && add(h, o.amount_mantissa, "pre-payment headroom")? >= 0 {
                         day_trigger = Some(o.obligation_oid);
                     }
                     worst = worst.min(h);
@@ -632,7 +655,7 @@ pub(crate) fn replay(
                 for o in day_outflows {
                     running = sub(running, o.amount_mantissa, "net outflow")?;
                     let h = headroom_of(running)?;
-                    if h < 0 && day_trigger.is_none() {
+                    if h < 0 && add(h, o.amount_mantissa, "pre-payment headroom")? >= 0 {
                         day_trigger = Some(o.obligation_oid);
                     }
                 }
@@ -826,6 +849,169 @@ mod tests {
         }
         w.fixed(&digest);
         (w.buf, digest)
+    }
+
+    #[test]
+    fn cash_flow_rejects_resealed_double_counting_even_with_correct_pins() {
+        let payment = EnvelopeOutflow {
+            obligation_oid: [1; 32],
+            due_date: 100,
+            amount_mantissa: 100,
+        };
+        let receipt = EnvelopeInflow {
+            inflow_oid: [2; 32],
+            due_date: 100,
+            amount_mantissa: 100,
+        };
+        let line = EnvelopeCreditLine {
+            facility_oid: [3; 32],
+            ceiling_mantissa: 100,
+            available_from: 100,
+            expires_on: 100,
+        };
+        // Each counterfeit trajectory balances exactly with the duplicated
+        // input and carries its own valid digest. Only its identity is wrong.
+        for (payments, receipts, lines, predicate) in [
+            (2, 1, 1, "solvency_outflow"),
+            (1, 2, 0, "solvency_inflow"),
+            (1, 0, 2, "solvency_credit_line"),
+        ] {
+            let mut expect = SolvencyEnvelopeExpectation::default();
+            expect
+                .pinned_obligation_due_dates
+                .insert(payment.obligation_oid, 100);
+            if lines != 0 {
+                expect.pinned_credit_ceilings.insert(line.facility_oid, 100);
+            }
+            let point = VerifiedLiquidityPoint {
+                day: 100,
+                opening_cash: 0,
+                outflows: 100 * payments as i128,
+                inflows: 100 * receipts as i128,
+                closing_cash: 100 * (receipts as i128 - payments as i128),
+                credit_ceiling: 100 * lines as i128,
+                covenant_floor: 0,
+                min_headroom: if payments == 2 { 0 } else { 100 },
+            };
+            let (bytes, digest) = build_envelope_wire(
+                100,
+                100,
+                2,
+                0,
+                &[payment; 2][..payments],
+                &[receipt; 2][..receipts],
+                &[line; 2][..lines],
+                &[],
+                None,
+                point.min_headroom,
+                0,
+                None,
+                &[point],
+            );
+            expect.expected_certificate_digest = Some(digest);
+            let err = verify_cash_flow_liquidity_envelope(&bytes, &expect).unwrap_err();
+            assert_eq!(err.predicate, predicate);
+        }
+    }
+
+    #[test]
+    fn cash_flow_rejects_resealed_payment_attribution_when_credit_expired_first() {
+        let outflows = [
+            EnvelopeOutflow {
+                obligation_oid: [1; 32],
+                due_date: 100,
+                amount_mantissa: 100,
+            },
+            EnvelopeOutflow {
+                obligation_oid: [2; 32],
+                due_date: 101,
+                amount_mantissa: 50,
+            },
+        ];
+        let line = EnvelopeCreditLine {
+            facility_oid: [3; 32],
+            ceiling_mantissa: 100,
+            available_from: 100,
+            expires_on: 100,
+        };
+        let points = [
+            VerifiedLiquidityPoint {
+                day: 100,
+                opening_cash: 0,
+                outflows: 100,
+                inflows: 0,
+                closing_cash: -100,
+                credit_ceiling: 100,
+                covenant_floor: 0,
+                min_headroom: 0,
+            },
+            VerifiedLiquidityPoint {
+                day: 101,
+                opening_cash: -100,
+                outflows: 50,
+                inflows: 0,
+                closing_cash: -150,
+                credit_ceiling: 0,
+                covenant_floor: 0,
+                min_headroom: -150,
+            },
+        ];
+        for ordering in [1, 2] {
+            let check = |trigger| {
+                let (wire, _) = build_envelope_wire(
+                    100,
+                    101,
+                    ordering,
+                    0,
+                    &outflows,
+                    &[],
+                    &[line],
+                    &[],
+                    Some(101),
+                    -150,
+                    150,
+                    trigger,
+                    &points,
+                );
+                verify_cash_flow_liquidity_envelope(&wire, &SolvencyEnvelopeExpectation::default())
+            };
+            assert_eq!(check(None).unwrap().triggering_obligation_oid, None);
+            let wrong = check(Some(outflows[1].obligation_oid)).unwrap_err();
+            assert_eq!(wrong.predicate, "solvency_envelope_recomputation");
+
+            // A renewed facility effective the next day covers the opening
+            // gap. In this case the new payment really did cause the breach.
+            let renewal = EnvelopeCreditLine {
+                available_from: 101,
+                expires_on: 101,
+                ..line
+            };
+            let mut renewed = points;
+            renewed[1].credit_ceiling = 100;
+            renewed[1].min_headroom = -50;
+            let (wire, _) = build_envelope_wire(
+                100,
+                101,
+                ordering,
+                0,
+                &outflows,
+                &[],
+                &[line, renewal],
+                &[],
+                Some(101),
+                -50,
+                50,
+                Some(outflows[1].obligation_oid),
+                &renewed,
+            );
+            let verified =
+                verify_cash_flow_liquidity_envelope(&wire, &SolvencyEnvelopeExpectation::default())
+                    .unwrap();
+            assert_eq!(
+                verified.triggering_obligation_oid,
+                Some(outflows[1].obligation_oid)
+            );
+        }
     }
 
     /// Acceptance test for `fa-r8zg.3`: pure-`std` offline min-plus liquidity
