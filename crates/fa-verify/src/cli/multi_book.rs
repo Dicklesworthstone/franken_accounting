@@ -110,6 +110,17 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
 
     let bytes = load(read, path, args.hex)?;
     let check = match verify_translated_multi_book_cocycle(&bytes, &expectation) {
+        Ok(verified) if args.has("--require-plan") && !verified.plan_checked => Check {
+            name: "multi_book",
+            scope: SCOPE_MULTI_BOOK,
+            verdict: Verdict::Fail,
+            detail: vec![
+                ("predicate", s("multi_book_plan_required")),
+                ("run_digest", h(&verified.run_digest)),
+                ("input_digest", h(&verified.source_input_digest)),
+            ],
+            reason: Some("missing translation plan. Export with fa consolidate --output <file> --include-plan".into()),
+        },
         Ok(verified) => checked(verified, &expectation),
         Err(err) => Check {
             name: "multi_book",
@@ -165,6 +176,14 @@ fn checked(v: VerifiedTranslatedMultiBook, expected: &MultiBookCocycleExpectatio
                 ("line_count", n(m.line_count as u64)),
                 ("rate_pinned_line_count", n(m.rate_pinned_line_count as u64)),
                 (
+                    "repriced_line_count",
+                    n(if v.plan_checked {
+                        m.line_count as u64
+                    } else {
+                        0
+                    }),
+                ),
+                (
                     "translation_certificate_checked",
                     Json::Bool(m.translation_certificate_checked),
                 ),
@@ -202,6 +221,7 @@ fn checked(v: VerifiedTranslatedMultiBook, expected: &MultiBookCocycleExpectatio
             ("run_digest", h(&v.run_digest)),
             ("source_input_digest", h(&v.source_input_digest)),
             ("translation_plan_digest", h(&v.translation_plan_digest)),
+            ("plan_checked", Json::Bool(v.plan_checked)),
             // A computed identifier alone says nothing about which independent
             // commitments the caller supplied for this invocation.
             (

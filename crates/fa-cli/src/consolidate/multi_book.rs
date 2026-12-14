@@ -285,6 +285,7 @@ pub(super) fn admit_request(ctx: &Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ]
         .iter()
         .all(|flag| args.flag(flag).is_none())
+        && !args.switch("--include-plan")
         && !args.switch("--certify")
         && !args.switch("--dry-run")
     {
@@ -301,6 +302,12 @@ fn options(args: &Args) -> Result<(), Fail> {
         return Err(usage(
             "multi-book consolidation requires one --input and one --period",
             HELP,
+        ));
+    }
+    if args.switch("--include-plan") && args.flag("--output").is_none() {
+        return Err(usage(
+            "--include-plan requires --output and discloses rate terms, sources and opening balances",
+            "use --output translated.bin --include-plan only for an authorized recipient",
         ));
     }
     if matches!(args.flag("--output"), Some("" | "-")) {
@@ -358,6 +365,7 @@ fn options(args: &Args) -> Result<(), Fail> {
             "--json",
             "--functional",
             "--no-color",
+            "--include-plan",
             "--certify",
             "--dry-run",
         ]
@@ -1401,19 +1409,35 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let artifact = report.translation_artifact.as_ref().ok_or_else(|| {
             Fail::Internal("native consolidation omitted the requested translated run".into())
         })?;
-        if artifact.bytes.len() > MAX_OFFLINE_BYTES {
+        // Keep the bare run and its pins identical. The additional evidence
+        // is disclosed only on an explicit host export, in the same file.
+        const PACKAGE: &[u8] = b"fa:translated-multi-book-evidence:v1";
+        let include_plan = args.switch("--include-plan");
+        let extra = if include_plan {
+            PACKAGE.len() + 8 + artifact.plan_bytes.len()
+        } else {
+            0
+        };
+        if artifact.bytes.len().saturating_add(extra) > MAX_OFFLINE_BYTES {
             return Err(usage(
                 "translated run exceeds the 64 MiB fa-verify input limit",
                 "omit --output to review the full consolidation without exporting a file",
             ));
         }
-        write_new_output_file(
-            &ctx.files,
-            path,
-            &artifact.bytes,
-            "translated run",
-            "--output",
-        )?;
+        let package;
+        let bytes = if include_plan {
+            let mut w = fa_model::Writer::new();
+            w.fixed(PACKAGE)
+                .bytes(&artifact.bytes)
+                .bytes(&artifact.plan_bytes);
+            package = w
+                .finish()
+                .map_err(|error| Fail::Internal(error.to_string()))?;
+            &package
+        } else {
+            &artifact.bytes
+        };
+        write_new_output_file(&ctx.files, path, bytes, "translated run", "--output")?;
     }
     if let Some(request) = certification {
         let Some((digest, true)) = status.as_ref() else {

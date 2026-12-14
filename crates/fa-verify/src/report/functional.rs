@@ -30,7 +30,9 @@ use crate::codec::{Reader, Writer};
 use crate::envelope::{LeafEnvelope, Leg};
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) use arithmetic::convert_magnitude;
 pub(super) use valuation::{MAX_RATE_BYTES, MAX_RATES};
+pub(crate) use valuation::{RateTerms, law_oid, rate_terms};
 pub(super) const MAX_BOOK_BYTES: usize = 1024 * 1024;
 pub(super) const OUTPUT_FORMAT: &[u8] = b"fa:functional-trial-balance:v1";
 pub(super) const DIMENSION_OUTPUT_FORMAT: &[u8] = b"fa:functional-dimension-trial-balance:v1";

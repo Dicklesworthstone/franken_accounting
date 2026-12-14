@@ -203,11 +203,14 @@ commands:
                                                 require the whole chart at your effective cutoff
                                                 and signed checkpoint (D is days since 1970-01-01)
   multi-book   <run> [--expect-run-digest H | --expect H]
-               [--expect-input-digest H] [--expect-plan-digest H]
+               [--expect-input-digest H] [--expect-plan-digest H] [--require-plan]
                [--allow-rate ENTITY:PURPOSE:COMMIT ...] [--ownership ENTITY:BPS[,BPS...] ...]
                                                 check a translated run from fa consolidate --input
                                                 with --output. Checks CTA, pairs, eliminations, group
                                                 equity, statement formulas and optional rate pins.
+                                                With --include-plan at export, also reprice all lines
+                                                and check opening balances and CTA spreads. Use
+                                                --require-plan to refuse a bare run.
                                                 Ownership shares are caller inputs. The file omits
                                                 source journals and proof of the historical stakes.
   solvency     <envelope> [--expect H] [--pin-maturity OID:DAY ...]
@@ -373,11 +376,12 @@ pub const VALUE_FLAGS: [&str; 46] = [
     "--pin-maturity",
     "--pin-credit",
 ];
-const SWITCHES: [&str; 4] = [
+const SWITCHES: [&str; 5] = [
     "--json",
     "--hex",
     "--unsigned-checkpoint",
     "--require-entry-ids",
+    "--require-plan",
 ];
 
 /// The flags each command admits beyond `--json` and `--hex`. Anything else
@@ -477,6 +481,7 @@ fn admitted(command: &str) -> &'static [&'static str] {
             "--scenario-request",
         ],
         "multi-book" => &[
+            "--require-plan",
             "--expect",
             "--expect-run-digest",
             "--expect-input-digest",

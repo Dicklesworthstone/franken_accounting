@@ -154,6 +154,7 @@ mod equity_diff;
 mod explain;
 mod external_feed;
 mod functional;
+pub(crate) use functional::{RateTerms, convert_magnitude, law_oid, rate_terms};
 mod general_ledger;
 mod indirect_cash_flow;
 mod lots;

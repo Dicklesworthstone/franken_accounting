@@ -50,7 +50,7 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
             "fa consolidate --period <code> --input members.json --as-known-at <seq> --expect-run <run_digest> --expect-input <input_digest>",
         ));
     }
-    if args.flag("--output").is_some() {
+    if args.flag("--output").is_some() || args.switch("--include-plan") {
         return Err(usage(
             "--output requires --input with a foreign-functional member",
             "fa consolidate --period FY2026-P03 --input members.json --output translated.bin --book <group-dir>",

@@ -524,6 +524,66 @@ impl Fixture {
         assert_eq!(exit, 0, "{output}");
         data(&output)
     }
+
+    fn reprice(&self, manifest: &str, current: &Snapshot, original: &Json) -> Vec<u8> {
+        let file = format!("{manifest}.evidence");
+        let exported = self.ok(
+            &self.group,
+            &[
+                "consolidate",
+                "--period",
+                current.period,
+                "--as-known-at",
+                &current.group_at.to_string(),
+                "--input",
+                manifest,
+                "--output",
+                &file,
+                "--include-plan",
+                "--expect-run",
+                text(original, "run_digest"),
+                "--expect-input",
+                text(original, "input_digest"),
+            ],
+        );
+        assert_eq!(text(&exported, "run_digest"), text(original, "run_digest"));
+        let bytes = std::fs::read(self.dir.join(&file)).unwrap();
+        let args = [
+            "multi-book",
+            &file,
+            "--require-plan",
+            "--json",
+            "--expect-run-digest",
+            text(&exported, "translation_run_digest"),
+            "--expect-input-digest",
+            text(&exported, "translation_source_input_digest"),
+            "--expect-plan-digest",
+            text(&exported, "translation_plan_digest"),
+        ]
+        .map(str::to_owned);
+        let result = fa_verify::cli::run(&args, &|path| {
+            assert_eq!(path, file);
+            Ok(bytes.clone())
+        });
+        assert_eq!(result.exit, 0, "{}", result.stdout);
+        for field in [
+            r#""plan_checked":true"#,
+            r#""translation_certificate_checked":true"#,
+            r#""translation_plan_digest_pinned":true"#,
+            r#""journal_replayed":false"#,
+        ] {
+            assert!(result.stdout.contains(field), "{}", result.stdout);
+        }
+        let count = rows(translation(original), "lines").len();
+        assert!(
+            result
+                .stdout
+                .contains(&format!(r#""repriced_line_count":{count}"#)),
+            "{}",
+            result.stdout
+        );
+        bytes
+    }
 }
 
 #[test]
@@ -675,6 +735,15 @@ fn issued_reader_replays_translated_history_only_for_authorized_member_ids() {
     assert_eq!(code, 7, "{out:?}");
     let (code, out) = request(&reader, &input, &["--eliminations", "retain"]);
     assert_eq!(code, 7, "{out:?}");
+    let (code, out) = request(&reader, &input, &["--include-plan"]);
+    assert_eq!(code, 7, "{out:?}");
+    let (code, out) = request(
+        &reader,
+        &input,
+        &["--include-plan", "--output", "unauthorized.bin"],
+    );
+    assert_eq!(code, 7, "{out:?}");
+    assert!(!f.dir.join("unauthorized.bin").exists());
     assert_eq!(
         heads(),
         before,
@@ -956,6 +1025,7 @@ fn native_pins_check_the_replayed_sources_before_export_or_retention() {
         assert_eq!(text(detail, "input_digest"), source);
     }
     for invalid in [
+        vec!["--include-plan"],
         vec!["--expect-run", "xyz"],
         vec!["--expect-input", source],
         vec!["--expect-run", run, "--expect-run", run],
@@ -965,6 +1035,22 @@ fn native_pins_check_the_replayed_sources_before_export_or_retention() {
     }
     assert!(!f.dir.join("refused.bin").exists());
     assert!(!f.dir.join("refused.review").exists());
+    let bytes = f.reprice("pins.json", &f.march, &report);
+    let (code, out) = check(&["--output", "bare.bin"]);
+    assert_eq!(code, 0, "{out}");
+    let bare = std::fs::read(f.dir.join("bare.bin")).unwrap();
+    let bare_run =
+        fa_verify::multi_book::verify_translated_multi_book_cocycle(&bare, &Default::default())
+            .unwrap();
+    let full_run =
+        fa_verify::multi_book::verify_translated_multi_book_cocycle(&bytes, &Default::default())
+            .unwrap();
+    assert!(!bare_run.plan_checked && full_run.plan_checked);
+    assert_eq!(bare_run.run_digest, full_run.run_digest);
+    assert_eq!(bare_run.members, full_run.members);
+    let (code, _) = check(&["--output", "bare.bin", "--include-plan"]);
+    assert_ne!(code, 0);
+    assert_eq!(std::fs::read(f.dir.join("bare.bin")).unwrap(), bare);
     assert_eq!(f.heads(), before);
 }
 
@@ -1413,6 +1499,7 @@ fn native_current_rate_cli_attributes_a_prior_capital_reversal_to_its_movement_p
         std::slice::from_ref(&march),
     );
     assert_group(&second, "14480.00 USD", "2016.00 USD", "374.40 USD");
+    f.reprice("april-return-capital.json", &april, &second);
     assert_cta(
         translation(&second),
         [
@@ -1494,6 +1581,7 @@ fn native_current_rate_cli_carries_historical_dividends_without_retranslating_th
     assert_eq!(exit, 0, "{output}");
     let second = data(&output);
     assert_group(&second, "13680.00 USD", "1856.00 USD", "374.40 USD");
+    f.reprice("april-after-dividend.json", &april, &second);
     let member = translation(&second);
     assert_eq!(text(member, "translated_net_income"), "468.00 USD");
     assert_eq!(text(member, "prior_retained_earnings"), "700.00 USD");
@@ -1577,6 +1665,7 @@ fn native_current_rate_cli_reverses_a_prior_dividend_at_its_original_rate() {
     assert_eq!(exit, 0, "{output}");
     let report = data(&output);
     assert_group(&report, "14480.00 USD", "2016.00 USD", "374.40 USD");
+    f.reprice("april-dividend-reversal.json", &april, &report);
     let member = translation(&report);
     assert_eq!(text(member, "prior_retained_earnings"), "700.00 USD");
     assert_eq!(text(member, "ending_retained_earnings"), "1908.00 USD");
@@ -1720,6 +1809,7 @@ fn native_current_rate_cli_carries_prior_intercompany_income_through_history() {
     );
     assert_eq!(text(&exported, "run_digest"), text(&report, "run_digest"));
     let bytes = std::fs::read(f.dir.join("april-paired.bin")).unwrap();
+    f.reprice("april-paired.json", &april, &report);
     let checked =
         fa_verify::multi_book::verify_translated_multi_book_cocycle(&bytes, &Default::default())
             .expect("offline replay of the actual translated carry");

@@ -2,7 +2,7 @@
 //!
 //! A native mantissa has at most 127 bits, a rate term at most 128 and a
 //! decimal scale factor at most 127. Eight limbs cover every supported
-//! intermediate; output narrowing happens only after HalfEven.
+//! intermediate. Narrow only after the registered rounding law.
 
 use super::super::{ReportError, failed};
 use core::cmp::Ordering;
@@ -113,6 +113,19 @@ pub(super) fn convert(
     numerator: u128,
     denominator: u128,
 ) -> Result<i128, ReportError> {
+    convert_magnitude(amount, quote_scale, base_scale, numerator, denominator, 3)
+}
+
+/// Translation rounds a positive line magnitude before applying its side.
+/// Functional posting verification above always requires HalfEven.
+pub(crate) fn convert_magnitude(
+    amount: i128,
+    quote_scale: u8,
+    base_scale: u8,
+    numerator: u128,
+    denominator: u128,
+    rounding: u16,
+) -> Result<i128, ReportError> {
     let invalid = || {
         failed(
             "functional_arithmetic",
@@ -137,7 +150,18 @@ pub(super) fn convert(
     }
     let (mut quotient, remainder) = top.div_rem(bottom).ok_or_else(invalid)?;
     let comparison = remainder.compare(bottom.sub(remainder));
-    if comparison == Ordering::Greater || comparison == Ordering::Equal && quotient.0[0] & 1 != 0 {
+    let increment = match rounding {
+        1 | 4 => comparison != Ordering::Less,
+        2 | 5 => comparison == Ordering::Greater,
+        3 => {
+            comparison == Ordering::Greater
+                || comparison == Ordering::Equal && quotient.0[0] & 1 != 0
+        }
+        6 | 9 => remainder != Wide::ZERO,
+        7 | 8 => false,
+        _ => return Err(invalid()),
+    };
+    if increment {
         quotient = quotient.add(Wide::from_u128(1)).ok_or_else(invalid)?;
     }
     quotient.as_i128().ok_or_else(invalid)
@@ -225,6 +249,30 @@ fn allocate_remainders(total: i128, weights: &[i128]) -> Result<Vec<i128>, Repor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translation_rounds_positive_magnitudes_before_sign_for_all_nine_laws() {
+        // 2.25, 2.50, 2.75, 3.50 and an exact 4.00.
+        for (law, expected) in [
+            (1, [2, 3, 3, 4, 4]),
+            (2, [2, 2, 3, 3, 4]),
+            (3, [2, 2, 3, 4, 4]),
+            (4, [2, 3, 3, 4, 4]),
+            (5, [2, 2, 3, 3, 4]),
+            (6, [3, 3, 3, 4, 4]),
+            (7, [2, 2, 2, 3, 4]),
+            (8, [2, 2, 2, 3, 4]),
+            (9, [3, 3, 3, 4, 4]),
+        ] {
+            assert_eq!(
+                [9, 10, 11, 14, 16]
+                    .map(|amount| convert_magnitude(amount, 3, 2, 5, 2, law).unwrap()),
+                expected
+            );
+        }
+        assert!(convert_magnitude(1, 0, 0, 1, 1, 10).is_err());
+        assert!(convert_magnitude(i128::MAX, 0, 0, u128::MAX, u128::MAX - 1, 6).is_err());
+    }
 
     #[test]
     fn half_even_and_decimal_scales_are_exact() {

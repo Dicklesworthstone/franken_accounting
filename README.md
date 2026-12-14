@@ -3569,12 +3569,23 @@ fa-verify multi-book translated.bin \
   --expect-plan-digest "$translation_plan_digest"
 ```
 
-These pins identify the translated computation. The native `run_digest`
-also binds the source evidence and cannot be substituted for
-`translation_run_digest`. The offline check covers translation arithmetic,
-group statement formulas and the equity reconciliation. It cannot replay
-the original journals or authenticate the historical ownership graph.
-Any ownership percentages supplied to the verifier are caller assertions.
+For a reviewer authorized to see **rate terms and sources, currency scales,
+opening balances, intercompany carry and equity layers**, add `--include-plan`
+to that same export. This packages the exact plan with the run in one file.
+Add `--require-plan` to the verifier command above to reject a stripped file.
+The same three digest pins work with either export. The native `run_digest`
+also binds source evidence and cannot replace `translation_run_digest`.
+
+Both formats check line totals, the CTA roll-forward, group statement
+formulas and equity reconciliation. With the plan, the verifier also
+recalculates each translated amount with the selected Rate and rounding
+law, checks opening earnings and CTA against the plan, and recomputes the
+income, equity and dividend spreads. Even an inactive period supplies its
+closing and average rates. Look for `plan_checked` and each member's
+`repriced_line_count` in `--json` output. Without an independent pin, a
+consistent replacement of the run and plan could pass. Neither format
+replays the source journals or authenticates the historical ownership graph.
+Ownership percentages supplied to the verifier are caller assertions.
 
 Group-book Adjusting and Reclassification entries contribute in the reporting
 currency after translation and before NCI. Every such entry and reversal needs

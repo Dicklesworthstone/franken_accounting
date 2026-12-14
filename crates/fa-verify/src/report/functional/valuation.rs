@@ -101,7 +101,7 @@ pub(super) fn referenced_rates(
     }
     Ok(required)
 }
-pub(super) fn law_oid(id: u16) -> [u8; 32] {
+pub(crate) fn law_oid(id: u16) -> [u8; 32] {
     framed_hash(b"fa:fx-law:v1", &[&id.to_le_bytes(), &1u16.to_le_bytes()])
 }
 #[derive(Clone, Debug)]
@@ -164,6 +164,45 @@ fn rate(
             "Rate bytes differ from their content address",
         ));
     }
+    let terms = rate_terms(content)?;
+    if terms.base != base
+        || !registry
+            .units
+            .get(&terms.quote)
+            .is_some_and(|unit| unit.currency)
+        || terms.rounding != 3
+    {
+        return Err(failed(
+            "functional_rates",
+            "Rate must use distinct registered currencies, reduced positive terms and supported HalfEven purpose",
+        ));
+    }
+    Ok(Rate {
+        commitment,
+        received_by,
+        base,
+        quote: terms.quote,
+        numerator: terms.numerator,
+        denominator: terms.denominator,
+        date: terms.date,
+        purpose: terms.purpose,
+        canonical_mime,
+    })
+}
+
+/// Canonical rate payload shared by the two independent report readers.
+/// Each reader enforces its own currency, purpose and law requirements.
+pub(crate) struct RateTerms {
+    pub(crate) base: u32,
+    pub(crate) quote: u32,
+    pub(crate) numerator: u128,
+    pub(crate) denominator: u128,
+    pub(crate) rounding: u16,
+    pub(crate) date: i32,
+    pub(crate) purpose: u8,
+}
+
+pub(crate) fn rate_terms(content: &[u8]) -> Result<RateTerms, ReportError> {
     let mut r = Reader::new(content);
     if r.fixed::<11>("rate.magic")? != *b"FA-FX-RATE\0" || r.u16("rate.version")? != 1 {
         return Err(failed(
@@ -181,31 +220,27 @@ fn rate(
     let purpose = r.u8("rate.purpose")?;
     let source = text(&mut r, 128, "rate.source")?;
     r.finish("Rate terms")?;
-    if rate_base != base
-        || quote == base
-        || !registry.units.get(&quote).is_some_and(|unit| unit.currency)
+    if rate_base == quote
         || numerator == 0
         || denominator == 0
         || gcd(numerator, denominator) != 1
-        || rounding != 3
+        || !(1..=9).contains(&rounding)
         || !matches!(purpose, 1..=4)
         || source.trim().is_empty()
     {
         return Err(failed(
             "functional_rates",
-            "Rate must use distinct registered currencies, reduced positive terms and supported HalfEven purpose",
+            "Rate needs distinct currencies, reduced positive terms, a registered law, purpose and source",
         ));
     }
-    Ok(Rate {
-        commitment,
-        received_by,
-        base,
+    Ok(RateTerms {
+        base: rate_base,
         quote,
         numerator,
         denominator,
+        rounding,
         date,
         purpose,
-        canonical_mime,
     })
 }
 

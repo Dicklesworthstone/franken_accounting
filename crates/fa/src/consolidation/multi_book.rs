@@ -447,6 +447,8 @@ pub fn audit_translated_cocycle(
 pub struct TranslatedConsolidation {
     pub run: TranslatedMultiBookRun,
     pub audit: CocycleAuditReport,
+    // Keep the exact digest preimage for authorized native exports.
+    pub(super) plan_bytes: Vec<u8>,
     pub(super) reporting_members: Vec<BookMemberInput>,
 }
 
@@ -533,7 +535,8 @@ pub fn consolidate_multi_book_translated(
         None => input.digest()?,
     };
     let source_input_digest = closing::bind_source(source_input_digest, closings)?;
-    let translation_plan_digest = plan_digest(input, plans, units)?;
+    let plan_bytes = encode_plan(input, plans, units)?;
+    let translation_plan_digest = Oid(domain_digest(TRANSLATION_PLAN_FORMAT, &[&plan_bytes]));
     let mut prepared = input.clone();
     // Normalize traversal before spending the caller's shared arithmetic
     // budget: an equivalent request must fail or finish at the same boundary.
@@ -635,6 +638,7 @@ pub fn consolidate_multi_book_translated(
     Ok(TranslatedConsolidation {
         audit: audit_translated_cocycle(&run)?,
         run,
+        plan_bytes,
         reporting_members: prepared.members,
     })
 }
@@ -1250,11 +1254,11 @@ fn intercompany_openings(
     Ok(result)
 }
 
-fn plan_digest(
+fn encode_plan(
     input: &MultiBookConsolidationInput,
     plans: &[CurrentRateMemberTranslation],
     units: &UnitRegistry,
-) -> Result<Oid, ConcordatError> {
+) -> Result<Vec<u8>, ConcordatError> {
     let mut w = Writer::new();
     w.fixed(TRANSLATION_PLAN_FORMAT)
         .fixed(&FxLawId::TranslationCurrentRate.oid().0);
@@ -1380,8 +1384,7 @@ fn plan_digest(
             });
         });
     }
-    let bytes = w.finish().map_err(|error| invalid(error.to_string()))?;
-    Ok(Oid(domain_digest(TRANSLATION_PLAN_FORMAT, &[&bytes])))
+    w.finish().map_err(|error| invalid(error.to_string()))
 }
 
 pub(super) fn write_intercompany_carry(writer: &mut Writer, rows: &[IntercompanyTranslationCarry]) {

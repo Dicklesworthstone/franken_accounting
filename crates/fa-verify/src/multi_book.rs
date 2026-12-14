@@ -9,6 +9,8 @@ use crate::blake3::hash_parts;
 use crate::codec::{DecodeError, Reader};
 use crate::report::GroupCoordinate;
 
+mod plan;
+
 pub const TRANSLATED_MULTI_BOOK_FORMAT: &[u8] = b"fa:translated-multi-book-consolidation:v1";
 pub const INTERCOMPANY_CARRY_FORMAT: &[u8] = b"fa:intercompany-translation-carry:v1";
 
@@ -154,6 +156,9 @@ pub struct VerifiedIntercompanyCarry {
 /// Complete offline verification report for a translated multi-book run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedTranslatedMultiBook {
+    /// Every line was repriced from the disclosed plan. Its authenticity
+    /// still depends on an independent run or plan commitment.
+    pub plan_checked: bool,
     pub run_digest: [u8; 32],
     pub source_input_digest: [u8; 32],
     pub translation_plan_digest: [u8; 32],
@@ -224,6 +229,7 @@ fn domain_digest_one(domain: &[u8], payload: &[u8]) -> [u8; 32] {
 }
 
 struct CheckedGroup {
+    from: i32,
     entities: BTreeSet<[u8; 16]>,
     equity: i128,
     nci: i128,
@@ -587,22 +593,32 @@ fn check_group(
         )?;
     }
     Ok(CheckedGroup {
+        from: coordinate.from,
         entities,
         equity,
         nci,
     })
 }
 
-/// Independently decode and verify canonical `TranslatedMultiBookRun` wire bytes
-/// offline with pure `std` + BLAKE3 (`fa-r8zg.2`).
+/// Check a bare run or a run packaged with its canonical translation plan.
+/// Pins always refer to the inner run, never the transport wrapper.
 pub fn verify_translated_multi_book_cocycle(
     bytes: &[u8],
     expectation: &MultiBookCocycleExpectation,
 ) -> Result<VerifiedTranslatedMultiBook, MultiBookVerifyError> {
+    let (bytes, plan_bytes) = plan::unpack(bytes)?;
     let run_digest = domain_digest_one(TRANSLATED_MULTI_BOOK_FORMAT, bytes);
     let mut member = None;
     let mut rate = None;
-    verify_run(bytes, expectation, run_digest, &mut member, &mut rate).map_err(|mut err| {
+    verify_run(
+        bytes,
+        plan_bytes,
+        expectation,
+        run_digest,
+        &mut member,
+        &mut rate,
+    )
+    .map_err(|mut err| {
         let at = &mut err.coordinates;
         at.run_digest = Some(run_digest);
         at.input_digest = bytes
@@ -610,13 +626,14 @@ pub fn verify_translated_multi_book_cocycle(
             .and_then(|header| header.first_chunk::<32>())
             .copied();
         at.member_id = at.member_id.or(member);
-        at.rate_oid = rate;
+        at.rate_oid = at.rate_oid.or(rate);
         err
     })
 }
 
 fn verify_run(
     bytes: &[u8],
+    plan_bytes: Option<&[u8]>,
     expectation: &MultiBookCocycleExpectation,
     run_digest: [u8; 32],
     member: &mut Option<[u8; 16]>,
@@ -679,6 +696,9 @@ fn verify_run(
     if member_count == 0 {
         return Err(fail("multi_book_members", "missing translated members"));
     }
+    let mut plan = plan_bytes
+        .map(|bytes| plan::Plan::decode(bytes, translation_plan_digest, member_count))
+        .transpose()?;
     let mut members = Vec::with_capacity(member_count);
     let mut seen_members = BTreeSet::new();
     let mut coordinate = None;
@@ -738,9 +758,34 @@ fn verify_run(
         let mut functional_credits = 0;
         let mut rate_pinned_line_count = 0;
         let mut rates = BTreeMap::new();
+        let mut pricing = plan
+            .as_mut()
+            .map(|plan| {
+                plan.members
+                    .get_mut(&entity_id)
+                    .ok_or_else(|| fail("multi_book_plan", "missing translated member in plan"))
+            })
+            .transpose()?;
+        if let Some(pricing) = &pricing {
+            // Even a quiet period has both Rate documents in the plan.
+            for (purpose, commit) in pricing.rates(functional_unit, reporting_unit, period_end)? {
+                if expectation
+                    .allowed_rate_commits
+                    .get(&(entity_id, purpose))
+                    .is_some_and(|allowed| !allowed.contains(&commit))
+                {
+                    *rate = Some(commit);
+                    return Err(fail(
+                        "multi_book_rate_oid",
+                        "plan Rate differs from supplied allowlist",
+                    ));
+                }
+                rates.insert((purpose, None), commit);
+            }
+        }
 
         for _ in 0..line_count {
-            let _account = r.u128("translated.line.account")?;
+            let account = r.u128("translated.line.account")?;
             let kind_tag = r.u8("translated.line.kind")?;
             let date = r
                 .present("translated.line.has_date")?
@@ -816,6 +861,17 @@ fn verify_run(
                     ));
                 }
                 rate_pinned_line_count += 1;
+            }
+            if let Some(pricing) = &mut pricing {
+                pricing.check_line(plan::Line {
+                    account,
+                    kind: kind_tag,
+                    date,
+                    credit: side == 1,
+                    functional: func_mantissa,
+                    reporting: rep_mantissa,
+                    commit: rate_commit,
+                })?;
             }
 
             // The only omitted functional trial-balance line is the opening
@@ -993,6 +1049,18 @@ fn verify_run(
         let translation_certificate_checked =
             if let (Some(close), Some(average)) = (rate_for(2), rate_for(3)) {
                 let opening = sub(functional_debits, functional_credits, "functional opening")?;
+                if let Some(pricing) = pricing {
+                    pricing.check_carry(
+                        [
+                            opening,
+                            prior_retained_earnings_reporting,
+                            prior_cumulative_cta_credit,
+                        ],
+                        expected_ni,
+                        period_net_income_spread,
+                        equity_and_dividend_spread,
+                    )?;
+                }
                 let carry = &bytes[carry_start..bytes.len() - r.remaining()];
                 let computed = hash_parts(
                     TRANSLATION_CERTIFICATE_DOMAIN,
@@ -1111,6 +1179,9 @@ fn verify_run(
     }
     r.finish("translated multi-book run")?;
     let group = check_group(group_bytes, period, through, unit, &intercompany_carries)?;
+    if let Some(plan) = &plan {
+        plan.finish(&members, group.from, through)?;
+    }
     if let Some(id) = seen_members
         .iter()
         .chain(ownership_nci_bps.keys())
@@ -1122,6 +1193,7 @@ fn verify_run(
     }
 
     Ok(VerifiedTranslatedMultiBook {
+        plan_checked: plan.is_some(),
         run_digest,
         source_input_digest,
         translation_plan_digest,
@@ -1362,7 +1434,12 @@ mod tests {
         };
         let no_pins = verify(&[]);
         assert_eq!(no_pins.exit, 0, "{}", no_pins.stdout);
+        let stripped = verify(&["--require-plan"]);
+        assert_eq!(stripped.exit, 8, "{}", stripped.stdout);
+        assert!(stripped.stdout.contains("multi_book_plan_required"));
         for field in [
+            r#""plan_checked":false"#,
+            r#""repriced_line_count":0"#,
             r#""run_digest_pinned":false"#,
             r#""source_input_digest_pinned":false"#,
             r#""translation_plan_digest_pinned":false"#,
@@ -1582,6 +1659,210 @@ mod tests {
         let err = verify_translated_multi_book_cocycle(&bad_purpose_bytes, &expect_open_digest)
             .expect_err("a valid Settlement tag cannot bypass historical rate checks");
         assert_eq!(err.predicate, "multi_book_decode");
+    }
+
+    // Build the five-line example with real canonical rate payloads. Seal
+    // the certificate *after* changing any amounts: a bare structural check
+    // must still pass the negative controls below.
+    fn priced_example(shift: i128, quiet: bool) -> (Vec<u8>, Vec<u8>) {
+        let rate = |num, den, date, purpose| {
+            let mut w = Writer::default();
+            w.fixed(b"FA-FX-RATE\0")
+                .u16(1)
+                .u32(1)
+                .u32(2)
+                .u128(num)
+                .u128(den)
+                .u16(3)
+                .i32(date)
+                .u64(1)
+                .u8(purpose)
+                .bytes(b"test");
+            w.buf
+        };
+        let close = rate(3, 4, 20_484, 2);
+        let avg = rate(18, 25, 20_484, 3);
+        let spot = rate(7, 10, 20_454, 1);
+        let commit = |bytes: &[u8]| crate::document::doc_commit(11, bytes);
+        let mut p = Writer::default();
+        let domain = b"fa:multi-book-translation-plan:v1";
+        p.fixed(domain).fixed(&crate::report::law_oid(5)).count(2);
+        for (id, code, iso) in [(1, b"USD", 840), (2, b"CAD", 124)] {
+            p.u32(id).bytes(code).u8(2).u16(0).u16(iso).u16(3);
+        }
+        let opening = if quiet { 2000i128 } else { 0 };
+        p.count(1)
+            .fixed(&[2; 16])
+            .u128(5)
+            .u128(6)
+            .u8(0)
+            .fixed(&[8; 32])
+            .i128(opening)
+            .i128(if quiet { 1440 } else { 0 })
+            .i128(0)
+            .count(1)
+            .u128(4)
+            .i32(20_454)
+            .i128(-10_000)
+            .u8(0)
+            .bytes(&close)
+            .bytes(&avg)
+            .count(1)
+            .bytes(&spot);
+        let mut run = build_translated_wire(
+            [17; 32],
+            domain_digest_one(domain, &p.buf),
+            [2; 16],
+            3600 + shift,
+            2160 + shift,
+            commit(&spot),
+            560,
+            0,
+        );
+        let header = TRANSLATED_MULTI_BOOK_FORMAT.len() + 64 + 4 + 16 + 16;
+        let cert = header + 4 + 10 + 12;
+        let lines = cert + 32;
+        let first = lines + 4;
+        for start in [first, first + 92] {
+            run[start + 59..start + 91].copy_from_slice(&commit(&close));
+        }
+        let flow = first + 3 * 92 + 4;
+        let totals = if quiet {
+            let mut q = Writer::default();
+            q.fixed(&run[..lines]).count(3).fixed(&run[first..flow]);
+            for v in [
+                10500, 1500, 7000, 0, 0, 0, 0, 1440, 1440, 0, 60, 0, 500, 560, 560,
+            ] {
+                q.i128(v);
+            }
+            q.bytes(&group_fixture([2; 16]));
+            run = q.buf;
+            flow
+        } else {
+            for start in [flow, flow + 92] {
+                run[start + 59..start + 91].copy_from_slice(&commit(&avg));
+            }
+            flow + 184
+        };
+        let seal = hash_parts(
+            TRANSLATION_CERTIFICATE_DOMAIN,
+            &[
+                &run[header..cert],
+                &commit(&close),
+                &commit(&avg),
+                &opening.to_le_bytes(),
+                &run[totals + 7 * 16..totals + 15 * 16],
+                &run[lines..totals],
+            ],
+        );
+        run[cert..lines].copy_from_slice(&seal);
+        (run, p.buf)
+    }
+
+    fn package(run: &[u8], plan: &[u8]) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.fixed(b"fa:translated-multi-book-evidence:v1")
+            .bytes(run)
+            .bytes(plan);
+        w.buf
+    }
+
+    #[test]
+    fn repricing_detects_resealed_offsetting_errors_and_binds_unused_rates() {
+        let verify =
+            |bytes: &[u8]| verify_translated_multi_book_cocycle(bytes, &Default::default());
+        let (run, plan) = priced_example(0, false);
+        let checked = verify(&package(&run, &plan)).unwrap();
+        assert!(checked.plan_checked && checked.members[0].translation_certificate_checked);
+        assert_eq!(checked.run_digest, verify(&run).unwrap().run_digest);
+        let (altered, same_plan) = priced_example(1, false);
+        assert_eq!(same_plan, plan);
+        assert_eq!(verify(&altered).unwrap().members, checked.members);
+        let bad = package(&altered, &plan);
+        let err = verify(&bad).unwrap_err();
+        assert_eq!(err.predicate, "multi_book_repricing");
+        assert_eq!(err.coordinates.member_id, Some([2; 16]));
+        assert!(err.coordinates.rate_oid.is_some());
+        let failure = crate::cli::run(
+            &["multi-book".into(), "bad".into(), "--json".into()],
+            &|_| Ok(bad.clone()),
+        );
+        assert_eq!(failure.exit, 8);
+        assert!(failure.stdout.contains("multi_book_repricing"));
+
+        let (quiet, quiet_plan) = priced_example(0, true);
+        assert!(!verify(&quiet).unwrap().members[0].translation_certificate_checked);
+        let full = package(&quiet, &quiet_plan);
+        assert!(verify(&full).unwrap().members[0].translation_certificate_checked);
+        let mut wrong = MultiBookCocycleExpectation::default();
+        wrong
+            .allowed_rate_commits
+            .insert(([2; 16], 3), BTreeSet::from([[7; 32]]));
+        assert_eq!(
+            verify_translated_multi_book_cocycle(&full, &wrong)
+                .unwrap_err()
+                .predicate,
+            "multi_book_rate_oid"
+        );
+        assert_eq!(
+            verify(&package(&run, &quiet_plan)).unwrap_err().predicate,
+            "multi_book_plan_digest"
+        );
+        assert!(verify(&full[..full.len() - 1]).is_err());
+        let mut trailing = full;
+        trailing.push(0);
+        assert!(verify(&trailing).is_err());
+    }
+
+    #[test]
+    fn changed_plan_preimages_must_agree_with_the_statement_even_after_resealing() {
+        let (run, plan) = priced_example(0, false);
+        let reject = |altered: Vec<u8>, predicate| {
+            let mut resealed = run.clone();
+            let at = TRANSLATED_MULTI_BOOK_FORMAT.len() + 32;
+            let digest = domain_digest_one(b"fa:multi-book-translation-plan:v1", &altered);
+            resealed[at..at + 32].copy_from_slice(&digest);
+            let error = verify_translated_multi_book_cocycle(
+                &package(&resealed, &altered),
+                &Default::default(),
+            )
+            .unwrap_err();
+            assert_eq!(error.predicate, predicate, "{error}");
+            assert_eq!(error.coordinates.member_id, Some([2; 16]));
+            error
+        };
+        let find = |needle: &[u8]| {
+            plan.windows(needle.len())
+                .position(|b| b == needle)
+                .unwrap()
+        };
+        let mut bad = plan.clone();
+        bad[find(&[8; 32]) + 32] = 1;
+        reject(bad, "multi_book_plan");
+        let mut bad = plan.clone();
+        bad[find(b"CAD") + 3] = 3;
+        reject(bad, "multi_book_repricing");
+        let close = find(b"FA-FX-RATE\0");
+        for offset in [
+            13, // base currency
+            21, // zero numerator
+            55, // wrong closing day
+            67, // incorrect purpose
+        ] {
+            let mut bad = plan.clone();
+            bad[close + offset] ^= if offset == 21 { 3 } else { 1 };
+            let expected = if offset == 21 {
+                "multi_book_plan_rate"
+            } else {
+                "multi_book_plan"
+            };
+            reject(bad, expected);
+        }
+        let mut bad = plan.clone();
+        // A different but well-formed historical source with the same price.
+        *bad.last_mut().unwrap() = b'x';
+        let err = reject(bad, "multi_book_rate_oid");
+        assert!(err.coordinates.rate_oid.is_some());
     }
 
     #[test]

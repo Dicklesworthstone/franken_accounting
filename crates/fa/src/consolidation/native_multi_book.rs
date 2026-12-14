@@ -169,6 +169,9 @@ pub struct NativeGroupSelection {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeTranslationArtifact {
     pub bytes: Vec<u8>,
+    /// Opening values, currency scales and complete Rate payloads. Only
+    /// disclose these to recipients authorized for the additional evidence.
+    pub plan_bytes: Vec<u8>,
     pub run_digest: Oid,
     pub source_input_digest: Oid,
     pub translation_plan_digest: Oid,
@@ -869,17 +872,18 @@ fn group_at<V: Vfs + Clone>(
             |TranslatedConsolidation {
                  run,
                  audit,
+                 plan_bytes,
                  reporting_members,
              }| {
                 (
                     run.group.clone(),
-                    Some((run, audit.run_digest)),
+                    Some((run, audit.run_digest, plan_bytes)),
                     reporting_members,
                 )
             },
         )
     };
-    let (run, translated, prepared) = match evaluated {
+    let (run, mut translated, prepared) = match evaluated {
         Ok(run) => run,
         Err(error) => {
             return Ok(Err(super::concordat_refusal(
@@ -890,20 +894,21 @@ fn group_at<V: Vfs + Clone>(
             )));
         }
     };
-    let (shared_digest, translation_artifact) = match &translated {
-        Some((translated, run_digest)) if selection.export_translation => {
+    let (shared_digest, translation_artifact) = match &mut translated {
+        Some((translated, run_digest, plan_bytes)) if selection.export_translation => {
             // Capture the exact bytes before splitting off the display rows and
             // private predecessor carries. Do not reconstruct them from JSON.
             let bytes = translated.canonical_bytes().map_err(encoding)?;
             let artifact = NativeTranslationArtifact {
                 bytes,
+                plan_bytes: std::mem::take(plan_bytes),
                 run_digest: *run_digest,
                 source_input_digest: translated.source_input_digest,
                 translation_plan_digest: translated.translation_plan_digest,
             };
             (*run_digest, Some(artifact))
         }
-        Some((_, run_digest)) => (*run_digest, None),
+        Some((_, run_digest, _)) => (*run_digest, None),
         None if selection.export_translation => {
             return Ok(Err(refused(
                 "exporting a translated run requires a foreign-functional member",
@@ -938,7 +943,7 @@ fn group_at<V: Vfs + Clone>(
     let group_bytes = group.canonical_bytes().map_err(encoding)?;
     let evidence_digest = translation::evidence_digest(selected)?;
     let input_digest = match &translated {
-        Some((translated, _)) => {
+        Some((translated, _, _)) => {
             let evidence = evidence_digest.as_ref().ok_or_else(|| {
                 KernelError::Corrupt("native translation evidence commitment is missing".into())
             })?;
@@ -967,7 +972,7 @@ fn group_at<V: Vfs + Clone>(
     )?;
     let (translations, translation_carries) = translation::reports_and_carries(
         selected,
-        translated.map_or_else(Vec::new, |(run, _)| run.translations),
+        translated.map_or_else(Vec::new, |(run, _, _)| run.translations),
         &group.entity_codes,
         at,
         run_digest,
