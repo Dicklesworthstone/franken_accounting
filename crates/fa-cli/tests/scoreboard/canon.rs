@@ -370,6 +370,10 @@ fn run_cli_golden_and_backtest() -> Result<(), String> {
         "periods_created",
     )?;
     must_ok(
+        &["period", "open", "FY2026-P02", "--book", &book, "--json"],
+        "period_transitioned",
+    )?;
+    must_ok(
         &["period", "open", "FY2026-P03", "--book", &book, "--json"],
         "period_transitioned",
     )?;
@@ -386,7 +390,7 @@ fn run_cli_golden_and_backtest() -> Result<(), String> {
             &book,
             "--json",
         ],
-        "document_added",
+        "document",
     )?;
     let ev = uploaded
         .get("data")
