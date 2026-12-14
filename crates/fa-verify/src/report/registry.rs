@@ -1601,12 +1601,8 @@ fn consolidation_roles_preserve_legacy_documents_and_require_equity_for_dividend
         consolidation_roles(&archived).unwrap()["dividends"],
         vec![3]
     );
-    let difference = row("intercompany_difference", &["Revenue", "Expense"]);
-    archived
-        .arrays
-        .get_mut("role")
-        .unwrap()
-        .push(difference.clone());
+    let difference = || row("intercompany_difference", &["Revenue", "Expense"]);
+    archived.arrays.get_mut("role").unwrap().push(difference());
     assert_eq!(
         consolidation_roles(&archived).unwrap()["intercompany_difference"],
         vec![4, 5]
@@ -1617,7 +1613,7 @@ fn consolidation_roles_preserve_legacy_documents_and_require_equity_for_dividend
     archived.arrays.get_mut("role").unwrap().pop().unwrap();
     *archived.arrays.get_mut("role").unwrap().last_mut().unwrap() = row("dividends", &["Expense"]);
     assert!(consolidation_roles(&archived).is_err());
-    *archived.arrays.get_mut("role").unwrap().last_mut().unwrap() = difference;
+    *archived.arrays.get_mut("role").unwrap().last_mut().unwrap() = difference();
     assert!(consolidation_roles(&archived).is_err());
 }
 
