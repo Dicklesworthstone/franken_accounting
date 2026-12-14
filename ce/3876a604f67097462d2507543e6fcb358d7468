@@ -1,0 +1,14 @@
+tier0 v1
+verdict=pass
+commit=ce3876a604f67097462d2507543e6fcb358d7468
+tree=05f2090b97a7c1ccb4897b04a8bccd1e4617609a
+lane=remote
+host=mac-studio:Darwin-arm64
+worker=ovh-a
+toolchain=rustc 1.100.0-nightly (908501772 2026-08-30)
+fmt_status=PASS
+fmt_seconds=8
+check_status=PASS
+check_seconds=21
+log_dir=/Volumes/SANDISK_SSD/scratch/fa-r8zg2.Ncnv9uwV/final-tier0-steps
+recorded_utc=2026-12-14T22:53:07Z
