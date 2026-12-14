@@ -225,21 +225,36 @@ fn principal_vertex_props(
     record: &PrincipalRecord,
     canonical_bytes: &[u8],
     record_digest: &[u8; 32],
-) -> Vec<(fgdb_delta_types::PropertyKeyId, CanonicalScalar)> {
-    vec![
-        (property::FA_PAYLOAD, scalar_bytes(canonical_bytes)),
-        (property::FA_DIGEST, scalar_bytes(record_digest)),
-        (property::BOOK_ID, scalar_bytes(&record.book_id.0)),
-        (property::NAME, scalar_text(&record.display_name)),
+) -> Result<Vec<(fgdb_delta_types::PropertyKeyId, CanonicalScalar)>, KernelError> {
+    Ok(vec![
+        (
+            property::FA_PAYLOAD,
+            scalar_bytes("principal.payload", canonical_bytes.to_vec())?,
+        ),
+        (
+            property::FA_DIGEST,
+            scalar_bytes("principal.digest", record_digest.to_vec())?,
+        ),
+        (
+            property::BOOK_ID,
+            scalar_bytes("principal.book_id", record.book_id.0.to_vec())?,
+        ),
+        (
+            property::NAME,
+            scalar_text("principal.name", &record.display_name)?,
+        ),
         (
             property::TARGET_REF,
-            scalar_bytes(&record.principal.0.to_le_bytes()),
+            scalar_bytes(
+                "principal.target_ref",
+                record.principal.0.to_le_bytes().to_vec(),
+            )?,
         ),
         (
             property::GENERATION,
             CanonicalScalar::Int(i64::from(record.generation)),
         ),
-    ]
+    ])
 }
 
 /// Register a new `Principal` (generation 0) or append a new metadata
@@ -395,35 +410,39 @@ pub async fn register_principal<V: asupersync::fs::Vfs + Clone>(
         txn.abort();
         return Ok(Err(r));
     }
-    let mut batch = WriteBatch::new(relation::IN_BOOK);
-    batch.create_vertex(vid, vec![label::ENTRY], entry_mirrors(&entry)?);
-    crate::outcome::stage_principal_record_control(&mut batch, &entry, vid)?;
-    batch.create_vertex(
+    let mut in_book = WriteBatch::new(relation::IN_BOOK);
+    in_book.create_vertex(vid, vec![label::ENTRY], entry_mirrors(&entry)?);
+    crate::outcome::stage_principal_record_control(&mut in_book, &entry, vid)?;
+    in_book.create_vertex(
         vertex_vid,
         vec![label::PRINCIPAL],
-        principal_vertex_props(&req.record, &canonical_bytes, &record_digest),
+        principal_vertex_props(&req.record, &canonical_bytes, &record_digest)?,
     );
-    batch.add_edge(
+    in_book.add_edge(
         edge_id(relation::IN_BOOK, vertex_vid, book_root()),
         vertex_vid,
         book_root(),
         Vec::new(),
     );
-    batch.add_edge(
+    txn.write(db, in_book)?;
+    let mut generated_by = WriteBatch::new(relation::GENERATED_BY);
+    generated_by.add_edge(
         edge_id(relation::GENERATED_BY, vertex_vid, vid),
         vertex_vid,
         vid,
         Vec::new(),
     );
+    txn.write(db, generated_by)?;
     if let Some(prev) = existing.last() {
-        batch.add_edge(
+        let mut supersedes = WriteBatch::new(relation::SUPERSEDES);
+        supersedes.add_edge(
             edge_id(relation::SUPERSEDES, vertex_vid, prev.principal_vertex),
             vertex_vid,
             prev.principal_vertex,
             Vec::new(),
         );
+        txn.write(db, supersedes)?;
     }
-    txn.write(db, batch)?;
     match txn.commit(db, &ctx.commit()).await {
         Ok(seq) => Ok(Ok(receipt(seq, false))),
         Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {

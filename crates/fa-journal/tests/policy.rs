@@ -4905,13 +4905,28 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
     assert_eq!(current.record.generation, 1);
     assert_eq!(current.record.model_family.as_deref(), Some("gemini-3"));
     let gen0_vertex = principal_vertex_vid(h.book.book_id, same_fam_vid, 0);
-    let out_edges = h.db.out_edges(r1.principal_vertex, None).unwrap();
-    assert!(
-        out_edges
-            .iter()
-            .any(|e| e.relation == relation::SUPERSEDES && e.dst == gen0_vertex),
-        "generation 1 Principal vertex must SUPERSEDES generation 0"
-    );
+    let sup_edge =
+        h.db.edge(fa_journal::rows::edge_id(
+            relation::SUPERSEDES,
+            r1.principal_vertex,
+            gen0_vertex,
+        ))
+        .unwrap()
+        .expect("generation 1 Principal vertex must SUPERSEDES generation 0");
+    assert_eq!(sup_edge.entry.relation, relation::SUPERSEDES);
+    assert_eq!(sup_edge.entry.src, r1.principal_vertex);
+    assert_eq!(sup_edge.entry.dst, gen0_vertex);
+    let gen_edge =
+        h.db.edge(fa_journal::rows::edge_id(
+            relation::GENERATED_BY,
+            r1.principal_vertex,
+            r1.control_entry,
+        ))
+        .unwrap()
+        .expect("generation 1 Principal vertex must link GENERATED_BY to its PolicyControl entry");
+    assert_eq!(gen_edge.entry.relation, relation::GENERATED_BY);
+    assert_eq!(gen_edge.entry.src, r1.principal_vertex);
+    assert_eq!(gen_edge.entry.dst, r1.control_entry);
 
     // Now that `same_fam_vid` rotated to `gemini-3`, approving `prep_vid` (`claude-4`) succeeds!
     let adj3 = h.proposal(prep_vid, 7_500, b"mf-adj-3", EntryClass::ADJUSTING);
