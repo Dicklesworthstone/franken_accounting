@@ -1776,7 +1776,12 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         crate::external_subledger::render_feed(&ctx.out, &book, &report, Some(&digest))?;
         true
     } else if let Some(certificate) = procedure {
-        procedure::render(&ctx.out, certificate.report(), &digest);
+        procedure::render(
+            &ctx.out,
+            certificate.report(),
+            &replayed.procedure_detail,
+            &digest,
+        );
         true
     } else if let Some(report) = access_log {
         crate::access::render(&ctx.out, &report, Some(&digest));

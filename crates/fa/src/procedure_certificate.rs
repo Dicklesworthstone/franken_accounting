@@ -145,6 +145,9 @@ pub struct ProcedureCertificate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CertifiedProcedure {
     pub report: ProcedureRun,
+    /// Derived from the certified snapshot. A verifier can independently
+    /// rebuild this detail without changing the v1 certificate format.
+    pub detail: fa_lantern::ProcedureDetail,
     pub certificate: ProcedureCertificate,
 }
 
@@ -2055,7 +2058,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         } else {
             None
         };
-        self.replay_procedure_prepared(cx, principal, capability, certificate, prepared.as_ref())
+        Ok(self
+            .replay_procedure_prepared(cx, principal, capability, certificate, prepared.as_ref())?
+            .map(|(report, _)| report))
     }
 
     /// Check freshness from a cold or resident book. Current Read and any bank
@@ -2156,7 +2161,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             certificate,
             original_sources,
         )? {
-            Ok(report) => report,
+            Ok((report, _)) => report,
             Err(refusal) => return Ok(Err(refusal)),
         };
         let request = match certificate.request() {
@@ -2338,7 +2343,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             if let Err(r) = unchanged_approvals(db, &snapshot)? {
                 return Ok(Err(r));
             }
-            let report = fa_lantern::run_over_metered(
+            let (report, detail) = fa_lantern::run_over_detailed(
                 &snapshot,
                 book,
                 built.as_ref(),
@@ -2373,6 +2378,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             certificate.digest = domain_digest(CERTIFICATE_DOMAIN, &[&body]);
             Ok(Ok(CertifiedProcedure {
                 report,
+                detail,
                 certificate,
             }))
         })?;
@@ -2391,7 +2397,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &Capability,
         certificate: &ProcedureCertificate,
     ) -> Outcome<ProcedureRun> {
-        self.replay_procedure_prepared(cx, principal, capability, certificate, None)
+        Ok(self
+            .replay_procedure_prepared(cx, principal, capability, certificate, None)?
+            .map(|(report, _)| report))
     }
 
     pub(crate) fn replay_procedure_prepared(
@@ -2401,7 +2409,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &Capability,
         certificate: &ProcedureCertificate,
         prepared: Option<&crate::bank::PreparedBankTransfers>,
-    ) -> Outcome<ProcedureRun> {
+    ) -> Outcome<(ProcedureRun, fa_lantern::ProcedureDetail)> {
         let bank_procedure = certificate.report.procedure == bank::PROCEDURE;
         let kiting_procedure = certificate.report.procedure == kiting::PROCEDURE;
         if let Err(r) = authorize(
@@ -2473,7 +2481,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             }
             // A replay re-executes the certified run under the caller's
             // cancellation; its work is the certificate's, never budgeted.
-            let report = match fa_lantern::run_over_metered(
+            let (report, detail) = match fa_lantern::run_over_detailed(
                 &snapshot,
                 book,
                 built.as_ref(),
@@ -2501,7 +2509,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     "procedure output, decision card or work transcript does not replay exactly",
                 )));
             }
-            Ok(Ok(report))
+            Ok(Ok((report, detail)))
         })?;
         if let Err(r) = authorize(
             self,

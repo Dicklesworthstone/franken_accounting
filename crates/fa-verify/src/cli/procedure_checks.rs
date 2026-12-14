@@ -43,7 +43,59 @@ pub(super) fn procedure_checks(report: &crate::report::VerifiedProcedure) -> Vec
         report.parameters,
         crate::report::VerifiedProcedureParameters::CashFlowSolvency { .. }
     ) {
+        let envelopes = report
+            .liquidity_envelopes
+            .as_ref()
+            .map_or(Json::Null, |scopes| {
+                Json::List(
+                    scopes
+                        .iter()
+                        .map(|(&(unit, entity), scope)| {
+                            let envelope = &scope.envelope;
+                            let installment = scope.triggering_installment;
+                            let mut row = vec![
+                                (
+                                    "triggering_entry",
+                                    installment
+                                        .map_or(Json::Null, |(id, ..)| s(format!("{id:032x}"))),
+                                ),
+                                (
+                                    "triggering_ordinal",
+                                    installment.map_or(Json::Null, |(_, i, ..)| n(u64::from(i))),
+                                ),
+                                (
+                                    "triggering_due_date",
+                                    installment.map_or(Json::Null, |(_, _, d, _)| {
+                                        s(crate::bundle::civil(d))
+                                    }),
+                                ),
+                                (
+                                    "triggering_amount_mantissa",
+                                    installment.map_or(Json::Null, |(_, _, _, remaining)| {
+                                        amount(remaining)
+                                    }),
+                                ),
+                                ("unit", n(u64::from(unit))),
+                                (
+                                    "entity",
+                                    entity.map_or(Json::Null, |id| s(format!("{id:032x}"))),
+                                ),
+                                (
+                                    "first_breach_date",
+                                    envelope
+                                        .first_breach_date
+                                        .map_or(Json::Null, |d| s(crate::bundle::civil(d))),
+                                ),
+                            ];
+                            row.extend(super::solvency::fields(envelope));
+                            row.sort_unstable_by_key(|&(key, _)| key);
+                            Json::Obj(row)
+                        })
+                        .collect(),
+                )
+            });
         summary.extend([
+            ("liquidity_envelopes", envelopes),
             ("maturity_source", s("selected live original entry terms; otherwise the unscheduled book screen")),
             ("scheduled_evidence", s("exact document commitments and ImportReceipts at the original recorded frontier")),
             ("source_document_contents", s("not_judged")),

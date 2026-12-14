@@ -141,7 +141,8 @@ pub(crate) use posting::{
 mod procedure;
 use procedure::{benford_cmd, jet_cmd, trace_cmd};
 pub(crate) use procedure::{
-    finding_json, finding_text, procedure_cmd, procedure_selector, refuse_untaken_date,
+    emit_run as emit_procedure_run, finding_json, procedure_cmd, procedure_selector,
+    refuse_untaken_date,
 };
 mod registers_ops;
 use registers_ops::{

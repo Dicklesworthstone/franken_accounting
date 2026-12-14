@@ -63,8 +63,8 @@ pub(super) fn replay(
     live: &[&Entry],
     effective_through: Option<i32>,
     registry: &Registry,
-) -> Result<Replay, ReportError> {
-    match profile {
+) -> Result<(Replay, Option<crate::solvency::VerifiedLiquidityEnvelopes>), ReportError> {
+    let run = match profile {
         VerifiedProcedureParameters::BalanceSheetSolvency {
             fair_value_haircut_bps,
         } => match super::valuation::replay_if_declared(
@@ -86,7 +86,7 @@ pub(super) fn replay(
                 horizon_days,
                 registry,
             )? {
-                Some(replay) => Ok(replay),
+                Some((replay, envelopes)) => return Ok((replay, Some(envelopes))),
                 None => cash_flow(live, effective_through, horizon_days, registry),
             }
         }
@@ -94,7 +94,8 @@ pub(super) fn replay(
             "procedure_profile",
             "expected an inventory or signed balance-sheet screen",
         )),
-    }
+    }?;
+    Ok((run, None))
 }
 
 /// Reconstruct v6's unscheduled screen from the original live legs. No
@@ -593,6 +594,7 @@ mod tests {
             through,
             registry,
         )
+        .map(|(run, _)| run)
     }
 
     fn solvency_profile(haircut: u32) -> VerifiedProcedureParameters {

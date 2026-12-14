@@ -332,6 +332,38 @@ fn solvency_inputs_and_refusals_match_cli() {
         let mcp_data = mcp_ok(&adapter, "fa_forensics_procedure", &mcp_args);
         let cli_data = cli_ok_data(&book, &cli_args);
         assert_eq!(mcp_data, cli_data, "mismatch on {cli_args:?}");
+        let result = json::parse(&mcp_data).unwrap();
+        if cli_args.contains(&"solvency.cash_flow_test") {
+            let paths = result
+                .get("liquidity_envelopes")
+                .and_then(Json::as_arr)
+                .unwrap();
+            assert_eq!(paths.len(), 1);
+            let path = &paths[0];
+            let last_day = cli_args.contains(&"horizon_days=31");
+            assert_eq!(
+                path.get("peak_deficit_mantissa").and_then(Json::as_str),
+                Some(if last_day { "2500" } else { "0" })
+            );
+            if last_day {
+                assert_eq!(
+                    path.get("first_breach_date").and_then(Json::as_str),
+                    Some("2026-05-31")
+                );
+                assert_eq!(
+                    path.get("triggering_obligation_oid")
+                        .and_then(Json::as_str)
+                        .unwrap()
+                        .len(),
+                    64
+                );
+            } else {
+                assert_eq!(path.get("first_breach_day"), Some(&Json::Null));
+                assert_eq!(path.get("triggering_obligation_oid"), Some(&Json::Null));
+            }
+        } else {
+            assert_eq!(result.get("liquidity_envelopes"), Some(&Json::Null));
+        }
     }
 
     // Record and export/replay cash-flow solvency findings through MCP (`fa_findings_record`,

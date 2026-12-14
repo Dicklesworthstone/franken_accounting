@@ -4,6 +4,44 @@
 
 use super::*;
 use fa_model::obligation::{InlineObligationTerms, ObligationInstallment, ObligationStatus};
+use fa_verify::solvency::{SolvencyEnvelopeExpectation, verify_cash_flow_liquidity_envelope};
+
+fn assert_envelopes(
+    certified: &CertifiedProcedure,
+    verified: &fa_verify::report::VerifiedProcedure,
+) {
+    let fa_lantern::ProcedureDetail::ScheduledCashFlow(scopes) = &certified.detail else {
+        panic!("missing scheduled procedure detail");
+    };
+    let replayed = verified
+        .liquidity_envelopes
+        .as_ref()
+        .expect("scheduled replay");
+    assert_eq!(replayed.len(), scopes.len());
+    for (&(unit, entity), scope) in scopes {
+        let path = &replayed[&(unit, entity.map(|id| id.0))];
+        assert_eq!(
+            path.triggering_installment,
+            scope
+                .triggering_installment
+                .map(|(id, leg, due, value)| (id.0, leg, due.0, value))
+        );
+        let offline = &path.envelope;
+        let envelope = &scope.liquidity_envelope;
+        let wire = verify_cash_flow_liquidity_envelope(
+            &envelope.canonical_bytes().unwrap(),
+            &SolvencyEnvelopeExpectation {
+                expected_certificate_digest: Some(offline.certificate_digest),
+                ..Default::default()
+            },
+        )
+        .expect("standalone envelope must agree with the journal-derived digest");
+        assert_eq!(
+            &wire, offline,
+            "every daily point must match, including funded scopes"
+        );
+    }
+}
 
 fn cash_request(f: &Fixture, through: u8, horizon: u32) -> ProcedureRequest {
     let mut selected = request(f, "solvency.cash_flow_test", Some(through));
@@ -177,10 +215,45 @@ fn scheduled_cash_flow_replays_installment_relief_overdrafts_disputes_and_histor
         })
         .collect();
     drop(f);
+    let mut original_trigger = None;
     for (certified, produced) in artifacts {
         let verified = verify(&produced, &certified.certificate, key);
         assert_eq!(decode_run(&verified.output).unwrap(), certified.report);
         let procedure = verified.procedure.unwrap();
+        assert_envelopes(&certified, &procedure);
+        let scopes = procedure.liquidity_envelopes.as_ref().unwrap();
+        assert_eq!(scopes.len(), 1);
+        let scope = scopes.values().next().unwrap();
+        let path = &scope.envelope;
+        let trigger = path
+            .triggering_obligation_oid
+            .expect("maturing installment");
+        assert_eq!(
+            path.peak_deficit_mantissa,
+            certified.report.findings[0].statistic.value
+        );
+        if path.as_of == day(5).0 {
+            assert_eq!(path.first_breach_date, Some(day(10).0));
+            assert_eq!(path.points.len(), 3);
+            assert_eq!(path.points[1].closing_cash, -2_000);
+            assert_eq!(*original_trigger.get_or_insert(trigger), trigger);
+        } else if path.as_of == day(15).0 {
+            assert_eq!(
+                scope.triggering_installment,
+                Some((debt.0, 0, day(10).0, 1_500))
+            );
+            assert_eq!(path.first_breach_date, Some(day(15).0));
+            assert_eq!(path.points[0].outflows, 1_500);
+            assert_eq!(path.points[1].outflows, 3_000);
+            assert_eq!(
+                Some(trigger),
+                original_trigger,
+                "arrears retain their original due date"
+            );
+        } else {
+            assert_eq!(path.first_breach_date, Some(day(25).0));
+            assert_eq!(path.points[0].outflows, 7_000);
+        }
         let VerifiedProcedureStatistic::ScheduledCashFlowShortfall {
             amount,
             entity,
@@ -262,6 +335,20 @@ fn scheduled_cash_flow_keeps_entities_and_their_evidence_basis_separate() {
     drop(f);
     let verified = verify(&produced, &certified.certificate, key);
     let procedure = verified.procedure.unwrap();
+    assert_envelopes(&certified, &procedure);
+    let paths = procedure.liquidity_envelopes.as_ref().unwrap();
+    assert_eq!(paths.len(), 2);
+    for ((_, owner), scope) in paths {
+        let path = &scope.envelope;
+        if *owner == Some(alpha.0) {
+            assert_eq!(path.first_breach_date, Some(day(20).0));
+            assert_eq!(path.peak_deficit_mantissa, 30_000);
+        } else {
+            assert_eq!(path.first_breach_date, None);
+            assert_eq!(path.triggering_obligation_oid, None);
+            assert_eq!(path.min_headroom_mantissa, 50_000);
+        }
+    }
     let VerifiedProcedureStatistic::ScheduledCashFlowShortfall {
         entity,
         entries,
@@ -362,10 +449,18 @@ fn latest_cash_flow_drops_maturity_terms_on_a_reversed_obligation() {
     assert_eq!(earlier.report.findings[0].statistic.value, 1_000);
     let latest = f.certify(&request(&f, "solvency.cash_flow_test", None));
     assert!(latest.report.findings.is_empty());
+    assert_eq!(latest.detail, fa_lantern::ProcedureDetail::None);
     let key = f.book.checkpoint_public_key();
     for certified in [earlier, latest] {
         let produced = produce(&mut f, &certified.certificate);
-        verify(&produced, &certified.certificate, key);
+        let procedure = verify(&produced, &certified.certificate, key)
+            .procedure
+            .unwrap();
+        if certified.report.findings.is_empty() {
+            assert!(procedure.liquidity_envelopes.is_none());
+        } else {
+            assert_envelopes(&certified, &procedure);
+        }
     }
 }
 

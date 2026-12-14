@@ -329,17 +329,15 @@ pub fn verify_cash_flow_liquidity_envelope(
     r.finish("cash-flow liquidity envelope")?;
 
     // Independently replay the min-plus trajectory from scratch and enforce canonical wire ordering.
-    let mut sorted_outflows = outflows.clone();
-    sorted_outflows.sort_by_key(|o| (o.due_date.max(as_of), o.obligation_oid));
-    if outflows != sorted_outflows || outflows.iter().any(|o| o.due_date > horizon_end) {
+    if !outflows.is_sorted_by_key(|o| (o.due_date.max(as_of), o.obligation_oid))
+        || outflows.iter().any(|o| o.due_date > horizon_end)
+    {
         return Err(fail(
             "solvency_canonical_order",
             "outflows must be canonically ordered and within horizon_end",
         ));
     }
-    let mut sorted_inflows = inflows.clone();
-    sorted_inflows.sort_by_key(|i| (i.due_date, i.inflow_oid));
-    if inflows != sorted_inflows
+    if !inflows.is_sorted_by_key(|i| (i.due_date, i.inflow_oid))
         || inflows
             .iter()
             .any(|i| i.due_date < as_of || i.due_date > horizon_end)
@@ -349,36 +347,119 @@ pub fn verify_cash_flow_liquidity_envelope(
             "inflows must be canonically ordered and inside [as_of, horizon_end]",
         ));
     }
-    let mut sorted_lines = credit_lines.clone();
-    sorted_lines.sort_by_key(|c| (c.available_from, c.expires_on, c.facility_oid));
-    if credit_lines != sorted_lines {
+    if !credit_lines.is_sorted_by_key(|c| (c.available_from, c.expires_on, c.facility_oid)) {
         return Err(fail(
             "solvency_canonical_order",
             "credit_lines must be canonically ordered",
         ));
     }
-    let mut sorted_covenants = covenants.clone();
-    sorted_covenants.sort_by_key(|f| (f.effective_from, f.effective_through, f.covenant_oid));
-    if covenants != sorted_covenants {
+    if !covenants.is_sorted_by_key(|f| (f.effective_from, f.effective_through, f.covenant_oid)) {
         return Err(fail(
             "solvency_canonical_order",
             "covenants must be canonically ordered",
         ));
     }
 
+    let replayed = replay(
+        as_of,
+        horizon_end,
+        ordering,
+        initial_cash,
+        &outflows,
+        &inflows,
+        &credit_lines,
+        &covenants,
+    )?;
+    let VerifiedLiquidityEnvelope {
+        first_breach_date,
+        min_headroom_mantissa,
+        peak_deficit_mantissa,
+        triggering_obligation_oid,
+        certificate_digest: recomputed_digest,
+        ..
+    } = replayed;
+    if claimed_breach_date != first_breach_date
+        || claimed_min_headroom != min_headroom_mantissa
+        || claimed_peak_deficit != peak_deficit_mantissa
+        || claimed_trigger != triggering_obligation_oid
+        || claimed_points != replayed.points
+    {
+        let headroom_delta = sub(
+            claimed_min_headroom,
+            min_headroom_mantissa,
+            "headroom delta",
+        )?;
+        return Err(fail(
+            "solvency_envelope_recomputation",
+            format!(
+                "replayed liquidity envelope disagrees with claimed summary: expected_breach={first_breach_date:?} observed_breach={claimed_breach_date:?} expected_min_headroom={min_headroom_mantissa} observed_min_headroom={claimed_min_headroom} headroom_delta={headroom_delta} trigger_oid={}",
+                triggering_obligation_oid
+                    .map(|o| hex32(&o))
+                    .unwrap_or_else(|| "none".into())
+            ),
+        ));
+    }
+    if recomputed_digest != claimed_digest {
+        return Err(fail(
+            "solvency_certificate_digest",
+            format!(
+                "certificate_digest mismatch: recomputed={} claimed={}",
+                hex32(&recomputed_digest),
+                hex32(&claimed_digest)
+            ),
+        ));
+    }
+    if let Some(expected) = expectation.expected_certificate_digest
+        && recomputed_digest != expected
+    {
+        return Err(fail(
+            "solvency_expected_digest",
+            format!(
+                "expected certificate_digest={} observed={}",
+                hex32(&expected),
+                hex32(&recomputed_digest)
+            ),
+        ));
+    }
+    Ok(replayed)
+}
+
+/// Journal coordinates are reconstructed only for source-backed reports.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedScheduledLiquidity {
+    pub envelope: VerifiedLiquidityEnvelope,
+    /// Original entry, leg, contractual due day and amount after relief.
+    pub triggering_installment: Option<(u128, u16, i32, i128)>,
+}
+
+/// Envelopes by native unit and optional legal entity in a scheduled report.
+pub type VerifiedLiquidityEnvelopes = BTreeMap<(u32, Option<u128>), VerifiedScheduledLiquidity>;
+
+/// Both wire verification and journal replay supply canonical, validated inputs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn replay(
+    as_of: i32,
+    horizon_end: i32,
+    ordering: SameDayOrder,
+    initial_cash: i128,
+    outflows: &[EnvelopeOutflow],
+    inflows: &[EnvelopeInflow],
+    credit_lines: &[EnvelopeCreditLine],
+    covenants: &[EnvelopeCovenant],
+) -> Result<VerifiedLiquidityEnvelope, SolvencyVerifyError> {
     let mut event_days = BTreeSet::new();
     event_days.insert(as_of);
-    for o in &sorted_outflows {
+    for o in outflows {
         if o.due_date <= horizon_end {
             event_days.insert(o.due_date.max(as_of));
         }
     }
-    for i in &sorted_inflows {
+    for i in inflows {
         if i.due_date >= as_of && i.due_date <= horizon_end {
             event_days.insert(i.due_date);
         }
     }
-    for c in &sorted_lines {
+    for c in credit_lines {
         if c.available_from >= as_of && c.available_from <= horizon_end {
             event_days.insert(c.available_from);
         }
@@ -389,7 +470,7 @@ pub fn verify_cash_flow_liquidity_envelope(
             event_days.insert(after);
         }
     }
-    for f in &sorted_covenants {
+    for f in covenants {
         if f.effective_from >= as_of && f.effective_from <= horizon_end {
             event_days.insert(f.effective_from);
         }
@@ -402,7 +483,7 @@ pub fn verify_cash_flow_liquidity_envelope(
     }
 
     let mut outflows_by_day: BTreeMap<i32, Vec<EnvelopeOutflow>> = BTreeMap::new();
-    for &o in &sorted_outflows {
+    for &o in outflows {
         if o.due_date <= horizon_end {
             outflows_by_day
                 .entry(o.due_date.max(as_of))
@@ -411,7 +492,7 @@ pub fn verify_cash_flow_liquidity_envelope(
         }
     }
     let mut inflows_by_day: BTreeMap<i32, i128> = BTreeMap::new();
-    for &i in &sorted_inflows {
+    for &i in inflows {
         if i.due_date >= as_of && i.due_date <= horizon_end {
             let slot = inflows_by_day.entry(i.due_date).or_default();
             *slot = add(*slot, i.amount_mantissa, "daily inflows")?;
@@ -427,13 +508,13 @@ pub fn verify_cash_flow_liquidity_envelope(
     for day in event_days {
         let opening_cash = cash;
         let mut credit_ceiling = 0i128;
-        for c in &sorted_lines {
+        for c in credit_lines {
             if c.available_from <= day && day <= c.expires_on {
                 credit_ceiling = add(credit_ceiling, c.ceiling_mantissa, "credit ceiling")?;
             }
         }
         let mut covenant_floor = 0i128;
-        for f in &sorted_covenants {
+        for f in covenants {
             if f.effective_from <= day && day <= f.effective_through {
                 covenant_floor = covenant_floor.max(f.min_cash_mantissa);
             }
@@ -510,55 +591,37 @@ pub fn verify_cash_flow_liquidity_envelope(
         0
     };
 
-    if claimed_breach_date != first_breach_date
-        || claimed_min_headroom != min_headroom_mantissa
-        || claimed_peak_deficit != peak_deficit_mantissa
-        || claimed_trigger != triggering_obligation_oid
-        || claimed_points != replayed_points
-    {
-        let headroom_delta = sub(
-            claimed_min_headroom,
-            min_headroom_mantissa,
-            "headroom delta",
-        )?;
-        return Err(fail(
-            "solvency_envelope_recomputation",
-            format!(
-                "replayed liquidity envelope disagrees with claimed summary: expected_breach={first_breach_date:?} observed_breach={claimed_breach_date:?} expected_min_headroom={min_headroom_mantissa} observed_min_headroom={claimed_min_headroom} headroom_delta={headroom_delta} trigger_oid={}",
-                triggering_obligation_oid
-                    .map(|o| hex32(&o))
-                    .unwrap_or_else(|| "none".into())
-            ),
-        ));
-    }
-
     // Recompute exact canonical BLAKE3 certificate digest.
+    let ordering_tag = match ordering {
+        SameDayOrder::ConservativeOutflowsFirst => 1,
+        SameDayOrder::EndOfDayNet => 2,
+    };
     let mut w = Writer::default();
     w.i32(as_of)
         .i32(horizon_end)
         .u8(ordering_tag)
         .i128(initial_cash)
         .count(outflows.len());
-    for o in &outflows {
+    for o in outflows {
         w.fixed(&o.obligation_oid)
             .i32(o.due_date)
             .i128(o.amount_mantissa);
     }
     w.count(inflows.len());
-    for i in &inflows {
+    for i in inflows {
         w.fixed(&i.inflow_oid)
             .i32(i.due_date)
             .i128(i.amount_mantissa);
     }
     w.count(credit_lines.len());
-    for c in &credit_lines {
+    for c in credit_lines {
         w.fixed(&c.facility_oid)
             .i128(c.ceiling_mantissa)
             .i32(c.available_from)
             .i32(c.expires_on);
     }
     w.count(covenants.len());
-    for f in &covenants {
+    for f in covenants {
         w.fixed(&f.covenant_oid)
             .i128(f.min_cash_mantissa)
             .i32(f.effective_from)
@@ -582,28 +645,6 @@ pub fn verify_cash_flow_liquidity_envelope(
         }
     }
     let recomputed_digest = hash_parts(LIQUIDITY_ENVELOPE_FORMAT, &[&w.buf]);
-    if recomputed_digest != claimed_digest {
-        return Err(fail(
-            "solvency_certificate_digest",
-            format!(
-                "certificate_digest mismatch: recomputed={} claimed={}",
-                hex32(&recomputed_digest),
-                hex32(&claimed_digest)
-            ),
-        ));
-    }
-    if let Some(expected) = expectation.expected_certificate_digest
-        && recomputed_digest != expected
-    {
-        return Err(fail(
-            "solvency_expected_digest",
-            format!(
-                "expected certificate_digest={} observed={}",
-                hex32(&expected),
-                hex32(&recomputed_digest)
-            ),
-        ));
-    }
 
     Ok(VerifiedLiquidityEnvelope {
         as_of,

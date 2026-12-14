@@ -14,6 +14,7 @@ use super::{
 use crate::blake3::hash_parts;
 use crate::codec::{Reader, Writer};
 use crate::envelope::{KIND_IMPORT_RECEIPT, LeafEnvelope, Leg, LegDetails, SettlementRef};
+use crate::solvency::{EnvelopeOutflow, SameDayOrder, VerifiedLiquidityEnvelopes};
 
 type CellKey = (u32, Option<u128>);
 type LegKey = (u128, u16);
@@ -185,6 +186,7 @@ impl OpenLiability {
 
 #[derive(Default)]
 struct ScheduleCell {
+    outflows: Vec<(EnvelopeOutflow, u128, u16)>,
     maturing: i128,
     deferred: i128,
     disputed: i128,
@@ -196,7 +198,7 @@ pub(super) fn replay_if_scheduled(
     effective_through: Option<i32>,
     horizon_days: u32,
     registry: &Registry,
-) -> Result<Option<Replay>, ReportError> {
+) -> Result<Option<(Replay, VerifiedLiquidityEnvelopes)>, ReportError> {
     let Some(trace) = registry.trace.as_ref() else {
         return Ok(None);
     };
@@ -426,7 +428,28 @@ pub(super) fn replay_if_scheduled(
                     let relieved = relief.min(amount);
                     relief = relief.checked_sub(relieved).ok_or_else(arithmetic)?;
                     let remaining = amount.checked_sub(relieved).ok_or_else(arithmetic)?;
+                    if remaining == 0 {
+                        continue;
+                    }
                     if due <= horizon_end {
+                        // Relief changes the amount. The original leg and contractual
+                        // date still identify the obligation, including arrears.
+                        cell.outflows.push((
+                            EnvelopeOutflow {
+                                obligation_oid: hash_parts(
+                                    b"fa:solvency-obligation-oid:v1",
+                                    &[
+                                        &entry.to_le_bytes(),
+                                        &ordinal.to_le_bytes(),
+                                        &due.to_le_bytes(),
+                                    ],
+                                ),
+                                due_date: due,
+                                amount_mantissa: remaining,
+                            },
+                            entry,
+                            ordinal,
+                        ));
                         cell.maturing = cell
                             .maturing
                             .checked_add(remaining)
@@ -452,16 +475,62 @@ pub(super) fn replay_if_scheduled(
         .checked_add(count(scopes.len())?)
         .ok_or_else(arithmetic)?;
     let mut findings = Vec::new();
+    let mut envelopes = VerifiedLiquidityEnvelopes::new();
     for key @ (unit, entity) in scopes {
         let liquid_cash = cash.get(&key).copied().unwrap_or(0).max(0);
-        let cell = cells.remove(&key).unwrap_or_default();
-        if cell.maturing <= liquid_cash {
-            continue;
-        }
+        let mut cell = cells.remove(&key).unwrap_or_default();
+        cell.outflows
+            .sort_by_key(|(o, ..)| (o.due_date.max(as_of), o.obligation_oid));
+        let outflows: Vec<_> = cell.outflows.iter().map(|&(o, ..)| o).collect();
+        // Inline terms authorize outflows only. No forecast receipts, credit
+        // facilities or covenant floors can be inferred from this report.
+        let envelope = crate::solvency::replay(
+            as_of,
+            horizon_end,
+            SameDayOrder::ConservativeOutflowsFirst,
+            liquid_cash,
+            &outflows,
+            &[],
+            &[],
+            &[],
+        )
+        .map_err(|error| invalid(error.to_string()))?;
         let shortfall = cell
             .maturing
             .checked_sub(liquid_cash)
-            .ok_or_else(arithmetic)?;
+            .ok_or_else(arithmetic)?
+            .max(0);
+        if envelope.peak_deficit_mantissa != shortfall {
+            return Err(invalid("liquidity path disagrees with scheduled shortfall"));
+        }
+        let triggering_installment = envelope
+            .triggering_obligation_oid
+            .map(|oid| {
+                cell.outflows
+                    .iter()
+                    .find_map(|&(o, entry, ordinal)| {
+                        (o.obligation_oid == oid).then_some((
+                            entry,
+                            ordinal,
+                            o.due_date,
+                            o.amount_mantissa,
+                        ))
+                    })
+                    .ok_or_else(|| {
+                        invalid("first breach does not identify a scheduled installment")
+                    })
+            })
+            .transpose()?;
+        envelopes.insert(
+            key,
+            crate::solvency::VerifiedScheduledLiquidity {
+                envelope,
+                triggering_installment,
+            },
+        );
+        if cell.maturing <= liquid_cash {
+            continue;
+        }
         let account_cites = accounts.remove(&key).unwrap_or_default();
         let entry_cites = entries.remove(&key).unwrap_or_default();
         if account_cites
@@ -504,7 +573,10 @@ pub(super) fn replay_if_scheduled(
             ),
         });
     }
-    Ok(Some((findings, count(live.len())?, leg_work, comparisons)))
+    Ok(Some((
+        (findings, count(live.len())?, leg_work, comparisons),
+        envelopes,
+    )))
 }
 
 #[cfg(test)]

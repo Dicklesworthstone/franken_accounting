@@ -2231,6 +2231,7 @@ fn numeric_audit_json_keeps_full_width_thresholds_and_monetary_results_exact() {
     };
     let mut run = VerifiedProcedure {
         procedure: "numbers.threshold_splitting".into(),
+        liquidity_envelopes: None,
         version: 1,
         book_id: [1; 16],
         known_at: 7,

@@ -986,7 +986,7 @@ struct PostTiming {
 /// Reversals inherit their target's exact terms; there is no independent match
 /// command and no partially posted counterpart.
 fn attach_intercompany_pairs(doc: &Json, proposal: &mut EntryPayload) -> Result<(), Fail> {
-    const FIX: &str = "intercompany_pairs is an array of {pair_key, left_leg, right_leg}; ordinals are zero-based and ascending; each pair names opposite equal base-unit legs in distinct legal entities of this same complete entry";
+    const FIX: &str = "intercompany_pairs is an array of {pair_key, left_leg, right_leg[, difference_leg]}; ordinals are zero-based and ascending; each pair names opposite-side reciprocal legs in distinct legal entities of this same complete entry, with optional base-unit difference_leg on an intercompany_difference account for FX differences";
     let Json::Obj(fields) = doc else {
         return Err(usage("intent must be an object", FIX));
     };
@@ -1021,7 +1021,10 @@ fn attach_intercompany_pairs(doc: &Json, proposal: &mut EntryPayload) -> Result<
         };
         let mut seen = std::collections::BTreeSet::new();
         for (name, _) in fields {
-            if !matches!(name.as_str(), "pair_key" | "left_leg" | "right_leg") || !seen.insert(name)
+            if !matches!(
+                name.as_str(),
+                "pair_key" | "left_leg" | "right_leg" | "difference_leg"
+            ) || !seen.insert(name)
             {
                 return Err(usage(
                     format!("unknown or repeated intercompany pair field {name}"),
@@ -1043,10 +1046,21 @@ fn attach_intercompany_pairs(doc: &Json, proposal: &mut EntryPayload) -> Result<
                 )),
             }
         };
+        let difference_leg = match item.get("difference_leg") {
+            None | Some(Json::Null) => None,
+            Some(Json::Int(value)) => Some(
+                u16::try_from(*value)
+                    .map_err(|_| usage("intercompany difference_leg is out of range", FIX))?,
+            ),
+            Some(_) => {
+                return Err(usage("intercompany difference_leg must be an integer", FIX));
+            }
+        };
         pairs.push(fa_model::IntercompanyPair {
             pair_key: pair_key.to_string(),
             left_leg: ordinal("left_leg")?,
             right_leg: ordinal("right_leg")?,
+            difference_leg,
         });
     }
     pairs.sort_by(|left, right| left.pair_key.cmp(&right.pair_key));

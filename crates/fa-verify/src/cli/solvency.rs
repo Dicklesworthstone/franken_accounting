@@ -105,29 +105,29 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
 }
 
 fn checked(v: VerifiedLiquidityEnvelope) -> Check {
+    Check::pass("solvency", SCOPE_SOLVENCY, fields(&v))
+}
+
+pub(super) fn fields(v: &VerifiedLiquidityEnvelope) -> Vec<(&'static str, Json)> {
     let ordering = match v.ordering {
         SameDayOrder::ConservativeOutflowsFirst => "conservative_outflows_first",
         SameDayOrder::EndOfDayNet => "end_of_day_net",
     };
-    Check::pass(
-        "solvency",
-        SCOPE_SOLVENCY,
-        vec![
-            ("as_of_day", Json::Int(i64::from(v.as_of))),
-            ("horizon_end_day", Json::Int(i64::from(v.horizon_end))),
-            ("ordering", s(ordering)),
-            ("initial_cash_mantissa", amount(v.initial_cash)),
-            ("first_breach_day", day(v.first_breach_date)),
-            ("min_headroom_mantissa", amount(v.min_headroom_mantissa)),
-            ("peak_deficit_mantissa", amount(v.peak_deficit_mantissa)),
-            (
-                "triggering_obligation_oid",
-                v.triggering_obligation_oid
-                    .map_or(Json::Null, |oid| h(&oid)),
-            ),
-            ("point_count", n(v.points.len() as u64)),
-            ("certificate_digest", h(&v.certificate_digest)),
-            ("legal_insolvency", s("not_judged")),
-        ],
-    )
+    vec![
+        ("as_of_day", Json::Int(i64::from(v.as_of))),
+        ("horizon_end_day", Json::Int(i64::from(v.horizon_end))),
+        ("ordering", s(ordering)),
+        ("initial_cash_mantissa", amount(v.initial_cash)),
+        ("first_breach_day", day(v.first_breach_date)),
+        ("min_headroom_mantissa", amount(v.min_headroom_mantissa)),
+        ("peak_deficit_mantissa", amount(v.peak_deficit_mantissa)),
+        (
+            "triggering_obligation_oid",
+            v.triggering_obligation_oid
+                .map_or(Json::Null, |oid| h(&oid)),
+        ),
+        ("point_count", n(v.points.len() as u64)),
+        ("certificate_digest", h(&v.certificate_digest)),
+        ("legal_insolvency", s("not_judged")),
+    ]
 }

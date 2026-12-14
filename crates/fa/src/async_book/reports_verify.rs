@@ -277,10 +277,23 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         effective_through: Option<fa_time::DateDay>,
         budget: Option<u64>,
     ) -> Result<fa_lantern::ProcedureRun, BookError> {
+        self.run_procedure_detailed(cx, procedure, known_at, effective_through, budget)
+            .map(|(run, _)| run)
+    }
+
+    /// Keep supporting calculations from the same snapshot and work budget.
+    pub fn run_procedure_detailed(
+        &self,
+        cx: &PurposeContexts,
+        procedure: &dyn fa_lantern::Procedure,
+        known_at: Option<CommitSeq>,
+        effective_through: Option<fa_time::DateDay>,
+        budget: Option<u64>,
+    ) -> Result<(fa_lantern::ProcedureRun, fa_lantern::ProcedureDetail), BookError> {
         self.query(cx, |db, book| {
             let snapshot =
                 fa_lantern::Snapshot::read(db, &cx.query(), book, known_at, effective_through)?;
-            Ok(fa_lantern::run_over_metered(
+            Ok(fa_lantern::run_over_detailed(
                 &snapshot,
                 book,
                 procedure,

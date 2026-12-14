@@ -255,7 +255,7 @@ pub(crate) fn finding_json(f: &fa_lantern::Finding) -> Json {
     ])
 }
 
-pub(crate) fn finding_text(procedure: &str, finding: &fa_lantern::Finding) -> String {
+fn finding_text(procedure: &str, finding: &fa_lantern::Finding) -> String {
     let statistic = &finding.statistic;
     let value = fa_formats::format_exact_decimal(statistic.value, statistic.scale);
     format!(
@@ -500,7 +500,7 @@ fn fiscal_family(
     selection.emit(&ctx.out, &batch.scope, &batch.population)?;
     let mut ran = Vec::new();
     for run in &batch.runs {
-        emit_run(&ctx.out, run, None);
+        emit_run(&ctx.out, run, &fa_lantern::ProcedureDetail::None, None);
         ran.push(s(&run.procedure));
     }
     let refused = batch
@@ -583,7 +583,92 @@ fn emit_family(out: &super::Out, family: &str, ran: Vec<Json>, refused: Vec<Json
     );
 }
 
-fn emit_run(out: &super::Out, run: &fa_lantern::ProcedureRun, digest: Option<&str>) {
+fn liquidity_summary(out: &super::Out, scope: &fa_lantern::solvency::UnitCashFlowSolvency) -> Json {
+    use fa_lantern::solvency::SameDayOrder;
+    let unit = scope.unit_id;
+    let envelope = &scope.liquidity_envelope;
+    let ordering = match envelope.ordering {
+        SameDayOrder::ConservativeOutflowsFirst => "conservative_outflows_first",
+        SameDayOrder::EndOfDayNet => "end_of_day_net",
+    };
+    let trigger = envelope.triggering_obligation_oid.map(|oid| hex(&oid.0));
+    let entity = scope.entity.map(|vid| format!("{:032x}", vid.0));
+    let installment = scope.triggering_installment;
+    if !out.json {
+        out.line(format!(
+            "Unit {unit}, entity {}, {} through {}, {ordering}, first breach {}, peak deficit {}, minimum headroom {} (mantissas), triggering obligation {}",
+            entity.as_deref().unwrap_or("unassigned"),
+            envelope.as_of.render(), envelope.horizon_end.render(),
+            envelope.first_breach_date.map_or_else(|| "none".into(), |d| d.render()),
+            envelope.peak_deficit_mantissa, envelope.min_headroom_mantissa,
+            trigger.as_deref().unwrap_or("none"),
+        ));
+        if let Some((entry, ordinal, due, remaining)) = installment {
+            out.line(format!(
+                "  Entry E:{:032x} leg {ordinal} due {} with {remaining} remaining (mantissa)",
+                entry.0,
+                due.render()
+            ));
+        }
+    }
+    let day = |d: DateDay| Json::Int(i128::from(d.0));
+    obj(vec![
+        ("unit", Json::Int(i128::from(unit))),
+        ("entity", entity.map_or(Json::Null, s)),
+        (
+            "first_breach_date",
+            envelope
+                .first_breach_date
+                .map_or(Json::Null, |d| s(d.render())),
+        ),
+        ("as_of_day", day(envelope.as_of)),
+        ("horizon_end_day", day(envelope.horizon_end)),
+        ("ordering", s(ordering)),
+        (
+            "initial_cash_mantissa",
+            s(envelope.initial_cash.to_string()),
+        ),
+        (
+            "first_breach_day",
+            envelope.first_breach_date.map_or(Json::Null, day),
+        ),
+        (
+            "min_headroom_mantissa",
+            s(envelope.min_headroom_mantissa.to_string()),
+        ),
+        (
+            "peak_deficit_mantissa",
+            s(envelope.peak_deficit_mantissa.to_string()),
+        ),
+        ("triggering_obligation_oid", trigger.map_or(Json::Null, s)),
+        (
+            "triggering_entry",
+            installment.map_or(Json::Null, |(id, ..)| s(format!("{:032x}", id.0))),
+        ),
+        (
+            "triggering_ordinal",
+            installment.map_or(Json::Null, |(_, i, ..)| Json::Int(i128::from(i))),
+        ),
+        (
+            "triggering_due_date",
+            installment.map_or(Json::Null, |(_, _, due, _)| s(due.render())),
+        ),
+        (
+            "triggering_amount_mantissa",
+            installment.map_or(Json::Null, |(_, _, _, amount)| s(amount.to_string())),
+        ),
+        ("point_count", Json::Int(envelope.points.len() as i128)),
+        ("certificate_digest", s(hex(&envelope.certificate_digest))),
+        ("legal_insolvency", s("not_judged")),
+    ])
+}
+
+pub(crate) fn emit_run(
+    out: &super::Out,
+    run: &fa_lantern::ProcedureRun,
+    detail: &fa_lantern::ProcedureDetail,
+    digest: Option<&str>,
+) {
     // Human mode prints one finding per line; robot mode carries
     // them in the event alone (stdout is one JSON object a line).
     for f in run.findings.iter().filter(|_| !out.json) {
@@ -595,59 +680,70 @@ fn emit_run(out: &super::Out, run: &fa_lantern::ProcedureRun, digest: Option<&st
         run.findings.len(),
         run.population
     );
-    out.event_with_certificate(
-        "procedure_run",
-        vec![
-            ("procedure", s(&run.procedure)),
-            ("version", Json::Int(i128::from(run.version))),
-            ("claim", s(run.claim.name())),
-            ("evidence", s(&run.evidence)),
-            ("known_at", Json::Int(i128::from(run.coordinate.known_at.0))),
-            (
-                "effective_through",
-                run.coordinate
-                    .effective_through
-                    .map_or(Json::Null, |d| s(d.render())),
+    let mut fields = vec![
+        ("procedure", s(&run.procedure)),
+        ("version", Json::Int(i128::from(run.version))),
+        ("claim", s(run.claim.name())),
+        ("evidence", s(&run.evidence)),
+        ("known_at", Json::Int(i128::from(run.coordinate.known_at.0))),
+        (
+            "effective_through",
+            run.coordinate
+                .effective_through
+                .map_or(Json::Null, |d| s(d.render())),
+        ),
+        (
+            "parameters",
+            Json::Arr(
+                run.parameters
+                    .iter()
+                    .map(|(k, v)| obj(vec![("name", s(k.as_str())), ("value", Json::Int(*v))]))
+                    .collect(),
             ),
-            (
-                "parameters",
-                Json::Arr(
-                    run.parameters
-                        .iter()
-                        .map(|(k, v)| obj(vec![("name", s(k.as_str())), ("value", Json::Int(*v))]))
-                        .collect(),
-                ),
+        ),
+        (
+            "inputs",
+            Json::Arr(
+                run.inputs
+                    .iter()
+                    .map(|(k, v)| obj(vec![("name", s(k.as_str())), ("value", s(v.as_str()))]))
+                    .collect(),
             ),
-            (
-                "inputs",
-                Json::Arr(
-                    run.inputs
-                        .iter()
-                        .map(|(k, v)| obj(vec![("name", s(k.as_str())), ("value", s(v.as_str()))]))
-                        .collect(),
-                ),
-            ),
-            ("parameters_digest", s(hex(&run.parameters_digest))),
-            ("inputs_digest", s(hex(&run.inputs_digest))),
-            ("population", Json::Int(i128::from(run.population))),
-            (
-                "work",
-                obj(vec![
-                    ("entries", Json::Int(i128::from(run.work.entries))),
-                    ("legs", Json::Int(i128::from(run.work.legs))),
-                    ("comparisons", Json::Int(i128::from(run.work.comparisons))),
-                ]),
-            ),
-            (
-                "findings",
-                Json::Arr(run.findings.iter().map(finding_json).collect()),
-            ),
-            ("finding_count", Json::Int(run.findings.len() as i128)),
-            ("findings_digest", s(hex(&run.findings_digest))),
-        ],
-        &human,
-        digest,
-    );
+        ),
+        ("parameters_digest", s(hex(&run.parameters_digest))),
+        ("inputs_digest", s(hex(&run.inputs_digest))),
+        ("population", Json::Int(i128::from(run.population))),
+        (
+            "work",
+            obj(vec![
+                ("entries", Json::Int(i128::from(run.work.entries))),
+                ("legs", Json::Int(i128::from(run.work.legs))),
+                ("comparisons", Json::Int(i128::from(run.work.comparisons))),
+            ]),
+        ),
+        (
+            "findings",
+            Json::Arr(run.findings.iter().map(finding_json).collect()),
+        ),
+        ("finding_count", Json::Int(run.findings.len() as i128)),
+        ("findings_digest", s(hex(&run.findings_digest))),
+    ];
+    let rows = match detail {
+        fa_lantern::ProcedureDetail::ScheduledCashFlow(scopes) => Json::Arr(
+            scopes
+                .values()
+                .map(|scope| liquidity_summary(out, scope))
+                .collect(),
+        ),
+        fa_lantern::ProcedureDetail::None => {
+            if !out.json && run.procedure == fa_lantern::cutoff::SolvencyCashFlowTest::ID {
+                out.line("Unscheduled book screen. No contractual breach date is available.");
+            }
+            Json::Null
+        }
+    };
+    fields.push(("liquidity_envelopes", rows));
+    out.event_with_certificate("procedure_run", fields, &human, digest);
 }
 
 /// `fa procedure list`, `fa procedure run <id>`, and `fa procedure calibrate`:
@@ -857,7 +953,7 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     .map(|text| parse_vid(text.strip_prefix("E:").unwrap_or(text), "--source"))
                     .transpose()?,
             };
-            let (run, artifact) = if let Some(cap) = &protected_cap {
+            let (run, detail, artifact) = if let Some(cap) = &protected_cap {
                 let request = fa::ProcedureRequest {
                     procedure: id.to_string(),
                     version,
@@ -870,9 +966,13 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 if certify {
                     let certified = book.certify_procedure_with_history(who, cap, &request)??;
                     let artifact = fa::ReportArtifact::try_from(&certified.certificate)?;
-                    (certified.report, Some(artifact))
+                    (certified.report, certified.detail, Some(artifact))
                 } else {
-                    (book.run_procedure_with_history(who, cap, &request)??, None)
+                    (
+                        book.run_procedure_with_history(who, cap, &request)??,
+                        fa_lantern::ProcedureDetail::None,
+                        None,
+                    )
                 }
             } else {
                 let built = match version {
@@ -882,10 +982,21 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     None => fa_lantern::catalog::build(id, params, inputs),
                 }
                 .map_err(lantern_usage)?;
-                (
-                    book.run_procedure(built.as_ref(), known_at, effective_through, budget)?,
-                    None,
-                )
+                if id == fa_lantern::cutoff::SolvencyCashFlowTest::ID {
+                    let (run, detail) = book.run_procedure_detailed(
+                        built.as_ref(),
+                        known_at,
+                        effective_through,
+                        budget,
+                    )?;
+                    (run, detail, None)
+                } else {
+                    (
+                        book.run_procedure(built.as_ref(), known_at, effective_through, budget)?,
+                        fa_lantern::ProcedureDetail::None,
+                        None,
+                    )
+                }
             };
             let retained = artifact
                 .as_ref()
@@ -901,7 +1012,7 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     .effective_through
                     .map_or_else(|| "all".into(), |day| format!("through:{}", day.render())),
             );
-            emit_run(out, &run, digest.as_deref());
+            emit_run(out, &run, &detail, digest.as_deref());
             if let (Some(artifact), Some((bytes, retained))) = (artifact.as_ref(), retained) {
                 notary::emit_report_artifact(
                     out,

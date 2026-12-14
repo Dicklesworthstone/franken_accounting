@@ -380,6 +380,17 @@ impl Book {
         with_store!(&self.store, core => core.run_procedure(&self.purposes(), procedure, known_at, effective_through, budget))
     }
 
+    /// Keep the supporting calculation, including funded maturity schedules.
+    pub fn run_procedure_detailed(
+        &self,
+        procedure: &dyn fa_lantern::Procedure,
+        known_at: Option<CommitSeq>,
+        effective_through: Option<fa_time::DateDay>,
+        budget: Option<u64>,
+    ) -> Result<(fa_lantern::ProcedureRun, fa_lantern::ProcedureDetail), BookError> {
+        with_store!(&self.store, core => core.run_procedure_detailed(&self.purposes(), procedure, known_at, effective_through, budget))
+    }
+
     /// Incrementally advance a derived bitemporal Z-set projection index via
     /// `delta_since` (`fa-r8zg.8`, `FA-INV-04`, Doctrine #8 capability-checked).
     pub fn advance_projection_index(

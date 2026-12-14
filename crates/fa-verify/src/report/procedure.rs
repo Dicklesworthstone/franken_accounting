@@ -144,6 +144,9 @@ pub struct VerifiedProcedure {
     /// Reconstructed native comparison charges, including correction lineage.
     pub comparisons: u64,
     pub findings: Vec<VerifiedProcedureFinding>,
+    /// Independently reconstructed from original scheduled legs, even for
+    /// scopes with no breach. Absent on the unscheduled book screen.
+    pub liquidity_envelopes: Option<crate::solvency::VerifiedLiquidityEnvelopes>,
     pub parameters_digest: [u8; 32],
     pub inputs_digest: [u8; 32],
     pub findings_digest: [u8; 32],
@@ -826,6 +829,7 @@ fn recompute_with_intercompany(
             findings.push(finding);
         }
     }
+    let mut liquidity_envelopes = None;
     if profile == VerifiedProcedureParameters::SameSameSame {
         (findings, live_legs, comparisons) = exact_duplicates(&entries, &grouped_population)?;
     } else if profile == VerifiedProcedureParameters::Weekend {
@@ -853,8 +857,10 @@ fn recompute_with_intercompany(
             registry,
         )?;
     } else if profile.is_balance_screen() {
-        (findings, live_entries, live_legs, comparisons) =
-            balance_screens::replay(profile, &grouped_population, effective_through, registry)?;
+        (
+            (findings, live_entries, live_legs, comparisons),
+            liquidity_envelopes,
+        ) = balance_screens::replay(profile, &grouped_population, effective_through, registry)?;
     } else if let VerifiedProcedureParameters::PonziNetInvestment { cohort_window_days } = profile {
         (findings, live_legs, comparisons) =
             ponzi::replay(&grouped_population, cohort_window_days, registry)?;
@@ -1053,6 +1059,7 @@ fn recompute_with_intercompany(
             live_legs,
             comparisons,
             findings,
+            liquidity_envelopes,
             parameters_digest,
             inputs_digest,
             findings_digest,

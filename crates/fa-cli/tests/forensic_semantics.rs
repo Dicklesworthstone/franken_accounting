@@ -37,6 +37,12 @@ fn integer(value: &Json, key: &str) -> i128 {
 /// Runs `fa --book <book> <args> --json`; every line is checked against the
 /// verb registry. Returns the exit code and the single envelope.
 fn run(book: &Path, args: &[&str]) -> (i32, Json) {
+    let (code, mut events) = run_events(book, args);
+    assert_eq!(events.len(), 1, "{args:?}: {events:?}");
+    (code, events.pop().unwrap())
+}
+
+fn run_events(book: &Path, args: &[&str]) -> (i32, Vec<Json>) {
     let output = Command::new(env!("CARGO_BIN_EXE_fa"))
         .arg("--book")
         .arg(book)
@@ -49,15 +55,17 @@ fn run(book: &Path, args: &[&str]) -> (i32, Json) {
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     let registry = fa_cli::verbs::registry().unwrap();
-    let lines: Vec<&str> = stdout.lines().collect();
-    assert_eq!(lines.len(), 1, "{args:?}: {stdout}\n{stderr}");
-    registry
-        .check_line(lines[0])
-        .unwrap_or_else(|error| panic!("{args:?}: {error}\n{stdout}\n{stderr}"));
-    (
-        output.status.code().unwrap_or(-1),
-        json::parse(lines[0]).unwrap(),
-    )
+    assert!(!stdout.is_empty(), "{args:?}: {stderr}");
+    let events = stdout
+        .lines()
+        .map(|line| {
+            registry
+                .check_line(line)
+                .unwrap_or_else(|error| panic!("{args:?}: {error}\n{stdout}\n{stderr}"));
+            json::parse(line).unwrap()
+        })
+        .collect();
+    (output.status.code().unwrap_or(-1), events)
 }
 
 fn ok(book: &Path, args: &[&str]) -> Json {
@@ -191,6 +199,70 @@ fn due(on: &str, amount: &str) -> String {
     format!(
         r#""obligation_maturity":[{{"ordinal":1,"status":"contractual","installments":[{{"due_date":"{on}","amount":"{amount} USD"}}]}}]"#
     )
+}
+
+fn check_signed_liquidity(f: &Fixture, paths: &[Json]) {
+    let certificate = f.dir.join("liquidity.cert");
+    let file = certificate.to_str().unwrap();
+    let (code, events) = run_events(
+        &f.book,
+        &[
+            "procedure",
+            "run",
+            "solvency.cash_flow_test@6",
+            "--effective-through",
+            "2026-04-30",
+            "--certificate-out",
+            file,
+        ],
+    );
+    assert_eq!(code, 0, "{events:?}");
+    assert_eq!(events.len(), 2);
+    assert_eq!(rows(data(&events[0]), "liquidity_envelopes"), paths);
+    // An intervening posting must not leak into a historical replay.
+    f.post(
+        "later-capital",
+        "2026-04-25",
+        &[
+            ("debit", "1000", "200.00", None),
+            ("credit", "3000", "200.00", None),
+        ],
+    );
+    let replayed = ok(&f.book, &["replay", file]);
+    assert_eq!(data(&replayed), data(&events[0]));
+    let checkpoint = ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
+    let key = text(data(&checkpoint), "public_key");
+    let bundle = f.dir.join("liquidity.fab");
+    let receipt = f.dir.join("liquidity.receipt");
+    ok(
+        &f.book,
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            file,
+            "--out",
+            bundle.to_str().unwrap(),
+            "--receipt-out",
+            receipt.to_str().unwrap(),
+        ],
+    );
+    let recipient = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+        .arg("report")
+        .arg(&bundle)
+        .args(["--key", key, "--receipt"])
+        .arg(&receipt)
+        .arg("--json")
+        .output()
+        .unwrap();
+    let stdout = std::str::from_utf8(&recipient.stdout).unwrap();
+    assert_eq!(recipient.status.code(), Some(0), "{stdout}");
+    let result = json::parse(stdout).unwrap();
+    let independent = rows(&result, "checks")
+        .iter()
+        .find_map(|check| check.get("detail")?.get("liquidity_envelopes")?.as_arr())
+        .expect("the independent report verifier publishes the reconstructed paths");
+    assert_eq!(independent, paths);
 }
 
 /// `(second word of the narrative, statistic value)` of each finding, sorted:
@@ -747,8 +819,48 @@ fn obligation_maturity_declared_at_posting_decides_cash_flow_solvency() {
         )
     };
 
-    let (code, dec31) = solvency(&book_with("2026-12-31", true, false));
+    let scheduled = book_with("2026-12-31", true, false);
+    let (code, dec31) = solvency(&scheduled);
     assert_eq!(code, 0, "{}", dec31.render());
+    let paths = rows(data(&dec31), "liquidity_envelopes");
+    assert_eq!(paths.len(), 1);
+    let path = &paths[0];
+    assert_eq!(text(path, "first_breach_date"), "2026-05-15");
+    assert_eq!(text(path, "initial_cash_mantissa"), "10000");
+    assert_eq!(text(path, "peak_deficit_mantissa"), "5000");
+    assert_eq!(text(path, "min_headroom_mantissa"), "-5000");
+    assert_eq!(text(path, "ordering"), "conservative_outflows_first");
+    assert_eq!(text(path, "triggering_obligation_oid").len(), 64);
+    assert_eq!(text(path, "triggering_entry").len(), 32);
+    assert_eq!(integer(path, "triggering_ordinal"), 1);
+    assert_eq!(text(path, "triggering_due_date"), "2026-05-15");
+    assert_eq!(text(path, "triggering_amount_mantissa"), "15000");
+    assert_eq!(text(path, "certificate_digest").len(), 64);
+    assert_eq!(integer(path, "point_count"), 2);
+    let funded = ok(
+        &scheduled.book,
+        &[
+            "procedure",
+            "run",
+            "solvency.cash_flow_test",
+            "--effective-through",
+            "2026-04-30",
+            "--param",
+            "horizon_days=14",
+        ],
+    );
+    assert!(rows(data(&funded), "findings").is_empty());
+    let clear = &rows(data(&funded), "liquidity_envelopes")[0];
+    assert_eq!(clear.get("first_breach_date"), Some(&Json::Null));
+    assert_eq!(clear.get("triggering_obligation_oid"), Some(&Json::Null));
+    assert_eq!(clear.get("triggering_entry"), Some(&Json::Null));
+    assert_eq!(text(clear, "min_headroom_mantissa"), "10000");
+    assert_eq!(text(clear, "peak_deficit_mantissa"), "0");
+    assert_ne!(
+        text(path, "certificate_digest"),
+        text(clear, "certificate_digest")
+    );
+    check_signed_liquidity(&scheduled, paths);
     let (value, narrative) = shortfall(&dec31);
     assert_eq!(value, 5_000, "{narrative}");
     for part in [
@@ -765,6 +877,10 @@ fn obligation_maturity_declared_at_posting_decides_cash_flow_solvency() {
     assert_eq!(code, 0, "{}", may20.render());
     let (value, narrative) = shortfall(&may20);
     assert_eq!(value, 105_000, "{narrative}");
+    let later = &rows(data(&may20), "liquidity_envelopes")[0];
+    assert_eq!(text(later, "first_breach_date"), "2026-05-15");
+    assert_eq!(text(later, "peak_deficit_mantissa"), "105000");
+    assert_eq!(integer(later, "point_count"), 3);
     assert!(
         narrative.contains("maturing_obligations=115000")
             && narrative.contains("deferred_obligations=0"),

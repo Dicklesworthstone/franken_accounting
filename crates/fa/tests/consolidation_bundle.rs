@@ -371,6 +371,7 @@ impl Group {
                     pair_key: key.into(),
                     left_leg: if revenue_expense { 1 } else { 0 },
                     right_leg: if revenue_expense { 2 } else { 3 },
+                    difference_leg: None,
                 }],
             })
             .unwrap();

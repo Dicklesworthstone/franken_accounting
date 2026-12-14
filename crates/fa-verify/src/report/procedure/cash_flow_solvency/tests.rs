@@ -132,6 +132,48 @@ fn replay(entries: &[Entry], registry: &Registry, horizon: u32) -> Result<Replay
         registry,
     )
     .and_then(|result| result.ok_or_else(|| invalid("fixture did not select scheduled method")))
+    .map(|(run, _)| run)
+}
+
+#[test]
+fn scheduled_liquidity_replays_the_first_unfunded_installment_in_canonical_order() {
+    let (entries, registry) = fixture();
+    let replay_at = |days| {
+        replay_if_scheduled(
+            &entries.iter().rev().collect::<Vec<_>>(),
+            Some(30),
+            days,
+            &registry,
+        )
+        .unwrap()
+        .unwrap()
+        .1
+        .remove(&(1, None))
+        .unwrap()
+        .envelope
+    };
+    let earlier = replay_at(29);
+    assert_eq!(earlier.first_breach_date, None);
+    assert_eq!(earlier.min_headroom_mantissa, 100);
+    assert_eq!(earlier.points[1].outflows, 200);
+    let path = replay_at(30);
+    assert_eq!(path.first_breach_date, Some(60));
+    assert_eq!(path.peak_deficit_mantissa, 500);
+    assert_eq!(path.points[2].opening_cash, 100);
+    assert_eq!(path.points[2].outflows, 600);
+    let oid = hash_parts(
+        b"fa:solvency-obligation-oid:v1",
+        &[
+            &3u128.to_le_bytes(),
+            &1u16.to_le_bytes(),
+            &60i32.to_le_bytes(),
+        ],
+    );
+    assert_eq!(path.triggering_obligation_oid, Some(oid));
+    assert_ne!(path.certificate_digest, earlier.certificate_digest);
+    let extended = replay_at(31);
+    assert_eq!(extended.triggering_obligation_oid, Some(oid));
+    assert_eq!(extended.peak_deficit_mantissa, 1_200);
 }
 
 #[test]
