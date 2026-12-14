@@ -752,10 +752,12 @@ pub(crate) fn evaluate_cash_flow_position(
                         ),
                     });
                 }
-                let mut sorted_inst = ob.installments.clone();
-                sorted_inst.sort_by_key(|i| i.due_date);
+                // Explicit schedules may split a single due date over several
+                // rows. The payment identity is (entry, leg, date), so group
+                // before chronological relief and emit one outflow per OID.
+                let mut by_date = BTreeMap::new();
                 let mut inst_total = 0i128;
-                for inst in &sorted_inst {
+                for inst in &ob.installments {
                     if inst.amount <= 0 {
                         return Err(LanternError::Parameter {
                             procedure: procedure.into(),
@@ -764,6 +766,8 @@ pub(crate) fn evaluate_cash_flow_position(
                         });
                     }
                     inst_total = amount_sum(inst_total, inst.amount, "installment sum")?;
+                    let total = by_date.entry(inst.due_date).or_default();
+                    *total = amount_sum(*total, inst.amount, "installments by due date")?;
                 }
 
                 // Installments may state either the original schedule (`inst_total == open_leg.original`,
@@ -784,30 +788,22 @@ pub(crate) fn evaluate_cash_flow_position(
                     });
                 };
 
-                for inst in sorted_inst {
-                    let relieved = to_relieve.min(inst.amount);
+                for (due_date, amount) in by_date {
+                    let relieved = to_relieve.min(amount);
                     to_relieve = amount_difference(to_relieve, relieved, "installment relief")?;
-                    let remaining =
-                        amount_difference(inst.amount, relieved, "installment remaining")?;
+                    let remaining = amount_difference(amount, relieved, "installment remaining")?;
                     if remaining == 0 {
                         continue;
                     }
-                    let due = remaining_installments
-                        .entry((entry_vid, ordinal, inst.due_date))
-                        .or_default();
-                    *due = amount_sum(*due, remaining, "remaining installments by due date")?;
-                    if inst.due_date <= horizon_end {
+                    remaining_installments.insert((entry_vid, ordinal, due_date), remaining);
+                    if due_date <= horizon_end {
                         acc.maturing_obligations = amount_sum(
                             acc.maturing_obligations,
                             remaining,
                             "maturing obligations sum",
                         )?;
-                        acc.selected_obligations.push((
-                            entry_vid,
-                            ordinal,
-                            inst.due_date,
-                            remaining,
-                        ));
+                        acc.selected_obligations
+                            .push((entry_vid, ordinal, due_date, remaining));
                     } else {
                         acc.deferred_obligations = amount_sum(
                             acc.deferred_obligations,

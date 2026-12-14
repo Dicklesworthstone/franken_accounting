@@ -2703,6 +2703,7 @@ fn linked_commitments_match_remaining_installments_across_the_horizon() {
 
     // An explicit schedule can split the same due date over several rows.
     // Match the aggregate remaining payment, irrespective of row order.
+    let unsplit = &unit.liquidity_envelope;
     for may_amounts in [[110, 50], [50, 110]] {
         let mut split = schedule.clone();
         split.obligations[0].installments = vec![
@@ -2721,6 +2722,11 @@ fn linked_commitments_match_remaining_installments_across_the_horizon() {
         ];
         let report = evaluate(&split, 30).unwrap();
         let unit = &report.units[&(usd.0, None)];
+        assert_eq!(
+            unit.selected_obligations,
+            [(VId(20), 2, day(2026, 5, 10), 60)]
+        );
+        assert_eq!(&unit.liquidity_envelope, unsplit);
         assert_eq!(unit.maturing_obligations, 60);
         assert_eq!(unit.deferred_obligations, 190);
         assert_eq!(unit.maturing_commitments, 70);
