@@ -1438,6 +1438,8 @@ fn async_book_database_creation_observes_injected_write_failure() {
 ///   `AccessEvent` before delivering the certified trial balance.
 #[test]
 fn access_event_enospc_blocks_read_and_crash_preserves_pre_disclosure_order() {
+    use fa_model::AccountType;
+
     under_lab(37, |root| async move {
         let cx = PurposeContexts::narrow_runtime_root(&root);
         let backing = cx.commit().with_restriction(MemVfs::new).unwrap();
@@ -1456,7 +1458,7 @@ fn access_event_enospc_blocks_read_and_crash_preserves_pre_disclosure_order() {
         .unwrap();
         let owner = VId(1);
         let schema_cap = Capability::embedded(owner, &["schema_change", "post", "read"]).unwrap();
-        let period_cap = Capability::embedded(owner, &["period_control"]).unwrap();
+        let period_cap = Capability::embedded(owner, &["close"]).unwrap();
         book.install_chart(
             &cx,
             &[
@@ -1498,30 +1500,24 @@ fn access_event_enospc_blocks_read_and_crash_preserves_pre_disclosure_order() {
             "FY2026-P03",
             PeriodTransition::Open,
             owner,
+            1,
             b"open-mar",
             &period_cap,
-            None,
         )
         .await
         .unwrap()
         .unwrap();
-        let doc = book
-            .add_document(
-                &cx,
-                Document::new(
-                    DocumentKind::Receipt,
-                    EvidenceGrade::HumanUpload,
-                    b"receipt".to_vec(),
-                ),
-                owner,
-                &schema_cap,
-            )
-            .await
-            .unwrap()
-            .unwrap();
         let book_id = book.context().book_id;
+        let receipt = fa_journal::Document {
+            book_id,
+            kind: 3, // Receipt
+            mime: "text/plain".into(),
+            grade: 3, // HumanUpload
+            retrieved_by: owner,
+            bytes: b"Receipt: March sale, USD 50.00".to_vec(),
+        };
+        book.add_document(&cx, &receipt).await.unwrap().unwrap();
         let mut proposal = EntryPayload {
-            schema_major: 1,
             schema_minor: 0,
             book_id,
             branch_id: Id128::TRUNK,
@@ -1530,8 +1526,12 @@ fn access_event_enospc_blocks_read_and_crash_preserves_pre_disclosure_order() {
             document_date: None,
             effective_period: None,
             principal_ref: owner,
+            session_ref: None,
             idempotency_key: b"access-sale-1".to_vec(),
-            origin: EntryOrigin::Manual,
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([1; 32]),
+                intent_kind: 1,
+            },
             description: book.seal_text(&cx, "March sale").unwrap(),
             legs: vec![
                 LegPayload::simple(
@@ -1547,11 +1547,8 @@ fn access_event_enospc_blocks_read_and_crash_preserves_pre_disclosure_order() {
             ],
             unit_totals: Vec::new(),
             base_totals: None,
-            evidence: vec![EvidenceRef {
-                document_oid: doc.oid,
-                doc_commit: doc.doc_commit,
-                role: 0,
-            }],
+            evidence: vec![receipt.evidence_ref(1)],
+            tags: Vec::new(),
             external_ids: Vec::new(),
             supersession: Vec::new(),
             pending: None,
@@ -1564,7 +1561,7 @@ fn access_event_enospc_blocks_read_and_crash_preserves_pre_disclosure_order() {
             PostRequest {
                 proposal,
                 approvals: Vec::new(),
-                capability: schema_cap.clone(),
+                capability: schema_cap,
                 plan_certificate: None,
             },
         )
@@ -1678,10 +1675,16 @@ fn access_event_enospc_blocks_read_and_crash_preserves_pre_disclosure_order() {
             .unwrap();
         assert_ne!(retry_record.vid, recorded.vid);
         assert!(retry_record.recorded_at > recorded.recorded_at);
-        let tb = book
-            .trial_balance(&cx, &["FY2026-P03"], Some(retry_record.observed_at))
+        assert_eq!(retry_record.observed_at, recorded.recorded_at);
+        book.prepare_report_history(&cx, regulator, &reg_cap, Some(retry_record.observed_at))
+            .await
             .unwrap()
             .unwrap();
+        let tb = book
+            .trial_balance_at(&cx, &["FY2026-P03".into()], Some(retry_record.observed_at))
+            .unwrap();
+        assert_eq!(tb.known_at, retry_record.observed_at);
+        assert_eq!(tb.unit_totals.get(&usd.0), Some(&(5_000, 5_000)));
         assert_eq!(tb.rows.len(), 2);
         let final_log = book.access_log(&cx, CommitSeq(0)).await.unwrap();
         assert_eq!(final_log.len(), 2);
