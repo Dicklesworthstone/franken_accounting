@@ -1613,11 +1613,8 @@ impl ProcedureCertificate {
                 "procedure registry does not declare this algorithm version",
             ));
         }
-        let mut request = ProcedureRequest::new(&self.report.procedure, catalog::Inputs::default())
-            .map_err(lantern_error)?;
-        request.version = Some(self.report.version);
-        request.parameters =
-            Params::for_version(&self.report.procedure, request.version).map_err(lantern_error)?;
+        // Preserve the certificate identity refusal for a retired algorithm
+        // before resolving the selected version's parameter defaults.
         let row = fa_lantern::bind_version(&self.report.procedure, self.report.version).map_err(
             |error| match error {
                 fa_lantern::LanternError::Version { .. } => {
@@ -1626,6 +1623,16 @@ impl ProcedureCertificate {
                 other => lantern_error(other),
             },
         )?;
+        let mut request = ProcedureRequest {
+            procedure: self.report.procedure.clone(),
+            version: Some(row.version),
+            parameters: Params::for_version(&self.report.procedure, Some(row.version))
+                .map_err(lantern_error)?,
+            inputs: catalog::Inputs::default(),
+            known_at: Some(self.known_at()),
+            effective_through: self.report.coordinate.effective_through,
+            budget: None,
+        };
         if row.version != self.report.version
             || row.claim != self.report.claim
             || row.evidence != self.report.evidence
@@ -1671,8 +1678,6 @@ impl ProcedureCertificate {
         if built.inputs() != self.report.inputs {
             return Err(invalid("procedure declared handles differ"));
         }
-        request.known_at = Some(self.known_at());
-        request.effective_through = self.report.coordinate.effective_through;
         Ok(request)
     }
 }
