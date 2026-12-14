@@ -891,8 +891,13 @@ fn explain_refusal_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         row.cite,
         row.owners.join(", ")
     );
+    let outcome_class = if catalog.is_durable_outcome(&row.code) {
+        "durable-outcome"
+    } else {
+        "ephemeral"
+    };
     let human = format!(
-        "{} ({}) · exit {} ({})\ncite: {}\nfix:  {}",
+        "{} ({}) · exit {} ({}, {outcome_class})\ncite: {}\nfix:  {}",
         row.code, row.name, row.exit, row.exit_name, row.cite, row.fix
     );
     out.event(

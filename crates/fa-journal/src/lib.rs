@@ -201,8 +201,9 @@ pub use migration::{
     run_entries, tie_out, transition_run, visible_at,
 };
 pub use outcome::{
-    OutcomeRebuild, OutcomeRebuildPreview, PreparedOutcomeRebuild, prepare_outcome_rebuild,
-    publish_outcome_rebuild,
+    DurableRefusal, OutcomeRebuild, OutcomeRebuildPreview, PostOutcome, PreparedOutcomeRebuild,
+    post_recording_refusal, post_recording_refusal_with_crash, prepare_outcome_rebuild,
+    publish_outcome_rebuild, read_durable_refusal,
 };
 pub use period::{
     OpeningEffects, OriginallyReported, PeriodCheck, PeriodTransitionRecord, PeriodVerification,

@@ -4333,3 +4333,341 @@ fn year_end_close_native_preparation_cannot_miss_an_appended_contribution() {
     assert!(read_entry(&h.db, entry).unwrap().is_none());
     assert_eq!(year_end_close_net(&h, h.revenue, head), -20_099);
 }
+
+#[test]
+fn durable_refusal_records_once_replays_identically_after_period_open_and_conflicts_on_change() {
+    let mut h = harness();
+    let ctx = h.ctx();
+    let unbalanced_legs = vec![
+        LegPayload::simple(Side::Debit, h.rent, Amount::new(h.usd, 12_000)),
+        LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, 11_900)),
+    ];
+    let unbalanced = h.proposal(unbalanced_legs, b"dur-unbal-1", EntryClass::ORIGINAL);
+    let req = h.request(unbalanced.clone(), &["post"]);
+    let ovid =
+        fa_model::intent_outcome_vid(h.book.book_id, &PRINCIPAL.0.to_le_bytes(), b"dur-unbal-1");
+    let before = h.db.frontier().unwrap();
+
+    let first = h
+        .runtime
+        .block_on(post_recording_refusal(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            req.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let (first_refusal, first_seq) = match first {
+        PostOutcome::Refused {
+            refusal,
+            outcome,
+            recorded_at,
+            already_recorded,
+        } => {
+            assert!(!already_recorded);
+            assert_eq!(outcome, ovid);
+            assert_eq!((refusal.code, refusal.exit), ("FA-REF-001", exit::REFUSAL));
+            assert!(recorded_at > before);
+            (refusal, recorded_at)
+        }
+        other => panic!("expected recorded durable refusal, got {other:?}"),
+    };
+    assert!(
+        h.db.vertex(entry_vid(
+            h.book.book_id,
+            &PRINCIPAL.0.to_le_bytes(),
+            b"dur-unbal-1",
+        ))
+        .unwrap()
+        .is_none(),
+        "a durable refusal must never create an Entry vertex"
+    );
+    let (stored, stored_seq) = read_durable_refusal(&h.db, &ctx.query(), ovid)
+        .unwrap()
+        .expect("durable refusal stored");
+    assert_eq!(stored_seq, first_seq);
+    assert_eq!(stored.refusal_code, "FA-REF-001");
+    assert_eq!(stored.exit, exit::REFUSAL);
+    assert!(verify_projections(&h.db, &h.book, None).unwrap().is_green());
+
+    // Exact retry returns the same durable refusal without advancing the book.
+    let head_after_first = h.db.frontier().unwrap();
+    let retry = h
+        .runtime
+        .block_on(post_recording_refusal(&mut h.db, &ctx, &h.book, req))
+        .unwrap()
+        .unwrap();
+    match retry {
+        PostOutcome::Refused {
+            refusal,
+            outcome,
+            recorded_at,
+            already_recorded,
+        } => {
+            assert!(already_recorded);
+            assert_eq!(outcome, ovid);
+            assert_eq!(recorded_at, first_seq);
+            assert_eq!(refusal.code, first_refusal.code);
+            assert_eq!(refusal.message, first_refusal.message);
+        }
+        other => panic!("expected idempotent durable refusal retry, got {other:?}"),
+    }
+    assert_eq!(h.db.frontier().unwrap(), head_after_first);
+
+    // Differing request on the same key conflicts (FA-REF-032) without disclosing the refusal.
+    let fixed = h.proposal(h.rent_legs(12_000), b"dur-unbal-1", EntryClass::ORIGINAL);
+    let conflict = h
+        .runtime
+        .block_on(post_recording_refusal(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            h.request(fixed.clone(), &["post"]),
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (conflict.code, conflict.exit),
+        (code::IDEMPOTENCY_CONFLICT, exit::CONFLICT)
+    );
+    assert_eq!(h.db.frontier().unwrap(), head_after_first);
+    let plain_conflict = h.post(h.request(fixed, &["post"])).unwrap_err();
+    assert_eq!(
+        (plain_conflict.code, plain_conflict.exit),
+        (code::IDEMPOTENCY_CONFLICT, exit::CONFLICT)
+    );
+
+    // Period-law durable refusal in a Future period stays bound to its key even
+    // after the period opens, across both post_recording_refusal and plain post.
+    let mut april_prop = h.proposal(h.rent_legs(5_000), b"dur-future-1", EntryClass::ORIGINAL);
+    april_prop.effective_date = DateDay::from_ymd(2026, 4, 10).unwrap();
+    let april_req = h.request(april_prop.clone(), &["post"]);
+    let period_refusal = h
+        .runtime
+        .block_on(post_recording_refusal(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            april_req.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let april_seq = match period_refusal {
+        PostOutcome::Refused {
+            refusal,
+            recorded_at,
+            already_recorded,
+            ..
+        } => {
+            assert!(!already_recorded);
+            assert_eq!((refusal.code, refusal.exit), ("FA-REF-010", exit::SAFETY));
+            recorded_at
+        }
+        other => panic!("expected durable FA-REF-010 refusal, got {other:?}"),
+    };
+    h.transition("FY2026-P04", PeriodTransition::Open, b"open-apr")
+        .expect("open April");
+    let head_after_open = h.db.frontier().unwrap();
+    let plain_retry = h.post(april_req.clone()).unwrap_err();
+    assert_eq!(
+        (plain_retry.code, plain_retry.exit),
+        ("FA-REF-010", exit::SAFETY)
+    );
+    let rec_retry = h
+        .runtime
+        .block_on(post_recording_refusal(&mut h.db, &ctx, &h.book, april_req))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        rec_retry,
+        PostOutcome::Refused {
+            recorded_at,
+            already_recorded: true,
+            ..
+        } if recorded_at == april_seq
+    ));
+    assert_eq!(h.db.frontier().unwrap(), head_after_open);
+
+    // A fresh key posts normally into the newly opened period.
+    let mut fresh_april = april_prop;
+    fresh_april.idempotency_key = b"dur-future-2".to_vec();
+    let committed = h
+        .runtime
+        .block_on(post_recording_refusal(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            h.request(fresh_april, &["post"]),
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        committed,
+        PostOutcome::Committed(Posted::Committed { .. })
+    ));
+}
+
+#[test]
+fn non_durable_and_unauthorized_refusals_never_record_or_disclose_outcomes() {
+    let mut h = harness();
+    let ctx = h.ctx();
+    let unbalanced_legs = vec![
+        LegPayload::simple(Side::Debit, h.rent, Amount::new(h.usd, 5_000)),
+        LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, 4_900)),
+    ];
+    let prop = h.proposal(unbalanced_legs, b"unauth-dur-1", EntryClass::ORIGINAL);
+    let ovid =
+        fa_model::intent_outcome_vid(h.book.book_id, &PRINCIPAL.0.to_le_bytes(), b"unauth-dur-1");
+    let before = h.db.frontier().unwrap();
+
+    // 1. Missing op (FA-REF-011), Agent profile (FA-REF-013), and expired capability (FA-REF-014)
+    //    must NEVER record an IntentOutcome.
+    let no_post = h.request(prop.clone(), &["read"]);
+    let r = h
+        .runtime
+        .block_on(post_recording_refusal(&mut h.db, &ctx, &h.book, no_post))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!((r.code, r.exit), ("FA-REF-011", exit::SAFETY));
+    assert_eq!(h.db.frontier().unwrap(), before);
+    assert!(h.db.vertex(ovid).unwrap().is_none());
+
+    let mut agent_req = h.request(prop.clone(), &["post"]);
+    agent_req.capability = fa_policy::Capability::embedded_agent(PRINCIPAL, &["post"]).unwrap();
+    let r = h
+        .runtime
+        .block_on(post_recording_refusal(&mut h.db, &ctx, &h.book, agent_req))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!((r.code, r.exit), ("FA-REF-013", exit::SAFETY));
+    assert_eq!(h.db.frontier().unwrap(), before);
+    assert!(h.db.vertex(ovid).unwrap().is_none());
+
+    let mut expired_req = h.request(prop.clone(), &["post"]);
+    expired_req.capability = expired_req.capability.expires_at_seq(CommitSeq(0));
+    let r = h
+        .runtime
+        .block_on(post_recording_refusal(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            expired_req,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!((r.code, r.exit), ("FA-REF-014", exit::SAFETY));
+    assert_eq!(h.db.frontier().unwrap(), before);
+    assert!(h.db.vertex(ovid).unwrap().is_none());
+
+    // 2. Now record a legitimate durable refusal, then confirm an unauthorized
+    //    caller retrying the same key is refused BEFORE observing the recorded refusal.
+    let recorded = h
+        .runtime
+        .block_on(post_recording_refusal(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            h.request(prop.clone(), &["post"]),
+        ))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(recorded, PostOutcome::Refused { .. }));
+    let head = h.db.frontier().unwrap();
+
+    let unauth_retry = h
+        .runtime
+        .block_on(post_recording_refusal(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            h.request(prop, &["read"]),
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (unauth_retry.code, unauth_retry.exit),
+        ("FA-REF-011", exit::SAFETY)
+    );
+    assert_eq!(h.db.frontier().unwrap(), head);
+}
+
+#[test]
+fn competing_refusal_never_overwrites_committed_outcome_and_tampered_refusal_is_detected() {
+    let mut h = harness();
+    let ctx = h.ctx();
+    let valid = h.proposal(h.rent_legs(8_000), b"winner-key-1", EntryClass::ORIGINAL);
+    let posted = h.post(h.request(valid, &["post"])).unwrap();
+    let winner_ref = posted.entry_ref();
+    let head_after_win = h.db.frontier().unwrap();
+
+    // A competing unbalanced request reusing the committed key must conflict
+    // (FA-REF-032) and leave the winning entry and IntentOutcome untouched.
+    let unbalanced_legs = vec![
+        LegPayload::simple(Side::Debit, h.rent, Amount::new(h.usd, 8_000)),
+        LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, 7_900)),
+    ];
+    let competing = h.proposal(unbalanced_legs, b"winner-key-1", EntryClass::ORIGINAL);
+    let conflict = h
+        .runtime
+        .block_on(post_recording_refusal(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            h.request(competing, &["post"]),
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (conflict.code, conflict.exit),
+        (code::IDEMPOTENCY_CONFLICT, exit::CONFLICT)
+    );
+    assert_eq!(h.db.frontier().unwrap(), head_after_win);
+    assert!(read_entry(&h.db, winner_ref.vid).unwrap().is_some());
+
+    // Planted negative: a forged non-durable RefusalClaim vertex is caught by verify_projections.
+    let mut forged_bytes = Vec::new();
+    let mut w = fa_model::Writer::new();
+    w.fixed(b"FA-REFUSAL-OUTCOME\0")
+        .u16(1)
+        .u16(0)
+        .fixed(&h.book.book_id.0)
+        .u128(PRINCIPAL.0)
+        .fixed(&[0x44; 32])
+        .str("FA-REF-011")
+        .u8(exit::SAFETY)
+        .str("forged unauthorized refusal")
+        .str("plan §14.2")
+        .str("never admissible");
+    forged_bytes.extend_from_slice(&w.finish().unwrap());
+    let forged_vid = fa_model::intent_outcome_vid(
+        h.book.book_id,
+        &PRINCIPAL.0.to_le_bytes(),
+        b"forged-refusal",
+    );
+    let mut batch = WriteBatch::new(relation::IN_BOOK);
+    batch.create_vertex(
+        forged_vid,
+        vec![label::INTENT_OUTCOME],
+        vec![(
+            property::FA_PAYLOAD,
+            CanonicalScalar::bytes(forged_bytes).unwrap(),
+        )],
+    );
+    h.runtime
+        .block_on(h.db.write(&ctx.commit(), batch))
+        .unwrap();
+    let report = verify_projections(&h.db, &h.book, None).unwrap();
+    assert!(
+        !report.is_green(),
+        "forged non-durable refusal outcome must fail verify_projections"
+    );
+    assert!(
+        report
+            .drift
+            .iter()
+            .any(|line| line.contains("non-durable code `FA-REF-011`")),
+        "unexpected drift: {:?}",
+        report.drift
+    );
+}

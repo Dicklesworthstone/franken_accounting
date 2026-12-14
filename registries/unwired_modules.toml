@@ -413,3 +413,26 @@ reason = "Single-request FX settlement-difference draft planner exercised by cra
 path = "fa_journal::import::document_sources"
 consumer = "crates/fa/src/bank/provenance_tests.rs"
 reason = "Document provenance source-OID extractor exercised by crates/fa/src/bank/provenance_tests.rs."
+
+[[verification_item]]
+path = "fa_journal::outcome::refusal::post_recording_refusal_with_crash"
+consumer = "crates/fa/src/book/tests/lab_holds_genesis.rs"
+reason = "Crash-injection verification entrypoint (fn) for FA-ART-LAB-05 durable refusal crash recovery, matching fa_journal::batch::post_batch_with_crash."
+
+[[unwired_item]]
+path = "fa_journal::outcome::refusal::PostOutcome"
+owner_bead = "fa-nl7"
+reason = "Kernel durable-refusal IntentOutcome return enum (plan §5.9, FA-INV-09.intent-outcome); CLI/MCP opt-in flag deferred until verbs.toml clears active consolidation merge."
+expires = "2027-01-31"
+
+[[unwired_item]]
+path = "fa_journal::outcome::refusal::post_recording_refusal"
+owner_bead = "fa-nl7"
+reason = "Kernel durable-refusal IntentOutcome publisher (plan §5.9, FA-INV-09.intent-outcome); CLI/MCP opt-in flag deferred until verbs.toml clears active consolidation merge."
+expires = "2027-01-31"
+
+[[unwired_item]]
+path = "fa_journal::outcome::refusal::read_durable_refusal"
+owner_bead = "fa-nl7"
+reason = "Kernel durable-refusal IntentOutcome reader (plan §5.9, FA-INV-09.intent-outcome); CLI/MCP opt-in inspection flag deferred until verbs.toml clears active consolidation merge."
+expires = "2027-01-31"

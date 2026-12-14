@@ -21,6 +21,15 @@
 
 schema_version = 1
 
+# Plan §5.9 (FA-INV-09.intent-outcome): admitted durable refusals may be
+# recorded in an authorized IntentOutcome publication; unauthenticated,
+# unopened-book, usage, conflict, verification, foundation, read-only, and
+# environmental failures cannot be published by this path.
+[durable_outcome]
+admitted_exits = ["refusal"]
+admitted_safety_codes = ["FA-REF-008", "FA-REF-010", "FA-REF-012", "FA-REF-015", "FA-REF-016", "FA-REF-017", "FA-REF-021", "FA-REF-040", "FA-REF-111", "FA-REF-117", "FA-REF-166", "FA-REF-199", "FA-REF-205", "FA-REF-206"]
+excluded_refusal_codes = ["FA-REF-088", "FA-REF-102", "FA-REF-120", "FA-REF-126", "FA-REF-128", "FA-REF-129", "FA-REF-133", "FA-REF-142", "FA-REF-151", "FA-REF-152", "FA-REF-161", "FA-REF-173", "FA-REF-174", "FA-REF-188", "FA-REF-189", "FA-REF-194", "FA-REF-208", "FA-REF-210", "FA-REF-211"]
+
 # ---- Folio: balance law, chart, units, entities (001–005) ---------------
 [[refusal]]
 code = "FA-REF-001"

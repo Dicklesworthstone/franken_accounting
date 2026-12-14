@@ -403,6 +403,11 @@ pub fn verify_projections<V: asupersync::fs::Vfs + Clone>(
     report
         .drift
         .extend(crate::import::bank::verify_all_at(db, book, known_at)?);
+    report
+        .drift
+        .extend(crate::outcome::verify_refusal_outcomes_at(
+            db, book, known_at,
+        )?);
     report.drift.sort();
     Ok(report)
 }

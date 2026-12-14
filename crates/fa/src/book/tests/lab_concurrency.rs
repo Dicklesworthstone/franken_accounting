@@ -1426,3 +1426,266 @@ fn async_book_database_creation_observes_injected_write_failure() {
         );
     });
 }
+
+/// fa-7dw / FA-INV-10.access-log: an external-profile read commits its
+/// immutable `AccessEvent` before protected bytes are observed or delivered.
+/// - Under injected `FaultVfs` `WriteEnospc`, `record_access` fails before any
+///   trial balance is returned and leaves the book frontier and access log
+///   unchanged across reopen.
+/// - A crash after `AccessEvent` publication and before byte delivery preserves
+///   the pre-disclosure attempt record (`observed_at < recorded_at`: over-record,
+///   never under-record), and a healthy retry commits a distinct second
+///   `AccessEvent` before delivering the certified trial balance.
+#[test]
+fn access_event_enospc_blocks_read_and_crash_preserves_pre_disclosure_order() {
+    under_lab(37, |root| async move {
+        let cx = PurposeContexts::narrow_runtime_root(&root);
+        let backing = cx.commit().with_restriction(MemVfs::new).unwrap();
+        let dir = Path::new("./access-enospc-book");
+        let keys = BookKeys::for_development(0x7d);
+        let (book_spec, usd) = spec(Id128([0x7d; 16]));
+        let mut book = AsyncBook::create_with_vfs(
+            &cx,
+            backing.clone(),
+            dir,
+            keys.clone(),
+            book_spec,
+            Entropy::deterministic(37),
+        )
+        .await
+        .unwrap();
+        let owner = VId(1);
+        let schema_cap = Capability::embedded(owner, &["schema_change", "post", "read"]).unwrap();
+        let period_cap = Capability::embedded(owner, &["period_control"]).unwrap();
+        book.install_chart(
+            &cx,
+            &[
+                AccountSpec {
+                    code: "1000".into(),
+                    name: "Cash".into(),
+                    account_type: AccountType::ASSET.0,
+                    normal_balance: 0,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::AnyCurrency,
+                    parent_code: None,
+                    limit: None,
+                },
+                AccountSpec {
+                    code: "4000".into(),
+                    name: "Revenue".into(),
+                    account_type: AccountType::REVENUE.0,
+                    normal_balance: 1,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::AnyCurrency,
+                    parent_code: None,
+                    limit: None,
+                },
+            ],
+            owner,
+            DateDay::from_ymd(2026, 1, 1).unwrap(),
+            b"access-chart",
+            &schema_cap,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        book.create_periods(&cx, 2026, owner, &schema_cap)
+            .await
+            .unwrap()
+            .unwrap();
+        book.transition_period(
+            &cx,
+            "FY2026-P03",
+            PeriodTransition::Open,
+            owner,
+            b"open-mar",
+            &period_cap,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let doc = book
+            .add_document(
+                &cx,
+                Document::new(
+                    DocumentKind::Receipt,
+                    EvidenceGrade::HumanUpload,
+                    b"receipt".to_vec(),
+                ),
+                owner,
+                &schema_cap,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let book_id = book.context().book_id;
+        let mut proposal = EntryPayload {
+            schema_major: 1,
+            schema_minor: 0,
+            book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::ORIGINAL,
+            effective_date: DateDay::from_ymd(2026, 3, 10).unwrap(),
+            document_date: None,
+            effective_period: None,
+            principal_ref: owner,
+            idempotency_key: b"access-sale-1".to_vec(),
+            origin: EntryOrigin::Manual,
+            description: book.seal_text(&cx, "March sale").unwrap(),
+            legs: vec![
+                LegPayload::simple(
+                    Side::Debit,
+                    account_vid(book_id, "1000"),
+                    Amount::new(usd, 5_000),
+                ),
+                LegPayload::simple(
+                    Side::Credit,
+                    account_vid(book_id, "4000"),
+                    Amount::new(usd, 5_000),
+                ),
+            ],
+            unit_totals: Vec::new(),
+            base_totals: None,
+            evidence: vec![EvidenceRef {
+                document_oid: doc.oid,
+                doc_commit: doc.doc_commit,
+                role: 0,
+            }],
+            external_ids: Vec::new(),
+            supersession: Vec::new(),
+            pending: None,
+            control: None,
+            extensions: Vec::new(),
+        };
+        proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
+        book.post(
+            &cx,
+            PostRequest {
+                proposal,
+                approvals: Vec::new(),
+                capability: schema_cap.clone(),
+                plan_certificate: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let baseline_head = book.head(&cx).unwrap();
+        assert!(book.access_log(&cx, CommitSeq(0)).await.unwrap().is_empty());
+        drop(book);
+
+        let regulator = VId(99);
+        let reg_cap = Capability::embedded(regulator, &["read"]).unwrap();
+        let access_record = crate::access_log::AccessRecord {
+            principal: regulator,
+            principal_name: "regulator-1".into(),
+            capability_commitment: reg_cap.commitment().unwrap(),
+            ops: vec!["read".into()],
+            command: "tb".into(),
+            request_digest: crate::access_log::request_digest(&[
+                "tb".into(),
+                "--period".into(),
+                "FY2026-P03".into(),
+            ]),
+        };
+
+        // 1. Planted negative (ENOSPC): AccessEvent commit fails BEFORE any read bytes leave.
+        let enospc_vfs = FaultVfs::new(
+            backing.clone(),
+            FaultPlan {
+                write_enospc: Trigger::Always,
+                ..FaultPlan::faultless()
+            },
+        );
+        let mut enospc_book = AsyncBook::open_with_vfs(
+            &cx,
+            enospc_vfs.clone(),
+            dir,
+            keys.clone(),
+            Entropy::deterministic(37),
+        )
+        .await
+        .unwrap();
+        let failed = enospc_book.record_access(&cx, &access_record).await;
+        assert!(
+            failed.is_err(),
+            "ENOSPC must fail AccessEvent publication before any bytes are served"
+        );
+        assert!(
+            enospc_vfs
+                .events()
+                .iter()
+                .any(|e| matches!(e.kind, FaultKind::WriteEnospc { .. }))
+        );
+        drop(enospc_book);
+
+        // Reopen cleanly: zero AccessEvents and unchanged frontier.
+        let healthy_vfs = FaultVfs::with_clock(
+            backing.clone(),
+            FaultPlan {
+                seed: 37,
+                dirent_loss: Trigger::Always,
+                ..FaultPlan::faultless()
+            },
+            root.clone(),
+        );
+        let mut book = AsyncBook::open_with_vfs(
+            &cx,
+            healthy_vfs.clone(),
+            dir,
+            keys.clone(),
+            Entropy::deterministic(37),
+        )
+        .await
+        .unwrap();
+        assert_eq!(book.head(&cx).unwrap(), baseline_head);
+        assert!(book.access_log(&cx, CommitSeq(0)).await.unwrap().is_empty());
+
+        // 2. Crash between AccessEvent commit and byte delivery: pre-disclosure
+        //    record survives reopen (over-recording, never under-recording).
+        let recorded = book
+            .record_access(&cx, &access_record)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(recorded.observed_at, baseline_head);
+        assert!(recorded.recorded_at > recorded.observed_at);
+        drop(book);
+        cx.commit()
+            .with_restriction_async(healthy_vfs.crash())
+            .await
+            .unwrap();
+
+        let mut book = AsyncBook::open_with_vfs(
+            &cx,
+            healthy_vfs.clone(),
+            dir,
+            keys.clone(),
+            Entropy::deterministic(37),
+        )
+        .await
+        .unwrap();
+        let after_crash = book.access_log(&cx, CommitSeq(0)).await.unwrap();
+        assert_eq!(after_crash.len(), 1);
+        assert_eq!(after_crash[0], recorded);
+
+        // 3. Healthy retry records a distinct second AccessEvent before delivering the TB.
+        let retry_record = book
+            .record_access(&cx, &access_record)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(retry_record.vid, recorded.vid);
+        assert!(retry_record.recorded_at > recorded.recorded_at);
+        let tb = book
+            .trial_balance(&cx, &["FY2026-P03"], Some(retry_record.observed_at))
+            .unwrap()
+            .unwrap();
+        assert_eq!(tb.rows.len(), 2);
+        let final_log = book.access_log(&cx, CommitSeq(0)).await.unwrap();
+        assert_eq!(final_log.len(), 2);
+        assert_eq!(final_log[0].vid, recorded.vid);
+        assert_eq!(final_log[1].vid, retry_record.vid);
+    });
+}

@@ -35,12 +35,18 @@
 
 mod keys;
 mod rebuild;
+mod refusal;
 mod replay;
 #[cfg(test)]
 mod tests;
 pub use rebuild::{
     OutcomeRebuild, OutcomeRebuildPreview, PreparedOutcomeRebuild, prepare_outcome_rebuild,
     publish_outcome_rebuild,
+};
+pub(crate) use refusal::verify_refusal_outcomes_at;
+pub use refusal::{
+    DurableRefusal, PostOutcome, post_recording_refusal, post_recording_refusal_with_crash,
+    read_durable_refusal,
 };
 pub(crate) use replay::{
     VerifiedCoverageReplay, prepare_replay, recovered_coverage_bytes, replay_vid,
@@ -229,10 +235,22 @@ pub(crate) fn witness_key<V: Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
     proposal: &EntryPayload,
+    approvals: &[ApprovalRef],
     expected_entry: VId,
 ) -> Outcome<bool> {
     if !covered_class(proposal.class) {
         return Ok(Ok(false));
+    }
+    let ovid = entry_outcome_vid(proposal);
+    if txn.vertex_has_label(db, ovid, label::INTENT_OUTCOME)? == Some(true)
+        && txn
+            .vertex_property(db, ovid, property::TARGET_REF)?
+            .is_none()
+        && let Some(row) = txn.vertex(db, ovid)?
+        && refusal::is_refusal_claim(&row)
+    {
+        return refusal::match_existing_refusal(db, &row, proposal, approvals)
+            .map(|r| r.map(|()| false));
     }
     witness_named_key(
         txn,
@@ -353,7 +371,14 @@ pub(crate) fn require_fresh_key<V: Vfs + Clone>(
     if !covered_class(proposal.class) {
         return Ok(Ok(()));
     }
-    match witness_key(txn, db, proposal, expected_entry)? {
+    match witness_named_key(
+        txn,
+        db,
+        proposal.book_id,
+        proposal.principal_ref,
+        &proposal.idempotency_key,
+        expected_entry,
+    )? {
         Err(refusal) => return Ok(Err(refusal)),
         Ok(true) => return Ok(Err(key_conflict())),
         Ok(false) => {}

@@ -1608,7 +1608,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     // independent laws. Check the common point before accepting an old
     // target outcome. Its VID-only mirror refuses a cross-target or batch
     // collision before loading any request bytes outside this footprint.
-    let claimed = match crate::outcome::witness_key(&txn, db, proposal, evid)? {
+    let claimed = match crate::outcome::witness_key(&txn, db, proposal, &req.approvals, evid)? {
         Ok(claimed) => claimed,
         Err(refusal) => {
             txn.abort();

@@ -18,6 +18,20 @@ use crate::{ExitCodes, RegistryError, invalid, load, req_int, req_str};
 const REFUSAL_CATALOG: &str = include_str!("../../../registries/refusal_catalog.toml");
 const R: &str = "refusal_catalog.toml";
 
+/// Safety refusal codes that represent unauthenticated, unauthorized, pre-book,
+/// or unsupported-policy failures and MUST NEVER be recorded as durable
+/// IntentOutcome publications (plan §5.9, FA-INV-09.intent-outcome).
+const FORBIDDEN_DURABLE_SAFETY_CODES: &[&str] = &[
+    "FA-REF-007", // CONFIRMATION_REQUIRED
+    "FA-REF-011", // CAPABILITY
+    "FA-REF-013", // AGENT_TRUNK
+    "FA-REF-014", // EXPIRED
+    "FA-REF-019", // UNSUPPORTED_POLICY
+    "FA-REF-023", // REVOKED
+    "FA-REF-119", // NOT_CUSTODIAN
+    "FA-REF-156", // CAPABILITY_NOT_ISSUED
+];
+
 /// One refusal.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RefusalRow {
@@ -32,6 +46,9 @@ pub struct RefusalRow {
     pub exit: u8,
     pub cite: String,
     pub fix: String,
+    /// Whether this refusal may be published as an immutable durable
+    /// `IntentOutcome` after caller authorization succeeds (plan §5.9).
+    pub durable_outcome: bool,
 }
 
 /// A code held for a named owner until its row replaces the reservation.
@@ -60,6 +77,23 @@ fn req_text(t: &crate::toml::Table, key: &str, row: &str) -> Result<String, Regi
     Ok(s.to_string())
 }
 
+fn req_str_list(t: &crate::toml::Table, key: &str) -> Result<Vec<String>, RegistryError> {
+    match t.get(key) {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str().map(str::to_string).ok_or_else(|| {
+                    invalid(
+                        R,
+                        format!("durable_outcome.{key}: elements must be strings"),
+                    )
+                })
+            })
+            .collect(),
+        _ => Err(invalid(R, format!("missing array `durable_outcome.{key}`"))),
+    }
+}
+
 impl RefusalCatalog {
     pub fn embedded() -> Result<Self, RegistryError> {
         static CACHE: std::sync::OnceLock<Result<RefusalCatalog, RegistryError>> =
@@ -73,6 +107,47 @@ impl RefusalCatalog {
         let doc = load(R, text)?;
         if req_int(R, &doc.root, "schema_version")? != 1 {
             return Err(invalid(R, "schema_version must be 1"));
+        }
+        let durable_table = doc
+            .tables
+            .get("durable_outcome")
+            .ok_or_else(|| invalid(R, "missing `[durable_outcome]` table (plan §5.9)"))?;
+        let admitted_exits = req_str_list(durable_table, "admitted_exits")?;
+        if admitted_exits.as_slice() != ["refusal"] {
+            return Err(invalid(
+                R,
+                format!(
+                    "durable_outcome.admitted_exits must be [\"refusal\"], got {admitted_exits:?}"
+                ),
+            ));
+        }
+        let mut admitted_safety = BTreeSet::new();
+        for code in req_str_list(durable_table, "admitted_safety_codes")? {
+            if !is_code(&code) || !admitted_safety.insert(code.clone()) {
+                return Err(invalid(
+                    R,
+                    format!("durable_outcome.admitted_safety_codes: invalid or duplicate `{code}`"),
+                ));
+            }
+            if FORBIDDEN_DURABLE_SAFETY_CODES.contains(&code.as_str()) {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "durable_outcome.admitted_safety_codes: unauthenticated/pre-book code `{code}` cannot be a durable outcome"
+                    ),
+                ));
+            }
+        }
+        let mut excluded_refusals = BTreeSet::new();
+        for code in req_str_list(durable_table, "excluded_refusal_codes")? {
+            if !is_code(&code) || !excluded_refusals.insert(code.clone()) {
+                return Err(invalid(
+                    R,
+                    format!(
+                        "durable_outcome.excluded_refusal_codes: invalid or duplicate `{code}`"
+                    ),
+                ));
+            }
         }
         let empty = Vec::new();
         let mut codes = BTreeSet::new();
@@ -125,6 +200,8 @@ impl RefusalCatalog {
                     format!("{code}: exit `{exit_name}` is not a failure class in exit_codes.toml"),
                 )
             })?;
+            let durable_outcome = (exit_name == "refusal" && !excluded_refusals.contains(&code))
+                || admitted_safety.contains(&code);
             rows.push(RefusalRow {
                 cite: req_text(t, "cite", &code)?,
                 fix: req_text(t, "fix", &code)?,
@@ -133,10 +210,51 @@ impl RefusalCatalog {
                 owners,
                 exit_name,
                 exit,
+                durable_outcome,
             });
         }
         if rows.is_empty() {
             return Err(invalid(R, "no refusals"));
+        }
+        for code in &admitted_safety {
+            match rows.iter().find(|r| &r.code == code) {
+                Some(row) if row.exit_name == "safety" => {}
+                Some(row) => {
+                    return Err(invalid(
+                        R,
+                        format!(
+                            "durable_outcome.admitted_safety_codes: `{code}` has exit `{}`, expected `safety`",
+                            row.exit_name
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(invalid(
+                        R,
+                        format!("durable_outcome.admitted_safety_codes: unknown code `{code}`"),
+                    ));
+                }
+            }
+        }
+        for code in &excluded_refusals {
+            match rows.iter().find(|r| &r.code == code) {
+                Some(row) if row.exit_name == "refusal" => {}
+                Some(row) => {
+                    return Err(invalid(
+                        R,
+                        format!(
+                            "durable_outcome.excluded_refusal_codes: `{code}` has exit `{}`, expected `refusal`",
+                            row.exit_name
+                        ),
+                    ));
+                }
+                None => {
+                    return Err(invalid(
+                        R,
+                        format!("durable_outcome.excluded_refusal_codes: unknown code `{code}`"),
+                    ));
+                }
+            }
         }
         Ok(Self { rows, reserved })
     }
@@ -149,6 +267,13 @@ impl RefusalCatalog {
     #[must_use]
     pub fn by_name(&self, name: &str) -> Option<&RefusalRow> {
         self.rows.iter().find(|r| r.name == name)
+    }
+
+    /// Whether `code` is classified as an admitted durable `IntentOutcome`
+    /// refusal (plan §5.9, FA-INV-09.intent-outcome).
+    #[must_use]
+    pub fn is_durable_outcome(&self, code: &str) -> bool {
+        self.by_code(code).is_some_and(|row| row.durable_outcome)
     }
 }
 
@@ -579,6 +704,76 @@ mod tests {
         let reserved_free =
             format!("{good}\n[[reserved]]\ncode = \"FA-REF-029\"\nholder = \"planted\"\n");
         assert!(RefusalCatalog::from_text(&reserved_free, &exits).is_ok());
+    }
+
+    #[test]
+    fn durable_outcome_classification_excludes_unauthenticated_conflict_and_environment_failures() {
+        let exits = ExitCodes::embedded().unwrap();
+        let catalog = RefusalCatalog::embedded().unwrap();
+        for durable in [
+            "FA-REF-001", // UNBALANCED
+            "FA-REF-002", // NOT_A_LEAF
+            "FA-REF-008", // SOD
+            "FA-REF-010", // PERIOD_LAW
+            "FA-REF-012", // APPROVALS
+            "FA-REF-080", // EVIDENCE_MINIMUM
+            "FA-REF-090", // AVAILABILITY_LOWER
+        ] {
+            assert!(
+                catalog.is_durable_outcome(durable),
+                "{durable} must be classified as an admitted durable refusal"
+            );
+        }
+        for non_durable in [
+            "FA-REF-007", // CONFIRMATION_REQUIRED
+            "FA-REF-011", // CAPABILITY (unauthorized)
+            "FA-REF-013", // AGENT_TRUNK
+            "FA-REF-014", // EXPIRED
+            "FA-REF-023", // REVOKED
+            "FA-REF-156", // CAPABILITY_NOT_ISSUED
+            "FA-REF-030", // CONFLICT
+            "FA-REF-032", // IDEMPOTENCY_CONFLICT
+            "FA-REF-100", // STRUCTURE (usage)
+            "FA-REF-150", // CERTIFICATE_INVALID (verification)
+            "FA-REF-153", // INTERNAL_PANIC (foundation)
+            "FA-REF-155", // KEY_FILE_PERMISSIONS (environment)
+            "FA-REF-088", // ERASURE_ABSENT (feature absence)
+            "FA-REF-102", // CLASS_NOT_IMPLEMENTED (feature absence)
+        ] {
+            assert!(
+                !catalog.is_durable_outcome(non_durable),
+                "{non_durable} must NEVER be classified as a durable refusal"
+            );
+        }
+        for (what, from, to) in [
+            (
+                "admitting environment exit",
+                "admitted_exits = [\"refusal\"]",
+                "admitted_exits = [\"refusal\", \"environment\"]",
+            ),
+            (
+                "admitting conflict exit",
+                "admitted_exits = [\"refusal\"]",
+                "admitted_exits = [\"refusal\", \"conflict\"]",
+            ),
+            (
+                "admitting unauthenticated FA-REF-011",
+                "\"FA-REF-008\"",
+                "\"FA-REF-008\", \"FA-REF-011\"",
+            ),
+            (
+                "unknown excluded refusal code",
+                "\"FA-REF-088\"",
+                "\"FA-REF-088\", \"FA-REF-999\"",
+            ),
+        ] {
+            let mutated = REFUSAL_CATALOG.replacen(from, to, 1);
+            assert_ne!(mutated, REFUSAL_CATALOG, "{what}: mutation did not apply");
+            assert!(
+                RefusalCatalog::from_text(&mutated, &exits).is_err(),
+                "{what} must be refused by the catalog parser"
+            );
+        }
     }
 
     #[test]

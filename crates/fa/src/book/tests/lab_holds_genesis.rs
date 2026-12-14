@@ -823,3 +823,246 @@ pub(super) fn run_genesis_slice_is_green_under_lab_and_live_as_fa_art_lab_04() {
         },
     );
 }
+
+/// Crash-point matrix for durable refusal `IntentOutcome` publication (plan §5.9,
+/// FA-INV-09.intent-outcome, bead fa-nl7, scoreboard G1-04): an authorized
+/// unbalanced posting (`FA-REF-001`, classified `durable_outcome = true`)
+/// crashes at each of the substrate's seven commit crash points, loses every
+/// unsynced byte, and reopens. The `IntentOutcome` vertex is whole or absent
+/// with zero `Entry` vertices created; identical retry returns the recorded
+/// refusal without advancing the head; differing content on the same key
+/// conflicts (`FA-REF-032`) without overwriting the refusal; and a non-durable
+/// unauthorized refusal (`FA-REF-011`) never writes an outcome.
+fn durable_refusal_crash_matrix() -> Vec<CrashObservation> {
+    use fa_journal::refusal::{code, exit};
+    use fgdb::CrashPoint;
+
+    let mut runs = Vec::new();
+    for (case, (point, expected)) in (0u8..).zip(commit_crash_cases()) {
+        let seed = 1_100 + u64::from(case);
+        runs.push(under_lab(seed, move |root| async move {
+            let cx = PurposeContexts::narrow_runtime_root(&root);
+            let PreparedFixture {
+                mut book,
+                vfs,
+                request,
+                march,
+                usd,
+                ..
+            } = prepared_fixture(&root, seed).await;
+            let book_id = book.context().book_id;
+            let context = book.context().clone();
+            let before = journal_entries(&book, &cx);
+
+            let mut unbalanced = request.clone();
+            unbalanced.proposal.idempotency_key = b"crash-durable-refusal".to_vec();
+            unbalanced.proposal.legs[1].amount = Amount::new(usd, 119_900);
+            unbalanced.proposal.unit_totals =
+                EntryPayload::fold_unit_totals(&unbalanced.proposal.legs).unwrap();
+            let expected_ovid = fa_model::intent_outcome_vid(
+                book_id,
+                &unbalanced.proposal.principal_ref.0.to_le_bytes(),
+                &unbalanced.proposal.idempotency_key,
+            );
+
+            let outcome = fa_journal::post_recording_refusal_with_crash(
+                &mut book.db,
+                &cx,
+                &context,
+                unbalanced.clone(),
+                point,
+            )
+            .await;
+            let acknowledged = match &outcome {
+                Ok(Ok(fa_journal::PostOutcome::Refused {
+                    refusal,
+                    outcome: vid,
+                    recorded_at,
+                    already_recorded,
+                })) => {
+                    assert!(!already_recorded, "{point:?}");
+                    assert_eq!(*vid, expected_ovid, "{point:?}");
+                    assert_eq!(
+                        (refusal.code, refusal.exit),
+                        (code::UNBALANCED, exit::REFUSAL)
+                    );
+                    Some(*recorded_at)
+                }
+                Ok(Ok(fa_journal::PostOutcome::Committed(_))) => {
+                    panic!("{point:?}: unbalanced request must never commit")
+                }
+                _ => None,
+            };
+            let published = acknowledged.is_some();
+            if point.is_none() || matches!(point, Some(CrashPoint::BeforeCapsule)) {
+                assert_eq!(published, point.is_none(), "{point:?}: {outcome:?}");
+            }
+            drop(book);
+            cx.commit()
+                .with_restriction_async(vfs.crash())
+                .await
+                .unwrap();
+
+            let mut book = AsyncBook::open_with_vfs(
+                &cx,
+                vfs.clone(),
+                Path::new("./prepared-book"),
+                BookKeys::for_development(0x69),
+                Entropy::deterministic(seed),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{point:?}: reopen after crash: {e:?}"));
+            let after = journal_entries(&book, &cx);
+            assert_eq!(
+                after, before,
+                "{point:?}: durable refusal must add zero entries"
+            );
+            let retained =
+                fa_journal::read_durable_refusal(&book.db, &cx.query(), expected_ovid).unwrap();
+            let kept = retained.is_some();
+            if published {
+                assert!(kept, "{point:?}: completed refusal publication was lost");
+            } else if let Some(expected) = expected {
+                assert_eq!(kept, expected, "{point:?}");
+            }
+            if let Some((stored, stored_at)) = &retained {
+                assert_eq!(stored.refusal_code, code::UNBALANCED, "{point:?}");
+                assert_eq!(stored.exit, exit::REFUSAL, "{point:?}");
+                if let Some(ack_at) = acknowledged {
+                    assert_eq!(*stored_at, ack_at, "{point:?}");
+                }
+            }
+            assert_journal_verifies(&book, &cx, point);
+
+            // Identical retry records the durable refusal if lost, or returns it
+            // idempotently without writing if kept.
+            let before_retry = book.head(&cx).unwrap();
+            let retried =
+                fa_journal::post_recording_refusal(&mut book.db, &cx, &context, unbalanced.clone())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            let first_seq = match retried {
+                fa_journal::PostOutcome::Refused {
+                    refusal,
+                    outcome: vid,
+                    recorded_at,
+                    already_recorded,
+                } => {
+                    assert_eq!(already_recorded, kept, "{point:?}");
+                    assert_eq!(vid, expected_ovid, "{point:?}");
+                    assert_eq!(
+                        (refusal.code, refusal.exit),
+                        (code::UNBALANCED, exit::REFUSAL)
+                    );
+                    if kept {
+                        assert_eq!(
+                            book.head(&cx).unwrap(),
+                            before_retry,
+                            "{point:?}: retry wrote"
+                        );
+                    }
+                    recorded_at
+                }
+                other => panic!("{point:?}: expected Refused, got {other:?}"),
+            };
+            let settled_head = book.head(&cx).unwrap();
+
+            // A second identical retry never advances the frontier.
+            let again =
+                fa_journal::post_recording_refusal(&mut book.db, &cx, &context, unbalanced.clone())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(
+                matches!(
+                    again,
+                    fa_journal::PostOutcome::Refused {
+                        recorded_at,
+                        already_recorded: true,
+                        ..
+                    } if recorded_at == first_seq
+                ),
+                "{point:?}: {again:?}"
+            );
+            assert_eq!(book.head(&cx).unwrap(), settled_head, "{point:?}");
+
+            // Differing (even balanced!) content on the refused key conflicts (FA-REF-032).
+            let mut differing = request.clone();
+            differing.proposal.idempotency_key = b"crash-durable-refusal".to_vec();
+            let conflict =
+                fa_journal::post_recording_refusal(&mut book.db, &cx, &context, differing)
+                    .await
+                    .unwrap()
+                    .unwrap_err();
+            assert_eq!(
+                (conflict.code, conflict.exit),
+                (code::IDEMPOTENCY_CONFLICT, exit::CONFLICT),
+                "{point:?}: {conflict}"
+            );
+            assert_eq!(book.head(&cx).unwrap(), settled_head, "{point:?}");
+
+            // Non-durable unauthorized failure never writes an IntentOutcome.
+            let mut unauth = unbalanced;
+            unauth.proposal.idempotency_key = b"crash-nondurable-unauth".to_vec();
+            unauth.capability = Capability::embedded(VId(1), &["read"]).unwrap();
+            let denied = fa_journal::post_recording_refusal(&mut book.db, &cx, &context, unauth)
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(
+                (denied.code, denied.exit),
+                (code::CAPABILITY, exit::SAFETY),
+                "{point:?}: {denied}"
+            );
+            assert_eq!(book.head(&cx).unwrap(), settled_head, "{point:?}");
+
+            let fold = book
+                .advance_registers(&cx, VId(1), &maintenance_capability(VId(1)), &march)
+                .await
+                .unwrap()
+                .unwrap()
+                .fold;
+            assert_eq!(fold.entries, 0, "{point:?}");
+            assert!(
+                book.verify_registers(&cx, &march).unwrap().is_green(),
+                "{point:?}"
+            );
+            assert_journal_verifies(&book, &cx, point);
+
+            CrashObservation {
+                barrier: "durable_refusal",
+                case,
+                seed,
+                kept,
+                head: book.head(&cx).unwrap(),
+                fold_digest: fold.fold_digest,
+            }
+        }));
+    }
+    runs
+}
+
+/// fa-nl7, scoreboard G1-04 ("idempotency and batches under crash"): single
+/// posts, 3-member atomic batches, and durable refusal outcomes each crash at
+/// every substrate commit crash point, lose unsynced bytes, and recover with
+/// exact idempotency retry, conflict exclusion, and zero-write non-durable
+/// refusals. Recomputes and verifies `FA-ART-LAB-05`.
+#[test]
+fn idempotency_and_batches_under_crash_as_fa_art_lab_05() {
+    let runs: Vec<CrashObservation> = [
+        crash_matrix::post_crash_matrix(),
+        batch_crash_matrix(),
+        durable_refusal_crash_matrix(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    assert_lab_campaign(
+        "FA-ART-LAB-05",
+        b"fa:lab-seeds:idempotency-batches-crash:v1",
+        b"fa:lab-witness:idempotency-batches-crash:v1",
+        &runs,
+        &["batch", "durable_refusal", "post"],
+    );
+}
