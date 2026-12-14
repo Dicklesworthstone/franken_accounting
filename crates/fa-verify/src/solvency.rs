@@ -498,29 +498,93 @@ pub struct VerifiedScheduledLiquidity {
 /// Envelopes by native unit and optional legal entity in a scheduled report.
 pub type VerifiedLiquidityEnvelopes = BTreeMap<(u32, Option<u128>), VerifiedScheduledLiquidity>;
 
+/// The journal identity survives partial relief. Arrears retain their original day.
+pub(crate) fn installment_oid(entry: u128, ordinal: u16, due: i32) -> [u8; 32] {
+    hash_parts(
+        b"fa:solvency-obligation-oid:v1",
+        &[
+            &entry.to_le_bytes(),
+            &ordinal.to_le_bytes(),
+            &due.to_le_bytes(),
+        ],
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct InstallmentExpectation {
+    pub unit: u32,
+    pub entity: Option<u128>,
+    pub unpaid: i128,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ReportMaturityPin {
+    pub day: i32,
+    pub installment: Option<InstallmentExpectation>,
+}
+
 /// A report pin asserts membership as well as the original contractual date.
 /// Never match a missing installment to a different entry, scope or due day.
 pub(crate) fn check_report_maturities(
     scopes: Option<&VerifiedLiquidityEnvelopes>,
-    pins: &BTreeMap<[u8; 32], i32>,
+    pins: &BTreeMap<[u8; 32], ReportMaturityPin>,
 ) -> Result<(), SolvencyVerifyError> {
     let mut matched = BTreeSet::new();
-    for scope in scopes.into_iter().flat_map(BTreeMap::values) {
+    for (&(unit, entity), scope) in scopes.into_iter().flatten() {
         for outflow in &scope.outflows {
             let oid = outflow.obligation_oid;
-            if let Some(&day) = pins.get(&oid) {
+            if let Some(pin) = pins.get(&oid) {
                 if !matched.insert(oid) {
                     return Err(fail(
                         "solvency_maturity_tamper",
                         format!("ambiguous obligation_oid={} in report", hex32(&oid)),
                     ));
                 }
-                outflow.check_maturity(day, scope.envelope.as_of, scope.envelope.horizon_end)?;
+                let envelope = &scope.envelope;
+                outflow.check_maturity(pin.day, envelope.as_of, envelope.horizon_end)?;
+                let Some(expected) = pin.installment else {
+                    continue;
+                };
+                if (unit, entity) != (expected.unit, expected.entity) {
+                    let show = |id: Option<u128>| {
+                        id.map_or_else(|| "-".to_string(), |id| format!("{id:032x}"))
+                    };
+                    return Err(fail(
+                        "solvency_installment_scope",
+                        format!(
+                            "obligation_oid={} expected_unit={} expected_entity={} observed_unit={unit} observed_entity={}",
+                            hex32(&oid),
+                            expected.unit,
+                            show(expected.entity),
+                            show(entity),
+                        ),
+                    ));
+                }
+                let observed = outflow.amount_mantissa;
+                if observed != expected.unpaid {
+                    // A larger payment lowers observed headroom from the day
+                    // of payment through the horizon, including opening arrears.
+                    let delta = sub(expected.unpaid, observed, "unpaid installment delta")?;
+                    return Err(fail(
+                        "solvency_installment_amount",
+                        format!(
+                            "obligation_oid={} expected_unpaid={} observed_unpaid={observed} {}",
+                            hex32(&oid),
+                            expected.unpaid,
+                            headroom_effect(
+                                pin.day.max(envelope.as_of),
+                                envelope.horizon_end,
+                                delta
+                            )
+                        ),
+                    ));
+                }
             }
         }
     }
-    for (oid, day) in pins {
+    for (oid, pin) in pins {
         if !matched.contains(oid) {
+            let day = pin.day;
             return Err(fail(
                 "solvency_maturity_tamper",
                 format!(

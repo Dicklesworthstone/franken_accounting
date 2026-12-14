@@ -1625,6 +1625,60 @@ fn report_maturity_pins_are_unique_and_checked_before_io() {
 }
 
 #[test]
+fn report_installment_pins_are_checked_before_io_and_cannot_alias_maturity_pins() {
+    let key = key_hex();
+    let entry = format!("{:032x}", 3);
+    let first = format!("{entry}:1:-1:1:-:200");
+    let args = |flag: &str, second: &str| {
+        [
+            "report",
+            "missing",
+            "--key",
+            &key,
+            "--pin-installment",
+            &first,
+            flag,
+            second,
+        ]
+        .map(str::to_string)
+    };
+    let no_read = |_: &str| -> std::io::Result<Vec<u8>> { panic!("unexpected file access") };
+    for bad in [
+        first.clone(),
+        format!("{entry}:1:-1:2:-:201"),
+        format!("{entry}:1:2:1:-:0"),
+        format!("{entry}:1:2:1:-:-1"),
+        format!("{entry}:1:2:1:-:1:0"),
+        format!("{entry}:1:2:1:bad:1"),
+        format!("{entry}:1:2:4294967296:-:1"),
+        format!("{entry}:1:2147483648:1:-:1"),
+        format!("{entry}:65536:2:1:-:1"),
+        format!("{entry}:1:2:1:-"),
+        "bad:1:2:1:-:1".to_owned(),
+    ] {
+        assert_eq!(
+            run(&args("--pin-installment", &bad), &no_read).exit,
+            EXIT_USAGE,
+            "{bad}"
+        );
+    }
+    let oid = crate::solvency::installment_oid(3, 1, -1);
+    let maturity = format!("{}:-1", hex(&oid));
+    assert_eq!(
+        run(&args("--pin-maturity", &maturity), &no_read).exit,
+        EXIT_USAGE
+    );
+    let valid = format!("{entry}:1:2:1:{entry}:{}", i128::MAX);
+    let pins =
+        super::solvency::report_pins(&parse(&args("--pin-installment", &valid)).unwrap()).unwrap();
+    assert_eq!(pins.len(), 2);
+    let pin = pins[&crate::solvency::installment_oid(3, 1, 2)]
+        .installment
+        .unwrap();
+    assert_eq!((pin.unit, pin.entity, pin.unpaid), (1, Some(3), i128::MAX));
+}
+
+#[test]
 fn recipient_instant_usage_is_checked_before_io() {
     let key = key_hex();
     let no_read = |_: &str| -> std::io::Result<Vec<u8>> { panic!("unexpected file access") };

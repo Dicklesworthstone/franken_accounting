@@ -180,7 +180,7 @@ fn scheduled_liquidity_replays_the_first_unfunded_installment_in_canonical_order
 
 #[test]
 fn report_maturity_pins_require_every_selected_installment_and_use_unpaid_amounts() {
-    use crate::solvency::check_report_maturities;
+    use crate::solvency::{InstallmentExpectation, ReportMaturityPin, check_report_maturities};
     let (entries, registry) = fixture();
     let mut scopes = replay_if_scheduled(
         &entries.iter().collect::<Vec<_>>(),
@@ -202,11 +202,39 @@ fn report_maturity_pins_require_every_selected_installment_and_use_unpaid_amount
             ],
         )
     };
-    let mut pins = BTreeMap::from([(oid(40), 40), (oid(60), 60)]);
+    let maturity = |day| ReportMaturityPin {
+        day,
+        installment: None,
+    };
+    let mut pins = BTreeMap::from([(oid(40), maturity(40)), (oid(60), maturity(60))]);
     check_report_maturities(Some(&scopes), &pins).unwrap();
     assert!(check_report_maturities(None, &pins).is_err());
     // A 500 settlement has already reduced the funded 700 installment to 200.
-    pins.insert(oid(40), 41);
+    let installment = |unit, entity, unpaid| ReportMaturityPin {
+        day: 40,
+        installment: Some(InstallmentExpectation {
+            unit,
+            entity,
+            unpaid,
+        }),
+    };
+    pins.insert(oid(40), installment(1, None, 200));
+    check_report_maturities(Some(&scopes), &pins).unwrap();
+    for (unpaid, delta) in [(700, 500), (199, -1)] {
+        pins.insert(oid(40), installment(1, None, unpaid));
+        let error = check_report_maturities(Some(&scopes), &pins).unwrap_err();
+        assert_eq!(error.predicate, "solvency_installment_amount");
+        assert!(error.message.contains(&format!(
+            "observed_unpaid=200 headroom_delta={delta} headroom_from_day=40 headroom_through_day=60"
+        )));
+    }
+    for wrong in [installment(2, None, 200), installment(1, Some(3), 700)] {
+        pins.insert(oid(40), wrong);
+        let error = check_report_maturities(Some(&scopes), &pins).unwrap_err();
+        assert_eq!(error.predicate, "solvency_installment_scope");
+        assert!(!error.message.contains("headroom_delta"));
+    }
+    pins.insert(oid(40), maturity(41));
     let error = check_report_maturities(Some(&scopes), &pins).unwrap_err();
     assert_eq!(error.predicate, "solvency_maturity_tamper");
     assert!(
@@ -214,8 +242,8 @@ fn report_maturity_pins_require_every_selected_installment_and_use_unpaid_amount
             .message
             .contains("headroom_delta=-200 headroom_from_day=40 headroom_through_day=40")
     );
-    pins.insert(oid(40), 40);
-    pins.insert(oid(61), 61);
+    pins.insert(oid(40), maturity(40));
+    pins.insert(oid(61), maturity(61));
     assert!(
         check_report_maturities(Some(&scopes), &pins)
             .unwrap_err()

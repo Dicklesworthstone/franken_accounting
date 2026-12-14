@@ -327,6 +327,40 @@ fn check_signed_liquidity(f: &Fixture, paths: &[Json]) {
                 .contains("absent")
         );
         assert_eq!(verify_pin("invalid").status.code(), Some(2));
+        // Reconstruct the ID from the journal coordinates, independent of
+        // the producer's obligation OID. The report remains signed and intact.
+        let entry = text(&paths[0], "triggering_entry");
+        let unit = integer(&paths[0], "unit");
+        let verify_installment = |day, entity: &str, unpaid| {
+            Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+                .arg("report")
+                .arg(&bundle)
+                .args(["--key", key, "--receipt"])
+                .arg(&receipt)
+                .arg("--pin-installment")
+                .arg(format!("{entry}:1:{day}:{unit}:{entity}:{unpaid}"))
+                .arg("--json")
+                .output()
+                .unwrap()
+        };
+        let paid = verify_installment(due, "-", 15_000);
+        assert_eq!(paid.status.code(), Some(0), "{paid:?}");
+        let altered = verify_installment(due, "-", 14_999);
+        let detail = String::from_utf8(altered.stdout).unwrap();
+        assert_eq!(altered.status.code(), Some(8), "{detail}");
+        assert!(detail.contains("solvency_installment_amount"));
+        assert!(detail.contains(&format!("obligation_oid={oid}")));
+        assert!(detail.contains("expected_unpaid=14999 observed_unpaid=15000 headroom_delta=-1"));
+        let other = verify_installment(due, &"01".repeat(16), 15_000);
+        assert_eq!(other.status.code(), Some(8));
+        assert!(
+            String::from_utf8(other.stdout)
+                .unwrap()
+                .contains("solvency_installment_scope")
+        );
+        let moved = verify_installment(due + 1, "-", 15_000);
+        assert_eq!(moved.status.code(), Some(8));
+        assert!(String::from_utf8(moved.stdout).unwrap().contains("absent"));
     }
 }
 

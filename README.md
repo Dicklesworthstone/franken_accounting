@@ -1996,6 +1996,21 @@ the old OID disappear. An absent OID fails verification without guessing a
 replacement. A date mismatch on a matched OID reports the daily headroom
 difference using the amount still unpaid after settlement.
 
+If your records identify the original journal leg, use
+`fa-verify report` with `--pin-installment ENTRY:ORDINAL:DAY:UNIT:ENTITY:UNPAID`.
+For example, `--pin-installment 00000000000000000000000000000003:1:40:1:-:200`
+checks leg 1 of entry 3, due on civil day 40 in unit 1, with no legal entity
+and 200 minor units outstanding. Use 32 hex digits for the entry and entity
+IDs, or `-` for an unassigned entity. The day is the original contractual
+day, even for arrears. Use the positive amount left after settlement.
+
+You can check funded installments as well as the first payment that caused
+a shortfall. Each pin must match one unpaid installment within the report
+horizon. Pin each installment once across both flags. A wrong scope or
+amount exits 8. Within a matching scope, the verifier reports how much
+the difference changes daily headroom from the payment day through the
+horizon. For arrears the effect starts on the report's as-of day.
+
 In a standalone liquidity envelope, each installment and receipt must have a
 unique ID within its schedule. Availability windows for a single facility
 cannot overlap, including their endpoints. A facility can resume the day

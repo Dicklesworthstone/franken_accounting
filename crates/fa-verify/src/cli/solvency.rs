@@ -8,8 +8,8 @@ use super::{
     usage,
 };
 use crate::solvency::{
-    SameDayOrder, SolvencyEnvelopeExpectation, VerifiedLiquidityEnvelope,
-    verify_cash_flow_liquidity_envelope,
+    InstallmentExpectation, ReportMaturityPin, SameDayOrder, SolvencyEnvelopeExpectation,
+    VerifiedLiquidityEnvelope, installment_oid, verify_cash_flow_liquidity_envelope,
 };
 
 const SCOPE_SOLVENCY: &str = "cash_flow_liquidity_envelope";
@@ -54,7 +54,7 @@ fn parse_pin_credit(raw: &str) -> Result<([u8; 32], i128), Usage> {
     Ok((oid, ceiling))
 }
 
-pub(super) fn maturity_pins(args: &Args) -> Result<BTreeMap<[u8; 32], i32>, Usage> {
+fn maturity_pins(args: &Args) -> Result<BTreeMap<[u8; 32], i32>, Usage> {
     let mut pinned_obligation_due_dates: BTreeMap<[u8; 32], i32> = BTreeMap::new();
     for raw in args.all("--pin-maturity") {
         let (oid, due_day) = parse_pin_maturity(raw)?;
@@ -69,9 +69,65 @@ pub(super) fn maturity_pins(args: &Args) -> Result<BTreeMap<[u8; 32], i32>, Usag
     Ok(pinned_obligation_due_dates)
 }
 
+pub(super) fn report_pins(args: &Args) -> Result<BTreeMap<[u8; 32], ReportMaturityPin>, Usage> {
+    let mut pins: BTreeMap<_, _> = maturity_pins(args)?
+        .into_iter()
+        .map(|(oid, day)| {
+            (
+                oid,
+                ReportMaturityPin {
+                    day,
+                    installment: None,
+                },
+            )
+        })
+        .collect();
+    for raw in args.all("--pin-installment") {
+        let invalid = || {
+            usage(
+                "`--pin-installment` requires ENTRY:ORDINAL:DAY:UNIT:ENTITY:UNPAID",
+                "use 32 hex digits for each ID, - for no entity, a u16 leg ordinal, a signed i32 civil day, a u32 unit and positive i128 minor units",
+            )
+        };
+        let mut fields = raw.split(':');
+        let mut next = || fields.next().ok_or_else(invalid);
+        let entry = u128::from_be_bytes(identity_hex(next()?, "--pin-installment entry")?);
+        let ordinal = next()?.parse::<u16>().map_err(|_| invalid())?;
+        let day = next()?.parse::<i32>().map_err(|_| invalid())?;
+        let unit = next()?.parse::<u32>().map_err(|_| invalid())?;
+        let entity = match next()? {
+            "-" => None,
+            id => Some(u128::from_be_bytes(identity_hex(
+                id,
+                "--pin-installment entity",
+            )?)),
+        };
+        let unpaid = next()?.parse::<i128>().map_err(|_| invalid())?;
+        if fields.next().is_some() || unpaid <= 0 {
+            return Err(invalid());
+        }
+        let oid = installment_oid(entry, ordinal, day);
+        let pin = ReportMaturityPin {
+            day,
+            installment: Some(InstallmentExpectation {
+                unit,
+                entity,
+                unpaid,
+            }),
+        };
+        if pins.insert(oid, pin).is_some() {
+            return Err(usage(
+                "duplicate obligation in report pins",
+                "pin each selected installment only once across --pin-maturity and --pin-installment",
+            ));
+        }
+    }
+    Ok(pins)
+}
+
 pub(super) fn report_maturities(
     report: &crate::report::VerifiedReport,
-    pins: &BTreeMap<[u8; 32], i32>,
+    pins: &BTreeMap<[u8; 32], ReportMaturityPin>,
 ) -> Check {
     let scopes = report
         .procedure

@@ -155,6 +155,8 @@ commands:
                                                 historical admission and native markers unjudged
   report       <bundle> --key K... [--checkpoint C] [--receipt R] [--expect H] [--expect-utc-ns N]
                [--pin-maturity OID:DAY ...]        require selected unpaid cash-flow installments
+               [--pin-installment ENTRY:ORDINAL:DAY:UNIT:ENTITY:UNPAID ...]
+                                                check remaining minor units on a journal leg (- for no entity)
                [--units N,N,... | --base-unit N | --equity-diff-request Q] [--view detail]
                [--subledger CODE --control-account A --through D --known-at N]
                [--external-feed FEED --control-account A --through D --known-at N [--population-manifest FILE | --reviewed-population-manifest FILE]]
@@ -380,6 +382,7 @@ pub const VALUE_FLAGS: [&str; 46] = [
     "--allow-rate",
     "--ownership",
     "--pin-maturity",
+    "--pin-installment",
     "--pin-credit",
 ];
 const SWITCHES: [&str; 6] = [
@@ -465,6 +468,7 @@ fn admitted(command: &str) -> &'static [&'static str] {
         "report" => &[
             "--key",
             "--pin-maturity",
+            "--pin-installment",
             "--receipt",
             "--checkpoint",
             "--expect",
@@ -922,6 +926,7 @@ fn parse(args: &[String]) -> Result<Args, Usage> {
                     | "--allow-rate"
                     | "--ownership"
                     | "--pin-maturity"
+                    | "--pin-installment"
                     | "--pin-credit"
             ) && values.iter().any(|(f, _)| *f == flag)
             {
@@ -1720,7 +1725,7 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
         }
         "report" => {
             let file = subject(args, "a report bundle file")?;
-            let maturity_pins = solvency::maturity_pins(args)?;
+            let maturity_pins = solvency::report_pins(args)?;
             let expected_utc_ns = args
                 .one("--expect-utc-ns")
                 .map(expected_report_instant)

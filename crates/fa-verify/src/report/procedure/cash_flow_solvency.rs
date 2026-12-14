@@ -437,13 +437,8 @@ pub(super) fn replay_if_scheduled(
                         // date still identify the obligation, including arrears.
                         cell.outflows.push((
                             EnvelopeOutflow {
-                                obligation_oid: hash_parts(
-                                    b"fa:solvency-obligation-oid:v1",
-                                    &[
-                                        &entry.to_le_bytes(),
-                                        &ordinal.to_le_bytes(),
-                                        &due.to_le_bytes(),
-                                    ],
+                                obligation_oid: crate::solvency::installment_oid(
+                                    entry, ordinal, due,
                                 ),
                                 due_date: due,
                                 amount_mantissa: remaining,
