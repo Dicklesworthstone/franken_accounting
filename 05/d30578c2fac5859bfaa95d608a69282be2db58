@@ -1,0 +1,14 @@
+tier0 v1
+verdict=pass
+commit=05d30578c2fac5859bfaa95d608a69282be2db58
+tree=5f7e961a5f1bb986d63f46669093fcdb1508ac67
+lane=remote
+host=mac-studio:Darwin-arm64
+worker=ovh-a
+toolchain=rustc 1.100.0-nightly (908501772 2026-08-30)
+fmt_status=PASS
+fmt_seconds=8
+check_status=PASS
+check_seconds=14
+log_dir=/Volumes/SANDISK_SSD/scratch/fa-r8zg2.Ncnv9uwV/final-tier0-ovh-steps
+recorded_utc=2026-12-14T08:53:17Z
