@@ -110,7 +110,7 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
 
     let bytes = load(read, path, args.hex)?;
     let check = match verify_translated_multi_book_cocycle(&bytes, &expectation) {
-        Ok(verified) => checked(verified),
+        Ok(verified) => checked(verified, &expectation),
         Err(err) => Check {
             name: "multi_book",
             scope: SCOPE_MULTI_BOOK,
@@ -122,7 +122,7 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
     Ok(vec![check])
 }
 
-fn checked(v: VerifiedTranslatedMultiBook) -> Check {
+fn checked(v: VerifiedTranslatedMultiBook, expected: &MultiBookCocycleExpectation) -> Check {
     let members = v
         .members
         .iter()
@@ -133,6 +133,11 @@ fn checked(v: VerifiedTranslatedMultiBook) -> Check {
                 ("functional_unit", n(u64::from(m.functional_unit))),
                 ("reporting_unit", n(u64::from(m.reporting_unit))),
                 ("line_count", n(m.line_count as u64)),
+                ("rate_pinned_line_count", n(m.rate_pinned_line_count as u64)),
+                (
+                    "translation_certificate_checked",
+                    Json::Bool(m.translation_certificate_checked),
+                ),
                 ("total_assets_reporting", amount(m.total_assets_reporting)),
                 (
                     "total_liabilities_reporting",
@@ -167,6 +172,20 @@ fn checked(v: VerifiedTranslatedMultiBook) -> Check {
             ("run_digest", h(&v.run_digest)),
             ("source_input_digest", h(&v.source_input_digest)),
             ("translation_plan_digest", h(&v.translation_plan_digest)),
+            // A computed identifier alone says nothing about which independent
+            // commitments the caller supplied for this invocation.
+            (
+                "run_digest_pinned",
+                Json::Bool(expected.expected_run_digest.is_some()),
+            ),
+            (
+                "source_input_digest_pinned",
+                Json::Bool(expected.expected_source_input_digest.is_some()),
+            ),
+            (
+                "translation_plan_digest_pinned",
+                Json::Bool(expected.expected_translation_plan_digest.is_some()),
+            ),
             ("group_bytes_digest", h(&v.group_bytes_digest)),
             ("group_member_count", n(v.group_member_count as u64)),
             (
@@ -177,7 +196,14 @@ fn checked(v: VerifiedTranslatedMultiBook) -> Check {
                 "non_controlling_interest_equity",
                 amount(v.non_controlling_interest_equity),
             ),
-            ("ownership_source", s("caller-supplied")),
+            (
+                "ownership_source",
+                s(if v.ownership_nci_bps.is_empty() {
+                    "none"
+                } else {
+                    "caller-supplied"
+                }),
+            ),
             ("journal_replayed", Json::Bool(false)),
             ("member_count", n(v.members.len() as u64)),
             ("members", Json::List(members)),

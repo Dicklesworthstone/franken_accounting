@@ -19,6 +19,7 @@ const MAX_CARRIES: usize = 65_536;
 const MAX_TEXT: usize = 256;
 const GROUP_FORMAT: &[u8] = b"fa:multi-book-consolidation-run:v1";
 const FINANCIAL_FORMAT: &[u8] = b"fa:consolidation-run:v1";
+const TRANSLATION_CERTIFICATE_DOMAIN: &[u8] = b"fa:fx-translation-cert:v1";
 
 /// Structured offline verification failure with diagnostic coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,6 +105,10 @@ pub struct VerifiedMemberCocycle {
     pub functional_unit: u32,
     pub reporting_unit: u32,
     pub line_count: usize,
+    pub rate_pinned_line_count: usize,
+    /// V1 omits an unused closing or average rate. In that case the certificate
+    /// can be recomputed only if the caller supplies the missing commitment.
+    pub translation_certificate_checked: bool,
     pub total_assets_reporting: i128,
     pub total_liabilities_reporting: i128,
     pub ending_retained_earnings_reporting: i128,
@@ -197,12 +202,23 @@ fn group_error(message: impl Into<String>) -> MultiBookVerifyError {
     fail("multi_book_group", message)
 }
 
+struct StockPair<'a> {
+    key: &'a str,
+    // Debits minus credits in the member books, before elimination.
+    endpoints: [([u8; 16], u128, i128); 2],
+}
+
 fn check_eliminations(
     r: &mut Reader<'_>,
     entities: &BTreeSet<[u8; 16]>,
     unit: u32,
+    stock: Option<&[StockPair<'_>]>,
 ) -> Result<(), MultiBookVerifyError> {
-    for _ in 0..r.count(MAX_LINES, 16, "eliminations")? {
+    let count = r.count(MAX_LINES, 16, "eliminations")?;
+    if stock.is_some_and(|pairs| count < pairs.len()) {
+        return Err(group_error("missing declared stock eliminations"));
+    }
+    for index in 0..count {
         let code = core::str::from_utf8(r.bytes(MAX_TEXT, "elimination.code")?)
             .map_err(|_| group_error("invalid elimination code"))?;
         core::str::from_utf8(r.bytes(1024, "elimination.description")?)
@@ -212,9 +228,24 @@ fn check_eliminations(
         }
         let mut debits = 0;
         let mut credits = 0;
-        for _ in 0..r.count(1_000_000, 68, "elimination.legs")? {
+        let legs = r.count(1_000_000, 68, "elimination.legs")?;
+        // V1 puts declared reversals first, in pair-key order. Income has
+        // its own interval. It may reverse a pair with zero cumulative stock.
+        let pair = stock.and_then(|pairs| pairs.get(index));
+        if let Some(pair) = pair {
+            if legs != 2 || code != format!("ELIM-IC-DECLARED-{}-U{unit}", pair.key) {
+                return Err(group_error(format!(
+                    "missing stock reversal for pair_id={}",
+                    pair.key
+                )));
+            }
+        } else if stock.is_some() && code.starts_with("ELIM-IC-DECLARED-") {
+            return Err(group_error(format!("unexpected stock reversal {code}")));
+        }
+        let mut mismatch = false;
+        for position in 0..legs {
             let entity = r.fixed::<16>("leg.entity")?;
-            let _account = r.u128("leg.account")?;
+            let account = r.u128("leg.account")?;
             let leg_unit = r.u32("leg.unit")?;
             let debit = r.i128("leg.debits")?;
             let credit = r.i128("leg.credits")?;
@@ -228,10 +259,22 @@ fn check_eliminations(
             }
             debits = add(debits, debit, "elimination debits")?;
             credits = add(credits, credit, "elimination credits")?;
+            if let Some(pair) = pair {
+                let reversed = sub(credit, debit, "reversing leg")?;
+                mismatch |= pair.endpoints[position] != (entity, account, reversed);
+            }
         }
         if debits != credits {
             return Err(group_error(format!(
                 "unbalanced elimination {code}: debits={debits} credits={credits}"
+            )));
+        }
+        if let Some(pair) = pair
+            && mismatch
+        {
+            return Err(group_error(format!(
+                "stock reversal differs from pair_id={}",
+                pair.key
             )));
         }
     }
@@ -316,23 +359,25 @@ fn check_group(
             "inconsistent consolidation book, sequence or period",
         ));
     }
-    let mut pairs = BTreeSet::new();
+    let mut pairs = Vec::<StockPair<'_>>::new();
     for _ in 0..r.count(4096, 106, "financials.pairs")? {
         let key = core::str::from_utf8(r.bytes(64, "pair.key")?)
             .map_err(|_| group_error("invalid pair key"))?;
         let kind = r.u8("pair.kind")?;
         let pair_unit = r.u32("pair.unit")?;
         let a = r.fixed::<16>("pair.entity_a")?;
-        let _account_a = r.u128("pair.account_a")?;
+        let account_a = r.u128("pair.account_a")?;
         let net_a = r.i128("pair.net_a")?;
         let b = r.fixed::<16>("pair.entity_b")?;
-        let _account_b = r.u128("pair.account_b")?;
+        let account_b = r.u128("pair.account_b")?;
         let net_b = r.i128("pair.net_b")?;
         if !matches!(kind, 1 | 2)
             || key.trim().is_empty()
-            || !pairs.insert(key)
+            || pairs.last().is_some_and(|last| last.key >= key)
             || pair_unit != unit
             || a == b
+            || account_a == account_b
+            || net_a == 0
             || !entities.contains(&a)
             || !entities.contains(&b)
             || net_a.checked_add(net_b) != Some(0)
@@ -342,9 +387,13 @@ fn check_group(
                 "invalid reciprocal pair_id={key} left={net_a} right={net_b}"
             )));
         }
+        pairs.push(StockPair {
+            key,
+            endpoints: [(a, account_a, net_a), (b, account_b, net_b)],
+        });
     }
-    check_eliminations(&mut r, &entities, unit)?;
-    check_eliminations(&mut r, &entities, unit)?;
+    check_eliminations(&mut r, &entities, unit, Some(&pairs))?;
+    check_eliminations(&mut r, &entities, unit, None)?;
     if r.u32("financials.equity_rows")? != 1 || r.u32("equity.unit")? != unit {
         return Err(group_error(
             "expected one equity reconciliation in the reporting currency",
@@ -466,6 +515,7 @@ pub fn verify_translated_multi_book_cocycle(
         }
         let ending_re_functional_credit =
             r.i128("translated.member.ending_retained_earnings_functional_credit")?;
+        let header_start = bytes.len() - r.remaining();
         let period_bytes = r.bytes(MAX_TEXT, "translated.statement.period")?;
         let period = core::str::from_utf8(period_bytes)
             .map_err(|_| fail("multi_book_decode", "non-UTF-8 statement period"))?
@@ -488,8 +538,10 @@ pub fn verify_translated_multi_book_cocycle(
                 ),
             ));
         }
-        let _cert_digest = r.fixed::<32>("translated.statement.certificate_digest")?;
+        let header = &bytes[header_start..bytes.len() - r.remaining()];
+        let certificate = r.fixed::<32>("translated.statement.certificate_digest")?;
 
+        let lines_start = bytes.len() - r.remaining();
         let line_count = r.count(MAX_LINES, 16, "translated.statement.lines")?;
         let mut assets = 0i128;
         let mut liabilities = 0i128;
@@ -498,6 +550,9 @@ pub fn verify_translated_multi_book_cocycle(
         let mut expense = 0i128;
         let mut dividends = 0i128;
         let mut functional_equity = 0i128;
+        let mut functional_debits = 0;
+        let mut functional_credits = 0;
+        let mut rate_pinned_line_count = 0;
         let mut rates = BTreeMap::new();
 
         for _ in 0..line_count {
@@ -563,19 +618,28 @@ pub fn verify_translated_multi_book_cocycle(
             if let Some(allowed) = expectation
                 .allowed_rate_commits
                 .get(&(entity_id, rate_purpose))
-                && !allowed.contains(&rate_commit)
             {
-                return Err(fail(
-                    "multi_book_rate_oid",
-                    format!(
-                        "member_id={} rate_purpose={} rate_oid={} is not in authenticated rate registry",
-                        hex16(&entity_id),
-                        rate_purpose,
-                        hex32(&rate_commit)
-                    ),
-                ));
+                if !allowed.contains(&rate_commit) {
+                    return Err(fail(
+                        "multi_book_rate_oid",
+                        format!(
+                            "member_id={} rate_purpose={} rate_oid={} is not in the supplied allowlist",
+                            hex16(&entity_id),
+                            rate_purpose,
+                            hex32(&rate_commit)
+                        ),
+                    ));
+                }
+                rate_pinned_line_count += 1;
             }
 
+            // The only omitted functional trial-balance line is the opening
+            // retained earnings credit. Its signed amount is debits - credits.
+            if side == 0 {
+                functional_debits = add(functional_debits, func_mantissa, "functional debits")?;
+            } else {
+                functional_credits = add(functional_credits, func_mantissa, "functional credits")?;
+            }
             // Functional net assets less contributed capital equal the
             // member's ending earned equity, including prior-period carry.
             if matches!(kind_tag, 1..=3) {
@@ -619,6 +683,7 @@ pub fn verify_translated_multi_book_cocycle(
                 ),
             ));
         }
+        let lines = &bytes[lines_start..bytes.len() - r.remaining()];
         let total_assets_reporting = r.i128("translated.total_assets")?;
         let total_liabilities_reporting = r.i128("translated.total_liabilities")?;
         let total_contributed_equity_reporting = r.i128("translated.total_contributed")?;
@@ -626,6 +691,7 @@ pub fn verify_translated_multi_book_cocycle(
         let total_expense_reporting = r.i128("translated.total_expense")?;
         let translated_net_income_reporting = r.i128("translated.net_income")?;
         let total_dividends_reporting = r.i128("translated.total_dividends")?;
+        let carry_start = bytes.len() - r.remaining();
         let prior_retained_earnings_reporting = r.i128("translated.prior_re")?;
         let ending_retained_earnings_reporting = r.i128("translated.ending_re")?;
         let prior_cumulative_cta_credit = r.i128("translated.prior_cta")?;
@@ -715,12 +781,49 @@ pub fn verify_translated_multi_book_cocycle(
             ));
         }
 
+        // The FX certificate hashes the canonical header, both rate commits,
+        // opening functional RE, reporting RE and CTA schedule, then the lines.
+        // Reuse the validated wire slices without copying a second line list.
+        let rate_for = |purpose| {
+            rates.get(&(purpose, None)).or_else(|| {
+                expectation
+                    .allowed_rate_commits
+                    .get(&(entity_id, purpose))
+                    .filter(|allowed| allowed.len() == 1)
+                    .and_then(BTreeSet::first)
+            })
+        };
+        let translation_certificate_checked =
+            if let (Some(close), Some(average)) = (rate_for(2), rate_for(3)) {
+                let opening = sub(functional_debits, functional_credits, "functional opening")?;
+                let carry = &bytes[carry_start..bytes.len() - r.remaining()];
+                let computed = hash_parts(
+                    TRANSLATION_CERTIFICATE_DOMAIN,
+                    &[header, close, average, &opening.to_le_bytes(), carry, lines],
+                );
+                if computed != certificate {
+                    return Err(fail(
+                        "multi_book_translation_certificate",
+                        format!(
+                            "member_id={} recomputed certificate={} observed={}",
+                            hex16(&entity_id),
+                            hex32(&computed),
+                            hex32(&certificate)
+                        ),
+                    ));
+                }
+                true
+            } else {
+                false
+            };
         members.push(VerifiedMemberCocycle {
             entity_id,
             period,
             functional_unit,
             reporting_unit,
             line_count,
+            rate_pinned_line_count,
+            translation_certificate_checked,
             total_assets_reporting,
             total_liabilities_reporting,
             ending_retained_earnings_reporting,
@@ -881,7 +984,7 @@ mod tests {
             .u8(0);
         for _ in 0..2 {
             run.count(1)
-                .bytes(b"ELIM-IC-service-U1")
+                .bytes(b"ELIM-IC-DECLARED-service-U1")
                 .bytes(b"service")
                 .u32(1)
                 .count(2)
@@ -950,7 +1053,12 @@ mod tests {
             .i32(20_484)
             .u32(2) // CAD
             .u32(1) // USD
-            .fixed(&[0xaa; 32]);
+            // Independent b3sum over the baseline FX certificate preimage.
+            // Mutations retain this commitment even without a run digest pin.
+            .fixed(&[
+                115, 92, 248, 172, 174, 49, 165, 44, 91, 89, 66, 80, 128, 125, 72, 172, 114, 131,
+                12, 53, 91, 4, 11, 244, 185, 142, 70, 195, 58, 31, 103, 22,
+            ]);
         // 5 lines: Asset, Liability, ContributedEquity, Revenue, Expense
         w.count(5);
         // Asset (tag=1, no date, Debit=0)
@@ -1032,6 +1140,63 @@ mod tests {
         // Group bytes payload
         w.bytes(&group_fixture(entity_id));
         w.buf
+    }
+
+    #[test]
+    fn cli_distinguishes_computed_identifiers_from_checked_pins() {
+        let bytes = build_translated_wire(
+            [0x11; 32], [0x22; 32], [2; 16], 3_600, 2_160, [0x33; 32], 560, 0,
+        );
+        let verify = |extra: &[&str]| {
+            let args = ["multi-book", "group.bin", "--json"]
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            crate::cli::run(&args, &|path| {
+                assert_eq!(path, "group.bin");
+                Ok(bytes.clone())
+            })
+        };
+        let no_pins = verify(&[]);
+        assert_eq!(no_pins.exit, 0, "{}", no_pins.stdout);
+        for field in [
+            r#""run_digest_pinned":false"#,
+            r#""source_input_digest_pinned":false"#,
+            r#""translation_plan_digest_pinned":false"#,
+            r#""journal_replayed":false"#,
+            r#""ownership_source":"none""#,
+        ] {
+            assert!(no_pins.stdout.contains(field), "{}", no_pins.stdout);
+        }
+        let digest = domain_digest_one(TRANSLATED_MULTI_BOOK_FORMAT, &bytes);
+        let checked = verify(&[
+            "--expect-run-digest",
+            &hex32(&digest),
+            "--expect-input-digest",
+            &hex32(&[0x11; 32]),
+            "--ownership",
+            &format!("{}:8000", hex16(&[2; 16])),
+        ]);
+        assert_eq!(checked.exit, 0, "{}", checked.stdout);
+        for field in [
+            r#""run_digest_pinned":true"#,
+            r#""source_input_digest_pinned":true"#,
+            r#""translation_plan_digest_pinned":false"#,
+            r#""ownership_source":"caller-supplied""#,
+            r#""nci_bps":2000"#,
+        ] {
+            assert!(checked.stdout.contains(field), "{}", checked.stdout);
+        }
+        let wrong = verify(&["--expect-plan-digest", &hex32(&[0x23; 32])]);
+        assert_eq!(wrong.exit, 8, "{}", wrong.stdout);
+        assert!(
+            wrong
+                .stdout
+                .contains(r#""predicate":"multi_book_plan_digest""#)
+        );
+        let settlement = format!("{}:4:{}", hex16(&[2; 16]), hex32(&[0x33; 32]));
+        assert_eq!(verify(&["--allow-rate", &settlement]).exit, 2);
     }
 
     /// Acceptance test for `fa-r8zg.2`: pure-`std` offline translated multi-book
@@ -1198,8 +1363,8 @@ mod tests {
                 "pair_id=service",
             ),
             (
-                offset(b"ELIM-IC-service-U1")
-                    + b"ELIM-IC-service-U1".len()
+                offset(b"ELIM-IC-DECLARED-service-U1")
+                    + b"ELIM-IC-DECLARED-service-U1".len()
                     + 4
                     + 7
                     + 4
@@ -1224,6 +1389,20 @@ mod tests {
             assert_eq!(err.predicate, predicate, "{err}");
             assert!(err.message.contains(message), "{err}");
         }
+        // A balanced change to both legs used to pass without a digest pin.
+        let code = b"ELIM-IC-DECLARED-service-U1";
+        let first_debit = offset(code) + code.len() + 4 + 7 + 4 + 4 + 16 + 16 + 4;
+        let mut balanced = bytes.clone();
+        for start in [first_debit, first_debit + 68 + 16] {
+            assert_eq!(balanced[start..start + 16], 720i128.to_le_bytes());
+            balanced[start..start + 16].copy_from_slice(&721i128.to_le_bytes());
+        }
+        let err = verify_translated_multi_book_cocycle(&balanced, &unpinned).unwrap_err();
+        assert_eq!(err.predicate, "multi_book_group");
+        assert!(
+            err.message
+                .contains("stock reversal differs from pair_id=service")
+        );
         let mut unknown = unpinned.clone();
         unknown
             .allowed_rate_commits
