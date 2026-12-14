@@ -152,6 +152,7 @@ fn admission_errors_refuse_before_dispatch_access_receipts_and_command_ticks() {
                 dir: dir.clone(),
                 socket: dir.join("fad.sock"),
                 files_root: None,
+                member_access: None,
                 requests: 0,
                 timed: work,
                 daemon_uid: None,

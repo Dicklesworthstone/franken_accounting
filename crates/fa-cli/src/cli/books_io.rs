@@ -597,10 +597,24 @@ pub(crate) struct BookSource<'a> {
 }
 
 impl BookSource<'_> {
+    /// The same argv can select entirely different journals through stdin.
+    /// Bind the group receipt and the member receipts to this exact request.
+    pub(crate) fn bind_member_manifest(&mut self, bytes: &[u8]) -> Result<[u8; 32], Fail> {
+        let record = self
+            .access
+            .as_mut()
+            .ok_or_else(|| Fail::Internal("missing consolidation group read receipt".into()))?;
+        record.request_digest = fa_model::domain_digest(
+            b"fa:consolidation-request:v1",
+            &[&record.request_digest, bytes],
+        );
+        Ok(record.request_digest)
+    }
+
     /// Publication advances the frontier. A token valid during admission can
     /// reach its expiry at that publication, before the handler reads or
     /// stamps any protected data.
-    fn record_bound_access(
+    pub(crate) fn record_bound_access(
         book: &mut Book,
         access: Option<fa::access_log::AccessRecord>,
         bound: Option<&Capability>,

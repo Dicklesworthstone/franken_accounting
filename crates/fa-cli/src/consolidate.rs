@@ -35,7 +35,7 @@ fn multi_book_request(args: &Args) -> bool {
 
 pub(crate) fn admit_member_access(ctx: &Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if multi_book_request(args) {
-        multi_book::admit_host(ctx)?;
+        multi_book::admit_request(ctx, args)?;
     }
     Ok(())
 }
@@ -43,6 +43,12 @@ pub(crate) fn admit_member_access(ctx: &Ctx<'_>, args: &Args) -> Result<(), Fail
 pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if multi_book_request(args) {
         return multi_book::command(ctx, args);
+    }
+    if args.flag("--expect-run").is_some() || args.flag("--expect-input").is_some() {
+        return Err(usage(
+            "checking native group digests requires a member manifest",
+            "fa consolidate --period <code> --input members.json --as-known-at <seq> --expect-run <run_digest> --expect-input <input_digest>",
+        ));
     }
     if args.flag("--output").is_some() {
         return Err(usage(

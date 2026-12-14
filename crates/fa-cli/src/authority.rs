@@ -16,6 +16,10 @@ use fgdb_types::VId;
 
 use crate::json::{Json, obj, s};
 
+mod members;
+pub use members::MemberAccess;
+pub(crate) use members::MemberGrant;
+
 /// The two launch templates supported before journaled issuance lands.
 /// Preparer is a bounded Human template; it is not an unrestricted Human
 /// or System profile. An explicit grant list selects from the ceiling.
@@ -101,6 +105,7 @@ pub struct LaunchAuthority {
     issued: Option<[u8; 32]>,
     /// That token, which a session presents to the book's fad (fa-r3q).
     token: Option<CapabilityToken>,
+    pub(crate) member_access: Option<std::sync::Arc<MemberAccess>>,
 }
 
 impl LaunchAuthority {
@@ -152,6 +157,7 @@ impl LaunchAuthority {
             capability,
             issued: None,
             token: None,
+            member_access: None,
         })
     }
 
@@ -201,6 +207,7 @@ impl LaunchAuthority {
             capability,
             issued: Some(issued),
             token: Some(token.clone()),
+            member_access: None,
         })
     }
 
@@ -247,6 +254,7 @@ impl LaunchAuthority {
             capability: capability.clone(),
             issued: Some(issued),
             token: Some(token.clone()),
+            member_access: None,
         })
     }
 

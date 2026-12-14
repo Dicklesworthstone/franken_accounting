@@ -739,6 +739,36 @@ fn closing_reads_lower_to_exact_history_and_mutations_remain_host_only() {
     );
     assert!(consolidation.stdin.is_none());
     assert!(consolidate.invocation(&mcp, reg, &json!({})).is_err());
+    let schema = consolidate.input_schema(&mcp, reg);
+    assert_eq!(schema["properties"]["manifest"]["type"], json!("object"));
+    assert!(schema["properties"].get("input_file").is_none());
+    let inline = consolidate
+        .invocation(
+            &mcp,
+            reg,
+            &json!({
+                "period":"FY2026-P03", "manifest":{"members":[]}
+            }),
+        )
+        .unwrap();
+    assert_eq!(
+        inline.argv,
+        [
+            "consolidate",
+            "--period",
+            "FY2026-P03",
+            "--input",
+            "-",
+            "--json"
+        ]
+    );
+    assert_eq!(inline.stdin, Some(br#"{"members":[]}"#.to_vec()));
+    for bad in [
+        json!({"period":"FY2026-P03","manifest":"members.json"}),
+        json!({"period":"FY2026-P03","input_file":"members.json"}),
+    ] {
+        assert!(consolidate.invocation(&mcp, reg, &bad).is_err());
+    }
     let branch_args = json!({
         "period": "FY2026-P03",
         "branch": "scenario:group-sale",

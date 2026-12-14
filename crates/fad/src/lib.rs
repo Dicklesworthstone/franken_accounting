@@ -694,6 +694,9 @@ pub struct Server<'a> {
     /// Optional launch-time host file containment root (`--files-root <dir>`; `fa-udti`).
     /// When `None`, socket requests may not read or write any host filesystem paths.
     pub files_root: Option<PathBuf>,
+    /// Operator-selected members for an exact issued group reader. Clients
+    /// can neither construct these grants nor supply member paths.
+    pub member_access: Option<std::sync::Arc<fa_cli::authority::MemberAccess>>,
     pub requests: u64,
     /// Owned work explicitly selected by the local launcher. Register
     /// maintenance alone grants no System authority. Wire requests never
@@ -989,8 +992,16 @@ impl Server<'_> {
         let token = fa_cli::authority::CapabilityToken::decode(bytes).map_err(|e| e.to_string())?;
         // Host paths stay within the daemon's --files-root, as for every
         // other request it serves (relative paths only).
-        fa_cli::authority::LaunchAuthority::from_operator_token(self.dir.clone(), None, &token)
-            .and_then(|authority| authority.with_files(self.files_root.clone()))
+        let authority = fa_cli::authority::LaunchAuthority::from_operator_token(
+            self.dir.clone(),
+            None,
+            &token,
+        )?
+        .with_files(self.files_root.clone())?;
+        Ok(match &self.member_access {
+            Some(access) => access.bind(authority),
+            None => authority,
+        })
     }
 
     /// The served book at its head, for the envelope of the daemon's own

@@ -103,6 +103,17 @@ fn run(argv: &[String]) -> u8 {
         )
         .0;
     }
+    if parsed.flag("--member-access").is_some()
+        && (verb != Some("serve") || parsed.flag_all("--member-access").len() != 1)
+    {
+        return cli::usage_error(
+            argv,
+            "--member-access is a single local serve option",
+            "fad serve --book <group> --member-access <absolute-path>",
+            false,
+        )
+        .0;
+    }
     if parsed.flag("--files-root").is_some() && verb != Some("serve") {
         return cli::usage_error(
             argv,
@@ -465,6 +476,31 @@ fn serve(
         },
         None => parsed.flag_all("--register-period").into_iter().map(str::to_owned).collect(),
     };
+    let runtime = match RuntimeBuilder::new().build() {
+        Ok(r) => r,
+        Err(e) => return cli::foundation_error(argv, format!("runtime: {e:?}"), false).0,
+    };
+    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
+    let member_access = match parsed.flag("--member-access") {
+        Some(path) => match fa_cli::authority::MemberAccess::load(
+            &cx,
+            Path::new(path),
+            book.context().book_id,
+            files_root.as_deref(),
+        ) {
+            Ok(access) => Some(access),
+            Err(reason) => {
+                return cli::usage_error(
+                    argv,
+                    format!("invalid --member-access: {reason}"),
+                    "use the group reader commitment and one read-only token per member",
+                    false,
+                )
+                .0;
+            }
+        },
+        None => None,
+    };
     // Holding the lease proves no daemon serves this book, so a socket file
     // left by a crashed one is stale. Anything else at that path is not ours.
     if let Ok(meta) = std::fs::symlink_metadata(&socket) {
@@ -488,11 +524,6 @@ fn serve(
             .0;
         }
     }
-    let runtime = match RuntimeBuilder::new().build() {
-        Ok(r) => r,
-        Err(e) => return cli::foundation_error(argv, format!("runtime: {e:?}"), false).0,
-    };
-    let cx = runtime.request_cx_with_budget(Budget::INFINITE);
     let timed = if parsed.switch("--bootstrap-system") || !periods.is_empty() {
         let policy = match fad::timed::Policy::from_registry(d) {
             Ok(policy) => policy,
@@ -591,6 +622,7 @@ fn serve(
             dir: dir.to_path_buf(),
             socket: socket.clone(),
             files_root: files_root.clone(),
+            member_access,
             requests: 0,
             timed,
             daemon_uid: Some(daemon_uid),

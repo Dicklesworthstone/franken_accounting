@@ -1494,7 +1494,14 @@ fn access_record(
     authority: &LaunchAuthority,
     args: &Args,
 ) -> Result<Option<fa::access_log::AccessRecord>, Fail> {
-    let capability = authority.capability();
+    access_record_for(authority.capability(), authority.principal(), args)
+}
+
+pub(crate) fn access_record_for(
+    capability: &Capability,
+    principal: &str,
+    args: &Args,
+) -> Result<Option<fa::access_log::AccessRecord>, Fail> {
     let read_only = capability.profile() == fa_policy::Profile::Human
         && capability.ops().iter().all(|op| {
             matches!(
@@ -1564,8 +1571,8 @@ fn access_record(
     switches.sort();
     request.extend(switches);
     Ok(Some(fa::access_log::AccessRecord {
-        principal: authority.principal_vid(),
-        principal_name: authority.principal().to_string(),
+        principal: capability.holder(),
+        principal_name: principal.to_owned(),
         capability_commitment: commitment,
         ops,
         command,

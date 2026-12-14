@@ -2549,7 +2549,7 @@ fn hosted_mcp_keeps_scoped_draft_proposals_off_trunk_until_socket_promotion() {
         }
         ok(&args);
     }
-    with_hosted_mcp(b, "fa.draft", agent, |tool| {
+    with_hosted_mcp(b, "fa.draft", agent, None, |tool| {
         check_scoped_draft(tool, b, name, &evidence, reviewer);
     });
 }
@@ -2560,6 +2560,7 @@ fn with_hosted_mcp<T>(
     b: &str,
     cluster: &str,
     token: &str,
+    member_access: Option<&str>,
     exercise: impl FnOnce(&mut HostedTool<'_>) -> T,
 ) -> T {
     use fa_cli::json::{Json, obj, parse, s};
@@ -2579,6 +2580,11 @@ fn with_hosted_mcp<T>(
             token,
             "--json",
         ])
+        .args(
+            member_access
+                .into_iter()
+                .flat_map(|path| ["--member-access", path]),
+        )
         .env_remove("FA_BOOK")
         .env_remove("FA_TOKEN")
         .env("FA_MCP_BIN", env!("CARGO_BIN_FILE_FA_MCP"))
@@ -2662,6 +2668,283 @@ fn read_content(response: &fa_cli::json::Json) -> fa_cli::json::Json {
             .expect("content text"),
     )
     .unwrap()
+}
+
+#[test]
+fn hosted_consolidation_and_socket_replay_the_same_pinned_native_books() {
+    use fa_cli::cli::{Files, Stdin};
+    use fa_cli::json::{Json, obj, parse, s};
+
+    let dir = tmp("group");
+    let path = |name: &str| dir.join(name).display().to_string();
+    let group = path("group");
+    let parent = path("parent");
+    let sub = path("sub");
+    let run = |book: &str, args: &[&str]| {
+        let mut argv = vec!["--book", book, "--json", "--via", "direct"];
+        argv.extend_from_slice(args);
+        let output = ok(&argv);
+        parse(output.lines().last().unwrap()).unwrap()
+    };
+    let issue = |book: &str, token: &str| {
+        let issued = run(
+            book,
+            &[
+                "capability",
+                "issue",
+                "--holder",
+                "group-reader",
+                "--profile",
+                "agent",
+                "--op",
+                "read",
+                "--book-scope",
+                "--out",
+                token,
+                "--grant",
+                "issue_capability",
+                "--grant",
+                "read",
+            ],
+        );
+        issued
+            .get("data")
+            .unwrap()
+            .get("commitment")
+            .unwrap()
+            .clone()
+    };
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+        {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+        {"code":"1500","name":"Investment","type":"Asset","unit":"USD","roles":["investment_in_subsidiary"]},
+        {"code":"3000","name":"Capital","type":"Equity","unit":"USD","roles":["contributed_capital"]},
+        {"code":"3200","name":"NCI","type":"Equity","unit":"USD","roles":["noncontrolling_interest"]},
+        {"code":"5900","name":"NCI income","type":"Expense","unit":"USD","roles":["noncontrolling_interest_income"]}
+    ]}"#,
+    );
+    let period = "FY2026-P03";
+    run(
+        &group,
+        &[
+            "book",
+            "create",
+            "--name",
+            "Group",
+            "--entity",
+            "P:Parent",
+            "--entity",
+            "S:Subsidiary",
+        ],
+    );
+    for member in [&parent, &sub] {
+        run(
+            member,
+            &["book", "create", "--name", "Source", "--entity", "L:Local"],
+        );
+    }
+    for book in [&group, &parent, &sub] {
+        run(book, &["chart", "import", &chart]);
+        run(book, &["period", "create", "--fiscal-year", "2026"]);
+        run(book, &["period", "open", period]);
+    }
+    run(
+        &group,
+        &[
+            "party",
+            "relate",
+            "P",
+            "S",
+            "--kind",
+            "owns",
+            "--basis",
+            "equity_voting",
+            "--valid-from",
+            "2026-01-01",
+            "--pct",
+            "8000/10000",
+        ],
+    );
+    let token = path("group.token");
+    let commitment = issue(&group, &token);
+    let at = |event: &Json| {
+        event
+            .get("coordinate")
+            .unwrap()
+            .get("known_at")
+            .unwrap()
+            .clone()
+    };
+    let group_at = at(&run(&group, &["book", "info"])).render();
+    let mut grants = Vec::new();
+    let mut local = Vec::new();
+    let mut inline = Vec::new();
+    for (entity, book, debit, amount) in [
+        ("P", &parent, "1500", "400.00 USD"),
+        ("S", &sub, "1000", "500.00 USD"),
+    ] {
+        let evidence = write(&dir, &format!("{entity}.txt"), "Native member capital");
+        let doc = run(
+            book,
+            &[
+                "document",
+                "add",
+                &evidence,
+                "--kind",
+                "Invoice",
+                "--grade",
+                "HumanUpload",
+            ],
+        );
+        let oid = doc
+            .get("data")
+            .unwrap()
+            .get("oid")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        let post = write(
+            &dir,
+            &format!("{entity}.json"),
+            &format!(
+                r#"{{
+            "idempotency_key":"capital-{entity}","effective_date":"2026-03-15","evidence":["{oid}"],
+            "legs":[{{"side":"debit","account":"{debit}","entity":"L","amount":"{amount}"}},
+                    {{"side":"credit","account":"3000","entity":"L","amount":"{amount}"}}]
+        }}"#
+            ),
+        );
+        run(book, &["post", "--intent", &post]);
+        let reader = path(&format!("{entity}.token"));
+        issue(book, &reader);
+        let info = run(book, &["book", "info"]);
+        let id = info.get("data").unwrap().get("book_id").unwrap().clone();
+        grants.push(obj(vec![
+            ("entity", s(entity)),
+            ("book_id", id.clone()),
+            ("directory", s(book)),
+            ("token", s(reader)),
+        ]));
+        let member = |source| {
+            obj(vec![
+                ("entity", s(entity)),
+                ("book", source),
+                ("known_at", at(&info)),
+                ("period", s(period)),
+                ("mapping_version", Json::Int(1)),
+                (
+                    "accounts",
+                    obj(["1000", "1500", "3000", "3200", "5900"]
+                        .map(|code| (code, s(code)))
+                        .to_vec()),
+                ),
+            ])
+        };
+        local.push(member(s(book)));
+        inline.push(member(id));
+    }
+    let manifest = |members| obj(vec![("members", Json::Arr(members))]);
+    let direct = manifest(local);
+    let input = write(&dir, "local.json", &direct.render());
+    let result = run(
+        &group,
+        &[
+            "consolidate",
+            "--period",
+            period,
+            "--as-known-at",
+            &group_at,
+            "--input",
+            &input,
+        ],
+    );
+    let expected = result.get("data").unwrap().render();
+    assert!(expected.contains(r#""non_controlling_interest_equity":"100.00 USD""#));
+    let pin = |name| {
+        result
+            .get("data")
+            .unwrap()
+            .get(name)
+            .unwrap()
+            .as_str()
+            .unwrap()
+    };
+    let run_digest = pin("run_digest");
+    let input_digest = pin("input_digest");
+    let config = obj(vec![
+        ("group_capability", commitment),
+        ("members", Json::Arr(grants)),
+    ]);
+    let access = write(&dir, "access.json", &config.render());
+    let inline = manifest(inline);
+    with_hosted_mcp(&group, "all", &token, Some(&access), |tool| {
+        let argv = [
+            "consolidate",
+            "--period",
+            period,
+            "--as-known-at",
+            &group_at,
+            "--input",
+            "-",
+            "--expect-run",
+            run_digest,
+            "--expect-input",
+            input_digest,
+            "--via",
+            "fad",
+            "--token",
+            &token,
+            "--book",
+            &group,
+            "--json",
+        ]
+        .map(str::to_owned);
+        let (code, out) = fa_cli::entry::fa_with_env_token(
+            &argv,
+            None,
+            Files {
+                cwd: None,
+                stdin: Stdin::Forwarded(inline.render().into_bytes()),
+            },
+            true,
+        );
+        assert_eq!(code, 0, "{out:?}");
+        checked(&out.stdout);
+        let event = parse(out.stdout.lines().last().unwrap()).unwrap();
+        assert_eq!(event.get("data").unwrap().render(), expected);
+        let args = |manifest, expected: &str| {
+            obj(vec![
+                ("period", s(period)),
+                ("as_known_at", s(&group_at)),
+                ("manifest", manifest),
+                ("expect_run", s(expected)),
+                ("expect_input", s(input_digest)),
+            ])
+        };
+        let response = tool("fa_close_consolidate", args(inline.clone(), run_digest));
+        assert_ne!(
+            response.get("isError"),
+            Some(&Json::Bool(true)),
+            "{response:?}"
+        );
+        assert_eq!(read_content(&response).render(), expected);
+        let mismatch = tool("fa_close_consolidate", args(inline, &"00".repeat(32)));
+        assert_eq!(
+            mismatch.get("isError"),
+            Some(&Json::Bool(true)),
+            "{mismatch:?}"
+        );
+        assert_eq!(read_content(&mismatch).get("exit"), Some(&Json::Int(8)));
+        let denied = tool("fa_close_consolidate", args(direct, run_digest));
+        assert_eq!(denied.get("isError"), Some(&Json::Bool(true)), "{denied:?}");
+        assert_eq!(
+            read_content(&denied).get("refusal_id"),
+            Some(&s("FA-REF-011"))
+        );
+        assert!(!denied.render().contains(&parent));
+    });
 }
 
 fn check_scoped_draft(
@@ -2885,7 +3168,7 @@ fn hosted_agent_seals_march_and_reviewer_reopens_the_same_twenty_lines() {
             .clone()
     };
     let before = balances();
-    let (receipt, entries) = with_hosted_mcp(b, "all", token, |tool| {
+    let (receipt, entries) = with_hosted_mcp(b, "all", token, None, |tool| {
         let call = |response: Json| {
             assert_ne!(
                 response.get("isError"),
@@ -3248,7 +3531,7 @@ fn hosted_bank_preview_preserves_trunk_and_pins_the_twenty_line_statement() {
             .clone()
     };
     let preview = |basis: Option<&Json>| {
-        with_hosted_mcp(b, "fa.bank", token, |tool| {
+        with_hosted_mcp(b, "fa.bank", token, None, |tool| {
             let mut args = vec![
                 ("text", s(&csv)),
                 ("bank_format", s("csv")),

@@ -20,6 +20,7 @@ use fa_policy::Capability;
 use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
+use crate::authority::{MemberAccess, MemberGrant};
 use crate::cli::{
     Ctx, Fail, Files, admit_whole_book_read, known_at_selection, parse_json, parse_vid, usage,
     write_new_output_file,
@@ -79,10 +80,17 @@ impl Cutoff {
         self,
         book: &Book,
         capability: &Capability,
+        original_head: Option<CommitSeq>,
     ) -> Result<(CommitSeq, Option<fa::InstantSelection>), Fail> {
         let (requested, frontier, expected) = match self {
+            Self::Sequence(seq) if original_head.is_some_and(|head| seq > head) => {
+                return Err(usage(
+                    "known_at is beyond the book head at the start of the read",
+                    HELP,
+                ));
+            }
             Self::Sequence(seq) => return Ok((seq, None)),
-            Self::Instant(ns) => (ns, None, None),
+            Self::Instant(ns) => (ns, original_head, None),
             Self::Observed {
                 requested,
                 frontier,
@@ -126,6 +134,53 @@ struct Input {
     history: Vec<HistoricalPeriod>,
     selection: NativeGroupSelection,
     supersedes: Option<(HistoricalPeriod, Oid)>,
+}
+
+/// Independent pins for the native group computation. These bind the
+/// reporting book and the source population, including retained evidence.
+struct ExpectedRun {
+    run: Oid,
+    input: Option<Oid>,
+}
+
+impl ExpectedRun {
+    fn parse(args: &Args) -> Result<Option<Self>, Fail> {
+        const FIX: &str = "pass --expect-run <run_digest> and optionally --expect-input <input_digest> from the original consolidation_run";
+        let pin = |flag| {
+            args.flag(flag)
+                .map(|value| {
+                    crate::cli::parse_digest(value, flag)
+                        .map(Oid)
+                        .map_err(|_| usage(format!("{flag} requires 64 hex digits"), FIX))
+                })
+                .transpose()
+        };
+        let input = pin("--expect-input")?;
+        match pin("--expect-run")? {
+            Some(run) => Ok(Some(Self { run, input })),
+            None if input.is_some() => Err(usage("--expect-input requires --expect-run", FIX)),
+            None => Ok(None),
+        }
+    }
+
+    fn check(&self, report: &NativeMultiBookConsolidation) -> Result<(), Fail> {
+        if self.run == report.run_digest && self.input.is_none_or(|pin| pin == report.input_digest)
+        {
+            return Ok(());
+        }
+        let digest = |oid: Oid| crate::json::s(crate::cli::hex(&oid.0));
+        Err(Fail::Verification {
+            message: "native consolidation differs from the independently supplied digest".into(),
+            detail: crate::json::obj(vec![
+                ("expected_run_digest",digest(self.run)),
+                ("run_digest",digest(report.run_digest)),
+                ("expected_input_digest",self.input.map_or(Json::Null,digest)),
+                ("input_digest",digest(report.input_digest)),
+            ]),
+            cite: Some("FA-INV-13".into()),
+            fix: Some("check the original group and member sequences, account mappings, ownership, rate documents and history against the saved report".into()),
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -188,6 +243,9 @@ impl JournalView {
 }
 
 struct MemberReader<'a> {
+    args: &'a Args,
+    request: Option<[u8; 32]>,
+    heads: &'a mut BTreeMap<Id128, CommitSeq>,
     lease_name: &'a str,
     principal: VId,
     capability: &'a Capability,
@@ -196,18 +254,43 @@ struct MemberReader<'a> {
     previous: Option<&'a NativeMultiBookConsolidation>,
 }
 
-pub(super) fn admit_host(ctx: &Ctx<'_>) -> Result<(), Fail> {
+fn member_denied() -> Fail {
+    Refusal::new(
+        fa_journal::refusal::code::CAPABILITY,
+        exit::SAFETY,
+        "native multi-book consolidation requires an authorized reader for every member",
+        "plan §14.2 (a group capability grants no authority over other books)",
+        "use the configured group reader and an inline manifest with the registered entity and book IDs, or run directly on the unbound host",
+    ).into()
+}
+
+pub(super) fn admit_request(ctx: &Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if ctx.authority().is_none() && !ctx.routed_through_daemon() {
         return Ok(());
     }
-    Err(Refusal::new(
-        fa_journal::refusal::code::CAPABILITY,
-        exit::SAFETY,
-        "native multi-book consolidation opens member directories only in the unbound host CLI",
-        "plan §14.2 (a bound book or daemon request cannot acquire authority over arbitrary host books)",
-        "run fa consolidate --input members.json --book <group-dir> directly on the host without a token or daemon",
-    )
-    .into())
+    // Even a configured reader can never supply a path, retain eliminations,
+    // consume an approval or export bytes through this route.
+    if ctx.routed_through_daemon()
+        && ctx.authority().is_some_and(|a| a.member_access.is_some())
+        && args.flag_all("--input") == ["-"]
+        && [
+            "--output",
+            "--review-out",
+            "--review",
+            "--digest",
+            "--eliminations",
+            "--approval",
+            "--certificate",
+            "--certificate-out",
+        ]
+        .iter()
+        .all(|flag| args.flag(flag).is_none())
+        && !args.switch("--certify")
+        && !args.switch("--dry-run")
+    {
+        return Ok(());
+    }
+    Err(member_denied())
 }
 
 fn options(args: &Args) -> Result<(), Fail> {
@@ -238,6 +321,8 @@ fn options(args: &Args) -> Result<(), Fail> {
     for (flag, values) in &args.flags {
         if ![
             "--input",
+            "--expect-run",
+            "--expect-input",
             "--output",
             "--review-out",
             "--review",
@@ -737,12 +822,34 @@ fn canonical(path: &Path) -> Result<PathBuf, Fail> {
     })
 }
 
-fn directories(
+enum MemberLocation<'a> {
+    Host(PathBuf),
+    Issued(&'a MemberGrant),
+}
+
+fn directories<'a>(
     files: &Files,
     group_directory: &Path,
     group_id: Id128,
     specs: &[MemberSpec],
-) -> Result<Vec<PathBuf>, Fail> {
+    access: Option<&'a MemberAccess>,
+) -> Result<Vec<MemberLocation<'a>>, Fail> {
+    if let Some(access) = access {
+        // As in a saved review, the book field is an identity. Never pass
+        // any part of the caller's value to a filesystem operation.
+        return specs
+            .iter()
+            .map(|spec| {
+                let grant = access
+                    .resolve(&spec.entity, &spec.directory)
+                    .ok_or_else(member_denied)?;
+                if grant.id == group_id || spec.expected_book.is_some_and(|id| id != grant.id) {
+                    return Err(member_denied());
+                }
+                Ok(MemberLocation::Issued(grant))
+            })
+            .collect();
+    }
     let mut paths = BTreeSet::from([canonical(group_directory)?]);
     let mut identities = BTreeSet::from([group_id]);
     let mut result = Vec::with_capacity(specs.len());
@@ -770,27 +877,40 @@ fn directories(
                 HELP,
             ));
         }
-        result.push(directory);
+        result.push(MemberLocation::Host(directory));
     }
     Ok(result)
 }
 
 fn source(
-    directory: &Path,
+    location: &MemberLocation<'_>,
     spec: &MemberSpec,
-    reader: &MemberReader<'_>,
+    reader: &mut MemberReader<'_>,
     seen: &mut BTreeSet<Id128>,
     member_times: &mut BTreeMap<Id128, fa::InstantSelection>,
 ) -> Result<NativeConsolidationMember, Fail> {
     // Read/whole-book authority is checked before any member file. A live
     // writer is a conflict, including when a member's key file is unreadable.
+    let (directory, capability) = match location {
+        MemberLocation::Host(path) => (path.as_path(), reader.capability),
+        MemberLocation::Issued(grant) => (grant.directory.as_path(), &grant.capability),
+    };
     fa_policy::require(
-        reader.capability,
+        capability,
         fa_policy::Op::Read,
         "reading a consolidation member",
     )
-    .and_then(|()| fa_policy::reach(reader.capability, &fa_policy::Reach::whole_book(true), None))
+    .and_then(|()| fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None))
     .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    if matches!(location, MemberLocation::Issued(_))
+        && (directory.canonicalize().ok().as_deref() != Some(directory)
+            || !Lease::is_book_dir(directory)
+            || directory.join("book.keys").is_symlink())
+    {
+        return Err(Fail::Environment(
+            "configured member directory is unavailable".into(),
+        ));
+    }
     if let Some(holder) = Lease::holder(directory, reader.lease_name) {
         return Err(LeaseError::Held {
             path: directory.join(reader.lease_name),
@@ -814,13 +934,19 @@ fn source(
         }
     };
     let mut book = Book::open_dir(directory, keys, Entropy::production())?;
+    let actual = book.context().book_id;
+    if let MemberLocation::Issued(grant) = location {
+        if grant.id != actual {
+            return Err(member_denied());
+        }
+        book.admit_current(capability)??;
+    }
     admit_whole_book_read(
         &book,
-        reader.capability,
+        capability,
         reader.extra_ops,
         "reading a native consolidation member",
     )?;
-    let actual = book.context().book_id;
     if spec
         .expected_book
         .is_some_and(|expected| expected != actual)
@@ -840,6 +966,29 @@ fn source(
             HELP,
         ));
     }
+    // A receipt advances the head. A later period in this same request
+    // cannot use it to make a future selector valid, even after reopening.
+    let original = if matches!(location, MemberLocation::Issued(_)) {
+        Some(*reader.heads.entry(actual).or_insert(book.head()?))
+    } else {
+        None
+    };
+    let (known_at, time) = spec.known_at.resolve(&book, capability, original)?;
+    if let MemberLocation::Issued(grant) = location {
+        let request = reader.request.ok_or_else(member_denied)?;
+        let mut access = crate::cli::access_record_for(capability, &grant.principal, reader.args)?
+            .ok_or_else(|| Fail::Internal("missing consolidation read receipt".into()))?;
+        access.request_digest = fa_model::domain_digest(
+            b"fa:consolidation-member-request:v1",
+            &[
+                &request,
+                &actual.0,
+                spec.period.as_bytes(),
+                &known_at.0.to_be_bytes(),
+            ],
+        );
+        crate::cli::BookSource::record_bound_access(&mut book, Some(access), Some(capability))?;
+    }
     let translation = spec
         .translation
         .as_ref()
@@ -857,13 +1006,12 @@ fn source(
         intercompany: spec.intercompany.clone(),
         translation,
     };
-    let (known_at, time) = spec.known_at.resolve(&book, reader.capability)?;
     if let Some(time) = time {
         member_times.insert(actual, time);
     }
     let source = book.consolidation_source_selected(
         reader.principal,
-        reader.capability,
+        capability,
         &spec.period,
         Some(known_at),
         &selection,
@@ -883,8 +1031,8 @@ fn run_period(
     period: &str,
     known_at: CommitSeq,
     specs: &[MemberSpec],
-    directories: &[PathBuf],
-    reader: &MemberReader<'_>,
+    directories: &[MemberLocation<'_>],
+    reader: &mut MemberReader<'_>,
     selection: &NativeGroupSelection,
 ) -> Result<
     (
@@ -897,13 +1045,32 @@ fn run_period(
     let mut seen = BTreeSet::from([book.context().book_id]);
     let mut members = Vec::with_capacity(specs.len());
     for (spec, directory) in specs.iter().zip(directories) {
-        members.push(source(
-            directory,
-            spec,
-            reader,
-            &mut seen,
-            &mut member_times,
-        )?);
+        members.push(
+            source(directory, spec, reader, &mut seen, &mut member_times).map_err(
+                |error| match (directory, error) {
+                    (MemberLocation::Issued(_), Fail::Refusal(refusal))
+                        if refusal.code == crate::lease::LEASE_HELD =>
+                    {
+                        Fail::Refusal(Refusal::new(
+                            refusal.code,
+                            refusal.exit,
+                            "a consolidation member is busy",
+                            refusal.cite,
+                            "retry after the member writer releases its lease",
+                        ))
+                    }
+                    (MemberLocation::Issued(_), Fail::Environment(_)) => {
+                        Fail::Environment("configured consolidation member is unavailable".into())
+                    }
+                    (MemberLocation::Issued(_), Fail::Book(error))
+                        if error.exit() == exit::ENVIRONMENT =>
+                    {
+                        Fail::Environment("cannot open the configured consolidation member".into())
+                    }
+                    (_, error) => error,
+                },
+            )?,
+        );
     }
     let report = book.consolidate_member_books_selected(
         reader.principal,
@@ -930,8 +1097,10 @@ fn run_period(
 }
 
 pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    admit_host(ctx)?;
+    admit_request(ctx, args)?;
+    let member_access = ctx.authority().and_then(|a| a.member_access.clone());
     options(args)?;
+    let expected = ExpectedRun::parse(args)?;
     let input = args.require("--input", "members.json or -")?;
     let period = args.require("--period", "one group period")?;
     let output = args.flag("--output");
@@ -973,13 +1142,30 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         (ctx.capability(args, &["read"])?, &[], &[])
     };
     let (group_directory, _) = ctx.books.locate(args)?;
+    let request = if member_access.is_some() {
+        let crate::cli::Stdin::Forwarded(bytes) = &ctx.files.stdin else {
+            return Err(usage("missing inline consolidation manifest", HELP));
+        };
+        Some(ctx.books.bind_member_manifest(bytes)?)
+    } else {
+        None
+    };
+    let mut group_head = None;
+    let mut selected = None;
     let mut book = ctx.books.open_admitted(args, |book| {
         admit_whole_book_read(
             book,
             &capability,
             group_ops,
             "consolidating native member books",
-        )
+        )?;
+        if request.is_some() {
+            let (at, time) = known_at_selection(args, book)?;
+            crate::cli::reject_future_whole_book_prefix(book, at)?;
+            group_head = Some(book.head()?);
+            selected = Some((at.or(group_head), time));
+        }
+        Ok(())
     })?;
     let group_id = book.context().book_id;
     let mut review = mode.open(&ctx.files, group_id)?;
@@ -988,11 +1174,14 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let (mut manifest, cutoff, saved_action) =
                 review::restore(bytes, &ctx.files, input, period, group_id)?;
             action = saved_action;
-            let (known_at, time) = cutoff.resolve(&book, &capability)?;
+            let (known_at, time) = cutoff.resolve(&book, &capability, group_head)?;
             manifest.selection.export_translation = output.is_some();
             (manifest, known_at, time)
         } else {
-            let (known_at, time) = known_at_selection(args, &book)?;
+            let (known_at, time) = match selected {
+                Some(selection) => selection,
+                None => known_at_selection(args, &book)?,
+            };
             let instant = time.as_ref().map(|time| time.resolution.requested_utc_ns);
             let document = ctx.files.read_text(input)?;
             let mut manifest = parse(
@@ -1014,7 +1203,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let historical_frontiers = input
         .history
         .iter()
-        .map(|prior| prior.known_at.resolve(&book, &capability))
+        .map(|prior| prior.known_at.resolve(&book, &capability, group_head))
         .collect::<Result<Vec<_>, _>>()?;
     if historical_frontiers
         .windows(2)
@@ -1040,11 +1229,25 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let historical_directories = input
         .history
         .iter()
-        .map(|prior| directories(&ctx.files, &group_directory, group_id, &prior.members))
+        .map(|prior| {
+            directories(
+                &ctx.files,
+                &group_directory,
+                group_id,
+                &prior.members,
+                member_access.as_deref(),
+            )
+        })
         .collect::<Result<Vec<_>, _>>()?;
-    let current_directories = directories(&ctx.files, &group_directory, group_id, &input.members)?;
+    let current_directories = directories(
+        &ctx.files,
+        &group_directory,
+        group_id,
+        &input.members,
+        member_access.as_deref(),
+    )?;
     let revision = if let Some((prior, digest)) = &input.supersedes {
-        let (frontier, time) = prior.known_at.resolve(&book, &capability)?;
+        let (frontier, time) = prior.known_at.resolve(&book, &capability, group_head)?;
         if frontier > known_at
             || historical_frontiers
                 .last()
@@ -1060,7 +1263,13 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             *digest,
             frontier,
             time,
-            directories(&ctx.files, &group_directory, group_id, &prior.members)?,
+            directories(
+                &ctx.files,
+                &group_directory,
+                group_id,
+                &prior.members,
+                member_access.as_deref(),
+            )?,
         ))
     } else {
         None
@@ -1073,6 +1282,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // The reporting currency is the group book's base unit, which genesis
     // journals in its BookSpec (the runtime BookContext does not carry it).
     let reporting_unit = book.spec()?.base_unit;
+    let mut heads = BTreeMap::new();
     let mut previous = None;
     for ((prior, directories), (frontier, time)) in input
         .history
@@ -1080,7 +1290,10 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .zip(&historical_directories)
         .zip(historical_frontiers)
     {
-        let reader = MemberReader {
+        let mut reader = MemberReader {
+            args,
+            request,
+            heads: &mut heads,
             lease_name: &lease_name,
             principal,
             capability: &capability,
@@ -1094,7 +1307,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             frontier,
             &prior.members,
             directories,
-            &reader,
+            &mut reader,
             &prior.selection,
         )?;
         if let Some(review) = &mut review {
@@ -1103,7 +1316,10 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         previous = Some(report);
     }
-    let reader = MemberReader {
+    let mut reader = MemberReader {
+        args,
+        request,
+        heads: &mut heads,
         lease_name: &lease_name,
         principal,
         capability: &capability,
@@ -1120,7 +1336,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             frontier,
             &prior.members,
             &paths,
-            &reader,
+            &mut reader,
             &prior.selection,
         )?;
         if old.run_digest != expected {
@@ -1145,9 +1361,14 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         known_at,
         &input.members,
         &current_directories,
-        &reader,
+        &mut reader,
         &input.selection,
     )?;
+    // A mismatch must precede Workpaper retention, certification and every
+    // file output. An attempted bound read still has its access receipts.
+    if let Some(expected) = expected {
+        expected.check(&report)?;
+    }
     let journal = action
         .map(|action| {
             JournalView::execute(

@@ -3587,7 +3587,63 @@ The default host CLI review leaves the books unchanged. Cross-book
 certification requires a replayed review with an attested Workpaper.
 Adjustment-layer members remain unsupported.
 The export grants no posting authority and carries no report certificate.
-Member paths cannot be opened through daemon or launch-bound requests.
+Clients cannot supply member paths to the daemon or a launch-bound session.
+
+#### Read a group through the daemon
+
+By default, a group token can read only the group book. To let one issued
+reader consolidate named members, issue a separate token in each book with
+the same holder, profile and operator kind. Use `--book-scope --op read` for
+each member. The token must allow a whole-book read and grant no other
+operation. Keep each token file private. The group reader needs whole-book
+Read on the group.
+
+On the daemon host, prepare a private JSON file (up to 1 MiB). Replace the
+placeholders with the group token's `commitment` from `fa capability issue`
+and the lowercase `book_id` values from `fa book info --json`.
+
+```json
+{
+  "group_capability": "<64 hex digits>",
+  "members": [
+    {"entity":"P","book_id":"<parent ID>","directory":"/books/parent","token":"/keys/parent.token"},
+    {"entity":"S","book_id":"<subsidiary ID>","directory":"/books/sub","token":"/keys/sub.token"}
+  ]
+}
+```
+
+Use absolute canonical paths outside `--files-root` for the file, directories
+and tokens. The 2 to 1,024 members need distinct entities, books and
+directories. The daemon loads the mapping at startup. Restart it to change
+the mapping or rotate tokens. Revocation takes effect on the next read.
+
+```bash
+fad serve --book /books/group --member-access /keys/members.json
+
+# From another terminal, send a report manifest, not the launch file.
+fa consolidate --via fad --book /books/group --token /keys/group.token \
+  --period FY2026-P03 --input - --json < march-by-id.json
+```
+
+Use the same report manifest as on the host, replacing every member's
+`book` path with its 32-digit lowercase hex book ID, including in `history`.
+For hosted MCP, add `--mcp stdio --token /keys/group.token --cluster fa.close`
+to the server command and pass the manifest object to
+`fa_close_consolidate` as `manifest` alongside `period`.
+
+This route reads trunk. It cannot export files, retain eliminations, replay
+saved reviews or certify reports. Each member must be available for its
+ordinary lease. The group and each member record attempted reads, including
+one receipt per member per period. These advance the recorded sequence
+without posting entries. Pin the group and members to reproduce a report.
+
+To verify a previous native report, save its `run_digest` and `input_digest`
+independently. Repeat the same manifest and group sequence with
+`--expect-run "$RUN_DIGEST" --expect-input "$INPUT_DIGEST"`. The same check
+works on the host CLI or through MCP with `expect_run` and `expect_input`.
+A mismatch returns exit 8 with the supplied and recomputed digests before
+any file export, Workpaper retention or certification. These native pins
+differ from the three translation artifact pins used by `fa-verify`.
 
 #### Reopen a multi-book consolidation
 

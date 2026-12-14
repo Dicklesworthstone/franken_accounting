@@ -52,7 +52,7 @@ fn set(value: &mut Json, key: &str, replacement: Json) {
     }
 }
 
-fn translation_input(value: &mut Json) -> &mut Json {
+fn members_mut(value: &mut Json) -> &mut [Json] {
     let Json::Obj(fields) = value else {
         panic!("input object")
     };
@@ -64,7 +64,11 @@ fn translation_input(value: &mut Json) -> &mut Json {
     else {
         panic!("members array")
     };
-    let Json::Obj(fields) = &mut members[1] else {
+    members
+}
+
+fn translation_input(value: &mut Json) -> &mut Json {
+    let Json::Obj(fields) = &mut members_mut(value)[1] else {
         panic!("foreign member")
     };
     &mut fields
@@ -522,6 +526,299 @@ impl Fixture {
     }
 }
 
+#[test]
+fn issued_reader_replays_translated_history_only_for_authorized_member_ids() {
+    use asupersync::{Budget, runtime::RuntimeBuilder};
+    use fa_cli::authority::{CapabilityToken, LaunchAuthority, MemberAccess};
+    use fa_cli::cli::{Stdin, run_for_daemon_bound};
+    use json::{obj, s};
+
+    let f = Fixture::new();
+    let april = f.april();
+    let march = std::slice::from_ref(&f.march);
+    let expected = f.report("direct.json", &april, march);
+    assert_april(&expected);
+    let root = f.dir.canonicalize().unwrap();
+    let issue = |book: &Path, file: &str| {
+        let path = root.join(file);
+        let issued = f.ok(
+            book,
+            &[
+                "capability",
+                "issue",
+                "--holder",
+                "group-reader",
+                "--profile",
+                "agent",
+                "--op",
+                "read",
+                "--book-scope",
+                "--out",
+                path.to_str().unwrap(),
+                "--grant",
+                "issue_capability",
+                "--grant",
+                "read",
+            ],
+        );
+        (path, text(&issued, "commitment").to_owned())
+    };
+    let (group, commitment) = issue(&f.group, "group.token");
+    let (other, other_commitment) = issue(&f.group, "other.token");
+    assert_ne!(commitment, other_commitment);
+    let (parent, parent_commitment) = issue(&f.parent, "parent.token");
+    let (subsidiary, _) = issue(&f.subsidiary, "subsidiary.token");
+    let id = |book: &Path| text(&f.ok(book, &["book", "info"]), "book_id").to_owned();
+    let p = id(&f.parent);
+    let sub = id(&f.subsidiary);
+    let grant = |entity: &str, id: &str, book: &Path, token: &Path| {
+        obj(vec![
+            ("entity", s(entity)),
+            ("book_id", s(id)),
+            (
+                "directory",
+                s(book.canonicalize().unwrap().to_str().unwrap()),
+            ),
+            ("token", s(token.to_str().unwrap())),
+        ])
+    };
+    let mut config = obj(vec![
+        ("group_capability", s(commitment)),
+        (
+            "members",
+            Json::Arr(vec![
+                grant("P", &p, &f.parent, &parent),
+                grant("S", &sub, &f.subsidiary, &subsidiary),
+            ]),
+        ),
+    ]);
+    let keys = fa::BookKeys::load(&f.group.join("book.keys")).unwrap();
+    let mut held = fa::Book::open_dir(&f.group, keys, fa::Entropy::production()).unwrap();
+    let rt = RuntimeBuilder::new().build().unwrap();
+    let cx = rt.request_cx_with_budget(Budget::INFINITE);
+    let group_id = held.context().book_id;
+    let load = |name, config: &Json, files: Option<&Path>| {
+        f.file(name, &config.render());
+        MemberAccess::load(&cx, &root.join(name), group_id, files)
+    };
+    assert!(load("overlap.json", &config, Some(&root)).is_err());
+    let access = load("access.json", &config, None).unwrap();
+    set(&mut members_mut(&mut config)[1], "entity", s("P"));
+    assert!(load("duplicate.json", &config, None).is_err());
+    members_mut(&mut config)[1] = grant("S", &sub, &f.subsidiary, &parent);
+    assert!(load("wrong-token.json", &config, None).is_err());
+
+    let session = |path: &Path| {
+        let token = CapabilityToken::decode(&std::fs::read(path).unwrap()).unwrap();
+        LaunchAuthority::from_token(f.group.clone(), None, &token).unwrap()
+    };
+    let reader = access.bind(session(&group));
+    let mut request = |authority: &LaunchAuthority, input: &Json, flags: &[&str]| {
+        let mut argv = [
+            "consolidate",
+            "--period",
+            april.period,
+            "--as-known-at",
+            &april.group_at.to_string(),
+            "--input",
+            "-",
+            "--json",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        argv.extend(flags.iter().map(|flag| (*flag).to_owned()));
+        run_for_daemon_bound(
+            &argv,
+            &mut held,
+            f.group.clone(),
+            None,
+            None,
+            Stdin::Forwarded(input.render().into_bytes()),
+            authority,
+            true,
+        )
+    };
+    let inline = |parent: &str, child: &str| {
+        let mut input = manifest(&april, march);
+        let mut prior = rows(&input, "history")[0].clone();
+        for row in [&mut input, &mut prior] {
+            let members = members_mut(row);
+            set(&mut members[0], "book", s(parent));
+            set(&mut members[1], "book", s(child));
+        }
+        set(&mut input, "history", Json::Arr(vec![prior]));
+        input
+    };
+    let input = inline(&p, &sub);
+    let heads = || [f.head(&f.parent), f.head(&f.subsidiary)];
+    let before = heads();
+    let mut bad_current = input.clone();
+    set(
+        &mut members_mut(&mut bad_current)[1],
+        "book",
+        s(f.subsidiary.to_str().unwrap()),
+    );
+    let mut bad_history = input.clone();
+    set(
+        &mut bad_history,
+        "history",
+        inline(&p, &p).get("history").unwrap().clone(),
+    );
+    let mut mismatch = input.clone();
+    set(&mut members_mut(&mut mismatch)[1], "book_id", s(&p));
+    for bad in [&bad_current, &bad_history, &mismatch] {
+        let (code, out) = request(&reader, bad, &[]);
+        assert_eq!(code, 7, "{out:?}");
+        assert!(!out.stdout.contains(f.dir.to_str().unwrap()));
+    }
+    let (code, out) = request(&access.bind(session(&other)), &input, &[]);
+    assert_eq!(code, 7, "{out:?}");
+    let (code, out) = request(&reader, &input, &["--eliminations", "retain"]);
+    assert_eq!(code, 7, "{out:?}");
+    assert_eq!(
+        heads(),
+        before,
+        "invalid requests must not touch either member"
+    );
+    let lease = fa_cli::lease::Lease::acquire(
+        &f.parent,
+        &registry().unwrap().daemon.lease,
+        "private writer note",
+    )
+    .unwrap();
+    let (code, out) = request(&reader, &input, &[]);
+    assert_eq!(code, 6, "{out:?}");
+    assert!(out.stdout.contains("FA-REF-018"));
+    assert!(!out.stdout.contains("private writer note"));
+    assert!(!out.stdout.contains(f.parent.to_str().unwrap()));
+    drop(lease);
+    members_mut(&mut config)[1] = grant("S", &sub, &f.subsidiary, &subsidiary);
+    let incomplete = root.join("missing-keys");
+    std::fs::create_dir_all(incomplete.join("store")).unwrap();
+    members_mut(&mut config)[0] = grant("P", &p, &incomplete, &parent);
+    let unavailable = load("unavailable.json", &config, None)
+        .unwrap()
+        .bind(session(&group));
+    let (code, out) = request(&unavailable, &input, &[]);
+    assert_eq!(code, 4, "{out:?}");
+    assert!(!out.stdout.contains("missing-keys"));
+    assert!(!out.stdout.contains("book.keys"));
+    assert_eq!(heads(), before);
+    let (code, out) = request(&reader, &input, &[]);
+    assert_eq!(code, 0, "{out:?}");
+    assert_eq!(data(&out.stdout), expected);
+    assert_eq!(
+        heads(),
+        before.map(|head| head + 2),
+        "one receipt per member and period"
+    );
+    let log = f.ok(&f.parent, &["access", "log"]);
+    let events = rows(&log, "events");
+    assert_eq!(events.len(), 2);
+    for event in events {
+        assert_eq!(text(event, "capability"), parent_commitment);
+        assert_eq!(text(event, "command"), "consolidate");
+        assert_eq!(text(event, "principal_name"), "group-reader");
+    }
+    assert_ne!(
+        text(&events[0], "request_digest"),
+        text(&events[1], "request_digest")
+    );
+
+    // The history read appends a receipt at head+1. It must never make
+    // this previously future pin valid for the following period.
+    let mut future = input.clone();
+    set(
+        &mut members_mut(&mut future)[0],
+        "known_at",
+        Json::Int(i128::from(heads()[0] + 1)),
+    );
+    let (code, out) = request(&reader, &future, &[]);
+    assert_eq!(code, 2, "{out:?}");
+    assert!(out.stdout.contains("beyond the book head"), "{out:?}");
+
+    let original = text(&expected, "run_digest");
+    let source = text(&expected, "input_digest");
+    let pins = ["--expect-run", original, "--expect-input", source];
+    let (code, out) = request(&reader, &input, &pins);
+    assert_eq!(code, 0, "{out:?}");
+    assert_eq!(data(&out.stdout), expected);
+    let (code, out) = request(
+        &reader,
+        &input,
+        &["--expect-run", original, "--expect-input", &"00".repeat(32)],
+    );
+    assert_eq!(code, 8, "{out:?}");
+    let detail = data(&out.stdout);
+    assert_eq!(text(detail.get("detail").unwrap(), "run_digest"), original);
+    assert_eq!(text(detail.get("detail").unwrap(), "input_digest"), source);
+    let mut remapped = input.clone();
+    set(
+        &mut members_mut(&mut remapped)[0],
+        "mapping_version",
+        Json::Int(2),
+    );
+    let (code, out) = request(&reader, &remapped, &pins);
+    assert_eq!(code, 8, "{out:?}");
+    let detail = data(&out.stdout);
+    assert_ne!(text(detail.get("detail").unwrap(), "run_digest"), original);
+    assert_ne!(text(detail.get("detail").unwrap(), "input_digest"), source);
+
+    f.ok(
+        &f.parent,
+        &[
+            "capability",
+            "revoke",
+            "--commitment",
+            &parent_commitment,
+            "--grant",
+            "issue_capability",
+            "--yes",
+        ],
+    );
+    let revoked = heads();
+    let (code, out) = request(&reader, &input, &[]);
+    assert_eq!(code, 7, "{out:?}");
+    assert!(out.stdout.contains("FA-REF-023"), "{out:?}");
+    assert_eq!(heads(), revoked);
+
+    let expires = revoked[0] + 2;
+    let short = root.join("short.token");
+    f.ok(
+        &f.parent,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "group-reader",
+            "--profile",
+            "agent",
+            "--op",
+            "read",
+            "--book-scope",
+            "--out",
+            short.to_str().unwrap(),
+            "--expires-at",
+            &expires.to_string(),
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+        ],
+    );
+    members_mut(&mut config)[0] = grant("P", &p, &f.parent, &short);
+    let expiring = load("short.json", &config, None)
+        .unwrap()
+        .bind(session(&group));
+    for _ in 0..2 {
+        let (code, out) = request(&expiring, &input, &[]);
+        assert_eq!(code, 7, "{out:?}");
+        assert!(out.stdout.contains("FA-REF-014"), "{out:?}");
+        assert!(!out.stdout.contains("consolidation_run"));
+        assert_eq!(heads(), [expires, revoked[1]]);
+    }
+}
+
 fn translation(report: &Json) -> &Json {
     assert_eq!(rows(report, "member_translations").len(), 1);
     let member = &rows(report, "member_translations")[0];
@@ -610,6 +907,65 @@ fn assert_april(report: &Json) {
             "1172.00 USD",
         ],
     );
+}
+
+#[test]
+fn native_pins_check_the_replayed_sources_before_export_or_retention() {
+    let f = Fixture::new();
+    let before = f.heads();
+    let report = f.report("original.json", &f.march, &[]);
+    let input = f.file("pins.json", &manifest(&f.march, &[]).render());
+    let run = text(&report, "run_digest");
+    let source = text(&report, "input_digest");
+    let check = |extra: &[&str]| {
+        let known_at = f.march.group_at.to_string();
+        let mut args = vec![
+            "consolidate",
+            "--period",
+            f.march.period,
+            "--as-known-at",
+            &known_at,
+            "--input",
+            &input,
+        ];
+        args.extend_from_slice(extra);
+        f.run(&f.group, &args)
+    };
+    let (code, out) = check(&["--expect-run", run, "--expect-input", source]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(data(&out), report);
+    let bad = "00".repeat(32);
+    for extra in [
+        ["--output", "refused.bin"],
+        ["--review-out", "refused.review"],
+        ["--eliminations", "retain"],
+    ] {
+        let (code, out) = check(&[
+            "--expect-run",
+            &bad,
+            "--expect-input",
+            source,
+            extra[0],
+            extra[1],
+        ]);
+        assert_eq!(code, 8, "{out}");
+        let error = data(&out);
+        let detail = error.get("detail").unwrap();
+        assert_eq!(text(detail, "expected_run_digest"), bad);
+        assert_eq!(text(detail, "run_digest"), run);
+        assert_eq!(text(detail, "input_digest"), source);
+    }
+    for invalid in [
+        vec!["--expect-run", "xyz"],
+        vec!["--expect-input", source],
+        vec!["--expect-run", run, "--expect-run", run],
+    ] {
+        let (code, out) = check(&invalid);
+        assert_eq!(code, 2, "{out}");
+    }
+    assert!(!f.dir.join("refused.bin").exists());
+    assert!(!f.dir.join("refused.review").exists());
+    assert_eq!(f.heads(), before);
 }
 
 #[test]
