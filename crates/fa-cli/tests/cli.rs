@@ -277,20 +277,21 @@ fn durable_refusal_binds_exact_intent_across_reopen_without_posting() -> std::io
     ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
     ok(&["period", "open", "FY2026-P03", "--json"]);
     let ev = source_doc(&dir, &book);
-    let intent = |key: &str, credit: &str| {
+    let intent = |date: &str, key: &str, credit: &str| {
         format!(
-            r#"{{"effective_date":"2026-03-15","idempotency_key":"{key}","evidence":["{ev}"],"legs":[{{"side":"debit","account":"6000","amount":"10.00 USD"}},{{"side":"credit","account":"1000","amount":"{credit} USD"}}]}}"#
+            r#"{{"effective_date":"{date}","idempotency_key":"{key}","evidence":["{ev}"],"legs":[{{"side":"debit","account":"6000","amount":"10.00 USD"}},{{"side":"credit","account":"1000","amount":"{credit} USD"}}]}}"#
         )
     };
-    let bad = write(&dir, "bad.json", &intent("rent", "9.99"));
-    let changed = write(&dir, "changed.json", &intent("rent", "10.00"));
-    let fresh = write(&dir, "fresh.json", &intent("corrected", "10.00"));
+    let march = "2026-03-15";
+    let bad = write(&dir, "bad.json", &intent(march, "rent", "9.99"));
+    let changed = write(&dir, "changed.json", &intent(march, "rent", "10.00"));
+    let fresh = write(&dir, "fresh.json", &intent(march, "corrected", "10.00"));
     let batch = write(
         &dir,
         "batch.json",
         &format!(
             r#"{{"idempotency_key":"batch","intents":[{}]}}"#,
-            intent("corrected", "10.00")
+            intent(march, "corrected", "10.00")
         ),
     );
     let head = || {
@@ -350,6 +351,26 @@ fn durable_refusal_binds_exact_intent_across_reopen_without_posting() -> std::io
     let replay = submit(&fresh, &record, 0);
     assert_eq!(text(&replay, "vid"), text(&posted, "vid"));
     assert_eq!(head(), after);
+
+    // Opening a period after recording a safety refusal cannot
+    // turn a retry into an unrequested posting.
+    let april = write(&dir, "april.json", &intent("2026-04-15", "future", "10.00"));
+    let future = submit(&april, &record, 7);
+    assert_eq!(text(&future, "refusal_id"), "FA-REF-010");
+    let original = future.get("detail").unwrap();
+    assert_eq!(int(original, "recorded_at"), Some(head()));
+    ok(&["period", "open", "FY2026-P04", "--json"]);
+    let opened = head();
+    let no_receipt = submit(&april, &[], 7);
+    assert_eq!(text(&no_receipt, "refusal_id"), "FA-REF-010");
+    assert_eq!(no_receipt.get("detail"), Some(&Json::Null));
+    let held = submit(&april, &record, 7);
+    assert_eq!(text(&held, "refusal_id"), "FA-REF-010");
+    let recovered = held.get("detail").unwrap();
+    assert_eq!(recovered.get("outcome_vid"), original.get("outcome_vid"));
+    assert_eq!(recovered.get("recorded_at"), original.get("recorded_at"));
+    assert_eq!(recovered.get("already_recorded"), Some(&Json::Bool(true)));
+    assert_eq!(head(), opened);
     ok(&["verify", "book", "--json"]);
     Ok(())
 }

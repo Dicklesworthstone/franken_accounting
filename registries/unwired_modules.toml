@@ -378,8 +378,3 @@ reason = "Single-request FX settlement-difference draft planner exercised by cra
 path = "fa_journal::import::document_sources"
 consumer = "crates/fa/src/bank/provenance_tests.rs"
 reason = "Document provenance source-OID extractor exercised by crates/fa/src/bank/provenance_tests.rs."
-
-[[verification_item]]
-path = "fa_journal::outcome::post_recording_refusal_with_crash"
-consumer = "crates/fa/src/book/tests/lab_holds_genesis.rs"
-reason = "Crash-injection verification entrypoint (fn) for FA-ART-LAB-05 durable refusal crash recovery, matching fa_journal::batch::post_batch_with_crash."

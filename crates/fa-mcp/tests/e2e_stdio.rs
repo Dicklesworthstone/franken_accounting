@@ -2856,6 +2856,18 @@ fn default_agent_authority_survives_stdio_and_cannot_be_changed_by_a_call() {
     assert_eq!(refused["refusal_id"], "FA-REF-013", "{refused}");
     assert_eq!(refused["exit"], 7);
     assert_eq!(refused["authority"], authority);
+    // Opting into a receipt cannot give an Agent a new way to write to trunk.
+    let (error, text, _) = call_tool(
+        &mut mcp,
+        "fa_post_post",
+        json!({"intent": intent, "evidence": [oid], "record_refusal": true}),
+    );
+    assert!(error, "{text}");
+    let denied = structured_error(&text);
+    assert_eq!(denied["refusal_id"], "FA-REF-013", "{denied}");
+    assert_eq!(denied["exit"], 7);
+    assert!(denied["detail"].get("outcome_vid").is_none());
+    assert_eq!(cli_data(&["book", "info", "--book", &b, "--json"]), before);
     // Plan §15.3: the Agent may rehearse the same post. The kernel runs every
     // posting law, the plan binds the Agent's capability (so it commits for
     // no one), and the book is unchanged (checked against `before` below).
