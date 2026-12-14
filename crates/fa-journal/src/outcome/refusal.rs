@@ -348,6 +348,30 @@ fn admit_refusal_publication<V: Vfs + Clone>(
     crate::policy::capability_authority_witness(txn, db, book, capability)
 }
 
+// The caller has admitted this exact book, principal and posting class.
+// A successful key or a different request must reveal nothing about its owner.
+fn recorded_winner<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    proposal: &EntryPayload,
+    digest: [u8; 32],
+) -> Outcome<PostOutcome> {
+    let outcome = entry_outcome_vid(proposal);
+    if let Some((claim, recorded_at)) = read_durable_refusal(db, cx, outcome)?
+        && claim.book == proposal.book_id
+        && claim.principal == proposal.principal_ref
+        && claim.request_digest == digest
+    {
+        return Ok(Ok(PostOutcome::Refused {
+            refusal: claim.to_refusal()?,
+            outcome,
+            recorded_at,
+            already_recorded: true,
+        }));
+    }
+    Ok(Err(key_conflict()))
+}
+
 /// Execute a posting request; if the kernel refuses it with an admitted durable
 /// refusal (`registries/refusal_catalog.toml` `[durable_outcome]`), record that
 /// refusal immutably at `vid(IntentOutcome)` in a separate authorized
@@ -381,6 +405,7 @@ pub async fn post_recording_refusal_with_crash<V: Vfs + Clone>(
     };
     let catalog = static_catalog()?;
     if !covered_class(req.proposal.class)
+        || req.proposal.book_id != book.book_id
         || req.proposal.branch_id != Id128::TRUNK
         || !catalog.is_durable_outcome(refusal.code)
     {
@@ -402,32 +427,10 @@ pub async fn post_recording_refusal_with_crash<V: Vfs + Clone>(
             return Ok(Err(key_conflict()));
         }
         Some(true) => {
-            let row = txn.vertex(db, ovid)?.ok_or_else(|| {
-                KernelError::Corrupt("refusal outcome vanished during point read".into())
-            })?;
+            // No write is needed. Read the immutable winner under the
+            // just-checked authority, without yielding the book handle.
             txn.abort();
-            if !is_refusal_claim(&row) {
-                return Ok(Err(key_conflict()));
-            }
-            if !original(db, &row)? {
-                return Err(KernelError::Corrupt(format!(
-                    "refusal outcome {:032x} is not its immutable original record",
-                    row.vid.0
-                )));
-            }
-            let existing = refusal_claim_of(&row)?;
-            if existing.book == book.book_id
-                && existing.principal == req.proposal.principal_ref
-                && existing.request_digest == req_digest
-            {
-                return Ok(Ok(PostOutcome::Refused {
-                    refusal: existing.to_refusal()?,
-                    outcome: ovid,
-                    recorded_at: row.created_at,
-                    already_recorded: true,
-                }));
-            }
-            return Ok(Err(key_conflict()));
+            return recorded_winner(db, &ctx.query(), &req.proposal, req_digest);
         }
         None => {}
     }
@@ -475,25 +478,16 @@ pub async fn post_recording_refusal_with_crash<V: Vfs + Clone>(
             | fgdb::WriteError::AlreadyLive { .. }
             | fgdb::WriteError::IdentitySpent { .. },
         )) => {
-            // A concurrent commit took the key first; never overwrite a winner.
-            if let Some(row) = db.vertex(ovid)?
-                && is_refusal_claim(&row)
-                && original(db, &row)?
-            {
-                let existing = refusal_claim_of(&row)?;
-                if existing.book == book.book_id
-                    && existing.principal == req.proposal.principal_ref
-                    && existing.request_digest == req_digest
-                {
-                    return Ok(Ok(PostOutcome::Refused {
-                        refusal: existing.to_refusal()?,
-                        outcome: ovid,
-                        recorded_at: row.created_at,
-                        already_recorded: true,
-                    }));
-                }
+            // A conflict can also be a changed authority witness. Recheck
+            // revocation and expiry at the new head before reading the key.
+            let retry = db.begin(&ctx.txn())?;
+            let admission =
+                admit_refusal_publication(&retry, db, book, &req.proposal, &req.capability)?;
+            retry.abort();
+            if let Err(denial) = admission {
+                return Ok(Err(denial));
             }
-            Ok(Err(key_conflict()))
+            recorded_winner(db, &ctx.query(), &req.proposal, req_digest)
         }
         Err(error) => Err(error.into()),
     }

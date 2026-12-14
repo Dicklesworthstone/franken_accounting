@@ -41,6 +41,13 @@ impl Book {
         with_store!(&mut self.store, core => self.runtime.block_on(core.post(&purposes, req)))
     }
 
+    /// Commit one entry or retain a catalog-admitted refusal under its key.
+    /// Corrected content requires a fresh key after a durable refusal.
+    pub fn post_recording_refusal(&mut self, req: PostRequest) -> Outcome<fa_journal::PostOutcome> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.post_recording_refusal(&purposes, req)))
+    }
+
     /// Post a correction: the exact Reversal of a target and its corrected
     /// Replacement, both or neither, at one commit sequence (plan §8.2,
     /// FA-INV-08.replacement-paired).

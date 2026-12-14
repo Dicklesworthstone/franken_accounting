@@ -258,6 +258,102 @@ fn a_reopened_period_can_soft_close_again_with_its_default_key() -> std::io::Res
     Ok(())
 }
 
+#[test]
+fn durable_refusal_binds_exact_intent_across_reopen_without_posting() -> std::io::Result<()> {
+    let dir = tmp("durable-refusal")?;
+    let book = dir.join("book");
+    let ok = |args: &[&str]| {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "{args:?}: {out} {err}");
+        out
+    };
+    ok(&["book", "create", "--name", "Keys", "--json"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&["chart", "import", &chart, "--json"]);
+    ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
+    ok(&["period", "open", "FY2026-P03", "--json"]);
+    let ev = source_doc(&dir, &book);
+    let intent = |key: &str, credit: &str| {
+        format!(
+            r#"{{"effective_date":"2026-03-15","idempotency_key":"{key}","evidence":["{ev}"],"legs":[{{"side":"debit","account":"6000","amount":"10.00 USD"}},{{"side":"credit","account":"1000","amount":"{credit} USD"}}]}}"#
+        )
+    };
+    let bad = write(&dir, "bad.json", &intent("rent", "9.99"));
+    let changed = write(&dir, "changed.json", &intent("rent", "10.00"));
+    let fresh = write(&dir, "fresh.json", &intent("corrected", "10.00"));
+    let batch = write(
+        &dir,
+        "batch.json",
+        &format!(
+            r#"{{"idempotency_key":"batch","intents":[{}]}}"#,
+            intent("corrected", "10.00")
+        ),
+    );
+    let head = || {
+        let info = ok(&["book", "info", "--json"]);
+        let line = json::parse(info.trim()).unwrap();
+        int(line.get("coordinate").unwrap(), "known_at").unwrap()
+    };
+    let before = head();
+    let submit = |file: &str, extra: &[&str], exit| {
+        let mut args = vec!["post", "--intent", file, "--json"];
+        args.extend_from_slice(extra);
+        let (code, out, err) = fa(Some(&book), &args);
+        assert_eq!(code, exit, "{args:?}: {out} {err}");
+        doc(&out)
+    };
+    let record = ["--record-refusal"];
+    let plain = submit(&bad, &[], 3);
+    assert_eq!(text(&plain, "refusal_id"), "FA-REF-001");
+    assert_eq!(plain.get("detail"), Some(&Json::Null));
+    for other in [
+        &["--dry-run"][..],
+        &["--review-only"],
+        &["--draft", "draft"],
+        &["--scenario", "s"],
+        &["--balancing", "0"],
+    ] {
+        let mut flags = record.to_vec();
+        flags.extend_from_slice(other);
+        submit(&bad, &flags, 2);
+    }
+    submit(&batch, &record, 2);
+    assert_eq!(head(), before);
+
+    let first = submit(&bad, &record, 3);
+    let seq = head();
+    assert!(seq > before);
+    let receipt = first.get("detail").unwrap();
+    assert_eq!(text(&first, "refusal_id"), "FA-REF-001");
+    assert_eq!(text(receipt, "outcome_vid").len(), 32);
+    assert_eq!(int(receipt, "recorded_at"), Some(seq));
+    assert_eq!(receipt.get("already_recorded"), Some(&Json::Bool(false)));
+    let retry = submit(&bad, &record, 3);
+    assert_eq!(text(&retry, "message"), text(&first, "message"));
+    let repeated = retry.get("detail").unwrap();
+    assert_eq!(repeated.get("outcome_vid"), receipt.get("outcome_vid"));
+    assert_eq!(int(repeated, "recorded_at"), Some(seq));
+    assert_eq!(repeated.get("already_recorded"), Some(&Json::Bool(true)));
+    for flags in [&record[..], &[]] {
+        let conflict = submit(&changed, flags, 6);
+        assert_eq!(text(&conflict, "refusal_id"), "FA-REF-032");
+        assert!(!conflict.render().contains(text(receipt, "outcome_vid")));
+    }
+    assert_eq!(head(), seq);
+    let posted = submit(&fresh, &record, 0);
+    let after = head();
+    assert!(after > seq);
+    let replay = submit(&fresh, &record, 0);
+    assert_eq!(text(&replay, "vid"), text(&posted, "vid"));
+    assert_eq!(head(), after);
+    ok(&["verify", "book", "--json"]);
+    Ok(())
+}
+
 /// fa-nl7: `fa post --intent` with a PostBatch intent commits every member
 /// in one commit; an identical retry is the recorded outcome; the same key
 /// with other members is a conflict (exit 6); a refused member names its

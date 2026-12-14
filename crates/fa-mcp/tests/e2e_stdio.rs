@@ -1429,6 +1429,31 @@ fn the_server_over_stdio_matches_the_cli_byte_for_byte_on_data() {
         "fa_post_post (same idempotency key) -> recorded; fa_read_show_entry == fa entry show --json",
     );
 
+    let mut refused = intent.clone();
+    refused["idempotency_key"] = json!("refused-rent");
+    refused["legs"][1]["amount"] = json!("1499.99 USD");
+    let mut outcome = None;
+    for replay in [false, true] {
+        let (error, text, _) = call_tool(
+            &mut mcp,
+            "fa_post_post",
+            json!({"intent": refused, "evidence": [oid], "record_refusal": true}),
+        );
+        assert!(error, "{text}");
+        let reply = structured_error(&text);
+        assert_eq!(reply["exit"], json!(3), "{reply}");
+        assert_eq!(reply["refusal_id"], json!("FA-REF-001"));
+        let detail = &reply["detail"];
+        assert_eq!(detail["already_recorded"], json!(replay));
+        let identity = (
+            detail["outcome_vid"].as_str().unwrap().to_owned(),
+            detail["recorded_at"].as_u64().unwrap(),
+        );
+        if let Some(first) = outcome.replace(identity.clone()) {
+            assert_eq!(first, identity);
+        }
+    }
+
     // Retain a real certified report through the MCP transport. Inline bytes
     // satisfy replay's input without creating a host file or looking up an oid.
     let (is_error, text, result) = call_tool(

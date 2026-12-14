@@ -2175,6 +2175,17 @@ authority. A CLI dry run accepts `--balancing`: the plan binds both the
 requested and the admitted amount (`requested` and `moved`). Dry runs do not
 collect new approvals.
 
+For a single direct posting, `fa post --intent entry.json --record-refusal`
+asks the book to retain an eligible accounting refusal under the caller's
+idempotency key. Use this when recovery after a lost response matters.
+A retained refusal advances the book sequence once without posting an entry.
+The command keeps the refusal exit code. With `--json`, `data.detail` carries
+`outcome_vid`, `recorded_at` and `already_recorded`. Retry unchanged to
+recover the receipt. **Use a fresh key for corrected content.** Authorization
+failures and conflicts do not create refusal records. The MCP `post` tool
+uses `record_refusal`. Omit the option for dry runs, reviews, drafts,
+scenarios, batches and balancing.
+
 Planning runs the same balance, period, evidence, capability, approval,
 settlement, reservation and balance-limit checks as posting, then aborts the
 prepared transaction. It publishes nothing and consumes no idempotency key.

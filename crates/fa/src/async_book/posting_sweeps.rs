@@ -17,6 +17,17 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         )
     }
 
+    /// Commit one entry or retain a catalog-admitted refusal under its key.
+    /// A recorded refusal is a separate authorized commit with no entry.
+    pub async fn post_recording_refusal(
+        &mut self,
+        cx: &PurposeContexts,
+        req: PostRequest,
+    ) -> Outcome<fa_journal::PostOutcome> {
+        cx.commit().checkpoint().map_err(BookError::Context)?;
+        Ok(fa_journal::post_recording_refusal(&mut self.db, cx, &self.context, req).await?)
+    }
+
     /// Post a correction: the exact Reversal of a target and its corrected
     /// Replacement, both or neither, at one commit sequence (plan §8.2,
     /// FA-INV-08.replacement-paired).

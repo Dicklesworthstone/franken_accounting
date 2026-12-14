@@ -240,6 +240,25 @@ fn parse_legs(
 }
 
 pub(super) fn post_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if args.switch("--record-refusal")
+        && (args.switch("--dry-run")
+            || args.switch("--review-only")
+            || [
+                "--draft",
+                "--scenario",
+                "--review",
+                "--review-out",
+                "--plan-out",
+                "--balancing",
+            ]
+            .iter()
+            .any(|flag| args.flag(flag).is_some()))
+    {
+        return Err(usage(
+            "--record-refusal requires a single direct post without balancing or review",
+            "omit --record-refusal to rehearse, review or stage an intent",
+        ));
+    }
     post_with(ctx, args, None)
 }
 
@@ -2318,6 +2337,12 @@ pub(crate) fn post_document(
         ));
     }
     if forced.is_none() && doc.get("intents").is_some() {
+        if args.switch("--record-refusal") {
+            return Err(usage(
+                "--record-refusal cannot record a batch or its members",
+                "omit --record-refusal to submit the atomic batch",
+            ));
+        }
         return post_batch_document(ctx, args, &doc, None);
     }
     check_post_planning_options(args)?;
@@ -2370,6 +2395,33 @@ pub(crate) fn post_document(
     // event names what was asked and what moved.
     let balancing = balancing_leg(args)?;
     let (posted, amounts) = match balancing {
+        None if args.switch("--record-refusal") => match book.post_recording_refusal(req)?? {
+            fa_journal::PostOutcome::Committed(posted) => (posted, None),
+            fa_journal::PostOutcome::Refused {
+                mut refusal,
+                outcome,
+                recorded_at,
+                already_recorded,
+            } => {
+                // A retained refusal is still an error. Expose its receipt
+                // without emitting a successful posting or inventing an entry.
+                refusal
+                    .fix
+                    .push_str(" Use a fresh idempotency key for corrected content.");
+                refusal.message.push_str(&format!(
+                    " Refusal recorded at sequence {} under outcome {:032x}.",
+                    recorded_at.0, outcome.0
+                ));
+                return Err(Fail::RefusalDetail(Box::new((
+                    refusal,
+                    obj(vec![
+                        ("outcome_vid", s(format!("{:032x}", outcome.0))),
+                        ("recorded_at", Json::Int(i128::from(recorded_at.0))),
+                        ("already_recorded", Json::Bool(already_recorded)),
+                    ]),
+                ))));
+            }
+        },
         None => (book.post(req)??, None),
         Some(leg) => {
             let unit = req
