@@ -9,11 +9,9 @@ use fa_concordat::elimination_journal::elimination_journal;
 use fa_concordat::multi_book::{
     AccountMapping, AcquisitionAllocation, AcquisitionComponent, BookMemberInput, BookSnapshot,
     ChartMapping, GroupAdjustmentMember, GroupAdjustments, IntercompanyStockAttribution,
-    MemberIntercompanyContribution, MultiBookConsolidationInput, OpeningIntercompanyContribution,
-    consolidate_multi_book, consolidate_multi_book_with_acquisitions,
-    consolidate_multi_book_with_adjustments, consolidate_multi_book_with_stock_attribution,
-    consolidate_multi_book_with_stock_attribution_and_adjustments, verify_multi_book_run,
-    verify_multi_book_run_with_adjustments,
+    MemberIntercompanyContribution, MultiBookConsolidationInput, MultiBookConsolidationOptions,
+    MultiBookConsolidationRun, OpeningIntercompanyContribution, consolidate_multi_book,
+    verify_multi_book_run,
 };
 use fa_concordat::{
     ConcordatError, ConsolidationInput, EliminationEntry, EntityMemberInput, IncomeInput,
@@ -25,21 +23,41 @@ use fa_statements::{Account, AccountBalance, Statement};
 use fa_time::DateDay;
 
 const USD: u32 = 1;
+const PLAIN: MultiBookConsolidationOptions<'static> = MultiBookConsolidationOptions {
+    openings: &[],
+    stock_attributions: &[],
+    adjustments: None,
+    acquisitions: &[],
+};
+
+fn adjusted(adjustments: &GroupAdjustments) -> MultiBookConsolidationOptions<'_> {
+    MultiBookConsolidationOptions {
+        adjustments: Some(adjustments),
+        ..PLAIN
+    }
+}
+
+fn attributed(rows: &[IntercompanyStockAttribution]) -> MultiBookConsolidationOptions<'_> {
+    MultiBookConsolidationOptions {
+        stock_attributions: rows,
+        ..PLAIN
+    }
+}
 
 #[test]
 fn replay_rejects_changed_source_bindings_and_modified_elimination_amounts() {
     let input = fixture();
-    let run = consolidate_multi_book(&input).unwrap();
-    verify_multi_book_run(&input, &run).unwrap();
+    let run = consolidate_multi_book(&input, PLAIN).unwrap();
+    verify_multi_book_run(&input, PLAIN, &run).unwrap();
     let mut changed = run.clone();
     changed.members[0].snapshot.known_at += 1;
-    assert!(verify_multi_book_run(&input, &changed).is_err());
+    assert!(verify_multi_book_run(&input, PLAIN, &changed).is_err());
     let mut changed = run.clone();
     changed.run.eliminations[0].legs[0].debits += 1;
-    assert!(verify_multi_book_run(&input, &changed).is_err());
+    assert!(verify_multi_book_run(&input, PLAIN, &changed).is_err());
     let mut new_input = input;
     new_input.members[0].snapshot.known_at += 1;
-    assert!(verify_multi_book_run(&new_input, &run).is_err());
+    assert!(verify_multi_book_run(&new_input, PLAIN, &run).is_err());
 }
 
 fn id(byte: u8) -> Id128 {
@@ -380,7 +398,7 @@ fn matched(
 
 #[test]
 fn split_books_equal_single_book_statements_eliminations_and_eighty_percent_nci() {
-    let run = consolidate_multi_book(&fixture()).unwrap();
+    let run = consolidate_multi_book(&fixture(), PLAIN).unwrap();
     let loan = matched(
         "loan",
         IntercompanyPairKind::ReciprocalReceivablePayable,
@@ -434,7 +452,7 @@ fn group_adjustments() -> GroupAdjustments {
 fn group_adjustments_reach_statements_before_minority_attribution() {
     let input = fixture();
     let adjustments = group_adjustments();
-    let run = consolidate_multi_book_with_adjustments(&input, &adjustments).unwrap();
+    let run = consolidate_multi_book(&input, adjusted(&adjustments)).unwrap();
     // Subsidiary's additional expense is 50, of which the minority bears 10.
     // Total group assets fall by 50; controlling current income falls by 40.
     assert_eq!(line(&run.run.balance_sheet, "assets"), 1310);
@@ -451,10 +469,13 @@ fn group_adjustments_reach_statements_before_minority_attribution() {
         run.run.equity_reconciliations[0].controlling_interest_equity,
         1202
     );
-    assert_eq!(run.members, consolidate_multi_book(&input).unwrap().members);
+    assert_eq!(
+        run.members,
+        consolidate_multi_book(&input, PLAIN).unwrap().members
+    );
     assert!(run.run.eliminations.iter().all(|entry| entry.is_balanced()));
-    verify_multi_book_run_with_adjustments(&input, &adjustments, &run).unwrap();
-    assert!(verify_multi_book_run(&input, &run).is_err());
+    verify_multi_book_run(&input, adjusted(&adjustments), &run).unwrap();
+    assert!(verify_multi_book_run(&input, PLAIN, &run).is_err());
 
     // Equivalent history in a single multi-entity book must yield exactly the
     // same economic result, including investment, fee and NCI eliminations.
@@ -488,7 +509,7 @@ fn group_adjustments_keep_prior_stock_separate_from_current_income() {
     let mut adjustments = group_adjustments();
     // 30 of prior-period expense remains in stock alongside 50 this period.
     adjustments.members[0].stock = vec![balance(1000, 0, 80), balance(5000, 80, 0)];
-    let run = consolidate_multi_book_with_adjustments(&fixture(), &adjustments).unwrap();
+    let run = consolidate_multi_book(&fixture(), adjusted(&adjustments)).unwrap();
     assert_eq!(line(&run.run.balance_sheet, "assets"), 1280);
     assert_eq!(line(&run.run.income_statement, "net_income"), 202);
     assert_eq!(
@@ -507,7 +528,7 @@ fn group_adjustment_binding_is_canonical_and_preserves_gross_reversal_history() 
         stock: vec![balance(1000, 10, 10), balance(5000, 10, 10)],
         income: vec![balance(5000, 10, 10)],
     });
-    let run = consolidate_multi_book_with_adjustments(&input, &adjustments).unwrap();
+    let run = consolidate_multi_book(&input, adjusted(&adjustments)).unwrap();
     let mut reordered = adjustments.clone();
     reordered.members.reverse();
     for member in &mut reordered.members {
@@ -516,23 +537,22 @@ fn group_adjustment_binding_is_canonical_and_preserves_gross_reversal_history() 
     }
     assert_eq!(
         run,
-        consolidate_multi_book_with_adjustments(&input, &reordered).unwrap()
+        consolidate_multi_book(&input, adjusted(&reordered)).unwrap()
     );
     let mut without_reversal = adjustments.clone();
     without_reversal.members.pop();
-    let without_reversal =
-        consolidate_multi_book_with_adjustments(&input, &without_reversal).unwrap();
+    let without_reversal = consolidate_multi_book(&input, adjusted(&without_reversal)).unwrap();
     assert_eq!(run.run, without_reversal.run);
     assert_ne!(run.input_digest, without_reversal.input_digest);
     let mut changed = adjustments.clone();
     changed.snapshot.source_digest = Oid([99; 32]);
-    let changed_run = consolidate_multi_book_with_adjustments(&input, &changed).unwrap();
+    let changed_run = consolidate_multi_book(&input, adjusted(&changed)).unwrap();
     assert_eq!(run.run, changed_run.run);
     assert_ne!(run.digest().unwrap(), changed_run.digest().unwrap());
-    assert!(verify_multi_book_run_with_adjustments(&input, &changed, &run).is_err());
+    assert!(verify_multi_book_run(&input, adjusted(&changed), &run).is_err());
     let mut forged = run;
     forged.run.income_statement.lines[0].amounts[0] += 1;
-    assert!(verify_multi_book_run_with_adjustments(&input, &adjustments, &forged).is_err());
+    assert!(verify_multi_book_run(&input, adjusted(&adjustments), &forged).is_err());
 }
 
 #[test]
@@ -563,7 +583,7 @@ fn group_adjustments_refuse_incompatible_coordinates_and_populations() {
         let mut adjustments = group_adjustments();
         change(&mut adjustments);
         assert!(
-            consolidate_multi_book_with_adjustments(&input, &adjustments).is_err(),
+            consolidate_multi_book(&input, adjusted(&adjustments)).is_err(),
             "case {index}"
         );
     }
@@ -575,7 +595,7 @@ fn group_adjustments_refuse_incompatible_coordinates_and_populations() {
         income: vec![],
     });
     assert!(
-        consolidate_multi_book_with_adjustments(&input, &adjustments).is_err(),
+        consolidate_multi_book(&input, adjusted(&adjustments)).is_err(),
         "entity imbalances cannot cancel"
     );
 }
@@ -587,7 +607,7 @@ fn group_adjustments_cannot_reapply_derived_eliminations_or_hide_gross_activity(
         let mut adjustments = group_adjustments();
         adjustments.members[0].stock = vec![balance(account_id, 50, 50)];
         adjustments.members[0].income.clear();
-        let error = consolidate_multi_book_with_adjustments(&input, &adjustments).unwrap_err();
+        let error = consolidate_multi_book(&input, adjusted(&adjustments)).unwrap_err();
         assert!(
             error.to_string().contains("derived eliminations"),
             "{account_id}: {error}"
@@ -600,7 +620,7 @@ fn group_adjustments_cannot_reapply_derived_eliminations_or_hide_gross_activity(
         .find(|a| a.id == 5000)
         .unwrap()
         .is_leaf = false;
-    assert!(consolidate_multi_book_with_adjustments(&input, &group_adjustments()).is_err());
+    assert!(consolidate_multi_book(&input, adjusted(&group_adjustments())).is_err());
 }
 
 #[test]
@@ -614,7 +634,7 @@ fn local_chart_ids_are_scoped_and_many_to_one_mapping_conserves_amounts() {
         original.members[0].accounts[1].account_type,
         original.members[1].accounts[1].account_type
     );
-    let baseline = consolidate_multi_book(&original).unwrap();
+    let baseline = consolidate_multi_book(&original, PLAIN).unwrap();
     let mut split_cash = original.clone();
     let parent = &mut split_cash.members[0];
     parent.accounts.push(account(8, "SECOND-BANK", 1));
@@ -624,7 +644,7 @@ fn local_chart_ids_are_scoped_and_many_to_one_mapping_conserves_amounts() {
     });
     parent.stock[0].debits = 620;
     parent.stock.push(balance(8, 50, 0));
-    let split = consolidate_multi_book(&split_cash).unwrap();
+    let split = consolidate_multi_book(&split_cash, PLAIN).unwrap();
     assert_eq!(split.run, baseline.run);
     assert_eq!(line(&split.run.balance_sheet, "assets"), 1360);
     assert_ne!(split.digest().unwrap(), baseline.digest().unwrap());
@@ -642,8 +662,8 @@ fn income_accepts_complete_profit_and_loss_projection_without_balance_sheet_coun
         });
     }
     assert_eq!(
-        consolidate_multi_book(&projected).unwrap().run,
-        consolidate_multi_book(&full).unwrap().run
+        consolidate_multi_book(&projected, PLAIN).unwrap().run,
+        consolidate_multi_book(&full, PLAIN).unwrap().run
     );
 }
 
@@ -666,8 +686,8 @@ fn collection_order_does_not_change_input_or_result_commitments() {
         permuted.canonical_bytes().unwrap()
     );
     assert_eq!(input.digest().unwrap(), permuted.digest().unwrap());
-    let original = consolidate_multi_book(&input).unwrap();
-    let reordered = consolidate_multi_book(&permuted).unwrap();
+    let original = consolidate_multi_book(&input, PLAIN).unwrap();
+    let reordered = consolidate_multi_book(&permuted, PLAIN).unwrap();
     assert_eq!(
         original.canonical_bytes().unwrap(),
         reordered.canonical_bytes().unwrap()
@@ -678,7 +698,7 @@ fn collection_order_does_not_change_input_or_result_commitments() {
 #[test]
 fn every_source_coordinate_and_mapping_version_is_bound_even_when_amounts_do_not_move() {
     let original = fixture();
-    let baseline = consolidate_multi_book(&original).unwrap();
+    let baseline = consolidate_multi_book(&original, PLAIN).unwrap();
     for mutation in 0..8 {
         let mut changed = original.clone();
         match mutation {
@@ -694,7 +714,7 @@ fn every_source_coordinate_and_mapping_version_is_bound_even_when_amounts_do_not
             }
             _ => changed.members[0].snapshot.book_id = id(99),
         }
-        let rerun = consolidate_multi_book(&changed).unwrap();
+        let rerun = consolidate_multi_book(&changed, PLAIN).unwrap();
         assert_eq!(rerun.run, baseline.run, "mutation {mutation}");
         assert_ne!(
             rerun.input_digest, baseline.input_digest,
@@ -707,7 +727,7 @@ fn every_source_coordinate_and_mapping_version_is_bound_even_when_amounts_do_not
         );
     }
     // A new version does not mutate the source inputs used to reproduce v1.
-    assert_eq!(consolidate_multi_book(&original).unwrap(), baseline);
+    assert_eq!(consolidate_multi_book(&original, PLAIN).unwrap(), baseline);
 }
 
 #[test]
@@ -724,7 +744,7 @@ fn unmapped_gross_activity_refuses_even_when_the_account_nets_to_zero() {
         };
         rows.push(balance(9, 7, 7));
         assert!(
-            consolidate_multi_book(&changed).is_err(),
+            consolidate_multi_book(&changed, PLAIN).is_err(),
             "unmapped gross activity in stock={stock}"
         );
         let parent = &mut changed.members[0];
@@ -735,8 +755,8 @@ fn unmapped_gross_activity_refuses_even_when_the_account_nets_to_zero() {
         };
         *rows.last_mut().unwrap() = balance(9, 0, 0);
         assert_eq!(
-            consolidate_multi_book(&changed).unwrap().run,
-            consolidate_multi_book(&input).unwrap().run
+            consolidate_multi_book(&changed, PLAIN).unwrap().run,
+            consolidate_multi_book(&input, PLAIN).unwrap().run
         );
     }
 }
@@ -774,7 +794,7 @@ fn shared_pair_fixture() -> MultiBookConsolidationInput {
 #[test]
 fn multiple_pair_keys_share_an_account_without_erasing_external_residual_activity() {
     let input = shared_pair_fixture();
-    let run = consolidate_multi_book(&input).unwrap();
+    let run = consolidate_multi_book(&input, PLAIN).unwrap();
     assert_eq!(run.run.matched_pairs.len(), 2);
     assert_eq!(run.run.eliminations.len(), 2);
     assert!(run.run.income_eliminations.is_empty());
@@ -799,7 +819,7 @@ fn multiple_pair_keys_share_an_account_without_erasing_external_residual_activit
         member.intercompany.push(third);
     }
     assert!(
-        consolidate_multi_book(&overconsumed).is_err(),
+        consolidate_multi_book(&overconsumed, PLAIN).is_err(),
         "three 100-unit pairs cannot consume a 250-unit source population"
     );
 }
@@ -818,7 +838,7 @@ fn many_to_one_mapping_cannot_hide_overconsumption_of_a_local_pair_endpoint() {
     // The group account still has 250, but the two 100-unit declarations
     // consume local account 2, which now contains only 150. Account 8's
     // external activity must not be used to make this declaration admissible.
-    assert!(consolidate_multi_book(&input).is_err());
+    assert!(consolidate_multi_book(&input, PLAIN).is_err());
 }
 
 #[test]
@@ -826,12 +846,16 @@ fn missing_counterpart_and_timing_differences_refuse_without_a_plug() {
     let input = shared_pair_fixture();
     let mut absent = input.clone();
     absent.members[1].intercompany.pop();
-    let error = consolidate_multi_book(&absent).unwrap_err().to_string();
+    let error = consolidate_multi_book(&absent, PLAIN)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("second"), "{error}");
 
     let mut timing = input.clone();
     timing.members[1].intercompany[0].stock_net = -99;
-    let error = consolidate_multi_book(&timing).unwrap_err().to_string();
+    let error = consolidate_multi_book(&timing, PLAIN)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("first"), "{error}");
     assert!(
         error.contains("100") && error.contains("99"),
@@ -840,7 +864,7 @@ fn missing_counterpart_and_timing_differences_refuse_without_a_plug() {
 
     let mut outside = input;
     outside.members[0].intercompany[0].counterparty_entity = id(99);
-    assert!(consolidate_multi_book(&outside).is_err());
+    assert!(consolidate_multi_book(&outside, PLAIN).is_err());
 }
 
 #[test]
@@ -868,7 +892,7 @@ fn later_income_reversal_is_eliminated_even_when_the_cumulative_pair_is_zero() {
         0,
         -80,
     )];
-    let run = consolidate_multi_book(&input).unwrap();
+    let run = consolidate_multi_book(&input, PLAIN).unwrap();
     assert!(run.run.eliminations.is_empty());
     assert!(elimination_journal(None, &run).unwrap().is_empty());
     assert!(run.run.matched_pairs.is_empty());
@@ -926,7 +950,7 @@ fn malformed_members_snapshots_charts_mappings_and_populations_refuse() {
             _ => changed.members[0].mapping.entries[0].source_account_id = 999,
         }
         assert!(
-            consolidate_multi_book(&changed).is_err(),
+            consolidate_multi_book(&changed, PLAIN).is_err(),
             "accepted malformed plant {plant}"
         );
     }
@@ -950,7 +974,7 @@ fn invalid_pair_declarations_refuse_before_any_elimination() {
             _ => changed.members[0].intercompany[0].income_net = 1,
         }
         assert!(
-            consolidate_multi_book(&changed).is_err(),
+            consolidate_multi_book(&changed, PLAIN).is_err(),
             "accepted invalid pair plant {plant}"
         );
     }
@@ -987,7 +1011,7 @@ fn ownership_routes_require_real_distinct_accounts_of_the_registered_kind() {
             _ => owner.subsidiary_equity_account_ids.clear(),
         }
         assert!(
-            consolidate_multi_book(&changed).is_err(),
+            consolidate_multi_book(&changed, PLAIN).is_err(),
             "accepted invalid ownership route plant {plant}"
         );
     }
@@ -1013,7 +1037,7 @@ fn cyclic_duplicate_or_external_ownership_is_refused() {
             changed.ownership[0].subsidiary_entity = id(1);
         }
         assert!(
-            consolidate_multi_book(&changed).is_err(),
+            consolidate_multi_book(&changed, PLAIN).is_err(),
             "accepted invalid ownership graph plant {plant}"
         );
     }
@@ -1030,7 +1054,7 @@ fn exact_mapping_and_consolidated_totals_refuse_overflow() {
     input.members[0].stock = vec![balance(1, i128::MAX, 0), balance(4, 0, i128::MAX)];
     input.members[1].stock = vec![balance(1, 1, 0), balance(3, 0, 1)];
     assert!(matches!(
-        consolidate_multi_book(&input),
+        consolidate_multi_book(&input, PLAIN),
         Err(ConcordatError::Overflow(_)) | Err(ConcordatError::Statement(_))
     ));
 
@@ -1049,7 +1073,7 @@ fn exact_mapping_and_consolidated_totals_refuse_overflow() {
     });
     parent.stock = vec![balance(1, i128::MAX, i128::MAX), balance(8, 1, 1)];
     assert!(matches!(
-        consolidate_multi_book(&input),
+        consolidate_multi_book(&input, PLAIN),
         Err(ConcordatError::Overflow(_))
     ));
 }
@@ -1129,7 +1153,7 @@ fn closed_fee_fixture() -> (
 fn attributed_closed_income_preserves_physical_nci_rounding_and_matches_current_income() {
     let (input, attributions) = closed_fee_fixture();
     let original = input.clone();
-    let run = consolidate_multi_book_with_stock_attribution(&input, &[], &attributions).unwrap();
+    let run = consolidate_multi_book(&input, attributed(&attributions)).unwrap();
     assert_eq!(input, original, "attribution changes no member stock rows");
     assert_eq!(line(&run.run.balance_sheet, "assets"), 27);
     assert_eq!(line(&run.run.balance_sheet, "total_equity"), 27);
@@ -1185,7 +1209,7 @@ fn attributed_closed_income_preserves_physical_nci_rounding_and_matches_current_
         .find(|row| row.account_id == 7)
         .unwrap()
         .debits = 0;
-    let other_economics = consolidate_multi_book(&reopened).unwrap();
+    let other_economics = consolidate_multi_book(&reopened, PLAIN).unwrap();
     assert_eq!(
         other_economics.run.equity_reconciliations[0].non_controlling_interest_equity,
         6
@@ -1195,7 +1219,7 @@ fn attributed_closed_income_preserves_physical_nci_rounding_and_matches_current_
     let mut mismatched_income = input;
     mismatched_income.members[1].intercompany[0].income_net = 0;
     assert!(matches!(
-        consolidate_multi_book_with_stock_attribution(&mismatched_income, &[], &attributions),
+        consolidate_multi_book(&mismatched_income, attributed(&attributions)),
         Err(ConcordatError::UnmatchedIntercompanyPair { .. })
     ));
 }
@@ -1222,7 +1246,7 @@ fn attributed_zero_economic_stock_still_eliminates_closed_original_and_later_rev
     input.members[1].intercompany[0].income_net = -1;
     attributions[0].nominal_net = 0;
     attributions[1].nominal_net = -1;
-    let run = consolidate_multi_book_with_stock_attribution(&input, &[], &attributions).unwrap();
+    let run = consolidate_multi_book(&input, attributed(&attributions)).unwrap();
     let stock = run
         .run
         .eliminations
@@ -1252,16 +1276,17 @@ fn attributed_zero_economic_stock_still_eliminates_closed_original_and_later_rev
 fn stock_attribution_binds_zero_accounts_and_is_canonical_without_changing_empty_runs() {
     let input = fixture();
     assert_eq!(
-        consolidate_multi_book(&input).unwrap(),
-        consolidate_multi_book_with_stock_attribution(&input, &[], &[]).unwrap()
+        consolidate_multi_book(&input, MultiBookConsolidationOptions::default()).unwrap(),
+        consolidate_multi_book(&input, PLAIN).unwrap()
     );
     assert_eq!(
-        consolidate_multi_book_with_adjustments(&input, &group_adjustments()).unwrap(),
-        consolidate_multi_book_with_stock_attribution_and_adjustments(
+        consolidate_multi_book(&input, adjusted(&group_adjustments())).unwrap(),
+        consolidate_multi_book(
             &input,
-            &[],
-            &[],
-            &group_adjustments()
+            MultiBookConsolidationOptions {
+                adjustments: Some(&group_adjustments()),
+                ..MultiBookConsolidationOptions::default()
+            }
         )
         .unwrap()
     );
@@ -1271,7 +1296,7 @@ fn stock_attribution_binds_zero_accounts_and_is_canonical_without_changing_empty
         source_account_id: 8,
         group_account_id: 3100,
     });
-    let run = consolidate_multi_book_with_stock_attribution(&input, &[], &attributions).unwrap();
+    let run = consolidate_multi_book(&input, attributed(&attributions)).unwrap();
     let mut reordered = attributions.clone();
     reordered.reverse();
     let mut reordered_input = input.clone();
@@ -1284,11 +1309,11 @@ fn stock_attribution_binds_zero_accounts_and_is_canonical_without_changing_empty
     }
     assert_eq!(
         run,
-        consolidate_multi_book_with_stock_attribution(&reordered_input, &[], &reordered).unwrap()
+        consolidate_multi_book(&reordered_input, attributed(&reordered)).unwrap()
     );
     let mut bound_zero = attributions;
     bound_zero[0].retained_account_id = Some(8);
-    let changed = consolidate_multi_book_with_stock_attribution(&input, &[], &bound_zero).unwrap();
+    let changed = consolidate_multi_book(&input, attributed(&bound_zero)).unwrap();
     assert_eq!(changed.run, run.run);
     assert_ne!(changed.input_digest, run.input_digest);
 }
@@ -1296,9 +1321,7 @@ fn stock_attribution_binds_zero_accounts_and_is_canonical_without_changing_empty
 #[test]
 fn stock_attribution_rejects_changed_identity_categories_and_duplicate_consumption() {
     let (input, attributions) = closed_fee_fixture();
-    assert!(
-        consolidate_multi_book_with_stock_attribution(&input, &[], &attributions[..1]).is_err()
-    );
+    assert!(consolidate_multi_book(&input, attributed(&attributions[..1])).is_err());
     for plant in 0..9 {
         let mut rows = attributions.clone();
         match plant {
@@ -1314,14 +1337,14 @@ fn stock_attribution_rejects_changed_identity_categories_and_duplicate_consumpti
             _ => unreachable!(),
         }
         assert!(
-            consolidate_multi_book_with_stock_attribution(&input, &[], &rows).is_err(),
+            consolidate_multi_book(&input, attributed(&rows)).is_err(),
             "plant {plant}"
         );
     }
     let mut ordinary = input.clone();
     ordinary.members[0].intercompany[0].stock_net = -1;
     ordinary.members[1].intercompany[0].stock_net = 1;
-    assert!(consolidate_multi_book_with_stock_attribution(&ordinary, &[], &attributions).is_err());
+    assert!(consolidate_multi_book(&ordinary, attributed(&attributions)).is_err());
     let openings = vec![
         OpeningIntercompanyContribution {
             entity_id: id(1),
@@ -1341,7 +1364,14 @@ fn stock_attribution_rejects_changed_identity_categories_and_duplicate_consumpti
         },
     ];
     assert!(
-        consolidate_multi_book_with_stock_attribution(&input, &openings, &attributions).is_err()
+        consolidate_multi_book(
+            &input,
+            MultiBookConsolidationOptions {
+                openings: &openings,
+                ..attributed(&attributions)
+            }
+        )
+        .is_err()
     );
 }
 
@@ -1383,11 +1413,13 @@ fn attributed_stock_reserves_original_gross_jointly_with_openings_before_adjustm
             income: vec![],
         }],
     };
-    let error = consolidate_multi_book_with_stock_attribution_and_adjustments(
+    let error = consolidate_multi_book(
         &input,
-        &openings,
-        &attributions,
-        &adjustment,
+        MultiBookConsolidationOptions {
+            openings: &openings,
+            stock_attributions: &attributions,
+            ..adjusted(&adjustment)
+        },
     )
     .unwrap_err()
     .to_string();
@@ -1427,7 +1459,7 @@ fn attributed_stock_reserves_original_gross_jointly_with_openings_before_adjustm
         .debits = 1;
     attributions[0].nominal_net = -2;
     attributions[1].retained_net = 2;
-    let error = consolidate_multi_book_with_stock_attribution(&input, &[], &attributions)
+    let error = consolidate_multi_book(&input, attributed(&attributions))
         .unwrap_err()
         .to_string();
     assert!(error.contains("original member stock"), "{error}");
@@ -1462,7 +1494,7 @@ fn elimination_positions<'a>(
 #[test]
 fn elimination_journal_posts_stock_once_and_revises_only_the_change_in_nci() {
     let mut input = fixture();
-    let first = consolidate_multi_book(&input).unwrap();
+    let first = consolidate_multi_book(&input, PLAIN).unwrap();
     let opening = elimination_journal(None, &first).unwrap();
     let positions = elimination_positions([opening.as_slice()]);
     assert_eq!(opening.len(), 4);
@@ -1492,7 +1524,7 @@ fn elimination_journal_posts_stock_once_and_revises_only_the_change_in_nci() {
     input.known_at = 47;
     let mut adjustments = group_adjustments();
     adjustments.snapshot.known_at = 47;
-    let revised = consolidate_multi_book_with_adjustments(&input, &adjustments).unwrap();
+    let revised = consolidate_multi_book(&input, adjusted(&adjustments)).unwrap();
     let delta = elimination_journal(Some(&first), &revised).unwrap();
     assert_eq!(delta.len(), 1);
     assert_eq!(
@@ -1524,7 +1556,7 @@ fn acquisition_clears_the_whole_investment_and_revises_only_the_fair_value_chang
     let (input, mut allocation) = acquisition_fixture();
     let original = input.clone();
     assert!(matches!(
-        consolidate_multi_book(&input),
+        consolidate_multi_book(&input, PLAIN),
         Err(ConcordatError::InvestmentEquityMismatch { .. })
     ));
     let first = run_acquisition(&input, &allocation).unwrap();
@@ -1606,12 +1638,12 @@ fn run_acquisition(
     input: &MultiBookConsolidationInput,
     allocation: &AcquisitionAllocation,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_with_acquisitions(
+    consolidate_multi_book(
         input,
-        &[],
-        &[],
-        None,
-        std::slice::from_ref(allocation),
+        MultiBookConsolidationOptions {
+            acquisitions: std::slice::from_ref(allocation),
+            ..PLAIN
+        },
     )
 }
 
@@ -1659,14 +1691,27 @@ fn acquisition_coexists_with_closing_attribution_and_independent_group_adjustmen
     let mut adjustments = group_adjustments();
     adjustments.members[0].stock = vec![balance(1000, 0, 1), balance(5000, 1, 0)];
     adjustments.members[0].income = vec![balance(5000, 1, 0)];
-    let run = consolidate_multi_book_with_acquisitions(
-        &input,
-        &[],
-        &attribution,
-        Some(&adjustments),
-        &[allocation],
-    )
-    .unwrap();
+    let options = MultiBookConsolidationOptions {
+        stock_attributions: &attribution,
+        acquisitions: std::slice::from_ref(&allocation),
+        ..adjusted(&adjustments)
+    };
+    let run = consolidate_multi_book(&input, options).unwrap();
+    let partitions = verify_multi_book_run(&input, options, &run).unwrap();
+    assert_eq!(partitions.len(), 1);
+    assert_eq!(partitions[0].noncontrolling_bps, 0);
+    let substituted = AcquisitionAllocation {
+        evidence_digest: Oid([78; 32]),
+        ..allocation.clone()
+    };
+    let changed = MultiBookConsolidationOptions {
+        acquisitions: std::slice::from_ref(&substituted),
+        ..options
+    };
+    let recomputed = consolidate_multi_book(&input, changed).unwrap();
+    assert_eq!(recomputed.run, run.run);
+    assert_ne!(recomputed.input_digest, run.input_digest);
+    assert!(verify_multi_book_run(&input, changed, &run).is_err());
     assert_eq!(line(&run.run.balance_sheet, "total_equity"), 21);
     assert_eq!(line(&run.run.balance_sheet, "balance_check"), 0);
     assert_eq!(line(&run.run.income_statement, "net_income"), 1);
@@ -1759,7 +1804,7 @@ fn acquisition_refuses_unproved_basis_unallocated_premium_and_wrong_accounts() {
 #[test]
 fn elimination_journal_carries_a_remapped_loan_and_reverses_a_disappearing_fee() {
     let mut input = fixture();
-    let first = consolidate_multi_book(&input).unwrap();
+    let first = consolidate_multi_book(&input, PLAIN).unwrap();
     input.period = "GROUP-2026-12".into();
     input.effective_from = DateDay(130);
     input.effective_through = DateDay(160);
@@ -1789,7 +1834,7 @@ fn elimination_journal_carries_a_remapped_loan_and_reverses_a_disappearing_fee()
     sub.income = vec![balance(6, 0, 20)];
     sub.intercompany[0].stock_net = -40;
     sub.intercompany[1].income_net = -20;
-    let next = consolidate_multi_book(&input).unwrap();
+    let next = consolidate_multi_book(&input, PLAIN).unwrap();
     let delta = elimination_journal(Some(&first), &next).unwrap();
     let loan = "ELIM-IC-DECLARED-loan-U1";
     let fee = "ELIM-IC-DECLARED-fee-U1";
@@ -1815,7 +1860,7 @@ fn elimination_journal_carries_a_remapped_loan_and_reverses_a_disappearing_fee()
 
 #[test]
 fn elimination_journal_rejects_misaligned_history_and_malformed_stock() {
-    let first = consolidate_multi_book(&fixture()).unwrap();
+    let first = consolidate_multi_book(&fixture(), PLAIN).unwrap();
     for plant in 0..9 {
         let mut input = fixture();
         match plant {
@@ -1837,7 +1882,7 @@ fn elimination_journal_rejects_misaligned_history_and_malformed_stock() {
                 }
             }
         }
-        let current = consolidate_multi_book(&input).unwrap();
+        let current = consolidate_multi_book(&input, PLAIN).unwrap();
         assert!(
             elimination_journal(Some(&first), &current).is_err(),
             "coordinate {plant}"
@@ -1874,7 +1919,7 @@ fn elimination_journal_rejects_misaligned_history_and_malformed_stock() {
 
 #[test]
 fn elimination_journal_refuses_a_change_larger_than_one_signed_mantissa() {
-    let first = consolidate_multi_book(&fixture()).unwrap();
+    let first = consolidate_multi_book(&fixture(), PLAIN).unwrap();
     let mut next = first.clone();
     let loan = next
         .run

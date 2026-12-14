@@ -1462,9 +1462,17 @@ fn apply_group_adjustments(
 /// and authenticated closing stock attributions through one entry point.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MultiBookConsolidationOptions<'a> {
+    /// Independently admitted group activity, applied after chart mapping
+    /// and before investment elimination and earnings attribution.
     pub adjustments: Option<&'a GroupAdjustments>,
+    /// Reporting-currency carry from authenticated predecessor replay.
     pub openings: &'a [OpeningIntercompanyContribution],
+    /// Nominal and earned-equity portions derived from Closing evidence.
+    /// Openings may coexist on other pair keys.
     pub stock_attributions: &'a [IntercompanyStockAttribution],
+    /// Reviewed purchase allocations for direct, wholly owned subsidiaries.
+    /// The adapter authenticates the acquisition basis, roles and approvals.
+    /// Empty allocations preserve the original computation and digest.
     pub acquisitions: &'a [AcquisitionAllocation],
 }
 
@@ -1486,7 +1494,7 @@ pub fn verify_ownership_partition(
     for spec in ownership {
         if spec.acquisition_allocation.is_some() {
             return Err(invalid(
-                "acquisition allocations are not yet supported in cross-book multi-book consolidation; use single-book multi-entity consolidation",
+                "cross-book ownership cannot embed a single-book acquisition allocation; supply reviewed allocations in MultiBookConsolidationOptions",
             ));
         }
         if spec.ownership_bps == 0 || spec.ownership_bps > 10_000 {
@@ -1524,117 +1532,27 @@ pub fn verify_ownership_partition(
     Ok(witnesses)
 }
 
-/// Execute multi-book consolidation under canonical typed options, unifying
-/// optional top-side adjustments, retained opening attributions, and closing
-/// stock attributions behind one reachable entry point.
-pub fn consolidate_multi_book_with_options(
-    input: &MultiBookConsolidationInput,
-    options: MultiBookConsolidationOptions<'_>,
-) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_inner(
-        input,
-        options.adjustments,
-        options.openings,
-        options.stock_attributions,
-        options.acquisitions,
-    )
-}
-
 /// Map each complete member source, match exact declared contributions, and
 /// execute the same elimination, NCI and equity-conservation engine used by
 /// single-book consolidation. It introduces no residual-account fallback.
 pub fn consolidate_multi_book(
     input: &MultiBookConsolidationInput,
+    options: MultiBookConsolidationOptions<'_>,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_with_options(input, MultiBookConsolidationOptions::default())
-}
-
-/// Include authenticated reporting-currency group adjustments after chart
-/// mapping and before eliminating investments or attributing earnings to NCI.
-/// The source must contain independently admitted top-side activity, never
-/// previously derived elimination postings. Source selection and approval are
-/// the adapter's responsibility; this function validates the accounting fold.
-pub fn consolidate_multi_book_with_adjustments(
-    input: &MultiBookConsolidationInput,
-    adjustments: &GroupAdjustments,
-) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_with_options(
-        input,
-        MultiBookConsolidationOptions {
-            adjustments: Some(adjustments),
-            ..MultiBookConsolidationOptions::default()
-        },
-    )
-}
-
-/// Eliminate complete nominal/earned-equity stock portions for income pairs
-/// with authenticated Closing attribution. Existing opening contributions may
-/// accompany other pair keys. Original member stock remains unchanged, so its
-/// ownership and NCI classifications retain their original rounding behavior.
-pub fn consolidate_multi_book_with_stock_attribution(
-    input: &MultiBookConsolidationInput,
-    openings: &[OpeningIntercompanyContribution],
-    attributions: &[IntercompanyStockAttribution],
-) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_with_options(
-        input,
-        MultiBookConsolidationOptions {
-            adjustments: None,
-            openings,
-            stock_attributions: attributions,
-            ..MultiBookConsolidationOptions::default()
-        },
-    )
-}
-
-pub fn consolidate_multi_book_with_stock_attribution_and_adjustments(
-    input: &MultiBookConsolidationInput,
-    openings: &[OpeningIntercompanyContribution],
-    attributions: &[IntercompanyStockAttribution],
-    adjustments: &GroupAdjustments,
-) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_with_options(
-        input,
-        MultiBookConsolidationOptions {
-            adjustments: Some(adjustments),
-            openings,
-            stock_attributions: attributions,
-            ..MultiBookConsolidationOptions::default()
-        },
-    )
-}
-
-/// Include reviewed purchase allocations for direct, wholly owned subsidiaries.
-/// The adapter authenticates the acquisition-date basis, account roles and
-/// approvals. The engine proves the bound amounts against the mapped member
-/// balances and emits stock eliminations without changing member income.
-/// An empty allocation set preserves the original computation and digest.
-pub fn consolidate_multi_book_with_acquisitions(
-    input: &MultiBookConsolidationInput,
-    openings: &[OpeningIntercompanyContribution],
-    attributions: &[IntercompanyStockAttribution],
-    adjustments: Option<&GroupAdjustments>,
-    acquisitions: &[AcquisitionAllocation],
-) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    consolidate_multi_book_with_options(
-        input,
-        MultiBookConsolidationOptions {
-            adjustments,
-            openings,
-            stock_attributions: attributions,
-            acquisitions,
-        },
-    )
+    consolidate_multi_book_inner(input, options).map(|(run, _)| run)
 }
 
 fn consolidate_multi_book_inner(
     input: &MultiBookConsolidationInput,
-    adjustments: Option<&GroupAdjustments>,
-    openings: &[OpeningIntercompanyContribution],
-    attributions: &[IntercompanyStockAttribution],
-    acquisitions: &[AcquisitionAllocation],
-) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    verify_ownership_partition(&input.ownership)?;
+    options: MultiBookConsolidationOptions<'_>,
+) -> Result<(MultiBookConsolidationRun, Vec<OwnershipPartitionWitness>), ConcordatError> {
+    let MultiBookConsolidationOptions {
+        adjustments,
+        openings,
+        stock_attributions: attributions,
+        acquisitions,
+    } = options;
+    let partitions = verify_ownership_partition(&input.ownership)?;
     let mut sources = prepare_sources(input)?;
     if input
         .members
@@ -1694,22 +1612,23 @@ fn consolidate_multi_book_inner(
         )?,
         attributions,
     )?;
-    Ok(MultiBookConsolidationRun {
+    let result = MultiBookConsolidationRun {
         members: sources.bindings,
         input_digest: acquisition::bind(original, &acquisitions)?,
         run,
-    })
+    };
+    Ok((result, partitions))
 }
 
 /// Replay the complete computation under canonical typed options, verifying
 /// source bindings, ownership partitions, and every derived balance and digest.
-pub fn verify_multi_book_run_with_options(
+/// The caller authenticates the inputs. Replay grants no write authority.
+pub fn verify_multi_book_run(
     input: &MultiBookConsolidationInput,
     options: MultiBookConsolidationOptions<'_>,
     claimed: &MultiBookConsolidationRun,
 ) -> Result<Vec<OwnershipPartitionWitness>, ConcordatError> {
-    let partitions = verify_ownership_partition(&input.ownership)?;
-    let replayed = consolidate_multi_book_with_options(input, options)?;
+    let (replayed, partitions) = consolidate_multi_book_inner(input, options)?;
     if replayed != *claimed {
         return Err(invalid(format!(
             "multi-book run differs from replayed sources (expected input_digest {:02x?}, observed {:02x?})",
@@ -1718,34 +1637,6 @@ pub fn verify_multi_book_run_with_options(
         )));
     }
     Ok(partitions)
-}
-
-/// Replay the complete computation, including all source bindings and gross
-/// populations. This verifies a supplied run against supplied authenticated
-/// inputs; it does not authenticate the inputs or authorize a journal write.
-pub fn verify_multi_book_run(
-    input: &MultiBookConsolidationInput,
-    claimed: &MultiBookConsolidationRun,
-) -> Result<(), ConcordatError> {
-    verify_multi_book_run_with_options(input, MultiBookConsolidationOptions::default(), claimed)?;
-    Ok(())
-}
-
-/// Replay a run including the separately bound group adjustment population.
-pub fn verify_multi_book_run_with_adjustments(
-    input: &MultiBookConsolidationInput,
-    adjustments: &GroupAdjustments,
-    claimed: &MultiBookConsolidationRun,
-) -> Result<(), ConcordatError> {
-    verify_multi_book_run_with_options(
-        input,
-        MultiBookConsolidationOptions {
-            adjustments: Some(adjustments),
-            ..MultiBookConsolidationOptions::default()
-        },
-        claimed,
-    )?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1882,8 +1773,10 @@ mod tests {
                 acquisition_allocation: None,
             }],
         };
-        let run = consolidate_multi_book(&input).expect("multi-book consolidation succeeds");
-        verify_multi_book_run(&input, &run).expect("exact replay verifies");
+        let options = MultiBookConsolidationOptions::default();
+        let run =
+            consolidate_multi_book(&input, options).expect("multi-book consolidation succeeds");
+        verify_multi_book_run(&input, options, &run).expect("exact replay verifies");
         assert!(
             !run.run.eliminations.is_empty(),
             "intercompany and ownership eliminations must be derived"
@@ -1893,7 +1786,7 @@ mod tests {
         tampered.members[0].snapshot.known_at =
             tampered.members[0].snapshot.known_at.saturating_add(1);
         assert!(
-            verify_multi_book_run(&input, &tampered).is_err(),
+            verify_multi_book_run(&input, options, &tampered).is_err(),
             "tampered snapshot coordinate must be refused"
         );
     }
@@ -2029,9 +1922,11 @@ mod tests {
         };
 
         let opts = MultiBookConsolidationOptions::default();
-        let unified = consolidate_multi_book_with_options(&input, opts).unwrap();
-        assert_eq!(unified, consolidate_multi_book(&input).unwrap());
-        let partitions = verify_multi_book_run_with_options(&input, opts, &unified).unwrap();
+        let unified = consolidate_multi_book(&input, opts).unwrap();
+        let mut reordered = input.clone();
+        reordered.members.reverse();
+        assert_eq!(unified, consolidate_multi_book(&reordered, opts).unwrap());
+        let partitions = verify_multi_book_run(&input, opts, &unified).unwrap();
         assert_eq!(
             partitions,
             vec![OwnershipPartitionWitness {
@@ -2049,14 +1944,14 @@ mod tests {
         zero_net.members[0].income[0].credits = 550;
         zero_net.members[0].income[1].debits = 350;
         assert!(
-            verify_multi_book_run_with_options(&zero_net, opts, &unified).is_err(),
+            verify_multi_book_run(&zero_net, opts, &unified).is_err(),
             "zero-net-effect perturbation must still be rejected on exact input_digest & line replay"
         );
 
         // Negative control 2: 1-bps ownership partition defect (10_001 bps > 10_000).
         let mut bad_own = input.clone();
         bad_own.ownership[0].ownership_bps = 10_001;
-        let err = consolidate_multi_book_with_options(&bad_own, opts)
+        let err = consolidate_multi_book(&bad_own, opts)
             .expect_err("ownership share > 10000 bps must be refused");
         assert!(
             err.to_string().contains("ownership partition defect"),

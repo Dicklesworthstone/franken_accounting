@@ -57,11 +57,7 @@ pub use fa_concordat::multi_book::{
     ChartMapping, GroupAdjustmentMember, GroupAdjustments, IntercompanyStockAttribution,
     MemberBinding, MemberIntercompanyContribution, MultiBookConsolidationInput,
     MultiBookConsolidationOptions, MultiBookConsolidationRun, OpeningIntercompanyContribution,
-    OwnershipPartitionWitness, consolidate_multi_book, consolidate_multi_book_with_acquisitions,
-    consolidate_multi_book_with_adjustments, consolidate_multi_book_with_options,
-    consolidate_multi_book_with_stock_attribution,
-    consolidate_multi_book_with_stock_attribution_and_adjustments, verify_multi_book_run,
-    verify_multi_book_run_with_adjustments, verify_multi_book_run_with_options,
+    OwnershipPartitionWitness, consolidate_multi_book, verify_multi_book_run,
     verify_ownership_partition,
 };
 
@@ -621,7 +617,7 @@ pub fn consolidate_multi_book_translated(
     placement
         .openings
         .retain(|opening| nonzero_openings.contains(&opening.pair_key));
-    let group = consolidate_multi_book_with_options(
+    let group = consolidate_multi_book(
         &prepared,
         MultiBookConsolidationOptions {
             adjustments,

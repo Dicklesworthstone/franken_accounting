@@ -7,10 +7,8 @@
 
 use super::{
     BookMemberInput, ConcordatError, GroupAdjustments, Id128, IntercompanyStockAttribution,
-    MemberIntercompanyContribution, MultiBookConsolidationInput, MultiBookConsolidationRun, Oid,
-    Writer, add, consolidate_multi_book, consolidate_multi_book_with_adjustments,
-    consolidate_multi_book_with_stock_attribution,
-    consolidate_multi_book_with_stock_attribution_and_adjustments, domain_digest, invalid,
+    MemberIntercompanyContribution, MultiBookConsolidationInput, MultiBookConsolidationOptions,
+    MultiBookConsolidationRun, Oid, Writer, add, consolidate_multi_book, domain_digest, invalid,
     magnitude,
 };
 use fa_concordat::IntercompanyPairKind;
@@ -297,29 +295,23 @@ pub fn consolidate_multi_book_with_closing(
     input: &MultiBookConsolidationInput,
     options: ReportingConsolidationOptions<'_>,
 ) -> Result<MultiBookConsolidationRun, ConcordatError> {
-    use fa_concordat::multi_book::consolidate_multi_book_with_acquisitions;
     let ReportingConsolidationOptions {
         closings,
         adjustments,
         acquisitions,
     } = options;
+    let options = MultiBookConsolidationOptions {
+        adjustments,
+        acquisitions,
+        ..MultiBookConsolidationOptions::default()
+    };
+    if closings.is_empty() {
+        // With no Closing to transform, the engine validates the original
+        // sources directly. Avoid folding all member rows twice.
+        return consolidate_multi_book(input, options);
+    }
     input.validate_sources()?;
     let prepared = prepare(input, closings)?;
-    if closings.is_empty() {
-        if !acquisitions.is_empty() {
-            return consolidate_multi_book_with_acquisitions(
-                input,
-                &[],
-                &[],
-                adjustments,
-                acquisitions,
-            );
-        }
-        return match adjustments {
-            Some(adjustments) => consolidate_multi_book_with_adjustments(input, adjustments),
-            None => consolidate_multi_book(input),
-        };
-    }
     let mut reporting = input.clone();
     let mut attributions = Vec::new();
     for member in &mut reporting.members {
@@ -335,22 +327,13 @@ pub fn consolidate_multi_book_with_closing(
             }
         }
     }
-    let mut run = match adjustments {
-        _ if !acquisitions.is_empty() => consolidate_multi_book_with_acquisitions(
-            &reporting,
-            &[],
-            &attributions,
-            adjustments,
-            acquisitions,
-        )?,
-        Some(adjustments) => consolidate_multi_book_with_stock_attribution_and_adjustments(
-            &reporting,
-            &[],
-            &attributions,
-            adjustments,
-        )?,
-        None => consolidate_multi_book_with_stock_attribution(&reporting, &[], &attributions)?,
-    };
+    let mut run = consolidate_multi_book(
+        &reporting,
+        MultiBookConsolidationOptions {
+            stock_attributions: &attributions,
+            ..options
+        },
+    )?;
     run.input_digest = bind_source(run.input_digest, closings)?;
     Ok(run)
 }
