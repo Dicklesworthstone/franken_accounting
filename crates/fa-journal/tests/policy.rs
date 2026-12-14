@@ -4674,7 +4674,15 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
                 record,
                 effective_date: DateDay(20_520),
                 idempotency_key: key.to_vec(),
-                description: "register principal".into(),
+                description: Erasable::seal(
+                    &"register principal".to_owned(),
+                    None,
+                    &book.seal_key,
+                    fa_model::domain_digest(b"test:principal:salt", &[key]),
+                    fa_model::domain_digest(b"test:principal:nonce", &[key])[..24]
+                        .try_into()
+                        .unwrap(),
+                ),
             },
         ))
         .unwrap()

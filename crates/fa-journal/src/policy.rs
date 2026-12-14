@@ -382,17 +382,17 @@ fn authorize_approvals_target<V: asupersync::fs::Vfs + Clone>(
     if steward.excludes(key, "session_lineage") {
         lineages = approval_lineages(txn, db, book, &witnessed.commitments)?;
     }
-    let mut model_families = None;
-    if steward.excludes(key, "model_family") {
-        model_families = principal_model_families(txn, db, book, preparer, &witnessed.approvers)?;
-    }
-    let model_family_pair = model_families
-        .as_ref()
-        .map(|(prep, approvers)| (prep.clone(), approvers.as_slice()));
+    let model_families = if steward.excludes(key, "model_family") {
+        principal_model_families(txn, db, book, preparer, &witnessed.approvers)?
+    } else {
+        None
+    };
     let witnesses = fa_policy::Witnessed {
         case_preparers,
         lineages: lineages.as_deref(),
-        model_families: model_family_pair,
+        model_families: model_families
+            .as_ref()
+            .map(|families| (&families.preparer, families.approvers.as_slice())),
     };
     if let Err(denial) = steward.segregate_in(
         key,
@@ -743,6 +743,11 @@ fn approval_lineages<V: asupersync::fs::Vfs + Clone>(
     Ok(Some(read))
 }
 
+struct PrincipalFamilies {
+    preparer: Option<String>,
+    approvers: Vec<Option<String>>,
+}
+
 /// Witness the preparer's and every approver's declared `model_family` from
 /// their journaled `Principal` metadata chains inside `txn` (plan §14.3,
 /// fa-651f). Fail closed (`Ok(None)`) if an `Agent`-profile party lacks a
@@ -755,7 +760,7 @@ fn principal_model_families<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     preparer: Party,
     approvers: &[Approver],
-) -> Result<Option<(Option<String>, Vec<Option<String>>)>, KernelError> {
+) -> Result<Option<PrincipalFamilies>, KernelError> {
     let resolve = |principal: VId,
                    profile: fa_policy::Profile|
      -> Result<Option<Option<String>>, KernelError> {
@@ -775,7 +780,10 @@ fn principal_model_families<V: asupersync::fs::Vfs + Clone>(
         };
         approver_families.push(family);
     }
-    Ok(Some((prep_family, approver_families)))
+    Ok(Some(PrincipalFamilies {
+        preparer: prep_family,
+        approvers: approver_families,
+    }))
 }
 
 fn rewritten_approval(vid: VId) -> Refusal {

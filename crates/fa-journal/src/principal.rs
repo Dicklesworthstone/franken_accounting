@@ -101,7 +101,7 @@ pub struct PrincipalRegistrationRequest {
     pub record: PrincipalRecord,
     pub effective_date: DateDay,
     pub idempotency_key: Vec<u8>,
-    pub description: String,
+    pub description: fa_model::Erasable<String>,
 }
 
 /// Receipt of a registered (or idempotently replayed) `Principal` generation.
@@ -254,7 +254,11 @@ pub async fn register_principal<V: asupersync::fs::Vfs + Clone>(
     let issuer = req.capability.holder();
     if req.capability.profile() != Profile::Human {
         return Ok(Err(Refusal::new(
-            code::AGENT_TRUNK_WRITE,
+            if req.capability.profile() == Profile::Agent {
+                fa_policy::denial::code::AGENT_TRUNK
+            } else {
+                code::CAPABILITY
+            },
             exit::SAFETY,
             format!(
                 "{} capability cannot register Principal vertices; only a Human principal holding `issue_capability` may govern principal identities",
