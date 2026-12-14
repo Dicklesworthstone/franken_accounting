@@ -79,11 +79,15 @@ pub(super) fn replay(
         VerifiedProcedureParameters::InventoryAging { stale_days } => {
             inventory(live, effective_through, stale_days, registry)
         }
-        VerifiedProcedureParameters::CashFlowSolvency { horizon_days } => {
+        VerifiedProcedureParameters::CashFlowSolvency {
+            horizon_days,
+            same_day_order,
+        } => {
             match super::cash_flow_solvency::replay_if_scheduled(
                 live,
                 effective_through,
                 horizon_days,
+                same_day_order.unwrap_or(crate::solvency::SameDayOrder::ConservativeOutflowsFirst),
                 registry,
             )? {
                 Some((replay, envelopes)) => return Ok((replay, Some(envelopes))),
@@ -645,7 +649,10 @@ mod tests {
         let entities = [10, 10, 10, 10, 20, 20].map(|entity| vec![vec![entity], vec![entity]]);
         let definitions = cash_registry(&entries, &entities);
         let (findings, entry_work, leg_work, comparisons) = run(
-            VerifiedProcedureParameters::CashFlowSolvency { horizon_days: 30 },
+            VerifiedProcedureParameters::CashFlowSolvency {
+                horizon_days: 30,
+                same_day_order: None,
+            },
             &entries,
             Some(0),
             &definitions,
@@ -680,7 +687,10 @@ mod tests {
     #[test]
     fn cash_flow_normalizes_sole_entities_and_refuses_ambiguous_dimensions() {
         let entries = [posting(1, 0, &[(10, true, 1, 10), (20, false, 1, 20)])];
-        let profile = VerifiedProcedureParameters::CashFlowSolvency { horizon_days: 1 };
+        let profile = VerifiedProcedureParameters::CashFlowSolvency {
+            horizon_days: 1,
+            same_day_order: None,
+        };
         for (dimensions, expected) in [
             (vec![Vec::new(), Vec::new()], None),
             (vec![vec![7], Vec::new()], Some(7)),
@@ -714,7 +724,10 @@ mod tests {
     fn cash_flow_checks_horizons_empty_sources_units_citations_and_arithmetic() {
         let empty = cash_registry(&[], &[]);
         for (days, cutoff) in [(0, 0), (u32::MAX, 0), (1, i32::MAX)] {
-            let profile = VerifiedProcedureParameters::CashFlowSolvency { horizon_days: days };
+            let profile = VerifiedProcedureParameters::CashFlowSolvency {
+                horizon_days: days,
+                same_day_order: None,
+            };
             assert_eq!(
                 run(profile, &[], Some(cutoff), &empty)
                     .unwrap_err()
@@ -722,7 +735,10 @@ mod tests {
                 "procedure_parameters"
             );
         }
-        let profile = VerifiedProcedureParameters::CashFlowSolvency { horizon_days: 1 };
+        let profile = VerifiedProcedureParameters::CashFlowSolvency {
+            horizon_days: 1,
+            same_day_order: None,
+        };
         assert_eq!(run(profile, &[], None, &empty).unwrap().0.len(), 0);
         assert_eq!(
             run(profile, &[], None, &registry()).unwrap_err().predicate,

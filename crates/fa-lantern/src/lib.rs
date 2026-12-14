@@ -619,7 +619,15 @@ pub struct Params {
 impl Params {
     /// The registered defaults of `procedure`.
     pub fn defaults(procedure: &str) -> Result<Self, LanternError> {
-        let row = bind(procedure)?;
+        Self::for_version(procedure, None)
+    }
+
+    /// Use the parameter set that was registered for the selected algorithm.
+    pub fn for_version(procedure: &str, version: Option<u16>) -> Result<Self, LanternError> {
+        let row = match version {
+            None => bind(procedure)?,
+            Some(version) => bind_version(procedure, version)?,
+        };
         Ok(Self {
             procedure: row.id.clone(),
             values: row
@@ -638,6 +646,9 @@ impl Params {
                 name: name.to_string(),
                 message: "not a registered parameter".into(),
             });
+        }
+        if self.procedure == cutoff::SolvencyCashFlowTest::ID && name == "same_day_order" {
+            cutoff::SolvencyCashFlowTest::same_day_order(value)?;
         }
         self.values.insert(name.to_string(), value);
         Ok(self)
@@ -1274,8 +1285,9 @@ pub fn bind_version(id: &str, version: u16) -> Result<Row, LanternError> {
         row.complexity = "O(legs log legs)".into();
         return Ok(row);
     }
-    if id == cutoff::SolvencyCashFlowTest::ID && version == 5 && row.version == 6 {
-        row.version = 5;
+    if id == cutoff::SolvencyCashFlowTest::ID && matches!(version, 5 | 6) && row.version == 7 {
+        row.parameters.retain(|p| p.name != "same_day_order");
+        row.version = version;
         return Ok(row);
     }
     Err(LanternError::Version {

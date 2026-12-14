@@ -2747,6 +2747,8 @@ fn hosted_cash_flow_keeps_the_socket_and_mcp_liquidity_paths_identical() {
             "2026-03-31",
             "--param",
             "horizon_days=30",
+            "--param",
+            "same_day_order=2",
             "--book",
             b,
             "--json",
@@ -2765,6 +2767,7 @@ fn hosted_cash_flow_keeps_the_socket_and_mcp_liquidity_paths_identical() {
     assert_eq!(paths[0].get("first_breach_date"), Some(&s("2026-04-30")));
     assert_eq!(paths[0].get("peak_deficit_mantissa"), Some(&s("1000")));
     assert_eq!(paths[0].get("point_count"), Some(&Json::Int(3)));
+    assert_eq!(paths[0].get("ordering"), Some(&s("end_of_day_net")));
     with_hosted_mcp(b, "fa.forensics", token, None, |tool| {
         let response = tool(
             "fa_forensics_procedure",
@@ -2772,7 +2775,10 @@ fn hosted_cash_flow_keeps_the_socket_and_mcp_liquidity_paths_identical() {
                 ("action", s("run")),
                 ("id", s("solvency.cash_flow_test")),
                 ("effective_through", s("2026-03-31")),
-                ("param", Json::Arr(vec![s("horizon_days=30")])),
+                (
+                    "param",
+                    Json::Arr(vec![s("horizon_days=30"), s("same_day_order=2")]),
+                ),
             ]),
         );
         assert_ne!(

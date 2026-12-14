@@ -500,7 +500,7 @@ fn lapping_v3_retains_native_v2_outputs_and_rejects_the_unversioned_widening() {
     assert_ne!(current.registry, old_wide.registry);
     assert_eq!(
         registry_versions(&current.registry).unwrap(),
-        Some((2, 3, 3, 4, 2, 4, 6))
+        Some((2, 3, 3, 4, 2, 4, 7))
     );
     // Extracted independently from both actual native certificates in the
     // preserved 6a1e62d3/b1afca58 control, not regenerated from this producer.
@@ -1229,7 +1229,7 @@ fn role_selected_procedures_refuse_without_their_role_and_certify_with_it() {
             "graph.ponzi_motif" => 1,
             "lookback.preferences" | "recon.lapping" => 4,
             "aging.inventory" | "jet.suspense_aging" | "recon.intercompany" => 3,
-            "solvency.cash_flow_test" => 6,
+            "solvency.cash_flow_test" => 7,
             "ponzi.net_investment" => 5,
             "distribution.rising_tide" | "distribution.pro_rata" => 4,
             _ => 2,
@@ -1641,8 +1641,32 @@ fn cash_flow_v6_retains_v5_native_replay_and_binds_each_registry_interpretation(
     let (source, _) = f.post(1, "3000", "1000", 100, false);
     f.post(2, "2000", "6000", 400, false);
     let mut request = f.request("solvency.cash_flow_test", source);
+    request.version = Some(6);
     let current = f.certify(&request).certificate;
     assert_eq!(current.report.version, 6);
+    assert_eq!(current.report.parameters, [("horizon_days".into(), 30)]);
+    assert_eq!(
+        registry_versions(&current.registry).unwrap(),
+        Some((2, 3, 3, 4, 2, 4, 6))
+    );
+    request.version = None;
+    let ordered = f.certify(&request).certificate;
+    assert_eq!(ordered.report.version, 7);
+    assert_eq!(
+        ordered.report.parameters,
+        [("horizon_days".into(), 30), ("same_day_order".into(), 1)]
+    );
+    assert_ne!(ordered.registry, current.registry);
+    assert_ne!(
+        ordered.report.parameters_digest,
+        current.report.parameters_digest
+    );
+    for (cert, registry) in [(&ordered, current.registry), (&current, ordered.registry)] {
+        let mut forged = cert.clone();
+        forged.registry = registry;
+        super::offline::reseal(&mut forged);
+        assert!(forged.request().is_err());
+    }
     assert_eq!(current.report.findings.len(), 1);
     assert_eq!(current.report.findings[0].statistic.value, 300);
     assert!(
@@ -1674,10 +1698,10 @@ fn cash_flow_v6_retains_v5_native_replay_and_binds_each_registry_interpretation(
         Some((2, 3, 3, 4, 2, 4, 5))
     );
 
-    // A later healthy balance cannot change either retained interpretation.
+    // A later healthy balance cannot change any retained interpretation.
     f.post(3, "3000", "1000", 500, false);
     let before = f.head();
-    for certificate in [&current, &legacy] {
+    for certificate in [&current, &legacy, &ordered] {
         let decoded =
             ProcedureCertificate::decode(&certificate.canonical_bytes().unwrap()).unwrap();
         assert_eq!(

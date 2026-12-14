@@ -215,8 +215,8 @@ pub fn build_version(
         (ReconIntercompany::ID, 2) => Ok(Box::new(ReconIntercompany::with_version(params, 2))),
         (ReconLapping::ID, 2) => Ok(Box::new(ReconLapping::with_version(params, 2))),
         (ReconLapping::ID, 3) => Ok(Box::new(ReconLapping::with_version(params, 3))),
-        (SolvencyCashFlowTest::ID, 5) => {
-            Ok(Box::new(SolvencyCashFlowTest::with_legacy_scope(params)))
+        (SolvencyCashFlowTest::ID, 5 | 6) => {
+            Ok(Box::new(SolvencyCashFlowTest::retained(params, version)?))
         }
         (LookbackPreferences::ID, 3) => Ok(Box::new(LookbackPreferences::with_version(params, 3))),
         (LookbackFraudulentTransfer::ID, 1) => Ok(Box::new(

@@ -143,9 +143,9 @@ pub(in crate::report) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportE
     let version = question.u16("procedure.version")?;
     if !(matches!(version, 1..=3)
         || (id == "ponzi.net_investment" && version == 5)
-        || (id == "solvency.cash_flow_test" && version == 6))
+        || (id == "solvency.cash_flow_test" && matches!(version, 6 | 7)))
         || (id == "ponzi.net_investment" && version != 5)
-        || (id == "solvency.cash_flow_test" && version != 6)
+        || (id == "solvency.cash_flow_test" && !matches!(version, 6 | 7))
         || (matches!(
             id,
             "events.subsequent"
@@ -294,12 +294,14 @@ pub(in crate::report) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportE
     ) {
         number_analytics::decode(&mut question, id == "numbers.threshold_splitting")?
     } else if let Some((parameter, bound)) = parameter {
-        if question.count(1, 20, "procedure.parameters")? != 1
+        let ordered = id == "solvency.cash_flow_test" && version == 7;
+        let count = if ordered { 2 } else { 1 };
+        if question.count(count, 20, "procedure.parameters")? != count
             || text(&mut question, 64, "procedure.parameter")? != parameter
         {
             return Err(failed(
                 "procedure_profile",
-                format!("{parameter} must be the only procedure parameter"),
+                format!("expected {count} procedure parameters starting with {parameter}"),
             ));
         }
         let value = u32::try_from(question.i128("procedure.parameter_value")?)
@@ -335,8 +337,24 @@ pub(in crate::report) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportE
             if value == 0 {
                 return Err(failed("procedure_profile", "horizon_days must be positive"));
             }
+            let same_day_order = if ordered {
+                if text(&mut question, 64, "procedure.parameter")? != "same_day_order" {
+                    return Err(failed(
+                        "procedure_profile",
+                        "expected same_day_order after horizon_days",
+                    ));
+                }
+                Some(match question.i128("procedure.parameter_value")? {
+                    1 => crate::solvency::SameDayOrder::ConservativeOutflowsFirst,
+                    2 => crate::solvency::SameDayOrder::EndOfDayNet,
+                    _ => return Err(failed("procedure_profile", "same_day_order must be 1 or 2")),
+                })
+            } else {
+                None
+            };
             VerifiedProcedureParameters::CashFlowSolvency {
                 horizon_days: value,
+                same_day_order,
             }
         } else if id == "completeness.unrecorded_liabilities" {
             if value == 0 {

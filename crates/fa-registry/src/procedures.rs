@@ -119,6 +119,74 @@ pub fn intercompany_v2_registry_text(text: &str) -> Result<String, RegistryError
     Ok(retained)
 }
 
+const CASH_FLOW_V7_ORDER: &str = r#"[[parameter]]
+procedure = "solvency.cash_flow_test"
+name = "same_day_order"
+default = 1
+meaning = "Version 7 reports the peak funding gap across the horizon. Use 1 for outflows before same-day receipts or 2 for end-of-day netting. Only declared receipts count. Inline maturity terms supply no expected receipts."
+
+"#;
+
+/// Restore the single-parameter version without accepting a changed order law.
+pub fn solvency_v6_document(
+    mut doc: crate::toml::Document,
+) -> Result<crate::toml::Document, RegistryError> {
+    use crate::toml::Value;
+    let id = Some("solvency.cash_flow_test");
+    let row = doc
+        .arrays
+        .get_mut("procedure")
+        .and_then(|rows| {
+            rows.iter_mut()
+                .find(|row| row.get("id").and_then(Value::as_str) == id)
+        })
+        .ok_or_else(|| invalid(R, "missing cash-flow procedure"))?;
+    if req_int(R, row, "version")? != 7 {
+        return Err(invalid(R, "unavailable cash-flow order revision"));
+    }
+    row.insert("version".into(), Value::Int(6));
+    let params = doc
+        .arrays
+        .get_mut("parameter")
+        .ok_or_else(|| invalid(R, "missing cash-flow parameters"))?;
+    let mut selected = params
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.get("procedure").and_then(Value::as_str) == id);
+    let (Some((h, horizon)), Some((i, order)), None) =
+        (selected.next(), selected.next(), selected.next())
+    else {
+        return Err(invalid(R, "expected horizon and same-day order"));
+    };
+    if i != h + 1
+        || req_str(R, horizon, "name")? != "horizon_days"
+        || order != &load(R, CASH_FLOW_V7_ORDER)?.arrays["parameter"][0]
+    {
+        return Err(invalid(R, "unrecognized same-day order definition"));
+    }
+    params.remove(i);
+    Ok(doc)
+}
+
+/// Only the published layout can reproduce a retained raw-text closure.
+pub fn solvency_v6_registry_text(text: &str) -> Result<String, RegistryError> {
+    let expected = solvency_v6_document(load(R, text)?)?.canonical_bytes();
+    let prefix = "[[procedure]]\nid = \"solvency.cash_flow_test\"\nversion = 7\n";
+    if text.matches(prefix).count() != 1 || text.matches(CASH_FLOW_V7_ORDER).count() != 1 {
+        return Err(invalid(R, "unavailable raw cash-flow order revision"));
+    }
+    let previous = text
+        .replacen(prefix, &prefix.replace("version = 7", "version = 6"), 1)
+        .replacen(CASH_FLOW_V7_ORDER, "", 1);
+    if load(R, &previous)?.canonical_bytes() != expected {
+        return Err(invalid(
+            R,
+            "raw and canonical cash-flow order revisions disagree",
+        ));
+    }
+    Ok(previous)
+}
+
 /// Restore exactly the published whole-book cash-flow screen.
 pub fn solvency_v5_document(
     mut doc: crate::toml::Document,
@@ -1127,10 +1195,43 @@ mod tests {
     }
 
     #[test]
+    fn solvency_v6_restores_only_the_exact_order_law() {
+        let text = solvency_v6_registry_text(PROCEDURES).unwrap();
+        let old = solvency_v6_document(load(R, PROCEDURES).unwrap()).unwrap();
+        assert_eq!(
+            load(R, &text).unwrap().canonical_bytes(),
+            old.canonical_bytes()
+        );
+        assert!(!text.contains("same_day_order"));
+        let changed_layout = PROCEDURES.replace(
+            "name = \"same_day_order\"",
+            "name = \"same_day_order\" # same",
+        );
+        assert!(solvency_v6_registry_text(&changed_layout).is_err());
+        assert_eq!(
+            solvency_v6_document(load(R, &changed_layout).unwrap())
+                .unwrap()
+                .canonical_bytes(),
+            old.canonical_bytes()
+        );
+        for replacement in [
+            String::new(),
+            CASH_FLOW_V7_ORDER.repeat(2),
+            CASH_FLOW_V7_ORDER.replace("default = 1", "default = 2"),
+            CASH_FLOW_V7_ORDER.replace("netting", "netting with estimates"),
+        ] {
+            let bad = PROCEDURES.replace(CASH_FLOW_V7_ORDER, &replacement);
+            assert!(solvency_v6_document(load(R, &bad).unwrap()).is_err());
+            assert!(solvency_v6_registry_text(&bad).is_err());
+        }
+    }
+
+    #[test]
     fn solvency_v5_registry_reconstruction_preserves_only_the_published_transition() {
-        let current = load(R, PROCEDURES).unwrap();
+        let procedures = solvency_v6_registry_text(PROCEDURES).unwrap();
+        let current = load(R, &procedures).unwrap();
         let previous = solvency_v5_document(current.clone()).unwrap();
-        let raw = solvency_v5_registry_text(PROCEDURES).unwrap();
+        let raw = solvency_v5_registry_text(&procedures).unwrap();
         assert_eq!(
             load(R, &raw).unwrap().canonical_bytes(),
             previous.canonical_bytes()
@@ -1150,7 +1251,7 @@ mod tests {
                 .contains(SOLVENCY_V6_SUMMARY_SUFFIX)
         );
 
-        let layout = PROCEDURES.replace(
+        let layout = procedures.replace(
             "id = \"solvency.cash_flow_test\"\nversion = 6",
             "id = \"solvency.cash_flow_test\"\n# harmless canonical layout\nversion = 6",
         );
@@ -1161,20 +1262,20 @@ mod tests {
             previous.canonical_bytes(),
         );
         assert!(solvency_v5_registry_text(&layout).is_err());
-        let unrelated = PROCEDURES.replace("FA-EVID-L01", "FA-EVID-L99");
+        let unrelated = procedures.replace("FA-EVID-L01", "FA-EVID-L99");
         assert_ne!(
             solvency_v5_document(load(R, &unrelated).unwrap())
                 .unwrap()
                 .canonical_bytes(),
             previous.canonical_bytes(),
         );
-        let future = PROCEDURES.replace(
+        let future = procedures.replace(
             "id = \"solvency.cash_flow_test\"\nversion = 6",
             "id = \"solvency.cash_flow_test\"\nversion = 7",
         );
         assert!(solvency_v5_document(load(R, &future).unwrap()).is_err());
         assert!(solvency_v5_registry_text(&future).is_err());
-        let unknown = PROCEDURES.replace(SOLVENCY_V6_SUMMARY_SUFFIX, " unknown entity law");
+        let unknown = procedures.replace(SOLVENCY_V6_SUMMARY_SUFFIX, " unknown entity law");
         assert!(solvency_v5_document(load(R, &unknown).unwrap()).is_err());
         assert!(solvency_v5_registry_text(&unknown).is_err());
     }

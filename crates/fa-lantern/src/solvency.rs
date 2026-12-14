@@ -41,7 +41,7 @@ pub use cash_flow::{
     ScheduledObligation, UnitCashFlowSolvency,
 };
 pub(crate) use cash_flow::{
-    evaluate_cash_flow_position, inline_obligations, run_unscheduled_book_screen,
+    CashFlowHorizon, evaluate_cash_flow_position, inline_obligations, run_unscheduled_book_screen,
 };
 #[cfg(test)]
 pub(crate) use cash_flow::{evaluate_cash_flow_solvency, schedule_from_inline_extensions};

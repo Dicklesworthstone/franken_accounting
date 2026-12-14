@@ -371,23 +371,45 @@ fn registry_digest() -> Result<[u8; 32], Refusal> {
     crate::certificate::canonical_closure(b"fa:procedure-registry:v2", PROCEDURE_REGISTRIES)
 }
 
-/// Preserve the immediately preceding full registry, including kiting. This
+/// The last published one-parameter cash-flow registry already included
+/// intercompany v3. Retain it for every procedure, not just solvency.
+fn pre_order_registry_document() -> Result<fa_registry::toml::Document, Refusal> {
+    let document = fa_registry::toml::parse(PROCEDURE_REGISTRIES[0].1)
+        .map_err(|error| invalid(format!("procedure registry: {error}")))?;
+    fa_registry::procedures::solvency_v6_document(document)
+        .map_err(|error| invalid(format!("retained cash flow registry: {error}")))
+}
+
+fn pre_order_registry_text() -> Result<&'static str, Refusal> {
+    static TEXT: std::sync::OnceLock<Result<String, Refusal>> = std::sync::OnceLock::new();
+    TEXT.get_or_init(|| {
+        fa_registry::procedures::solvency_v6_registry_text(PROCEDURE_REGISTRIES[0].1)
+            .map_err(|error| invalid(format!("retained raw cash flow registry: {error}")))
+    })
+    .as_deref()
+    .map_err(Clone::clone)
+}
+
+fn solvency_v6_registry_digest() -> Result<[u8; 32], Refusal> {
+    canonical_procedure_closure(
+        &pre_order_registry_document()?.canonical_bytes(),
+        PROCEDURE_REGISTRIES[1].1,
+    )
+}
+
+/// Preserve the preceding full registry, including kiting. This
 /// exact inverse also precedes every older epoch reconstruction: changing one
 /// row must not silently rewrite certificates for unrelated procedures.
 fn pre_intercompany_registry_document() -> Result<Vec<u8>, Refusal> {
-    fa_registry::toml::parse(PROCEDURE_REGISTRIES[0].1)
-        .map_err(|error| invalid(format!("procedure registry: {error}")))
-        .and_then(|document| {
-            fa_registry::procedures::intercompany_v2_document(document)
-                .map(|document| document.canonical_bytes())
-                .map_err(|error| invalid(format!("retained intercompany registry: {error}")))
-        })
+    fa_registry::procedures::intercompany_v2_document(pre_order_registry_document()?)
+        .map(|document| document.canonical_bytes())
+        .map_err(|error| invalid(format!("retained intercompany registry: {error}")))
 }
 
 fn pre_intercompany_registry_text() -> Result<&'static str, Refusal> {
     static TEXT: std::sync::OnceLock<Result<String, Refusal>> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
-        fa_registry::procedures::intercompany_v2_registry_text(PROCEDURE_REGISTRIES[0].1)
+        fa_registry::procedures::intercompany_v2_registry_text(pre_order_registry_text()?)
             .map_err(|error| invalid(format!("retained raw intercompany registry: {error}")))
     })
     .as_ref()
@@ -433,13 +455,15 @@ fn pre_kiting_registry_text() -> Result<&'static str, Refusal> {
 fn pre_kiting_registry_document() -> Result<fa_registry::toml::Document, Refusal> {
     let document = fa_registry::toml::parse(pre_kiting_current_registry_text()?)
         .map_err(|error| invalid(format!("pre-kiting procedure registry: {error}")))?;
-    fa_registry::procedures::intercompany_v2_document(document)
+    fa_registry::procedures::solvency_v6_document(document)
+        .and_then(fa_registry::procedures::intercompany_v2_document)
         .map_err(|error| invalid(format!("retained intercompany registry: {error}")))
 }
 
 fn retained_registry_document() -> Result<Vec<u8>, Refusal> {
     let jet =
         fa_registry::procedures::legacy_v1_document_from_text(pre_kiting_current_registry_text()?)
+            .and_then(fa_registry::procedures::solvency_v6_document)
             .and_then(fa_registry::procedures::intercompany_v2_document)
             .and_then(fa_registry::procedures::solvency_v5_document)
             .and_then(fa_registry::procedures::lapping_v2_document)
@@ -537,9 +561,10 @@ fn current_procedure_document() -> Result<Vec<u8>, Refusal> {
 
 fn declares_intercompany_v3(registry: &[u8; 32]) -> Result<bool, Refusal> {
     Ok(registry == &registry_digest()?
-        || published_canonical(registry, &current_procedure_document()?)?
+        || registry == &solvency_v6_registry_digest()?
+        || published_canonical(registry, &pre_order_registry_document()?.canonical_bytes())?
         || registry
-            == &raw_procedure_closure(PROCEDURE_REGISTRIES[0].1, published_foundations()[0]))
+            == &raw_procedure_closure(pre_order_registry_text()?, published_foundations()[0]))
 }
 
 fn declares_kiting(registry: &[u8; 32]) -> Result<bool, Refusal> {
@@ -569,6 +594,8 @@ fn registry_digest_for_run(procedure: &str, version: u16) -> Result<[u8; 32], Re
         registry_digest_with_procedures(pre_lapping_metering_registry_document()?.canonical_bytes())
     } else if procedure == "solvency.cash_flow_test" && version == 5 {
         registry_digest_with_procedures(pre_solvency_registry_document()?.canonical_bytes())
+    } else if procedure == "solvency.cash_flow_test" && version == 6 {
+        solvency_v6_registry_digest()
     } else if procedure == "recon.intercompany" && version == 2 {
         intercompany_v2_registry_digest()
     } else {
@@ -579,6 +606,7 @@ fn registry_digest_for_run(procedure: &str, version: u16) -> Result<[u8; 32], Re
 fn layering_v2_registry_document(legacy_jet: bool) -> Result<Vec<u8>, Refusal> {
     let document = if legacy_jet {
         fa_registry::procedures::legacy_v1_document_from_text(pre_kiting_current_registry_text()?)
+            .and_then(fa_registry::procedures::solvency_v6_document)
             .and_then(fa_registry::procedures::intercompany_v2_document)
             .map_err(|error| invalid(format!("retained JET/layering registry: {error}")))?
     } else {
@@ -704,6 +732,9 @@ type ProcedureEpochVersions = (u16, u16, u16, u16, u16, u16, u16);
 /// Only these audited pairs of procedure and foundation documents are executable, with
 /// algorithm identities checked separately. Mixed epochs are never inferred.
 fn registry_versions(registry: &[u8; 32]) -> Result<Option<ProcedureEpochVersions>, Refusal> {
+    if registry == &registry_digest()? {
+        return Ok(Some((2, 3, 3, 4, 2, 4, 7)));
+    }
     if declares_kiting(registry)? {
         return Ok(Some((2, 3, 3, 4, 2, 4, 6)));
     }
@@ -786,9 +817,13 @@ fn registry_versions(registry: &[u8; 32]) -> Result<Option<ProcedureEpochVersion
 }
 
 fn canonical_registry_document(registry: &[u8; 32]) -> Result<Option<Vec<u8>>, Refusal> {
-    let current = current_procedure_document()?;
-    if registry == &registry_digest()? || published_canonical(registry, &current)? {
-        return Ok(Some(current));
+    if registry == &registry_digest()? {
+        return current_procedure_document().map(Some);
+    }
+    let before_order = pre_order_registry_document()?.canonical_bytes();
+    if registry == &solvency_v6_registry_digest()? || published_canonical(registry, &before_order)?
+    {
+        return Ok(Some(before_order));
     }
     let intercompany = pre_intercompany_registry_document()?;
     if registry == &intercompany_v2_registry_digest()?
@@ -1581,6 +1616,8 @@ impl ProcedureCertificate {
         let mut request = ProcedureRequest::new(&self.report.procedure, catalog::Inputs::default())
             .map_err(lantern_error)?;
         request.version = Some(self.report.version);
+        request.parameters =
+            Params::for_version(&self.report.procedure, request.version).map_err(lantern_error)?;
         let row = fa_lantern::bind_version(&self.report.procedure, self.report.version).map_err(
             |error| match error {
                 fa_lantern::LanternError::Version { .. } => {

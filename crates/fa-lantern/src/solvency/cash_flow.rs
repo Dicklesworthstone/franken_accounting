@@ -189,6 +189,7 @@ pub struct UnitCashFlowSolvency {
     pub maturing_commitments: i128,
     pub deferred_obligations: i128,
     pub disputed_obligations: i128,
+    /// Net amount still unpaid at horizon end. An earlier breach can be larger.
     pub shortfall: i128,
     pub surplus: i128,
     pub selected_obligations: Vec<(VId, u16, DateDay, i128)>,
@@ -209,7 +210,7 @@ impl UnitCashFlowSolvency {
             let _ = write!(&mut hex, "{b:02x}");
         }
         format!(
-            "solvency_cash_flow unit={} entity={:?} as_of={} horizon_days={} horizon_end={} liquid_cash={} expected_inflows={} maturing_obligations={} maturing_commitments={} deferred_obligations={} disputed_obligations={} shortfall={} certificate_digest={hex}",
+            "solvency_cash_flow unit={} entity={:?} as_of={} horizon_days={} horizon_end={} liquid_cash={} expected_inflows={} maturing_obligations={} maturing_commitments={} deferred_obligations={} disputed_obligations={} shortfall={} same_day_order={} first_breach_day={:?} peak_deficit={} certificate_digest={hex}",
             self.unit_id,
             self.entity.map(|v| v.0),
             self.as_of,
@@ -222,6 +223,9 @@ impl UnitCashFlowSolvency {
             self.deferred_obligations,
             self.disputed_obligations,
             self.shortfall,
+            self.liquidity_envelope.ordering.tag(),
+            self.liquidity_envelope.first_breach_date.map(|date| date.0),
+            self.liquidity_envelope.peak_deficit_mantissa,
         )
     }
 }
@@ -382,27 +386,37 @@ pub(crate) fn evaluate_cash_flow_solvency(
     schedule: &AuthenticatedObligationSchedule,
     work: &mut Meter<'_>,
 ) -> Result<CashFlowSolvencyReport, LanternError> {
-    let position = CashFlowPosition::select(snapshot, 6)?;
+    let position = CashFlowPosition::select(snapshot, 7)?;
     evaluate_cash_flow_position(
         procedure,
         snapshot,
         book,
-        horizon_days,
+        CashFlowHorizon {
+            days: horizon_days,
+            ordering: Some(SameDayOrder::ConservativeOutflowsFirst),
+        },
         schedule,
         work,
         position,
     )
 }
 
+pub(crate) struct CashFlowHorizon {
+    pub days: u32,
+    /// Only the retained v5 and v6 algorithms omit the ordering law.
+    pub ordering: Option<SameDayOrder>,
+}
+
 pub(crate) fn evaluate_cash_flow_position(
     procedure: &str,
     snapshot: &Snapshot,
     book: &BookContext,
-    horizon_days: u32,
+    horizon: CashFlowHorizon,
     schedule: &AuthenticatedObligationSchedule,
     work: &mut Meter<'_>,
     position: CashFlowPosition<'_>,
 ) -> Result<CashFlowSolvencyReport, LanternError> {
+    let horizon_days = horizon.days;
     if schedule.schema_version != SCHEDULE_SCHEMA_VERSION {
         return Err(LanternError::Parameter {
             procedure: procedure.into(),
@@ -1041,7 +1055,7 @@ pub(crate) fn evaluate_cash_flow_position(
         };
 
         let closure_documents: Vec<Oid> = acc.docs.into_iter().collect();
-        let certificate_digest = {
+        let totals_digest = {
             let mut w = Writer::new();
             w.fixed(&schedule_digest)
                 .fixed(&snapshot.inputs_digest)
@@ -1067,35 +1081,8 @@ pub(crate) fn evaluate_cash_flow_position(
             h.finalize().0
         };
 
-        if shortfall > 0 {
-            let cites = cash_flow_citations(
-                procedure,
-                scope_accounts.remove(&key).unwrap_or_default(),
-                scope_entries.remove(&key).unwrap_or_default(),
-                &closure_documents,
-            )?;
-            let scale = crate::unit_scale(book, unit_id)?;
-            findings.push(finding(
-                procedure,
-                Severity::High,
-                Statistic {
-                    name: "cash_flow_shortfall".into(),
-                    value: shortfall,
-                    scale,
-                    population: population.max(1),
-                },
-                cites,
-                format!(
-                    "unit {unit_id} cash-flow insolvent over {horizon_days}-day horizon ({as_of}..={horizon_end}): liquid_cash={liquid_cash}, expected_inflows={}, maturing_obligations={}, maturing_commitments={}, deferred_obligations={}, disputed_obligations={}, shortfall={shortfall} (maturity_basis=authenticated_schedule)",
-                    acc.expected_inflows,
-                    acc.maturing_obligations,
-                    acc.maturing_commitments,
-                    acc.deferred_obligations,
-                    acc.disputed_obligations,
-                ),
-            ));
-        }
-
+        // Funding must be available when the obligation clears. A later
+        // receipt may cover the closing balance without curing an earlier gap.
         let mut envelope_outflows: Vec<ScheduledCashOutflow> = acc
             .selected_obligations
             .iter()
@@ -1110,13 +1097,62 @@ pub(crate) fn evaluate_cash_flow_position(
             procedure,
             as_of,
             horizon_end,
-            SameDayOrder::ConservativeOutflowsFirst,
+            horizon
+                .ordering
+                .unwrap_or(SameDayOrder::ConservativeOutflowsFirst),
             liquid_cash,
             &envelope_outflows,
             &acc.envelope_inflows,
             &[],
             &[],
         )?;
+        // v5 and v6 identified the input closure and the horizon-end totals.
+        // In v7 the order and the path also determine whether a finding exists.
+        let certificate_digest = if horizon.ordering.is_some() {
+            let mut h = Hasher::new();
+            h.update(b"fa:solvency-cash-flow-closure:v2");
+            h.update(&totals_digest);
+            h.update(&liquidity_envelope.certificate_digest);
+            h.finalize().0
+        } else {
+            totals_digest
+        };
+        let peak = liquidity_envelope.peak_deficit_mantissa;
+        if peak > 0 {
+            let cites = cash_flow_citations(
+                procedure,
+                scope_accounts.remove(&key).unwrap_or_default(),
+                scope_entries.remove(&key).unwrap_or_default(),
+                &closure_documents,
+            )?;
+            let scale = crate::unit_scale(book, unit_id)?;
+            findings.push(finding(
+                procedure,
+                Severity::High,
+                Statistic {
+                    name: "cash_flow_shortfall".into(),
+                    value: peak,
+                    scale,
+                    population: population.max(1),
+                },
+                cites,
+                if peak != shortfall {
+                    let first = liquidity_envelope.first_breach_date.ok_or(
+                        LanternError::Overflow("positive liquidity gap without a breach date")
+                    )?;
+                    format!(
+                        "unit {unit_id} first funding gap on {first}, peak shortfall={peak}, horizon-end shortfall={shortfall}, horizon-end surplus={surplus} (maturity_basis=authenticated_schedule)"
+                    )
+                } else { format!(
+                    "unit {unit_id} cash-flow insolvent over {horizon_days}-day horizon ({as_of}..={horizon_end}): liquid_cash={liquid_cash}, expected_inflows={}, maturing_obligations={}, maturing_commitments={}, deferred_obligations={}, disputed_obligations={}, shortfall={shortfall} (maturity_basis=authenticated_schedule)",
+                    acc.expected_inflows,
+                    acc.maturing_obligations,
+                    acc.maturing_commitments,
+                    acc.deferred_obligations,
+                    acc.disputed_obligations,
+                ) },
+            ));
+        }
 
         // Only the leading selected obligations have journal coordinates.
         // The evaluator sorts its own copy, leaving these pairs intact.
@@ -1189,7 +1225,7 @@ pub(crate) fn run_unscheduled_book_screen(
     visit.sort_by_key(|e| e.vid);
 
     // Version 5 deliberately judged the whole book per unit. Preserve that
-    // retained interpretation; version 6 uses the scheduled evaluator's exact
+    // retained interpretation; versions 6 and 7 use the scheduled evaluator's exact
     // entity normalization, so another entity cannot supply this one's cash.
     let entity_scope = if version >= 6 {
         Some(crate::projection::entity_scope(

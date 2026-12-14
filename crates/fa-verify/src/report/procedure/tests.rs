@@ -78,10 +78,40 @@ fn cash_flow_questions_bind_v6_cutoff_and_a_checked_positive_horizon() {
         let decoded = decode(&bytes).unwrap();
         assert_eq!(
             decoded.parameters,
-            VerifiedProcedureParameters::CashFlowSolvency { horizon_days: 30 }
+            VerifiedProcedureParameters::CashFlowSolvency {
+                horizon_days: 30,
+                same_day_order: None
+            }
         );
         assert!(decoded.parameters.supports_cutoff(6));
         assert!(!decoded.parameters.supports_cutoff(5));
+        assert!(!decoded.parameters.supports_cutoff(7));
+        for order in [-1, 0, 1, 2, 3, i128::MAX] {
+            let params = [("horizon_days", 30), ("same_day_order", order)];
+            let question = |version| {
+                balance_screen_question(
+                    "solvency.cash_flow_test",
+                    "FA-EVID-L53",
+                    version,
+                    through,
+                    &params,
+                    &[],
+                    true,
+                )
+            };
+            assert!(decode(&question(6)).is_err());
+            if matches!(order, 1 | 2) {
+                let ordered = decode(&question(7)).unwrap().parameters;
+                assert_eq!(ordered.parameters(), params);
+                assert!(ordered.supports_cutoff(7));
+                assert!(!ordered.supports_cutoff(6));
+            } else {
+                assert_eq!(
+                    decode(&question(7)).err().unwrap().predicate,
+                    "procedure_profile"
+                );
+            }
+        }
     }
     for (version, horizon, extended) in [
         (5, 30, true),

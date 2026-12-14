@@ -532,7 +532,7 @@ fn unscheduled_cash_nets_overdrafts_like_a_single_entity_schedule() {
         }
         let procedure = crate::cutoff::SolvencyCashFlowTest::new().unwrap();
         let screen = run_over(&snapshot, &book, &procedure).unwrap();
-        assert_eq!(screen.version, 6);
+        assert_eq!(screen.version, 7);
         assert_eq!(screen.findings.len(), usize::from(expected_shortfall > 0));
         if expected_shortfall > 0 {
             let finding = &screen.findings[0];
@@ -639,7 +639,7 @@ fn unscheduled_cash_preserves_entity_deficits_and_contributing_citations() {
         }
         let procedure = crate::cutoff::SolvencyCashFlowTest::new().unwrap();
         let current = run_over(&snapshot, &book, &procedure).unwrap();
-        assert_eq!(current.version, 6);
+        assert_eq!(current.version, 7);
         assert_eq!(current.findings.len(), 1);
         let finding = &current.findings[0];
         assert_eq!(finding.statistic.value, 300);
@@ -663,9 +663,11 @@ fn unscheduled_cash_preserves_entity_deficits_and_contributing_citations() {
         // The published v5 whole-book screen remains executable verbatim.
         // Both B's cash and B's debit balance on the shared payable account
         // could cover A under that deliberately broader interpretation.
-        let legacy = crate::cutoff::SolvencyCashFlowTest::with_legacy_scope(
+        let legacy = crate::cutoff::SolvencyCashFlowTest::retained(
             Params::defaults(crate::cutoff::SolvencyCashFlowTest::ID).unwrap(),
-        );
+            5,
+        )
+        .unwrap();
         let old = run_over(&snapshot, &book, &legacy).unwrap();
         assert_eq!(old.version, 5);
         assert!(old.findings.is_empty());
@@ -1350,6 +1352,60 @@ fn cash_flow_expected_inflows_respect_the_schedule_scope() {
     assert_eq!(unit.expected_inflows, 60);
     assert_eq!(unit.shortfall, 40);
     assert_eq!(unit.closure_documents, vec![document]);
+    assert_eq!(report.findings[0].statistic.value, 100);
+
+    let run = |order, receipt_day| {
+        let mut funded = schedule.clone();
+        funded.expected_inflows[0].amount = Amount::new(usd, 120);
+        funded.expected_inflows[0].due_date = receipt_day;
+        let params = crate::Params::defaults(procedure)?.set("same_day_order", order)?;
+        let test = crate::cutoff::SolvencyCashFlowTest::with_schedule(params, funded);
+        crate::run_over_detailed(&snapshot, &book, &test, None, None)
+    };
+    let due = day(2026, 5, 10);
+    let (first, detail) = run(1, due).unwrap();
+    let (net, net_detail) = run(2, due).unwrap();
+    assert_eq!(first.findings[0].statistic.value, 100);
+    assert!(
+        first.findings[0]
+            .narrative
+            .contains("horizon-end surplus=20")
+    );
+    assert!(net.findings.is_empty());
+    assert_ne!(first.parameters_digest, net.parameters_digest);
+    let crate::ProcedureDetail::ScheduledCashFlow(first_units) = detail else {
+        panic!("missing outflows-first path")
+    };
+    let crate::ProcedureDetail::ScheduledCashFlow(net_units) = net_detail else {
+        panic!("missing net path")
+    };
+    let key = (usd.0, Some(entity));
+    assert_eq!(
+        first_units[&key].liquidity_envelope.first_breach_date,
+        Some(due)
+    );
+    assert_eq!(net_units[&key].liquidity_envelope.first_breach_date, None);
+    assert_ne!(
+        first_units[&key].certificate_digest,
+        net_units[&key].certificate_digest
+    );
+    assert!(first_units[&key].log_line().contains("peak_deficit=100"));
+    assert!(net_units[&key].log_line().contains("peak_deficit=0"));
+    assert_ne!(
+        first_units[&key].liquidity_envelope.certificate_digest,
+        net_units[&key].liquidity_envelope.certificate_digest
+    );
+    for order in [1, 2] {
+        let (late, _) = run(order, day(2026, 5, 11)).unwrap();
+        assert_eq!(late.findings[0].statistic.value, 100);
+        assert!(late.findings[0].narrative.contains("2026-05-10"));
+        assert!(run(order, day(2026, 5, 9)).unwrap().0.findings.is_empty());
+    }
+    for order in [-1, 0, 3, i128::MAX] {
+        assert!(
+            matches!(run(order, due), Err(LanternError::Parameter { name, .. }) if name == "same_day_order")
+        );
+    }
 
     // Neither a different currency nor an unnamed/different entity may add a
     // second result outside the requested scope. Validate even an inflow whose

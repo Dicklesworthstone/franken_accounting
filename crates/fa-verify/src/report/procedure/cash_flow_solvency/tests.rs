@@ -129,6 +129,7 @@ fn replay(entries: &[Entry], registry: &Registry, horizon: u32) -> Result<Replay
         &entries.iter().collect::<Vec<_>>(),
         Some(30),
         horizon,
+        SameDayOrder::ConservativeOutflowsFirst,
         registry,
     )
     .and_then(|result| result.ok_or_else(|| invalid("fixture did not select scheduled method")))
@@ -143,6 +144,7 @@ fn scheduled_liquidity_replays_the_first_unfunded_installment_in_canonical_order
             &entries.iter().rev().collect::<Vec<_>>(),
             Some(30),
             days,
+            SameDayOrder::ConservativeOutflowsFirst,
             &registry,
         )
         .unwrap()
@@ -226,7 +228,10 @@ fn installment_relief_overdrafts_disputes_and_horizon_are_recomputed_exactly() {
     super::super::finding(
         &mut encoded,
         finding,
-        VerifiedProcedureParameters::CashFlowSolvency { horizon_days: 30 },
+        VerifiedProcedureParameters::CashFlowSolvency {
+            horizon_days: 30,
+            same_day_order: None,
+        },
         6,
     )
     .unwrap();
@@ -362,9 +367,15 @@ fn debit_terms_choose_schedule_without_becoming_inflows_and_unselected_terms_do_
     context.terms.insert(99, vec![255]); // A future/cancelled declaration is never decoded.
     let selected = [&entries[1]];
     assert!(
-        replay_if_scheduled(&selected, Some(30), 30, &registry)
-            .unwrap()
-            .is_none()
+        replay_if_scheduled(
+            &selected,
+            Some(30),
+            30,
+            SameDayOrder::ConservativeOutflowsFirst,
+            &registry
+        )
+        .unwrap()
+        .is_none()
     );
 }
 

@@ -317,12 +317,14 @@ fn solvency_inputs_and_refusals_match_cli() {
                 "2026-04-30",
                 "--param",
                 "horizon_days=31",
+                "--param",
+                "same_day_order=2",
             ],
             json!({
                 "action": "run",
                 "id": "solvency.cash_flow_test",
                 "effective_through": "2026-04-30",
-                "param": ["horizon_days=31"]
+                "param": ["horizon_days=31", "same_day_order=2"]
             }),
         ),
     ] {
@@ -341,6 +343,14 @@ fn solvency_inputs_and_refusals_match_cli() {
             assert_eq!(paths.len(), 1);
             let path = &paths[0];
             let last_day = cli_args.contains(&"horizon_days=31");
+            assert_eq!(
+                path.get("ordering").and_then(Json::as_str),
+                Some(if last_day {
+                    "end_of_day_net"
+                } else {
+                    "conservative_outflows_first"
+                })
+            );
             assert_eq!(
                 path.get("peak_deficit_mantissa").and_then(Json::as_str),
                 Some(if last_day { "2500" } else { "0" })

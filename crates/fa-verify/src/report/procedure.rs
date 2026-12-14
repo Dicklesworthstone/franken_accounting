@@ -22,8 +22,9 @@
 //! unit, or independently replays documented valuation schedules with explicit
 //! dates, supersession and entity scope. Instrument subjects bind to their
 //! journaled REA declaration, carrying account and registered native unit.
-//! Cash-flow solvency v6 independently chooses the unscheduled as-of screen
-//! or the complete live inline maturity schedule. It preserves entity/unit
+//! Cash-flow solvency v6 and v7 independently select the as-of screen or the
+//! complete live inline maturity schedule. V7 binds the same-day ordering
+//! parameter. Both versions preserve entity/unit
 //! partitions, installment settlement relief and recorded evidence intake;
 //! document contents, external terms truth and legal sufficiency are unjudged.
 //! Post-closing v1

@@ -160,7 +160,20 @@ fn scheduled_cash_flow_replays_installment_relief_overdrafts_disputes_and_histor
         None,
     );
 
-    let original = f.certify(&cash_request(&f, 5, 15));
+    let mut selected = cash_request(&f, 5, 15);
+    let original = f.certify(&selected);
+    selected.parameters = selected.parameters.set("same_day_order", 2).unwrap();
+    let netted = f.certify(&selected);
+    selected.version = Some(6);
+    selected.parameters = Params::for_version("solvency.cash_flow_test", selected.version)
+        .unwrap()
+        .set("horizon_days", 15)
+        .unwrap();
+    let historical_v6 = f.certify(&selected);
+    // No authenticated inflows. Both laws give the same amounts, but the
+    // calculation and the report must still bind the chosen law.
+    assert_eq!(netted.report.findings, original.report.findings);
+    assert_ne!(netted.certificate.digest(), original.certificate.digest());
     assert_eq!(original.report.findings.len(), 1);
     let finding = &original.report.findings[0];
     assert_eq!(finding.statistic.value, 5_000);
@@ -207,16 +220,27 @@ fn scheduled_cash_flow_replays_installment_relief_overdrafts_disputes_and_histor
     unassign_role(&mut f, "1000", "cash");
     unassign_role(&mut f, "1010", "cash");
     let key = f.book.checkpoint_public_key();
-    let artifacts: Vec<_> = [original, before_payment, relieved, historical, restored]
-        .into_iter()
-        .map(|certified| {
-            let produced = produce(&mut f, &certified.certificate);
-            (certified, produced)
-        })
-        .collect();
+    use fa_verify::solvency::SameDayOrder::{ConservativeOutflowsFirst, EndOfDayNet};
+    let default_order = Some(ConservativeOutflowsFirst);
+    let artifacts: Vec<_> = [
+        (original, 15, default_order),
+        (netted, 15, Some(EndOfDayNet)),
+        (historical_v6, 15, None),
+        (before_payment, 15, default_order),
+        (relieved, 5, default_order),
+        (historical, 5, default_order),
+        (restored, 5, default_order),
+    ]
+    .into_iter()
+    .map(|(certified, horizon, order)| {
+        let produced = produce(&mut f, &certified.certificate);
+        (certified, produced, horizon, order)
+    })
+    .collect();
     drop(f);
     let mut original_trigger = None;
-    for (certified, produced) in artifacts {
+    let mut default_digest = None;
+    for (certified, produced, horizon_days, same_day_order) in artifacts {
         let verified = verify(&produced, &certified.certificate, key);
         assert_eq!(decode_run(&verified.output).unwrap(), certified.report);
         let procedure = verified.procedure.unwrap();
@@ -225,6 +249,21 @@ fn scheduled_cash_flow_replays_installment_relief_overdrafts_disputes_and_histor
         assert_eq!(scopes.len(), 1);
         let scope = scopes.values().next().unwrap();
         let path = &scope.envelope;
+        assert_eq!(
+            procedure.version,
+            if same_day_order.is_none() { 6 } else { 7 }
+        );
+        assert_eq!(
+            path.ordering,
+            same_day_order.unwrap_or(ConservativeOutflowsFirst)
+        );
+        assert_eq!(
+            procedure.parameters,
+            VerifiedProcedureParameters::CashFlowSolvency {
+                horizon_days,
+                same_day_order,
+            }
+        );
         let trigger = path
             .triggering_obligation_oid
             .expect("maturing installment");
@@ -233,6 +272,14 @@ fn scheduled_cash_flow_replays_installment_relief_overdrafts_disputes_and_histor
             certified.report.findings[0].statistic.value
         );
         if path.as_of == day(5).0 {
+            if path.ordering == EndOfDayNet {
+                assert_ne!(path.certificate_digest, default_digest.unwrap());
+            } else {
+                assert_eq!(
+                    path.certificate_digest,
+                    *default_digest.get_or_insert(path.certificate_digest)
+                );
+            }
             assert_eq!(path.first_breach_date, Some(day(10).0));
             assert_eq!(path.points.len(), 3);
             assert_eq!(path.points[1].closing_cash, -2_000);

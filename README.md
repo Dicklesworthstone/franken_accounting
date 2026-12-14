@@ -1936,8 +1936,9 @@ fa procedure run expense.capitalization@2 --certificate-out capitalization.cert 
   --book acme.fabook --json
 ```
 
-`solvency.cash_flow_test` v6 exports both its unscheduled as-of liquidity screen
-and its inline contractual-maturity calculation for independent replay. The verifier rebuilds each currency and legal entity's cash
+`solvency.cash_flow_test` v7 exports both its unscheduled as-of liquidity screen
+and its inline contractual-maturity calculation for independent replay.
+The verifier rebuilds each currency and legal entity's cash
 and liabilities from authenticated postings and historical account roles. Cash
 overdrafts reduce that entity's liquid cash; another entity's cash cannot cover
 its shortfall, and debit balances in other liability accounts cannot cancel
@@ -1946,7 +1947,8 @@ replacement netting. Findings preserve exact amounts, populations, account and
 entry citations, and deterministic work counts.
 
 ```bash
-fa procedure run solvency.cash_flow_test@6 --param horizon_days=30 \
+fa procedure run solvency.cash_flow_test@7 --param horizon_days=30 \
+  --param same_day_order=1 \
   --effective-through 2026-03-31 --certificate-out liquidity.cert \
   --book acme.fabook --json
 fa checkpoint create --grant witness --book acme.fabook --json
@@ -1959,7 +1961,18 @@ fa-verify report liquidity.fab --key <trusted-checkpoint-public-key> \
 To find the first unfunded installment, read `data.liquidity_envelopes` on
 `procedure_run` or `detail.liquidity_envelopes` on the verifier's procedure
 check. Each unit and legal entity has its own row, including funded scopes.
-The v6 inline schedule applies outflows first and assumes no future receipts.
+`same_day_order=1` checks payments before receipts on the same day (the default).
+`same_day_order=2` checks net cash at the end of each day. The signed inline
+schedule assumes no future receipts, so the two orders give identical amounts
+but distinct calculation digests. Version 6 retains its original outflows-first
+rule and accepts only `horizon_days`.
+
+With a separately authenticated schedule in Rust, `SolvencyCashFlowTest::with_schedule`
+can also include expected receipts and commitments. A payment of 100 followed by
+a receipt of 120 the next day produces a peak shortfall of 100 from zero opening
+cash, even though the horizon ends with 20 left. If both occur on the same day,
+only the outflows-first rule flags that shortfall.
+
 `first_breach_date` is the first day cash falls below zero. For arrears this
 can be the as-of date. `triggering_entry`, `triggering_ordinal` and
 `triggering_due_date` identify the original journal leg and installment.

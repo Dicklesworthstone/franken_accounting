@@ -202,23 +202,42 @@ fn due(on: &str, amount: &str) -> String {
 }
 
 fn check_signed_liquidity(f: &Fixture, paths: &[Json]) {
-    let certificate = f.dir.join("liquidity.cert");
-    let file = certificate.to_str().unwrap();
-    let (code, events) = run_events(
-        &f.book,
-        &[
-            "procedure",
-            "run",
-            "solvency.cash_flow_test@6",
-            "--effective-through",
-            "2026-04-30",
-            "--certificate-out",
-            file,
-        ],
-    );
-    assert_eq!(code, 0, "{events:?}");
-    assert_eq!(events.len(), 2);
-    assert_eq!(rows(data(&events[0]), "liquidity_envelopes"), paths);
+    let mut runs = Vec::new();
+    for (version, param) in [
+        ("solvency.cash_flow_test@6", "horizon_days=30"),
+        ("solvency.cash_flow_test@7", "same_day_order=2"),
+    ] {
+        let certificate = f.dir.join(format!("{version}.cert"));
+        let (code, events) = run_events(
+            &f.book,
+            &[
+                "procedure",
+                "run",
+                version,
+                "--effective-through",
+                "2026-04-30",
+                "--param",
+                param,
+                "--certificate-out",
+                certificate.to_str().unwrap(),
+            ],
+        );
+        assert_eq!(code, 0, "{events:?}");
+        assert_eq!(events.len(), 2);
+        let result = rows(data(&events[0]), "liquidity_envelopes");
+        if version.ends_with("@6") {
+            assert_eq!(result, paths);
+        } else {
+            assert_eq!(result.len(), 1);
+            assert_eq!(text(&result[0], "ordering"), "end_of_day_net");
+            assert_eq!(text(&result[0], "peak_deficit_mantissa"), "5000");
+            assert_ne!(
+                text(&result[0], "certificate_digest"),
+                text(&paths[0], "certificate_digest")
+            );
+        }
+        runs.push((certificate, events));
+    }
     // An intervening posting must not leak into a historical replay.
     f.post(
         "later-capital",
@@ -228,41 +247,44 @@ fn check_signed_liquidity(f: &Fixture, paths: &[Json]) {
             ("credit", "3000", "200.00", None),
         ],
     );
-    let replayed = ok(&f.book, &["replay", file]);
-    assert_eq!(data(&replayed), data(&events[0]));
     let checkpoint = ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
     let key = text(data(&checkpoint), "public_key");
-    let bundle = f.dir.join("liquidity.fab");
-    let receipt = f.dir.join("liquidity.receipt");
-    ok(
-        &f.book,
-        &[
-            "bundle",
-            "produce",
-            "--certificate",
-            file,
-            "--out",
-            bundle.to_str().unwrap(),
-            "--receipt-out",
-            receipt.to_str().unwrap(),
-        ],
-    );
-    let recipient = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
-        .arg("report")
-        .arg(&bundle)
-        .args(["--key", key, "--receipt"])
-        .arg(&receipt)
-        .arg("--json")
-        .output()
-        .unwrap();
-    let stdout = std::str::from_utf8(&recipient.stdout).unwrap();
-    assert_eq!(recipient.status.code(), Some(0), "{stdout}");
-    let result = json::parse(stdout).unwrap();
-    let independent = rows(&result, "checks")
-        .iter()
-        .find_map(|check| check.get("detail")?.get("liquidity_envelopes")?.as_arr())
-        .expect("the independent report verifier publishes the reconstructed paths");
-    assert_eq!(independent, paths);
+    for (certificate, events) in runs {
+        let file = certificate.to_str().unwrap();
+        let replayed = ok(&f.book, &["replay", file]);
+        assert_eq!(data(&replayed), data(&events[0]));
+        let bundle = certificate.with_extension("fab");
+        let receipt = certificate.with_extension("receipt");
+        ok(
+            &f.book,
+            &[
+                "bundle",
+                "produce",
+                "--certificate",
+                file,
+                "--out",
+                bundle.to_str().unwrap(),
+                "--receipt-out",
+                receipt.to_str().unwrap(),
+            ],
+        );
+        let recipient = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+            .arg("report")
+            .arg(&bundle)
+            .args(["--key", key, "--receipt"])
+            .arg(&receipt)
+            .arg("--json")
+            .output()
+            .unwrap();
+        let stdout = std::str::from_utf8(&recipient.stdout).unwrap();
+        assert_eq!(recipient.status.code(), Some(0), "{stdout}");
+        let result = json::parse(stdout).unwrap();
+        let independent = rows(&result, "checks")
+            .iter()
+            .find_map(|check| check.get("detail")?.get("liquidity_envelopes")?.as_arr())
+            .expect("the independent report verifier publishes the reconstructed paths");
+        assert_eq!(independent, rows(data(&events[0]), "liquidity_envelopes"));
+    }
 }
 
 /// `(second word of the narrative, statistic value)` of each finding, sorted:
@@ -860,6 +882,26 @@ fn obligation_maturity_declared_at_posting_decides_cash_flow_solvency() {
         text(path, "certificate_digest"),
         text(clear, "certificate_digest")
     );
+    for (version, param) in [
+        ("solvency.cash_flow_test@6", "same_day_order=1"),
+        ("solvency.cash_flow_test@7", "same_day_order=3"),
+    ] {
+        let (code, refusal) = run(
+            &scheduled.book,
+            &[
+                "procedure",
+                "run",
+                version,
+                "--effective-through",
+                "2026-04-30",
+                "--param",
+                param,
+            ],
+        );
+        assert_eq!(code, 2, "{refusal:?}");
+        assert_eq!(text(&refusal, "event"), "error");
+        assert!(refusal.render().contains("same_day_order"));
+    }
     check_signed_liquidity(&scheduled, paths);
     let (value, narrative) = shortfall(&dec31);
     assert_eq!(value, 5_000, "{narrative}");

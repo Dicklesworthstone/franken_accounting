@@ -837,7 +837,7 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     ));
                 }
             }
-            let mut params = fa_lantern::Params::defaults(id).map_err(lantern_usage)?;
+            let mut params = fa_lantern::Params::for_version(id, version).map_err(lantern_usage)?;
             for assignment in args.flag_all("--param") {
                 let Some((name, value)) = assignment.split_once('=') else {
                     return Err(usage(

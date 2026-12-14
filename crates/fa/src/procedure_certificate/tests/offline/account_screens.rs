@@ -356,10 +356,13 @@ fn cash_flow_solvency_portably_replays_overdrafts_liability_cells_and_effective_
     for (certified, produced) in artifacts {
         let verified = verify(&produced, &certified.certificate, key);
         let procedure = verified.procedure.unwrap();
-        assert_eq!(procedure.version, 6);
+        assert_eq!(procedure.version, 7);
         assert_eq!(
             procedure.parameters,
-            VerifiedProcedureParameters::CashFlowSolvency { horizon_days: 30 }
+            VerifiedProcedureParameters::CashFlowSolvency {
+                horizon_days: 30,
+                same_day_order: Some(fa_verify::solvency::SameDayOrder::ConservativeOutflowsFirst)
+            }
         );
         assert_eq!(decode_run(&verified.output).unwrap(), certified.report);
         for finding in procedure.findings {

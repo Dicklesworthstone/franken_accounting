@@ -197,6 +197,7 @@ pub(super) fn replay_if_scheduled(
     live: &[&Entry],
     effective_through: Option<i32>,
     horizon_days: u32,
+    ordering: SameDayOrder,
     registry: &Registry,
 ) -> Result<Option<(Replay, VerifiedLiquidityEnvelopes)>, ReportError> {
     let Some(trace) = registry.trace.as_ref() else {
@@ -487,7 +488,7 @@ pub(super) fn replay_if_scheduled(
         let envelope = crate::solvency::replay(
             as_of,
             horizon_end,
-            SameDayOrder::ConservativeOutflowsFirst,
+            ordering,
             liquid_cash,
             &outflows,
             &[],

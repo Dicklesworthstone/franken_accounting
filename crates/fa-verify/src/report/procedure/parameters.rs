@@ -31,6 +31,8 @@ pub enum VerifiedProcedureParameters {
     /// Per-entity cash against live inline maturities or the unscheduled book basis.
     CashFlowSolvency {
         horizon_days: u32,
+        /// Only v6 has no order parameter. Its contractual flows are outflows first.
+        same_day_order: Option<crate::solvency::SameDayOrder>,
     },
     /// Posted principal, with cash attribution and explicit v5 transfer law.
     PonziNetInvestment {
@@ -286,7 +288,22 @@ impl VerifiedProcedureParameters {
             Self::BalanceSheetSolvency {
                 fair_value_haircut_bps,
             } => vec![("fair_value_haircut_bps", fair_value_haircut_bps)],
-            Self::CashFlowSolvency { horizon_days } => vec![("horizon_days", horizon_days)],
+            Self::CashFlowSolvency {
+                horizon_days,
+                same_day_order,
+            } => {
+                let mut fields = vec![("horizon_days", horizon_days)];
+                if let Some(order) = same_day_order {
+                    fields.push((
+                        "same_day_order",
+                        match order {
+                            crate::solvency::SameDayOrder::ConservativeOutflowsFirst => 1,
+                            crate::solvency::SameDayOrder::EndOfDayNet => 2,
+                        },
+                    ));
+                }
+                fields
+            }
             Self::UnusualAccounts {
                 max_pair_count,
                 min_population,
@@ -499,7 +516,14 @@ impl VerifiedProcedureParameters {
             Self::SuspenseAging { .. } => &account_screens::SUSPENSE_DEFAULTS,
             Self::InventoryAging { .. } => &[("stale_days", 90)],
             Self::BalanceSheetSolvency { .. } => &[("fair_value_haircut_bps", 0)],
-            Self::CashFlowSolvency { .. } => &[("horizon_days", 30)],
+            Self::CashFlowSolvency {
+                same_day_order: None,
+                ..
+            } => &[("horizon_days", 30)],
+            Self::CashFlowSolvency {
+                same_day_order: Some(_),
+                ..
+            } => &[("horizon_days", 30), ("same_day_order", 1)],
             Self::UnusualAccounts { .. } => &unusual_accounts::DEFAULTS,
             Self::UnusualPreparers { .. } => &jet::PREPARER_DEFAULTS,
             Self::ManualVsRule { .. } => &jet::MANUAL_DEFAULTS,
@@ -535,7 +559,22 @@ impl VerifiedProcedureParameters {
                     | Self::IntercompanyCoverage
             ) && version == 3
             || matches!(self, Self::PonziNetInvestment { .. }) && version == 5
-            || matches!(self, Self::CashFlowSolvency { .. }) && version == 6
+            || matches!(
+                (self, version),
+                (
+                    Self::CashFlowSolvency {
+                        same_day_order: None,
+                        ..
+                    },
+                    6
+                ) | (
+                    Self::CashFlowSolvency {
+                        same_day_order: Some(_),
+                        ..
+                    },
+                    7
+                )
+            )
             || version == 2
                 && (self.is_trace()
                     || matches!(

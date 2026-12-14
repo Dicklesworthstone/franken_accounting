@@ -1612,7 +1612,7 @@ meaning = "Haircut in basis points applied after contra-account netting to each 
 
 [[procedure]]
 id = "solvency.cash_flow_test"
-version = 6
+version = 7
 claim = "statistical"
 evidence = "FA-EVID-L53"
 tie_break = "account_vid"
@@ -1626,6 +1626,12 @@ procedure = "solvency.cash_flow_test"
 name = "horizon_days"
 default = 30
 meaning = "Forward liquidity horizon in civil days for maturing payables and obligations (must be >= 1)."
+
+[[parameter]]
+procedure = "solvency.cash_flow_test"
+name = "same_day_order"
+default = 1
+meaning = "Version 7 reports the peak funding gap across the horizon. Use 1 for outflows before same-day receipts or 2 for end-of-day netting. Only declared receipts count. Inline maturity terms supply no expected receipts."
 
 [[procedure]]
 id = "lookback.preferences"

@@ -1885,11 +1885,7 @@ impl SolvencyCashFlowTest {
     pub const ID: &'static str = "solvency.cash_flow_test";
 
     pub fn new() -> Result<Self, LanternError> {
-        Ok(Self {
-            params: Params::defaults(Self::ID)?,
-            schedule: None,
-            version: 6,
-        })
+        Ok(Self::with(Params::defaults(Self::ID)?))
     }
 
     #[must_use]
@@ -1897,7 +1893,7 @@ impl SolvencyCashFlowTest {
         Self {
             params,
             schedule: None,
-            version: 6,
+            version: 7,
         }
     }
 
@@ -1907,20 +1903,44 @@ impl SolvencyCashFlowTest {
         schedule: crate::solvency::AuthenticatedObligationSchedule,
     ) -> Self {
         Self {
-            params,
             schedule: Some(schedule),
-            version: 6,
+            ..Self::with(params)
         }
     }
-    /// Retain the documented whole-book unscheduled interpretation of v5.
-    /// Scheduled maturity evaluation is unchanged between these versions.
-    #[must_use]
-    pub(crate) fn with_legacy_scope(params: Params) -> Self {
-        Self {
+
+    pub(crate) fn same_day_order(
+        value: i128,
+    ) -> Result<crate::solvency::SameDayOrder, LanternError> {
+        use crate::solvency::SameDayOrder::{ConservativeOutflowsFirst, EndOfDayNet};
+        [ConservativeOutflowsFirst, EndOfDayNet]
+            .into_iter()
+            .find(|order| i128::from(order.tag()) == value)
+            .ok_or_else(|| LanternError::Parameter {
+                procedure: Self::ID.into(),
+                name: "same_day_order".into(),
+                message: "use 1 for outflows first or 2 for end-of-day netting".into(),
+            })
+    }
+
+    /// A request created with current defaults can subsequently select a
+    /// retained version. Never sign a v7-only order override as v5 or v6.
+    pub(crate) fn retained(mut params: Params, version: u16) -> Result<Self, LanternError> {
+        if params
+            .values
+            .remove("same_day_order")
+            .is_some_and(|v| v != 1)
+        {
+            return Err(LanternError::Parameter {
+                procedure: Self::ID.into(),
+                name: "same_day_order".into(),
+                message: "select cash-flow version 7 to change the same-day order".into(),
+            });
+        }
+        Ok(Self {
             params,
             schedule: None,
-            version: 5,
-        }
+            version,
+        })
     }
 
     fn findings_with_version(&self, mut findings: Vec<Finding>) -> Vec<Finding> {
@@ -1957,6 +1977,11 @@ impl Procedure for SolvencyCashFlowTest {
         work: &mut Meter<'_>,
     ) -> Result<(Vec<Finding>, crate::ProcedureDetail), LanternError> {
         let horizon_days = self.params.get_u32("horizon_days")?;
+        let ordering = if self.version < 7 {
+            None
+        } else {
+            Some(Self::same_day_order(self.params.get("same_day_order")?)?)
+        };
         let position = crate::solvency::CashFlowPosition::select(snapshot, self.version)?;
         crate::solvency::checked_horizon_end(Self::ID, position.as_of, horizon_days)?;
 
@@ -1970,7 +1995,10 @@ impl Procedure for SolvencyCashFlowTest {
                 Self::ID,
                 snapshot,
                 book,
-                horizon_days,
+                crate::solvency::CashFlowHorizon {
+                    days: horizon_days,
+                    ordering,
+                },
                 schedule,
                 work,
                 position,
