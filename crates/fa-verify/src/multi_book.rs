@@ -1506,7 +1506,8 @@ mod tests {
         }
         quiet.bytes(&group_fixture(entity));
         let mut expected = MultiBookCocycleExpectation::default();
-        let check = |e| verify_translated_multi_book_cocycle(&quiet.buf, e);
+        let check =
+            |e: &MultiBookCocycleExpectation| verify_translated_multi_book_cocycle(&quiet.buf, e);
         assert!(!check(&expected).unwrap().members[0].translation_certificate_checked);
         expected
             .allowed_rate_commits
