@@ -12,6 +12,10 @@
 
 #[path = "genesis/harness.rs"]
 mod harness;
+use fa_journal::refusal::code;
+use fa_model::symbols::label;
+use fgdb::WriteBatch;
+use fgdb_types::CommitSeq;
 use harness::*;
 
 #[path = "genesis/dimension_constraints.rs"]
@@ -4343,7 +4347,7 @@ fn durable_refusal_records_once_replays_identically_after_period_open_and_confli
         LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, 11_900)),
     ];
     let unbalanced = h.proposal(unbalanced_legs, b"dur-unbal-1", EntryClass::ORIGINAL);
-    let req = h.request(unbalanced.clone(), &["post"]);
+    let req = h.request(unbalanced, &["post"]);
     let ovid =
         fa_model::intent_outcome_vid(h.book.book_id, &PRINCIPAL.0.to_le_bytes(), b"dur-unbal-1");
     let before = h.db.frontier().unwrap();
@@ -4417,13 +4421,14 @@ fn durable_refusal_records_once_replays_identically_after_period_open_and_confli
 
     // Differing request on the same key conflicts (FA-REF-032) without disclosing the refusal.
     let fixed = h.proposal(h.rent_legs(12_000), b"dur-unbal-1", EntryClass::ORIGINAL);
+    let corrected = h.request(fixed, &["post"]);
     let conflict = h
         .runtime
         .block_on(post_recording_refusal(
             &mut h.db,
             &ctx,
             &h.book,
-            h.request(fixed.clone(), &["post"]),
+            corrected.clone(),
         ))
         .unwrap()
         .unwrap_err();
@@ -4432,7 +4437,7 @@ fn durable_refusal_records_once_replays_identically_after_period_open_and_confli
         (code::IDEMPOTENCY_CONFLICT, exit::CONFLICT)
     );
     assert_eq!(h.db.frontier().unwrap(), head_after_first);
-    let plain_conflict = h.post(h.request(fixed, &["post"])).unwrap_err();
+    let plain_conflict = h.post(corrected).unwrap_err();
     assert_eq!(
         (plain_conflict.code, plain_conflict.exit),
         (code::IDEMPOTENCY_CONFLICT, exit::CONFLICT)
@@ -4492,14 +4497,10 @@ fn durable_refusal_records_once_replays_identically_after_period_open_and_confli
     // A fresh key posts normally into the newly opened period.
     let mut fresh_april = april_prop;
     fresh_april.idempotency_key = b"dur-future-2".to_vec();
+    let fresh_req = h.request(fresh_april, &["post"]);
     let committed = h
         .runtime
-        .block_on(post_recording_refusal(
-            &mut h.db,
-            &ctx,
-            &h.book,
-            h.request(fresh_april, &["post"]),
-        ))
+        .block_on(post_recording_refusal(&mut h.db, &ctx, &h.book, fresh_req))
         .unwrap()
         .unwrap();
     assert!(matches!(
@@ -4534,7 +4535,13 @@ fn non_durable_and_unauthorized_refusals_never_record_or_disclose_outcomes() {
     assert!(h.db.vertex(ovid).unwrap().is_none());
 
     let mut agent_req = h.request(prop.clone(), &["post"]);
-    agent_req.capability = fa_policy::Capability::embedded_agent(PRINCIPAL, &["post"]).unwrap();
+    agent_req.capability = Capability::new(
+        PRINCIPAL,
+        fa_policy::Profile::Agent,
+        &[fa_policy::Op::Post],
+        REVIEWER,
+    )
+    .unwrap();
     let r = h
         .runtime
         .block_on(post_recording_refusal(&mut h.db, &ctx, &h.book, agent_req))
@@ -4545,7 +4552,7 @@ fn non_durable_and_unauthorized_refusals_never_record_or_disclose_outcomes() {
     assert!(h.db.vertex(ovid).unwrap().is_none());
 
     let mut expired_req = h.request(prop.clone(), &["post"]);
-    expired_req.capability = expired_req.capability.expires_at_seq(CommitSeq(0));
+    expired_req.capability = expired_req.capability.expiring_at(CommitSeq(0));
     let r = h
         .runtime
         .block_on(post_recording_refusal(
@@ -4562,27 +4569,19 @@ fn non_durable_and_unauthorized_refusals_never_record_or_disclose_outcomes() {
 
     // 2. Now record a legitimate durable refusal, then confirm an unauthorized
     //    caller retrying the same key is refused BEFORE observing the recorded refusal.
+    let authorized = h.request(prop.clone(), &["post"]);
     let recorded = h
         .runtime
-        .block_on(post_recording_refusal(
-            &mut h.db,
-            &ctx,
-            &h.book,
-            h.request(prop.clone(), &["post"]),
-        ))
+        .block_on(post_recording_refusal(&mut h.db, &ctx, &h.book, authorized))
         .unwrap()
         .unwrap();
     assert!(matches!(recorded, PostOutcome::Refused { .. }));
     let head = h.db.frontier().unwrap();
 
+    let read_only = h.request(prop, &["read"]);
     let unauth_retry = h
         .runtime
-        .block_on(post_recording_refusal(
-            &mut h.db,
-            &ctx,
-            &h.book,
-            h.request(prop, &["read"]),
-        ))
+        .block_on(post_recording_refusal(&mut h.db, &ctx, &h.book, read_only))
         .unwrap()
         .unwrap_err();
     assert_eq!(
@@ -4608,13 +4607,14 @@ fn competing_refusal_never_overwrites_committed_outcome_and_tampered_refusal_is_
         LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, 7_900)),
     ];
     let competing = h.proposal(unbalanced_legs, b"winner-key-1", EntryClass::ORIGINAL);
+    let competing_req = h.request(competing, &["post"]);
     let conflict = h
         .runtime
         .block_on(post_recording_refusal(
             &mut h.db,
             &ctx,
             &h.book,
-            h.request(competing, &["post"]),
+            competing_req,
         ))
         .unwrap()
         .unwrap_err();
@@ -4626,7 +4626,6 @@ fn competing_refusal_never_overwrites_committed_outcome_and_tampered_refusal_is_
     assert!(read_entry(&h.db, winner_ref.vid).unwrap().is_some());
 
     // Planted negative: a forged non-durable RefusalClaim vertex is caught by verify_projections.
-    let mut forged_bytes = Vec::new();
     let mut w = fa_model::Writer::new();
     w.fixed(b"FA-REFUSAL-OUTCOME\0")
         .u16(1)
@@ -4639,7 +4638,7 @@ fn competing_refusal_never_overwrites_committed_outcome_and_tampered_refusal_is_
         .str("forged unauthorized refusal")
         .str("plan §14.2")
         .str("never admissible");
-    forged_bytes.extend_from_slice(&w.finish().unwrap());
+    let forged_bytes = w.finish().unwrap();
     let forged_vid = fa_model::intent_outcome_vid(
         h.book.book_id,
         &PRINCIPAL.0.to_le_bytes(),
