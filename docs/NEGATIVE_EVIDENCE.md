@@ -4,6 +4,36 @@ This record is required by the engineering doctrine. It names observed
 counterexamples and the code that prevents their recurrence; it is not a
 release certificate.
 
+## 2026-12-14 — direct retries consulted the key before asset authority
+
+In `f926c2da` a direct writer with Post could reach the refusal lookup
+before the asset charge path required Read. A collision could reveal a
+previous refusal through a different error. The direct witness now follows
+class-specific admission and still precedes the balance law. The Genesis
+test compares the denial code, exit, message and unchanged book head for
+the same charge before and after a refusal occupies the key.
+
+## 2026-12-14 — resealing the same refused intent produced a conflict
+
+On `14804e49`, repeating the same CLI request for a durable refusal
+returned exit 6 instead of the original exit 3. Preparing the intent again
+randomized the encrypted description. The stored digest could establish
+an exact match only.
+
+Minor 1 retains the sealed proposal and ordered approvals. After an exact
+digest miss, an authorized retry must match the approvals and the private
+contents in memory. No plaintext fingerprint is stored. Minor 0 remains
+exact-only. The reopened-book test checks the original outcome and commit,
+changed amounts and the effect of opening a previously refused period.
+
+## 2026-12-14 — FX plan export checked paths before disclosure authority
+
+On `d9baf92a`, an issued reader requesting `--include-plan --output`
+received path usage exit 2 before the required safety exit 7. Explicit
+plan disclosure now requires Produce before manifest or destination
+inspection. The CLI tests cover a cold book, missing manifest and
+undisclosed path, alongside the existing usage check for ordinary exports.
+
 ## 2026-11-30 — a refused allocation restore retained its driver
 
 The prior CLI returned exit 6 for a mismatched saved allocation digest.

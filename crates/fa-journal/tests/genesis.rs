@@ -4730,6 +4730,29 @@ fn non_durable_and_unauthorized_refusals_never_record_or_disclose_outcomes() {
     assert_eq!(h.db.frontier().unwrap(), before);
     assert!(h.db.vertex(ovid).unwrap().is_none());
 
+    // A charge needs Read as well as Post. Its denial must be independent
+    // of a different request already occupying the same key.
+    let mut charge = h.proposal(h.rent_legs(100), b"unauth-dur-1", EntryClass::ADJUSTING);
+    charge
+        .set_asset_charge_basis(&fa_model::AssetChargeBasis {
+            schedule: EntryRef {
+                vid: VId(41),
+                entry_digest: [6; 32],
+            },
+            through_period: fa_model::PeriodRef {
+                calendar: h.book.calendar.id.clone(),
+                code: h.march.clone(),
+            },
+            known_at: before,
+        })
+        .unwrap();
+    let missing_read = h.post(h.request(charge.clone(), &["post"])).unwrap_err();
+    assert_eq!(
+        (missing_read.code, missing_read.exit),
+        ("FA-REF-011", exit::SAFETY)
+    );
+    assert_eq!(h.db.frontier().unwrap(), before);
+
     // 2. Now record a legitimate durable refusal, then confirm an unauthorized
     //    caller retrying the same key is refused BEFORE observing the recorded refusal.
     let authorized = h.request(prop.clone(), &["post"]);
@@ -4741,6 +4764,10 @@ fn non_durable_and_unauthorized_refusals_never_record_or_disclose_outcomes() {
     assert!(matches!(recorded, PostOutcome::Refused { .. }));
     let head = h.db.frontier().unwrap();
 
+    let occupied = h.post(h.request(charge, &["post"])).unwrap_err();
+    assert_eq!(occupied.code, missing_read.code);
+    assert_eq!(occupied.exit, missing_read.exit);
+    assert_eq!(occupied.message, missing_read.message);
     let read_only = h.request(prop, &["read"]);
     let unauth_retry = h
         .runtime

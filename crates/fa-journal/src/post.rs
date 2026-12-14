@@ -754,28 +754,6 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         Ok(scope) => scope,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    // An unscoped direct writer has already passed coordinate, authority
-    // and revocation checks. A saved refusal must win even over a new
-    // imbalance on the same key. Carry this transaction into the post.
-    // Scope-limited and compound paths first admit their target footprint.
-    let direct_txn = if matches!(admission, Admission::Commit)
-        && !req.capability.is_scoped()
-        && replacement_basis.is_none()
-        && carried.is_none()
-    {
-        let txn = db.begin(&ctx.txn())?;
-        if let Err(r) = policy::capability_authority_witness(&txn, db, book, &req.capability)? {
-            txn.abort();
-            return Ok(Err(r));
-        }
-        if let Err(r) = crate::outcome::witness_refusal(&txn, db, book, &req)? {
-            txn.abort();
-            return Ok(Err(r));
-        }
-        Some(txn)
-    } else {
-        None
-    };
     // 1b. The supported subset.
     // A Replacement with a Replaces supersession is only admissible when paired
     // with its Reversal in one atomic batch (`post_replacement_pair`, FA-INV-08.replacement-paired).
@@ -1307,6 +1285,30 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
             }
             _ => return Ok(Err(replacement_shape())),
         }
+    } else {
+        None
+    };
+
+    // Admit class-specific authority (including Read for source-bound
+    // charges) before observing the key. For a direct whole-book writer a
+    // saved refusal must win even over a new imbalance on the same key.
+    // Carry the witness into the post. Scoped and compound paths still
+    // need to admit their targets in step 3 before consulting the key.
+    let direct_txn = if matches!(admission, Admission::Commit)
+        && !req.capability.is_scoped()
+        && replacement_basis.is_none()
+        && carried.is_none()
+    {
+        let txn = db.begin(&ctx.txn())?;
+        if let Err(r) = policy::capability_authority_witness(&txn, db, book, &req.capability)? {
+            txn.abort();
+            return Ok(Err(r));
+        }
+        if let Err(r) = crate::outcome::witness_refusal(&txn, db, book, &req)? {
+            txn.abort();
+            return Ok(Err(r));
+        }
+        Some(txn)
     } else {
         None
     };
