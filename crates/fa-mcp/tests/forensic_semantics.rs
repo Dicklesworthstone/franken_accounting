@@ -384,7 +384,7 @@ fn solvency_inputs_and_refusals_match_cli() {
         &json!({
             "procedure": "solvency.cash_flow_test",
             "effective_through": "2026-04-30",
-            "param": ["horizon_days=31"]
+            "param": ["horizon_days=31", "same_day_order=2"]
         }),
     );
     let rec_json = json::parse(&rec_str).unwrap();
@@ -394,6 +394,17 @@ fn solvency_inputs_and_refusals_match_cli() {
         .unwrap()
         .to_string();
     let cert_ref = format!("C:{cert}");
+    let retained = cli_ok_data(&book, &["replay", &cert_ref]);
+    let retained = json::parse(&retained).unwrap();
+    let paths = retained
+        .get("liquidity_envelopes")
+        .and_then(Json::as_arr)
+        .unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(
+        paths[0].get("ordering").and_then(Json::as_str),
+        Some("end_of_day_net")
+    );
 
     let mcp_list = mcp_ok(
         &adapter,

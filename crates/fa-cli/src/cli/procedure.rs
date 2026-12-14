@@ -89,6 +89,40 @@ pub(crate) fn procedure_selector(selector: &str) -> Result<(&str, Option<u16>), 
     Ok((id, Some(version)))
 }
 
+/// Running and retaining a finding must bind the same question. Reject
+/// duplicate names before an assignment can shadow a different value.
+pub(crate) fn procedure_parameters(
+    args: &Args,
+    id: &str,
+    version: Option<u16>,
+) -> Result<fa_lantern::Params, Fail> {
+    let mut params = fa_lantern::Params::for_version(id, version).map_err(lantern_usage)?;
+    let mut names = std::collections::BTreeSet::new();
+    for assignment in args.flag_all("--param") {
+        let Some((name, value)) = assignment.split_once('=') else {
+            return Err(usage(
+                format!("--param `{assignment}` is not name=value"),
+                "--param round_power=2",
+            ));
+        };
+        let name = name.trim();
+        if !names.insert(name) {
+            return Err(usage(
+                format!("duplicate procedure parameter `{name}`"),
+                "supply each --param name once",
+            ));
+        }
+        let value = value.trim().parse::<i128>().map_err(|_| {
+            usage(
+                format!("--param {name}: `{value}` is not an integer"),
+                "--param name=<integer, in the parameter's registered unit>",
+            )
+        })?;
+        params = params.set(name, value).map_err(lantern_usage)?;
+    }
+    Ok(params)
+}
+
 /// Refuse a date that the selected current or retained algorithm ignores.
 pub(crate) fn refuse_untaken_date(
     selector: &str,
@@ -837,22 +871,7 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     ));
                 }
             }
-            let mut params = fa_lantern::Params::for_version(id, version).map_err(lantern_usage)?;
-            for assignment in args.flag_all("--param") {
-                let Some((name, value)) = assignment.split_once('=') else {
-                    return Err(usage(
-                        format!("--param `{assignment}` is not name=value"),
-                        "--param round_power=2",
-                    ));
-                };
-                let value: i128 = value.trim().parse().map_err(|_| {
-                    usage(
-                        format!("--param {name}: `{value}` is not an integer"),
-                        "--param name=<integer, in the parameter's registered unit>",
-                    )
-                })?;
-                params = params.set(name.trim(), value).map_err(lantern_usage)?;
-            }
+            let params = procedure_parameters(args, id, version)?;
             let effective_through = match args.flag("--effective-through") {
                 None => None,
                 Some(d) => Some(DateDay::parse(d).map_err(|e| {

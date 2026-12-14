@@ -6,7 +6,6 @@
 //! rewrite the original observation. Exported canonical packages replay against
 //! the book.
 
-use std::collections::BTreeSet;
 use std::io::Read;
 
 use fa::findings::lookup::{FindingRunCursor, FindingRunPageRequest, MAX_FINDING_RUN_PAGE};
@@ -483,38 +482,9 @@ fn record(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let selected = request_id
         .map(|id| crate::cli::procedure_selector(id))
         .transpose()?;
-    let mut parameters = selected
-        .map(|(id, _)| {
-            fa_lantern::Params::defaults(id)
-                .map_err(|e| usage(e.to_string(), "fa procedure list --json"))
-        })
+    let parameters = selected
+        .map(|(id, version)| crate::cli::procedure_parameters(args, id, version))
         .transpose()?;
-    let mut names = BTreeSet::new();
-    for item in args.flag_all("--param") {
-        let (name, value) = item
-            .split_once('=')
-            .ok_or_else(|| usage("--param needs name=integer", "--param round_power=2"))?;
-        let name = name.trim();
-        if !names.insert(name) {
-            return Err(usage(
-                format!("duplicate procedure parameter `{name}`"),
-                "supply each --param name once",
-            ));
-        }
-        let value = value.trim().parse::<i128>().map_err(|_| {
-            usage(
-                format!("--param {name} needs an exact integer"),
-                "--param round_power=2",
-            )
-        })?;
-        parameters = Some(
-            parameters
-                .take()
-                .ok_or_else(|| usage("--param requires a procedure id", EXAMPLE))?
-                .set(name, value)
-                .map_err(|e| usage(e.to_string(), "fa procedure list --json"))?,
-        );
-    }
     let source_entry = args
         .flag("--source")
         .map(|text| handle(text, "E:", "--source"))

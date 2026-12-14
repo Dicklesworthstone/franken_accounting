@@ -235,6 +235,14 @@ fn check_signed_liquidity(f: &Fixture, paths: &[Json]) {
                 text(&result[0], "certificate_digest"),
                 text(&paths[0], "certificate_digest")
             );
+            let query = ok(
+                &f.book,
+                &[
+                    "query",
+                    "CALL fa.solvency('cash_flow_test@7', {horizon_days: 30, same_day_order: 2}) EFFECTIVE AT '2026-04-30'",
+                ],
+            );
+            assert_eq!(rows(data(&query), "liquidity_envelopes"), result);
         }
         runs.push((certificate, events));
     }
@@ -882,25 +890,27 @@ fn obligation_maturity_declared_at_posting_decides_cash_flow_solvency() {
         text(path, "certificate_digest"),
         text(clear, "certificate_digest")
     );
-    for (version, param) in [
-        ("solvency.cash_flow_test@6", "same_day_order=1"),
-        ("solvency.cash_flow_test@7", "same_day_order=3"),
-    ] {
-        let (code, refusal) = run(
-            &scheduled.book,
-            &[
-                "procedure",
-                "run",
-                version,
-                "--effective-through",
-                "2026-04-30",
-                "--param",
-                param,
-            ],
-        );
-        assert_eq!(code, 2, "{refusal:?}");
-        assert_eq!(text(&refusal, "event"), "error");
-        assert!(refusal.render().contains("same_day_order"));
+    for [verb, action] in [["procedure", "run"], ["finding", "record"]] {
+        for (version, params) in [
+            ("solvency.cash_flow_test@6", &["same_day_order=1"][..]),
+            ("solvency.cash_flow_test@7", &["same_day_order=3"][..]),
+            (
+                "solvency.cash_flow_test@7",
+                &["same_day_order=1", "same_day_order =2"][..],
+            ),
+        ] {
+            let mut args = vec![verb, action, version, "--effective-through", "2026-04-30"];
+            for param in params {
+                args.extend(["--param", *param]);
+            }
+            let (code, refusal) = run(&scheduled.book, &args);
+            assert_eq!(code, 2, "{refusal:?}");
+            assert_eq!(text(&refusal, "event"), "error");
+            assert!(refusal.render().contains("same_day_order"));
+            if params.len() > 1 {
+                assert!(refusal.render().contains("duplicate procedure parameter"));
+            }
+        }
     }
     check_signed_liquidity(&scheduled, paths);
     let (value, narrative) = shortfall(&dec31);
