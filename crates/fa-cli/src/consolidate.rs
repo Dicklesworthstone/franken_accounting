@@ -34,7 +34,7 @@ fn multi_book_request(args: &Args) -> bool {
 }
 
 pub(crate) fn admit_member_access(ctx: &Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    if multi_book_request(args) {
+    if args.switch("--include-plan") || multi_book_request(args) {
         multi_book::admit_request(ctx, args)?;
     }
     Ok(())

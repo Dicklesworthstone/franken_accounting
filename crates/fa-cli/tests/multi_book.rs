@@ -1679,6 +1679,29 @@ fn native_multi_book_cli_denies_bound_and_daemon_host_paths_before_input() {
     assert!(!missing.exists());
     assert!(!missing.parent().unwrap().join("forbidden.bin").exists());
 
+    // Asking for the plan itself crosses the disclosure boundary, whether
+    // or not a manifest and an admissible host path were also supplied.
+    let mut with_plan = export.clone();
+    with_plan.push("--include-plan".to_owned());
+    let no_manifest = ["consolidate", "--include-plan", "--json"].map(str::to_owned);
+    for request in [&with_plan[..], &no_manifest] {
+        let (exit, output) = run_with_authority(
+            request,
+            Books::Dir,
+            Files {
+                cwd: missing.parent().map(Path::to_owned),
+                stdin: Stdin::Missing,
+            },
+            &authority,
+            true,
+        );
+        assert_eq!(exit, 7, "{output:?}");
+        assert_eq!(text(&data(&output.stdout), "refusal_id"), "FA-REF-011");
+        assert!(!output.stdout.contains("forbidden.bin"));
+        assert!(!missing.exists());
+        assert!(!missing.parent().unwrap().join("forbidden.bin").exists());
+    }
+
     // An admissible output location still grants no member-book authority.
     let rooted = authority
         .clone()
@@ -1707,6 +1730,7 @@ fn native_multi_book_cli_denies_bound_and_daemon_host_paths_before_input() {
         assert!(!missing.exists());
     };
     check_rooted(&export);
+    check_rooted(&with_plan);
     let mut manifest = argv.clone();
     *manifest.iter_mut().find(|v| *v == "-").unwrap() = "missing.json".to_owned();
     check_rooted(&manifest);

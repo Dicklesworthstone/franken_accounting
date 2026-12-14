@@ -1977,11 +1977,13 @@ fn dispatch_with(
     if !admitted {
         admit_bound_command(ctx, verb, args)?;
     }
-    // A files root grants no authority over member books. Refuse before
-    // opening a cold group or resolving any paths. Without a root, retain
-    // the argument-only path errors below.
+    // A files root grants no authority over member books. An explicit
+    // request for the underlying FX plan also needs host authority,
+    // regardless of its destination. Deny it before opening a cold group
+    // or checking paths. Plain unrooted paths keep their usage errors.
     if verb.name == "consolidate"
-        && (ctx.authority().is_some_and(|a| a.files().is_some())
+        && (args.switch("--include-plan")
+            || ctx.authority().is_some_and(|a| a.files().is_some())
             || ctx
                 .daemon_files
                 .as_ref()

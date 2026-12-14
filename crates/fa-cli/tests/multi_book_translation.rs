@@ -743,6 +743,8 @@ fn issued_reader_replays_translated_history_only_for_authorized_member_ids() {
         &["--include-plan", "--output", "unauthorized.bin"],
     );
     assert_eq!(code, 7, "{out:?}");
+    assert_eq!(text(&data(&out.stdout), "refusal_id"), "FA-REF-011");
+    assert!(!out.stdout.contains("unauthorized.bin"));
     assert!(!f.dir.join("unauthorized.bin").exists());
     assert_eq!(
         heads(),
