@@ -4632,6 +4632,66 @@ fn session_lineage_exclusion_refuses_shared_lineage() {
         .expect("issued restate token is admitted");
 }
 
+#[test]
+fn principal_registration_retries_bind_the_full_semantic_request() {
+    let mut h = harness();
+    let seal = |text: &str, key: &SealKey, salt| {
+        Erasable::seal(&text.to_owned(), None, key, [salt; 32], [salt; 24])
+    };
+    let original = PrincipalRegistrationRequest {
+        capability: human(PREPARER, &["issue_capability"]),
+        record: fa_policy::PrincipalRecord::new(
+            h.book.book_id,
+            fa_policy::PrincipalKind::Human,
+            "controller",
+            None,
+            None,
+            None,
+            0,
+        ),
+        effective_date: DateDay(20_520),
+        idempotency_key: b"principal-retry".to_vec(),
+        description: seal("appoint", &h.book.seal_key, 1),
+    };
+    let submit = |h: &mut Harness, request| {
+        let ctx = h.ctx();
+        h.runtime
+            .block_on(register_principal(&mut h.db, &ctx, &h.book, request))
+            .expect("principal registration")
+    };
+    let first = submit(&mut h, original.clone()).unwrap();
+    let before = h.db.frontier().unwrap();
+    let vertices = h.db.vertices().unwrap();
+    assert!(!first.already_recorded);
+    let mut resealed = original.clone();
+    resealed.description = seal("appoint", &h.book.seal_key, 2);
+    assert_ne!(resealed.description, original.description);
+    let retry = submit(&mut h, resealed).unwrap();
+    assert!(retry.already_recorded);
+    assert_eq!(retry.recorded_at, first.recorded_at);
+    assert_eq!(retry.control_entry, first.control_entry);
+    assert_eq!(retry.principal_vertex, first.principal_vertex);
+
+    let mut redated = original.clone();
+    redated.effective_date = DateDay(20_521);
+    let mut renamed = original.clone();
+    renamed.description = seal("replace", &h.book.seal_key, 3);
+    let mut unreadable = original.clone();
+    unreadable.description = seal("appoint", &SealKey([0xa7; 32]), 4);
+    for (changed, expected) in [
+        (redated, "FA-REF-032"),
+        (renamed, "FA-REF-032"),
+        (unreadable, "FA-REF-033"),
+    ] {
+        let refused = submit(&mut h, changed).unwrap_err();
+        assert_eq!((refused.code, refused.exit), (expected, exit::CONFLICT));
+        assert_eq!(h.db.frontier().unwrap(), before);
+        assert_eq!(h.db.vertices().unwrap(), vertices);
+    }
+    assert_eq!(submit(&mut h, original).unwrap(), retry);
+    assert_eq!(h.db.frontier().unwrap(), before);
+}
+
 /// fa-651f: Journaled `Principal` vertices (Human/Service/Agent with
 /// `model_family`) materialize `label::PRINCIPAL` vertices with append-only
 /// generations and drive live `model_family` SoD enforcement at commit time.
@@ -4734,7 +4794,7 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
     assert_eq!(retry.recorded_at, r0.recorded_at);
     assert_eq!(h.db.frontier().unwrap(), head);
 
-    // Conflicting retry on the same slot refuses with IDEMPOTENCY_CONFLICT (FA-REF-006).
+    // The refusal catalog assigns IDEMPOTENCY_CONFLICT to FA-REF-032.
     let conflict_rec = PrincipalRecord::new(
         h.book.book_id,
         PrincipalKind::Service,
@@ -4753,8 +4813,9 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
     .unwrap_err();
     assert_eq!(
         (conflict.code, conflict.exit),
-        ("FA-REF-006", exit::CONFLICT)
+        ("FA-REF-032", exit::CONFLICT)
     );
+    assert_eq!(h.db.frontier().unwrap(), head);
 
     // Register the remaining principals.
     let same_fam_rec = PrincipalRecord::new(

@@ -489,17 +489,37 @@ fn recorded<V: asupersync::fs::Vfs + Clone>(
     }
     let stored = crate::entry_storage::decode_at(db, row, db.frontier()?)?;
     let recorded_at = row.created_at;
-    let same = stored.proposal.control == requested.proposal.control
-        && stored.proposal.book_id == book.book_id
-        && stored.proposal.principal_ref == requested.proposal.principal_ref
-        && stored.proposal.idempotency_key == requested.proposal.idempotency_key
-        && stored.proposal.origin == requested.proposal.origin
-        && row.labels == vec![label::ENTRY]
-        && row.props == entry_mirrors(&stored)?
-        && crate::outcome::verify_principal_record_recorded(db, row, &stored)?;
-    if same {
-        Ok(Ok(recorded_at))
-    } else {
-        Ok(Err(conflict()))
+    if stored.proposal.book_id != book.book_id
+        || stored.proposal.principal_ref != requested.proposal.principal_ref
+        || stored.proposal.idempotency_key != requested.proposal.idempotency_key
+        || stored.proposal.control != requested.proposal.control
+        || stored.proposal.origin != requested.proposal.origin
+        || row.labels != vec![label::ENTRY]
+        || row.props != entry_mirrors(&stored)?
+        || !crate::outcome::verify_principal_record_recorded(db, row, &stored)?
+    {
+        return Ok(Err(conflict()));
+    }
+    // FA-INV-09 binds the entire request, including the date and description.
+    // The facade seals that description with fresh randomness on each call.
+    if stored.proposal_digest == requested.proposal_digest {
+        return Ok(Ok(recorded_at));
+    }
+    match (
+        stored.proposal.semantic_digest(&book.seal_key),
+        requested.proposal.semantic_digest(&book.seal_key),
+    ) {
+        (Ok(a), Ok(b)) if a == b => Ok(Ok(recorded_at)),
+        (Ok(_), Ok(_)) => Ok(Err(conflict())),
+        (Err(fa_model::EntryError::Sealed(_)), _) | (_, Err(fa_model::EntryError::Sealed(_))) => {
+            Ok(Err(Refusal::new(
+                code::EQUIVALENCE_UNVERIFIABLE,
+                exit::CONFLICT,
+                "a sealed field cannot be opened to compare the principal registration retry",
+                "plan §8.5 (no plaintext equivalence over destroyed secrets)",
+                "resubmit the original prepared request bytes",
+            )))
+        }
+        (Err(e), _) | (_, Err(e)) => Err(e.into()),
     }
 }
