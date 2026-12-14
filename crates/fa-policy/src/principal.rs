@@ -295,13 +295,13 @@ impl PrincipalRecord {
             .u128(self.principal.0)
             .u8(self.kind.tag())
             .str(&self.display_name)
-            .opt(&self.program, |w, s| {
+            .opt(self.program.as_ref(), |w, s| {
                 w.str(s);
             })
-            .opt(&self.model_family, |w, s| {
+            .opt(self.model_family.as_ref(), |w, s| {
                 w.str(s);
             })
-            .opt(&self.parent_session, |w, s| {
+            .opt(self.parent_session.as_ref(), |w, s| {
                 w.str(s);
             })
             .u32(self.generation);
@@ -336,6 +336,7 @@ impl PrincipalRecord {
                 .to_string())
         })?;
         let generation = r.u32("principal.generation")?;
+        let invalid_record = r.invalid("principal.invariants");
         r.finish()?;
         let record = Self {
             book_id,
@@ -347,9 +348,7 @@ impl PrincipalRecord {
             parent_session,
             generation,
         };
-        record
-            .validate()
-            .map_err(|_| r.invalid("principal.invariants"))?;
+        record.validate().map_err(|_| invalid_record)?;
         Ok(record)
     }
 
@@ -432,6 +431,10 @@ mod tests {
             missing_family.validate(),
             Err(PrincipalError::AgentRequiresModelFamily)
         );
+        let invalid = missing_family.canonical_bytes().unwrap();
+        let error = PrincipalRecord::decode(&invalid).unwrap_err();
+        assert_eq!(error.what, "principal.invariants");
+        assert_eq!(error.offset, invalid.len());
 
         let human_family = PrincipalRecord::new(
             BOOK,
@@ -445,6 +448,17 @@ mod tests {
         assert_eq!(
             human_family.validate(),
             Err(PrincipalError::HumanForbidsModelFamily)
+        );
+        let mut invalid = human_family.canonical_bytes().unwrap();
+        assert_eq!(
+            PrincipalRecord::decode(&invalid).unwrap_err().what,
+            "principal.invariants"
+        );
+        // Check framing before the semantic error, even for an invalid kind/family pair.
+        invalid.push(0);
+        assert_eq!(
+            PrincipalRecord::decode(&invalid).unwrap_err().what,
+            "payload"
         );
 
         let mut bad_vid =
