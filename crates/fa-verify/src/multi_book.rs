@@ -204,6 +204,7 @@ fn group_error(message: impl Into<String>) -> MultiBookVerifyError {
 
 struct StockPair<'a> {
     key: &'a str,
+    kind: u8,
     // Debits minus credits in the member books, before elimination.
     endpoints: [([u8; 16], u128, i128); 2],
 }
@@ -389,6 +390,7 @@ fn check_group(
         }
         pairs.push(StockPair {
             key,
+            kind,
             endpoints: [(a, account_a, net_a), (b, account_b, net_b)],
         });
     }
@@ -416,15 +418,27 @@ fn check_group(
             "member equity, eliminations, controlling equity and NCI do not reconcile",
         ));
     }
-    for balance_equity in [Some(equity), None] {
-        coordinate
-            .check_statement(
-                r.bytes(MAX_GROUP_BYTES, "financials.statement")?,
-                balance_equity,
-            )
-            .map_err(|err| group_error(err.to_string()))?;
-    }
+    let accounts = coordinate
+        .check_statements(
+            r.bytes(MAX_GROUP_BYTES, "financials.balance")?,
+            r.bytes(MAX_GROUP_BYTES, "financials.income")?,
+            equity,
+        )
+        .map_err(|err| group_error(err.to_string()))?;
     r.finish("group financials")?;
+    for pair in pairs {
+        let kinds = pair.endpoints.map(|(_, id, _)| accounts.get(&id).copied());
+        if !matches!(
+            (pair.kind, kinds),
+            (1, [Some(1), Some(2)] | [Some(2), Some(1)])
+                | (2, [Some(4), Some(5)] | [Some(5), Some(4)])
+        ) {
+            return Err(group_error(format!(
+                "pair_id={} does not match reciprocal group accounts",
+                pair.key
+            )));
+        }
+    }
     Ok(CheckedGroup {
         entities,
         equity,
@@ -1244,6 +1258,8 @@ mod tests {
         let verified = verify_translated_multi_book_cocycle(&valid_bytes, &expect)
             .expect("valid translated multi-book cocycle bundle must verify");
         assert_eq!(verified.members.len(), 1);
+        assert!(verified.members[0].translation_certificate_checked);
+        assert_eq!(verified.members[0].rate_pinned_line_count, 5);
         assert_eq!(verified.members[0].ending_cumulative_cta_credit, 560);
         assert_eq!(verified.ownership_nci_bps[&entity], 2_000);
 
@@ -1262,6 +1278,17 @@ mod tests {
         let err = verify_translated_multi_book_cocycle(&zero_net_bytes, &expect)
             .expect_err("zero-net-effect perturbation must fail run_digest commitment");
         assert_eq!(err.predicate, "multi_book_run_digest");
+        let unpinned = MultiBookCocycleExpectation::default();
+        let err = verify_translated_multi_book_cocycle(&zero_net_bytes, &unpinned)
+            .expect_err("the original FX certificate still binds both gross flows");
+        assert_eq!(err.predicate, "multi_book_translation_certificate");
+        let mut swapped = valid_bytes.clone();
+        let cert_start = TRANSLATED_MULTI_BOOK_FORMAT.len() + 64 + 4 + 16 + 16 + 4 + 10 + 12;
+        assert_eq!(swapped[cert_start], 115);
+        swapped[cert_start] ^= 1;
+        let err = verify_translated_multi_book_cocycle(&swapped, &unpinned)
+            .expect_err("a substituted FX certificate must fail without external pins");
+        assert_eq!(err.predicate, "multi_book_translation_certificate");
 
         // Negative control 2: wrong historical rate document OID.
         let wrong_rate_bytes = build_translated_wire(
@@ -1332,6 +1359,39 @@ mod tests {
     }
 
     #[test]
+    fn quiet_period_needs_the_unused_average_commit_to_check_the_certificate() {
+        let entity = [2; 16];
+        let active = build_translated_wire(
+            [17; 32], [34; 32], entity, 3600, 2160, [51; 32], 560, 0,
+        );
+        // Keep the same closing balances. All retained earnings now come
+        // from the opening. There are no revenue or expense lines.
+        let cert = TRANSLATED_MULTI_BOOK_FORMAT.len() + 64 + 4 + 16 + 16 + 4 + 10 + 12;
+        let first_line = cert + 32 + 4;
+        let mut quiet = Writer::default();
+        quiet.fixed(&active[..cert])
+            .fixed(&[
+                162, 41, 123, 40, 104, 242, 64, 157, 193, 243, 221, 64, 229, 139, 192, 130,
+                148, 238, 55, 61, 166, 139, 0, 229, 29, 20, 56, 229, 6, 13, 233, 164,
+            ])
+            .count(3)
+            .fixed(&active[first_line..first_line + 3 * 92 + 4]);
+        for v in [10500, 1500, 7000, 0, 0, 0, 0, 1440, 1440, 0, 560, 0, 0, 560, 560] {
+            quiet.i128(v);
+        }
+        quiet.bytes(&group_fixture(entity));
+        let mut expected = MultiBookCocycleExpectation::default();
+        let check = |e| verify_translated_multi_book_cocycle(&quiet.buf, e);
+        assert!(!check(&expected).unwrap().members[0].translation_certificate_checked);
+        expected.allowed_rate_commits.insert((entity, 3), BTreeSet::from([[50; 32]]));
+        let checked = check(&expected).unwrap();
+        assert!(checked.members[0].translation_certificate_checked);
+        assert_eq!(checked.members[0].rate_pinned_line_count, 0);
+        expected.allowed_rate_commits.insert((entity, 3), BTreeSet::from([[99; 32]]));
+        assert_eq!(check(&expected).unwrap_err().predicate, "multi_book_translation_certificate");
+    }
+
+    #[test]
     fn unpinned_run_checks_member_bindings_reciprocal_pairs_and_statement_arithmetic() {
         let bytes =
             build_translated_wire([17; 32], [34; 32], [2; 16], 3600, 2160, [51; 32], 560, 0);
@@ -1381,7 +1441,19 @@ mod tests {
                 "multi_book_group",
                 "coordinate",
             ),
-            (bytes.len() - 20, "multi_book_group", "net_income"),
+            (
+                bytes
+                    .windows(16)
+                    .rposition(|w| w == 1440i128.to_le_bytes())
+                    .unwrap(),
+                "multi_book_group",
+                "net_income",
+            ),
+            (
+                offset(b"Service revenue"),
+                "multi_book_group",
+                "income mapping differs",
+            ),
         ] {
             let mut changed = bytes.clone();
             changed[at] ^= 1;
@@ -1389,6 +1461,31 @@ mod tests {
             assert_eq!(err.predicate, predicate, "{err}");
             assert!(err.message.contains(message), "{err}");
         }
+        // Gross totals and both reversals still balance if the claimed pair
+        // class changes, or a bogus account replaces every occurrence.
+        let pair_tag = offset(b"service") + b"service".len();
+        let mut reclassified = bytes.clone();
+        assert_eq!(reclassified[pair_tag], 2);
+        reclassified[pair_tag] = 1;
+        let err = verify_translated_multi_book_cocycle(&reclassified, &unpinned).unwrap_err();
+        assert!(err.message.contains("reciprocal group accounts"), "{err}");
+        let mut unmapped = bytes.clone();
+        let reversal = b"ELIM-IC-DECLARED-service-U1";
+        let mut changes = vec![pair_tag + 1 + 4 + 16];
+        changes.extend(
+            bytes
+                .windows(reversal.len())
+                .enumerate()
+                .filter(|(_, w)| *w == reversal)
+                .map(|(at, _)| at + reversal.len() + 4 + 7 + 4 + 4 + 16),
+        );
+        assert_eq!(changes.len(), 3);
+        for at in changes {
+            assert_eq!(unmapped[at..at + 16], 8u128.to_le_bytes());
+            unmapped[at] = 77;
+        }
+        let err = verify_translated_multi_book_cocycle(&unmapped, &unpinned).unwrap_err();
+        assert!(err.message.contains("reciprocal group accounts"), "{err}");
         // A balanced change to both legs used to pass without a digest pin.
         let code = b"ELIM-IC-DECLARED-service-U1";
         let first_debit = offset(code) + code.len() + 4 + 7 + 4 + 4 + 16 + 16 + 4;
