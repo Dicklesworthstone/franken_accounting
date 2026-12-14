@@ -2,11 +2,12 @@
 # =============================================================================
 # scripts/trunk_audit.sh — Trunk verdict note audit (bead fa-7dx)
 # =============================================================================
-# Lists trunk commits since `--since <rev>` (default: HEAD, so a zero-range
-# check succeeds unless an explicit adoption point is supplied) that lack a
+# Lists trunk commits since `--since <rev>` (when `--since` is omitted, audits
+# `--head` itself rather than emitting a vacuous 0-commit PASS) that lack a
 # green verdict note (`verdicts`, `fa-verdict`, `merge-train`, or `owner-watch`)
 # or, with `--tier0`, an exact-tree `refs/notes/fa-tier0` PASS note bound to
-# their exact tree hash.
+# their exact tree hash. Selftest-only notes (`test_inventory_digest=none`) are
+# never accepted as green verdict notes.
 #
 # Usage:
 #   bash scripts/trunk_audit.sh [--repository DIR] [--since REV] [--head REV] [--tier0] [--json]
@@ -80,9 +81,15 @@ if ! head_sha="$(git -C "$repo" rev-parse --verify "${head_rev}^{commit}" 2>/dev
   gate_abort_unrun "trunk-audit — cannot resolve head revision $head_rev in $repo"
 fi
 
+explicit_since=0
 if [ -z "$since_rev" ]; then
-  since_sha="$head_sha"
+  if parent_sha="$(git -C "$repo" rev-parse --verify "${head_sha}^1" 2>/dev/null)"; then
+    since_sha="$parent_sha"
+  else
+    since_sha=""
+  fi
 else
+  explicit_since=1
   if ! since_sha="$(git -C "$repo" rev-parse --verify "${since_rev}^{commit}" 2>/dev/null)"; then
     [ "$json_out" -eq 0 ] || gate_init "trunk-audit"
     gate_abort_unrun "trunk-audit — cannot resolve --since $since_rev in $repo"
@@ -95,7 +102,8 @@ has_verdict_note() {
     note="$(git -C "$repo" notes --ref="$ref" show "$sha" 2>/dev/null || true)"
     [ -n "$note" ] || continue
     if grep -Eqx 'verdict=(pass|GREEN)' <<< "$note" \
-      && grep -Fxq "tree=$tree_sha" <<< "$note"; then
+      && grep -Fxq "tree=$tree_sha" <<< "$note" \
+      && ! grep -Fxq "test_inventory_digest=none" <<< "$note"; then
       return 0
     fi
   done
@@ -151,6 +159,15 @@ has_tier0_note() {
 missing=0
 checked=0
 unverified_shas=()
+rev_list_args=(rev-list --first-parent --reverse)
+if [ "$explicit_since" -eq 1 ]; then
+  rev_list_args+=("${since_sha}..${head_sha}")
+elif [ -n "$since_sha" ]; then
+  rev_list_args+=("${since_sha}..${head_sha}")
+else
+  rev_list_args+=(-n 1 "$head_sha")
+fi
+
 while IFS= read -r sha; do
   [ -n "$sha" ] || continue
   checked=$((checked + 1))
@@ -180,10 +197,11 @@ while IFS= read -r sha; do
       fi
     fi
   fi
-done < <(git -C "$repo" rev-list --first-parent --reverse "${since_sha}..${head_sha}")
+done < <(git -C "$repo" "${rev_list_args[@]}")
 
+since_display="${since_sha:-root}"
 if [ "$json_out" -eq 1 ]; then
-  python3 - "$repo" "$mode" "$since_sha" "$head_sha" "$checked" "$missing" ${unverified_shas[@]+"${unverified_shas[@]}"} <<'PY'
+  python3 - "$repo" "$mode" "$since_display" "$head_sha" "$checked" "$missing" ${unverified_shas[@]+"${unverified_shas[@]}"} <<'PY'
 import json, subprocess, sys
 repo, mode, since_sha, head_sha = sys.argv[1:5]
 checked, missing = int(sys.argv[5]), int(sys.argv[6])
@@ -209,7 +227,7 @@ PY
 fi
 
 if [ "$checked" -eq 0 ]; then
-  gate_pass "trunk-audit range ${since_sha:0:12}..${head_sha:0:12} has 0 unverified commits"
+  gate_pass "trunk-audit range ${since_display:0:12}..${head_sha:0:12} has 0 unverified commits"
 fi
 
 gate_verdict

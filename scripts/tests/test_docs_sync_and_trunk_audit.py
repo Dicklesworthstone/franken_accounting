@@ -284,6 +284,78 @@ class DocsSyncAndTrunkAuditTest(unittest.TestCase):
             self.assertEqual(ok_payload["missing"], 0)
             self.assertEqual(ok_payload["unverified"], [])
 
+    def test_trunk_audit_without_since_audits_head_and_rejects_selftest_only_verdicts(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fa-trunk-audit-default-") as td:
+            base = pathlib.Path(td)
+            repo = _init_fixture(base, "> **Status (2026-12-10):** fixture", "2026-12-10T10:00:00Z")
+            head = _git(repo, "rev-parse", "HEAD")
+            head_tree = _git(repo, "rev-parse", f"{head}^{{tree}}")
+
+            # Planted negative 1: bare invocation without --since must audit HEAD (not vacuous 0 commits).
+            res_tier0 = subprocess.run(
+                ["bash", str(TRUNK_AUDIT), "--repository", str(repo), "--tier0", "--json"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_tier0.returncode, 1, res_tier0.stdout + res_tier0.stderr)
+            payload_tier0 = json.loads(res_tier0.stdout)
+            self.assertEqual(payload_tier0["status"], "FAIL")
+            self.assertEqual(payload_tier0["checked"], 1)
+            self.assertEqual(payload_tier0["missing"], 1)
+            self.assertEqual([item["sha"] for item in payload_tier0["unverified"]], [head])
+
+            # Planted negative 2: selftest-only verdict note (test_inventory_digest=none) must NOT pass.
+            _git(
+                repo,
+                "notes",
+                "--ref=fa-verdict",
+                "add",
+                "-f",
+                "-m",
+                f"verdict=pass\ntree={head_tree}\ntest_inventory_digest=none\n",
+                head,
+            )
+            res_selftest = subprocess.run(
+                ["bash", str(TRUNK_AUDIT), "--repository", str(repo), "--json"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res_selftest.returncode, 1, res_selftest.stdout + res_selftest.stderr)
+            self.assertEqual(json.loads(res_selftest.stdout)["missing"], 1)
+
+            # Positive: real verdict digest and exact-tree tier0 note both pass bare invocation.
+            _git(
+                repo,
+                "notes",
+                "--ref=fa-verdict",
+                "add",
+                "-f",
+                "-m",
+                f"verdict=pass\ntree={head_tree}\ntest_inventory_digest=abc123\n",
+                head,
+            )
+            _git(
+                repo,
+                "notes",
+                "--ref=fa-tier0",
+                "add",
+                "-f",
+                "-m",
+                f"verdict=pass\ntree={head_tree}\n",
+                head,
+            )
+            for extra in ([], ["--tier0"]):
+                res_ok = subprocess.run(
+                    ["bash", str(TRUNK_AUDIT), "--repository", str(repo), *extra, "--json"],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+                ok_payload = json.loads(res_ok.stdout)
+                self.assertEqual(ok_payload["status"], "PASS")
+                self.assertEqual(ok_payload["checked"], 1)
+                self.assertEqual(ok_payload["missing"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
