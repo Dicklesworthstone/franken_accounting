@@ -59,7 +59,7 @@ fn decode_issuance_plan_file(
     let header: [u8; CLI_CAPABILITY_ISSUANCE_PLAN_FORMAT.len()] = r
         .fixed("header")
         .map_err(|e| usage(format!("invalid capability issuance plan: {e}"), fix))?;
-    if &header != CLI_CAPABILITY_ISSUANCE_PLAN_FORMAT {
+    if header != CLI_CAPABILITY_ISSUANCE_PLAN_FORMAT {
         return Err(usage(
             "capability issuance plan format header mismatch",
             fix,
@@ -429,11 +429,10 @@ fn capability_issuer(ctx: &Ctx<'_>, args: &Args) -> Result<Capability, Fail> {
 fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     const FIX: &str = "fa capability issue --holder <principal> --profile agent|preparer|approver|controller|auditor|regulator|investigator|receiver|production|witness|human [--op <op>]... [--ceiling \"1000.00 USD\"]... [--daily-total \"1000.00 USD\"]... [--expires-at <seq>] [--period <code>]... [--effective-through YYYY-MM-DD] [--known-at-most <seq>] [--redaction <contract>] [--account <code>]... [--branch <32-hex>] [--class <EntryClass>]... [--operator-kind human|agent] [--requires-dry-run] [--book-scope] (--out <new-file> | --dry-run [--plan-out <new-file>]) (--issuer-token <file> or --as <issuer> --grant issue_capability --grant <each issued op>)  OR  fa capability issue --plan <file> --approval <vid> --approval <vid> --out <new-file> (--issuer-token <file> or --as <issuer> --grant issue_capability --grant <each issued op>)";
     let dry_run = args.switch("--dry-run");
-    let plan_path = args.flag("--plan");
     let plan_out = args.flag("--plan-out");
     let raw_approvals = args.flag_all("--approval");
 
-    if plan_path.is_some() {
+    if let Some(plan_path) = args.flag("--plan") {
         if dry_run || plan_out.is_some() {
             return Err(usage(
                 "--plan cannot be combined with --dry-run or --plan-out",
@@ -478,7 +477,6 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ));
             }
         }
-        let plan_path = plan_path.expect("checked");
         if plan_path.is_empty() || plan_path == "-" {
             return Err(usage(
                 "--plan names an existing capability issuance plan file; stdin is not accepted",
