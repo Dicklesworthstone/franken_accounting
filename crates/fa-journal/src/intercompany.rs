@@ -173,7 +173,7 @@ pub(crate) fn admit(
                     "FX-valued intercompany pair has a non-zero base-unit difference and requires an explicit difference_leg on an intercompany_difference account",
                 )
                 .at("pair_key", pair.pair_key.as_str())
-                .at("difference_base_mantissa", net_base.abs()));
+                .at("difference_base_mantissa", net_base.unsigned_abs().to_string()));
             }
             (false, Some(diff_ord)) => {
                 let diff_idx = usize::from(diff_ord);

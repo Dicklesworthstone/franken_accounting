@@ -406,7 +406,7 @@ fn setup_fx_intercompany_harness() -> (
             account_type: 1,
             normal_balance: 0,
             is_leaf: true,
-            unit_policy: UnitPolicy::Any,
+            unit_policy: UnitPolicy::AnyCurrency,
             parent_code: None,
             limit: None,
         },
@@ -416,7 +416,7 @@ fn setup_fx_intercompany_harness() -> (
             account_type: 4,
             normal_balance: 1,
             is_leaf: true,
-            unit_policy: UnitPolicy::Any,
+            unit_policy: UnitPolicy::AnyCurrency,
             parent_code: None,
             limit: None,
         },
@@ -443,6 +443,8 @@ fn setup_fx_intercompany_harness() -> (
     ];
     let ctx = h.ctx();
     let schema_cap = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+    let day = h.day();
+    let description = h.statement("fx intercompany accounts", 81);
     let installed = h
         .runtime
         .block_on(install_chart(
@@ -451,23 +453,22 @@ fn setup_fx_intercompany_harness() -> (
             &h.book,
             &specs,
             PRINCIPAL,
-            h.day(),
+            day,
             b"fx-ic-chart",
-            Erasable::plaintext("fx intercompany accounts", &h.book.seal_key),
+            description,
             &schema_cap,
         ))
         .unwrap()
         .unwrap();
-    let fx_ar = installed.accounts["1290"];
-    let fx_rev = installed.accounts["4090"];
-    let ic_diff = installed.accounts["6990"];
-    let unroled = installed.accounts["6991"];
+    assert_eq!(installed.accounts, specs.len());
+    let [fx_ar, fx_rev, ic_diff, unroled] =
+        ["1290", "4090", "6990", "6991"].map(|code| account_vid(h.book.book_id, code));
     let role_spec = AccountRoleSpec {
         account: ic_diff,
         role: "intercompany_difference".into(),
         assigned: true,
     };
-    let ctx = h.ctx();
+    let description = h.statement("assign intercompany_difference", 82);
     h.runtime
         .block_on(record_account_role(
             &mut h.db,
@@ -476,7 +477,7 @@ fn setup_fx_intercompany_harness() -> (
             &role_spec,
             PRINCIPAL,
             b"role-ic-diff",
-            Erasable::plaintext("assign intercompany_difference", &h.book.seal_key),
+            description,
             &schema_cap,
         ))
         .unwrap()
@@ -492,7 +493,7 @@ fn setup_fx_intercompany_harness() -> (
         h.day(),
         1_700_000_000_000_000_000,
         FxRatePurpose::SpotClose,
-        "FX IC test spot rate EUR/USD = 1.10".into(),
+        "FX IC test spot rate EUR/USD = 1.10",
     )
     .unwrap();
     h.add_document(
@@ -526,7 +527,7 @@ fn value_fx_entry(
     .unwrap()
 }
 
-fn entity_dim(h: &Harness, code: &str) -> Vec<(u16, VId)> {
+fn entity_dim(h: &Harness, code: &str) -> Vec<(u32, VId)> {
     vec![(
         fa_model::LEGAL_ENTITY_DIMENSION,
         fa_model::entity_value_vid(h.book.book_id, code),
@@ -759,6 +760,15 @@ fn fx_intercompany_pair_refuses_missing_wrong_or_unroled_difference_leg_without_
             ("FA-REF-209", exit::REFUSAL),
             "case {idx}: {refusal}"
         );
+        if idx == 0 {
+            assert!(
+                refusal.detail.as_ref().unwrap().at.contains(&(
+                    "difference_base_mantissa",
+                    fa_journal::Locus::Text("200".into()),
+                )),
+                "{refusal:?}"
+            );
+        }
         assert_eq!(h.db.frontier().unwrap(), frontier, "case {idx}");
         assert!(pairs(&h).is_empty(), "case {idx}");
     }

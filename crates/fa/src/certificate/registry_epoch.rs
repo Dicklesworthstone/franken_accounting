@@ -125,7 +125,7 @@ fn document(name: &str, text: &str) -> Result<Document, Refusal> {
     Ok(doc)
 }
 
-/// Additive dividend classification and new procedure consumers preserve the
+/// Additive FX difference and dividend roles and new consumers preserve the
 /// older consolidation meanings. Accept only the exact published documents,
 /// reversing each known transition in order. Every retained role meaning,
 /// mapping and consumer remains bound.
@@ -137,26 +137,28 @@ fn supported_account_roles(archived: &Document) -> Result<bool, Refusal> {
     if archived == &previous {
         return Ok(true);
     }
-    let roles = previous
-        .arrays
-        .get_mut("role")
-        .ok_or_else(|| unavailable("the retained dividend role registry is unavailable"))?;
-    if roles
-        .pop()
-        .as_ref()
-        .and_then(|row| row.get("name"))
-        .and_then(Value::as_str)
-        != Some("dividends")
-        || roles
-            .iter()
-            .any(|row| row.get("name").and_then(Value::as_str) == Some("dividends"))
-    {
-        return Err(unavailable(
-            "the retained pre-dividend role epoch is unavailable",
-        ));
-    }
-    if archived == &previous {
-        return Ok(true);
+    for added in ["intercompany_difference", "dividends"] {
+        let roles = previous
+            .arrays
+            .get_mut("role")
+            .ok_or_else(|| unavailable("the retained account role registry is unavailable"))?;
+        if roles
+            .pop()
+            .as_ref()
+            .and_then(|row| row.get("name"))
+            .and_then(Value::as_str)
+            != Some(added)
+            || roles
+                .iter()
+                .any(|row| row.get("name").and_then(Value::as_str) == Some(added))
+        {
+            return Err(unavailable(format!(
+                "the retained role epoch before {added} is unavailable"
+            )));
+        }
+        if archived == &previous {
+            return Ok(true);
+        }
     }
     for (role, consumer) in [
         ("intercompany_activity", "recon.intercompany"),
@@ -1123,8 +1125,20 @@ mod tests {
         }
     }
 
-    fn pre_dividend_account_roles_source() -> &'static str {
+    fn pre_difference_account_roles_source() -> &'static str {
         let source = include_str!("../../../../registries/account_roles.toml");
+        let boundary = "\n[[role]]\nname = \"intercompany_difference\"\n";
+        assert_eq!(source.matches(boundary).count(), 1);
+        let (previous, difference) = source.split_once(boundary).unwrap();
+        assert!(
+            !difference.contains("[[role]]"),
+            "intercompany_difference was appended last"
+        );
+        previous
+    }
+
+    fn pre_dividend_account_roles_source() -> &'static str {
+        let source = pre_difference_account_roles_source();
         let boundary = "\n[[role]]\nname = \"dividends\"\n";
         assert_eq!(source.matches(boundary).count(), 1);
         let (previous, dividend) = source.split_once(boundary).unwrap();
@@ -1133,6 +1147,24 @@ mod tests {
             "dividends was appended last"
         );
         previous
+    }
+
+    #[test]
+    fn consolidation_replays_the_exact_epoch_before_fx_differences_and_rejects_mixed_roles() {
+        let previous = pre_difference_account_roles_source();
+        let current = include_str!("../../../../registries/account_roles.toml");
+        let difference = current.strip_prefix(previous).unwrap();
+        let mixed = format!("{}{difference}", pre_dividend_account_roles_source());
+        let changed = current.replacen(
+            "name = \"intercompany_difference\"\naccount_types = [\"Revenue\", \"Expense\"]",
+            "name = \"intercompany_difference\"\naccount_types = [\"Asset\"]",
+            1,
+        );
+        let supported =
+            |source| supported_account_roles(&document("account_roles", source).unwrap()).unwrap();
+        assert!(supported(previous));
+        assert!(!supported(&mixed));
+        assert!(!supported(&changed));
     }
 
     #[test]

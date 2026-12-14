@@ -1540,6 +1540,13 @@ fn consolidation_roles(doc: &Document) -> Result<BTreeMap<String, Vec<u8>>, Repo
             "unsupported consolidation role semantics: dividends",
         ));
     }
+    if let Some(types) = roles.get("intercompany_difference")
+        && (types.as_slice() != [4, 5] || !roles.contains_key("dividends"))
+    {
+        return Err(invalid(
+            "unsupported consolidation role semantics: intercompany_difference",
+        ));
+    }
     Ok(roles)
 }
 
@@ -1594,7 +1601,23 @@ fn consolidation_roles_preserve_legacy_documents_and_require_equity_for_dividend
         consolidation_roles(&archived).unwrap()["dividends"],
         vec![3]
     );
+    let difference = row("intercompany_difference", &["Revenue", "Expense"]);
+    archived
+        .arrays
+        .get_mut("role")
+        .unwrap()
+        .push(difference.clone());
+    assert_eq!(
+        consolidation_roles(&archived).unwrap()["intercompany_difference"],
+        vec![4, 5]
+    );
+    *archived.arrays.get_mut("role").unwrap().last_mut().unwrap() =
+        row("intercompany_difference", &["Asset"]);
+    assert!(consolidation_roles(&archived).is_err());
+    archived.arrays.get_mut("role").unwrap().pop().unwrap();
     *archived.arrays.get_mut("role").unwrap().last_mut().unwrap() = row("dividends", &["Expense"]);
+    assert!(consolidation_roles(&archived).is_err());
+    *archived.arrays.get_mut("role").unwrap().last_mut().unwrap() = difference;
     assert!(consolidation_roles(&archived).is_err());
 }
 
