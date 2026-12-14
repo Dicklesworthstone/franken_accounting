@@ -3467,10 +3467,30 @@ carries. Each historical manifest can select its own `ownership` bindings
 against its pinned group prefix. No manifest accepts asserted rates, opening
 balances or ownership percentages.
 
-This host CLI review leaves the books unchanged. It currently refuses
-`--certify`, adjustment-layer members and group top-side postings; the native
-run commitment is not a portable report certificate or posting authority.
-Member paths cannot be opened through daemon or launch-bound requests.
+To keep the exact translated computation, add `--output translated.bin` to
+the host `fa consolidate --input` command. Export requires read and produce
+authority and at least one foreign-functional member. It creates a new file
+(mode 0600 on Unix, up to 64 MiB) and leaves the books unchanged. Keep the
+three translation digests from the robot response separately from the file.
+
+```bash
+fa-verify multi-book translated.bin \
+  --expect-run-digest "$translation_run_digest" \
+  --expect-input-digest "$translation_source_input_digest" \
+  --expect-plan-digest "$translation_plan_digest"
+```
+
+These pins identify the translated computation. The native `run_digest`
+also binds the source evidence and cannot be substituted for
+`translation_run_digest`. The offline check covers translation arithmetic,
+group statement formulas and the equity reconciliation. It cannot replay
+the original journals or authenticate the historical ownership graph.
+Any ownership percentages supplied to the verifier are caller assertions.
+
+Reviewed group adjustments stay in the reporting currency. The host CLI
+refuses `--certify` and adjustment-layer members. The export grants no
+posting authority and carries no report certificate. Member paths cannot
+be opened through daemon or launch-bound requests.
 
 ### Statement issuance
 

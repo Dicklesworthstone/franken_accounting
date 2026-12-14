@@ -1103,6 +1103,37 @@ fn native_current_rate_cli_carries_prior_intercompany_income_through_history() {
     assert_eq!(exit, 0, "{replay}");
     assert_eq!(data(&replay), report);
 
+    // Export only April. Its opening carry must come from the actual March
+    // pair at the historical average, even after the April rate changes.
+    let exported = f.ok(
+        &f.group,
+        &[
+            "consolidate",
+            "--period",
+            april.period,
+            "--as-known-at",
+            &april.group_at.to_string(),
+            "--input",
+            "april-paired.json",
+            "--output",
+            "april-paired.bin",
+        ],
+    );
+    assert_eq!(text(&exported, "run_digest"), text(&report, "run_digest"));
+    let bytes = std::fs::read(f.dir.join("april-paired.bin")).unwrap();
+    let checked =
+        fa_verify::multi_book::verify_translated_multi_book_cocycle(&bytes, &Default::default())
+            .expect("offline replay of the actual translated carry");
+    assert_eq!(checked.group_member_count, 2);
+    assert_eq!(checked.consolidated_total_equity, 1_440_000);
+    assert_eq!(checked.non_controlling_interest_equity, 185_600);
+    assert_eq!(checked.intercompany_carries.len(), 1);
+    let carry = &checked.intercompany_carries[0];
+    assert_eq!(carry.pair_key, "service-fee");
+    assert_eq!(carry.functional_net, 100_000);
+    assert_eq!(carry.reporting_net, 72_000);
+    assert_eq!(f.heads(), heads);
+
     // A successful prior report without these associations cannot supply
     // opening values for newly asserted historical pair attribution.
     let mut wrong_prior = prior;
