@@ -2,10 +2,10 @@
 //! Workpaper verification regenerates these bytes, never decodes a document
 //! into a trusted opening. No document or caller can supply monetary legs.
 
-use fa_model::{Id128, Oid, Writer, domain_digest};
-use fa_money::UnitId;
 use fa_concordat::EliminationEntry;
 use fa_concordat::elimination_journal::elimination_journal_from_runs;
+use fa_model::{Id128, Oid, Writer, domain_digest};
+use fa_money::UnitId;
 use fgdb_types::CommitSeq;
 
 use super::{MemberBinding, NativeMultiBookConsolidation, encoding, refused};

@@ -11,8 +11,7 @@ use fa::consolidation::multi_book::{
     Account, AccountBalance, AccountMapping, BookMemberInput, BookSnapshot, ChartMapping,
     CurrentRateMemberTranslation, EquityTranslationLayer, IncomeCloseState,
     MultiBookConsolidationInput, OwnershipSpec, TranslatedConsolidationOptions, TranslationOpening,
-    audit_translated_cocycle, consolidate_multi_book_translated,
-    verify_translated_multi_book_run_with_options,
+    audit_translated_cocycle, consolidate_multi_book_translated, verify_translated_multi_book_run,
 };
 use fa_cli::json::{self, Json};
 use fa_journal::{FxRateDocument, FxRatePurpose, FxRateTerms};
@@ -667,7 +666,7 @@ fn multi_book_consolidation_and_verify_e2e() {
         opts,
     )
     .expect("translated consolidation must succeed");
-    let audit = verify_translated_multi_book_run_with_options(
+    let audit = verify_translated_multi_book_run(
         &mut budget,
         &input,
         std::slice::from_ref(&plan),

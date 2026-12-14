@@ -152,8 +152,7 @@ mod reports;
 pub(crate) use reports::{
     FiscalSelection, RenderRequest, Rendering, admit_direct_certification, emit_rendering,
     general_ledger_presentation, known_at_flag, known_at_read_flag, known_at_selection,
-    open_items_cmd, parse_gl_scope,
-    parse_gl_units, periods_selector, prepare_certificate_history,
+    open_items_cmd, parse_gl_scope, parse_gl_units, periods_selector, prepare_certificate_history,
     prepare_native_certificate_history, reject_future_functional_prefix,
     reject_future_whole_book_prefix, render_aging, render_general_ledger, render_ir,
     render_open_items, render_request, render_roll_forward, render_summary_trial_balance,

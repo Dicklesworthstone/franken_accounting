@@ -302,7 +302,16 @@ fn usd_cad_group_translates_before_eliminations_and_allocates_cta_to_nci() {
     assert_eq!(result.source_input_digest, input.digest().unwrap());
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
-    verify_translated_multi_book_run(&mut budget, &input, &[plan], &units, &result).unwrap();
+    let audit = verify_translated_multi_book_run(
+        &mut budget,
+        &input,
+        &[plan],
+        &units,
+        TranslatedConsolidationOptions::default(),
+        &result,
+    )
+    .unwrap();
+    assert_eq!(audit.run_digest, result.digest().unwrap());
 }
 
 fn adjusted_run(
@@ -394,12 +403,15 @@ fn usd_group_adjustments_follow_cad_translation_and_precede_nci_without_changing
 
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
-    verify_translated_multi_book_run_with_adjustments(
+    verify_translated_multi_book_run(
         &mut budget,
         &input,
         plans,
         &units,
-        &adjustments,
+        TranslatedConsolidationOptions {
+            adjustments: Some(&adjustments),
+            closings: &[],
+        },
         &output,
     )
     .unwrap();
@@ -409,18 +421,29 @@ fn usd_group_adjustments_follow_cad_translation_and_precede_nci_without_changing
     assert_eq!(same_amounts.group.run, output.group.run);
     assert_ne!(same_amounts.digest().unwrap(), output.digest().unwrap());
     assert!(
-        verify_translated_multi_book_run_with_adjustments(
+        verify_translated_multi_book_run(
             &mut budget,
             &input,
             plans,
             &units,
-            &changed,
+            TranslatedConsolidationOptions {
+                adjustments: Some(&changed),
+                closings: &[]
+            },
             &output,
         )
         .is_err()
     );
     assert!(
-        verify_translated_multi_book_run(&mut budget, &input, plans, &units, &output,).is_err()
+        verify_translated_multi_book_run(
+            &mut budget,
+            &input,
+            plans,
+            &units,
+            TranslatedConsolidationOptions::default(),
+            &output
+        )
+        .is_err()
     );
 }
 
@@ -689,7 +712,15 @@ fn fx_source_mapping_rate_and_opening_bindings_are_order_independent_and_tamper_
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
     assert!(
-        verify_translated_multi_book_run(&mut budget, &input, &[plan], &units, &tampered).is_err()
+        verify_translated_multi_book_run(
+            &mut budget,
+            &input,
+            &[plan],
+            &units,
+            TranslatedConsolidationOptions::default(),
+            &tampered
+        )
+        .is_err()
     );
 }
 
@@ -1529,7 +1560,15 @@ fn carried_income_pairs_eliminate_at_historical_reporting_value_without_reenteri
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
     assert!(
-        verify_translated_multi_book_run(&mut budget, &input, &[plan], &units, &tampered).is_err()
+        verify_translated_multi_book_run(
+            &mut budget,
+            &input,
+            &[plan],
+            &units,
+            TranslatedConsolidationOptions::default(),
+            &tampered
+        )
+        .is_err()
     );
 }
 
@@ -1709,8 +1748,15 @@ fn capital_reversal_uses_its_original_rate_and_its_own_period_for_cta() {
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
     assert!(
-        verify_translated_multi_book_run(&mut budget, &input, &[wrong_period], &units, &second)
-            .is_err()
+        verify_translated_multi_book_run(
+            &mut budget,
+            &input,
+            &[wrong_period],
+            &units,
+            TranslatedConsolidationOptions::default(),
+            &second
+        )
+        .is_err()
     );
 
     let mut future = plan;
@@ -2360,26 +2406,28 @@ fn verify_translated_multi_book_with_closing_and_adjustments_rejects_tamper() {
     let cx = asupersync::Cx::detached_cancel_context();
     let mut budget = ArithmeticBudget::new(&cx, BudgetLimits::uniform(10_000_000, 0), 4096);
 
+    let options = TranslatedConsolidationOptions {
+        adjustments: None,
+        closings: std::slice::from_ref(&closing),
+    };
     let run = consolidate_multi_book_translated(
         &mut budget,
         &input,
         std::slice::from_ref(&plan),
         &units,
-        TranslatedConsolidationOptions {
-            adjustments: None,
-            closings: std::slice::from_ref(&closing),
-        },
+        options,
     )
     .unwrap();
-    verify_translated_multi_book_run_with_closing(
+    let audit = verify_translated_multi_book_run(
         &mut budget,
         &input,
         std::slice::from_ref(&plan),
         &units,
-        std::slice::from_ref(&closing),
+        options,
         &run,
     )
     .unwrap();
+    assert_eq!(audit.run_digest, run.digest().unwrap());
 
     // Negative control: tampering with a claimed translation CTA figure must fail replay verification.
     let mut tampered = run.clone();
@@ -2388,49 +2436,50 @@ fn verify_translated_multi_book_with_closing_and_adjustments_rejects_tamper() {
         .cta_schedule
         .ending_cumulative_cta_credit += 1;
     assert!(
-        verify_translated_multi_book_run_with_closing(
+        verify_translated_multi_book_run(
             &mut budget,
             &input,
             std::slice::from_ref(&plan),
             &units,
-            std::slice::from_ref(&closing),
+            options,
             &tampered,
         )
         .is_err()
     );
 
+    let adjusted_options = TranslatedConsolidationOptions {
+        adjustments: Some(&adjustments),
+        ..options
+    };
     let adjusted = consolidate_multi_book_translated(
         &mut budget,
         &input,
         std::slice::from_ref(&plan),
         &units,
-        TranslatedConsolidationOptions {
-            adjustments: Some(&adjustments),
-            closings: std::slice::from_ref(&closing),
-        },
+        adjusted_options,
     )
     .unwrap();
-    verify_translated_multi_book_run_with_closing_and_adjustments(
+    let adjusted_audit = verify_translated_multi_book_run(
         &mut budget,
         &input,
         std::slice::from_ref(&plan),
         &units,
-        std::slice::from_ref(&closing),
-        &adjustments,
+        adjusted_options,
         &adjusted,
     )
     .unwrap();
+    assert_eq!(adjusted_audit.run_digest, adjusted.digest().unwrap());
+    assert_ne!(audit.run_digest, adjusted_audit.run_digest);
 
     let mut tampered_adjusted = adjusted.clone();
     tampered_adjusted.group.input_digest.0[0] ^= 1;
     assert!(
-        verify_translated_multi_book_run_with_closing_and_adjustments(
+        verify_translated_multi_book_run(
             &mut budget,
             &input,
             &[plan],
             &units,
-            &[closing],
-            &adjustments,
+            adjusted_options,
             &tampered_adjusted,
         )
         .is_err()

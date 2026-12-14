@@ -5,9 +5,9 @@
 
 use std::collections::BTreeMap;
 
+use fa_concordat::{EliminationEntry, EliminationLeg};
 use fa_journal::{KernelError, Refusal};
 use fa_model::{Id128, Oid, Writer, domain_digest, limits::MAX_LEGS_PER_ENTRY};
-use fa_concordat::{EliminationEntry, EliminationLeg};
 
 use super::super::multi_book::write_intercompany_carry;
 use super::{
