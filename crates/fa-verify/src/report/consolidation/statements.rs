@@ -2,7 +2,7 @@
 //! consolidation method. Their canonical bytes are constructed from the
 //! method's closed line vocabulary, never from a producer-selected definition.
 
-use super::{Certificate, ReportError, Totals, framed_hash, invalid, metadata, statement};
+use super::{Balances, Chart, ReportError, Totals, framed_hash, invalid, statement};
 use crate::codec::{Reader, Writer};
 use std::collections::BTreeMap;
 
@@ -366,22 +366,32 @@ fn mapping<'a>(
     Ok((id, code, name, account_type))
 }
 
+pub(super) enum Fold<'a> {
+    Stock,
+    Activity,
+    /// BookMemberInput permits omission of non-income counterpart rows.
+    /// Balanced eliminations must preserve the projection's exact net.
+    ProjectedIncome(&'a Balances),
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build(
-    activity: bool,
-    cert: &Certificate<'_>,
+    fold: Fold<'_>,
+    at: (&[u8; 16], &[u8; 16], u64),
     period: &str,
     from: i32,
     through: i32,
     units: &[u32],
-    schema: &metadata::Schema,
+    schema: &impl Chart,
     balances: &Totals,
 ) -> Result<(statement::VerifiedStatement, Vec<u8>), ReportError> {
+    let activity = !matches!(fold, Fold::Stock);
     let definition = definition(activity);
     let definition_lines = if activity { INCOME } else { BALANCE };
     let mut account_lines = BTreeMap::new();
     let mut mappings = Vec::new();
-    for (&identity, account) in &schema.accounts {
+    for identity in schema.ids() {
+        let account = schema.account(identity)?;
         if !account.is_leaf {
             continue;
         }
@@ -391,8 +401,8 @@ pub(super) fn build(
         account_lines.insert(identity, index);
         mappings.push(statement::StatementMapping {
             account: identity,
-            code: account.code.clone(),
-            name: account.name.clone(),
+            code: account.code.to_owned(),
+            name: account.name.to_owned(),
             account_type: account.account_type,
             is_leaf: true,
             line_code: definition_lines[index].code.into(),
@@ -409,11 +419,21 @@ pub(super) fn build(
         })
         .collect();
     let mut footing: BTreeMap<u32, statement::Sum> = BTreeMap::new();
+    if let Fold::ProjectedIncome(inputs) = fold {
+        for (&(_, account, unit), &(debits, credits)) in inputs {
+            if schema.account(account)?.account_type <= 5 {
+                let total = footing.entry(unit).or_default();
+                total
+                    .add(credits, false)
+                    .and_then(|()| total.add(debits, true))
+                    .ok_or_else(|| invalid("projected income footing overflow"))?;
+            }
+        }
+    }
     for (&(account, unit), &(debits, credits)) in balances {
         let metadata = schema
-            .accounts
-            .get(&account)
-            .ok_or_else(|| invalid("consolidated statement names an unknown account"))?;
+            .account(account)
+            .map_err(|_| invalid("consolidated statement names an unknown account"))?;
         let values = sums
             .get_mut(&unit)
             .ok_or_else(|| invalid("consolidated statement uses an unknown unit"))?;
@@ -508,12 +528,6 @@ pub(super) fn build(
         lines,
         mappings,
     };
-    let bytes = statement::encode(
-        &result,
-        &definition,
-        &cert.book,
-        &cert.branch,
-        cert.known_at,
-    )?;
+    let bytes = statement::encode(&result, &definition, at.0, at.1, at.2)?;
     Ok((result, bytes))
 }

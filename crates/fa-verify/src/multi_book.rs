@@ -160,8 +160,9 @@ pub struct VerifiedTranslatedMultiBook {
     /// Every line was repriced from the disclosed plan. Its authenticity
     /// still depends on an independent run or plan commitment.
     pub plan_checked: bool,
-    /// The original folds, member coordinates and direct stakes were checked
-    /// against the committed input. The original journals are not present.
+    /// The verifier recomputed the group eliminations, monetary NCI,
+    /// reconciliation and statement bytes from the disclosed member folds
+    /// and direct stakes. The original journals are not present.
     pub sources_checked: bool,
     pub run_digest: [u8; 32],
     pub source_input_digest: [u8; 32],
@@ -494,7 +495,8 @@ fn check_group(
             }
         }
     }
-    let mut r = Reader::new(outer.bytes(MAX_GROUP_BYTES, "group.financials")?);
+    let financials = outer.bytes(MAX_GROUP_BYTES, "group.financials")?;
+    let mut r = Reader::new(financials);
     outer.finish("group run")?;
     if r.fixed::<{ FINANCIAL_FORMAT.len() }>("financials.magic")? != FINANCIAL_FORMAT {
         return Err(group_error("unexpected consolidation format"));
@@ -612,6 +614,9 @@ fn check_group(
             targets[&(carry.entity_id, carry.account_id)],
             &accounts,
         )?;
+    }
+    if let Some(sources) = sources {
+        sources.check_financials(financials, nci, carries)?;
     }
     Ok(CheckedGroup {
         from: coordinate.from,
@@ -900,22 +905,8 @@ fn verify_run(
                 }
                 rate_pinned_line_count += 1;
             }
-            if let Some(data) = &mut sources
-                && !matches!(kind_tag, 3 | 6)
-            {
-                data.take_line(
-                    entity_id,
-                    account,
-                    kind_tag,
-                    if side == 1 {
-                        -func_mantissa
-                    } else {
-                        func_mantissa
-                    },
-                )?;
-            }
             if let Some(pricing) = &mut pricing {
-                pricing.check_line(plan::Line {
+                let line = plan::Line {
                     account,
                     kind: kind_tag,
                     date,
@@ -923,7 +914,11 @@ fn verify_run(
                     functional: func_mantissa,
                     reporting: rep_mantissa,
                     commit: rate_commit,
-                })?;
+                };
+                pricing.check_line(&line)?;
+                if let Some(data) = &mut sources {
+                    data.take_line(entity_id, pricing, &line)?;
+                }
             }
 
             // The only omitted functional trial-balance line is the opening
@@ -1115,6 +1110,15 @@ fn verify_run(
                         period_net_income_spread,
                         equity_and_dividend_spread,
                     )?;
+                    if let Some(data) = &mut sources {
+                        data.record_equity(
+                            entity_id,
+                            pricing,
+                            prior_retained_earnings_reporting,
+                            expected_ni,
+                            ending_cumulative_cta_credit,
+                        )?;
+                    }
                 }
                 let carry = &bytes[carry_start..bytes.len() - r.remaining()];
                 let computed = hash_parts(

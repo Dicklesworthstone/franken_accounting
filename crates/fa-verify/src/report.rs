@@ -192,6 +192,7 @@ pub use consolidation::{
     ConsolidationElimination, ConsolidationEquity, ConsolidationLeg, ConsolidationMember,
     ConsolidationPair, ConsolidationPairKind, VerifiedConsolidation,
 };
+pub(crate) use consolidation::{GroupAccount, GroupInputs};
 pub use custom_statement::{
     PresentedStatementLine, VerifiedCustomActivation, VerifiedCustomStatement,
     VerifiedPresentedStatement,

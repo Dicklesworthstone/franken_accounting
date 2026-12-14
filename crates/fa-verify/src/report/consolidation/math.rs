@@ -3,9 +3,9 @@
 //! intercompany calculations never scan unrelated units for every group link.
 
 use super::{
-    AcquisitionComponent, Balances, ConsolidationElimination, ConsolidationEquity,
+    AcquisitionComponent, Balances, Chart, ConsolidationElimination, ConsolidationEquity,
     ConsolidationLeg, ConsolidationPair, Entity, Ownership, ReportError, Totals, add, entity_hex,
-    invalid, metadata, negate, subtract,
+    invalid, negate, subtract,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -78,7 +78,7 @@ impl Nets {
     }
     fn credit(
         &self,
-        schema: &metadata::Schema,
+        schema: &impl Chart,
         entity: Entity,
         unit: u32,
         types: &[u8],
@@ -86,7 +86,7 @@ impl Nets {
         self.entity(entity, unit)
             .iter()
             .try_fold(0, |sum, (account, net)| {
-                if types.contains(&schema.accounts[account].account_type) {
+                if types.contains(&schema.account(*account)?.account_type) {
                     add(sum, negate(*net)?)
                 } else {
                     Ok(sum)
@@ -134,7 +134,7 @@ fn minority_share(amount: i128, bps: u16) -> Result<i128, ReportError> {
 }
 
 /// Reverse a signed debit-normal net; zero has no monetary leg.
-fn reversing(
+pub(super) fn reversing(
     legs: &mut Vec<ConsolidationLeg>,
     entity: Entity,
     account: u128,
@@ -155,7 +155,9 @@ fn reversing(
     Ok(())
 }
 
-fn balanced(entry: ConsolidationElimination) -> Result<ConsolidationElimination, ReportError> {
+pub(super) fn balanced(
+    entry: ConsolidationElimination,
+) -> Result<ConsolidationElimination, ReportError> {
     let (mut debits, mut credits) = (0, 0);
     for leg in &entry.legs {
         if leg.unit_id != entry.unit_id
@@ -208,7 +210,7 @@ fn pair_elimination(pair: &ConsolidationPair) -> Result<ConsolidationElimination
 
 fn group_elimination(
     source: &Nets,
-    schema: &metadata::Schema,
+    schema: &impl Chart,
     accounts: &BTreeSet<u128>,
     unit: u32,
     activity: bool,
@@ -222,7 +224,7 @@ fn group_elimination(
         for &(entity, account, net) in source.units.get(&unit).map_or(&[][..], Vec::as_slice) {
             if net == 0
                 || !accounts.contains(&account)
-                || matches!(schema.accounts[&account].account_type, 1 | 2) != balance_sheet
+                || matches!(schema.account(account)?.account_type, 1 | 2) != balance_sheet
             {
                 continue;
             }
@@ -358,7 +360,7 @@ fn attribution_order<'a>(
 /// earnings and change the rounding law for small amounts.
 fn attribute(
     source: &Nets,
-    schema: &metadata::Schema,
+    schema: &impl Chart,
     order: &[&Ownership],
     include_reserves: bool,
     work: &mut usize,
@@ -369,7 +371,7 @@ fn attribute(
         let Some(link) = links.get(&entity) else {
             continue;
         };
-        let bucket = match schema.accounts[&account].account_type {
+        let bucket = match schema.account(account)?.account_type {
             4 | 5 => AttributionBucket::Earnings,
             3 if include_reserves
                 && !link.capital.contains(&account)
@@ -466,24 +468,32 @@ fn with_eliminations(
         value.1 = add(value.1, credits)?;
     }
     for entry in eliminations {
-        for leg in &entry.legs {
-            let value = totals.entry((leg.account_id, leg.unit_id)).or_default();
-            value.0 = add(value.0, leg.debits)?;
-            value.1 = add(value.1, leg.credits)?;
-        }
+        apply(&mut totals, entry)?;
     }
     Ok(totals)
 }
 
+pub(super) fn apply(
+    totals: &mut Totals,
+    entry: &ConsolidationElimination,
+) -> Result<(), ReportError> {
+    for leg in &entry.legs {
+        let value = totals.entry((leg.account_id, leg.unit_id)).or_default();
+        value.0 = add(value.0, leg.debits)?;
+        value.1 = add(value.1, leg.credits)?;
+    }
+    Ok(())
+}
+
 fn eliminated(
     totals: &Totals,
-    schema: &metadata::Schema,
+    schema: &impl Chart,
     intercompany: &BTreeSet<u128>,
     units: &[u32],
     activity: bool,
 ) -> Result<(), ReportError> {
     for &account in intercompany {
-        if activity && !matches!(schema.accounts[&account].account_type, 4 | 5) {
+        if activity && !matches!(schema.account(account)?.account_type, 4 | 5) {
             continue;
         }
         for &unit in units {
@@ -500,7 +510,7 @@ fn eliminated(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn derive(
-    schema: &metadata::Schema,
+    schema: &impl Chart,
     units: &[u32],
     members: &BTreeMap<String, Entity>,
     ownership: &[Ownership],
@@ -540,9 +550,9 @@ pub(super) fn derive(
             return Err(invalid("invalid acquisition allocation metadata"));
         }
         if let Some(gw_acct) = alloc.goodwill_account_id {
-            let Some(acct) = schema.accounts.get(&gw_acct) else {
-                return Err(invalid("goodwill account is unknown"));
-            };
+            let acct = schema
+                .account(gw_acct)
+                .map_err(|_| invalid("goodwill account is unknown"))?;
             if !acct.is_leaf || acct.account_type != 1 {
                 return Err(invalid("goodwill account must be an Asset leaf account"));
             }
@@ -557,11 +567,9 @@ pub(super) fn derive(
             {
                 return Err(invalid("invalid acquisition allocation component"));
             }
-            let Some(acct) = schema.accounts.get(&comp.account_id) else {
-                return Err(invalid(
-                    "acquisition allocation component account is unknown",
-                ));
-            };
+            let acct = schema
+                .account(comp.account_id)
+                .map_err(|_| invalid("acquisition allocation component account is unknown"))?;
             if !acct.is_leaf
                 || comp.account_id == link.investment
                 || link.capital.contains(&comp.account_id)
@@ -696,7 +704,7 @@ pub(super) fn derive(
                         negate(comp.mantissa)?
                     };
                     components_net_debit = add(components_net_debit, signed_debit)?;
-                    if matches!(schema.accounts[&comp.account_id].account_type, 3..=5) {
+                    if matches!(schema.account(comp.account_id)?.account_type, 3..=5) {
                         extra_equity_impact = add(extra_equity_impact, negate(signed_debit)?)?;
                     }
                 }
@@ -826,7 +834,7 @@ pub(super) fn derive(
             .filter(|entry| entry.unit_id == unit && entry.code.starts_with("ELIM-IC-"))
         {
             for leg in &entry.legs {
-                if matches!(schema.accounts[&leg.account_id].account_type, 3..=5) {
+                if matches!(schema.account(leg.account_id)?.account_type, 3..=5) {
                     intercompany_effect =
                         add(intercompany_effect, subtract(leg.credits, leg.debits)?)?;
                 }
@@ -863,6 +871,7 @@ pub(super) fn derive(
 #[cfg(test)]
 mod tests {
     use super::super::AcquisitionAllocation;
+    use super::super::metadata;
     use super::*;
 
     fn declared_fee(key: &str, amount: i128) -> ConsolidationPair {

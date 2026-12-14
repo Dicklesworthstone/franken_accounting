@@ -3608,11 +3608,20 @@ allocations, checks member snapshots and mappings, and reconciles each
 foreign member's functional amounts to the translation lines. Contributions
 that round separately stay separate. Look for `sources_checked: true`.
 
+The verifier then rebuilds the consolidated accounts from those mapped
+balances, repriced lines and reporting-currency adjustments. It recalculates
+intercompany reversals, investment and capital eliminations, and the monetary
+noncontrolling interest (NCI) using half-even rounding. It compares the
+entire financial section, including both statements, byte for byte.
+Look for `group_financials_recomputed: true`. A bare run or a plan alone
+cannot detect every change that preserves the accounting equations.
+
 With sources, `--ownership ENTITY_HEX32:8000` checks an 80% direct stake
 against the included input. The verifier reports the complementary 20%
 noncontrolling interest. Without sources it checks only the arithmetic
-of caller-supplied percentages. These checks do not replay the journals,
-authenticate ownership history or independently recalculate monetary NCI.
+of caller-supplied percentages. Even with sources, the verifier relies on
+the disclosed member folds and stakes. It does not replay the original
+journals or authenticate ownership history.
 Keep the pins separately. A consistent replacement of the complete file
 could otherwise pass.
 

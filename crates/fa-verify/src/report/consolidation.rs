@@ -42,6 +42,52 @@ type Entity = [u8; 16];
 type Balances = BTreeMap<(Entity, u128, u32), (i128, i128)>;
 type Totals = BTreeMap<(u128, u32), (i128, i128)>;
 
+/// Only these chart fields enter the v1 calculation and statement encoding.
+/// A disclosed cross-book chart has no journal lifecycle or policy records.
+#[derive(Clone, Copy)]
+pub(crate) struct GroupAccount<'a> {
+    pub code: &'a str,
+    pub name: &'a str,
+    pub account_type: u8,
+    pub is_leaf: bool,
+}
+
+trait Chart {
+    fn ids(&self) -> impl Iterator<Item = u128>;
+    fn account(&self, id: u128) -> Result<GroupAccount<'_>, ReportError>;
+}
+
+impl Chart for metadata::Schema {
+    fn ids(&self) -> impl Iterator<Item = u128> {
+        self.accounts.keys().copied()
+    }
+
+    fn account(&self, id: u128) -> Result<GroupAccount<'_>, ReportError> {
+        let account = self
+            .accounts
+            .get(&id)
+            .ok_or_else(|| invalid("unknown group account"))?;
+        Ok(GroupAccount {
+            code: &account.code,
+            name: &account.name,
+            account_type: account.account_type,
+            is_leaf: account.is_leaf,
+        })
+    }
+}
+
+impl Chart for BTreeMap<u128, GroupAccount<'_>> {
+    fn ids(&self) -> impl Iterator<Item = u128> {
+        self.keys().copied()
+    }
+
+    fn account(&self, id: u128) -> Result<GroupAccount<'_>, ReportError> {
+        self.get(&id)
+            .copied()
+            .ok_or_else(|| invalid("unknown mapped account"))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConsolidationMember {
     pub code: String,
@@ -765,9 +811,10 @@ pub(super) fn replay(
         &declared.stock,
         &declared.income,
     )?;
+    let at = (&cert.book, &cert.branch, cert.known_at);
     let (balance_sheet, bs_bytes) = statements::build(
-        false,
-        cert,
+        statements::Fold::Stock,
+        at,
         period,
         from,
         through,
@@ -776,8 +823,8 @@ pub(super) fn replay(
         &calculated.stock,
     )?;
     let (income_statement, is_bytes) = statements::build(
-        true,
-        cert,
+        statements::Fold::Activity,
+        at,
         period,
         from,
         through,
@@ -801,7 +848,15 @@ pub(super) fn replay(
         equity.controlling_interest_equity =
             subtract(actual, equity.non_controlling_interest_equity)?;
     }
-    let mut report = VerifiedConsolidation {
+    let run = run_bytes(
+        at,
+        period,
+        &declared.stock,
+        &calculated,
+        &bs_bytes,
+        &is_bytes,
+    )?;
+    let report = VerifiedConsolidation {
         book_id: cert.book,
         branch_id: cert.branch,
         known_at: cert.known_at,
@@ -833,11 +888,9 @@ pub(super) fn replay(
         equity_reconciliations: calculated.equity,
         balance_sheet,
         income_statement,
-        run_digest: [0; 32],
+        run_digest: framed_hash(RUN_FORMAT, &[&run]),
         book_parameters_source: PARAMETERS_SOURCE,
     };
-    let run = run_bytes(&report, &bs_bytes, &is_bytes)?;
-    report.run_digest = framed_hash(RUN_FORMAT, &[&run]);
     let mut output = Writer::default();
     output
         .fixed(OUTPUT_FORMAT)
@@ -878,18 +931,21 @@ pub(super) fn replay(
 }
 
 fn run_bytes(
-    report: &VerifiedConsolidation,
+    (book, branch, known_at): (&Entity, &Entity, u64),
+    period: &str,
+    pairs: &[ConsolidationPair],
+    calculated: &math::Calculation,
     balance_sheet: &[u8],
     income_statement: &[u8],
 ) -> Result<Vec<u8>, ReportError> {
     let mut w = Writer::default();
     w.fixed(RUN_FORMAT)
-        .fixed(&report.book_id)
-        .fixed(&report.branch_id)
-        .u64(report.known_at)
-        .bytes(report.period.as_bytes())
-        .count(report.matched_pairs.len());
-    for pair in &report.matched_pairs {
+        .fixed(book)
+        .fixed(branch)
+        .u64(known_at)
+        .bytes(period.as_bytes())
+        .count(pairs.len());
+    for pair in pairs {
         w.bytes(pair.pair_key.as_bytes())
             .u8(pair.kind.tag())
             .u32(pair.unit_id)
@@ -901,7 +957,7 @@ fn run_bytes(
             .i128(pair.entity_b_net)
             .u8(0); // Native declarations cannot infer an FX difference.
     }
-    for entries in [&report.eliminations, &report.income_eliminations] {
+    for entries in [&calculated.eliminations, &calculated.income_eliminations] {
         w.count(entries.len());
         for entry in entries {
             w.bytes(entry.code.as_bytes())
@@ -923,8 +979,8 @@ fn run_bytes(
             }
         }
     }
-    w.count(report.equity_reconciliations.len());
-    for equity in &report.equity_reconciliations {
+    w.count(calculated.equity.len());
+    for equity in &calculated.equity {
         w.u32(equity.unit_id)
             .i128(equity.parent_total_equity)
             .i128(equity.subsidiaries_total_equity)
@@ -935,4 +991,211 @@ fn run_bytes(
     }
     w.bytes(balance_sheet).bytes(income_statement);
     Ok(w.buf)
+}
+
+/// Reporting-currency inputs independently reconstructed from the source
+/// packet. No amounts from the claimed group output enter this calculation.
+#[derive(Default)]
+pub(crate) struct GroupInputs<'a> {
+    pub accounts: BTreeMap<u128, GroupAccount<'a>>,
+    pub stock_pairs: Vec<ConsolidationPair>,
+    pub income_pairs: Vec<ConsolidationPair>,
+    stock: Balances,
+    activity: Balances,
+    ownership: Vec<Ownership>,
+    openings: Vec<ConsolidationElimination>,
+    closed: Vec<ConsolidationElimination>,
+}
+
+impl GroupInputs<'_> {
+    pub(crate) fn owner(
+        &mut self,
+        parent: Entity,
+        subsidiary: Entity,
+        bps: u16,
+        investment: u128,
+        capital: Vec<u128>,
+        [nci, nci_income]: [Option<u128>; 2],
+    ) {
+        self.ownership.push(Ownership {
+            parent,
+            subsidiary,
+            bps,
+            investment,
+            capital,
+            nci,
+            nci_income,
+            // Native translated runs disallow acquisition allocations.
+            acquisition_allocation: None,
+        });
+    }
+
+    pub(crate) fn record(
+        &mut self,
+        activity: bool,
+        entity: Entity,
+        account: u128,
+        unit: u32,
+        [debits, credits]: [i128; 2],
+    ) -> Result<(), ReportError> {
+        if !self.accounts.account(account)?.is_leaf {
+            return Err(invalid("mapped contribution requires a leaf account"));
+        }
+        let balances = if activity {
+            &mut self.activity
+        } else {
+            &mut self.stock
+        };
+        let key = (entity, account, unit);
+        add_balance(balances, key, true, debits)?;
+        add_balance(balances, key, false, credits)
+    }
+
+    pub(crate) fn record_net(
+        &mut self,
+        activity: bool,
+        entity: Entity,
+        account: u128,
+        unit: u32,
+        net: i128,
+    ) -> Result<(), ReportError> {
+        if net == 0 {
+            return Ok(());
+        }
+        let gross = if net < 0 { [0, negate(net)?] } else { [net, 0] };
+        self.record(activity, entity, account, unit, gross)
+    }
+
+    /// A carried income pair may reverse across both nominal and retained
+    /// accounts. It must have zero aggregate impact on group equity.
+    pub(crate) fn reverse_carry(
+        &mut self,
+        key: &str,
+        unit: u32,
+        opening: Option<[u128; 2]>,
+        portions: &[(Entity, u128, i128)],
+    ) -> Result<(), ReportError> {
+        let mut legs = Vec::new();
+        for &(entity, account, net) in portions {
+            let target = self.accounts.account(account)?;
+            if !target.is_leaf || !matches!(target.account_type, 3..=5) {
+                return Err(invalid(
+                    "carried income requires a nominal or retained account",
+                ));
+            }
+            math::reversing(&mut legs, entity, account, unit, net)?;
+        }
+        if legs.is_empty() {
+            return Ok(());
+        }
+        let (entries, code, description) = match opening {
+            Some([a, b]) => (
+                &mut self.openings,
+                format!("ELIM-IC-OPENING-{key}-U{unit}"),
+                format!(
+                    "Prior income from reciprocal pair {key} (source accounts {a:032x}/{b:032x}) at its retained reporting-currency carrying amounts"
+                ),
+            ),
+            None => (
+                &mut self.closed,
+                format!("ELIM-IC-STOCK-{key}-U{unit}"),
+                format!(
+                    "Complete reciprocal income-pair stock {key} at its nominal and retained carrying accounts"
+                ),
+            ),
+        };
+        entries.push(math::balanced(ConsolidationElimination {
+            code,
+            description,
+            unit_id: unit,
+            legs,
+        })?);
+        Ok(())
+    }
+
+    pub(crate) fn verify_financials(
+        &self,
+        coordinate: &statements::GroupCoordinate<'_>,
+        entities: impl Iterator<Item = Entity>,
+        claimed: &[u8],
+        nci: i128,
+    ) -> Result<(), ReportError> {
+        let members = entities.map(|id| (entity_hex(&id), id)).collect();
+        let units = [coordinate.unit];
+        let mut calculated = math::derive(
+            &self.accounts,
+            &units,
+            &members,
+            &self.ownership,
+            &BTreeSet::new(),
+            &self.stock,
+            &self.activity,
+            &self.stock_pairs,
+            &self.income_pairs,
+        )?;
+        let [equity] = calculated.equity.as_slice() else {
+            return Err(invalid("expected one reporting currency"));
+        };
+        let expected_nci = equity.non_controlling_interest_equity;
+        if expected_nci != nci {
+            return Err(invalid(format!(
+                "NCI equity expected {expected_nci}, observed {nci}"
+            )));
+        }
+        // NCI is attributed from member balances before the reciprocal
+        // reversals. These balanced stock-only legs cannot affect income.
+        let extra = self.openings.iter().chain(&self.closed);
+        for entry in extra.clone() {
+            math::apply(&mut calculated.stock, entry)?;
+        }
+        let index = self.stock_pairs.len();
+        calculated.eliminations.splice(index..index, extra.cloned());
+        let period =
+            std::str::from_utf8(coordinate.period).map_err(|_| invalid("invalid group period"))?;
+        let at = (&coordinate.book, &coordinate.branch, coordinate.known_at);
+        let statement = |fold, totals| {
+            statements::build(
+                fold,
+                at,
+                period,
+                coordinate.from,
+                coordinate.through,
+                &units,
+                &self.accounts,
+                totals,
+            )
+            .map(|(_, bytes)| bytes)
+        };
+        let balance = statement(statements::Fold::Stock, &calculated.stock)?;
+        let income = statement(
+            statements::Fold::ProjectedIncome(&self.activity),
+            &calculated.activity,
+        )?;
+        let expected = run_bytes(
+            at,
+            period,
+            &self.stock_pairs,
+            &calculated,
+            &balance,
+            &income,
+        )?;
+        if expected != claimed {
+            let offset = expected
+                .iter()
+                .zip(claimed)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let section = if offset >= expected.len() - income.len() {
+                "income statement"
+            } else if offset >= expected.len() - income.len() - 4 - balance.len() {
+                "balance sheet"
+            } else {
+                "pair, elimination or equity reconciliation"
+            };
+            return Err(invalid(format!(
+                "{section} differs from member folds at financial byte {offset}"
+            )));
+        }
+        Ok(())
+    }
 }

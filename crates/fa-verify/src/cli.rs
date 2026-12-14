@@ -212,9 +212,11 @@ commands:
                                                 and check opening balances and CTA spreads. Use
                                                 --require-plan to refuse a bare run.
                                                 --require-sources requires an --include-sources export.
-                                                Check member folds and direct stakes against the input
-                                                digest. --ownership then checks a direct stake. Without
-                                                sources it checks caller-supplied partitions only.
+                                                Recompute eliminations, monetary NCI and statements
+                                                from member folds and direct stakes. Pin the input
+                                                and plan digests independently. --ownership then
+                                                checks a direct stake. Without sources it checks
+                                                caller-supplied partitions only.
                                                 Original journals and ownership history are omitted.
   solvency     <envelope> [--expect H] [--pin-maturity OID:DAY ...]
                [--pin-credit OID:MANTISSA ...]

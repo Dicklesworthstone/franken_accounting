@@ -234,6 +234,7 @@ fn checked(v: VerifiedTranslatedMultiBook, expected: &MultiBookCocycleExpectatio
             ("translation_plan_digest", h(&v.translation_plan_digest)),
             ("plan_checked", Json::Bool(v.plan_checked)),
             ("sources_checked", Json::Bool(v.sources_checked)),
+            ("group_financials_recomputed", Json::Bool(v.sources_checked)),
             // A computed identifier alone says nothing about which independent
             // commitments the caller supplied for this invocation.
             (

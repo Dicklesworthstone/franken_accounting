@@ -572,6 +572,7 @@ impl Fixture {
         assert_eq!(result.exit, 0, "{}", result.stdout);
         for field in [
             r#""plan_checked":true"#,
+            r#""group_financials_recomputed":false"#,
             r#""translation_certificate_checked":true"#,
             r#""translation_plan_digest_pinned":true"#,
             r#""journal_replayed":false"#,
@@ -630,6 +631,7 @@ impl Fixture {
         assert_eq!(result.exit, 0, "{}", result.stdout);
         for field in [
             r#""sources_checked":true"#,
+            r#""group_financials_recomputed":true"#,
             r#""plan_checked":true"#,
             r#""ownership_source":"source-input""#,
             r#""nci_bps":2000"#,
@@ -1060,19 +1062,127 @@ fn source_evidence_distinguishes_quiet_activity_from_carried_stock() {
     assert_eq!(f.heads(), before);
 }
 
+fn frame(bytes: &[u8], pos: &mut usize) -> std::ops::Range<usize> {
+    let n = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap()) as usize;
+    *pos += 4;
+    let start = *pos;
+    *pos += n;
+    start..*pos
+}
+
+#[test]
+fn source_replay_refuses_balanced_changes_to_monetary_nci_and_statement_rows() {
+    use fa_verify::multi_book::verify_translated_multi_book_cocycle;
+
+    let f = Fixture::new();
+    let before = f.heads();
+    let report = f.report("money.json", &f.march, &[]);
+    assert_group(&report, "13400.00 USD", "1800.00 USD", "1152.00 USD");
+    let bytes = f.check_sources("money.json", &f.march, &report);
+    let mut cursor = b"fa:translated-multi-book-sources:v1".len();
+    let run = frame(&bytes, &mut cursor);
+    let verify = |file: &[u8]| verify_translated_multi_book_cocycle(file, &Default::default());
+    let check = |file: &[u8], reason: &str| {
+        // The altered output still passes the bare report's balancing and
+        // formula checks. The additional evidence must reject it without pins.
+        let bare = verify(&file[run.clone()]).unwrap();
+        assert_eq!(bare.consolidated_total_equity, 1_340_000);
+        let err = verify(file).unwrap_err();
+        assert_eq!(err.predicate, "multi_book_group_replay", "{err}");
+        assert!(err.message.contains(reason), "{err}");
+        let args = ["multi-book", "report.bin", "--require-sources", "--json"].map(str::to_owned);
+        let result = fa_verify::cli::run(&args, &|_| Ok(file.to_vec()));
+        assert_eq!(result.exit, 8, "{}", result.stdout);
+        assert!(result.stdout.contains(reason), "{}", result.stdout);
+    };
+    let start = |magic: &[u8]| {
+        let mut offsets = bytes[run.clone()]
+            .windows(magic.len())
+            .enumerate()
+            .filter_map(|(i, w)| (w == magic).then_some(run.start + i));
+        let pair = [offsets.next().unwrap(), offsets.next().unwrap()];
+        assert!(offsets.next().is_none());
+        pair
+    };
+    let [balance, income] = start(b"FA-STATEMENT\0");
+    let change = |file: &mut [u8], at: usize, from: i128, to: i128| {
+        assert_eq!(&file[at..at + 16], &from.to_le_bytes());
+        file[at..at + 16].copy_from_slice(&to.to_le_bytes());
+    };
+    // Shift one cent from controlling to minority equity. Compensate in
+    // equity eliminations to keep both reconciliation equations exact.
+    let mut shifted = bytes.clone();
+    let equity = balance - 4 - 6 * 16;
+    change(&mut shifted, equity + 2 * 16, -740_000, -740_001);
+    change(&mut shifted, equity + 3 * 16, 180_000, 180_001);
+    change(&mut shifted, equity + 4 * 16, 1_160_000, 1_159_999);
+    check(&shifted, "NCI equity expected 180000, observed 180001");
+
+    // Increase both sides of an NCI allocation. This preserves the entry's
+    // debit/credit equality as well as every reported financial total.
+    let mut allocation = bytes.clone();
+    let prefix = b"ELIM-NCI-";
+    let mut at = run.start
+        + bytes[run.clone()]
+            .windows(prefix.len())
+            .position(|w| w == prefix)
+            .unwrap()
+        - 4;
+    let _code = frame(&bytes, &mut at);
+    let _description = frame(&bytes, &mut at);
+    at += 4; // reporting unit
+    assert_eq!(bytes[at..at + 4], 2u32.to_le_bytes());
+    for leg in [at + 4, at + 4 + 68] {
+        let debit = leg + 16 + 16 + 4;
+        let amount = if bytes[debit..debit + 16] == [0; 16] {
+            debit + 16
+        } else {
+            debit
+        };
+        let n = i128::from_le_bytes(bytes[amount..amount + 16].try_into().unwrap());
+        assert!(n > 0);
+        change(&mut allocation, amount, n, n + 1);
+    }
+    check(
+        &allocation,
+        "pair, elimination or equity reconciliation differs",
+    );
+
+    // Change revenue and expenses by the same cent, preserving net income.
+    let mut inflated = bytes.clone();
+    for amount in [216_000i128, 100_800] {
+        let at = bytes[income..run.end]
+            .windows(16)
+            .position(|w| w == amount.to_le_bytes())
+            .unwrap();
+        change(&mut inflated, income + at, amount, amount + 1);
+    }
+    check(&inflated, "income statement differs");
+
+    // Keep both sides of the balance sheet equal by shifting gross assets
+    // and liabilities together, leaving posted and total equity unchanged.
+    let mut gross = bytes.clone();
+    let mut values = bytes[balance..income]
+        .windows(16)
+        .enumerate()
+        .filter_map(|(i, w)| (w == 1_340_000i128.to_le_bytes()).then_some(balance + i));
+    let assets = values.next().unwrap();
+    let _total_equity = values.next().unwrap();
+    let liabilities_and_equity = values.next().unwrap();
+    assert!(values.next().is_none());
+    change(&mut gross, assets, 1_340_000, 1_340_001);
+    let liabilities = assets + 16 + 4 + "liabilities".len() + 4 + "Liabilities".len() + 8;
+    change(&mut gross, liabilities, 0, 1);
+    change(&mut gross, liabilities_and_equity, 1_340_000, 1_340_001);
+    check(&gross, "balance sheet differs");
+    assert_eq!(f.heads(), before);
+}
+
 #[test]
 fn source_evidence_binds_direct_ownership_and_rejects_balanced_income_substitution() {
     use fa_verify::multi_book::{
         TRANSLATED_MULTI_BOOK_FORMAT, verify_translated_multi_book_cocycle,
     };
-
-    fn frame(bytes: &[u8], pos: &mut usize) -> std::ops::Range<usize> {
-        let n = u32::from_le_bytes(bytes[*pos..*pos + 4].try_into().unwrap()) as usize;
-        *pos += 4;
-        let start = *pos;
-        *pos += n;
-        start..*pos
-    }
 
     let f = Fixture::new();
     let before = f.heads();
@@ -1113,6 +1223,34 @@ fn source_evidence_binds_direct_ownership_and_rejects_balanced_income_substituti
     let input = frame(&bytes, &mut cursor);
     assert!(frame(&bytes, &mut cursor).is_empty());
     assert!(frame(&bytes, &mut cursor).is_empty());
+    let reseal = |file: &mut [u8]| {
+        let hash = fa_model::domain_digest(
+            b"fa:multi-book-consolidation-input:v1",
+            &[&file[input.clone()]],
+        );
+        let slot = run.start + TRANSLATED_MULTI_BOOK_FORMAT.len();
+        file[slot..slot + 32].copy_from_slice(&hash);
+    };
+    // A one-basis-point change still partitions exactly with the new
+    // minority share. Even with the digest resealed and no ownership pin,
+    // the parent's investment must agree with its share of capital.
+    let mut diluted = bytes.clone();
+    let stake = [&foreign.entity_id[..], &8000u16.to_le_bytes()].concat();
+    let at = input.start
+        + bytes[input.clone()]
+            .windows(stake.len())
+            .rposition(|w| w == stake)
+            .unwrap()
+        + foreign.entity_id.len();
+    diluted[at..at + 2].copy_from_slice(&7999u16.to_le_bytes());
+    reseal(&mut diluted);
+    let error = verify(&diluted).unwrap_err();
+    assert_eq!(error.predicate, "multi_book_group_replay", "{error}");
+    assert!(
+        error.message.contains("parent investment differs"),
+        "{error}"
+    );
+
     let mut altered = bytes.clone();
     for (debit, credit, side) in [(100_000i128, 0i128, 0), (0, 300_000, 16)] {
         let row = [
@@ -1135,9 +1273,7 @@ fn source_evidence_binds_direct_ownership_and_rejects_balanced_income_substituti
     );
     // Even without a trusted pin, recomputing the input commitment cannot
     // disguise the disagreement with the individual translated lines.
-    let new = fa_model::domain_digest(b"fa:multi-book-consolidation-input:v1", &[&altered[input]]);
-    let slot = run.start + TRANSLATED_MULTI_BOOK_FORMAT.len();
-    altered[slot..slot + 32].copy_from_slice(&new);
+    reseal(&mut altered);
     let error = verify(&altered).unwrap_err();
     assert_eq!(error.predicate, "multi_book_sources", "{error}");
     assert_eq!(error.coordinates.member_id, Some(foreign.entity_id));
@@ -2017,6 +2153,23 @@ fn native_current_rate_cli_carries_prior_intercompany_income_through_history() {
     assert_eq!(carry.pair_key, "service-fee");
     assert_eq!(carry.functional_net, 100_000);
     assert_eq!(carry.reporting_net, 72_000);
+    // The bare file has no independent way to bind a functional carry.
+    // A source export supplies both its opening and period activity.
+    let mut packet = std::fs::read(f.dir.join("april-paired.json.sources")).unwrap();
+    let mut cursor = b"fa:translated-multi-book-sources:v1".len();
+    let run = frame(&packet, &mut cursor);
+    assert_eq!(&packet[run.clone()], bytes.as_slice());
+    let at = run.end - 32;
+    assert_eq!(packet[at..at + 16], 100_000i128.to_le_bytes());
+    packet[at..at + 16].copy_from_slice(&100_001i128.to_le_bytes());
+    fa_verify::multi_book::verify_translated_multi_book_cocycle(&packet[run], &Default::default())
+        .unwrap();
+    let mismatch =
+        fa_verify::multi_book::verify_translated_multi_book_cocycle(&packet, &Default::default())
+            .unwrap_err();
+    assert_eq!(mismatch.coordinates.member_id, Some(carry.entity_id));
+    assert_eq!(mismatch.coordinates.pair_id.as_deref(), Some("service-fee"));
+    assert!(mismatch.message.contains("opening plus translated income"));
     // The v1 extension ends with this single reporting net. A one-cent
     // change must disagree with March's opening reversal even without pins.
     let mut forged = bytes;

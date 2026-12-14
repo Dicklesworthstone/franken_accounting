@@ -3,7 +3,7 @@
 
 use super::{
     INTERCOMPANY_CARRY_FORMAT, MAX_GROUP_BYTES, MAX_LINES, MAX_MEMBERS, MultiBookVerifyError,
-    VerifiedMemberCocycle, add, domain_digest_one, fail, sub,
+    VerifiedIntercompanyCarry, VerifiedMemberCocycle, add, domain_digest_one, fail, sub,
 };
 use crate::codec::Reader;
 use crate::report::{RateTerms, convert_magnitude, law_oid, rate_terms};
@@ -145,6 +145,7 @@ pub(super) struct Member {
     pub retained: u128,
     pub cta: u128,
     pub closed: bool,
+    pub openings: BTreeMap<String, VerifiedIntercompanyCarry>,
     opening: [i128; 3],
     layers: BTreeMap<Layer, Lots>,
     closing: Rate,
@@ -240,6 +241,7 @@ impl Member {
             retained,
             cta,
             closed,
+            openings: BTreeMap::new(),
             opening,
             layers,
             closing,
@@ -292,7 +294,16 @@ impl Member {
         .map_err(|e| fail("multi_book_arithmetic", e.to_string()))
     }
 
-    pub(super) fn check_line(&mut self, line: Line) -> Result<(), Error> {
+    pub(super) fn convert_pair(&self, value: i128, income: bool) -> Result<i128, Error> {
+        let rate = if income { &self.average } else { &self.closing };
+        let magnitude = value
+            .checked_abs()
+            .ok_or_else(|| invalid("pair magnitude overflow"))?;
+        let result = self.convert(magnitude, rate)?;
+        Ok(if value < 0 { -result } else { result })
+    }
+
+    pub(super) fn check_line(&mut self, line: &Line) -> Result<(), Error> {
         let selected = match line.kind {
             1 | 2 => &self.closing,
             4 | 5 => &self.average,
@@ -495,7 +506,7 @@ impl Plan {
                 if movement {
                     read_movements(&mut r, member).map_err(|e| e.member(id))?;
                 } else {
-                    read_openings(&mut r, id, &mut total).map_err(|e| e.member(id))?;
+                    read_openings(&mut r, id, &mut total, member).map_err(|e| e.member(id))?;
                 }
             }
         }
@@ -550,7 +561,12 @@ fn read_movements(r: &mut Reader<'_>, member: &mut Member) -> Result<(), Error> 
     Ok(())
 }
 
-fn read_openings(r: &mut Reader<'_>, entity: Entity, total: &mut usize) -> Result<(), Error> {
+fn read_openings(
+    r: &mut Reader<'_>,
+    entity: Entity,
+    total: &mut usize,
+    member: &mut Member,
+) -> Result<(), Error> {
     let count = r.count(4096, 69, "opening.rows")?;
     if count == 0 {
         return Err(invalid("empty intercompany opening list"));
@@ -560,10 +576,10 @@ fn read_openings(r: &mut Reader<'_>, entity: Entity, total: &mut usize) -> Resul
     for _ in 0..count {
         let key = std::str::from_utf8(r.bytes(64, "opening.key")?)
             .map_err(|_| invalid("invalid opening key"))?;
-        r.u128("opening.account")?;
+        let account_id = r.u128("opening.account")?;
         let other = r.fixed::<16>("opening.counterparty")?;
-        r.i128("opening.functional")?;
-        r.i128("opening.reporting")?;
+        let functional_net = r.i128("opening.functional")?;
+        let reporting_net = r.i128("opening.reporting")?;
         if key.is_empty()
             || key.trim() != key
             || key.contains('\0')
@@ -572,6 +588,17 @@ fn read_openings(r: &mut Reader<'_>, entity: Entity, total: &mut usize) -> Resul
         {
             return Err(invalid("invalid intercompany opening").pair(key));
         }
+        member.openings.insert(
+            key.to_owned(),
+            VerifiedIntercompanyCarry {
+                entity_id: entity,
+                pair_key: key.to_owned(),
+                account_id,
+                counterparty_entity: other,
+                functional_net,
+                reporting_net,
+            },
+        );
     }
     Ok(())
 }
