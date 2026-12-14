@@ -782,6 +782,51 @@ fn native_current_rate_review_replays_the_original_rate_history_after_a_backdate
         ],
     );
     assert_april(&replayed);
+    let export = |review: &str, pin: &str, file: &str| {
+        f.run(
+            &f.group,
+            &[
+                "consolidate",
+                "--period",
+                april.period,
+                "--input",
+                &locations,
+                "--review",
+                review,
+                "--digest",
+                pin,
+                "--output",
+                file,
+            ],
+        )
+    };
+    // A self-consistent replacement file hash is not a source replay. A
+    // failed comparison must not leave a seemingly verified file behind.
+    let forged = saved.replacen(text(&report, "run_digest"), &"aa".repeat(32), 1);
+    assert_ne!(forged, saved);
+    let forged_pin = fa_verify::blake3::hex(&fa_model::domain_digest(
+        b"fa:native-consolidation-review:v1",
+        &[forged.as_bytes()],
+    ));
+    f.file("altered.review", &forged);
+    let (exit, failure) = export("altered.review", &forged_pin, "rejected.bin");
+    assert_eq!(exit, 8, "{failure}");
+    assert!(failure.contains("recomputation"), "{failure}");
+    assert!(!f.dir.join("rejected.bin").exists());
+    let (exit, result) = export("april.review", digest, "reviewed.bin");
+    assert_eq!(exit, 0, "{result}");
+    let exported = data(&result);
+    assert_eq!(exported.get("review_verified"), Some(&Json::Bool(true)));
+    assert_eq!(text(&exported, "review_digest"), digest);
+    assert_eq!(text(&exported, "run_digest"), text(&report, "run_digest"));
+    let bytes = std::fs::read(f.dir.join("reviewed.bin")).unwrap();
+    let offline =
+        fa_verify::multi_book::verify_translated_multi_book_cocycle(&bytes, &Default::default())
+            .unwrap();
+    assert_eq!(
+        fa_verify::blake3::hex(&offline.run_digest),
+        text(&exported, "translation_run_digest"),
+    );
     let mut expected = report;
     set(&mut expected, "review_verified", Json::Bool(true));
     assert_eq!(

@@ -178,11 +178,49 @@ pub(crate) struct GroupCoordinate<'a> {
 }
 
 impl GroupCoordinate<'_> {
-    pub(crate) fn check_statement(
+    pub(crate) fn check_statements(
         &self,
-        bytes: &[u8],
+        balance: &[u8],
+        income: &[u8],
+        equity: i128,
+    ) -> Result<BTreeMap<u128, u8>, ReportError> {
+        let mut stock = self.statement_mappings(balance, Some(equity))?;
+        let mut activity = self.statement_mappings(income, None)?;
+        let stock_count = stock.count(1_000_000, 30, "balance.mappings")?;
+        let mut remaining = activity.count(stock_count, 30, "income.mappings")?;
+        let mut accounts = BTreeMap::new();
+        let mut last_code = "";
+        for _ in 0..stock_count {
+            let mapped = mapping(&mut stock, BALANCE)?;
+            let (id, code, _, kind) = mapped;
+            if code <= last_code || accounts.insert(id, kind).is_some() {
+                return Err(invalid(format!(
+                    "duplicate or unordered group account {code}"
+                )));
+            }
+            last_code = code;
+            // Both statements use the same chart in code order. Match the
+            // income projection in lockstep, including the account names.
+            if matches!(kind, 4 | 5) {
+                if remaining == 0 || mapping(&mut activity, INCOME)? != mapped {
+                    return Err(invalid(format!("income mapping differs for {code}")));
+                }
+                remaining -= 1;
+            }
+        }
+        if remaining != 0 {
+            return Err(invalid("extra income account mappings"));
+        }
+        stock.finish("group balance sheet")?;
+        activity.finish("group income statement")?;
+        Ok(accounts)
+    }
+
+    fn statement_mappings<'a>(
+        &self,
+        bytes: &'a [u8],
         balance_equity: Option<i128>,
-    ) -> Result<(), ReportError> {
+    ) -> Result<Reader<'a>, ReportError> {
         let activity = balance_equity.is_none();
         let (name, lines) = if activity {
             ("income-statement", INCOME)
@@ -245,30 +283,7 @@ impl GroupCoordinate<'_> {
             }
             values.push(value);
         }
-        let mut last = None;
-        for _ in 0..r.count(1_000_000, 30, "statement.mappings")? {
-            let id = r.u128("mapping.account")?;
-            let code = core::str::from_utf8(r.bytes(64, "mapping.code")?)
-                .map_err(|_| invalid("invalid account code"))?;
-            core::str::from_utf8(r.bytes(1024, "mapping.name")?)
-                .map_err(|_| invalid("invalid account name"))?;
-            let account_type = r.u8("mapping.kind")?;
-            let leaf = r.present("mapping.leaf")?;
-            let target = r.bytes(64, "mapping.line")?;
-            if !leaf
-                || last
-                    .replace((code, id))
-                    .is_some_and(|previous| previous >= (code, id))
-                || !lines.iter().any(|line| {
-                    matches!(line.source, Source::Account { kind, .. } if kind == account_type)
-                        && line.code.as_bytes() == target
-                })
-            {
-                return Err(invalid(format!("invalid {name} mapping for {code}")));
-            }
-        }
-        r.finish("group statement")?;
-        Ok(())
+        Ok(r)
     }
 
     #[cfg(test)]
@@ -307,9 +322,48 @@ impl GroupCoordinate<'_> {
                 .count(1)
                 .i128(*value);
         }
-        w.count(0);
+        w.count(2);
+        for (id, code, name, kind, line) in [
+            (8, "4000", "Service revenue", 4, "revenue"),
+            (9, "5000", "Service expense", 5, "expense"),
+        ] {
+            let target = if activity {
+                line.into()
+            } else {
+                format!("unclosed_{line}")
+            };
+            w.u128(id)
+                .bytes(code.as_bytes())
+                .bytes(name.as_bytes())
+                .u8(kind)
+                .u8(1)
+                .bytes(target.as_bytes());
+        }
         w.buf
     }
+}
+
+fn mapping<'a>(
+    r: &mut Reader<'a>,
+    lines: &[Line],
+) -> Result<(u128, &'a str, &'a str, u8), ReportError> {
+    let id = r.u128("mapping.account")?;
+    let code = core::str::from_utf8(r.bytes(64, "mapping.code")?)
+        .map_err(|_| invalid("invalid account code"))?;
+    let name = core::str::from_utf8(r.bytes(1024, "mapping.name")?)
+        .map_err(|_| invalid("invalid account name"))?;
+    let account_type = r.u8("mapping.kind")?;
+    let leaf = r.present("mapping.leaf")?;
+    let target = r.bytes(64, "mapping.line")?;
+    if !leaf
+        || !lines.iter().any(|line| {
+            matches!(line.source, Source::Account { kind, .. } if kind == account_type)
+                && line.code.as_bytes() == target
+        })
+    {
+        return Err(invalid(format!("invalid statement mapping for {code}")));
+    }
+    Ok((id, code, name, account_type))
 }
 
 #[allow(clippy::too_many_arguments)]

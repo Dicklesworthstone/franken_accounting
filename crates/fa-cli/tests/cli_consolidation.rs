@@ -441,6 +441,14 @@ fn multi_book_consolidation_and_verify_e2e() {
     let receipt = verify("native.bin", 0);
     assert!(receipt.contains(r#""verdict":"verified""#), "{receipt}");
     assert!(
+        receipt.contains(r#""translation_certificate_checked":true"#),
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains(r#""rate_pinned_line_count":0"#),
+        "{receipt}"
+    );
+    assert!(
         receipt.contains(r#""ending_cumulative_cta_credit":"56000""#),
         "{receipt}"
     );
@@ -702,6 +710,11 @@ fn multi_book_consolidation_and_verify_e2e() {
         .expect("pure-std fa-verify must accept authentic producer bytes");
     assert_eq!(verified.run_digest, run_digest);
     assert_eq!(verified.members.len(), 1);
+    assert!(verified.members[0].translation_certificate_checked);
+    assert_eq!(
+        verified.members[0].rate_pinned_line_count,
+        verified.members[0].line_count
+    );
     assert_eq!(
         verified.members[0].delta_cta_credit,
         audit.members[0].observed_cta_mantissa

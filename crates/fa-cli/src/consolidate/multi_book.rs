@@ -941,6 +941,12 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let retaining = matches!(action, Some(JournalAction::Retain));
     let mode = review::Mode::parse(args)?;
     let certification = certification::Request::parse(args)?;
+    if output.is_some() && (retaining || mode.exporting() || certification.is_some()) {
+        return Err(usage(
+            "translated --output is a read-only export and must be the only output file",
+            "run retention, --review-out or certification separately, then use --output with a manifest or with --review and --digest",
+        ));
+    }
     if retaining && mode.exporting() {
         return Err(usage(
             "export a read-only elimination preview or an already reviewed Workpaper separately from retention",
@@ -949,25 +955,21 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let export_run = output.is_some() || mode.exporting() || certification.is_some();
     let principal = ctx.principal(args);
-    // Produce covers translated export, review export and certification.
-    // Post covers elimination retention. A command that does both needs both.
-    let (capability, extra_ops): (_, &[fa_policy::Op]) = match (export_run, retaining) {
-        (true, true) => (
-            ctx.capability(args, &["read", "produce", "post"])?,
-            &[fa_policy::Op::Produce],
-        ),
-        (true, false) => (
+    // Retention only writes to the group. Exports require Produce on every book.
+    let (capability, group_ops, extra_ops): (_, &[fa_policy::Op], &[fa_policy::Op]) = if retaining {
+        (
+            ctx.capability(args, &["read", "post"])?,
+            &[fa_policy::Op::Post],
+            &[],
+        )
+    } else if export_run {
+        (
             ctx.capability(args, &["read", "produce"])?,
             &[fa_policy::Op::Produce],
-        ),
-        (false, true) => (ctx.capability(args, &["read", "post"])?, &[]),
-        (false, false) => (ctx.capability(args, &["read"])?, &[]),
-    };
-    let group_ops: &[fa_policy::Op] = match (export_run, retaining) {
-        (true, true) => &[fa_policy::Op::Produce, fa_policy::Op::Post],
-        (false, true) => &[fa_policy::Op::Post],
-        (true, false) => &[fa_policy::Op::Produce],
-        (false, false) => &[],
+            &[fa_policy::Op::Produce],
+        )
+    } else {
+        (ctx.capability(args, &["read"])?, &[], &[])
     };
     let (group_directory, _) = ctx.books.locate(args)?;
     let mut book = ctx.books.open_admitted(args, |book| {
@@ -1136,7 +1138,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     } else {
         None
     };
-    let (report, member_times) = run_period(
+    let (mut report, member_times) = run_period(
         &mut book,
         period,
         known_at,
@@ -1145,6 +1147,34 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &reader,
         &input.selection,
     )?;
+    let journal = action
+        .map(|action| {
+            JournalView::execute(
+                &mut book,
+                &capability,
+                action,
+                &report,
+                superseded.as_ref().or(previous.as_ref()),
+            )
+        })
+        .transpose()?;
+    // A saved review binds the native run (including the translated bytes)
+    // before any file is exported. Compare that exact view first. The three
+    // file-specific digests belong only to the successful export receipt.
+    let pending = review
+        .as_ref()
+        .and_then(|_| report.translation_artifact.take());
+    let mut view = super::native_view(&book, &report, &member_times, journal.as_ref())?;
+    let status = if let Some(mut review) = review {
+        review.capture(&report, &input.members, group_time.as_ref(), &view)?;
+        Some(review.finish(&ctx.files)?)
+    } else {
+        None
+    };
+    if let Some(artifact) = pending {
+        report.translation_artifact = Some(artifact);
+        view = super::native_view(&book, &report, &member_times, journal.as_ref())?;
+    }
     if let Some(path) = output {
         let artifact = report.translation_artifact.as_ref().ok_or_else(|| {
             Fail::Internal("native consolidation omitted the requested translated run".into())
@@ -1163,24 +1193,6 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "--output",
         )?;
     }
-    let journal = action
-        .map(|action| {
-            JournalView::execute(
-                &mut book,
-                &capability,
-                action,
-                &report,
-                superseded.as_ref().or(previous.as_ref()),
-            )
-        })
-        .transpose()?;
-    let mut view = super::native_view(&book, &report, &member_times, journal.as_ref())?;
-    let status = if let Some(mut review) = review {
-        review.capture(&report, &input.members, group_time.as_ref(), &view)?;
-        Some(review.finish(&ctx.files)?)
-    } else {
-        None
-    };
     if let Some(request) = certification {
         let Some((digest, true)) = status.as_ref() else {
             return Err(review::mismatch(

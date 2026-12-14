@@ -1570,6 +1570,28 @@ fn translated_output_rejects_incompatible_requests_without_creating_files() {
         ),
         (
             vec![
+                "--input",
+                &manifest,
+                "--output",
+                "retain.bin",
+                "--eliminations",
+                "retain",
+            ],
+            2,
+        ),
+        (
+            vec![
+                "--input",
+                &manifest,
+                "--output",
+                "review.bin",
+                "--review-out",
+                "second.review",
+            ],
+            2,
+        ),
+        (
+            vec![
                 "--input", &manifest, "--output", "one.bin", "--output", "two.bin",
             ],
             2,
@@ -1586,6 +1608,9 @@ fn translated_output_rejects_incompatible_requests_without_creating_files() {
         "-",
         "base.bin",
         "cert.bin",
+        "retain.bin",
+        "review.bin",
+        "second.review",
         "one.bin",
         "two.bin",
     ] {
