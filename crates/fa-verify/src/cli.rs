@@ -154,6 +154,7 @@ commands:
                                                 conditional additive scenario mathematics;
                                                 historical admission and native markers unjudged
   report       <bundle> --key K... [--checkpoint C] [--receipt R] [--expect H] [--expect-utc-ns N]
+               [--pin-maturity OID:DAY ...]        require selected unpaid cash-flow installments
                [--units N,N,... | --base-unit N | --equity-diff-request Q] [--view detail]
                [--subledger CODE --control-account A --through D --known-at N]
                [--external-feed FEED --control-account A --through D --known-at N [--population-manifest FILE | --reviewed-population-manifest FILE]]
@@ -463,6 +464,7 @@ fn admitted(command: &str) -> &'static [&'static str] {
         ],
         "report" => &[
             "--key",
+            "--pin-maturity",
             "--receipt",
             "--checkpoint",
             "--expect",
@@ -1718,6 +1720,7 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
         }
         "report" => {
             let file = subject(args, "a report bundle file")?;
+            let maturity_pins = solvency::maturity_pins(args)?;
             let expected_utc_ns = args
                 .one("--expect-utc-ns")
                 .map(expected_report_instant)
@@ -2234,6 +2237,9 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
                     }
                     if let Some(procedure) = &report.procedure {
                         checks.extend(procedure_checks(procedure));
+                    }
+                    if !maturity_pins.is_empty() {
+                        checks.push(solvency::report_maturities(&report, &maturity_pins));
                     }
                     if let Some(lots) = &report.lots {
                         checks.extend(lots_checks(lots));

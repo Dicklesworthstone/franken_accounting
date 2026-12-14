@@ -292,6 +292,41 @@ fn check_signed_liquidity(f: &Fixture, paths: &[Json]) {
             .find_map(|check| check.get("detail")?.get("liquidity_envelopes")?.as_arr())
             .expect("the independent report verifier publishes the reconstructed paths");
         assert_eq!(independent, rows(data(&events[0]), "liquidity_envelopes"));
+        let oid = text(&paths[0], "triggering_obligation_oid");
+        let due = fa_time::DateDay::from_ymd(2026, 5, 15).unwrap().0;
+        let verify_pin = |pin: &str| {
+            Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+                .arg("report")
+                .arg(&bundle)
+                .args(["--key", key, "--receipt"])
+                .arg(&receipt)
+                .args(["--pin-maturity", pin, "--json"])
+                .output()
+                .unwrap()
+        };
+        let matched = verify_pin(&format!("{oid}:{due}"));
+        assert_eq!(matched.status.code(), Some(0));
+        assert!(
+            String::from_utf8(matched.stdout)
+                .unwrap()
+                .contains("solvency_maturities")
+        );
+        let changed = verify_pin(&format!("{oid}:{}", due + 1));
+        let diagnostic = String::from_utf8(changed.stdout).unwrap();
+        assert_eq!(changed.status.code(), Some(8), "{diagnostic}");
+        assert!(diagnostic.contains("solvency_maturity_tamper"));
+        assert!(diagnostic.contains(&format!("obligation_oid={oid}")));
+        assert!(diagnostic.contains(&format!(
+            "headroom_delta=-15000 headroom_from_day={due} headroom_through_day={due}"
+        )));
+        let missing = verify_pin(&format!("{}:{due}", "00".repeat(32)));
+        assert_eq!(missing.status.code(), Some(8));
+        assert!(
+            String::from_utf8(missing.stdout)
+                .unwrap()
+                .contains("absent")
+        );
+        assert_eq!(verify_pin("invalid").status.code(), Some(2));
     }
 }
 

@@ -1593,6 +1593,38 @@ fn report_expectation_is_a_digest_and_invalid_syntax_precedes_io() {
 }
 
 #[test]
+fn report_maturity_pins_are_unique_and_checked_before_io() {
+    let key = key_hex();
+    let oid = "1a".repeat(32);
+    let first = format!("{oid}:-1");
+    let other = format!("{}:2", "03".repeat(32));
+    let args = |second: &str| {
+        [
+            "report",
+            "missing",
+            "--key",
+            &key,
+            "--pin-maturity",
+            &first,
+            "--pin-maturity",
+            second,
+        ]
+        .map(str::to_string)
+    };
+    let no_read = |_: &str| -> std::io::Result<Vec<u8>> { panic!("unexpected file access") };
+    for bad in [
+        &first,
+        &format!("{oid}:2"),
+        &format!("{}:2147483648", "03".repeat(32)),
+        "bad:4",
+    ] {
+        assert_eq!(run(&args(bad), &no_read).exit, EXIT_USAGE, "{bad}");
+    }
+    let missing = |_: &str| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "fixture"));
+    assert_eq!(run(&args(&other), &missing).exit, EXIT_IO);
+}
+
+#[test]
 fn recipient_instant_usage_is_checked_before_io() {
     let key = key_hex();
     let no_read = |_: &str| -> std::io::Result<Vec<u8>> { panic!("unexpected file access") };

@@ -83,6 +83,37 @@ pub struct EnvelopeOutflow {
     pub amount_mantissa: i128,
 }
 
+impl EnvelopeOutflow {
+    fn check_maturity(
+        &self,
+        pinned_due: i32,
+        as_of: i32,
+        horizon_end: i32,
+    ) -> Result<(), SolvencyVerifyError> {
+        let due = self.due_date;
+        if pinned_due == due {
+            return Ok(());
+        }
+        // Both paths pay arrears on the opening day. From the later payment
+        // onward the two balances agree. Only distinct days reach this point.
+        let from = as_of.max(due.min(pinned_due));
+        let through = horizon_end.min(due.max(pinned_due) - 1);
+        let delta = if due < pinned_due {
+            sub(0, self.amount_mantissa, "earlier maturity headroom")?
+        } else {
+            self.amount_mantissa
+        };
+        Err(fail(
+            "solvency_maturity_tamper",
+            format!(
+                "obligation_oid={} due_date mismatch: expected_due_date={pinned_due} observed_due_date={due} {}",
+                hex32(&self.obligation_oid),
+                headroom_effect(from, through, delta)
+            ),
+        ))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EnvelopeInflow {
     pub inflow_oid: [u8; 32],
@@ -194,34 +225,16 @@ pub fn verify_cash_flow_liquidity_envelope(
                 ),
             ));
         }
-        if let Some(&pinned_due) = expectation.pinned_obligation_due_dates.get(&obligation_oid)
-            && pinned_due != due_date
-        {
-            // Both paths pay overdue amounts on the opening day. From the
-            // later payment onward the two balances agree again.
-            let from = as_of.max(due_date.min(pinned_due));
-            // The larger of two distinct civil days is strictly above i32::MIN.
-            let through = horizon_end.min(due_date.max(pinned_due) - 1);
-            let delta = if due_date < pinned_due {
-                sub(0, amount_mantissa, "earlier maturity headroom")?
-            } else {
-                amount_mantissa
-            };
-            return Err(fail(
-                "solvency_maturity_tamper",
-                format!(
-                    "obligation_oid={} due_date mismatch: expected_due_date={pinned_due} observed_due_date={due_date} {}",
-                    hex32(&obligation_oid),
-                    headroom_effect(from, through, delta)
-                ),
-            ));
-        }
-        seen_obligations.insert(obligation_oid);
-        outflows.push(EnvelopeOutflow {
+        let outflow = EnvelopeOutflow {
             obligation_oid,
             due_date,
             amount_mantissa,
-        });
+        };
+        if let Some(&pinned_due) = expectation.pinned_obligation_due_dates.get(&obligation_oid) {
+            outflow.check_maturity(pinned_due, as_of, horizon_end)?;
+        }
+        seen_obligations.insert(obligation_oid);
+        outflows.push(outflow);
     }
     for (&oid, &pinned_due) in &expectation.pinned_obligation_due_dates {
         if pinned_due <= horizon_end && !seen_obligations.contains(&oid) {
@@ -453,12 +466,49 @@ pub fn verify_cash_flow_liquidity_envelope(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedScheduledLiquidity {
     pub envelope: VerifiedLiquidityEnvelope,
+    /// Unpaid installments selected by the signed horizon, including funded ones.
+    pub outflows: Vec<EnvelopeOutflow>,
     /// Original entry, leg, contractual due day and amount after relief.
     pub triggering_installment: Option<(u128, u16, i32, i128)>,
 }
 
 /// Envelopes by native unit and optional legal entity in a scheduled report.
 pub type VerifiedLiquidityEnvelopes = BTreeMap<(u32, Option<u128>), VerifiedScheduledLiquidity>;
+
+/// A report pin asserts membership as well as the original contractual date.
+/// Never match a missing installment to a different entry, scope or due day.
+pub(crate) fn check_report_maturities(
+    scopes: Option<&VerifiedLiquidityEnvelopes>,
+    pins: &BTreeMap<[u8; 32], i32>,
+) -> Result<(), SolvencyVerifyError> {
+    let mut matched = BTreeSet::new();
+    for scope in scopes.into_iter().flat_map(BTreeMap::values) {
+        for outflow in &scope.outflows {
+            let oid = outflow.obligation_oid;
+            if let Some(&day) = pins.get(&oid) {
+                if !matched.insert(oid) {
+                    return Err(fail(
+                        "solvency_maturity_tamper",
+                        format!("ambiguous obligation_oid={} in report", hex32(&oid)),
+                    ));
+                }
+                outflow.check_maturity(day, scope.envelope.as_of, scope.envelope.horizon_end)?;
+            }
+        }
+    }
+    for (oid, day) in pins {
+        if !matched.contains(oid) {
+            return Err(fail(
+                "solvency_maturity_tamper",
+                format!(
+                    "pinned obligation_oid={} (due_date={day}) absent from the report's selected unpaid installments",
+                    hex32(oid)
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Both wire verification and journal replay supply canonical, validated inputs.
 #[allow(clippy::too_many_arguments)]

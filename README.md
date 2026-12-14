@@ -1987,6 +1987,15 @@ report's disclosed journal inputs. Each row's `certificate_digest` identifies
 the liquidity calculation. Use the outer report certificate to authenticate
 the book, scope and evidence. Neither result determines legal insolvency.
 
+On a signed cash-flow report, add `--pin-maturity OID:DAY` to `fa-verify report`
+for each unpaid installment you want to check. Use the obligation OID and a
+contractual due day (days since 1970-01-01) from independently retained records.
+Every pin must identify exactly one installment inside the selected schedule.
+The obligation OID includes the original due day, so moving a payment can make
+the old OID disappear. An absent OID fails verification without guessing a
+replacement. A date mismatch on a matched OID reports the daily headroom
+difference using the amount still unpaid after settlement.
+
 For a standalone liquidity envelope, `fa-verify solvency envelope.bin`
 accepts independent `--pin-maturity OID:DAY` and `--pin-credit OID:CEILING`
 checks. Use civil days since 1970-01-01 and exact minor units. A changed

@@ -526,6 +526,7 @@ pub(super) fn replay_if_scheduled(
             key,
             crate::solvency::VerifiedScheduledLiquidity {
                 envelope,
+                outflows,
                 triggering_installment,
             },
         );

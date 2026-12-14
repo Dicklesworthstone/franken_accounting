@@ -179,6 +179,60 @@ fn scheduled_liquidity_replays_the_first_unfunded_installment_in_canonical_order
 }
 
 #[test]
+fn report_maturity_pins_require_every_selected_installment_and_use_unpaid_amounts() {
+    use crate::solvency::check_report_maturities;
+    let (entries, registry) = fixture();
+    let mut scopes = replay_if_scheduled(
+        &entries.iter().collect::<Vec<_>>(),
+        Some(30),
+        30,
+        SameDayOrder::EndOfDayNet,
+        &registry,
+    )
+    .unwrap()
+    .unwrap()
+    .1;
+    let oid = |day: i32| {
+        hash_parts(
+            b"fa:solvency-obligation-oid:v1",
+            &[
+                &3u128.to_le_bytes(),
+                &1u16.to_le_bytes(),
+                &day.to_le_bytes(),
+            ],
+        )
+    };
+    let mut pins = BTreeMap::from([(oid(40), 40), (oid(60), 60)]);
+    check_report_maturities(Some(&scopes), &pins).unwrap();
+    assert!(check_report_maturities(None, &pins).is_err());
+    // A 500 settlement has already reduced the funded 700 installment to 200.
+    pins.insert(oid(40), 41);
+    let error = check_report_maturities(Some(&scopes), &pins).unwrap_err();
+    assert_eq!(error.predicate, "solvency_maturity_tamper");
+    assert!(
+        error
+            .message
+            .contains("headroom_delta=-200 headroom_from_day=40 headroom_through_day=40")
+    );
+    pins.insert(oid(40), 40);
+    pins.insert(oid(61), 61);
+    assert!(
+        check_report_maturities(Some(&scopes), &pins)
+            .unwrap_err()
+            .message
+            .contains("absent")
+    );
+    pins.remove(&oid(61));
+    scopes.insert((2, None), scopes[&(1, None)].clone());
+    assert!(
+        check_report_maturities(Some(&scopes), &pins)
+            .unwrap_err()
+            .message
+            .contains("ambiguous")
+    );
+}
+
+#[test]
 fn installment_relief_overdrafts_disputes_and_horizon_are_recomputed_exactly() {
     let (mut entries, registry) = fixture();
     let (findings, entry_work, leg_work, comparisons) = replay(&entries, &registry, 30).unwrap();

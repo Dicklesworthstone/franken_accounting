@@ -21,7 +21,7 @@ fn parse_pin_maturity(raw: &str) -> Result<([u8; 32], i32), Usage> {
             "pass e.g. --pin-maturity 1111...11:20579",
         ));
     };
-    let oid = identity_hex::<32>(oid_s, "solvency --pin-maturity oid")?;
+    let oid = identity_hex::<32>(oid_s, "--pin-maturity oid")?;
     let due_day = day_s.parse::<i32>().map_err(|_| {
         usage(
             format!("`--pin-maturity` day `{day_s}` is not a signed i32 civil day"),
@@ -54,14 +54,7 @@ fn parse_pin_credit(raw: &str) -> Result<([u8; 32], i128), Usage> {
     Ok((oid, ceiling))
 }
 
-pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
-    // Validate every option before opening any input file.
-    let path = subject(args, "a cash-flow solvency liquidity envelope artifact")?;
-    let expected_certificate_digest = args
-        .one("--expect")
-        .map(|v| identity_hex::<32>(v, "solvency --expect"))
-        .transpose()?;
-
+pub(super) fn maturity_pins(args: &Args) -> Result<BTreeMap<[u8; 32], i32>, Usage> {
     let mut pinned_obligation_due_dates: BTreeMap<[u8; 32], i32> = BTreeMap::new();
     for raw in args.all("--pin-maturity") {
         let (oid, due_day) = parse_pin_maturity(raw)?;
@@ -73,6 +66,42 @@ pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
         }
     }
 
+    Ok(pinned_obligation_due_dates)
+}
+
+pub(super) fn report_maturities(
+    report: &crate::report::VerifiedReport,
+    pins: &BTreeMap<[u8; 32], i32>,
+) -> Check {
+    let scopes = report
+        .procedure
+        .as_ref()
+        .and_then(|p| p.liquidity_envelopes.as_ref());
+    let name = "solvency_maturities";
+    match crate::solvency::check_report_maturities(scopes, pins) {
+        Ok(()) => Check::pass(
+            name,
+            SCOPE_SOLVENCY,
+            vec![("matched", n(pins.len() as u64))],
+        ),
+        Err(error) => Check {
+            name,
+            scope: SCOPE_SOLVENCY,
+            verdict: Verdict::Fail,
+            detail: vec![("predicate", s(error.predicate))],
+            reason: Some(error.to_string()),
+        },
+    }
+}
+
+pub(super) fn run(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
+    // Validate every option before opening any input file.
+    let path = subject(args, "a cash-flow solvency liquidity envelope artifact")?;
+    let expected_certificate_digest = args
+        .one("--expect")
+        .map(|v| identity_hex::<32>(v, "solvency --expect"))
+        .transpose()?;
+    let pinned_obligation_due_dates = maturity_pins(args)?;
     let mut pinned_credit_ceilings: BTreeMap<[u8; 32], i128> = BTreeMap::new();
     for raw in args.all("--pin-credit") {
         let (oid, ceiling) = parse_pin_credit(raw)?;
