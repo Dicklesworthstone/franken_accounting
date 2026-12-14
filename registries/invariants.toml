@@ -880,11 +880,15 @@ waiver = "forbidden"
 [[clause]]
 invariant = "FA-INV-09"
 id = "intent-outcome"
-status = "dormant"
+status = "live"
 statement = "The key-derived immutable IntentOutcome object records committed outcomes and durable refusals."
 evidence_class = "invariant"
+checker_strength = "negative_fixture"
 first_gate = "G2"
-activating = ["fa-nl7"]
+owner = "fa-nl7"
+checkers = ["fa-journal::tests/genesis.rs::durable_refusal_records_once_replays_identically_after_period_open_and_conflicts_on_change", "fa-registry::lib::refusal_catalog::tests::durable_outcome_classification_excludes_unauthenticated_conflict_and_environment_failures"]
+negatives = ["fa-journal::tests/genesis.rs::non_durable_and_unauthorized_refusals_never_record_or_disclose_outcomes", "fa-journal::tests/genesis.rs::competing_refusal_never_overwrites_committed_outcome_and_tampered_refusal_is_detected"]
+depends = ["FA-INV-09.core"]
 waiver = "forbidden"
 
 [[clause]]
@@ -970,21 +974,29 @@ waiver = "forbidden"
 [[clause]]
 invariant = "FA-INV-10"
 id = "whole-entry"
-status = "dormant"
+status = "live"
 statement = "Whole-entry visibility governs scoped reads."
 evidence_class = "invariant"
+checker_strength = "negative_fixture"
 first_gate = "G3"
-activating = ["fa-5c1"]
+owner = "fa-5c1"
+checkers = ["fa-cli::tests/read_scope.rs::entry_show_admits_whole_entries_and_never_discloses_partial_legs", "fa::tests/scoped_period_activity.rs::scoped_period_activity_folds_visible_legs_without_disclosing_full_entry"]
+negatives = ["fa-cli::tests/read_scope.rs::held_scoped_entry_reads_check_current_authority_before_delivery", "fa-cli::tests/read_scope.rs::an_account_scoped_token_is_refused_every_query_before_the_book_is_opened"]
+depends = ["FA-INV-10.core"]
 waiver = "forbidden"
 
 [[clause]]
 invariant = "FA-INV-10"
 id = "access-log"
-status = "dormant"
+status = "live"
 statement = "Every external-profile read is logged."
 evidence_class = "invariant"
+checker_strength = "negative_fixture"
 first_gate = "G3"
-activating = ["fa-7dw"]
+owner = "fa-7dw"
+checkers = ["fa-cli::tests/access_log.rs::token_reads_are_recorded_before_observation_even_when_the_holder_can_write", "fa-cli::tests/access_log.rs::recorded_token_reads_are_counted_in_signed_checkpoint_coverage"]
+negatives = ["fa-cli::tests/access_log.rs::unauthorized_and_revoked_readers_disclose_nothing_and_publish_no_access_event", "fa::lib::book::tests::lab_concurrency::access_event_enospc_blocks_read_and_crash_preserves_pre_disclosure_order"]
+depends = ["FA-INV-10.core"]
 waiver = "forbidden"
 
 [[clause]]

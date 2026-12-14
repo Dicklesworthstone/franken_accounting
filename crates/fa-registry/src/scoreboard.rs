@@ -1195,7 +1195,8 @@ mod tests {
         assert!(md.contains("## 2. Convergence Gate Scoreboard"));
         assert!(md.contains("Gate met only when every row is `works`."));
         assert!(md.contains("| `G0` | 13 | 0 | 0 | 13 | **MET** |"));
-        for unmet in ["Genesis", "G1", "G2", "G3", "G4"] {
+        assert!(md.contains("| `G1` | 7 | 0 | 0 | 7 | **MET** |"));
+        for unmet in ["Genesis", "G2", "G3", "G4"] {
             assert!(
                 md.contains(&format!("| `{unmet}` |")) && md.contains("**UNMET**"),
                 "expected {unmet} to be UNMET in rendered markdown"
@@ -1215,8 +1216,8 @@ mod tests {
             .to_string();
         assert!(err.contains("FA-REF-999"), "{err}");
 
-        // G1-04 is an absent gate criterion; its bead names the owner.
-        let missing_bead = SCOREBOARD.replace("bead = \"fa-nl7\"", "");
+        // G2-08 is an absent gate criterion; its bead names the owner.
+        let missing_bead = SCOREBOARD.replace("bead = \"fa-sa4w\"", "");
         let err = Scoreboard::parse(&missing_bead, &exits, &refusals)
             .expect_err("absent criterion without bead must fail")
             .to_string();

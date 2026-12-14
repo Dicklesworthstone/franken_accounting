@@ -1,0 +1,14 @@
+# Work-witness manifest for FA-ART-LAB-05: single posts, 3-member atomic
+# batches, and admitted durable refusal outcomes under every substrate commit
+# crash point in the asupersync lab runtime and fault VFS (fa-nl7, scoreboard
+# G1-04). Every witness field is what the producing test computes, and it
+# checks them against the ledger on every run.
+schema_version = 1
+artifact_id = "FA-ART-LAB-05"
+kind = "lab-campaign"
+produced_by = "cargo test -p fa --lib book::tests::lab_holds_genesis::idempotency_and_batches_under_crash_as_fa_art_lab_05"
+git_commit = "38edf4e549c52e28489af9e0ab020aa0f2c94512"
+seed_manifest_sha256 = "1e6f35fd7caa72ba08393e2febdd977d85a7f28e12d2a5403d0c0fa771fd21f6"
+schedule_count = 24
+explored_interleavings = 24
+certificate_hashes_blake3 = ["bd17c50411239de0c59060da6e7ad12da847180b39e470453849bf5f8c22d83f", "0210e7e7967ac282a34e61ab2fd87f5529a0eebc246655204481fce477b3e476", "1919ca5c73d1a950ce0cd46b78aec8e1e4bfc8906b9281dc80c61b4a99d6d0d8", "27c21243441e27caf3448a2b96ef89e315d2380723898c6ba7b8dfec6a121ee8", "ba0a02f9ffba8695fa615732a4ff4a62de2d7899b2fd2b1722caca55d0b8dca9", "9d7e145a84810b114db07225a5405977d114d6f3e90e7e8ec64fcd1ce69081df", "883ef42bd609d1ffa214cd1e81afabfec42b7bed677f214483759cc1688d9a92", "71c56305513b61102d3be033337bb1d54de6143e4e3f781cde21e70935e93e1e", "5bf6afb92641d2c38a9892aa12865628faa744abddbc9a50fba55062fdc2d843", "07858f9cddc049385ea77640b5fd4432103c26d8dca8c8acbb9c4792bfdd9438", "d2d5ea7937bb62a1fa9bd49c9a05db52ed2edc8efe13b77747ee621b98634345", "6b6061a0bf7cb2e8ca6fa3789adbf2ec7ff0e75cf01654842a2e1b80d9cb9472", "3ead875c69a44355adf8167e366bd84fd3e567a7ada4eb7aa08385f01479cd12", "8ed34fc061652dbfd78dd64da32e62f47e18d54362c8aa27d740b369c5a0a0a7", "5ab9744d1ad514b2f9f7d9119791e5ec6d818932c055741376f0598e21009b18", "7b37281a92c2fb64896536ac3b2171e0e7853413861343133ab888c66423ab61", "8674a5939f386a17a465f267eea9d253ebf48ec462a53a2e110a80ebf6534350", "5c81a4c8307702155cde76efafdf302c123f483a02c9e264c71a3d90c6d8fcee", "7c6ab5caca4c9951123888b4f3ee563689cd016198940f2ede8b620abedb5a8a", "526823d25cfbacdde998b07bd31ebdf0724e35120217fe7258b39e9b22dc3b31", "c0258f46ec7bd9066cb5f5a62e9db96b742336a6130135189ad91ea6dafd0c36", "6b82406ae90d9517453bdb88649bbbc15dc661cb34d6233f97c503388e910aec", "c304f25c89d3f0f5a498ff287397640e46ef200d735654015d721ade56d2eda4", "57ce6f6a38fb25d01c1f29c2489408d6bd6f9bc8fa10765c80194f7b8a7d821d"]

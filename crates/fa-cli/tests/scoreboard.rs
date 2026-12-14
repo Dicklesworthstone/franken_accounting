@@ -1527,11 +1527,12 @@ fn v2_rows_transcribe_plan_section_19() {
     assert_eq!(sb.gate_criteria.len(), 55);
     assert_eq!(clauses.len(), 55);
 
-    // Positive check: Genesis and G1–G4 are all UNMET at the current tip, with owning beads.
+    // Positive check: G0 and G1 are MET; Genesis and G2–G4 remain UNMET with owning beads.
     let rendered = sb.render_markdown();
     assert!(rendered.contains("Gate met only when every row is `works`."));
     assert!(rendered.contains("| `G0` | 13 | 0 | 0 | 13 | **MET** |"));
-    for gate in ["Genesis", "G1", "G2", "G3", "G4"] {
+    assert!(rendered.contains("| `G1` | 7 | 0 | 0 | 7 | **MET** |"));
+    for gate in ["Genesis", "G2", "G3", "G4"] {
         let rows: Vec<_> = sb.gate_criteria.iter().filter(|r| r.gate == gate).collect();
         assert!(
             rows.iter()

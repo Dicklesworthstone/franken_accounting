@@ -58,15 +58,15 @@
 
 > **Gate rule:** Gate met only when every row is `works`.
 
-- **Plan §19 transcription BLAKE3:** `1b846fd2e9fead56d46bc81eec807e23aec956c64c17ac57097916189078568a` (55 verbatim clauses: `works`: **36**, `refused`: **2**, `absent`: **17**)
+- **Plan §19 transcription BLAKE3:** `1b846fd2e9fead56d46bc81eec807e23aec956c64c17ac57097916189078568a` (55 verbatim clauses: `works`: **40**, `refused`: **2**, `absent`: **13**)
 
 | Gate | Works | Lawful Refusal | Absent | Total | Gate Status |
 |---|---:|---:|---:|---:|---|
 | `G0` | 13 | 0 | 0 | 13 | **MET** |
 | `Genesis` | 9 | 2 | 0 | 11 | **UNMET** |
-| `G1` | 5 | 0 | 2 | 7 | **UNMET** |
-| `G2` | 6 | 0 | 4 | 10 | **UNMET** |
-| `G3` | 3 | 0 | 5 | 8 | **UNMET** |
+| `G1` | 7 | 0 | 0 | 7 | **MET** |
+| `G2` | 7 | 0 | 3 | 10 | **UNMET** |
+| `G3` | 4 | 0 | 4 | 8 | **UNMET** |
 | `G4` | 0 | 0 | 6 | 6 | **UNMET** |
 
 ### Gate Criteria Detail
@@ -100,8 +100,8 @@
 | `G1-01` | `G1` | `lab-campaign` | `lab-campaign` | `FA-ART-LAB-04` | `works` | `0` | `lab_campaign_ok` | `—` | Genesis slice green under lab and live |
 | `G1-02` | `G1` | `registry` | `registry` | `—` | `works` | `0` | `registry_ok` | `—` | the Genesis clause set (FA-INV-01, 02, 03.core, 04, 05.minimum, 06, 07.core, 09, 10.core, 11.core, 14.leaf-and-consistency, 15.core, 16) live with checkers and the remaining clauses registered dormant with their activating workstream named |
 | `G1-03` | `G1` | `differential` | `differential` | `—` | `works` | `0` | `differential_ok` | `—` | registers verified by fold on every fixture |
-| `G1-04` | `G1` | `lab-campaign` | `lab-campaign` | `—` | `absent` | `2` | `error` | `fa-nl7` | idempotency and batches under crash |
-| `G1-05` | `G1` | `differential` | `differential` | `—` | `absent` | `2` | `error` | `fa-2ihd` | the reference differential over model-generated histories |
+| `G1-04` | `G1` | `lab-campaign` | `lab-campaign` | `FA-ART-LAB-05` | `works` | `0` | `lab_campaign_ok` | `—` | idempotency and batches under crash |
+| `G1-05` | `G1` | `differential` | `differential` | `—` | `works` | `0` | `differential_ok` | `—` | the reference differential over model-generated histories |
 | `G1-06` | `G1` | `cli` | `cli` | `—` | `works` | `0` | `polish_bar_ok` | `—` | the robot-mode envelope and `fa triage`, `fa post`, `fa tb`, `fa explain balance`, `fa doctor` at the Polish Bar |
 | `G1-07` | `G1` | `cli` | `cli` | `—` | `works` | `0` | `genesis_bundle_verified` | `—` | `fa-verify` verifies a produced bundle of the Genesis book |
 | `G2-01` | `G2` | `lab-campaign` | `lab-campaign` | `FA-ART-LAB-01` | `works` | `0` | `lab_campaign_ok` | `—` | period state machine, admissibility matrix, and witness-resolved post-vs-close races proven in both orders |
@@ -112,11 +112,11 @@
 | `G2-06` | `G2` | `cli` | `cli` | `—` | `works` | `0` | `witnessed_extension_verified` | `—` | accumulator continuity and witnessed checkpoints |
 | `G2-07` | `G2` | `registry` | `registry` | `—` | `absent` | `2` | `error` | `fa-0x0` | FA-INV-03/07/08/10/14 live |
 | `G2-08` | `G2` | `external-oracle` | `external-oracle` | `—` | `absent` | `2` | `error` | `fa-sa4w` | the Beancount/hledger differential green on all fixtures |
-| `G2-09` | `G2` | `differential` | `differential` | `—` | `absent` | `2` | `error` | `fa-c34` | Canon rules with golden corpora and backtests |
+| `G2-09` | `G2` | `differential` | `differential` | `—` | `works` | `0` | `differential_ok` | `—` | Canon rules with golden corpora and backtests |
 | `G2-10` | `G2` | `cli` | `cli` | `—` | `absent` | `2` | `error` | `fa-we7` | dry-run plans with `confirm_plan` |
 | `G3-01` | `G3` | `registry` | `registry` | `—` | `absent` | `2` | `error` | `fa-z5u` | the full verb registry across CLI/daemon/MCP with the parity gate green |
 | `G3-02` | `G3` | `agent-campaign` | `agent-campaign` | `—` | `absent` | `2` | `error` | `fa-y6eu` | fresh-context simulated agents complete every §15.6 workflow with zero `useless_error` outcomes in the intent corpus |
-| `G3-03` | `G3` | `registry` | `registry` | `—` | `absent` | `2` | `error` | `fa-651f` | SoD and caveats enforced at commit (FA-INV-10 full) |
+| `G3-03` | `G3` | `registry` | `registry` | `—` | `works` | `0` | `registry_ok` | `—` | SoD and caveats enforced at commit (FA-INV-10 full) |
 | `G3-04` | `G3` | `cli` | `cli` | `—` | `absent` | `2` | `error` | `fa-bwri` | statements and consolidation certified |
 | `G3-05` | `G3` | `measurement` | `measurement` | `FA-ART-CAL-01` | `works` | `0` | `measurement_ok` | `—` | Lantern's procedures with evidence rows and measured precision/recall |
 | `G3-06` | `G3` | `cli` | `cli` | `—` | `works` | `0` | `exports_with_proofs_ok` | `—` | ADS/SAF-T exports with proofs |

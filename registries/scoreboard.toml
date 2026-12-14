@@ -760,11 +760,11 @@ gate = "G1"
 criterion = "idempotency and batches under crash"
 evidence_class = "lab-campaign"
 probe_kind = "lab-campaign"
+artifact = "FA-ART-LAB-05"
 argv = ["g1_idempotency_and_batches_under_crash"]
-expected = "absent"
-expected_exit = 2
-expected_event = "error"
-bead = "fa-nl7"
+expected = "works"
+expected_exit = 0
+expected_event = "lab_campaign_ok"
 
 [[gate_criterion]]
 id = "G1-05"
@@ -773,10 +773,9 @@ criterion = "the reference differential over model-generated histories"
 evidence_class = "differential"
 probe_kind = "differential"
 argv = ["g1_reference_differential_model_histories"]
-expected = "absent"
-expected_exit = 2
-expected_event = "error"
-bead = "fa-2ihd"
+expected = "works"
+expected_exit = 0
+expected_event = "differential_ok"
 
 [[gate_criterion]]
 id = "G1-06"
@@ -901,10 +900,9 @@ criterion = "Canon rules with golden corpora and backtests"
 evidence_class = "differential"
 probe_kind = "differential"
 argv = ["g2_canon_rules_golden_and_backtests"]
-expected = "absent"
-expected_exit = 2
-expected_event = "error"
-bead = "fa-c34"
+expected = "works"
+expected_exit = 0
+expected_event = "differential_ok"
 
 [[gate_criterion]]
 id = "G2-10"
@@ -951,10 +949,9 @@ criterion = "SoD and caveats enforced at commit (FA-INV-10 full)"
 evidence_class = "registry"
 probe_kind = "registry"
 argv = ["g3_fa_inv_10_full_live"]
-expected = "absent"
-expected_exit = 2
-expected_event = "error"
-bead = "fa-651f"
+expected = "works"
+expected_exit = 0
+expected_event = "registry_ok"
 
 [[gate_criterion]]
 id = "G3-04"
