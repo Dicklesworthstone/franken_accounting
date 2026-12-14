@@ -2707,8 +2707,8 @@ fn fastmcp_tool_input_schemas_match_independent_verbs_toml_generation() {
     // Verify repeat+integer intersection (`--chunk`) on both schema and invocation.
     let (mcp, reg) = embedded();
     let chunk_tool = actual_tools
-        .get("fa_proof_export")
-        .expect("fa_proof_export tool");
+        .get("fa_notary_export")
+        .expect("fa_notary_export tool");
     assert_eq!(
         chunk_tool.input_schema["properties"]["chunk"]["type"],
         json!(["string", "integer", "array"])
@@ -2859,11 +2859,11 @@ fn planted_verbs_toml_schema_drift_fails_fastmcp_input_schema_parity() {
     );
 
     // 4. Enum drift: change a tool's subcommands list without regenerating Tool.input_schema.
-    let period_subs = "subcommands = [\"close\", \"reopen\", \"lock\", \"restate\"]";
+    let period_subs = "subcommands = [\"open\", \"soft-close\", \"close\", \"lock\", \"reopen\"]";
     assert!(SOURCE.contains(period_subs));
     let drifted_enum = SOURCE.replacen(
         period_subs,
-        "subcommands = [\"close\", \"reopen\", \"lock\", \"restate\", \"freeze\"]",
+        "subcommands = [\"open\", \"soft-close\", \"close\", \"lock\", \"reopen\", \"freeze\"]",
         1,
     );
     let err = verify_fastmcp_schemas_against_raw_toml(&actual_tools, &drifted_enum)
@@ -2873,19 +2873,17 @@ fn planted_verbs_toml_schema_drift_fails_fastmcp_input_schema_parity() {
         "expected selector enum mismatch, got: {err}"
     );
 
-    // 5. Required drift: make `--description` required on `fa_post_post`.
+    // 5. Required drift: make `--evidence` required on `fa_post_post`.
     let post_req = "name = \"post\"\nverb = \"post\"\nsubcommands = []\npositionals = []";
     let start = SOURCE.find(post_req).expect("post tool block");
     let req_idx = start + SOURCE[start..].find("required = [").expect("post required");
     let req_end = req_idx + SOURCE[req_idx..].find('\n').expect("end of required line");
     let old_req_line = &SOURCE[req_idx..req_end];
-    let new_req_line = format!(
-        "{}, \"--description\"]",
-        &old_req_line[..old_req_line.len() - 1]
-    );
+    assert_eq!(old_req_line, "required = []");
+    let new_req_line = "required = [\"--evidence\"]";
     let mut drifted_req = String::with_capacity(SOURCE.len() + 32);
     drifted_req.push_str(&SOURCE[..req_idx]);
-    drifted_req.push_str(&new_req_line);
+    drifted_req.push_str(new_req_line);
     drifted_req.push_str(&SOURCE[req_end..]);
     let err = verify_fastmcp_schemas_against_raw_toml(&actual_tools, &drifted_req)
         .expect_err("required field drift must fail parity");
