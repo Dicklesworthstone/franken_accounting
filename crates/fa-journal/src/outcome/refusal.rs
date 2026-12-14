@@ -163,11 +163,23 @@ impl DurableRefusal {
             book: Id128(r.fixed("refusal outcome book").map_err(decode)?),
             principal: VId(r.u128("refusal outcome principal").map_err(decode)?),
             request_digest: r.fixed("refusal outcome request").map_err(decode)?,
-            refusal_code: r.str("refusal outcome code").map_err(decode)?,
+            refusal_code: r
+                .str(32, "refusal outcome code")
+                .map_err(decode)?
+                .to_string(),
             exit: r.u8("refusal outcome exit").map_err(decode)?,
-            message: r.str("refusal outcome message").map_err(decode)?,
-            cite: r.str("refusal outcome cite").map_err(decode)?,
-            fix: r.str("refusal outcome fix").map_err(decode)?,
+            message: r
+                .str(MAX_REFUSAL_TEXT_BYTES, "refusal outcome message")
+                .map_err(decode)?
+                .to_string(),
+            cite: r
+                .str(MAX_REFUSAL_TEXT_BYTES, "refusal outcome cite")
+                .map_err(decode)?
+                .to_string(),
+            fix: r
+                .str(MAX_REFUSAL_TEXT_BYTES, "refusal outcome fix")
+                .map_err(decode)?
+                .to_string(),
         };
         r.finish().map_err(decode)?;
         value.validate()?;
