@@ -240,13 +240,68 @@ struct StockPair<'a> {
     endpoints: [([u8; 16], u128, i128); 2],
 }
 
+// A pair can have both current nominal stock and an opening carried on a
+// different account. Authenticated Closing instead emits one split reversal.
+// Keep the income interval separate so that it is never counted twice.
+#[derive(Default)]
+struct CarryReversals {
+    stock: Vec<([u8; 16], u128, i128)>,
+    income: Vec<([u8; 16], u128, i128)>,
+}
+
+impl CarryReversals {
+    fn check(
+        &self,
+        carry: &VerifiedIntercompanyCarry,
+        mapped: Option<u128>,
+        accounts: &BTreeMap<u128, u8>,
+    ) -> Result<(), MultiBookVerifyError> {
+        let mismatch = |detail: &str| {
+            group_error(format!("carry pair_id={} {detail}", carry.pair_key))
+                .member(carry.entity_id)
+                .pair(&carry.pair_key)
+        };
+        let Some(source) = mapped.filter(|id| matches!(accounts.get(id), Some(4 | 5))) else {
+            return Err(mismatch("has no mapped revenue or expense account"));
+        };
+        let mut expected = 0;
+        for (stock, rows) in [(true, &self.stock), (false, &self.income)] {
+            for &(entity, account, reversed) in rows {
+                if entity != carry.entity_id && entity != carry.counterparty_entity {
+                    return Err(mismatch("changes the reciprocal entities"));
+                }
+                if entity == carry.entity_id {
+                    if account != source && !(stock && accounts.get(&account) == Some(&3)) {
+                        return Err(mismatch("changes the nominal or retained account"));
+                    }
+                    // With no stock reversal, a fully closed first period
+                    // can have a current income reversal only. A zero amount
+                    // in both populations emits neither entry.
+                    if stock || self.stock.is_empty() {
+                        expected = add(expected, reversed, "carry reversal total")?;
+                    }
+                }
+            }
+        }
+        if expected != carry.reporting_net {
+            return Err(mismatch(&format!(
+                "expected reporting net {expected} from reversals, observed {}",
+                carry.reporting_net
+            )));
+        }
+        Ok(())
+    }
+}
+
 fn check_eliminations(
     r: &mut Reader<'_>,
     entities: &BTreeSet<[u8; 16]>,
     unit: u32,
     stock: Option<&[StockPair<'_>]>,
+    carries: &mut BTreeMap<&str, CarryReversals>,
 ) -> Result<(), MultiBookVerifyError> {
     let count = r.count(MAX_LINES, 16, "eliminations")?;
+    let suffix = format!("-U{unit}");
     if let Some(missing) = stock.and_then(|pairs| pairs.get(count)) {
         return Err(group_error("missing declared stock eliminations").pair(missing.key));
     }
@@ -275,6 +330,22 @@ fn check_eliminations(
         } else if stock.is_some() && code.starts_with("ELIM-IC-DECLARED-") {
             return Err(group_error(format!("unexpected stock reversal {code}")));
         }
+        let key = code
+            .strip_prefix("ELIM-IC-DECLARED-")
+            .or_else(|| {
+                stock.and_then(|_| {
+                    code.strip_prefix("ELIM-IC-OPENING-")
+                        .or_else(|| code.strip_prefix("ELIM-IC-STOCK-"))
+                })
+            })
+            .and_then(|rest| rest.strip_suffix(&suffix));
+        let mut rows = key.and_then(|key| carries.get_mut(key)).map(|pair| {
+            if stock.is_some() {
+                &mut pair.stock
+            } else {
+                &mut pair.income
+            }
+        });
         let mut mismatch = false;
         for position in 0..legs {
             let entity = r.fixed::<16>("leg.entity")?;
@@ -297,8 +368,15 @@ fn check_eliminations(
             }
             debits = add(debits, debit, "elimination debits")?;
             credits = add(credits, credit, "elimination credits")?;
+            let reversed = sub(credit, debit, "reversing leg")?;
+            if let Some(rows) = rows.as_mut() {
+                // At most two nominal and two retained legs per pair.
+                if rows.len() >= if stock.is_some() { 4 } else { 2 } {
+                    return Err(group_error(format!("too many carry legs for {code}")));
+                }
+                rows.push((entity, account, reversed));
+            }
             if let Some(pair) = pair {
-                let reversed = sub(credit, debit, "reversing leg")?;
                 mismatch |= pair.endpoints[position] != (entity, account, reversed);
             }
         }
@@ -331,7 +409,16 @@ fn check_group(
     period: &[u8],
     through: i32,
     unit: u32,
+    carries: &[VerifiedIntercompanyCarry],
 ) -> Result<CheckedGroup, MultiBookVerifyError> {
+    // Only keep the source mappings used by the extension, even on a very
+    // large chart. Several pairs may share one nominal account.
+    let mut targets = BTreeMap::new();
+    let mut reversals = BTreeMap::new();
+    for carry in carries {
+        targets.insert((carry.entity_id, carry.account_id), None);
+        reversals.entry(carry.pair_key.as_str()).or_default();
+    }
     let mut outer = Reader::new(bytes);
     if outer.fixed::<{ GROUP_FORMAT.len() }>("group.magic")? != GROUP_FORMAT {
         return Err(group_error("unexpected group format"));
@@ -374,7 +461,10 @@ fn check_group(
         let mut previous = None;
         for _ in 0..outer.count(1_000_000, 32, "member.mapping")? {
             let source = outer.u128("mapping.source")?;
-            let _target = outer.u128("mapping.target")?;
+            let target = outer.u128("mapping.target")?;
+            if let Some(slot) = targets.get_mut(&(entity, source)) {
+                *slot = Some(target);
+            }
             if previous.replace(source).is_some_and(|last| last >= source) {
                 return Err(group_error("unordered or duplicate source-account mapping"));
             }
@@ -438,8 +528,8 @@ fn check_group(
             endpoints: [(a, account_a, net_a), (b, account_b, net_b)],
         });
     }
-    check_eliminations(&mut r, &entities, unit, Some(&pairs))?;
-    check_eliminations(&mut r, &entities, unit, None)?;
+    check_eliminations(&mut r, &entities, unit, Some(&pairs), &mut reversals)?;
+    check_eliminations(&mut r, &entities, unit, None, &mut reversals)?;
     if r.u32("financials.equity_rows")? != 1 || r.u32("equity.unit")? != unit {
         return Err(group_error(
             "expected one equity reconciliation in the reporting currency",
@@ -483,6 +573,18 @@ fn check_group(
             ))
             .pair(pair.key));
         }
+    }
+    for carry in carries {
+        if !entities.contains(&carry.counterparty_entity) {
+            return Err(group_error("carry names a counterparty outside the group")
+                .member(carry.entity_id)
+                .pair(&carry.pair_key));
+        }
+        reversals[carry.pair_key.as_str()].check(
+            carry,
+            targets[&(carry.entity_id, carry.account_id)],
+            &accounts,
+        )?;
     }
     Ok(CheckedGroup {
         entities,
@@ -942,16 +1044,6 @@ fn verify_run(
     let group_bytes = r.bytes(MAX_GROUP_BYTES, "translated.group_bytes")?;
     let (period, through, unit) =
         coordinate.ok_or_else(|| group_error("missing group coordinate"))?;
-    let group = check_group(group_bytes, period, through, unit)?;
-    if let Some(id) = seen_members
-        .iter()
-        .chain(ownership_nci_bps.keys())
-        .find(|id| !group.entities.contains(*id))
-    {
-        return Err(
-            group_error("translation or ownership names a member outside the group").member(*id),
-        );
-    }
     let group_bytes_digest = hash_parts(b"fa:multi-book-group-bytes:v1", &[group_bytes]);
 
     let mut intercompany_carries = Vec::new();
@@ -997,7 +1089,6 @@ fn verify_run(
                         .replace(key_bytes)
                         .is_some_and(|last| last >= key_bytes)
                     || entity_id == counterparty_entity
-                    || !group.entities.contains(&counterparty_entity)
                 {
                     return Err(group_error(format!(
                         "invalid intercompany carry pair_id={pair_key}"
@@ -1019,6 +1110,16 @@ fn verify_run(
         }
     }
     r.finish("translated multi-book run")?;
+    let group = check_group(group_bytes, period, through, unit, &intercompany_carries)?;
+    if let Some(id) = seen_members
+        .iter()
+        .chain(ownership_nci_bps.keys())
+        .find(|id| !group.entities.contains(*id))
+    {
+        return Err(
+            group_error("translation or ownership names a member outside the group").member(*id),
+        );
+    }
 
     Ok(VerifiedTranslatedMultiBook {
         run_digest,
@@ -1062,7 +1163,9 @@ mod tests {
                 .i32(at.through)
                 .fixed(&[0x66; 32])
                 .u64(1)
-                .count(0);
+                .count(1)
+                .u128(9)
+                .u128(9);
         }
         let mut run = Writer::default();
         run.fixed(FINANCIAL_FORMAT)
@@ -1664,6 +1767,18 @@ mod tests {
             .i128(720);
         let checked = verify_translated_multi_book_cocycle(&extension.buf, &unpinned).unwrap();
         assert_eq!(checked.intercompany_carries[0].reporting_net, 720);
+        for (distance, reason) in [
+            (16, "expected reporting net 720"),
+            (64, "no mapped revenue or expense"),
+        ] {
+            let mut forged = extension.buf.clone();
+            let at = forged.len() - distance;
+            forged[at] ^= 1;
+            let err = verify_translated_multi_book_cocycle(&forged, &unpinned).unwrap_err();
+            assert_eq!(err.coordinates.member_id, Some([2; 16]));
+            assert_eq!(err.coordinates.pair_id.as_deref(), Some("service"));
+            assert!(err.message.contains(reason), "{err}");
+        }
         let peer = extension.buf.len() - 48;
         extension.buf[peer..peer + 16].fill(2);
         assert!(

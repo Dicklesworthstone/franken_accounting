@@ -1375,6 +1375,21 @@ fn native_current_rate_cli_carries_prior_intercompany_income_through_history() {
     assert_eq!(carry.pair_key, "service-fee");
     assert_eq!(carry.functional_net, 100_000);
     assert_eq!(carry.reporting_net, 72_000);
+    // The v1 extension ends with this single reporting net. A one-cent
+    // change must disagree with March's opening reversal even without pins.
+    let mut forged = bytes;
+    let last = forged.len() - 16;
+    assert_eq!(forged[last..], 72_000i128.to_le_bytes());
+    forged[last..].copy_from_slice(&72_001i128.to_le_bytes());
+    let error =
+        fa_verify::multi_book::verify_translated_multi_book_cocycle(&forged, &Default::default())
+            .unwrap_err();
+    assert_eq!(error.coordinates.member_id, Some(carry.entity_id));
+    assert_eq!(error.coordinates.pair_id.as_deref(), Some("service-fee"));
+    assert!(
+        error.message.contains("expected reporting net 72000"),
+        "{error}"
+    );
     assert_eq!(f.heads(), heads);
 
     // A successful prior report without these associations cannot supply
