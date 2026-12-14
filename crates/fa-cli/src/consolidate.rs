@@ -31,6 +31,12 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
     if args.flag("--input").is_some() {
         return multi_book::command(ctx, args);
     }
+    if args.flag("--output").is_some() {
+        return Err(usage(
+            "--output requires --input with a foreign-functional member",
+            "fa consolidate --period FY2026-P03 --input members.json --output translated.bin --book <group-dir>",
+        ));
+    }
     if args.positional.len() != 1 {
         return Err(usage(
             "fa consolidate takes no positional argument",
@@ -536,6 +542,15 @@ fn render_consolidation_view(
         Json::Null
     };
     let intercompany_pairs = native_intercompany_presentation(book, native, &mut human)?;
+    let artifact = native.and_then(|report| report.translation_artifact.as_ref());
+    if let Some(run) = artifact {
+        human.push(format!(
+            "  Check the exported translation with fa-verify multi-book <file> --expect-run-digest {} --expect-input-digest {} --expect-plan-digest {}",
+            hex(&run.run_digest.0),
+            hex(&run.source_input_digest.0),
+            hex(&run.translation_plan_digest.0),
+        ));
+    }
     let ownership_bindings = native.map_or(Json::Null, |report| {
         Json::Arr(
             report
@@ -573,6 +588,18 @@ fn render_consolidation_view(
         ("member_translations", member_translations),
         ("intercompany_pairs", intercompany_pairs),
         ("ownership_bindings", ownership_bindings),
+        (
+            "translation_run_digest",
+            artifact.map_or(Json::Null, |run| s(hex(&run.run_digest.0))),
+        ),
+        (
+            "translation_source_input_digest",
+            artifact.map_or(Json::Null, |run| s(hex(&run.source_input_digest.0))),
+        ),
+        (
+            "translation_plan_digest",
+            artifact.map_or(Json::Null, |run| s(hex(&run.translation_plan_digest.0))),
+        ),
     ]);
     out.event_with_certificate("consolidation_run", fields, &human.join("\n"), certificate);
     Ok(())

@@ -3,7 +3,7 @@
 //! method's closed line vocabulary, never from a producer-selected definition.
 
 use super::{Certificate, ReportError, Totals, framed_hash, invalid, metadata, statement};
-use crate::codec::Writer;
+use crate::codec::{Reader, Writer};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
@@ -162,6 +162,154 @@ fn definition(activity: bool) -> Vec<u8> {
         w.bytes(b"balance_check");
     }
     w.buf
+}
+
+/// Shared coordinates of the two single-column financial statements in a
+/// translated run. A computation file has no source journal. We can still
+/// check the fixed definition, formulas and reconciliation to group equity.
+pub(crate) struct GroupCoordinate<'a> {
+    pub book: [u8; 16],
+    pub branch: [u8; 16],
+    pub known_at: u64,
+    pub period: &'a [u8],
+    pub from: i32,
+    pub through: i32,
+    pub unit: u32,
+}
+
+impl GroupCoordinate<'_> {
+    pub(crate) fn check_statement(
+        &self,
+        bytes: &[u8],
+        balance_equity: Option<i128>,
+    ) -> Result<(), ReportError> {
+        let activity = balance_equity.is_none();
+        let (name, lines) = if activity {
+            ("income-statement", INCOME)
+        } else {
+            ("balance-sheet", BALANCE)
+        };
+        let definition = definition(activity);
+        let mut r = Reader::new(bytes);
+        if &r.fixed::<13>("statement.magic")? != b"FA-STATEMENT\0"
+            || r.u16("statement.major")? != 1
+            || r.u16("statement.minor")? != 0
+            || r.fixed::<16>("statement.book")? != self.book
+            || r.fixed::<16>("statement.branch")? != self.branch
+            || r.u64("statement.known_at")? != self.known_at
+            || r.bytes(64, "statement.name")? != name.as_bytes()
+            || r.u32("statement.definition_version")? != 1
+            || r.fixed::<32>("statement.definition_digest")?
+                != framed_hash(b"fa:statement-definition:v1", &[&definition])
+            || r.bytes(definition.len(), "statement.definition")? != definition
+            || r.u32("statement.columns")? != 1
+            || r.bytes(32, "statement.label")? != self.period
+            || r.u32("statement.periods")? != 1
+            || r.bytes(32, "statement.period")? != self.period
+            || r.present("statement.has_from")? != activity
+            || (activity && r.i32("statement.from")? != self.from)
+            || r.i32("statement.through")? != self.through
+            || r.count(lines.len(), 32, "statement.lines")? != lines.len()
+        {
+            return Err(invalid(format!(
+                "unexpected {name} definition, coordinate or population"
+            )));
+        }
+        let mut values = Vec::with_capacity(lines.len());
+        for line in lines {
+            if r.bytes(64, "line.code")? != line.code.as_bytes()
+                || r.bytes(256, "line.label")? != line.label.as_bytes()
+                || r.u32("line.unit")? != self.unit
+                || r.u32("line.amounts")? != 1
+            {
+                return Err(invalid(format!("unexpected {name} line {}", line.code)));
+            }
+            let value = r.i128("line.amount")?;
+            if let Source::Formula { add, subtract } = line.source {
+                let mut sum = statement::Sum::default();
+                for (operands, negative) in [(add, false), (subtract, true)] {
+                    for &operand in operands {
+                        sum.add(values[operand], negative)
+                            .ok_or_else(|| invalid("consolidated formula overflow"))?;
+                    }
+                }
+                if sum.value() != Some(value)
+                    || (line.code == "balance_check" && value != 0)
+                    || (line.code == "total_equity" && Some(value) != balance_equity)
+                {
+                    return Err(invalid(format!(
+                        "{name} line {} does not reconcile",
+                        line.code
+                    )));
+                }
+            }
+            values.push(value);
+        }
+        let mut last = None;
+        for _ in 0..r.count(1_000_000, 30, "statement.mappings")? {
+            let id = r.u128("mapping.account")?;
+            let code = core::str::from_utf8(r.bytes(64, "mapping.code")?)
+                .map_err(|_| invalid("invalid account code"))?;
+            core::str::from_utf8(r.bytes(1024, "mapping.name")?)
+                .map_err(|_| invalid("invalid account name"))?;
+            let account_type = r.u8("mapping.kind")?;
+            let leaf = r.present("mapping.leaf")?;
+            let target = r.bytes(64, "mapping.line")?;
+            if !leaf
+                || last
+                    .replace((code, id))
+                    .is_some_and(|previous| previous >= (code, id))
+                || !lines.iter().any(|line| {
+                    matches!(line.source, Source::Account { kind, .. } if kind == account_type)
+                        && line.code.as_bytes() == target
+                })
+            {
+                return Err(invalid(format!("invalid {name} mapping for {code}")));
+            }
+        }
+        r.finish("group statement")?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture_statement(&self, activity: bool, values: &[i128]) -> Vec<u8> {
+        let lines = if activity { INCOME } else { BALANCE };
+        assert_eq!(lines.len(), values.len());
+        let definition = definition(activity);
+        let mut w = Writer::default();
+        w.fixed(b"FA-STATEMENT\0")
+            .u16(1)
+            .u16(0)
+            .fixed(&self.book)
+            .fixed(&self.branch)
+            .u64(self.known_at)
+            .bytes(if activity {
+                b"income-statement"
+            } else {
+                b"balance-sheet"
+            })
+            .u32(1)
+            .fixed(&framed_hash(b"fa:statement-definition:v1", &[&definition]))
+            .bytes(&definition)
+            .count(1)
+            .bytes(self.period)
+            .count(1)
+            .bytes(self.period)
+            .u8(u8::from(activity));
+        if activity {
+            w.i32(self.from);
+        }
+        w.i32(self.through).count(lines.len());
+        for (line, value) in lines.iter().zip(values) {
+            w.bytes(line.code.as_bytes())
+                .bytes(line.label.as_bytes())
+                .u32(self.unit)
+                .count(1)
+                .i128(*value);
+        }
+        w.count(0);
+        w.buf
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

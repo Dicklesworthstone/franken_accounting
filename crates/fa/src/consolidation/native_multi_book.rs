@@ -50,8 +50,9 @@ use fgdb_types::{CommitSeq, VId};
 
 use super::multi_book::{
     AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, MemberBinding,
-    MultiBookConsolidationInput, TranslatedConsolidationOptions, consolidate_multi_book_translated,
-    consolidate_multi_book_with_closing, consolidate_multi_book_with_closing_and_adjustments,
+    MultiBookConsolidationInput, TRANSLATED_MULTI_BOOK_FORMAT, TranslatedConsolidationOptions,
+    consolidate_multi_book_translated, consolidate_multi_book_with_closing,
+    consolidate_multi_book_with_closing_and_adjustments,
 };
 use super::{BookKind, CONSOLIDATION_ROUNDING, Consolidation, GroupMember};
 use crate::{AsyncBook, BookError, Outcome};
@@ -146,6 +147,21 @@ pub struct NativeGroupSelection {
     /// subsidiaries may share a pooled investment account: the common engine
     /// reconciles their combined controlling capital to that account once.
     pub ownership: Option<Vec<NativeOwnershipSelection>>,
+    /// Return the canonical translated computation for offline checking.
+    /// Requires Produce in addition to Read. Ordinary reviews and historical
+    /// predecessors do not retain a second copy of the run.
+    pub export_translation: bool,
+}
+
+/// Exact input to `fa-verify multi-book`. Its digest covers the shared
+/// translation engine's bytes. The native report additionally commits to
+/// the group specification and retained evidence, and has a different digest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeTranslationArtifact {
+    pub bytes: Vec<u8>,
+    pub run_digest: Oid,
+    pub source_input_digest: Oid,
+    pub translation_plan_digest: Oid,
 }
 
 /// The resolved investment assignment and journal-derived stake used by a run.
@@ -168,6 +184,7 @@ pub struct NativeMultiBookConsolidation {
     pub input_digest: Oid,
     pub run_digest: Oid,
     pub translations: Vec<NativeMemberTranslation>,
+    pub translation_artifact: Option<NativeTranslationArtifact>,
     pub intercompany: Vec<NativeIntercompanyPair>,
     pub ownership: Vec<NativeOwnershipBinding>,
     /// Reporting-book top-side source, bound at the same group coordinate.
@@ -819,9 +836,27 @@ fn group_at<V: Vfs + Clone>(
             )));
         }
     };
-    let shared_digest = match &translated {
-        Some(translated) => translated.digest().map_err(encoding)?,
-        None => run.digest().map_err(encoding)?,
+    let (shared_digest, translation_artifact) = match &translated {
+        Some(translated) if selection.export_translation => {
+            // Capture the exact bytes before splitting off the display rows and
+            // private predecessor carries. Do not reconstruct them from JSON.
+            let bytes = translated.canonical_bytes().map_err(encoding)?;
+            let run_digest = Oid(domain_digest(TRANSLATED_MULTI_BOOK_FORMAT, &[&bytes]));
+            let artifact = NativeTranslationArtifact {
+                bytes,
+                run_digest,
+                source_input_digest: translated.source_input_digest,
+                translation_plan_digest: translated.translation_plan_digest,
+            };
+            (run_digest, Some(artifact))
+        }
+        Some(translated) => (translated.digest().map_err(encoding)?, None),
+        None if selection.export_translation => {
+            return Ok(Err(refused(
+                "exporting a translated run requires a foreign-functional member",
+            )));
+        }
+        None => (run.digest().map_err(encoding)?, None),
     };
     let financial_digest = run.run.digest().map_err(encoding)?.0;
     let mut group_members: Vec<_> = spec
@@ -884,6 +919,7 @@ fn group_at<V: Vfs + Clone>(
         input_digest,
         run_digest,
         translations,
+        translation_artifact,
         intercompany: intercompany.reports,
         ownership: ownership_bindings,
         group_adjustments: adjustments.map(|adjustments| adjustments.snapshot),
@@ -953,7 +989,13 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         selection: &NativeGroupSelection,
     ) -> Outcome<NativeMultiBookConsolidation> {
         let at = match self
-            .prepare_functional_report(cx, principal, capability, known_at, false)
+            .prepare_functional_report(
+                cx,
+                principal,
+                capability,
+                known_at,
+                selection.export_translation,
+            )
             .await?
         {
             Ok(at) => at,
@@ -962,9 +1004,13 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let result = self.query(cx, |db, book| {
             group_at(db, cx, book, period, at, members, selection)
         })?;
-        if let Err(refusal) =
-            self.admit_functional_report(cx, principal, capability, Some(at), false)?
-        {
+        if let Err(refusal) = self.admit_functional_report(
+            cx,
+            principal,
+            capability,
+            Some(at),
+            selection.export_translation,
+        )? {
             return Ok(Err(refusal));
         }
         Ok(result)

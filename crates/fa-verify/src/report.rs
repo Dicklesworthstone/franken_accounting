@@ -186,6 +186,7 @@ pub use cash_flow::{
 pub use cash_flow_split::{
     CashFlowLegSplit, CashFlowPortion, CashFlowSplitDefinition, VerifiedSplitCashFlow,
 };
+pub(crate) use consolidation::statements::GroupCoordinate;
 pub use consolidation::{
     ConsolidationElimination, ConsolidationEquity, ConsolidationLeg, ConsolidationMember,
     ConsolidationPair, ConsolidationPairKind, VerifiedConsolidation,

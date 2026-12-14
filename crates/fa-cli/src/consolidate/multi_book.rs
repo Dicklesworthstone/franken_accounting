@@ -22,6 +22,7 @@ use fgdb_types::{CommitSeq, VId};
 use crate::args::Args;
 use crate::cli::{
     Ctx, Fail, Files, admit_whole_book_read, known_at_flag, parse_json, parse_vid, usage,
+    write_new_output_file,
 };
 use crate::json::Json;
 use crate::lease::{Lease, LeaseError};
@@ -31,6 +32,8 @@ const MAX_MEMBERS: usize = 1024;
 const MAX_HISTORY: usize = 120;
 const MAX_HISTORICAL_RATES: usize = 65_536;
 const MAX_INTERCOMPANY_PAIRS: usize = 4096;
+// Match the standalone fa-verify CLI's single-input limit without linking it.
+const MAX_OFFLINE_BYTES: usize = 64 * 1024 * 1024;
 
 struct TranslationSpec {
     cta_account: String,
@@ -104,6 +107,7 @@ struct MemberReader<'a> {
     lease_name: &'a str,
     principal: VId,
     capability: &'a Capability,
+    extra_ops: &'a [fa_policy::Op],
     reporting_unit: UnitId,
     previous: Option<&'a NativeMultiBookConsolidation>,
 }
@@ -135,6 +139,12 @@ fn options(args: &Args) -> Result<(), Fail> {
             HELP,
         ));
     }
+    if matches!(args.flag("--output"), Some("" | "-")) {
+        return Err(usage(
+            "--output requires a new file for the translated run",
+            "use --output translated.bin and check the file with fa-verify multi-book",
+        ));
+    }
     if args
         .flag("--branch")
         .is_some_and(|branch| branch != "trunk")
@@ -147,6 +157,7 @@ fn options(args: &Args) -> Result<(), Fail> {
     for (flag, values) in &args.flags {
         if ![
             "--input",
+            "--output",
             "--period",
             "--as-known-at",
             "--known-at",
@@ -527,6 +538,7 @@ fn group_selection(value: &Json) -> Result<NativeGroupSelection, Fail> {
     }
     Ok(NativeGroupSelection {
         ownership: Some(ownership),
+        export_translation: false,
     })
 }
 
@@ -671,7 +683,7 @@ fn source(
     admit_whole_book_read(
         &book,
         reader.capability,
-        &[],
+        reader.extra_ops,
         "reading a native consolidation member",
     )?;
     let actual = book.context().book_id;
@@ -790,15 +802,29 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     options(args)?;
     let input = args.require("--input", "members.json or -")?;
     let period = args.require("--period", "one group period")?;
+    let output = args.flag("--output");
     let principal = ctx.principal(args);
-    let capability = ctx.capability(args, &["read"])?;
+    let (capability, extra_ops): (_, &[fa_policy::Op]) = if output.is_some() {
+        (
+            ctx.capability(args, &["read", "produce"])?,
+            &[fa_policy::Op::Produce],
+        )
+    } else {
+        (ctx.capability(args, &["read"])?, &[])
+    };
     let (group_directory, _) = ctx.books.locate(args)?;
     let mut book = ctx.books.open_admitted(args, |book| {
-        admit_whole_book_read(book, &capability, &[], "consolidating native member books")
+        admit_whole_book_read(
+            book,
+            &capability,
+            extra_ops,
+            "consolidating native member books",
+        )
     })?;
     let (known_at, group_instant) = known_at_flag(args, &book, &ctx.out)?;
     let document = ctx.files.read_text(input)?;
-    let input = parse(&parse_json(input, &document)?, group_instant)?;
+    let mut input = parse(&parse_json(input, &document)?, group_instant)?;
+    input.selection.export_translation = output.is_some();
     let known_at = known_at.unwrap_or(book.head()?);
     if input.history.iter().any(|prior| prior.period == period) {
         return Err(usage(
@@ -858,6 +884,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             lease_name: &lease_name,
             principal,
             capability: &capability,
+            extra_ops,
             reporting_unit,
             previous: previous.as_ref(),
         };
@@ -878,6 +905,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         lease_name: &lease_name,
         principal,
         capability: &capability,
+        extra_ops,
         reporting_unit,
         previous: previous.as_ref(),
     };
@@ -890,5 +918,23 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         &reader,
         &input.selection,
     )?;
+    if let Some(path) = output {
+        let artifact = report.translation_artifact.as_ref().ok_or_else(|| {
+            Fail::Internal("native consolidation omitted the requested translated run".into())
+        })?;
+        if artifact.bytes.len() > MAX_OFFLINE_BYTES {
+            return Err(usage(
+                "translated run exceeds the 64 MiB fa-verify input limit",
+                "omit --output to review the full consolidation without exporting a file",
+            ));
+        }
+        write_new_output_file(
+            &ctx.files,
+            path,
+            &artifact.bytes,
+            "translated run",
+            "--output",
+        )?;
+    }
     super::render_native_multi_book(&ctx.out, &book, &report, &member_times)
 }

@@ -205,9 +205,11 @@ commands:
   multi-book   <run> [--expect-run-digest H | --expect H]
                [--expect-input-digest H] [--expect-plan-digest H]
                [--allow-rate ENTITY:PURPOSE:COMMIT ...] [--ownership ENTITY:BPS[,BPS...] ...]
-                                                independently recompute translated multi-book Čech
-                                                cocycle / CTA conservation, rate-document OID bindings,
-                                                and exact ownership-plus-NCI partitions offline
+                                                check a translated run from fa consolidate --input
+                                                with --output. Checks CTA, pairs, eliminations, group
+                                                equity, statement formulas and optional rate pins.
+                                                Ownership shares are caller inputs. The file omits
+                                                source journals and proof of the historical stakes.
   solvency     <envelope> [--expect H] [--pin-maturity OID:DAY ...]
                [--pin-credit OID:MANTISSA ...]
                                                 independently replay a min-plus cash-flow liquidity

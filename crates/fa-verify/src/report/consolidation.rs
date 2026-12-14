@@ -11,7 +11,7 @@
 
 mod declared;
 mod math;
-mod statements;
+pub(super) mod statements;
 
 pub use declared::{ConsolidationPair, ConsolidationPairKind};
 

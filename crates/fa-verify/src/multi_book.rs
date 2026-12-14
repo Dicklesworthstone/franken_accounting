@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::blake3::hash_parts;
 use crate::codec::{DecodeError, Reader};
+use crate::report::GroupCoordinate;
 
 pub const TRANSLATED_MULTI_BOOK_FORMAT: &[u8] = b"fa:translated-multi-book-consolidation:v1";
 pub const INTERCOMPANY_CARRY_FORMAT: &[u8] = b"fa:intercompany-translation-carry:v1";
@@ -16,6 +17,8 @@ const MAX_LINES: usize = 131_072;
 const MAX_GROUP_BYTES: usize = 64 * 1024 * 1024;
 const MAX_CARRIES: usize = 65_536;
 const MAX_TEXT: usize = 256;
+const GROUP_FORMAT: &[u8] = b"fa:multi-book-consolidation-run:v1";
+const FINANCIAL_FORMAT: &[u8] = b"fa:consolidation-run:v1";
 
 /// Structured offline verification failure with diagnostic coordinates.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,6 +129,9 @@ pub struct VerifiedTranslatedMultiBook {
     pub source_input_digest: [u8; 32],
     pub translation_plan_digest: [u8; 32],
     pub group_bytes_digest: [u8; 32],
+    pub group_member_count: usize,
+    pub consolidated_total_equity: i128,
+    pub non_controlling_interest_equity: i128,
     pub members: Vec<VerifiedMemberCocycle>,
     pub intercompany_carries: Vec<VerifiedIntercompanyCarry>,
     pub ownership_nci_bps: BTreeMap<[u8; 16], u16>,
@@ -179,6 +185,202 @@ fn domain_digest_one(domain: &[u8], payload: &[u8]) -> [u8; 32] {
         .unwrap_or(u32::MAX)
         .to_le_bytes();
     hash_parts(domain, &[&len, payload])
+}
+
+struct CheckedGroup {
+    entities: BTreeSet<[u8; 16]>,
+    equity: i128,
+    nci: i128,
+}
+
+fn group_error(message: impl Into<String>) -> MultiBookVerifyError {
+    fail("multi_book_group", message)
+}
+
+fn check_eliminations(
+    r: &mut Reader<'_>,
+    entities: &BTreeSet<[u8; 16]>,
+    unit: u32,
+) -> Result<(), MultiBookVerifyError> {
+    for _ in 0..r.count(MAX_LINES, 16, "eliminations")? {
+        let code = core::str::from_utf8(r.bytes(MAX_TEXT, "elimination.code")?)
+            .map_err(|_| group_error("invalid elimination code"))?;
+        core::str::from_utf8(r.bytes(1024, "elimination.description")?)
+            .map_err(|_| group_error("invalid elimination description"))?;
+        if r.u32("elimination.unit")? != unit {
+            return Err(group_error(format!("wrong reporting unit for {code}")));
+        }
+        let mut debits = 0;
+        let mut credits = 0;
+        for _ in 0..r.count(1_000_000, 68, "elimination.legs")? {
+            let entity = r.fixed::<16>("leg.entity")?;
+            let _account = r.u128("leg.account")?;
+            let leg_unit = r.u32("leg.unit")?;
+            let debit = r.i128("leg.debits")?;
+            let credit = r.i128("leg.credits")?;
+            if !entities.contains(&entity)
+                || leg_unit != unit
+                || debit < 0
+                || credit < 0
+                || (debit != 0 && credit != 0)
+            {
+                return Err(group_error(format!("invalid elimination leg for {code}")));
+            }
+            debits = add(debits, debit, "elimination debits")?;
+            credits = add(credits, credit, "elimination credits")?;
+        }
+        if debits != credits {
+            return Err(group_error(format!(
+                "unbalanced elimination {code}: debits={debits} credits={credits}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// V1 embeds member bindings, reciprocal nets, eliminations and statements.
+/// It does not embed the original journal, ownership graph or rate documents.
+fn check_group(
+    bytes: &[u8],
+    period: &[u8],
+    through: i32,
+    unit: u32,
+) -> Result<CheckedGroup, MultiBookVerifyError> {
+    let mut outer = Reader::new(bytes);
+    if outer.fixed::<{ GROUP_FORMAT.len() }>("group.magic")? != GROUP_FORMAT {
+        return Err(group_error("unexpected group format"));
+    }
+    let _input_digest = outer.fixed::<32>("group.input_digest")?;
+    let mut entities = BTreeSet::new();
+    let mut previous_book = [0; 16];
+    let mut from = None;
+    let mut books = BTreeSet::new();
+    for _ in 0..outer.count(1024, 112, "group.members")? {
+        let entity = outer.fixed::<16>("member.entity")?;
+        let book = outer.fixed::<16>("member.book")?;
+        let _branch = outer.fixed::<16>("member.branch")?;
+        let known_at = outer.u64("member.known_at")?;
+        let local_period = core::str::from_utf8(outer.bytes(32, "member.period")?)
+            .map_err(|_| group_error("invalid local period"))?;
+        let start = outer.i32("member.from")?;
+        let end = outer.i32("member.through")?;
+        let digest = outer.fixed::<32>("member.source_digest")?;
+        let version = outer.u64("member.mapping_version")?;
+        if entity == [0; 16]
+            || !entities.insert(entity)
+            || book <= previous_book
+            || known_at == 0
+            || local_period.trim().is_empty()
+            || digest == [0; 32]
+            || version == 0
+            || start > end
+            || end != through
+            || from.replace(start).is_some_and(|day| day != start)
+        {
+            return Err(group_error(format!(
+                "invalid member snapshot for member_id={}",
+                hex16(&entity)
+            )));
+        }
+        previous_book = book;
+        books.insert(book);
+        let mut previous = None;
+        for _ in 0..outer.count(1_000_000, 32, "member.mapping")? {
+            let source = outer.u128("mapping.source")?;
+            let _target = outer.u128("mapping.target")?;
+            if previous.replace(source).is_some_and(|last| last >= source) {
+                return Err(group_error("unordered or duplicate source-account mapping"));
+            }
+        }
+    }
+    let mut r = Reader::new(outer.bytes(MAX_GROUP_BYTES, "group.financials")?);
+    outer.finish("group run")?;
+    if r.fixed::<{ FINANCIAL_FORMAT.len() }>("financials.magic")? != FINANCIAL_FORMAT {
+        return Err(group_error("unexpected consolidation format"));
+    }
+    let coordinate = GroupCoordinate {
+        book: r.fixed::<16>("financials.book")?,
+        branch: r.fixed::<16>("financials.branch")?,
+        known_at: r.u64("financials.known_at")?,
+        period,
+        from: from.ok_or_else(|| group_error("empty group"))?,
+        through,
+        unit,
+    };
+    if coordinate.book == [0; 16]
+        || books.contains(&coordinate.book)
+        || coordinate.known_at == 0
+        || r.bytes(32, "financials.period")? != period
+    {
+        return Err(group_error(
+            "inconsistent consolidation book, sequence or period",
+        ));
+    }
+    let mut pairs = BTreeSet::new();
+    for _ in 0..r.count(4096, 106, "financials.pairs")? {
+        let key = core::str::from_utf8(r.bytes(64, "pair.key")?)
+            .map_err(|_| group_error("invalid pair key"))?;
+        let kind = r.u8("pair.kind")?;
+        let pair_unit = r.u32("pair.unit")?;
+        let a = r.fixed::<16>("pair.entity_a")?;
+        let _account_a = r.u128("pair.account_a")?;
+        let net_a = r.i128("pair.net_a")?;
+        let b = r.fixed::<16>("pair.entity_b")?;
+        let _account_b = r.u128("pair.account_b")?;
+        let net_b = r.i128("pair.net_b")?;
+        if !matches!(kind, 1 | 2)
+            || key.trim().is_empty()
+            || !pairs.insert(key)
+            || pair_unit != unit
+            || a == b
+            || !entities.contains(&a)
+            || !entities.contains(&b)
+            || net_a.checked_add(net_b) != Some(0)
+            || r.present("pair.difference")?
+        {
+            return Err(group_error(format!(
+                "invalid reciprocal pair_id={key} left={net_a} right={net_b}"
+            )));
+        }
+    }
+    check_eliminations(&mut r, &entities, unit)?;
+    check_eliminations(&mut r, &entities, unit)?;
+    if r.u32("financials.equity_rows")? != 1 || r.u32("equity.unit")? != unit {
+        return Err(group_error(
+            "expected one equity reconciliation in the reporting currency",
+        ));
+    }
+    let parent = r.i128("equity.parent")?;
+    let subsidiaries = r.i128("equity.subsidiaries")?;
+    let eliminations = r.i128("equity.eliminations")?;
+    let nci = r.i128("equity.nci")?;
+    let controlling = r.i128("equity.controlling")?;
+    let equity = r.i128("equity.total")?;
+    if add(
+        add(parent, subsidiaries, "member equity")?,
+        eliminations,
+        "controlling equity",
+    )? != controlling
+        || add(controlling, nci, "total equity")? != equity
+    {
+        return Err(group_error(
+            "member equity, eliminations, controlling equity and NCI do not reconcile",
+        ));
+    }
+    for balance_equity in [Some(equity), None] {
+        coordinate
+            .check_statement(
+                r.bytes(MAX_GROUP_BYTES, "financials.statement")?,
+                balance_equity,
+            )
+            .map_err(|err| group_error(err.to_string()))?;
+    }
+    r.finish("group financials")?;
+    Ok(CheckedGroup {
+        entities,
+        equity,
+        nci,
+    })
 }
 
 /// Independently decode and verify canonical `TranslatedMultiBookRun` wire bytes
@@ -242,25 +444,50 @@ pub fn verify_translated_multi_book_cocycle(
     }
 
     let member_count = r.count(MAX_MEMBERS, 16, "translated.members")?;
+    if member_count == 0 {
+        return Err(fail("multi_book_members", "missing translated members"));
+    }
     let mut members = Vec::with_capacity(member_count);
     let mut seen_members = BTreeSet::new();
+    let mut coordinate = None;
     for _ in 0..member_count {
         let entity_id = r.fixed::<16>("translated.member.entity_id")?;
+        if entity_id == [0; 16] || seen_members.last().is_some_and(|last| *last > entity_id) {
+            return Err(fail(
+                "multi_book_members",
+                "noncanonical translated member identity or order",
+            ));
+        }
         if !seen_members.insert(entity_id) {
             return Err(fail(
                 "multi_book_duplicate_member",
                 format!("duplicate translated member_id={}", hex16(&entity_id)),
             ));
         }
-        let _ending_re_functional_credit =
+        let ending_re_functional_credit =
             r.i128("translated.member.ending_retained_earnings_functional_credit")?;
         let period_bytes = r.bytes(MAX_TEXT, "translated.statement.period")?;
         let period = core::str::from_utf8(period_bytes)
             .map_err(|_| fail("multi_book_decode", "non-UTF-8 statement period"))?
             .to_string();
-        let _period_end = r.i32("translated.statement.period_end")?;
+        let period_end = r.i32("translated.statement.period_end")?;
         let functional_unit = r.u32("translated.statement.functional_unit")?;
         let reporting_unit = r.u32("translated.statement.reporting_unit")?;
+        let current = (period_bytes, period_end, reporting_unit);
+        if functional_unit == reporting_unit
+            || period.trim().is_empty()
+            || coordinate
+                .replace(current)
+                .is_some_and(|prior| prior != current)
+        {
+            return Err(fail(
+                "multi_book_coordinate",
+                format!(
+                    "member_id={} invalid currency or inconsistent group period or reporting unit",
+                    hex16(&entity_id)
+                ),
+            ));
+        }
         let _cert_digest = r.fixed::<32>("translated.statement.certificate_digest")?;
 
         let line_count = r.count(MAX_LINES, 16, "translated.statement.lines")?;
@@ -270,28 +497,56 @@ pub fn verify_translated_multi_book_cocycle(
         let mut revenue = 0i128;
         let mut expense = 0i128;
         let mut dividends = 0i128;
+        let mut functional_equity = 0i128;
+        let mut rates = BTreeMap::new();
 
         for _ in 0..line_count {
             let _account = r.u128("translated.line.account")?;
             let kind_tag = r.u8("translated.line.kind")?;
-            let has_date = r.present("translated.line.has_date")?;
-            if has_date {
-                let _hist_day = r.i32("translated.line.date")?;
-            }
+            let date = r
+                .present("translated.line.has_date")?
+                .then(|| r.i32("translated.line.date"))
+                .transpose()?;
             let side = r.u8("translated.line.side")?;
             let func_unit = r.u32("translated.line.functional_unit")?;
-            let _func_mantissa = r.i128("translated.line.functional_mantissa")?;
+            let func_mantissa = r.i128("translated.line.functional_mantissa")?;
             let rep_unit = r.u32("translated.line.reporting_unit")?;
             let rep_mantissa = r.i128("translated.line.reporting_mantissa")?;
             let rate_commit = r.fixed::<32>("translated.line.rate_doc_commit")?;
             let rate_purpose = r.u8("translated.line.rate_purpose")?;
 
-            if !(1..=4).contains(&rate_purpose) {
+            // The line kind determines the rate, never the supplied purpose
+            // byte. A forged valid tag must not sidestep a caller's rate pin.
+            let valid_rate = match (kind_tag, rate_purpose, date) {
+                (1 | 2, 2, None) | (4 | 5, 3, None) => true,
+                (3 | 6, 1, Some(day)) => day <= period_end,
+                _ => false,
+            };
+            if !valid_rate {
                 return Err(fail(
                     "multi_book_decode",
                     format!(
-                        "member_id={} invalid rate_purpose tag {rate_purpose} (expected 1..=4)",
+                        "member_id={} invalid rate_purpose {rate_purpose} or date {date:?} for line kind {kind_tag}",
                         hex16(&entity_id)
+                    ),
+                ));
+            }
+            if func_mantissa <= 0 || rep_mantissa < 0 {
+                return Err(fail(
+                    "multi_book_amount",
+                    "line amounts must be magnitudes with a positive functional amount",
+                ));
+            }
+            if rates
+                .insert((rate_purpose, date), rate_commit)
+                .is_some_and(|prior| prior != rate_commit)
+            {
+                return Err(fail(
+                    "multi_book_rate_oid",
+                    format!(
+                        "member_id={} conflicting rate_oid={} for purpose {rate_purpose} on {date:?}",
+                        hex16(&entity_id),
+                        hex32(&rate_commit)
                     ),
                 ));
             }
@@ -321,6 +576,15 @@ pub fn verify_translated_multi_book_cocycle(
                 ));
             }
 
+            // Functional net assets less contributed capital equal the
+            // member's ending earned equity, including prior-period carry.
+            if matches!(kind_tag, 1..=3) {
+                functional_equity = if side == 0 {
+                    add(functional_equity, func_mantissa, "functional equity")?
+                } else {
+                    sub(functional_equity, func_mantissa, "functional equity")?
+                };
+            }
             match (kind_tag, side) {
                 (1, 0) => assets = add(assets, rep_mantissa, "assets")?,
                 (1, 1) => assets = sub(assets, rep_mantissa, "assets")?,
@@ -346,6 +610,15 @@ pub fn verify_translated_multi_book_cocycle(
             }
         }
 
+        if functional_equity != ending_re_functional_credit {
+            return Err(fail(
+                "multi_book_functional_equity",
+                format!(
+                    "member_id={} expected_ending_re={functional_equity} observed={ending_re_functional_credit}",
+                    hex16(&entity_id)
+                ),
+            ));
+        }
         let total_assets_reporting = r.i128("translated.total_assets")?;
         let total_liabilities_reporting = r.i128("translated.total_liabilities")?;
         let total_contributed_equity_reporting = r.i128("translated.total_contributed")?;
@@ -456,7 +729,30 @@ pub fn verify_translated_multi_book_cocycle(
         });
     }
 
+    for (entity, purpose) in expectation.allowed_rate_commits.keys() {
+        if !seen_members.contains(entity) || !(1..=3).contains(purpose) {
+            return Err(fail(
+                "multi_book_rate_oid",
+                format!(
+                    "rate expectation has no translated member or applicable purpose: member_id={} rate_purpose={purpose}",
+                    hex16(entity)
+                ),
+            ));
+        }
+    }
     let group_bytes = r.bytes(MAX_GROUP_BYTES, "translated.group_bytes")?;
+    let (period, through, unit) =
+        coordinate.ok_or_else(|| group_error("missing group coordinate"))?;
+    let group = check_group(group_bytes, period, through, unit)?;
+    if !seen_members.is_subset(&group.entities)
+        || ownership_nci_bps
+            .keys()
+            .any(|id| !group.entities.contains(id))
+    {
+        return Err(group_error(
+            "translation or ownership names a member outside the group",
+        ));
+    }
     let group_bytes_digest = hash_parts(b"fa:multi-book-group-bytes:v1", &[group_bytes]);
 
     let mut intercompany_carries = Vec::new();
@@ -470,9 +766,24 @@ pub fn verify_translated_multi_book_cocycle(
             ));
         }
         let carry_member_count = r.count(MAX_MEMBERS, 16, "translated.carry_members")?;
+        if carry_member_count == 0 {
+            return Err(group_error("empty carry extension"));
+        }
+        let mut previous = None;
         for _ in 0..carry_member_count {
             let entity_id = r.fixed::<16>("translated.carry.entity_id")?;
             let row_count = r.count(MAX_CARRIES, 16, "translated.carry.rows")?;
+            if !seen_members.contains(&entity_id)
+                || row_count == 0
+                || previous
+                    .replace(entity_id)
+                    .is_some_and(|last| last >= entity_id)
+            {
+                return Err(group_error(
+                    "missing, duplicate or unordered translation carry member",
+                ));
+            }
+            let mut previous_key = None;
             for _ in 0..row_count {
                 let key_bytes = r.bytes(MAX_TEXT, "translated.carry.pair_key")?;
                 let pair_key = core::str::from_utf8(key_bytes)
@@ -480,6 +791,18 @@ pub fn verify_translated_multi_book_cocycle(
                     .to_string();
                 let account_id = r.u128("translated.carry.account_id")?;
                 let counterparty_entity = r.fixed::<16>("translated.carry.counterparty")?;
+                if pair_key.trim().is_empty()
+                    || pair_key.len() > 64
+                    || previous_key
+                        .replace(key_bytes)
+                        .is_some_and(|last| last >= key_bytes)
+                    || entity_id == counterparty_entity
+                    || !group.entities.contains(&counterparty_entity)
+                {
+                    return Err(group_error(format!(
+                        "invalid intercompany carry pair_id={pair_key}"
+                    )));
+                }
                 let functional_net = r.i128("translated.carry.functional_net")?;
                 let reporting_net = r.i128("translated.carry.reporting_net")?;
                 intercompany_carries.push(VerifiedIntercompanyCarry {
@@ -500,6 +823,9 @@ pub fn verify_translated_multi_book_cocycle(
         source_input_digest,
         translation_plan_digest,
         group_bytes_digest,
+        group_member_count: group.entities.len(),
+        consolidated_total_equity: group.equity,
+        non_controlling_interest_equity: group.nci,
         members,
         intercompany_carries,
         ownership_nci_bps,
@@ -510,6 +836,84 @@ pub fn verify_translated_multi_book_cocycle(
 mod tests {
     use super::*;
     use crate::codec::Writer;
+
+    fn group_fixture(entity: [u8; 16]) -> Vec<u8> {
+        let at = GroupCoordinate {
+            book: [0x99; 16],
+            branch: [0; 16],
+            known_at: 12,
+            period: b"FY2026-P01",
+            from: 20_454,
+            through: 20_484,
+            unit: 1,
+        };
+        let mut group = Writer::default();
+        group.fixed(GROUP_FORMAT).fixed(&[0x55; 32]).count(2);
+        for (member, book) in [([1; 16], [11; 16]), (entity, [12; 16])] {
+            group
+                .fixed(&member)
+                .fixed(&book)
+                .fixed(&at.branch)
+                .u64(10)
+                .bytes(at.period)
+                .i32(at.from)
+                .i32(at.through)
+                .fixed(&[0x66; 32])
+                .u64(1)
+                .count(0);
+        }
+        let mut run = Writer::default();
+        run.fixed(FINANCIAL_FORMAT)
+            .fixed(&at.book)
+            .fixed(&at.branch)
+            .u64(at.known_at)
+            .bytes(at.period)
+            .count(1)
+            .bytes(b"service")
+            .u8(2)
+            .u32(1)
+            .fixed(&[1; 16])
+            .u128(8)
+            .i128(-720)
+            .fixed(&entity)
+            .u128(9)
+            .i128(720)
+            .u8(0);
+        for _ in 0..2 {
+            run.count(1)
+                .bytes(b"ELIM-IC-service-U1")
+                .bytes(b"service")
+                .u32(1)
+                .count(2)
+                .fixed(&[1; 16])
+                .u128(8)
+                .u32(1)
+                .i128(720)
+                .i128(0)
+                .fixed(&entity)
+                .u128(9)
+                .u32(1)
+                .i128(0)
+                .i128(720);
+        }
+        run.count(1)
+            .u32(1)
+            .i128(10_000)
+            .i128(9_000)
+            .i128(-7_200)
+            .i128(1_800)
+            .i128(11_800)
+            .i128(13_600)
+            .bytes(&at.fixture_statement(
+                false,
+                &[
+                    15_100, 1_500, 12_160, 2_880, 1_440, 1_440, 13_600, 15_100, 0,
+                ],
+            ))
+            .bytes(&at.fixture_statement(true, &[2_880, 1_440, 1_440]));
+        group.bytes(&run.buf);
+        group.buf
+    }
 
     #[allow(clippy::too_many_arguments)]
     fn build_translated_wire(
@@ -559,7 +963,7 @@ mod tests {
             .u32(1)
             .i128(assets)
             .fixed(&closing_commit)
-            .u8(1);
+            .u8(2);
         // Liability (tag=2, no date, Credit=1)
         w.u128(3)
             .u8(2)
@@ -570,7 +974,7 @@ mod tests {
             .u32(1)
             .i128(liab)
             .fixed(&closing_commit)
-            .u8(1);
+            .u8(2);
         // ContributedEquity (tag=3, has date=1, Credit=1)
         w.u128(4)
             .u8(3)
@@ -582,7 +986,7 @@ mod tests {
             .u32(1)
             .i128(contrib)
             .fixed(&hist_rate_commit)
-            .u8(3);
+            .u8(1);
         // Revenue (tag=4, no date, Credit=1)
         w.u128(8)
             .u8(4)
@@ -593,7 +997,7 @@ mod tests {
             .u32(1)
             .i128(rev_rep)
             .fixed(&avg_commit)
-            .u8(2);
+            .u8(3);
         // Expense (tag=5, no date, Debit=0)
         w.u128(9)
             .u8(5)
@@ -604,7 +1008,7 @@ mod tests {
             .u32(1)
             .i128(exp_rep)
             .fixed(&avg_commit)
-            .u8(2);
+            .u8(3);
         // 15 totals
         for v in [
             assets,
@@ -626,7 +1030,7 @@ mod tests {
             w.i128(v);
         }
         // Group bytes payload
-        w.bytes(b"fa:multi-book-group-fixture");
+        w.bytes(&group_fixture(entity_id));
         w.buf
     }
 
@@ -656,9 +1060,9 @@ mod tests {
         let run_digest = domain_digest_one(TRANSLATED_MULTI_BOOK_FORMAT, &valid_bytes);
 
         let mut allowed_rates = BTreeMap::new();
-        allowed_rates.insert((entity, 1u8), BTreeSet::from([[0x31u8; 32]]));
-        allowed_rates.insert((entity, 2u8), BTreeSet::from([[0x32u8; 32]]));
-        allowed_rates.insert((entity, 3u8), BTreeSet::from([hist_commit]));
+        allowed_rates.insert((entity, 2u8), BTreeSet::from([[0x31u8; 32]]));
+        allowed_rates.insert((entity, 3u8), BTreeSet::from([[0x32u8; 32]]));
+        allowed_rates.insert((entity, 1u8), BTreeSet::from([hist_commit]));
 
         let mut ownership = BTreeMap::new();
         ownership.insert(entity, vec![8_000u16]);
@@ -750,11 +1154,107 @@ mod tests {
         let mut bad_purpose_bytes = valid_bytes.clone();
         let pos = bad_purpose_bytes
             .windows(33)
-            .position(|w| w[..32] == hist_commit && w[32] == 3)
-            .expect("hist_commit + purpose tag 3 present on wire");
+            .position(|w| w[..32] == hist_commit && w[32] == 1)
+            .expect("hist_commit + SpotClose tag 1 present on wire");
         bad_purpose_bytes[pos + 32] = 99;
         let err = verify_translated_multi_book_cocycle(&bad_purpose_bytes, &expect_open_digest)
             .expect_err("out-of-range rate_purpose tag must be refused");
         assert_eq!(err.predicate, "multi_book_decode");
+        bad_purpose_bytes[pos + 32] = 4;
+        let err = verify_translated_multi_book_cocycle(&bad_purpose_bytes, &expect_open_digest)
+            .expect_err("a valid Settlement tag cannot bypass historical rate checks");
+        assert_eq!(err.predicate, "multi_book_decode");
+    }
+
+    #[test]
+    fn unpinned_run_checks_member_bindings_reciprocal_pairs_and_statement_arithmetic() {
+        let bytes =
+            build_translated_wire([17; 32], [34; 32], [2; 16], 3600, 2160, [51; 32], 560, 0);
+        let unpinned = MultiBookCocycleExpectation::default();
+        let group = verify_translated_multi_book_cocycle(&bytes, &unpinned).unwrap();
+        assert_eq!(group.group_member_count, 2);
+        assert_eq!(group.non_controlling_interest_equity, 1800);
+        assert_eq!(group.consolidated_total_equity, 13600);
+        let offset = |needle: &[u8]| {
+            bytes
+                .windows(needle.len())
+                .position(|w| w == needle)
+                .unwrap()
+        };
+        for (at, predicate, message) in [
+            (
+                TRANSLATED_MULTI_BOOK_FORMAT.len() + 64 + 4,
+                "multi_book_group",
+                "outside the group",
+            ),
+            (
+                TRANSLATED_MULTI_BOOK_FORMAT.len() + 64 + 4 + 16,
+                "multi_book_functional_equity",
+                "expected_ending_re",
+            ),
+            (
+                offset(&(-720i128).to_le_bytes()),
+                "multi_book_group",
+                "pair_id=service",
+            ),
+            (
+                offset(b"ELIM-IC-service-U1")
+                    + b"ELIM-IC-service-U1".len()
+                    + 4
+                    + 7
+                    + 4
+                    + 4
+                    + 16
+                    + 16
+                    + 4,
+                "multi_book_group",
+                "unbalanced elimination",
+            ),
+            (offset(&1800i128.to_le_bytes()), "multi_book_group", "NCI"),
+            (
+                offset(b"FA-STATEMENT\0") + 17,
+                "multi_book_group",
+                "coordinate",
+            ),
+            (bytes.len() - 20, "multi_book_group", "net_income"),
+        ] {
+            let mut changed = bytes.clone();
+            changed[at] ^= 1;
+            let err = verify_translated_multi_book_cocycle(&changed, &unpinned).unwrap_err();
+            assert_eq!(err.predicate, predicate, "{err}");
+            assert!(err.message.contains(message), "{err}");
+        }
+        let mut unknown = unpinned.clone();
+        unknown
+            .allowed_rate_commits
+            .insert(([3; 16], 1), BTreeSet::from([[51; 32]]));
+        assert_eq!(
+            verify_translated_multi_book_cocycle(&bytes, &unknown)
+                .unwrap_err()
+                .predicate,
+            "multi_book_rate_oid"
+        );
+        let mut extension = Writer::default();
+        extension
+            .fixed(&bytes)
+            .fixed(INTERCOMPANY_CARRY_FORMAT)
+            .count(1)
+            .fixed(&[2; 16])
+            .count(1)
+            .bytes(b"service")
+            .u128(9)
+            .fixed(&[1; 16])
+            .i128(1000)
+            .i128(720);
+        let checked = verify_translated_multi_book_cocycle(&extension.buf, &unpinned).unwrap();
+        assert_eq!(checked.intercompany_carries[0].reporting_net, 720);
+        let peer = extension.buf.len() - 48;
+        extension.buf[peer..peer + 16].fill(2);
+        assert!(
+            verify_translated_multi_book_cocycle(&extension.buf, &unpinned)
+                .unwrap_err()
+                .message
+                .contains("pair_id=service")
+        );
     }
 }

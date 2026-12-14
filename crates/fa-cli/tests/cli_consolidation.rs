@@ -372,6 +372,116 @@ fn multi_book_consolidation_and_verify_e2e() {
     assert_eq!(rows(&first, "member_translations").len(), 1);
     assert_eq!(head_seq(&dir, &group), g_head, "consolidation is read-only");
 
+    // Verify the actual host export before constructing the independent
+    // engine fixture below. Only the file and pins may cross this boundary.
+    let export = |name: &str| {
+        run_fa(
+            &dir,
+            &group,
+            &[
+                "consolidate",
+                "--period",
+                "FY2026-P03",
+                "--as-known-at",
+                &g_head.to_string(),
+                "--input",
+                &manifest_path,
+                "--output",
+                name,
+            ],
+        )
+    };
+    let (exit, exported) = export("native.bin");
+    assert_eq!(exit, 0, "{exported}");
+    let line = exported.trim_end();
+    assert_eq!(
+        fa_cli::verbs::registry().unwrap().check_line(line),
+        Ok("consolidation_run")
+    );
+    let event = json::parse(line).unwrap();
+    assert_eq!(event.get("certificate"), Some(&Json::Null));
+    let data = event.get("data").unwrap();
+    for key in [
+        "run_digest",
+        "input_digest",
+        "member_translations",
+        "ownership_bindings",
+    ] {
+        assert_eq!(data.get(key), first.get(key), "{key}");
+    }
+    let pins = [
+        ("--expect-run-digest", "translation_run_digest"),
+        ("--expect-input-digest", "translation_source_input_digest"),
+        ("--expect-plan-digest", "translation_plan_digest"),
+    ];
+    for (_, key) in pins {
+        assert_eq!(first.get(key), Some(&Json::Null));
+        assert_eq!(text(data, key).len(), 64);
+    }
+    assert_ne!(
+        text(data, "translation_run_digest"),
+        text(data, "run_digest")
+    );
+    assert_ne!(
+        text(data, "translation_source_input_digest"),
+        text(data, "input_digest")
+    );
+    let verify = |file: &str, expected: i32| {
+        let mut command = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"));
+        command
+            .current_dir(&dir)
+            .args(["multi-book", file, "--json"]);
+        for (flag, key) in pins {
+            command.args([flag, text(data, key)]);
+        }
+        let result = command.output().unwrap();
+        assert_eq!(result.status.code(), Some(expected), "{result:?}");
+        String::from_utf8(result.stdout).unwrap()
+    };
+    let receipt = verify("native.bin", 0);
+    assert!(receipt.contains(r#""verdict":"verified""#), "{receipt}");
+    assert!(
+        receipt.contains(r#""ending_cumulative_cta_credit":"56000""#),
+        "{receipt}"
+    );
+    assert!(
+        receipt.contains(r#""ending_retained_earnings_reporting":"144000""#),
+        "{receipt}"
+    );
+    let original = std::fs::read(dir.join("native.bin")).unwrap();
+    assert!(original.starts_with(fa_verify::multi_book::TRANSLATED_MULTI_BOOK_FORMAT));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(dir.join("native.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o077,
+            0
+        );
+    }
+    let (exit, again) = export("repeat.bin");
+    assert_eq!(exit, 0, "{again}");
+    assert_eq!(again, exported);
+    assert_eq!(std::fs::read(dir.join("repeat.bin")).unwrap(), original);
+    let (exit, collision) = export("native.bin");
+    assert_eq!(exit, 2, "{collision}");
+    assert!(!collision.contains(r#""event":"consolidation_run""#));
+    assert_eq!(std::fs::read(dir.join("native.bin")).unwrap(), original);
+    let mut altered = original;
+    altered[fa_verify::multi_book::TRANSLATED_MULTI_BOOK_FORMAT.len()] ^= 1;
+    std::fs::write(dir.join("altered.bin"), altered).unwrap();
+    let rejected = verify("altered.bin", 8);
+    assert!(
+        rejected.contains(r#""predicate":"multi_book_run_digest""#),
+        "{rejected}"
+    );
+    assert_eq!(head_seq(&dir, &group), g_head);
+    assert_eq!(head_seq(&dir, &parent), p_head);
+    assert_eq!(head_seq(&dir, &sub), s_head);
+
     // Part 2: Producer-to-pure-std offline verifier parity (fa::consolidation::multi_book ->
     // fa_verify::multi_book::verify_translated_multi_book_cocycle) on the same USD/CAD group.
     let units = UnitRegistry::embedded().unwrap();

@@ -867,6 +867,44 @@ fn native_multi_book_cli_refuses_bad_input_before_loading_and_rejects_incompatib
 }
 
 #[test]
+fn translated_output_rejects_incompatible_requests_without_creating_files() {
+    let f = Fixture::new();
+    let manifest = f.file("base.json", &f.manifest().render());
+    for (extra, expected) in [
+        (vec!["--output", "single.bin"], 2),
+        (vec!["--input", &manifest, "--output", "-"], 2),
+        (vec!["--input", &manifest, "--output", "base.bin"], 3),
+        (
+            vec!["--input", &manifest, "--output", "cert.bin", "--certify"],
+            2,
+        ),
+        (
+            vec![
+                "--input", &manifest, "--output", "one.bin", "--output", "two.bin",
+            ],
+            2,
+        ),
+    ] {
+        let mut args = vec!["consolidate", "--period", "FY2026-P03"];
+        args.extend(extra);
+        let (exit, output) = f.run(&f.group, &args);
+        assert_eq!(exit, expected, "{args:?} {output}");
+        assert!(!output.contains(r#""event":"consolidation_run""#));
+    }
+    for name in [
+        "single.bin",
+        "-",
+        "base.bin",
+        "cert.bin",
+        "one.bin",
+        "two.bin",
+    ] {
+        assert!(!f.dir.join(name).exists(), "{name}");
+    }
+    assert_eq!(f.head(&f.group), f.group_at);
+}
+
+#[test]
 fn native_multi_book_cli_denies_bound_and_daemon_host_paths_before_input() {
     let missing = temporary().join("unopened-group");
     let authority = LaunchAuthority::new(
@@ -903,6 +941,21 @@ fn native_multi_book_cli_denies_bound_and_daemon_host_paths_before_input() {
     assert_eq!(event.get("book"), Some(&Json::Null));
     assert_eq!(event.get("coordinate"), Some(&Json::Null));
     assert!(!missing.exists());
+    let mut export = argv.clone();
+    export.extend(["--output".to_owned(), "forbidden.bin".to_owned()]);
+    let (exit, output) = run_with_authority(
+        &export,
+        Books::Dir,
+        Files {
+            cwd: missing.parent().map(Path::to_owned),
+            stdin: Stdin::Missing,
+        },
+        &authority,
+        true,
+    );
+    assert_eq!(exit, 7, "{output:?}");
+    assert!(!missing.exists());
+    assert!(!missing.parent().unwrap().join("forbidden.bin").exists());
 
     let f = Fixture::new();
     let keys = fa::BookKeys::load(&f.group.join("book.keys")).unwrap();
@@ -921,6 +974,17 @@ fn native_multi_book_cli_denies_bound_and_daemon_host_paths_before_input() {
         output.stdout.contains("native multi-book consolidation"),
         "{output:?}"
     );
+    let (exit, output) = run_for_daemon(
+        &export,
+        &mut book,
+        f.group.clone(),
+        Some(f.dir.clone()),
+        Some(f.dir.clone()),
+        Stdin::Missing,
+        true,
+    );
+    assert_eq!(exit, 7, "{output:?}");
+    assert!(!f.dir.join("forbidden.bin").exists());
     drop(book);
     assert_eq!(f.head(&f.group), f.group_at);
 }

@@ -19,20 +19,20 @@ fn parse_allow_rate(raw: &str) -> Result<([u8; 16], u8, [u8; 32]), Usage> {
     else {
         return Err(usage(
             format!("`--allow-rate {raw}` must have format ENTITY_HEX32:PURPOSE_U8:COMMIT_HEX64"),
-            "pass e.g. --allow-rate 0202...02:1:3131...31 (purpose tags: 1=spot_close, 2=period_close, 3=period_average, 4=settlement)",
+            "pass --allow-rate ENTITY:1:COMMIT for historical spot, 2 for closing or 3 for period average",
         ));
     };
     let entity = identity_hex::<16>(entity_s, "multi-book --allow-rate entity")?;
     let purpose = purpose_s.parse::<u8>().map_err(|_| {
         usage(
             format!("`--allow-rate` rate purpose `{purpose_s}` is not a u8"),
-            "pass a decimal u8 rate purpose tag (1=spot_close, 2=period_close, 3=period_average, 4=settlement)",
+            "pass 1 for historical spot, 2 for closing or 3 for period average",
         )
     })?;
-    if !(1..=4).contains(&purpose) {
+    if !(1..=3).contains(&purpose) {
         return Err(usage(
-            format!("`--allow-rate` rate purpose `{purpose}` must be in 1..=4"),
-            "pass a decimal rate purpose tag (1=spot_close, 2=period_close, 3=period_average, 4=settlement)",
+            format!("rate purpose {purpose} is unavailable for current-rate translation"),
+            "pass 1 for historical spot, 2 for closing or 3 for period average",
         ));
     }
     let commit = identity_hex::<32>(commit_s, "multi-book --allow-rate commit")?;
@@ -168,6 +168,17 @@ fn checked(v: VerifiedTranslatedMultiBook) -> Check {
             ("source_input_digest", h(&v.source_input_digest)),
             ("translation_plan_digest", h(&v.translation_plan_digest)),
             ("group_bytes_digest", h(&v.group_bytes_digest)),
+            ("group_member_count", n(v.group_member_count as u64)),
+            (
+                "consolidated_total_equity",
+                amount(v.consolidated_total_equity),
+            ),
+            (
+                "non_controlling_interest_equity",
+                amount(v.non_controlling_interest_equity),
+            ),
+            ("ownership_source", s("caller-supplied")),
+            ("journal_replayed", Json::Bool(false)),
             ("member_count", n(v.members.len() as u64)),
             ("members", Json::List(members)),
             (

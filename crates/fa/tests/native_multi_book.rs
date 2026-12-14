@@ -643,6 +643,43 @@ fn native_source_requires_read_authority_before_resolving_period_or_amounts() {
 }
 
 #[test]
+fn translation_export_requires_produce_before_observation_and_a_foreign_member() {
+    let mut fixture = Fixture::new();
+    let members = fixture.members();
+    let group = &mut fixture.group.book;
+    let at = group.head().unwrap();
+    let export = NativeGroupSelection {
+        export_translation: true,
+        ..NativeGroupSelection::default()
+    };
+    let denied = group
+        .consolidate_member_books_selected(
+            PRINCIPAL,
+            &capability(&["read"]),
+            "not-a-period",
+            None,
+            &members,
+            &export,
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(denied.code, fa_journal::refusal::code::CAPABILITY);
+    let same_currency = group
+        .consolidate_member_books_selected(
+            PRINCIPAL,
+            &capability(&["read", "produce"]),
+            PERIOD,
+            None,
+            &members,
+            &export,
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(same_currency.code, fa::consolidation::CONSOLIDATION_REFUSED);
+    assert_eq!(group.head().unwrap(), at);
+}
+
+#[test]
 fn native_multi_book_does_not_omit_intercompany_or_group_top_side_activity() {
     let mut fixture = Fixture::new();
     let members = fixture.members();
@@ -1087,6 +1124,7 @@ impl OwnershipFixture {
 
 fn ownership_selection(bindings: &[(&str, &str, &str)]) -> NativeGroupSelection {
     NativeGroupSelection {
+        export_translation: false,
         ownership: Some(
             bindings
                 .iter()
