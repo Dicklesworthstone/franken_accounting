@@ -40,7 +40,7 @@ fn temporary_dir() -> PathBuf {
     }
 }
 
-fn run_fa(cwd: &Path, book: &Path, args: &[&str]) -> (i32, String) {
+fn run_fa(cwd: &Path, book: &Path, args: &[&str]) -> (i32, String, String) {
     let output = Command::new(env!("CARGO_BIN_EXE_fa"))
         .current_dir(cwd)
         .arg("--book")
@@ -54,12 +54,12 @@ fn run_fa(cwd: &Path, book: &Path, args: &[&str]) -> (i32, String) {
         .expect("spawn fa");
     let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
     let stderr = String::from_utf8(output.stderr).expect("utf8 stderr");
-    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
-    (output.status.code().unwrap_or(-1), stdout)
+    (output.status.code().unwrap_or(-1), stdout, stderr)
 }
 
 fn ok_data(cwd: &Path, book: &Path, args: &[&str]) -> Json {
-    let (code, stdout) = run_fa(cwd, book, args);
+    let (code, stdout, stderr) = run_fa(cwd, book, args);
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
     assert_eq!(code, 0, "fa {args:?} failed:\n{stdout}");
     json::parse(stdout.lines().last().expect("robot event"))
         .expect("valid json")
@@ -83,7 +83,8 @@ fn rows<'a>(value: &'a Json, key: &str) -> &'a [Json] {
 }
 
 fn head_seq(cwd: &Path, book: &Path) -> u64 {
-    let (code, stdout) = run_fa(cwd, book, &["book", "info"]);
+    let (code, stdout, stderr) = run_fa(cwd, book, &["book", "info"]);
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
     assert_eq!(code, 0, "fa book info failed: {stdout}");
     let event = json::parse(stdout.lines().last().expect("robot event")).expect("valid json");
     match event
@@ -390,7 +391,8 @@ fn multi_book_consolidation_and_verify_e2e() {
             ],
         )
     };
-    let (exit, exported) = export("native.bin");
+    let (exit, exported, stderr) = export("native.bin");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
     assert_eq!(exit, 0, "{exported}");
     let line = exported.trim_end();
     assert_eq!(
@@ -469,13 +471,27 @@ fn multi_book_consolidation_and_verify_e2e() {
             0
         );
     }
-    let (exit, again) = export("repeat.bin");
+    let (exit, again, stderr) = export("repeat.bin");
+    assert!(stderr.is_empty(), "unexpected stderr: {stderr}");
     assert_eq!(exit, 0, "{again}");
     assert_eq!(again, exported);
     assert_eq!(std::fs::read(dir.join("repeat.bin")).unwrap(), original);
-    let (exit, collision) = export("native.bin");
+    let (exit, collision, stderr) = export("native.bin");
     assert_eq!(exit, 2, "{collision}");
     assert!(!collision.contains(r#""event":"consolidation_run""#));
+    let error = json::parse(collision.trim_end()).expect("single robot error");
+    assert_eq!(text(&error, "event"), "error");
+    let detail = error.get("data").unwrap();
+    assert_eq!(text(detail, "class"), "usage");
+    assert_eq!(detail.get("exit"), Some(&Json::Int(2)));
+    let message = text(detail, "message");
+    assert!(message.starts_with("cannot create translated run file native.bin:"));
+    let fix = text(detail, "fix");
+    assert_eq!(
+        fix,
+        "choose a new --output path; an existing file is never overwritten"
+    );
+    assert_eq!(stderr, format!("usage: {message}\n  fix: {fix}\n"));
     assert_eq!(std::fs::read(dir.join("native.bin")).unwrap(), original);
     let mut altered = original;
     altered[fa_verify::multi_book::TRANSLATED_MULTI_BOOK_FORMAT.len()] ^= 1;

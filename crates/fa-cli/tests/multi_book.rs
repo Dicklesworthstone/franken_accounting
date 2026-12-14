@@ -1668,7 +1668,37 @@ fn native_multi_book_cli_denies_bound_and_daemon_host_paths_before_input() {
         &authority,
         true,
     );
+    // Without a launch files root the path itself is illegal.
+    assert_eq!(exit, 2, "{output:?}");
+    assert!(
+        output
+            .stdout
+            .contains("--output cannot name a host filesystem path"),
+        "{output:?}"
+    );
+    assert!(!missing.exists());
+    assert!(!missing.parent().unwrap().join("forbidden.bin").exists());
+
+    // An admissible output location still grants no member-book authority.
+    let rooted = authority
+        .clone()
+        .with_files(missing.parent().map(Path::to_owned))
+        .unwrap();
+    let (exit, output) = run_with_authority(
+        &export,
+        Books::Dir,
+        Files {
+            cwd: missing.parent().map(Path::to_owned),
+            stdin: Stdin::Missing,
+        },
+        &rooted,
+        true,
+    );
     assert_eq!(exit, 7, "{output:?}");
+    assert!(
+        output.stdout.contains("native multi-book consolidation"),
+        "{output:?}"
+    );
     assert!(!missing.exists());
     assert!(!missing.parent().unwrap().join("forbidden.bin").exists());
 
