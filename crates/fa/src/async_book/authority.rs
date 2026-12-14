@@ -72,7 +72,7 @@ impl CapabilityIssuancePlan {
         let mut r = fa_model::Reader::new(bytes);
         let header: [u8; CAPABILITY_ISSUANCE_PLAN_FORMAT.len()] =
             r.fixed("header").map_err(decode_err)?;
-        if &header != CAPABILITY_ISSUANCE_PLAN_FORMAT {
+        if header != CAPABILITY_ISSUANCE_PLAN_FORMAT {
             return Err(KernelError::Corrupt(
                 "capability issuance plan format header mismatch".into(),
             ));
