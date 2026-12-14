@@ -587,7 +587,15 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         // of an exact retry after the generation has already been retired.
         let chain = self.read_principal_key_chain(cx, principal)?;
         let public_key = key.public_key();
-        let Some(current) = chain.last().filter(|g| g.key.public_key == public_key) else {
+        // As in the journal's signer check, accumulate differences across
+        // the full fixed-width identifier before deciding whether to sign.
+        let Some(current) = chain.last().filter(|generation| {
+            let mut mismatch = 0_u8;
+            for (registered, supplied) in generation.key.public_key.iter().zip(&public_key) {
+                mismatch |= registered ^ supplied;
+            }
+            mismatch == 0
+        }) else {
             return Ok(Err(fa_journal::Refusal::new(
                 fa_journal::refusal::code::PRINCIPAL_KEY,
                 fa_journal::refusal::exit::USAGE,
