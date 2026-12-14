@@ -1090,11 +1090,15 @@ waiver = "forbidden"
 [[clause]]
 invariant = "FA-INV-13"
 id = "declared-pairs"
-status = "dormant"
-statement = "Declared intercompany pairs (`pair_key`) are matched by the kernel at commit when both sides exist: amounts match under the FX law, or the matching rule posts the difference to the registered intercompany-difference account; unmatched pairs are reported continuously (plan §12.3). No kernel path declares or matches a pair yet."
+status = "live"
+statement = "Declared intercompany pairs (`pair_key`) are matched by the kernel at commit when both sides exist: amounts match under the FX law, or the matching rule posts the difference to the registered intercompany-difference account; unmatched pairs are reported continuously (plan §12.3)."
 evidence_class = "invariant"
+checker_strength = "negative_fixture"
 first_gate = "G3"
-activating = ["fa-22v5"]
+owner = "fa-22v5"
+checkers = ["fa-journal::tests/genesis_controls.rs::intercompany_tests::atomic_pair_posts_once_and_binds_key_and_members_before_approval", "fa-journal::tests/genesis_controls.rs::intercompany_tests::fx_matched_pair_and_difference_leg_post_verify_and_reverse_cleanly", "fa-lantern::tests/lantern_parties.rs::intercompany::declared_pairs_need_no_roles_and_unrelated_zero_net_legs_remain_uncovered", "fa-verify::lib::report::metadata::intercompany::tests::replay_checks_fx_matched_and_difference_leg_v2_pairs"]
+negatives = ["fa-journal::tests/genesis_controls.rs::intercompany_tests::mismatched_pairs_and_cross_entity_netting_refuse_without_any_write", "fa-journal::tests/genesis_controls.rs::intercompany_tests::fx_intercompany_pair_refuses_missing_wrong_or_unroled_difference_leg_without_write", "fa-lantern::tests/lantern_parties.rs::intercompany::invalid_pair_history_refuses_instead_of_returning_a_clean_reconciliation"]
+depends = ["FA-INV-13.core"]
 waiver = "forbidden"
 
 [[clause]]
