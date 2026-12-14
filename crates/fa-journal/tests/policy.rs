@@ -4659,33 +4659,30 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
     let diff_fam_vid = fa_model::principal_vid(diff_fam_name);
     let human_vid = fa_model::principal_vid(human_name);
 
-    let reg = |db: &mut fgdb::Database<fgdb::MemVfs>,
-               ctx: &PurposeContexts,
-               book: &fa_journal::BookContext,
-               cap: Capability,
-               record: PrincipalRecord,
-               key: &[u8]| {
-        run(register_principal(
-            db,
-            ctx,
-            book,
-            PrincipalRegistrationRequest {
-                capability: cap,
-                record,
-                effective_date: DateDay(20_520),
-                idempotency_key: key.to_vec(),
-                description: Erasable::seal(
-                    &"register principal".to_owned(),
-                    None,
-                    &book.seal_key,
-                    fa_model::domain_digest(b"test:principal:salt", &[key]),
-                    fa_model::domain_digest(b"test:principal:nonce", &[key])[..24]
-                        .try_into()
-                        .unwrap(),
-                ),
-            },
-        ))
-        .unwrap()
+    let reg = |h: &mut Harness, cap: Capability, record: PrincipalRecord, key: &[u8]| {
+        let ctx = h.ctx();
+        h.runtime
+            .block_on(register_principal(
+                &mut h.db,
+                &ctx,
+                &h.book,
+                PrincipalRegistrationRequest {
+                    capability: cap,
+                    record,
+                    effective_date: DateDay(20_520),
+                    idempotency_key: key.to_vec(),
+                    description: Erasable::seal(
+                        &"register principal".to_owned(),
+                        None,
+                        &h.book.seal_key,
+                        fa_model::domain_digest(b"test:principal:salt", &[key]),
+                        fa_model::domain_digest(b"test:principal:nonce", &[key])[..24]
+                            .try_into()
+                            .unwrap(),
+                    ),
+                },
+            ))
+            .unwrap()
     };
 
     // Planted negative 1: an Agent capability cannot register Principal vertices.
@@ -4699,15 +4696,7 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
         0,
     );
     let before = h.db.frontier().unwrap();
-    let refused = reg(
-        &mut h.db,
-        &h.ctx,
-        &h.book,
-        agent_cap,
-        agent_rec,
-        b"agent-reg-1",
-    )
-    .unwrap_err();
+    let refused = reg(&mut h, agent_cap, agent_rec, b"agent-reg-1").unwrap_err();
     assert_eq!((refused.code, refused.exit), ("FA-REF-013", exit::SAFETY));
     assert_eq!(h.db.frontier().unwrap(), before);
 
@@ -4722,15 +4711,8 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
         Some("sess-p".into()),
         0,
     );
-    let r0 = reg(
-        &mut h.db,
-        &h.ctx,
-        &h.book,
-        steward_cap.clone(),
-        prep_rec.clone(),
-        b"reg-prep-0",
-    )
-    .expect("register preparer gen 0");
+    let r0 = reg(&mut h, steward_cap.clone(), prep_rec.clone(), b"reg-prep-0")
+        .expect("register preparer gen 0");
     assert!(!r0.already_recorded);
     assert_eq!(r0.generation, 0);
     assert_eq!(r0.principal, prep_vid);
@@ -4746,15 +4728,8 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
 
     // Idempotent retry returns already_recorded = true without moving frontier.
     let head = h.db.frontier().unwrap();
-    let retry = reg(
-        &mut h.db,
-        &h.ctx,
-        &h.book,
-        steward_cap.clone(),
-        prep_rec.clone(),
-        b"reg-prep-0",
-    )
-    .expect("idempotent retry");
+    let retry = reg(&mut h, steward_cap.clone(), prep_rec.clone(), b"reg-prep-0")
+        .expect("idempotent retry");
     assert!(retry.already_recorded);
     assert_eq!(retry.recorded_at, r0.recorded_at);
     assert_eq!(h.db.frontier().unwrap(), head);
@@ -4770,9 +4745,7 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
         0,
     );
     let conflict = reg(
-        &mut h.db,
-        &h.ctx,
-        &h.book,
+        &mut h,
         steward_cap.clone(),
         conflict_rec,
         b"reg-prep-conflict",
@@ -4793,15 +4766,7 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
         None,
         0,
     );
-    reg(
-        &mut h.db,
-        &h.ctx,
-        &h.book,
-        steward_cap.clone(),
-        same_fam_rec,
-        b"reg-same-0",
-    )
-    .expect("register same-family");
+    reg(&mut h, steward_cap.clone(), same_fam_rec, b"reg-same-0").expect("register same-family");
 
     let diff_fam_rec = PrincipalRecord::new(
         h.book.book_id,
@@ -4812,15 +4777,7 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
         None,
         0,
     );
-    reg(
-        &mut h.db,
-        &h.ctx,
-        &h.book,
-        steward_cap.clone(),
-        diff_fam_rec,
-        b"reg-diff-0",
-    )
-    .expect("register diff-family");
+    reg(&mut h, steward_cap.clone(), diff_fam_rec, b"reg-diff-0").expect("register diff-family");
 
     let human_rec = PrincipalRecord::new(
         h.book.book_id,
@@ -4831,15 +4788,7 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
         None,
         0,
     );
-    reg(
-        &mut h.db,
-        &h.ctx,
-        &h.book,
-        steward_cap.clone(),
-        human_rec,
-        b"reg-human-0",
-    )
-    .expect("register human");
+    reg(&mut h, steward_cap.clone(), human_rec, b"reg-human-0").expect("register human");
 
     // Live SoD enforcement on `adjusting-closed` (which declares `model_family`):
     let adj = h.proposal(prep_vid, 7_500, b"mf-adj-1", EntryClass::ADJUSTING);
@@ -4889,15 +4838,7 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
         None,
         1,
     );
-    let r1 = reg(
-        &mut h.db,
-        &h.ctx,
-        &h.book,
-        steward_cap,
-        rotated_rec,
-        b"reg-same-1",
-    )
-    .expect("rotate principal gen 1");
+    let r1 = reg(&mut h, steward_cap, rotated_rec, b"reg-same-1").expect("rotate principal gen 1");
     assert_eq!(r1.generation, 1);
     let current = current_principal(&h.db, &h.book, same_fam_vid)
         .unwrap()
@@ -4946,23 +4887,16 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
         (co_a_name, b"reg-coa-0".as_slice()),
         (co_b_name, b"reg-cob-0".as_slice()),
     ] {
-        reg(
-            &mut h.db,
-            &h.ctx,
-            &h.book,
-            issuer.clone(),
-            PrincipalRecord::new(
-                h.book.book_id,
-                PrincipalKind::Service,
-                name,
-                Some("fa-reviewer".into()),
-                Some("llama-4".into()),
-                None,
-                0,
-            ),
-            key,
-        )
-        .expect("register co-approver");
+        let rec = PrincipalRecord::new(
+            h.book.book_id,
+            PrincipalKind::Service,
+            name,
+            Some("fa-reviewer".into()),
+            Some("llama-4".into()),
+            None,
+            0,
+        );
+        reg(&mut h, issuer.clone(), rec, key).expect("register co-approver");
     }
     let restate_tok = Capability::new(ALICE, Profile::Human, &[Op::Read, Op::Restate], PREPARER)
         .unwrap()
@@ -4983,43 +4917,54 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
     assert_eq!(refused.cite, "sod_policy.toml#capability-issue-restate");
     assert_eq!(h.db.frontier().unwrap(), before_restate);
 
-    // Planted negative 4: an unregistered Agent-profile party under a
-    // `model_family`-governed rule fails closed (UnsupportedExclusion), never
-    // silently exempting an agent that lacks a journaled Principal record.
-    let unreg_agent = fa_model::principal_vid("unregistered-agent-99");
-    let unreg_adj = h.proposal(unreg_agent, 7_500, b"mf-unreg-agent", EntryClass::ADJUSTING);
-    let unreg_digest = unreg_adj.proposal_digest().unwrap();
-    let unreg_app = h.approve(human_vid, unreg_digest).unwrap().approval();
-    let txn_cx = h.ctx.txn();
-    let txn = h.db.begin(&txn_cx).unwrap();
-    let epoch = security_policy_epoch(&h.db).unwrap();
-    let unreg_err = fa_journal::policy::authorize_approvals(
-        &txn,
-        &h.db,
-        &h.book,
-        &[unreg_app],
-        &unreg_digest,
-        epoch,
-        &fa_registry::sod_policy::SodKey::posting(
-            EntryClass::ADJUSTING,
-            fa_time::PeriodState::Closed,
-            None,
+    // A missing Principal and a registered identity without a model family
+    // are both insufficient for an Agent profile. Vary only the profile on
+    // the second proposal to isolate the missing witness from the approval.
+    for (principal, approver, key) in [
+        (
+            fa_model::principal_vid("unregistered-agent-99"),
+            human_vid,
+            b"mf-unreg-agent".as_slice(),
         ),
-        1,
-        fa_policy::Party {
-            principal: unreg_agent,
-            profile: Profile::Agent,
-        },
-    )
-    .unwrap()
-    .unwrap_err();
-    txn.abort();
-    assert_eq!(
-        (unreg_err.code, unreg_err.exit),
-        ("FA-REF-008", exit::SAFETY)
-    );
-    assert!(
-        unreg_err.message.contains("model_family"),
-        "expected fail-closed model_family exclusion refusal, got: {unreg_err}"
-    );
+        (human_vid, diff_fam_vid, b"mf-no-family".as_slice()),
+    ] {
+        let adj = h.proposal(principal, 7_500, key, EntryClass::ADJUSTING);
+        let digest = adj.proposal_digest().unwrap();
+        let approvals = [h.approve(approver, digest).unwrap().approval()];
+        let before = h.db.frontier().unwrap();
+        let txn_cx = h.ctx().txn();
+        let txn = h.db.begin(&txn_cx).unwrap();
+        let epoch = security_policy_epoch(&h.db).unwrap();
+        let authorize = |profile| {
+            fa_journal::policy::authorize_approvals(
+                &txn,
+                &h.db,
+                &h.book,
+                &approvals,
+                &digest,
+                epoch,
+                &fa_registry::sod_policy::SodKey {
+                    class: "Adjusting".into(),
+                    state: Some(PeriodState::Closed),
+                    disposition: None,
+                    transition: None,
+                },
+                1,
+                fa_policy::Party { principal, profile },
+            )
+            .unwrap()
+        };
+        if principal == human_vid {
+            authorize(Profile::Human).expect("human preparer needs no model family");
+        }
+        let err = authorize(Profile::Agent).unwrap_err();
+        txn.abort();
+        assert_eq!((err.code, err.exit), ("FA-REF-008", exit::SAFETY));
+        assert_eq!(err.cite, "sod_policy.toml#adjusting-closed");
+        assert!(
+            err.message.contains("model_family"),
+            "expected fail-closed model_family exclusion refusal, got: {err}"
+        );
+        assert_eq!(h.db.frontier().unwrap(), before);
+    }
 }

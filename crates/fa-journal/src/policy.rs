@@ -750,10 +750,8 @@ struct PrincipalFamilies {
 
 /// Witness the preparer's and every approver's declared `model_family` from
 /// their journaled `Principal` metadata chains inside `txn` (plan §14.3,
-/// fa-651f). Fail closed (`Ok(None)`) if an `Agent`-profile party lacks a
-/// journaled `Principal` record so an unregistered agent can never bypass
-/// `model_family` SoD. Registered principals always contribute their declared
-/// `model_family`; unregistered `Human`/`System` principals carry `None`.
+/// fa-651f). An Agent profile requires an actual family, even when the
+/// principal is registered under a kind that permits omitting it.
 fn principal_model_families<V: asupersync::fs::Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
@@ -764,11 +762,12 @@ fn principal_model_families<V: asupersync::fs::Vfs + Clone>(
     let resolve = |principal: VId,
                    profile: fa_policy::Profile|
      -> Result<Option<Option<String>>, KernelError> {
-        match crate::principal::current_principal_in(txn, db, book, principal)? {
-            Some(registered) => Ok(Some(registered.record.model_family)),
-            None if profile == fa_policy::Profile::Agent => Ok(None),
-            None => Ok(Some(None)),
+        let family = crate::principal::current_principal_in(txn, db, book, principal)?
+            .and_then(|registered| registered.record.model_family);
+        if profile == fa_policy::Profile::Agent && family.is_none() {
+            return Ok(None);
         }
+        Ok(Some(family))
     };
     let Some(prep_family) = resolve(preparer.principal, preparer.profile)? else {
         return Ok(None);
