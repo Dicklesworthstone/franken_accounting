@@ -22,7 +22,7 @@ use std::sync::OnceLock;
 
 use asupersync::fs::Vfs;
 use fa_model::symbols::{label, property, relation};
-use fa_model::{ApprovalRef, EntryPayload, Id128, Reader, Writer};
+use fa_model::{Entry, EntryPayload, Id128, Reader, Writer};
 use fa_policy::{Capability, Intent, Op, Reach};
 use fa_registry::refusal_catalog::RefusalCatalog;
 use fgdb::{Database, VertexRow, WriteBatch, WriteTxn, WriteTxnError};
@@ -30,10 +30,11 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CanonicalScalar, CommitSeq, QueryCx, VId};
 
 use super::{
-    covered_class, decode, entry_outcome_vid, key_conflict, original, request_digest,
-    require_unused_legacy_key,
+    covered_class, decode, entry_outcome_vid, key_conflict, original, prepared_digest,
+    require_unused_legacy_key, sealed_request,
 };
 use crate::genesis::BookContext;
+use crate::object::{self, ObjectKind};
 use crate::post::{PostRequest, Posted};
 use crate::refusal::{KernelError, Outcome, Refusal};
 use crate::rows::{bytes, prop, scalar_bytes};
@@ -41,6 +42,17 @@ use crate::rows::{bytes, prop, scalar_bytes};
 pub(super) const REFUSAL_MAGIC: &[u8; 19] = b"FA-REFUSAL-OUTCOME\0";
 const REFUSAL_VERSION: u16 = 1;
 const MAX_REFUSAL_TEXT_BYTES: usize = 1024;
+const MAX_REFUSAL_BYTES: usize = fa_model::limits::MAX_ENTRY_BYTES + object::CHUNK_BYTES;
+
+// Retain the randomized seals, never a reusable plaintext fingerprint.
+#[derive(Clone, PartialEq, Eq)]
+struct Prepared(Box<Entry>);
+
+impl std::fmt::Debug for Prepared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Prepared(<sealed request>)")
+    }
+}
 
 /// A canonical, immutable refusal recorded at a key-derived `IntentOutcome`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,6 +65,7 @@ pub struct DurableRefusal {
     pub message: String,
     pub cite: String,
     pub fix: String,
+    prepared: Option<Prepared>,
 }
 
 /// The outcome of [`post_recording_refusal`] / [`post_recording_refusal_with_crash`].
@@ -97,12 +110,7 @@ fn validate_text(field: &str, text: &str) -> Result<(), KernelError> {
 }
 
 impl DurableRefusal {
-    fn from_refusal(
-        book: Id128,
-        principal: VId,
-        request_digest: [u8; 32],
-        refusal: &Refusal,
-    ) -> Result<Self, KernelError> {
+    fn from_refusal(prepared: Entry, refusal: &Refusal) -> Result<Self, KernelError> {
         let catalog = static_catalog()?;
         let Some(row) = catalog.by_code(refusal.code) else {
             return Err(KernelError::Corrupt(format!(
@@ -123,9 +131,10 @@ impl DurableRefusal {
         validate_text("cite", &cite)?;
         validate_text("fix", &fix)?;
         Ok(Self {
-            book,
-            principal,
-            request_digest,
+            book: prepared.proposal.book_id,
+            principal: prepared.proposal.principal_ref,
+            request_digest: prepared_digest(&prepared)?,
+            prepared: Some(Prepared(Box::new(prepared))),
             refusal_code: row.code.clone(),
             exit: row.exit,
             message,
@@ -139,7 +148,7 @@ impl DurableRefusal {
         let mut w = Writer::new();
         w.fixed(REFUSAL_MAGIC)
             .u16(REFUSAL_VERSION)
-            .u16(0)
+            .u16(u16::from(self.prepared.is_some()))
             .fixed(&self.book.0)
             .u128(self.principal.0)
             .fixed(&self.request_digest)
@@ -148,6 +157,9 @@ impl DurableRefusal {
             .str(&self.message)
             .str(&self.cite)
             .str(&self.fix);
+        if let Some(Prepared(entry)) = &self.prepared {
+            w.bytes(&entry.encode()?);
+        }
         Ok(w.finish()?)
     }
 
@@ -155,9 +167,14 @@ impl DurableRefusal {
         let mut r = Reader::new(encoded);
         if r.fixed::<19>("refusal outcome magic").map_err(decode)? != *REFUSAL_MAGIC
             || r.u16("refusal outcome major").map_err(decode)? != REFUSAL_VERSION
-            || r.u16("refusal outcome minor").map_err(decode)? != 0
         {
             return Err(KernelError::Corrupt("unsupported refusal outcome".into()));
+        }
+        let minor = r.u16("refusal outcome minor").map_err(decode)?;
+        if minor > 1 {
+            return Err(KernelError::Corrupt(
+                "unsupported refusal outcome minor".into(),
+            ));
         }
         let value = Self {
             book: Id128(r.fixed("refusal outcome book").map_err(decode)?),
@@ -180,6 +197,14 @@ impl DurableRefusal {
                 .str(MAX_REFUSAL_TEXT_BYTES, "refusal outcome fix")
                 .map_err(decode)?
                 .to_string(),
+            prepared: if minor == 1 {
+                let bytes = r
+                    .bytes(fa_model::limits::MAX_ENTRY_BYTES, "refused request")
+                    .map_err(decode)?;
+                Some(Prepared(Box::new(Entry::decode(bytes)?)))
+            } else {
+                None
+            },
         };
         r.finish().map_err(decode)?;
         value.validate()?;
@@ -187,6 +212,18 @@ impl DurableRefusal {
     }
 
     fn validate(&self) -> Result<(), KernelError> {
+        if let Some(Prepared(entry)) = &self.prepared
+            && (entry.plan_certificate.is_some()
+                || entry.proposal.book_id != self.book
+                || entry.proposal.principal_ref != self.principal
+                || entry.proposal.branch_id != Id128::TRUNK
+                || !covered_class(entry.proposal.class)
+                || prepared_digest(entry)? != self.request_digest)
+        {
+            return Err(KernelError::Corrupt(
+                "refusal request binding differs".into(),
+            ));
+        }
         let catalog = static_catalog()?;
         let Some(row) = catalog.by_code(&self.refusal_code) else {
             return Err(KernelError::Corrupt(format!(
@@ -210,6 +247,36 @@ impl DurableRefusal {
         validate_text("cite", &self.cite)?;
         validate_text("fix", &self.fix)?;
         Ok(())
+    }
+
+    fn matches(&self, book: &BookContext, req: &PostRequest) -> Result<bool, KernelError> {
+        if self.book != book.book_id
+            || self.book != req.proposal.book_id
+            || self.principal != req.proposal.principal_ref
+        {
+            return Ok(false);
+        }
+        let submitted = sealed_request(&req.proposal, &req.approvals)?;
+        // Exact prepared bytes work even when a secret is unavailable.
+        if self.request_digest == prepared_digest(&submitted)? {
+            return Ok(true);
+        }
+        let Some(Prepared(original)) = &self.prepared else {
+            // Minor zero stored only the digest. Never guess equivalence.
+            return Ok(false);
+        };
+        if original.approvals != submitted.approvals {
+            return Ok(false);
+        }
+        match (
+            original.proposal.semantic_digest(&book.seal_key),
+            submitted.proposal.semantic_digest(&book.seal_key),
+        ) {
+            (Ok(a), Ok(b)) => Ok(a == b),
+            (Err(fa_model::EntryError::Sealed(_)), _)
+            | (_, Err(fa_model::EntryError::Sealed(_))) => Ok(false),
+            (Err(e), _) | (_, Err(e)) => Err(e.into()),
+        }
     }
 
     /// Reconstruct the typed [`Refusal`] bound to its registered static code.
@@ -238,32 +305,99 @@ impl DurableRefusal {
 }
 
 pub(crate) fn is_refusal_claim(row: &VertexRow) -> bool {
+    // A continuation fragment can begin with arbitrary user bytes.
+    if row.labels.as_slice() == [label::INTENT_OUTCOME]
+        && row.props.len() == 3
+        && matches!(prop(row, property::FA_DIGEST), Some(CanonicalScalar::Bytes(b)) if b.as_slice().len() == 32)
+        && matches!(prop(row, property::BOOK_ID), Some(CanonicalScalar::Bytes(b)) if b.as_slice().len() == 16)
+    {
+        return false;
+    }
     matches!(
         prop(row, property::FA_PAYLOAD),
         Some(CanonicalScalar::Bytes(v)) if v.as_slice().starts_with(REFUSAL_MAGIC)
+            || object::is_payload_for(ObjectKind::RefusalOutcome, v.as_slice())
     )
 }
 
-fn refusal_claim_of(row: &VertexRow) -> Result<DurableRefusal, KernelError> {
-    if row.labels.as_slice() != [label::INTENT_OUTCOME] || row.props.len() != 1 {
+fn refusal_claim_of<V: Vfs + Clone>(
+    db: &Database<V>,
+    row: &VertexRow,
+    at: CommitSeq,
+) -> Result<DurableRefusal, KernelError> {
+    if row.labels.as_slice() != [label::INTENT_OUTCOME] {
         return Err(KernelError::Corrupt(
             "refusal outcome root has unexpected metadata".into(),
         ));
     }
-    DurableRefusal::decode(&bytes(
-        row,
-        property::FA_PAYLOAD,
-        "refusal outcome payload",
-    )?)
+    let payload = bytes(row, property::FA_PAYLOAD, "refusal outcome payload")?;
+    let chunked = object::is_payload_for(ObjectKind::RefusalOutcome, &payload);
+    let claim = if chunked && row.props.len() == 2 {
+        let id = bytes(row, property::BOOK_ID, "refusal book")?;
+        let book = Id128(
+            id.try_into()
+                .map_err(|_| KernelError::Corrupt("invalid refusal book identity".into()))?,
+        );
+        let body = object::read_bounded(
+            db,
+            book,
+            row,
+            label::INTENT_OUTCOME,
+            ObjectKind::RefusalOutcome,
+            at,
+            MAX_REFUSAL_BYTES,
+        )?;
+        let claim = DurableRefusal::decode(&body)?;
+        if claim.book != book {
+            return Err(KernelError::Corrupt("refusal book mirror differs".into()));
+        }
+        claim
+    } else if !chunked && row.props.len() == 1 && payload.len() <= object::CHUNK_BYTES {
+        DurableRefusal::decode(&payload)?
+    } else {
+        return Err(KernelError::Corrupt(
+            "invalid refusal root properties".into(),
+        ));
+    };
+    if let Some(Prepared(entry)) = &claim.prepared
+        && entry_outcome_vid(&entry.proposal) != row.vid
+    {
+        return Err(KernelError::Corrupt(
+            "refused request has a different key".into(),
+        ));
+    }
+    Ok(claim)
 }
 
-fn refusal_claim_properties(
+fn stage_refusal(
+    cx: &QueryCx,
+    batch: &mut WriteBatch,
+    vid: VId,
     claim: &DurableRefusal,
-) -> Result<Vec<(fgdb_delta_types::PropertyKeyId, CanonicalScalar)>, KernelError> {
-    Ok(vec![(
+) -> Result<(), KernelError> {
+    let body = claim.canonical_bytes()?;
+    let kind = ObjectKind::RefusalOutcome;
+    let mut props = vec![(
         property::FA_PAYLOAD,
-        scalar_bytes("refusal outcome", claim.canonical_bytes()?)?,
-    )])
+        scalar_bytes("refusal outcome", object::payload(kind, &body)?)?,
+    )];
+    if body.len() > object::CHUNK_BYTES {
+        props.push((
+            property::BOOK_ID,
+            scalar_bytes("refusal book", claim.book.0.to_vec())?,
+        ));
+    }
+    object::stage(
+        cx,
+        batch,
+        claim.book,
+        vid,
+        label::INTENT_OUTCOME,
+        kind,
+        &body,
+    )?;
+    batch.create_vertex(vid, vec![label::INTENT_OUTCOME], props);
+    Ok(())
 }
 
 /// Match an existing `RefusalClaim` at `ovid` after caller authorization has
@@ -272,8 +406,8 @@ fn refusal_claim_properties(
 pub(super) fn match_existing_refusal<V: Vfs + Clone>(
     db: &Database<V>,
     row: &VertexRow,
-    proposal: &EntryPayload,
-    approvals: &[ApprovalRef],
+    book: &BookContext,
+    req: &PostRequest,
 ) -> Outcome<()> {
     if !original(db, row)? {
         return Err(KernelError::Corrupt(format!(
@@ -281,12 +415,8 @@ pub(super) fn match_existing_refusal<V: Vfs + Clone>(
             row.vid.0
         )));
     }
-    let claim = refusal_claim_of(row)?;
-    let req_digest = request_digest(proposal, approvals)?;
-    if claim.book == proposal.book_id
-        && claim.principal == proposal.principal_ref
-        && claim.request_digest == req_digest
-    {
+    let claim = refusal_claim_of(db, row, db.frontier()?)?;
+    if claim.matches(book, req)? {
         Ok(Err(claim.to_refusal()?))
     } else {
         Ok(Err(key_conflict()))
@@ -313,11 +443,11 @@ pub fn read_durable_refusal<V: Vfs + Clone>(
             row.vid.0
         )));
     }
-    let claim = refusal_claim_of(&row)?;
+    let claim = refusal_claim_of(db, &row, db.frontier()?)?;
     Ok(Some((claim, row.created_at)))
 }
 
-fn admit_refusal_publication<V: Vfs + Clone>(
+pub(super) fn admit_refusal_publication<V: Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
     book: &BookContext,
@@ -353,14 +483,12 @@ fn admit_refusal_publication<V: Vfs + Clone>(
 fn recorded_winner<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &QueryCx,
-    proposal: &EntryPayload,
-    digest: [u8; 32],
+    book: &BookContext,
+    req: &PostRequest,
 ) -> Outcome<PostOutcome> {
-    let outcome = entry_outcome_vid(proposal);
+    let outcome = entry_outcome_vid(&req.proposal);
     if let Some((claim, recorded_at)) = read_durable_refusal(db, cx, outcome)?
-        && claim.book == proposal.book_id
-        && claim.principal == proposal.principal_ref
-        && claim.request_digest == digest
+        && claim.matches(book, req)?
     {
         return Ok(Ok(PostOutcome::Refused {
             refusal: claim.to_refusal()?,
@@ -412,7 +540,6 @@ pub async fn post_recording_refusal_with_crash<V: Vfs + Clone>(
         return Ok(Err(refusal));
     }
     let ovid = entry_outcome_vid(&req.proposal);
-    let req_digest = request_digest(&req.proposal, &req.approvals)?;
 
     let mut txn = db.begin(&ctx.txn())?;
     if let Err(auth_refusal) =
@@ -430,7 +557,7 @@ pub async fn post_recording_refusal_with_crash<V: Vfs + Clone>(
             // No write is needed. Read the immutable winner under the
             // just-checked authority, without yielding the book handle.
             txn.abort();
-            return recorded_winner(db, &ctx.query(), &req.proposal, req_digest);
+            return recorded_winner(db, &ctx.query(), book, &req);
         }
         None => {}
     }
@@ -447,18 +574,10 @@ pub async fn post_recording_refusal_with_crash<V: Vfs + Clone>(
         txn.abort();
         return Ok(Err(legacy_refusal));
     }
-    let claim = DurableRefusal::from_refusal(
-        book.book_id,
-        req.proposal.principal_ref,
-        req_digest,
-        &refusal,
-    )?;
+    let claim =
+        DurableRefusal::from_refusal(sealed_request(&req.proposal, &req.approvals)?, &refusal)?;
     let mut batch = WriteBatch::new(relation::IN_BOOK);
-    batch.create_vertex(
-        ovid,
-        vec![label::INTENT_OUTCOME],
-        refusal_claim_properties(&claim)?,
-    );
+    stage_refusal(&ctx.query(), &mut batch, ovid, &claim)?;
     if let Err(error) = txn.write(db, batch) {
         txn.abort();
         return Err(error.into());
@@ -487,7 +606,7 @@ pub async fn post_recording_refusal_with_crash<V: Vfs + Clone>(
             if let Err(denial) = admission {
                 return Ok(Err(denial));
             }
-            recorded_winner(db, &ctx.query(), &req.proposal, req_digest)
+            recorded_winner(db, &ctx.query(), book, &req)
         }
         Err(error) => Err(error.into()),
     }
@@ -508,15 +627,11 @@ pub(crate) fn verify_refusal_outcomes_at<V: Vfs + Clone>(
             continue;
         }
         let desc = format!("refusal outcome {:032x}", row.vid.0);
-        if row.labels.as_slice() != [label::INTENT_OUTCOME] || row.props.len() != 1 {
-            drift.push(format!("{desc}: unexpected labels or property count"));
-            continue;
-        }
         if !original(db, &row)? {
             drift.push(format!("{desc}: not its immutable original birth"));
             continue;
         }
-        match refusal_claim_of(&row) {
+        match refusal_claim_of(db, &row, known_at) {
             Ok(claim) => {
                 if claim.book != book.book_id {
                     drift.push(format!("{desc}: belongs to another book"));

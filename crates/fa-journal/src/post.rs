@@ -754,6 +754,28 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         Ok(scope) => scope,
         Err(refusal) => return Ok(Err(refusal)),
     };
+    // An unscoped direct writer has already passed coordinate, authority
+    // and revocation checks. A saved refusal must win even over a new
+    // imbalance on the same key. Carry this transaction into the post.
+    // Scope-limited and compound paths first admit their target footprint.
+    let direct_txn = if matches!(admission, Admission::Commit)
+        && !req.capability.is_scoped()
+        && replacement_basis.is_none()
+        && carried.is_none()
+    {
+        let txn = db.begin(&ctx.txn())?;
+        if let Err(r) = policy::capability_authority_witness(&txn, db, book, &req.capability)? {
+            txn.abort();
+            return Ok(Err(r));
+        }
+        if let Err(r) = crate::outcome::witness_refusal(&txn, db, book, &req)? {
+            txn.abort();
+            return Ok(Err(r));
+        }
+        Some(txn)
+    } else {
+        None
+    };
     // 1b. The supported subset.
     // A Replacement with a Replaces supersession is only admissible when paired
     // with its Reversal in one atomic batch (`post_replacement_pair`, FA-INV-08.replacement-paired).
@@ -1464,7 +1486,7 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
 
     // From here every read is a witness of this transaction.
     let had_carried = carried.is_some();
-    let txn_cx = ctx.txn();
+    let checked_refusal = direct_txn.is_some();
     let (mut txn, paired_reversal, mut template_tracker) = match (replacement_basis, carried) {
         // A replacement pair is its own two-member transaction; a batch
         // never carries one (Replacement is not a batchable class).
@@ -1502,14 +1524,19 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
         }
         (_, Some(txn)) => (txn, None, carried_tracker.unwrap_or_default()),
         (Some(ReplacementBasis::Recorded { .. }) | None, None) => (
-            db.begin(&txn_cx)?,
+            match direct_txn {
+                Some(txn) => txn,
+                None => db.begin(&ctx.txn())?,
+            },
             None,
             carried_tracker.unwrap_or_default(),
         ),
     };
     // The capability is not revoked (plan §14.2): the first read, so a
     // revoked token learns nothing about the book, not even a recorded outcome.
-    if let Err(r) = policy::capability_authority_witness(&txn, db, book, &req.capability)? {
+    if !checked_refusal
+        && let Err(r) = policy::capability_authority_witness(&txn, db, book, &req.capability)?
+    {
         txn.abort();
         return Ok(Err(r));
     }
@@ -1608,7 +1635,11 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     // independent laws. Check the common point before accepting an old
     // target outcome. Its VID-only mirror refuses a cross-target or batch
     // collision before loading any request bytes outside this footprint.
-    let claimed = match crate::outcome::witness_key(&txn, db, proposal, &req.approvals, evid)? {
+    if !checked_refusal && let Err(r) = crate::outcome::witness_refusal(&txn, db, book, &req)? {
+        txn.abort();
+        return Ok(Err(r));
+    }
+    let claimed = match crate::outcome::witness_key(&txn, db, proposal, evid)? {
         Ok(claimed) => claimed,
         Err(refusal) => {
             txn.abort();

@@ -42,6 +42,7 @@ pub enum ObjectKind {
     MigrationSource = 10,
     Entry = 11,
     RuleVersion = 12,
+    RefusalOutcome = 13,
 }
 
 /// Public content identity, separate from a caller's graph locator.
@@ -353,6 +354,7 @@ mod tests {
             ObjectKind::MigrationSource,
             ObjectKind::Entry,
             ObjectKind::RuleVersion,
+            ObjectKind::RefusalOutcome,
         ]
         .into_iter()
         .flat_map(|kind| {
@@ -434,7 +436,8 @@ mod tests {
                 | ObjectKind::MigrationRun
                 | ObjectKind::MigrationSource
                 | ObjectKind::Entry
-                | ObjectKind::RuleVersion => ObjectKind::PostPlan,
+                | ObjectKind::RuleVersion
+                | ObjectKind::RefusalOutcome => ObjectKind::PostPlan,
             };
             assert!(
                 read(
@@ -812,6 +815,7 @@ mod tests {
             ("migration_run_kind", ObjectKind::MigrationRun as i128),
             ("migration_source_kind", ObjectKind::MigrationSource as i128),
             ("rule_version_kind", ObjectKind::RuleVersion as i128),
+            ("refusal_outcome_kind", ObjectKind::RefusalOutcome as i128),
         ] {
             assert_eq!(schema.root.get(key).unwrap().as_int().unwrap(), expected);
         }

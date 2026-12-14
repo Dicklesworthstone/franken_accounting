@@ -4339,6 +4339,169 @@ fn year_end_close_native_preparation_cannot_miss_an_appended_contribution() {
 }
 
 #[test]
+fn durable_refusal_reopens_fragmented_seals_and_binds_approvals_and_private_text() {
+    let mut h = harness();
+    let ctx = h.ctx();
+    let mut legs = Vec::new();
+    for i in 0..12u8 {
+        let mut leg = LegPayload::simple(Side::Debit, h.rent, Amount::new(h.usd, 100));
+        leg.memo = Some(Erasable::seal(
+            &"private allocation ".repeat(20),
+            None,
+            &h.book.seal_key,
+            [10 + i; 32],
+            [40 + i; 24],
+        ));
+        legs.push(leg);
+    }
+    legs.push(LegPayload::simple(
+        Side::Credit,
+        h.cash,
+        Amount::new(h.usd, 1199),
+    ));
+    let proposal = h.proposal(legs, b"fragmented-refusal", EntryClass::ORIGINAL);
+    let original = h.request(proposal, &["post"]);
+    let outcome = h
+        .runtime
+        .block_on(post_recording_refusal(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            original.clone(),
+        ))
+        .unwrap()
+        .unwrap();
+    let PostOutcome::Refused {
+        outcome,
+        recorded_at,
+        ..
+    } = outcome
+    else {
+        panic!("unbalanced request must not post");
+    };
+    let root = h.db.vertex(outcome).unwrap().unwrap();
+    assert!(root.props.iter().any(|(k,v)| *k == property::FA_PAYLOAD
+        && matches!(v, CanonicalScalar::Bytes(b) if fa_journal::object::is_payload_for(fa_journal::object::ObjectKind::RefusalOutcome, b.as_slice()))));
+    let mut retry = original.clone();
+    retry.proposal.description = Erasable::seal(
+        &"March rent".to_owned(),
+        None,
+        &h.book.seal_key,
+        [61; 32],
+        [62; 24],
+    );
+    retry.proposal.legs[0].memo = Some(Erasable::seal(
+        &"private allocation ".repeat(20),
+        None,
+        &h.book.seal_key,
+        [63; 32],
+        [64; 24],
+    ));
+    assert_ne!(
+        retry.proposal.proposal_digest().unwrap(),
+        original.proposal.proposal_digest().unwrap()
+    );
+    assert_eq!(h.post(retry.clone()).unwrap_err().code, "FA-REF-001");
+    let mut altered = retry.clone();
+    altered.proposal.description = Erasable::seal(
+        &"April rent".to_owned(),
+        None,
+        &h.book.seal_key,
+        [65; 32],
+        [66; 24],
+    );
+    assert_eq!(
+        h.post(altered).unwrap_err().code,
+        code::IDEMPOTENCY_CONFLICT
+    );
+    let mut changed_memo = retry.clone();
+    changed_memo.proposal.legs[0].memo = None;
+    assert_eq!(
+        h.post(changed_memo).unwrap_err().code,
+        code::IDEMPOTENCY_CONFLICT
+    );
+    retry.approvals.push(fa_model::ApprovalRef {
+        approval_vid: VId(7),
+        approved_digest: retry.proposal.proposal_digest().unwrap(),
+    });
+    assert_eq!(h.post(retry).unwrap_err().code, code::IDEMPOTENCY_CONFLICT);
+    let mut unavailable = original.clone();
+    unavailable.proposal.description = Erasable::seal(
+        &"March rent".to_owned(),
+        None,
+        &fa_model::SealKey([21; 32]),
+        [67; 32],
+        [68; 24],
+    );
+    assert_eq!(
+        h.post(unavailable).unwrap_err().code,
+        code::IDEMPOTENCY_CONFLICT
+    );
+    assert_eq!(h.db.frontier().unwrap(), recorded_at);
+    assert!(verify_projections(&h.db, &h.book, None).unwrap().is_green());
+}
+
+#[test]
+fn durable_refusal_minor_zero_allows_exact_bytes_only() {
+    let mut h = harness();
+    let ctx = h.ctx();
+    let key = b"old-refusal";
+    let proposal = h.proposal(h.rent_legs(300), key, EntryClass::ORIGINAL);
+    let prepared = proposal
+        .clone()
+        .seal(vec![], None)
+        .unwrap()
+        .encode()
+        .unwrap();
+    let digest = fa_model::domain_digest(b"fa:posting-request:v1", &[&prepared]);
+    let ovid = fa_model::intent_outcome_vid(h.book.book_id, &PRINCIPAL.0.to_le_bytes(), key);
+    let mut w = fa_model::Writer::new();
+    w.fixed(b"FA-REFUSAL-OUTCOME\0")
+        .u16(1)
+        .u16(0)
+        .fixed(&h.book.book_id.0)
+        .u128(PRINCIPAL.0)
+        .fixed(&digest)
+        .str("FA-REF-010")
+        .u8(exit::SAFETY)
+        .str("period not open")
+        .str("plan §7")
+        .str("open the period");
+    let mut batch = WriteBatch::new(relation::IN_BOOK);
+    batch.create_vertex(
+        ovid,
+        vec![label::INTENT_OUTCOME],
+        vec![(
+            property::FA_PAYLOAD,
+            CanonicalScalar::bytes(w.finish().unwrap()).unwrap(),
+        )],
+    );
+    h.runtime
+        .block_on(h.db.write(&ctx.commit(), batch))
+        .unwrap();
+    let before = h.db.frontier().unwrap();
+    assert_eq!(
+        h.post(h.request(proposal.clone(), &["post"]))
+            .unwrap_err()
+            .code,
+        "FA-REF-010"
+    );
+    let mut resealed = proposal;
+    resealed.description = Erasable::seal(
+        &"March rent".to_owned(),
+        None,
+        &h.book.seal_key,
+        [81; 32],
+        [82; 24],
+    );
+    assert_eq!(
+        h.post(h.request(resealed, &["post"])).unwrap_err().code,
+        code::IDEMPOTENCY_CONFLICT
+    );
+    assert_eq!(h.db.frontier().unwrap(), before);
+}
+
+#[test]
 fn durable_refusal_records_once_replays_identically_after_period_open_and_conflicts_on_change() {
     let mut h = harness();
     let ctx = h.ctx();

@@ -144,14 +144,14 @@ id = "admitted_durable_refusal"
 name = "Admitted durable refusal"
 substrate_class = "Authorized refusal publication"
 substrate_transactions = "1 when published"
-today_posture = "1 authorized publication (two ordered syncs) writing 1 immutable RefusalClaim IntentOutcome vertex when post_recording_refusal admits a catalog-classified durable_outcome refusal; 0 writes on non-durable or unauthorized refusals and on identical retries"
+today_posture = "1 authorized publication (two ordered syncs) writing the immutable RefusalClaim and its sealed request, including any fragments, when post_recording_refusal admits a catalog-classified durable_outcome refusal. Non-durable or unauthorized refusals and identical retries write nothing."
 today_transactions = 1
 barrier_count = 2
 today_barrier_count = 2
-derived_objects = "1 immutable IntentOutcome vertex carrying canonical FA-REFUSAL-OUTCOME bytes"
+derived_objects = "1 immutable IntentOutcome root plus ceil(B/4096) immutable IntentOutcome fragments when the canonical FA-REFUSAL-OUTCOME body B exceeds 4096 bytes"
 hot_object_exceptions = []
 external_authorities = "none"
-complexity_witness = "O(legs) posting evaluation + 1 authorized IntentOutcome point probe + 1 immutable IntentOutcome vertex write on first admitted refusal; 0 writes on identical retry, key conflict, or non-durable refusal"
+complexity_witness = "Posting evaluation plus authorized key probes and O(B) request validation, comparison or publication. One root and O(ceil(B/4096)) fragment writes on first admitted refusal. Zero writes on identical retry, key conflict or non-durable refusal."
 notes = "registries/refusal_catalog.toml [durable_outcome] classifies which failures can be durable (plan §5.9, FA-INV-09.intent-outcome); unauthenticated, revoked, expired, Agent-trunk, conflict, usage, verification, foundation, and environment failures are excluded and write nothing"
 
 [[operation_class]]

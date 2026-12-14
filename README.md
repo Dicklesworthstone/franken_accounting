@@ -2176,12 +2176,16 @@ requested and the admitted amount (`requested` and `moved`). Dry runs do not
 collect new approvals.
 
 For a single direct posting, `fa post --intent entry.json --record-refusal`
-asks the book to retain an eligible accounting refusal under the caller's
-idempotency key. Use this when recovery after a lost response matters.
+asks the book to retain an eligible accounting refusal **and the original
+prepared request**, including its legs, sealed fields, evidence references
+and ordered approvals, under the caller's idempotency key. Use this when
+recovery after a lost response matters and retaining the request is appropriate.
 A retained refusal advances the book sequence once without posting an entry.
 The command keeps the refusal exit code. With `--json`, `data.detail` carries
 `outcome_vid`, `recorded_at` and `already_recorded`. Retry unchanged to
-recover the receipt. **Use a fresh key for corrected content.** Authorization
+recover the receipt. The book can compare freshly sealed fields while the
+keys are available. Older digest-only receipts require exact prepared bytes.
+**Use a fresh key for corrected content.** Authorization
 failures and conflicts do not create refusal records. The MCP `post` tool
 uses `record_refusal`. Omit the option for dry runs, reviews, drafts,
 scenarios, batches and balancing.

@@ -30,7 +30,7 @@ externally_verifiable = false
 # Every format begins with its fixed format string plus one NUL, u16le major,
 # u16le minor. Remaining integers are little endian; every decoder rejects
 # unknown versions, invalid option tags, truncation and trailing bytes.
-# These are bounded inline FA_PAYLOAD scalars, not object-storage kind 4.
+# Successful posting claims are bounded inline FA_PAYLOAD scalars.
 # All roots/nodes use IntentOutcome; their magic and derived identities
 # distinguish them from a Batch OutcomeBody, its fragments, and one another.
 
@@ -42,6 +42,24 @@ externally_verifiable = false
 # request_digest = domain_digest(request_domain, [Entry.encode(request_form,
 # ordered_approvals, plan_certificate=None)]). Balancing entries reconstruct
 # their original requested amount; no plaintext-derived digest is persisted.
+
+refusal_format = "FA-REFUSAL-OUTCOME"
+refusal_major = 1
+refusal_minor = 1
+refusal_outcome_kind = 13
+refusal_max_bytes = 8392704
+# Refusal suffix: book[16] || principal:u128 || request_digest[32] ||
+# str(code) || exit:u8 || str(message) || str(cite) || str(fix).
+# Code up to 32 bytes, other text fields up to 1024 bytes each.
+# Minor zero ends here. Its digest supports exact prepared retries only.
+# Minor one appends bytes(original sealed request, up to max_entry_bytes)
+# encoded exactly as for request_domain above. This is an uncommitted
+# proposal and approval transcript. It creates no Entry or Leg vertices.
+# Inline roots have FA_PAYLOAD only. Above 4096 bytes the root also has
+# BOOK_ID, with a kind-13 manifest and same-commit IntentOutcome fragments.
+# Verify book, principal, trunk, class, absent certificate, request digest
+# and key-derived root identity. Only an authorized caller may compare the
+# opened transcripts after exact comparison fails. Approval order is exact.
 # Freshly sealed equivalent proposals retain the existing private semantic
 # retry law, and exact sealed retries survive erasure; approval order is fixed.
 # Ordinary claims are born with their Entry. Recovered claims bind the reviewed

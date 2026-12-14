@@ -100,9 +100,20 @@ fn request_digest(
     proposal: &EntryPayload,
     approvals: &[ApprovalRef],
 ) -> Result<[u8; 32], KernelError> {
-    let request = crate::limit::request_form(proposal)?.unwrap_or_else(|| proposal.clone());
-    let bytes = request.seal(approvals.to_vec(), None)?.encode()?;
+    prepared_digest(&sealed_request(proposal, approvals)?)
+}
+
+fn prepared_digest(request: &Entry) -> Result<[u8; 32], KernelError> {
+    let bytes = request.encode()?;
     Ok(domain_digest(b"fa:posting-request:v1", &[&bytes]))
+}
+
+fn sealed_request(
+    proposal: &EntryPayload,
+    approvals: &[ApprovalRef],
+) -> Result<Entry, KernelError> {
+    let request = crate::limit::request_form(proposal)?.unwrap_or_else(|| proposal.clone());
+    Ok(request.seal(approvals.to_vec(), None)?)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -229,28 +240,43 @@ fn needs_rebuild() -> Refusal {
     )
 }
 
+/// Recognize an immutable refusal before today's laws can replace it.
+pub(crate) fn witness_refusal<V: Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+    req: &crate::post::PostRequest,
+) -> Outcome<()> {
+    let proposal = &req.proposal;
+    if !covered_class(proposal.class) {
+        return Ok(Ok(()));
+    }
+    let ovid = entry_outcome_vid(proposal);
+    // A refusal may carry the entire original request, with no Entry
+    // target mirror. Check its whole-book authority before fetching it.
+    if txn.vertex_has_label(db, ovid, label::INTENT_OUTCOME)? == Some(true)
+        && txn
+            .vertex_property(db, ovid, property::TARGET_REF)?
+            .is_none()
+        && refusal::admit_refusal_publication(txn, db, book, proposal, &req.capability)?.is_ok()
+        && let Some(row) = txn.vertex(db, ovid)?
+        && refusal::is_refusal_claim(&row)
+    {
+        return refusal::match_existing_refusal(db, &row, book, req);
+    }
+    Ok(Ok(()))
+}
+
 /// Check the common point identity before any target-derived retry can return.
 /// The caller has already admitted the complete request and target footprint.
 pub(crate) fn witness_key<V: Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
     proposal: &EntryPayload,
-    approvals: &[ApprovalRef],
     expected_entry: VId,
 ) -> Outcome<bool> {
     if !covered_class(proposal.class) {
         return Ok(Ok(false));
-    }
-    let ovid = entry_outcome_vid(proposal);
-    if txn.vertex_has_label(db, ovid, label::INTENT_OUTCOME)? == Some(true)
-        && txn
-            .vertex_property(db, ovid, property::TARGET_REF)?
-            .is_none()
-        && let Some(row) = txn.vertex(db, ovid)?
-        && refusal::is_refusal_claim(&row)
-    {
-        return refusal::match_existing_refusal(db, &row, proposal, approvals)
-            .map(|r| r.map(|()| false));
     }
     witness_named_key(
         txn,

@@ -19,6 +19,7 @@ migration_run_kind = 9
 migration_source_kind = 10
 entry_kind = 11
 rule_version_kind = 12
+refusal_outcome_kind = 13
 
 # At/below one document Merkle leaf, preserve raw canonical bytes.
 # Above it, the root payload is fixed(manifest_format) || u16 kind ||
@@ -46,6 +47,9 @@ rule_version_kind = 12
 # intent_outcome.toml defines its body bound and historical raw-root compatibility.
 # Successful EntryClaim/coverage/key-tree/replay-witness rows share the label,
 # but use small independent inline codecs in posting_outcomes.toml, not kind 4.
+# RefusalOutcome kind 13 retains the original sealed request for authorized
+# retries. Its root and fragments share the IntentOutcome label and birth.
+# The manifest kind distinguishes these from successful atomic batches.
 # RegistryEpoch kind 5 archives the exact registry texts bound by a native
 # report certificate. Root and fragments share the Certificate maintenance
 # label, like plan objects, and publish with the report in one transaction.
