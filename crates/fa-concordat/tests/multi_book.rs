@@ -3,17 +3,21 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
+
+use fa_concordat::elimination_journal::elimination_journal;
 use fa_concordat::multi_book::{
-    AccountMapping, BookMemberInput, BookSnapshot, ChartMapping, GroupAdjustmentMember,
-    GroupAdjustments, IntercompanyStockAttribution, MemberIntercompanyContribution,
-    MultiBookConsolidationInput, OpeningIntercompanyContribution, consolidate_multi_book,
+    AccountMapping, AcquisitionAllocation, AcquisitionComponent, BookMemberInput, BookSnapshot,
+    ChartMapping, GroupAdjustmentMember, GroupAdjustments, IntercompanyStockAttribution,
+    MemberIntercompanyContribution, MultiBookConsolidationInput, OpeningIntercompanyContribution,
+    consolidate_multi_book, consolidate_multi_book_with_acquisitions,
     consolidate_multi_book_with_adjustments, consolidate_multi_book_with_stock_attribution,
     consolidate_multi_book_with_stock_attribution_and_adjustments, verify_multi_book_run,
     verify_multi_book_run_with_adjustments,
 };
 use fa_concordat::{
-    ConcordatError, ConsolidationInput, EntityMemberInput, IncomeInput, IntercompanyPairKind,
-    MatchedIntercompanyPair, OwnershipSpec, consolidate_declared,
+    ConcordatError, ConsolidationInput, EliminationEntry, EntityMemberInput, IncomeInput,
+    IntercompanyPairKind, MatchedIntercompanyPair, OwnershipSpec, consolidate_declared,
 };
 use fa_model::{Id128, Oid};
 use fa_money::rounding::RoundingLaw;
@@ -866,6 +870,7 @@ fn later_income_reversal_is_eliminated_even_when_the_cumulative_pair_is_zero() {
     )];
     let run = consolidate_multi_book(&input).unwrap();
     assert!(run.run.eliminations.is_empty());
+    assert!(elimination_journal(None, &run).unwrap().is_empty());
     assert!(run.run.matched_pairs.is_empty());
     assert_eq!(run.run.income_eliminations.len(), 1);
     let legs = &run.run.income_eliminations[0].legs;
@@ -1426,4 +1431,467 @@ fn attributed_stock_reserves_original_gross_jointly_with_openings_before_adjustm
         .unwrap_err()
         .to_string();
     assert!(error.contains("original member stock"), "{error}");
+}
+
+fn elimination_positions<'a>(
+    journals: impl IntoIterator<Item = &'a [EliminationEntry]>,
+) -> BTreeMap<(&'a str, Id128, u128, u32), i128> {
+    let mut balances = BTreeMap::new();
+    for entry in journals.into_iter().flatten() {
+        assert!(entry.is_balanced());
+        for leg in &entry.legs {
+            assert_ne!(leg.debits == 0, leg.credits == 0);
+            let key = (
+                entry.code.as_str(),
+                leg.entity_id,
+                leg.account_id,
+                leg.unit_id,
+            );
+            let slot = balances.entry(key).or_insert(0i128);
+            *slot = slot
+                .checked_add(leg.debits)
+                .unwrap()
+                .checked_sub(leg.credits)
+                .unwrap();
+        }
+    }
+    balances.retain(|_, net| *net != 0);
+    balances
+}
+
+#[test]
+fn elimination_journal_posts_stock_once_and_revises_only_the_change_in_nci() {
+    let mut input = fixture();
+    let first = consolidate_multi_book(&input).unwrap();
+    let opening = elimination_journal(None, &first).unwrap();
+    let positions = elimination_positions([opening.as_slice()]);
+    assert_eq!(opening.len(), 4);
+    assert_eq!(positions.len(), 9);
+    assert_eq!(
+        positions[&("ELIM-IC-DECLARED-fee-U1", id(1), 4300, USD)],
+        20
+    );
+    assert_eq!(
+        positions[&("ELIM-IC-DECLARED-fee-U1", id(2), 5300, USD)],
+        -20
+    );
+    let nci = format!("ELIM-NCI-{}-U1", id(2).to_hex());
+    assert_eq!(positions[&(nci.as_str(), id(2), 5900, USD)], 18);
+    assert_eq!(positions[&(nci.as_str(), id(2), 3200, USD)], -18);
+    assert_eq!(
+        positions,
+        elimination_positions([first.run.eliminations.as_slice()])
+    );
+    assert!(
+        elimination_journal(Some(&first), &first)
+            .unwrap()
+            .is_empty()
+    );
+
+    // An approved expense of 50 changes the minority allocation by 10.
+    input.known_at = 47;
+    let mut adjustments = group_adjustments();
+    adjustments.snapshot.known_at = 47;
+    let revised = consolidate_multi_book_with_adjustments(&input, &adjustments).unwrap();
+    let delta = elimination_journal(Some(&first), &revised).unwrap();
+    assert_eq!(delta.len(), 1);
+    assert_eq!(
+        elimination_positions([delta.as_slice()]),
+        BTreeMap::from([
+            ((nci.as_str(), id(2), 3200, USD), 10),
+            ((nci.as_str(), id(2), 5900, USD), -10),
+        ])
+    );
+    assert_eq!(
+        elimination_positions([opening.as_slice(), delta.as_slice()]),
+        elimination_positions([revised.run.eliminations.as_slice()])
+    );
+    let mut reordered = first.clone();
+    reordered.members.reverse();
+    reordered.run.eliminations.reverse();
+    for entry in &mut reordered.run.eliminations {
+        entry.legs.reverse();
+    }
+    assert_eq!(elimination_journal(None, &reordered).unwrap(), opening);
+    assert_eq!(
+        elimination_journal(Some(&reordered), &revised).unwrap(),
+        delta
+    );
+}
+
+#[test]
+fn acquisition_clears_the_whole_investment_and_revises_only_the_fair_value_change() {
+    let (input, mut allocation) = acquisition_fixture();
+    let original = input.clone();
+    assert!(matches!(
+        consolidate_multi_book(&input),
+        Err(ConcordatError::InvestmentEquityMismatch { .. })
+    ));
+    let first = run_acquisition(&input, &allocation).unwrap();
+    assert_eq!(input, original);
+    assert_eq!(line(&first.run.balance_sheet, "assets"), 1295);
+    assert_eq!(line(&first.run.balance_sheet, "liabilities"), 35);
+    assert_eq!(line(&first.run.balance_sheet, "total_equity"), 1260);
+    assert_eq!(line(&first.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(line(&first.run.income_statement, "net_income"), 260);
+    assert_eq!(first.run.income_eliminations.len(), 1);
+    let opening = elimination_journal(None, &first).unwrap();
+    let positions = elimination_positions([opening.as_slice()]);
+    let capital = format!("ELIM-EQ-{}-U1", id(2).to_hex());
+    let premium = format!("ELIM-PPA-{}-U1", id(2).to_hex());
+    assert_eq!(positions[&(capital.as_str(), id(1), 1500, USD)], -500);
+    assert_eq!(positions[&(capital.as_str(), id(2), 3000, USD)], 500);
+    assert_eq!(positions[&(premium.as_str(), id(1), 1500, USD)], -125);
+    assert_eq!(positions[&(premium.as_str(), id(2), 1600, USD)], 150);
+    assert_eq!(positions[&(premium.as_str(), id(2), 1700, USD)], 10);
+    assert_eq!(positions[&(premium.as_str(), id(2), 2400, USD)], -35);
+
+    // Revised appraisal consumes the remaining goodwill. No second purchase,
+    // new capital, fee or loan should be posted in the revision.
+    allocation.evidence_digest = Oid([28; 32]);
+    allocation.components = vec![component(1600, 160, false), component(2400, -35, false)];
+    let revised = run_acquisition(&input, &allocation).unwrap();
+    let delta = elimination_journal(Some(&first), &revised).unwrap();
+    assert_eq!(
+        elimination_positions([delta.as_slice()]),
+        BTreeMap::from([
+            ((premium.as_str(), id(2), 1600, USD), 10),
+            ((premium.as_str(), id(2), 1700, USD), -10),
+        ])
+    );
+    assert!(
+        elimination_journal(Some(&revised), &revised)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn component(account_id: u128, debit_net: i128, goodwill: bool) -> AcquisitionComponent {
+    AcquisitionComponent {
+        account_id,
+        debit_net,
+        goodwill,
+    }
+}
+
+fn acquisition_fixture() -> (MultiBookConsolidationInput, AcquisitionAllocation) {
+    let mut input = fixture();
+    input.ownership[0].ownership_bps = 10_000;
+    input.members[0].stock[0] = balance(1, 445, 0);
+    input.members[0].stock[2] = balance(3, 625, 0);
+    input.accounts.extend([
+        account(1600, "Plant", 1),
+        account(1700, "Goodwill", 1),
+        account(2400, "Obligation", 2),
+    ]);
+    let allocation = AcquisitionAllocation {
+        parent_entity: id(1),
+        subsidiary_entity: id(2),
+        investment_account_id: 1500,
+        ownership_bps: 10_000,
+        acquisition_date: DateDay(98),
+        consideration: 625,
+        historical_capital: 500,
+        components: vec![
+            component(1600, 150, false),
+            component(2400, -35, false),
+            component(1700, 10, true),
+        ],
+        evidence_digest: Oid([27; 32]),
+    };
+    (input, allocation)
+}
+
+fn run_acquisition(
+    input: &MultiBookConsolidationInput,
+    allocation: &AcquisitionAllocation,
+) -> Result<MultiBookConsolidationRun, ConcordatError> {
+    consolidate_multi_book_with_acquisitions(
+        input,
+        &[],
+        &[],
+        None,
+        std::slice::from_ref(allocation),
+    )
+}
+
+#[test]
+fn allocation_binds_evidence_date_and_goodwill_classification_even_without_intercompany() {
+    let (mut input, mut allocation) = acquisition_fixture();
+    for member in &mut input.members {
+        member.intercompany.clear();
+    }
+    let first = run_acquisition(&input, &allocation).unwrap();
+    allocation.components.reverse();
+    assert_eq!(run_acquisition(&input, &allocation).unwrap(), first);
+    for changed in [
+        AcquisitionAllocation {
+            evidence_digest: Oid([47; 32]),
+            ..allocation.clone()
+        },
+        AcquisitionAllocation {
+            acquisition_date: DateDay(129),
+            ..allocation.clone()
+        },
+        {
+            allocation.components[0].goodwill = false;
+            allocation
+        },
+    ] {
+        let revised = run_acquisition(&input, &changed).unwrap();
+        assert_eq!(first.run, revised.run);
+        assert_ne!(first.input_digest, revised.input_digest);
+        assert_ne!(first.digest().unwrap(), revised.digest().unwrap());
+    }
+}
+
+#[test]
+fn acquisition_coexists_with_closing_attribution_and_independent_group_adjustments() {
+    let (mut input, attribution) = closed_fee_fixture();
+    let (_, mut allocation) = acquisition_fixture();
+    input.ownership[0].ownership_bps = 10_000;
+    input.members[0].stock[0] = balance(1, 9, 0);
+    input.members[0].stock[1] = balance(3, 12, 0);
+    input.accounts.push(account(1700, "Goodwill", 1));
+    allocation.consideration = 12;
+    allocation.historical_capital = 10;
+    allocation.components = vec![component(1700, 2, true)];
+    let mut adjustments = group_adjustments();
+    adjustments.members[0].stock = vec![balance(1000, 0, 1), balance(5000, 1, 0)];
+    adjustments.members[0].income = vec![balance(5000, 1, 0)];
+    let run = consolidate_multi_book_with_acquisitions(
+        &input,
+        &[],
+        &attribution,
+        Some(&adjustments),
+        &[allocation],
+    )
+    .unwrap();
+    assert_eq!(line(&run.run.balance_sheet, "total_equity"), 21);
+    assert_eq!(line(&run.run.balance_sheet, "balance_check"), 0);
+    assert_eq!(line(&run.run.income_statement, "net_income"), 1);
+    assert!(
+        run.run
+            .eliminations
+            .iter()
+            .any(|entry| entry.code == "ELIM-IC-STOCK-fee-U1")
+    );
+    assert!(
+        run.run
+            .eliminations
+            .iter()
+            .any(|entry| entry.code.starts_with("ELIM-PPA-"))
+    );
+}
+
+#[test]
+fn acquisition_refuses_unproved_basis_unallocated_premium_and_wrong_accounts() {
+    let (input, allocation) = acquisition_fixture();
+    let refuse = |record: AcquisitionAllocation| {
+        assert!(run_acquisition(&input, &record).is_err(), "{record:?}");
+    };
+    refuse(AcquisitionAllocation {
+        consideration: 626,
+        historical_capital: 501,
+        ..allocation.clone()
+    });
+    refuse(AcquisitionAllocation {
+        consideration: 499,
+        ..allocation.clone()
+    });
+    refuse(AcquisitionAllocation {
+        ownership_bps: 8000,
+        ..allocation.clone()
+    });
+    refuse(AcquisitionAllocation {
+        acquisition_date: DateDay(130),
+        ..allocation.clone()
+    });
+    refuse(AcquisitionAllocation {
+        evidence_digest: Oid([0; 32]),
+        ..allocation.clone()
+    });
+    refuse(AcquisitionAllocation {
+        parent_entity: id(8),
+        ..allocation.clone()
+    });
+    for account_id in [1300, 1500, 2300, 3000, 3200, 4000, 5000, 7777] {
+        refuse(AcquisitionAllocation {
+            components: vec![component(account_id, 125, false)],
+            ..allocation.clone()
+        });
+    }
+    for components in [
+        vec![],
+        vec![component(1600, 124, false)],
+        vec![component(1600, 126, false)],
+        vec![component(1600, 126, false), component(1700, -1, true)],
+        vec![component(1600, 120, true), component(1700, 5, true)],
+        vec![component(1600, 120, false), component(1600, 5, false)],
+        vec![component(2400, 125, true)],
+        vec![component(1700, 125, true), component(1600, 0, false)],
+        vec![component(1600, i128::MIN, false)],
+        vec![component(1600, 125, false); 1025],
+    ] {
+        refuse(AcquisitionAllocation {
+            components,
+            ..allocation.clone()
+        });
+    }
+    let mut partial = input.clone();
+    partial.ownership[0].ownership_bps = 8000;
+    assert!(run_acquisition(&partial, &allocation).is_err());
+    let mut pooled = input;
+    let mut other = pooled.members[1].clone();
+    other.entity_id = id(3);
+    other.snapshot.book_id = id(12);
+    other.stock.clear();
+    other.income.clear();
+    other.intercompany.clear();
+    pooled.members.push(other);
+    pooled.ownership.push(OwnershipSpec {
+        subsidiary_entity: id(3),
+        ..pooled.ownership[0].clone()
+    });
+    assert!(run_acquisition(&pooled, &allocation).is_err());
+}
+
+#[test]
+fn elimination_journal_carries_a_remapped_loan_and_reverses_a_disappearing_fee() {
+    let mut input = fixture();
+    let first = consolidate_multi_book(&input).unwrap();
+    input.period = "GROUP-2026-12".into();
+    input.effective_from = DateDay(130);
+    input.effective_through = DateDay(160);
+    for member in &mut input.members {
+        member.snapshot.period = "M12".into();
+        member.snapshot.effective_from = input.effective_from;
+        member.snapshot.effective_through = input.effective_through;
+        member.snapshot.known_at += 2;
+        member.intercompany[1].stock_net = 0;
+    }
+    // Repay 60 of the loan and reverse the prior fee of 20. Remap the
+    // remaining receivable, so the old account must lose its entire credit.
+    input.accounts.push(account(1310, "OtherReceivable", 1));
+    let parent = &mut input.members[0];
+    parent.mapping.version = 2;
+    parent.mapping.entries[1].group_account_id = 1310;
+    parent.stock[0] = balance(1, 730, 20);
+    parent.stock[1] = balance(2, 100, 60);
+    parent.stock[5] = balance(6, 20, 20);
+    parent.income = vec![balance(6, 20, 0)];
+    parent.intercompany[0].stock_net = 40;
+    parent.intercompany[1].income_net = 20;
+    let sub = &mut input.members[1];
+    sub.stock[0] = balance(1, 710, 60);
+    sub.stock[1] = balance(2, 60, 100);
+    sub.stock[5] = balance(6, 20, 20);
+    sub.income = vec![balance(6, 0, 20)];
+    sub.intercompany[0].stock_net = -40;
+    sub.intercompany[1].income_net = -20;
+    let next = consolidate_multi_book(&input).unwrap();
+    let delta = elimination_journal(Some(&first), &next).unwrap();
+    let loan = "ELIM-IC-DECLARED-loan-U1";
+    let fee = "ELIM-IC-DECLARED-fee-U1";
+    let nci = format!("ELIM-NCI-{}-U1", id(2).to_hex());
+    assert_eq!(delta.len(), 3);
+    assert_eq!(
+        elimination_positions([delta.as_slice()]),
+        BTreeMap::from([
+            ((loan, id(1), 1300, USD), 100),
+            ((loan, id(1), 1310, USD), -40),
+            ((loan, id(2), 2300, USD), -60),
+            ((fee, id(1), 4300, USD), -20),
+            ((fee, id(2), 5300, USD), 20),
+            ((nci.as_str(), id(2), 3200, USD), -4),
+            ((nci.as_str(), id(2), 5900, USD), 4),
+        ])
+    );
+    assert_eq!(
+        elimination_positions([first.run.eliminations.as_slice(), delta.as_slice()]),
+        elimination_positions([next.run.eliminations.as_slice()])
+    );
+}
+
+#[test]
+fn elimination_journal_rejects_misaligned_history_and_malformed_stock() {
+    let first = consolidate_multi_book(&fixture()).unwrap();
+    for plant in 0..9 {
+        let mut input = fixture();
+        match plant {
+            0 => input.known_at -= 1,
+            1 => input.consolidation_book_id = id(99),
+            2 => input.branch_id = id(99),
+            3 => input.members[0].snapshot.known_at -= 1,
+            4 => input.members[0].snapshot.branch_id = id(99),
+            5 => input.members[0].snapshot.book_id = id(99),
+            6 => input.members[0].snapshot.period = "OTHER".into(),
+            7 => input.period = "OTHER".into(),
+            _ => {
+                input.period = "LATE".into();
+                input.effective_from = DateDay(131);
+                input.effective_through = DateDay(160);
+                for member in &mut input.members {
+                    member.snapshot.effective_from = input.effective_from;
+                    member.snapshot.effective_through = input.effective_through;
+                }
+            }
+        }
+        let current = consolidate_multi_book(&input).unwrap();
+        assert!(
+            elimination_journal(Some(&first), &current).is_err(),
+            "coordinate {plant}"
+        );
+    }
+    for plant in 0..10 {
+        let mut forged = first.clone();
+        let entries = &mut forged.run.eliminations;
+        match plant {
+            0 => entries.push(entries[0].clone()),
+            1 => entries[0].legs[0].debits += 1,
+            2 => entries[0].legs[0].entity_id = id(99),
+            3 => entries[0].legs[0].account_id = 999,
+            4 => entries[0].legs[0].unit_id = 2,
+            5 => entries[0].legs.clear(),
+            6 => {
+                let duplicate = entries[0].legs.clone();
+                entries[0].legs.extend(duplicate);
+            }
+            7 => forged.run.income_statement.known_at += 1,
+            8 => forged.members[1].entity_id = forged.members[0].entity_id,
+            _ => {
+                entries[0].legs[0].debits += 1;
+                entries[0].legs[0].credits += 1;
+            }
+        }
+        assert!(elimination_journal(None, &forged).is_err(), "stock {plant}");
+        assert!(
+            elimination_journal(Some(&forged), &first).is_err(),
+            "prior {plant}"
+        );
+    }
+}
+
+#[test]
+fn elimination_journal_refuses_a_change_larger_than_one_signed_mantissa() {
+    let first = consolidate_multi_book(&fixture()).unwrap();
+    let mut next = first.clone();
+    let loan = next
+        .run
+        .eliminations
+        .iter_mut()
+        .find(|entry| entry.code == "ELIM-IC-DECLARED-loan-U1")
+        .unwrap();
+    for leg in &mut loan.legs {
+        (leg.debits, leg.credits) = if leg.credits > 0 {
+            (i128::MAX, 0)
+        } else {
+            (0, i128::MAX)
+        };
+    }
+    assert!(loan.is_balanced());
+    assert!(matches!(
+        elimination_journal(Some(&first), &next),
+        Err(ConcordatError::Overflow(_))
+    ));
 }

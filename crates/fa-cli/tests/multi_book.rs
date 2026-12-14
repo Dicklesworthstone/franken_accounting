@@ -472,6 +472,44 @@ impl Fixture {
             ],
         )
     }
+
+    fn review_command(&self, input: &str, options: &[&str]) -> (i32, String) {
+        let mut args = vec!["consolidate", "--period", "FY2026-P03", "--input", input];
+        args.extend_from_slice(options);
+        self.run(&self.group, &args)
+    }
+
+    fn export_review(&self, manifest: &Json, output: &str) -> Json {
+        let input = self.file("review-members.json", &manifest.render());
+        let (exit, result) = self.review_command(&input, &["--review-out", output]);
+        assert_eq!(exit, 0, "{result}");
+        let report = data(&result);
+        assert_eq!(report.get("review_verified"), Some(&Json::Bool(false)));
+        let digest = text(&report, "review_digest");
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        report
+    }
+
+    fn locations(&self, report: &Json) -> Json {
+        Json::Obj(
+            rows(report, "member_sources")
+                .iter()
+                .map(|source| {
+                    let directory = match text(source, "entity") {
+                        "P" => &self.parent,
+                        "S" => &self.subsidiary,
+                        "T" => &self.sibling,
+                        other => panic!("unexpected member {other}"),
+                    };
+                    (
+                        text(source, "book_id").to_string(),
+                        Json::Str(directory.to_str().unwrap().to_string()),
+                    )
+                })
+                .collect(),
+        )
+    }
 }
 
 fn assert_group(report: &Json, assets: &str, nci: &str, income: &str) {
@@ -510,6 +548,233 @@ fn assert_group_size(report: &Json, member_count: usize, assets: &str, nci: &str
             .unwrap();
         assert_eq!(rows(line, "amounts"), [Json::Str(amount.to_string())]);
     }
+}
+
+#[test]
+fn native_review_reopens_the_original_member_and_group_prefixes_without_paths() {
+    let f = Fixture::with_sibling();
+    let mut input = f.manifest();
+    let ownership = json::parse(
+        r#"[{"parent":"P","subsidiary":"S","investment_account":"1500"},{"parent":"P","subsidiary":"T","investment_account":"1600"}]"#,
+    ).unwrap();
+    set(&mut input, "ownership", ownership);
+    let report = f.export_review(&input, "group.review");
+    assert_group_size(&report, 3, "1230.00 USD", "167.00 USD", "63.00 USD");
+    let digest = text(&report, "review_digest");
+    let saved = std::fs::read_to_string(f.dir.join("group.review")).unwrap();
+    assert!(matches!(json::parse(&saved).unwrap(), Json::Obj(_)));
+    assert!(!saved.contains(f.dir.to_str().unwrap()));
+    for directory in ["parent", "subsidiary", "sibling"] {
+        assert!(!saved.contains(&format!(r#":"{directory}""#)), "{saved}");
+    }
+    for source in rows(&report, "member_sources") {
+        assert!(saved.contains(text(source, "book_id")), "{saved}");
+    }
+
+    // Directory spellings, array order and object key order are delivery
+    // details. They cannot alter the reviewed accounting question.
+    let mut reordered = input.clone();
+    let mut bindings = rows(&reordered, "ownership").to_vec();
+    bindings.reverse();
+    set(&mut reordered, "ownership", Json::Arr(bindings));
+    let mut members = rows(&reordered, "members").to_vec();
+    for entry in &mut members {
+        let absolute = f.dir.join(text(entry, "book"));
+        set(entry, "book", Json::Str(absolute.to_str().unwrap().into()));
+    }
+    members.reverse();
+    set(&mut reordered, "members", Json::Arr(members));
+    // Json::render sorts object keys. Deliberately change the wire order
+    // after rendering so the parser actually sees a different chart order.
+    let canonical = reordered.render();
+    let reordered = canonical.replacen(
+        r#""P100":"1000","P150":"1500""#,
+        r#""P150":"1500","P100":"1000""#,
+        1,
+    );
+    assert_ne!(reordered, canonical);
+    let path = f.file("reordered.json", &reordered);
+    let (exit, result) = f.review_command(&path, &["--review-out", "reordered.review"]);
+    assert_eq!(exit, 0, "{result}");
+    let duplicate = data(&result);
+    assert_eq!(duplicate, report);
+    assert_eq!(
+        std::fs::read_to_string(f.dir.join("reordered.review")).unwrap(),
+        saved,
+        "a canonical review cannot depend on member directory paths or input order"
+    );
+    assert_eq!(f.head(&f.group), f.group_at);
+    assert_eq!(f.head(&f.parent), f.parent_at);
+    assert_eq!(f.head(&f.subsidiary), f.subsidiary_at);
+    assert_eq!(f.head(&f.sibling), f.sibling_at);
+
+    // Neither a later member sale nor a later independently approved
+    // reporting-book adjustment may silently replace a reviewed prefix.
+    f.post(
+        &f.subsidiary,
+        "LOCAL-S",
+        &f.subsidiary_evidence,
+        "unreviewed-later-sale",
+        &[("debit", "S100", "25.00"), ("credit", "S400", "25.00")],
+    );
+    f.group_adjustment(
+        "later-group-expense",
+        "S",
+        &[("debit", "5000", "50.00"), ("credit", "1000", "50.00")],
+        Some("independent-controller"),
+    );
+    let later_group = f.head(&f.group);
+    let later_member = f.head(&f.subsidiary);
+    assert!(later_group > f.group_at && later_member > f.subsidiary_at);
+    let locations = f.file("locations.json", &f.locations(&report).render());
+    let (exit, result) = f.review_command(
+        &locations,
+        &["--review", "group.review", "--digest", digest],
+    );
+    assert_eq!(exit, 0, "{result}");
+    let replayed = data(&result);
+    assert_group_size(&replayed, 3, "1230.00 USD", "167.00 USD", "63.00 USD");
+    let mut expected = report.clone();
+    set(&mut expected, "review_verified", Json::Bool(true));
+    assert_eq!(replayed, expected, "all disclosed commitments must replay");
+    assert_eq!(f.head(&f.group), later_group);
+    assert_eq!(f.head(&f.parent), f.parent_at);
+    assert_eq!(f.head(&f.subsidiary), later_member);
+    assert_eq!(f.head(&f.sibling), f.sibling_at);
+}
+
+#[test]
+fn native_review_requires_the_pinned_digest_and_exact_location_inventory() {
+    let f = Fixture::new();
+    let mut manifest = f.manifest();
+    let report = f.export_review(&manifest, "original.review");
+    let digest = text(&report, "review_digest");
+    let saved = std::fs::read_to_string(f.dir.join("original.review")).unwrap();
+    let locations = f.locations(&report);
+    let location_file = f.file("locations.json", &locations.render());
+
+    // A new mapping version can leave every displayed amount unchanged.
+    // It is nevertheless a distinct review and cannot reuse the old digest.
+    set(member(&mut manifest, 1), "mapping_version", Json::Int(8));
+    let revised = f.export_review(&manifest, "revised.review");
+    assert_group(&revised, "1160.00 USD", "112.00 USD", "48.00 USD");
+    assert_ne!(revised.get("input_digest"), report.get("input_digest"));
+    assert_ne!(revised.get("review_digest"), report.get("review_digest"));
+    let input = f.file("new-mapping.json", &manifest.render());
+    let (exit, result) = f.review_command(&input, &["--review-out", "original.review"]);
+    assert_eq!(exit, 2, "{result}");
+    assert_eq!(
+        std::fs::read_to_string(f.dir.join("original.review")).unwrap(),
+        saved,
+        "export must never replace a previous review"
+    );
+
+    let tampered = saved.replacen("FY2026-P03", "FY2026-P02", 1);
+    assert_ne!(tampered, saved);
+    f.file("tampered.review", &tampered);
+    let lease_name = registry().unwrap().daemon.lease.clone();
+    let parent_note = std::fs::read(f.parent.join(&lease_name)).unwrap();
+    let sub_note = std::fs::read(f.subsidiary.join(&lease_name)).unwrap();
+    for (review, expected) in [
+        ("original.review", text(&revised, "review_digest")),
+        ("revised.review", digest),
+        ("tampered.review", digest),
+    ] {
+        let (exit, result) =
+            f.review_command(&location_file, &["--review", review, "--digest", expected]);
+        assert_eq!(exit, 8, "{review}: {result}");
+        assert_eq!(
+            std::fs::read(f.parent.join(&lease_name)).unwrap(),
+            parent_note
+        );
+        assert_eq!(
+            std::fs::read(f.subsidiary.join(&lease_name)).unwrap(),
+            sub_note
+        );
+    }
+    // An adversary can recompute a checksum. Even with that replacement
+    // digest the saved report must agree with freshly folded source books.
+    let forged = saved.replacen(text(&report, "run_digest"), &"aa".repeat(32), 1);
+    assert_ne!(forged, saved);
+    let forged_digest: String =
+        fa_model::domain_digest(b"fa:native-consolidation-review:v1", &[forged.as_bytes()])
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+    f.file("forged.review", &forged);
+    let (exit, result) = f.review_command(
+        &location_file,
+        &["--review", "forged.review", "--digest", &forged_digest],
+    );
+    assert_eq!(exit, 8, "{result}");
+    assert!(result.contains("recomputation"), "{result}");
+
+    for options in [
+        vec!["--review", "original.review"],
+        vec!["--digest", digest],
+        vec![
+            "--review",
+            "original.review",
+            "--digest",
+            digest,
+            "--as-known-at",
+            "1",
+        ],
+        vec![
+            "--review",
+            "original.review",
+            "--digest",
+            digest,
+            "--known-at",
+            "1",
+        ],
+        vec![
+            "--review",
+            "original.review",
+            "--digest",
+            digest,
+            "--review-out",
+            "second.review",
+        ],
+    ] {
+        let (exit, result) = f.review_command(&location_file, &options);
+        assert_eq!(exit, 2, "{options:?}: {result}");
+    }
+    assert!(!f.dir.join("second.review").exists());
+
+    let Json::Obj(entries) = locations else {
+        panic!("member book locations")
+    };
+    let mut extra = entries.clone();
+    extra.push(("ff".repeat(16), Json::Str("unreviewed-book".into())));
+    let mut bad_type = entries.clone();
+    bad_type[0].1 = Json::Int(1);
+    let mut bad_id = entries.clone();
+    bad_id[0].0 = "A1".repeat(16);
+    for invalid in [
+        Json::Arr(Vec::new()),
+        Json::Obj(vec![entries[0].clone()]),
+        Json::Obj(extra),
+        Json::Obj(bad_type),
+        Json::Obj(bad_id),
+        manifest,
+    ] {
+        let path = f.file("bad-locations.json", &invalid.render());
+        let (exit, result) =
+            f.review_command(&path, &["--review", "original.review", "--digest", digest]);
+        assert_eq!(exit, 2, "{}: {result}", invalid.render());
+    }
+    let mut substituted = entries;
+    let parent = substituted[0].1.clone();
+    substituted[0].1 = substituted[1].1.clone();
+    substituted[1].1 = parent;
+    let path = f.file("swapped-locations.json", &Json::Obj(substituted).render());
+    let (exit, result) =
+        f.review_command(&path, &["--review", "original.review", "--digest", digest]);
+    assert_ne!(exit, 0, "member book substitution was accepted: {result}");
+    assert_eq!(f.head(&f.group), f.group_at);
+    assert_eq!(f.head(&f.parent), f.parent_at);
+    assert_eq!(f.head(&f.subsidiary), f.subsidiary_at);
 }
 
 #[test]
@@ -593,6 +858,52 @@ fn native_multi_book_cli_resolves_a_common_instant_on_each_members_own_clock() {
             source.get("known_at")
         );
     }
+    // A sequence alone loses how the instant was resolved. Preserve each
+    // book's evidence as it stood when the review was made, even if a later
+    // witness supplies an upper bracket that did not yet exist.
+    let (exit, exported) = f.review_command(
+        &path,
+        &["--as-known-at", instant, "--review-out", "instant.review"],
+    );
+    assert_eq!(exit, 0, "{exported}");
+    let event = json::parse(exported.lines().last().unwrap()).unwrap();
+    let coordinate = event.get("coordinate").unwrap();
+    let group_time = coordinate.get("time_evidence").unwrap();
+    assert_eq!(text(group_time, "requested_instant"), instant);
+    assert_eq!(
+        group_time.get("frontier"),
+        Some(&Json::Int(i128::from(group_at)))
+    );
+    let mut expected = data(&exported);
+    assert_eq!(expected.get("member_sources"), report.get("member_sources"));
+    let locations = f.file("instant-locations.json", &f.locations(&expected).render());
+    let digest = text(&expected, "review_digest").to_string();
+    f.post(
+        &f.parent,
+        "LOCAL-P",
+        &f.parent_evidence,
+        "capital-before-new-upper-tick",
+        &[("debit", "P100", "10.00"), ("credit", "P300", "10.00")],
+    );
+    let later_group = tick(&f.group, ns + 2_000_000_000);
+    let later_parent = tick(&f.parent, ns + 2_000_000_000);
+    let later_sub = tick(&f.subsidiary, ns + 2_000_000_000);
+    let (exit, fresh) = run();
+    assert_eq!(exit, 0, "{fresh}");
+    assert_group(&data(&fresh), "1170.00 USD", "112.00 USD", "48.00 USD");
+    let (exit, replay) = f.review_command(
+        &locations,
+        &["--review", "instant.review", "--digest", &digest],
+    );
+    assert_eq!(exit, 0, "{replay}");
+    let replayed_event = json::parse(replay.lines().last().unwrap()).unwrap();
+    assert_eq!(replayed_event.get("coordinate"), Some(coordinate));
+    set(&mut expected, "review_verified", Json::Bool(true));
+    assert_eq!(data(&replay), expected);
+    assert_eq!(f.head(&f.group), later_group);
+    assert_eq!(f.head(&f.parent), later_parent);
+    assert_eq!(f.head(&f.subsidiary), later_sub);
+
     // The disclosed source sequences reproduce the same accounting commitments.
     for (index, at) in [parent_at, subsidiary_at].into_iter().enumerate() {
         set(
@@ -677,6 +988,385 @@ fn native_multi_book_cli_maps_accounts_and_replays_independent_member_prefixes()
     );
     assert_eq!(f.head(&f.parent), f.parent_at);
     assert_eq!(f.head(&f.subsidiary), later);
+}
+
+#[test]
+fn elimination_workpaper_replays_review_and_records_only_the_revision() {
+    let f = Fixture::new();
+    let run = |name: &str, manifest: &Json, mode: &str| {
+        let path = f.file(name, &manifest.render());
+        f.run(
+            &f.group,
+            &[
+                "consolidate",
+                "--period",
+                "FY2026-P03",
+                "--as-known-at",
+                &f.group_at.to_string(),
+                "--input",
+                &path,
+                "--eliminations",
+                mode,
+            ],
+        )
+    };
+    let original = f.manifest();
+    let (exit, output) = run("preview.json", &original, "preview");
+    assert_eq!(exit, 0, "{output}");
+    let first = data(&output);
+    let preview = first.get("elimination_journal").unwrap();
+    assert_eq!(preview.get("document"), Some(&Json::Null));
+    assert_eq!(preview.get("previous_run_digest"), Some(&Json::Null));
+    // Capital and unclosed earnings. Period NCI must not be included twice.
+    assert_eq!(rows(preview, "entries").len(), 2);
+    assert_eq!(f.head(&f.group), f.group_at);
+
+    let (exit, output) = run("retain.json", &original, "retain");
+    assert_eq!(exit, 0, "{output}");
+    let retained = data(&output);
+    let receipt = retained.get("elimination_journal").unwrap();
+    assert_eq!(receipt.get("digest"), preview.get("digest"));
+    assert_eq!(receipt.get("entries"), preview.get("entries"));
+    assert_eq!(receipt.get("already_recorded"), Some(&Json::Bool(false)));
+    let document = text(receipt, "document");
+    let recorded = f.head(&f.group);
+    assert!(recorded > f.group_at);
+    let (exit, output) = run("retry.json", &original, "retain");
+    assert_eq!(exit, 0, "{output}");
+    let retry = data(&output);
+    let retry = retry.get("elimination_journal").unwrap();
+    assert_eq!(retry.get("document"), receipt.get("document"));
+    assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
+    assert_eq!(f.head(&f.group), recorded);
+    let (exit, output) = run("before-review.json", &original, document);
+    assert_eq!(exit, 3, "{output}");
+    assert!(!output.contains("\"event\":\"consolidation_run\""));
+    f.ok(
+        &f.group,
+        &["attest", "review", document, "--as", "reviewer"],
+    );
+    let reviewed = f.head(&f.group);
+    let (exit, output) = run("verified.json", &original, &format!("D:{document}"));
+    assert_eq!(exit, 0, "{output}");
+    let verified = data(&output);
+    let verified = verified.get("elimination_journal").unwrap();
+    assert_eq!(text(verified, "reviewer").len(), 32);
+    assert_eq!(
+        verified.get("reviewed_at"),
+        Some(&Json::Int(i128::from(reviewed)))
+    );
+    assert_eq!(verified.get("digest"), receipt.get("digest"));
+
+    // Re-open a read-only review of the already attested Workpaper. A
+    // review must never be able to create or re-retain a document.
+    let locations = f.file("journal-locations.json", &f.locations(&first).render());
+    let check_review = |manifest: &Json, mode: &str, path: &str, expected: &Json| {
+        let input = f.file("journal-input.json", &manifest.render());
+        let (exit, output) = f.review_command(
+            &input,
+            &[
+                "--as-known-at",
+                &f.group_at.to_string(),
+                "--eliminations",
+                mode,
+                "--review-out",
+                path,
+            ],
+        );
+        assert_eq!(exit, 0, "{output}");
+        let mut review = data(&output);
+        assert_eq!(review.get("elimination_journal"), Some(expected));
+        let digest = text(&review, "review_digest");
+        let (exit, output) = f.review_command(
+            &locations,
+            &[
+                "--review",
+                path,
+                "--digest",
+                digest,
+                "--eliminations",
+                "retain",
+            ],
+        );
+        assert_eq!(exit, 2, "{output}");
+        let (exit, output) = f.review_command(&locations, &["--review", path, "--digest", digest]);
+        assert_eq!(exit, 0, "{output}");
+        set(&mut review, "review_verified", Json::Bool(true));
+        assert_eq!(data(&output), review);
+        assert_eq!(f.head(&f.group), reviewed);
+    };
+    check_review(&original, document, "approved.review", verified);
+    let input = f.file("no-retention.json", &original.render());
+    let (exit, output) = f.review_command(
+        &input,
+        &["--eliminations", "retain", "--review-out", "invalid.review"],
+    );
+    assert_eq!(exit, 2, "{output}");
+    assert!(!f.dir.join("invalid.review").exists());
+    assert_eq!(f.head(&f.group), reviewed);
+
+    let mut remap = original.clone();
+    set(member(&mut remap, 1), "mapping_version", Json::Int(8));
+    let (exit, output) = run("same-amounts.json", &remap, document);
+    assert_eq!(
+        exit, 3,
+        "unchanged amounts cannot transfer a review: {output}"
+    );
+    let mut prior = original.clone();
+    set(&mut prior, "known_at", Json::Int(i128::from(f.group_at)));
+    set(
+        &mut prior,
+        "run_digest",
+        first.get("run_digest").unwrap().clone(),
+    );
+    let mut revision = original.clone();
+    set(&mut revision, "supersedes", prior.clone());
+    let (exit, output) = run("unchanged.json", &revision, "preview");
+    assert_eq!(exit, 0, "{output}");
+    assert!(rows(data(&output).get("elimination_journal").unwrap(), "entries").is_empty());
+    f.post(
+        &f.subsidiary,
+        "LOCAL-S",
+        &f.subsidiary_evidence,
+        "late-income",
+        &[("debit", "S100", "25.00"), ("credit", "S400", "25.00")],
+    );
+    let later = f.head(&f.subsidiary);
+    set(
+        member(&mut revision, 1),
+        "known_at",
+        Json::Int(i128::from(later)),
+    );
+    let (exit, output) = run("correction.json", &revision, "preview");
+    assert_eq!(exit, 0, "{output}");
+    let changed = data(&output);
+    assert_group(&changed, "1185.00 USD", "117.00 USD", "68.00 USD");
+    let delta = changed.get("elimination_journal").unwrap();
+    assert_eq!(delta.get("previous_run_digest"), first.get("run_digest"));
+    check_review(&revision, "preview", "correction.review", delta);
+    let [entry] = rows(delta, "entries") else {
+        panic!("expected just the NCI correction")
+    };
+    assert!(text(entry, "code").starts_with("ELIM-NCI-"));
+    let legs = rows(entry, "legs");
+    assert_eq!(legs.len(), 2);
+    for (code, side) in [("3200", "credits"), ("5900", "debits")] {
+        let leg = legs.iter().find(|leg| text(leg, "code") == code).unwrap();
+        assert_eq!(text(leg, side), "5.00 USD");
+    }
+    set(&mut prior, "run_digest", Json::Str("ab".repeat(32)));
+    set(&mut revision, "supersedes", prior);
+    let (exit, output) = run("wrong-prior.json", &revision, "retain");
+    assert_eq!(exit, 8, "{output}");
+    assert!(output.contains("superseded run_digest"));
+    assert_eq!(f.head(&f.group), reviewed);
+    assert_eq!(f.head(&f.parent), f.parent_at);
+    assert_eq!(f.head(&f.subsidiary), later);
+    let (exit, output) = run("original-after-correction.json", &original, document);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(data(&output).get("elimination_journal"), Some(verified));
+}
+
+#[test]
+fn group_certificate_requires_the_reviewed_workpaper_and_a_distinct_approval() {
+    let f = Fixture::with_sibling();
+    let mut manifest = f.manifest();
+    let ownership = json::parse(
+        r#"[{"parent":"P","subsidiary":"S","investment_account":"1500"},{"parent":"P","subsidiary":"T","investment_account":"1600"}]"#,
+    ).unwrap();
+    set(&mut manifest, "ownership", ownership);
+    let input = f.file("members.json", &manifest.render());
+    let group_rows = || rows(&f.ok(&f.group, &["tb", "--period", "FY2026-P03"]), "rows").to_vec();
+    let before = group_rows();
+    let pin = f.group_at.to_string();
+    let (exit, output) =
+        f.review_command(&input, &["--as-known-at", &pin, "--eliminations", "retain"]);
+    assert_eq!(exit, 0, "{output}");
+    let retained = data(&output);
+    let document = text(retained.get("elimination_journal").unwrap(), "document");
+    f.ok(
+        &f.group,
+        &["attest", "review", document, "--as", "reviewer"],
+    );
+    let reviewed_at = f.head(&f.group);
+    let (exit, output) = f.review_command(
+        &input,
+        &[
+            "--as-known-at",
+            &pin,
+            "--eliminations",
+            &format!("D:{document}"),
+            "--review-out",
+            "group.review",
+        ],
+    );
+    assert_eq!(exit, 0, "{output}");
+    let review = data(&output);
+    let locations = f.file("locations.json", &f.locations(&review).render());
+    let digest = text(&review, "review_digest");
+    let certify = |extra: &[&str]| {
+        let mut args = vec!["--review", "group.review", "--digest", digest, "--certify"];
+        args.extend_from_slice(extra);
+        f.review_command(&locations, &args)
+    };
+    let (exit, output) = certify(&["--dry-run"]);
+    assert_eq!(exit, 0, "{output}");
+    let plan = data(&output);
+    assert_eq!(plan.get("review_verified"), Some(&Json::Bool(true)));
+    let planned = plan.get("group_certificate").unwrap();
+    let proposal = text(planned, "proposal_digest");
+    assert_eq!(proposal.len(), 64);
+    assert_ne!(proposal, digest);
+    assert_eq!(planned.get("certificate_digest"), Some(&Json::Null));
+    assert_eq!(f.head(&f.group), reviewed_at);
+
+    // A genuine approval over the raw export digest cannot authorize this
+    // statement set. The uploader also cannot approve their own work.
+    let approve = |principal: &str, target: &str| {
+        f.ok(
+            &f.group,
+            &["approve", "--proposal", target, "--as", principal],
+        )
+    };
+    for invalid in [approve("controller", digest), approve("operator", proposal)] {
+        let head = f.head(&f.group);
+        let (exit, output) = certify(&[
+            "--approval",
+            text(&invalid, "approval_vid"),
+            "--certificate-out",
+            "invalid.cert",
+        ]);
+        assert!(matches!(exit, 3 | 7 | 8), "{output}");
+        assert!(!output.contains(r#""event":"consolidation_run""#));
+        assert!(!f.dir.join("invalid.cert").exists());
+        assert_eq!(f.head(&f.group), head);
+    }
+
+    let approved = approve("controller", proposal);
+    let head = f.head(&f.group);
+    let approval = text(&approved, "approval_vid");
+    let (exit, output) = certify(&["--approval", approval, "--certificate-out", "group.cert"]);
+    assert_eq!(exit, 0, "{output}");
+    let result = data(&output);
+    assert_group_size(&result, 3, "1230.00 USD", "167.00 USD", "63.00 USD");
+    assert_eq!(result.get("review_digest"), review.get("review_digest"));
+    assert_eq!(result.get("run_digest"), review.get("run_digest"));
+    let cert = result.get("group_certificate").unwrap();
+    assert_eq!(text(cert, "proposal_digest"), proposal);
+    assert_eq!(text(cert, "certificate_digest").len(), 64);
+    assert_eq!(text(cert, "approval_vid"), approval);
+    assert_eq!(text(cert, "document"), document);
+    assert_eq!(
+        cert.get("reviewed_at"),
+        Some(&Json::Int(i128::from(reviewed_at)))
+    );
+    assert_eq!(cert.get("approved_at"), approved.get("recorded_at"));
+    assert_eq!(
+        cert.get("security_policy_epoch"),
+        approved.get("security_policy_epoch")
+    );
+    for (field, principal) in [
+        ("uploader", "operator"),
+        ("reviewer", "reviewer"),
+        ("approver", "controller"),
+    ] {
+        assert_eq!(
+            text(cert, field),
+            format!("{:032x}", fa_model::principal_vid(principal).0)
+        );
+    }
+    let bytes = std::fs::read(f.dir.join("group.cert")).unwrap();
+    assert!(!bytes.is_empty());
+    assert_eq!(text(cert, "bytes"), fa_journal::evidence::hex(&bytes));
+    let (exit, output) = certify(&["--approval", approval]);
+    assert_eq!(exit, 0, "{output}");
+    assert_eq!(data(&output).get("group_certificate"), Some(cert));
+
+    let verify = |path: &str| {
+        f.review_command(
+            &locations,
+            &[
+                "--review",
+                "group.review",
+                "--digest",
+                digest,
+                "--certificate",
+                path,
+            ],
+        )
+    };
+    let (exit, output) = verify("group.cert");
+    assert_eq!(exit, 0, "{output}");
+    let verified = data(&output);
+    let verified = verified.get("group_certificate").unwrap();
+    assert_eq!(verified.get("verified"), Some(&Json::Bool(true)));
+    assert_eq!(
+        verified.get("certificate_digest"),
+        cert.get("certificate_digest")
+    );
+    assert_eq!(cert.get("verified"), Some(&Json::Bool(false)));
+    let mut tampered = bytes.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    for (file, malformed) in [
+        ("tampered.cert", tampered),
+        ("truncated.cert", bytes[..bytes.len() - 1].to_vec()),
+        ("extended.cert", [bytes.as_slice(), &[0]].concat()),
+    ] {
+        std::fs::write(f.dir.join(file), malformed).unwrap();
+        let (exit, output) = verify(file);
+        assert_ne!(exit, 0, "{output}");
+        assert!(output.contains("group certificate differs"), "{output}");
+        assert!(!output.contains(r#""event":"consolidation_run""#));
+    }
+    let (exit, output) = certify(&["--approval", approval, "--certificate-out", "group.cert"]);
+    assert_eq!(exit, 2, "{output}");
+    assert_eq!(std::fs::read(f.dir.join("group.cert")).unwrap(), bytes);
+
+    // Workpaper, review and approvals advance the reporting book. Producing
+    // the certificate must leave every ledger and the selected prefixes alone.
+    assert_eq!(f.head(&f.group), head);
+    assert_eq!(group_rows(), before);
+    assert_eq!(f.head(&f.parent), f.parent_at);
+    assert_eq!(f.head(&f.subsidiary), f.subsidiary_at);
+    assert_eq!(f.head(&f.sibling), f.sibling_at);
+}
+
+#[test]
+fn group_certificate_cannot_be_planned_from_an_unattested_review() {
+    let f = Fixture::new();
+    let manifest = f.manifest();
+    let input = f.file("members.json", &manifest.render());
+    let plain = f.export_review(&manifest, "plain.review");
+    let locations = f.file("locations.json", &f.locations(&plain).render());
+    let (exit, output) = f.review_command(
+        &input,
+        &[
+            "--eliminations",
+            "preview",
+            "--review-out",
+            "preview.review",
+        ],
+    );
+    assert_eq!(exit, 0, "{output}");
+    let preview = data(&output);
+    for (path, review) in [("plain.review", plain), ("preview.review", preview)] {
+        let (exit, output) = f.review_command(
+            &locations,
+            &[
+                "--review",
+                path,
+                "--digest",
+                text(&review, "review_digest"),
+                "--certify",
+                "--dry-run",
+            ],
+        );
+        assert!(matches!(exit, 2 | 3 | 8), "{output}");
+        assert!(!output.contains(r#""event":"consolidation_run""#));
+    }
+    assert_eq!(f.head(&f.group), f.group_at);
+    assert_eq!(f.head(&f.parent), f.parent_at);
+    assert_eq!(f.head(&f.subsidiary), f.subsidiary_at);
 }
 
 #[test]
@@ -985,6 +1675,47 @@ fn native_multi_book_cli_denies_bound_and_daemon_host_paths_before_input() {
     );
     assert_eq!(exit, 7, "{output:?}");
     assert!(!f.dir.join("forbidden.bin").exists());
+    let digest = "00".repeat(32);
+    f.file(
+        "denied.review",
+        "This file must not be interpreted as a review.",
+    );
+    for flags in [
+        vec!["--review-out", "forbidden.review"],
+        vec!["--review", "denied.review", "--digest", &digest],
+    ] {
+        let mut request = argv.clone();
+        request.extend(flags.into_iter().map(str::to_string));
+        let (exit, output) = run_with_authority(
+            &request,
+            Books::Dir,
+            Files {
+                cwd: None,
+                stdin: Stdin::Missing,
+            },
+            &authority,
+            true,
+        );
+        // A launch without a files root may reject host paths before the
+        // native command's own authority check runs.
+        assert!(
+            exit == 7
+                || (exit == 2 && output.stdout.contains("cannot name a host filesystem path")),
+            "{output:?}"
+        );
+        assert!(!missing.exists());
+        let (exit, output) = run_for_daemon(
+            &request,
+            &mut book,
+            f.group.clone(),
+            Some(f.dir.clone()),
+            Some(f.dir.clone()),
+            Stdin::Missing,
+            true,
+        );
+        assert_eq!(exit, 7, "{output:?}");
+        assert!(!f.dir.join("forbidden.review").exists());
+    }
     drop(book);
     assert_eq!(f.head(&f.group), f.group_at);
 }

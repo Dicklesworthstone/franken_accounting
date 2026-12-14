@@ -528,6 +528,242 @@ fn pinned_member_and_group_prefixes_replay_after_late_source_activity() {
 }
 
 #[test]
+fn elimination_workpaper_preserves_original_custody_and_requires_independent_review() {
+    let mut fixture = Fixture::new();
+    let mut members = fixture.members();
+    let original = fixture.run(&members, None);
+    let journal = original.elimination_journal(None).unwrap().unwrap();
+    let read = capability(&["read"]);
+    let preparer = capability(&["read", "post"]);
+    let reviewer = Capability::embedded(VId(PRINCIPAL.0 + 1), &["approve"]).unwrap();
+    let group = &mut fixture.group.book;
+    let retained = group
+        .retain_elimination_journal(&preparer, &journal)
+        .unwrap()
+        .unwrap();
+    assert!(!retained.already_recorded);
+    assert!(retained.recorded_at > journal.known_at());
+    let fa_journal::DocumentRead::Full(document) = group
+        .read_document_for(&read, &retained.oid)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected the complete original Workpaper");
+    };
+    assert_eq!(document.kind, 21);
+    assert_eq!(document.retrieved_by, PRINCIPAL);
+    assert_eq!(document.bytes, journal.canonical_bytes());
+    assert!(
+        group
+            .verify_elimination_journal(&read, &journal, retained.oid)
+            .unwrap()
+            .unwrap_err()
+            .to_string()
+            .contains("independent Reviewed")
+    );
+    assert!(
+        group
+            .record_review(&capability(&["approve"]), &retained.oid, vec![])
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(group.head().unwrap(), retained.recorded_at);
+    let review = group
+        .record_review(&reviewer, &retained.oid, vec![])
+        .unwrap()
+        .unwrap();
+    group
+        .transfer_custody(&preparer, &retained.oid, VId(PRINCIPAL.0 + 2))
+        .unwrap()
+        .unwrap();
+    let after = group.head().unwrap();
+    let retry = group
+        .retain_elimination_journal(&preparer, &journal)
+        .unwrap()
+        .unwrap();
+    assert!(retry.already_recorded);
+    assert_eq!(retry.recorded_at, retained.recorded_at);
+    assert_eq!(retry.oid, retained.oid);
+    let verified = group
+        .verify_elimination_journal(&read, &journal, retained.oid)
+        .unwrap()
+        .unwrap();
+    assert_eq!(verified.reviewer, reviewer.holder());
+    assert_eq!(verified.reviewed_at, review.recorded_at);
+    assert_eq!(group.head().unwrap(), after);
+
+    // The evidence leaves the monetary fold untouched. Replaying the numeric
+    // prefix reproduces the complete journal even after member activity.
+    assert_eq!(
+        fixture.run(&members, None).group.run.eliminations,
+        original.group.run.eliminations
+    );
+    fixture
+        .subsidiary
+        .post("late-sale", "101", "401", 25_000, None);
+    let replay = fixture.run(&members, Some(journal.known_at()));
+    assert_eq!(replay.elimination_journal(None).unwrap().unwrap(), journal);
+    members[1].source = fixture.subsidiary.source(PERIOD, None);
+    let revision = fixture.run(&members, Some(journal.known_at()));
+    let restated = revision.elimination_journal(None).unwrap().unwrap();
+    assert!(
+        fixture
+            .group
+            .book
+            .verify_elimination_journal(&read, &restated, retained.oid)
+            .unwrap()
+            .is_err()
+    );
+
+    // The 20% outside share of the late sale is 5,000. Carry capital once
+    // and never add the income statement's parallel presentation to stock.
+    let delta = revision
+        .elimination_journal(Some(&original))
+        .unwrap()
+        .unwrap();
+    assert_eq!(delta.previous_run_digest(), Some(original.run_digest));
+    assert_eq!(delta.run_digest(), revision.run_digest);
+    let [movement] = delta.entries() else {
+        panic!("expected only a change to the NCI share of earnings");
+    };
+    assert_eq!(movement.legs.len(), 2);
+    let id = fixture.group.book.context().book_id;
+    for (account, dr, cr) in [("NCIIncome", 5_000, 0), ("NCI", 0, 5_000)] {
+        let leg = movement
+            .legs
+            .iter()
+            .find(|leg| leg.account_id == account_vid(id, account).0)
+            .unwrap();
+        assert_eq!((leg.debits, leg.credits), (dr, cr));
+    }
+    assert!(
+        revision
+            .elimination_journal(Some(&revision))
+            .unwrap()
+            .unwrap()
+            .entries()
+            .is_empty()
+    );
+    assert!(
+        original
+            .elimination_journal(Some(&revision))
+            .unwrap()
+            .is_err()
+    );
+}
+
+#[test]
+fn elimination_evidence_refuses_wrong_authority_book_and_preexisting_media_type() {
+    let mut fixture = Fixture::new();
+    let members = fixture.members();
+    let journal = fixture
+        .run(&members, None)
+        .elimination_journal(None)
+        .unwrap()
+        .unwrap();
+    let preparer = capability(&["read", "post"]);
+    let parent_at = fixture.parent.book.head().unwrap();
+    assert!(
+        fixture
+            .parent
+            .book
+            .retain_elimination_journal(&preparer, &journal)
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(fixture.parent.book.head().unwrap(), parent_at);
+    let group = &mut fixture.group.book;
+    for denied in [
+        capability(&["read"]),
+        capability(&["post"]),
+        preparer.clone().for_accounts(&["Cash"]).unwrap(),
+    ] {
+        let denied = group
+            .retain_elimination_journal(&denied, &journal)
+            .unwrap()
+            .unwrap_err();
+        assert_ne!(denied.code, fa::consolidation::CONSOLIDATION_REFUSED);
+    }
+    assert_eq!(group.head().unwrap(), journal.known_at());
+    // OIDs include kind and bytes, but not MIME. A prior arbitrary upload
+    // must not acquire journal metadata by retry, even when independently reviewed.
+    let impostor = group
+        .upload_document(
+            &preparer,
+            fa_journal::UploadRequest {
+                kind: 21,
+                mime: "application/octet-stream".into(),
+                bytes: journal.canonical_bytes().to_vec(),
+                asserted_grade: None,
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let reviewer = Capability::embedded(VId(PRINCIPAL.0 + 1), &["approve"]).unwrap();
+    let review = group
+        .record_review(&reviewer, &impostor.oid, vec![])
+        .unwrap()
+        .unwrap();
+    assert!(
+        group
+            .retain_elimination_journal(&preparer, &journal)
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        group
+            .verify_elimination_journal(&preparer, &journal, impostor.oid)
+            .unwrap()
+            .is_err()
+    );
+    let scoped = preparer.for_periods(&[PERIOD]).unwrap();
+    let denied = group
+        .verify_elimination_journal(&scoped, &journal, impostor.oid)
+        .unwrap()
+        .unwrap_err();
+    assert_ne!(denied.code, fa::consolidation::CONSOLIDATION_REFUSED);
+    assert_eq!(group.head().unwrap(), review.recorded_at);
+}
+
+#[test]
+fn elimination_journal_refuses_forged_native_inputs_and_binds_equal_amount_remappings() {
+    let mut fixture = Fixture::new();
+    let mut members = fixture.members();
+    let original = fixture.run(&members, None);
+    let mut forged = original.clone();
+    forged.group.run.eliminations.clear();
+    forged.group.run_digest = forged.group.run.digest().unwrap().0;
+    assert!(forged.elimination_journal(None).unwrap().is_err());
+    assert!(
+        original
+            .elimination_journal(Some(&forged))
+            .unwrap()
+            .is_err()
+    );
+    let mut forged = original.clone();
+    forged.members[0].mapping.version += 1;
+    assert!(forged.elimination_journal(None).unwrap().is_err());
+    let mut forged = original.clone();
+    forged.run_digest.0[0] ^= 1;
+    assert!(forged.elimination_journal(None).unwrap().is_err());
+    let mut forged = original.clone();
+    forged.group.run.income_statement.lines[0].amounts[0] += 1;
+    assert!(forged.elimination_journal(None).unwrap().is_err());
+    members[0].mapping_version += 1;
+    let remapped = fixture.run(&members, None);
+    let prior = original.elimination_journal(None).unwrap().unwrap();
+    let revised = remapped.elimination_journal(None).unwrap().unwrap();
+    assert_eq!(prior.entries(), revised.entries());
+    assert_ne!(prior.digest(), revised.digest());
+    let change = remapped
+        .elimination_journal(Some(&original))
+        .unwrap()
+        .unwrap();
+    assert!(change.entries().is_empty());
+    assert_ne!(change.digest(), revised.digest());
+}
+
+#[test]
 fn native_multi_book_refuses_missing_duplicate_and_unmapped_populations() {
     let mut fixture = Fixture::new();
     let members = fixture.members();
@@ -1447,4 +1683,145 @@ fn ownership_choice_binds_the_input_even_when_carrying_amounts_are_equal() {
     assert_ne!(left.input_digest, right.input_digest);
     assert_ne!(left.run_digest, right.run_digest);
     assert_eq!(fixture.group.book.head().unwrap(), at);
+}
+
+#[test]
+fn statement_approval_binds_the_verified_workpaper_both_journals_and_review_commitment() {
+    use fa::consolidation::native_multi_book::GroupCertificate;
+    use fa_model::Oid;
+    let mut fixture = Fixture::new();
+    let members = fixture.members();
+    let run = fixture.run(&members, None);
+    let journal = run.elimination_journal(None).unwrap().unwrap();
+    let reporting = run.reporting_journal(None).unwrap().unwrap();
+    assert!(reporting.entries().is_empty());
+    let changed_opening = run.reporting_journal(Some(&run)).unwrap().unwrap();
+    let group = &mut fixture.group.book;
+    let uploader = capability(&["read", "post"]);
+    let producer = capability(&["read", "produce"]);
+    let reviewer = Capability::embedded(VId(PRINCIPAL.0 + 1), &["approve"]).unwrap();
+    let controller = Capability::embedded(VId(PRINCIPAL.0 + 2), &["approve"]).unwrap();
+    let document = group
+        .retain_elimination_journal(&uploader, &journal)
+        .unwrap()
+        .unwrap()
+        .oid;
+    let digest = Oid([22; 32]);
+    assert!(
+        group
+            .certify_member_books(&producer, &journal, &reporting, document, digest, None)
+            .unwrap()
+            .is_err()
+    );
+    let review = group
+        .record_review(&reviewer, &document, vec![])
+        .unwrap()
+        .unwrap();
+    for denied in [
+        capability(&["read"]),
+        capability(&["produce"]),
+        producer.clone().for_periods(&[PERIOD]).unwrap(),
+    ] {
+        assert!(
+            group
+                .certify_member_books(&denied, &journal, &reporting, document, digest, None)
+                .unwrap()
+                .is_err()
+        );
+    }
+    assert!(
+        group
+            .certify_member_books(
+                &producer,
+                &journal,
+                &changed_opening,
+                document,
+                digest,
+                None
+            )
+            .unwrap()
+            .is_err()
+    );
+    let plan = group
+        .certify_member_books(&producer, &journal, &reporting, document, digest, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(plan.review.reviewed_at, review.recorded_at);
+    assert!(plan.certificate.is_none());
+    assert_eq!(group.head().unwrap(), review.recorded_at);
+    let own = group
+        .approve(capability(&["approve"]), plan.proposal_digest.0)
+        .unwrap()
+        .unwrap()
+        .approval();
+    assert!(
+        group
+            .certify_member_books(
+                &producer,
+                &journal,
+                &reporting,
+                document,
+                digest,
+                Some(own.approval_vid)
+            )
+            .unwrap()
+            .is_err()
+    );
+    let authorized = group
+        .approve(controller.clone(), plan.proposal_digest.0)
+        .unwrap()
+        .unwrap();
+    let approval = authorized.approval().approval_vid;
+    let certificate = group
+        .certify_member_books(
+            &producer,
+            &journal,
+            &reporting,
+            document,
+            digest,
+            Some(approval),
+        )
+        .unwrap()
+        .unwrap()
+        .certificate
+        .unwrap();
+    assert_eq!(certificate.approver, controller.holder());
+    assert_eq!(certificate.approved_at, authorized.recorded_at());
+    assert_eq!(
+        GroupCertificate::approval_selector(certificate.canonical_bytes()),
+        Some(approval)
+    );
+    assert_eq!(
+        GroupCertificate::approval_selector(journal.canonical_bytes()),
+        None
+    );
+    assert!(
+        group
+            .certify_member_books(
+                &producer,
+                &journal,
+                &reporting,
+                document,
+                Oid([23; 32]),
+                Some(approval)
+            )
+            .unwrap()
+            .is_err()
+    );
+    assert_eq!(group.head().unwrap(), authorized.recorded_at());
+    // Unrelated activity after approval cannot restamp the original selection.
+    let later = group.approve(controller, [99; 32]).unwrap().unwrap();
+    let replayed = group
+        .certify_member_books(
+            &producer,
+            &journal,
+            &reporting,
+            document,
+            digest,
+            Some(approval),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(replayed.certificate, Some(certificate));
+    assert_eq!(group.head().unwrap(), later.recorded_at());
 }

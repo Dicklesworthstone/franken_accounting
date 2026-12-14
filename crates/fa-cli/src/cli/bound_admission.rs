@@ -68,6 +68,9 @@ pub(super) fn post_plan_only(verb: &str, args: &Args) -> bool {
             | "void-reserve"
             | "replace"
     ) || (verb == "close" && args.positional.get(1).map(String::as_str) == Some("year-end"))
+        || (verb == "schedule"
+            && args.positional.get(1).map(String::as_str) == Some("recognize")
+            && args.switch("--dry-run"))
         || (verb == "fx" && args.positional.get(1).map(String::as_str) == Some("revalue"))
         || (verb == "recon" && args.positional.get(1).map(String::as_str) == Some("post"))
         || (verb == "rule"

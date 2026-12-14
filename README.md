@@ -438,6 +438,64 @@ rehearsals, and a Human must independently prepare and review a plan before
 trunk publication. Accrue and Defer are the first rule-backed Adjusting family;
 broader business-intent dispatch remains open on `fa-c34`.
 
+### Recognizing prepaid service revenue
+
+Start with a live, wholly unapplied credit on a deferred revenue liability.
+Select its funding entry and zero-based leg. The inclusive dates define the service
+term. The forecast allocates by actual service days using cumulative rounding,
+so that all periods together release exactly the original credit.
+
+```bash
+fa schedule recognize --account DEFERRED --source <funding-vid> --leg 1 \
+  --start 2026-01-15 --end 2026-03-14 --book ./books/myco --json
+fa schedule recognize --account DEFERRED --source <funding-vid> --leg 1 \
+  --start 2026-01-15 --end 2026-03-14 --revenue SERVICE --key contract-42 \
+  --dry-run --plan-out contract-42.plan --book ./books/myco --json
+fa commit --plan contract-42.plan --grant read --book ./books/myco --json
+```
+
+The second command prepares one atomic batch at the current book head. For
+each nonzero release it debits the liability against the original funding leg
+and credits the revenue leaf on the last covered day of the fiscal period.
+Both legs keep the funding dimensions. The entry cites the funding evidence.
+Only commit publishes the batch. All releases must fit the native batch limits
+and satisfy the posting rules for every affected period. Each release binds
+the book sequence and authority used to inspect the liability. If either
+changes before commit, run `schedule recognize` again. This checks for
+refunds even when a debit has no link to the funding entry. A retry after a
+successful commit still returns the original receipt. Historical forecasts
+remain read-only.
+
+To recognize revenue as each period closes, add `--through-period`. Keep
+the original service dates, revenue account, funding leg and rounding law.
+Choose a new batch key and plan file for each close. For example, a service
+term from February 28 through March 1, 2024 covers three days.
+
+```bash
+fa schedule recognize --account DEFERRED --source "$FUNDING" --leg 1 \
+  --start 2024-02-28 --end 2024-03-01 --revenue SERVICE \
+  --through-period FY2024-P02 --key service-feb --dry-run \
+  --plan-out feb.plan --book ./books/myco --json
+fa commit --plan feb.plan --grant read --book ./books/myco --json
+```
+
+With USD 1.00 of funding, February earns USD 0.67 while March can remain
+unopened. Once March opens, select `FY2024-P03` with a fresh key and file.
+The planner checks February's actual posted entry and offers only the
+remaining USD 0.33. It calculates each target from the original funding.
+It refuses duplicate releases, missing earlier installments, changed terms
+and unrelated applications such as a refund of exactly USD 0.67. A cutoff
+with no new earnings produces no plan.
+
+To reconcile the deferred balance without preparing a posting, supply the
+same service terms with `--progress --revenue SERVICE`. Add
+`--as-known-at <sequence>` to inspect an earlier close. The summary shows
+actual funding, revenue recognized and the remaining liability at that
+sequence. Each period shows the projected balance after its scheduled
+charge. Posted rows link to the exact entry, digest and recorded sequence.
+Outstanding and rounded-zero rows have no entry. A fully earned contract
+remains available for review after the last release.
+
 ### Timed holds and scheduled reversals
 
 The CLI and MCP accept the kernel's timed accounting inputs. A Pending intent
@@ -3236,6 +3294,40 @@ re-reads the source and regenerates its positions from the historical journal
 before accepting the continuation. Existing ordinary v1 and open-amount v2
 certificate encodings remain unchanged.
 
+Named `SUPERSEDES` edges between explicitly bound Entries also expose the
+journal's correction kind and reason in this pipeline (plan §15.5):
+
+```gql
+MATCH (e:Entry)-[s:SUPERSEDES {kind:'Restates'}]->(t:Entry)
+CALL fa.lineage_net(t) YIELD net_legs
+RETURN t AS target, e AS correction, s.reason_code AS reason, net_legs
+FOR PERIOD 'FY2026-P03' AS KNOWN AT 120
+```
+
+`s.kind` is the exact registered kind name, such as `Reverses`, `Replaces`,
+`Reclassifies`, `Revises` or `Restates`; `s.reason_code` is the integer recorded
+in that target's supersession payload. These values are derived from immutable
+Entries, including older books whose edges have no metadata properties. The
+edge identity, both endpoints and the target Entry digest must agree. Each
+named edge in a multi-edge query receives its own authenticated metadata.
+
+An inline metadata map accepts a literal `kind`, `reason_code`, or both.
+Metadata expressions also work in `WHERE` before or after the call, for example
+`WHERE s.kind = 'Reverses' AND s.reason_code = 4`. A pre-call predicate using
+metadata moves as a complete expression to the native continuation, preserving
+its `OR` and `AND` grouping and carrying ordinary properties from the original
+snapshot. Ordinary pre-call predicates stay in the source. Deferred predicates
+cannot contain nested graph reads or local iterator bindings. Continuation
+iterators must use names distinct from MATCH bindings and `net_legs`. The
+metadata scalars support native projection, filtering, ordering and pagination.
+The 10,000-row source bound
+applies before metadata filtering, including inline maps; narrow the native
+pattern or its ordinary pre-call predicates when needed. The 64 KiB parameter
+bound includes the derived metadata. Certificate
+replay regenerates both properties at the recorded prefix and checks a
+separate metadata commitment. Existing metadata-free lineage certificates retain their
+original source, continuation and parameter commitment.
+
 ```gql
 -- Target: correlated valid-time graph selection still needs later fa-5c1 slices.
 -- The bounded open_amount form above is available with an explicit civil-date cutoff.
@@ -3412,9 +3504,6 @@ it does not establish GAAP conformity.
 
 ### Native member-book consolidation
 
-Reviewed group-book Adjusting and Reclassification entries now contribute in the reporting currency after member translation and before NCI, provided every entry and reversal carries evidence and independent Human approval. The `group_adjustments` run field binds the reporting-book prefix and source digest; pending entries, unsupported classes, reserved elimination or CTA accounts refuse. Derived eliminations and CTA are still calculated, not posted.
-
-
 `fa consolidate` reads a multi-entity book, or independently pinned native
 member books through a strict JSON manifest:
 
@@ -3487,10 +3576,148 @@ group statement formulas and the equity reconciliation. It cannot replay
 the original journals or authenticate the historical ownership graph.
 Any ownership percentages supplied to the verifier are caller assertions.
 
-Reviewed group adjustments stay in the reporting currency. The host CLI
-refuses `--certify` and adjustment-layer members. The export grants no
-posting authority and carries no report certificate. Member paths cannot
-be opened through daemon or launch-bound requests.
+Group-book Adjusting and Reclassification entries contribute in the reporting
+currency after translation and before NCI. Every such entry and reversal needs
+evidence and independent Human approval. The `group_adjustments` field binds
+the reporting-book prefix and source digest. Pending activity, unsupported
+classes and adjustments to reserved elimination or CTA accounts refuse.
+Reviewed group adjustments stay in the reporting currency.
+
+The default host CLI review leaves the books unchanged. Cross-book
+certification requires a replayed review with an attested Workpaper.
+Adjustment-layer members remain unsupported.
+The export grants no posting authority and carries no report certificate.
+Member paths cannot be opened through daemon or launch-bound requests.
+
+#### Reopen a multi-book consolidation
+
+Export the completed report to a new file and keep the returned
+`review_digest` separately. The review includes all prior periods in
+`history`, the resolved investment assignments, account mappings, selected
+rate documents, reciprocal legs, group adjustments and the financial results.
+It contains sensitive accounting data and omits local book paths.
+
+```bash
+fa consolidate --period FY2026-P03 --input members.json \
+  --review-out march.review --book ./books/group --json
+
+fa consolidate --period FY2026-P03 --input locations.json \
+  --review march.review --digest "$REVIEW_DIGEST" --book ./books/group --json
+```
+
+Set `REVIEW_DIGEST` to the saved digest. In `locations.json`, map each
+distinct member book ID from all reviewed periods to its current directory.
+Use the exact lowercase IDs shown in `member_sources`. For example,
+
+```json
+{
+  "11111111111111111111111111111111": "./books/parent",
+  "22222222222222222222222222222222": "./books/subsidiary"
+}
+```
+
+Replay checks the file digest before opening member directories. It checks
+each book identity and current read authority, rederives the original time
+evidence using only observations available at each saved cutoff, then
+recomputes every period. Only an exact match returns `review_verified: true`.
+An export reports `false` until you perform that separate check. Both review
+fields are null for ordinary reads. Reviews are limited to 16 MiB.
+
+To include elimination changes, add `--eliminations preview` or
+`--eliminations D:<oid>` at export. A same-period correction includes both
+the original and revised runs. Replay derives both against the same prior
+history and rechecks any Workpaper review. Omit `--eliminations` on replay.
+These operations need the original source history and leave the journals
+unchanged. Keep `--eliminations retain` separate from review export and
+replay. A review grants no posting authority.
+
+### Cross-book elimination journals
+
+Add `--eliminations preview` to see the balanced changes needed to move
+from the last run in `history` to this period's cumulative eliminations.
+With no preceding run, the opening is zero. An unchanged position generates
+no movement. A disappeared position reverses. The income statement already
+reflects the period's activity, so the journal uses only the stock eliminations.
+
+To correct a run within the same period, add a `supersedes` object to the
+current manifest. Give it the earlier group's numeric `known_at`, original
+`members`, original `ownership` if specified, and the original `run_digest`.
+Both versions use the same preceding history for translation. The engine
+checks the original digest and rejects regressing member prefixes or changed
+member identities. For example, a late USD 25 sale by an 80%-owned subsidiary
+adds USD 5 to the outside interest while leaving the capital elimination alone.
+
+To preserve the journal for independent review, pin the numeric group
+sequence and each member sequence. The following example uses group sequence
+120. Replace it with the original sequence for your group.
+
+```bash
+fa consolidate --period FY2026-P03 --as-known-at 120 --input members.json \
+  --eliminations retain --book ./books/group --json
+fa attest review "$DOCUMENT" --as reviewer --book ./books/group --json
+fa consolidate --period FY2026-P03 --as-known-at 120 --input members.json \
+  --eliminations "D:$DOCUMENT" --book ./books/group --json
+```
+
+Set `DOCUMENT` to the `elimination_journal.document` OID from the first response.
+Retention requires read and post and adds a Workpaper to the group book.
+Retrying identical inputs returns the original receipt. A different Human
+with approve authority reviews that document. Verification regenerates the
+exact journal at the original accounting prefixes and checks its receipt and
+review at the current group head. A new mapping version invalidates the match
+even if balances stay equal.
+
+The same command returns a separate `reporting_journal`. Each foreign
+member has one balanced movement for the change in its translated balances.
+For example, if its cumulative translation adjustment (CTA) rises from
+USD 560 to USD 1,172, the CTA credit in the new journal is USD 612. If a
+correction changes that ending balance to USD 1,232, the revision credits
+only USD 60. Each movement includes the corresponding changes to the mapped
+accounts. Top-side adjustments and ownership eliminations remain separate.
+
+### Approve and verify a cross-book statement set
+
+Export the original selection with the reviewed Workpaper. Keep the review
+digest separately and create the book location map described above. The
+following commands use `DOCUMENT` and the same group sequence as the
+retention example.
+
+```bash
+fa consolidate --period FY2026-P03 --as-known-at 120 --input members.json \
+  --eliminations "D:$DOCUMENT" --review-out group.review --book ./books/group --json
+
+fa consolidate --period FY2026-P03 --input locations.json --book ./books/group \
+  --review group.review --digest "$REVIEW_DIGEST" --certify --dry-run --json
+```
+
+Set `REVIEW_DIGEST` from the export and `PROPOSAL_DIGEST` from
+`group_certificate.proposal_digest` in the dry run. After checking the
+statements and movements, a Human with approve authority other than the
+Workpaper uploader approves this proposal in the group book. Use the
+returned `approval_vid` as `APPROVAL`.
+
+```bash
+fa approve --proposal "$PROPOSAL_DIGEST" --as controller --book ./books/group --json
+
+fa consolidate --period FY2026-P03 --input locations.json --book ./books/group \
+  --review group.review --digest "$REVIEW_DIGEST" --certify \
+  --approval "$APPROVAL" --certificate-out group.cert --json
+
+fa consolidate --period FY2026-P03 --input locations.json --book ./books/group \
+  --review group.review --digest "$REVIEW_DIGEST" --certificate group.cert --json
+```
+
+Planning, production and verification require whole-book read and produce
+authority on every book. The proposal binds the review, group statements,
+both journals, the original upload, the independent review and the security
+policy epoch. A policy change requires fresh approval. Verification rebuilds
+the certificate from those sources and compares all bytes before setting
+`group_certificate.verified` to true.
+
+Keep the review, its digest, the certificate and access to the original book
+histories. This detached certificate does not create a single-book report
+certificate, record statement issuance or post monetary Elimination or CTA
+entries.
 
 ### Statement issuance
 

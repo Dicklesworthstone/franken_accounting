@@ -89,6 +89,16 @@ fn recorded(name: &str, value: &RecurringRecorded) -> Vec<(&'static str, Json)> 
 }
 
 pub(crate) fn schedule_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if args.positional.get(1).map(String::as_str) != Some("recognize")
+        && (args.flag("--through-period").is_some()
+            || args.flag("--revenue").is_some()
+            || args.switch("--progress"))
+    {
+        return Err(usage(
+            "--through-period, --revenue and --progress apply only to schedule recognize",
+            HELP,
+        ));
+    }
     match args.positional.get(1).map(String::as_str) {
         Some("recognize") => recognize::forecast(ctx, args),
         Some("asset") => crate::asset::schedule_cmd(ctx, args),

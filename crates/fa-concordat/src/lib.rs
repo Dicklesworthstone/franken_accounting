@@ -16,6 +16,7 @@
 
 mod book_to_book;
 mod consolidation;
+pub mod elimination_journal;
 mod intercompany;
 pub mod multi_book;
 mod nci;
@@ -42,6 +43,7 @@ pub const BOOK_TO_BOOK_BRIDGE_FORMAT: &[u8] = b"fa:book-to-book-bridge:v1";
 pub const CONSOLIDATION_RUN_FORMAT: &[u8] = b"fa:consolidation-run:v1";
 
 const MAX_ACCOUNTS: usize = 1_000_000;
+const MAX_BALANCES: usize = 2_000_000;
 const MAX_BRIDGE_ENTRIES: usize = 65_536;
 const MAX_ENTITIES: usize = 1024;
 const MAX_IC_PAIRS: usize = 4096;
@@ -272,6 +274,24 @@ pub struct EliminationEntry {
 }
 
 impl EliminationEntry {
+    /// Write an ordered elimination list in the canonical run and workpaper
+    /// format. The caller supplies either cumulative stock, activity or the
+    /// journal's stock changes, preserving its own established order.
+    pub fn write_list(w: &mut Writer, entries: &[Self]) {
+        w.list(entries, |w, elim| {
+            w.str(&elim.code)
+                .str(&elim.description)
+                .u32(elim.unit_id)
+                .list(&elim.legs, |w, leg| {
+                    w.fixed(&leg.entity_id.0)
+                        .u128(leg.account_id)
+                        .u32(leg.unit_id)
+                        .i128(leg.debits)
+                        .i128(leg.credits);
+                });
+        });
+    }
+
     /// Verify `FA-INV-01` balance conservation on the derived elimination entry.
     #[must_use]
     pub fn is_balanced(&self) -> bool {
@@ -370,20 +390,6 @@ pub struct ConsolidationRun {
 
 impl ConsolidationRun {
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, EncodeError> {
-        fn entries(w: &mut Writer, list: &[EliminationEntry]) {
-            w.list(list, |w, elim| {
-                w.str(&elim.code)
-                    .str(&elim.description)
-                    .u32(elim.unit_id)
-                    .list(&elim.legs, |w, leg| {
-                        w.fixed(&leg.entity_id.0)
-                            .u128(leg.account_id)
-                            .u32(leg.unit_id)
-                            .i128(leg.debits)
-                            .i128(leg.credits);
-                    });
-            });
-        }
         let mut w = Writer::new();
         w.fixed(CONSOLIDATION_RUN_FORMAT)
             .fixed(&self.consolidation_book_id.0)
@@ -404,8 +410,8 @@ impl ConsolidationRun {
                         w.u128(*acct).i128(*delta);
                     });
             });
-        entries(&mut w, &self.eliminations);
-        entries(&mut w, &self.income_eliminations);
+        EliminationEntry::write_list(&mut w, &self.eliminations);
+        EliminationEntry::write_list(&mut w, &self.income_eliminations);
         w.list(&self.equity_reconciliations, |w, eq| {
             w.u32(eq.unit_id)
                 .i128(eq.parent_total_equity)

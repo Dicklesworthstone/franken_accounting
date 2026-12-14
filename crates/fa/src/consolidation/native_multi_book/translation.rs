@@ -88,6 +88,7 @@ pub struct NativeTranslationCarry {
     retained_reporting_credit: i128,
     cumulative_cta_credit: i128,
     intercompany_carry: Vec<IntercompanyTranslationCarry>,
+    pub(super) opening_run: Option<Oid>,
     run_digest: Oid,
 }
 
@@ -920,6 +921,9 @@ pub(super) fn reports_and_carries(
             retained_reporting_credit: result.statement.ending_retained_earnings_reporting,
             cumulative_cta_credit: result.statement.cta_schedule.ending_cumulative_cta_credit,
             intercompany_carry: result.intercompany_carry.clone(),
+            opening_run: prepared
+                .opening_group
+                .map(|_| prepared.opening.source_digest),
             run_digest,
         };
         carries.insert(source.book_id(), carry);

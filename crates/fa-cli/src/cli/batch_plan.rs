@@ -482,6 +482,8 @@ pub(crate) fn emit(
     let actions = if rehearsal || bound_release {
         let warning = if rehearsal && automatic.is_some() {
             "This Agent-profile rule batch is a rehearsal and cannot commit to trunk (FA-REF-013). A Human holding read and post must independently prepare the complete event derivation with --dry-run, review the new batch plan, and commit it under that same capability."
+        } else if rehearsal && args.positional.as_slice() == ["schedule", "recognize"] {
+            "This Agent-profile service plan is a rehearsal (FA-REF-013). A Human with read and post must run schedule recognize --dry-run against the current funding balance, review the new plan and commit it with the same authority."
         } else if rehearsal {
             "This Agent-profile batch is a rehearsal and cannot commit to trunk (FA-REF-013). Append the complete batch with --draft <name>; another authorized principal reviews and promotes the draft."
         } else {

@@ -2701,6 +2701,54 @@ fn plan_codec(error: fa_intents::IntentError) -> KernelError {
     KernelError::Corrupt(format!("kernel-produced batch plan: {error}"))
 }
 
+/// The sealed tag on service releases that depend on a whole-account read.
+/// A refund without a SETTLES link can invalidate the schedule while the
+/// individual funding credit still appears fully open.
+pub const SERVICE_RECOGNITION_TAG: &str = "fa.service_recognition.v1";
+
+/// Bind the observation that authorized a release to its prefix and observer.
+/// This commitment can restrict a rehearsal but cannot grant posting authority.
+#[must_use]
+pub fn service_recognition_basis(at: CommitSeq, capability: &[u8; 32]) -> [u8; 32] {
+    fa_model::domain_digest(
+        b"fa:service-recognition:basis:v1",
+        &[&at.0.to_le_bytes(), capability],
+    )
+}
+
+fn check_service_recognition_basis(
+    book: &BookContext,
+    batch: &PostBatch,
+    certificate: &BatchPlanCertificate,
+) -> Result<(), Refusal> {
+    let mut tags = batch
+        .members()
+        .iter()
+        .flat_map(|member| &member.proposal().tags)
+        .filter(|tag| tag.key == SERVICE_RECOGNITION_TAG)
+        .peekable();
+    if tags.peek().is_none() {
+        return Ok(());
+    }
+    let basis =
+        service_recognition_basis(certificate.snapshot_seq, &certificate.capability_commitment);
+    for tag in tags {
+        if !matches!(
+            tag.value.open(&book.seal_key, basis.len()),
+            Ok(fa_model::TagValue::Bytes(bytes)) if bytes.as_slice() == basis
+        ) {
+            return Err(Refusal::new(
+                code::PLAN_INVALIDATED,
+                exit::CONFLICT,
+                "service revenue requires a fresh check of the funding account and authority",
+                "plan §5.8 (same-snapshot batch), service recognition",
+                "rerun fa schedule recognize --dry-run with the original service selectors and read and post authority, then review the new plan",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn plan_authentication(
     book: &BookContext,
     certificate: &BatchPlanCertificate,
@@ -2829,6 +2877,13 @@ pub fn plan_batch<V: Vfs + Clone>(
         expires_at: capability.expires_at(),
         authentication: [0; 32],
     };
+    // Judge the actual staged snapshot after native admission and before
+    // signing any rehearsal, including one made from a cloned stale batch.
+    // Exact recorded retries go through commit_batch_plan independently.
+    if let Err(refusal) = check_service_recognition_basis(book, &batch, &certificate) {
+        staged.txn.abort();
+        return Ok(Err(refusal));
+    }
     certificate.authentication = plan_authentication(book, &certificate)?;
     let member_count = batch.members().len();
     let plan = BatchPlan::new(
@@ -3550,6 +3605,81 @@ pub(crate) mod tests {
             Vec::new(),
         )
         .expect("intent")
+    }
+
+    #[test]
+    fn service_release_rehearsal_binds_each_observation_and_preserves_recorded_retries() {
+        use fa_model::{Erasable, Tag, TagValue};
+
+        let (runtime, root, mut db, book, usd, cash, rent, evidence) = setup_batch_test_book();
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let cap = Capability::embedded(VId(7), &["read", "post"]).unwrap();
+        let at = db.frontier().unwrap();
+        let basis = service_recognition_basis(at, &cap.commitment().unwrap());
+        let tagged_batch = |seed: u8| {
+            let tag = |key: &str, value: TagValue, nonce: u8| Tag {
+                key: key.into(),
+                value: Erasable::seal(&value, None, &book.seal_key, [nonce; 32], [nonce; 24]),
+            };
+            // An unrelated tag and an earlier ordinary member must neither
+            // trigger nor hide the service release's additional restriction.
+            let first = make_entry_intent(&book, usd, cash, rent, &evidence, 1, &[seed, 1]);
+            let second = make_entry_intent(&book, usd, cash, rent, &evidence, 1, &[seed, 2]);
+            let mut proposal = second.proposal().clone();
+            proposal.tags = vec![
+                tag("audit", TagValue::Bool(true), seed),
+                tag(
+                    SERVICE_RECOGNITION_TAG,
+                    TagValue::Bytes(basis.to_vec()),
+                    seed + 1,
+                ),
+            ];
+            let second = fa_intents::PostIntent::new(proposal, Vec::new()).unwrap();
+            PostBatch::new(vec![seed], vec![first, second]).unwrap()
+        };
+        let planned = plan_batch(&mut db, &ctx, &book, cap.clone(), tagged_batch(10), None)
+            .unwrap()
+            .unwrap();
+        let other = tagged_batch(20);
+        let post_only = Capability::embedded(VId(7), &["post"]).unwrap();
+        let refused = plan_batch(&mut db, &ctx, &book, post_only, other.clone(), None)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused.code, code::PLAN_INVALIDATED);
+        assert_eq!(db.frontier().unwrap(), at);
+
+        let posted = runtime
+            .block_on(commit_batch_plan(
+                &mut db,
+                &ctx,
+                &book,
+                cap.clone(),
+                planned.clone(),
+                None,
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(!posted.already_recorded);
+        let stale = runtime
+            .block_on(plan_batch_with_history(
+                &mut db,
+                &ctx,
+                &book,
+                cap.clone(),
+                other,
+                None,
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(stale.code, code::PLAN_INVALIDATED);
+        assert!(stale.fix.contains("schedule recognize"));
+        let retry = runtime
+            .block_on(commit_batch_plan(&mut db, &ctx, &book, cap, planned, None))
+            .unwrap()
+            .unwrap();
+        assert!(retry.already_recorded);
+        assert_eq!(retry.entries, posted.entries);
+        assert_eq!(db.frontier().unwrap(), posted.recorded_at);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Posting, planning, replanning, batches, migration, scratch rehearsal, documents/FX valuation, lots/assets, FX settlement, and functional trial balance facade methods on [`Book`].
 
-use fa_journal::{PostRequest, Posted};
+use fa_journal::{KernelError, PostRequest, Posted};
 use fa_model::Erasable;
 use fa_time::DateDay;
 use fgdb::Database;
@@ -206,6 +206,24 @@ impl Book {
             a.effects_digest != b.effects_digest,
         ]);
         Ok(Ok(Replanned { plan, changed }))
+    }
+
+    /// Bind a generated service release to the prefix and capability that
+    /// established the funding was live and wholly unapplied. This tag can
+    /// restrict a rehearsal, never authorize a posting.
+    pub fn service_recognition_basis_tag(
+        &self,
+        at: CommitSeq,
+        capability: &fa_journal::Capability,
+    ) -> Result<fa_model::Tag, BookError> {
+        let commitment = capability
+            .commitment()
+            .map_err(|e| KernelError::Corrupt(format!("recognition capability: {e}")))?;
+        let basis = fa_journal::batch::service_recognition_basis(at, &commitment);
+        Ok(fa_model::Tag {
+            key: fa_journal::batch::SERVICE_RECOGNITION_TAG.into(),
+            value: self.seal_tag_bytes(basis.to_vec())?,
+        })
     }
 
     /// Rehearse an atomic batch without publishing any member or consuming keys.

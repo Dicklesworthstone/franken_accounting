@@ -40,7 +40,11 @@
 //!   native row continuation, with unit provenance retained for exact sums;
 //! - one `CALL fa.lineage_net(e) YIELD net_legs` inside a MATCH pipeline:
 //!   the complete historical correction component's exact net positions,
-//!   carried as an opaque value through a native row continuation;
+//!   carried as an opaque value through a native row continuation. Named
+//!   single-hop `Entry`→`Entry` `SUPERSEDES` edges expose journal-derived
+//!   `kind` and `reason_code` in that continuation. Inline metadata filters
+//!   and complete metadata-bearing source `WHERE` predicates are lowered
+//!   there too, so retained edges need no historical rewrite;
 //! - `EXPLAIN (CERTIFICATE)` leading the statement: the caller certifies the
 //!   result, as `fa query --certify` does.
 //!
@@ -55,7 +59,7 @@ mod law;
 mod lex;
 mod pipeline;
 
-pub use pipeline::{LineageNet, OpenAmount};
+pub use pipeline::{LineageNet, OpenAmount, SupersessionMetadata};
 
 pub use aggregate::{Aggregation, Column, Function, Value};
 
@@ -194,7 +198,10 @@ pub struct Native {
     /// day bounds ([`Native::bind_period_range`]).
     period_range: bool,
     open_amount: Option<OpenAmount>,
-    lineage_net: Option<LineageNet>,
+    // The optional lineage stage owns several variable-sized plans. Keep
+    // its allocation behind this private boundary so ordinary selections
+    // do not carry that plan's full inline size.
+    lineage_net: Option<Box<LineageNet>>,
 }
 
 impl Native {
@@ -291,7 +298,7 @@ impl Native {
     /// recorded prefix and supplies its opaque exact net positions.
     #[must_use]
     pub fn lineage_net(&self) -> Option<&LineageNet> {
-        self.lineage_net.as_ref()
+        self.lineage_net.as_deref()
     }
 }
 

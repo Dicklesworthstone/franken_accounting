@@ -13,6 +13,10 @@
 //! selectors choose the Entry; they never cut corrections out of its fold.
 //! Its opaque vector retains account, unit and dimension identities, and
 //! staged migration entries yield NULL until their run becomes visible.
+//! Named Entry-to-Entry SUPERSEDES edges can also yield their kind and reason
+//! from historical canonical payloads. Metadata predicates run in the native
+//! continuation after authenticating the edge, endpoints and target digest;
+//! replay regenerates these properties even for old empty-property edges.
 //!
 //! The rows are the graph as recorded at that sequence: every committed
 //! vertex and edge, pending holds and staged migration chunks included. A

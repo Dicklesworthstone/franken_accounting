@@ -714,6 +714,68 @@ impl Book {
         )))
     }
 
+    /// Select reviewed acquisition Workpapers at the reporting-book prefix.
+    #[allow(clippy::too_many_arguments)]
+    pub fn consolidate_member_books_with_acquisitions(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        period: &str,
+        known_at: Option<CommitSeq>,
+        members: &[crate::consolidation::native_multi_book::NativeConsolidationMember],
+        selection: &crate::consolidation::native_multi_book::NativeGroupSelection,
+        documents: &[fa_model::Oid],
+    ) -> Outcome<crate::consolidation::native_multi_book::NativeMultiBookConsolidation> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.consolidate_member_books_with_acquisitions(
+            &purposes, principal, capability, period, known_at, members, selection, documents,
+        )))
+    }
+
+    /// Retain the exact native elimination journal as a reporting-book
+    /// Workpaper. This records evidence without changing monetary balances.
+    pub fn retain_elimination_journal(
+        &mut self,
+        capability: &fa_policy::Capability,
+        journal: &crate::consolidation::native_multi_book::NativeEliminationJournal,
+    ) -> Outcome<fa_journal::DocumentAdded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.retain_elimination_journal(
+            &purposes, capability, journal,
+        )))
+    }
+
+    /// Verify a retained Workpaper against the native replay and its
+    /// independent Human review at the current evidence frontier.
+    pub fn verify_elimination_journal(
+        &mut self,
+        capability: &fa_policy::Capability,
+        journal: &crate::consolidation::native_multi_book::NativeEliminationJournal,
+        document: fa_model::Oid,
+    ) -> Outcome<crate::consolidation::native_multi_book::EliminationReview> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.verify_elimination_journal(
+            &purposes, capability, journal, document,
+        )))
+    }
+
+    /// Plan or certify a replayed group statement set under an independent
+    /// Human approval. Both native journals must have the same predecessor.
+    pub fn certify_member_books(
+        &mut self,
+        capability: &fa_policy::Capability,
+        journal: &crate::consolidation::native_multi_book::NativeEliminationJournal,
+        reporting: &crate::consolidation::native_multi_book::NativeReportingJournal,
+        document: fa_model::Oid,
+        review_digest: fa_model::Oid,
+        approval: Option<VId>,
+    ) -> Outcome<crate::consolidation::native_multi_book::GroupCertification> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.certify_member_books(
+            &purposes, capability, journal, reporting, document, review_digest, approval,
+        )))
+    }
+
     /// Consolidate in the historical book's shared functional currency,
     /// using independently verified retained valuations. Whole-book Read
     /// authority is required before loading complete source history.
