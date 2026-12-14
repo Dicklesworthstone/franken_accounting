@@ -24,6 +24,7 @@ use crate::book::{BookError, BookKeys, Entropy, Outcome};
 mod accumulator_tests;
 
 mod authority;
+pub use authority::{CAPABILITY_ISSUANCE_PLAN_FORMAT, CapabilityIssuancePlan};
 mod bundle_export;
 mod close_run;
 mod drafts_issuance;

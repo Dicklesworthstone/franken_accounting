@@ -995,7 +995,6 @@ fn capability_control(entry: &Entry, vid: VId) -> bool {
     let proposal = &entry.proposal;
     if proposal.class != EntryClass::POLICY_CONTROL
         || proposal.branch_id != Id128::TRUNK
-        || !entry.approvals.is_empty()
         || entry.plan_certificate.is_some()
     {
         return false;
@@ -1019,6 +1018,10 @@ fn capability_control(entry: &Entry, vid: VId) -> bool {
         crate::policy::CAPABILITY_EVENT_ISSUE => {
             *control_kind == fa_model::ControlKind::CAPABILITY_ISSUANCE
                 && *spec_body_digest != [0; 32]
+                && entry
+                    .approvals
+                    .iter()
+                    .all(|a| a.approved_digest == entry.proposal_digest)
                 && vid == crate::policy::issuance_vid(proposal.book_id, commitment)
         }
         crate::policy::CAPABILITY_EVENT_REVOKE => {
@@ -1026,6 +1029,7 @@ fn capability_control(entry: &Entry, vid: VId) -> bool {
                 && spec_body_digest == commitment
                 && *caveats_digest == [0; 32]
                 && proposal.extensions.is_empty()
+                && entry.approvals.is_empty()
                 && vid == crate::policy::revocation_vid(proposal.book_id, commitment)
         }
         _ => false,

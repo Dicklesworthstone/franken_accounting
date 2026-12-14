@@ -14,8 +14,86 @@ use crate::json::{Json, obj, s};
 
 use super::{
     Ctx, Fail, admit_whole_book_read, admit_whole_book_read_class, date_flag, hex, parse_digest,
-    unhandled, usage, write_new_output_file,
+    parse_vid, unhandled, usage, write_new_output_file,
 };
+
+const CLI_CAPABILITY_ISSUANCE_PLAN_FORMAT: &[u8] = b"fa:cli-capability-issuance-plan:v1";
+const MAX_CLI_CAPABILITY_ISSUANCE_PLAN_BYTES: usize = fa_policy::capability::MAX_TOKEN_BYTES * 4;
+
+fn encode_issuance_plan_file(
+    plan: &fa::CapabilityIssuancePlan,
+    token: &fa_policy::CapabilityToken,
+) -> Result<Vec<u8>, Fail> {
+    let plan_bytes = plan
+        .encode()
+        .map_err(|e| Fail::Internal(format!("capability issuance plan: {e}")))?;
+    let token_bytes = token
+        .canonical_bytes()
+        .map_err(|e| Fail::Internal(format!("capability token: {e}")))?;
+    let mut w = fa_model::Writer::new();
+    w.fixed(CLI_CAPABILITY_ISSUANCE_PLAN_FORMAT)
+        .bytes(&plan_bytes)
+        .bytes(&token_bytes);
+    let encoded = w
+        .finish()
+        .map_err(|e| Fail::Internal(format!("capability issuance plan file: {e}")))?;
+    if encoded.len() > MAX_CLI_CAPABILITY_ISSUANCE_PLAN_BYTES {
+        return Err(Fail::Internal(
+            "capability issuance plan file exceeds its byte limit".into(),
+        ));
+    }
+    Ok(encoded)
+}
+
+fn decode_issuance_plan_file(
+    bytes: &[u8],
+    fix: &str,
+) -> Result<(fa::CapabilityIssuancePlan, fa_policy::CapabilityToken), Fail> {
+    if bytes.len() > MAX_CLI_CAPABILITY_ISSUANCE_PLAN_BYTES {
+        return Err(usage(
+            "capability issuance plan exceeds its byte limit",
+            fix,
+        ));
+    }
+    let mut r = fa_model::Reader::new(bytes);
+    let header: [u8; CLI_CAPABILITY_ISSUANCE_PLAN_FORMAT.len()] = r
+        .fixed("header")
+        .map_err(|e| usage(format!("invalid capability issuance plan: {e}"), fix))?;
+    if &header != CLI_CAPABILITY_ISSUANCE_PLAN_FORMAT {
+        return Err(usage(
+            "capability issuance plan format header mismatch",
+            fix,
+        ));
+    }
+    let plan_bytes = r
+        .bytes(fa_policy::capability::MAX_TOKEN_BYTES * 2, "plan")
+        .map_err(|e| {
+            usage(
+                format!("invalid capability issuance plan payload: {e}"),
+                fix,
+            )
+        })?;
+    let token_bytes = r
+        .bytes(fa_policy::capability::MAX_TOKEN_BYTES, "token")
+        .map_err(|e| usage(format!("invalid capability issuance plan token: {e}"), fix))?;
+    r.finish().map_err(|e| {
+        usage(
+            format!("invalid capability issuance plan trailer: {e}"),
+            fix,
+        )
+    })?;
+    let plan = fa::CapabilityIssuancePlan::decode(plan_bytes)
+        .map_err(|e| usage(format!("invalid capability issuance plan: {e}"), fix))?;
+    let token = fa_policy::CapabilityToken::decode(token_bytes)
+        .map_err(|e| usage(format!("invalid capability token in plan: {e}"), fix))?;
+    if token.capability() != &plan.issued {
+        return Err(usage(
+            "capability issuance plan token does not match the prepared capability",
+            fix,
+        ));
+    }
+    Ok((plan, token))
+}
 
 /// Issue, inspect or revoke a retained capability under current authority.
 pub(super) fn capability_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
@@ -342,8 +420,208 @@ fn capability_issuer(ctx: &Ctx<'_>, args: &Args) -> Result<Capability, Fail> {
 /// holder's token (principal, capability, secret) to a new 0600 file. The
 /// file is written only after the issuance commits, so a refused issuance
 /// leaves no file; the secret is never journaled or printed.
+///
+/// With `--dry-run [--plan-out <new-file>]`, prepares the exact sealed
+/// `proposal_digest` without writing to the book so two independent Human
+/// approvers can approve `Op::Restate` issuances (`sod_policy.toml#capability-issue-restate`).
+/// With `--plan <file> --approval <vid>... --out <new-file>`, commits that
+/// prepared issuance under current issuer authority and dual control.
 fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    const FIX: &str = "fa capability issue --holder <principal> --profile agent|preparer|approver|controller|auditor|regulator|investigator|receiver|production|witness|human [--op <op>]... [--ceiling \"1000.00 USD\"]... [--daily-total \"1000.00 USD\"]... [--expires-at <seq>] [--period <code>]... [--effective-through YYYY-MM-DD] [--known-at-most <seq>] [--redaction <contract>] [--account <code>]... [--branch <32-hex>] [--class <EntryClass>]... [--operator-kind human|agent] [--requires-dry-run] [--book-scope] --out <new-file> (--issuer-token <file> or --as <issuer> --grant issue_capability --grant <each issued op>)";
+    const FIX: &str = "fa capability issue --holder <principal> --profile agent|preparer|approver|controller|auditor|regulator|investigator|receiver|production|witness|human [--op <op>]... [--ceiling \"1000.00 USD\"]... [--daily-total \"1000.00 USD\"]... [--expires-at <seq>] [--period <code>]... [--effective-through YYYY-MM-DD] [--known-at-most <seq>] [--redaction <contract>] [--account <code>]... [--branch <32-hex>] [--class <EntryClass>]... [--operator-kind human|agent] [--requires-dry-run] [--book-scope] (--out <new-file> | --dry-run [--plan-out <new-file>]) (--issuer-token <file> or --as <issuer> --grant issue_capability --grant <each issued op>)  OR  fa capability issue --plan <file> --approval <vid> --approval <vid> --out <new-file> (--issuer-token <file> or --as <issuer> --grant issue_capability --grant <each issued op>)";
+    let dry_run = args.switch("--dry-run");
+    let plan_path = args.flag("--plan");
+    let plan_out = args.flag("--plan-out");
+    let raw_approvals = args.flag_all("--approval");
+
+    if plan_path.is_some() {
+        if dry_run || plan_out.is_some() {
+            return Err(usage(
+                "--plan cannot be combined with --dry-run or --plan-out",
+                FIX,
+            ));
+        }
+        for flag in [
+            "--holder",
+            "--profile",
+            "--op",
+            "--ceiling",
+            "--daily-total",
+            "--expires-at",
+            "--period",
+            "--effective-through",
+            "--known-at-most",
+            "--redaction",
+            "--account",
+            "--branch",
+            "--class",
+            "--operator-kind",
+            "--date",
+            "--key",
+            "--description",
+        ] {
+            if !args.flag_all(flag).is_empty() {
+                return Err(usage(
+                    format!(
+                        "{flag} cannot be combined with --plan: the prepared plan fixes the capability and proposal"
+                    ),
+                    FIX,
+                ));
+            }
+        }
+        for switch in ["--requires-dry-run", "--book-scope"] {
+            if args.switch(switch) {
+                return Err(usage(
+                    format!(
+                        "{switch} cannot be combined with --plan: the prepared plan fixes the capability"
+                    ),
+                    FIX,
+                ));
+            }
+        }
+        let plan_path = plan_path.expect("checked");
+        if plan_path.is_empty() || plan_path == "-" {
+            return Err(usage(
+                "--plan names an existing capability issuance plan file; stdin is not accepted",
+                FIX,
+            ));
+        }
+        let out_path = args.require("--out", "<new token file>")?.to_string();
+        if out_path == "-" {
+            return Err(usage(
+                "--out names a new token file; the secret is never written to stdout",
+                FIX,
+            ));
+        }
+        let approval_vids: Vec<fgdb_types::VId> = raw_approvals
+            .iter()
+            .map(|id| parse_vid(id, "--approval"))
+            .collect::<Result<_, _>>()?;
+        let issuer = capability_issuer(ctx, args)?;
+        let mut loaded = None;
+        let mut book = ctx.books.open_admitted(args, |book| {
+            if issuer.profile() == fa_policy::Profile::Agent {
+                return Err(Fail::Refusal(fa_journal::policy::refusal(
+                    &fa_policy::Denial::AgentOnTrunk,
+                )));
+            }
+            fa_policy::admit_direct_write(&issuer)
+                .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+            admit_whole_book_read_class(
+                book,
+                &issuer,
+                &[fa_policy::Op::IssueCapability],
+                "issuing a capability from a prepared plan",
+                Some(EntryClass::POLICY_CONTROL),
+            )?;
+            if std::fs::symlink_metadata(ctx.files.resolve(&out_path)).is_ok() {
+                return Err(usage(
+                    format!(
+                        "--out {out_path} already exists; an existing file is never overwritten"
+                    ),
+                    "choose a new --out path for the holder's token",
+                ));
+            }
+            let file = std::fs::File::open(ctx.files.resolve(plan_path)).map_err(|e| {
+                usage(
+                    format!("--plan {plan_path}: cannot read the issuance plan file: {e}"),
+                    FIX,
+                )
+            })?;
+            let mut bytes = Vec::new();
+            file.take((MAX_CLI_CAPABILITY_ISSUANCE_PLAN_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|e| {
+                    usage(
+                        format!("--plan {plan_path}: cannot read the issuance plan file: {e}"),
+                        FIX,
+                    )
+                })?;
+            loaded = Some(decode_issuance_plan_file(&bytes, FIX)?);
+            Ok(())
+        })?;
+        let (plan, token) = loaded.ok_or_else(|| {
+            Fail::Internal("capability issuance plan missing after admission".into())
+        })?;
+        let approvals: Vec<fa_model::ApprovalRef> = approval_vids
+            .into_iter()
+            .map(|approval_vid| fa_model::ApprovalRef {
+                approval_vid,
+                approved_digest: plan.proposal_digest,
+            })
+            .collect();
+        let commitment = plan
+            .issued
+            .commitment()
+            .map_err(|e| Fail::Internal(format!("capability commitment: {e}")))?;
+        let token_bytes = token
+            .canonical_bytes()
+            .map_err(|e| Fail::Internal(format!("capability token: {e}")))?;
+        let holder_vid = plan.issued.holder();
+        let holder = token.principal().to_string();
+        let recorded = book.issue_capability_approved(issuer, &plan, approvals)??;
+        write_new_output_file(
+            &ctx.files,
+            &out_path,
+            &token_bytes,
+            "capability token",
+            "--out",
+        )?;
+        ctx.out.at_book(&book)?;
+        ctx.out.event(
+            "capability_issued",
+            vec![
+                ("commitment", s(hex(&commitment))),
+                (
+                    "control_entry",
+                    s(format!("{:032x}", recorded.control_entry.0)),
+                ),
+                ("holder", s(format!("{:032x}", holder_vid.0))),
+                ("recorded_at", Json::Int(i128::from(recorded.recorded_at.0))),
+                ("already_recorded", Json::Bool(recorded.already_recorded)),
+                ("token", s(&out_path)),
+            ],
+            &format!(
+                "issued capability {} to {holder} at {}; token written to {out_path} (keep it 0600; launch fa-mcp with --token {out_path})",
+                hex(&commitment),
+                recorded.recorded_at.0
+            ),
+        );
+        return Ok(());
+    }
+
+    if dry_run {
+        if args.flag("--out").is_some() {
+            return Err(usage(
+                "--dry-run prepares a capability issuance plan and does not write --out; pass --plan-out <new-file> instead",
+                FIX,
+            ));
+        }
+        if !raw_approvals.is_empty() {
+            return Err(usage(
+                "--approval applies only when committing with --plan <file>",
+                FIX,
+            ));
+        }
+        if let Some(path) = plan_out
+            && (path.is_empty() || path == "-")
+        {
+            return Err(usage(
+                "--plan-out names a new 0600 plan file; the secret is never written to stdout",
+                FIX,
+            ));
+        }
+    } else {
+        if plan_out.is_some() {
+            return Err(usage("--plan-out requires --dry-run", FIX));
+        }
+        if !raw_approvals.is_empty() {
+            return Err(usage(
+                "--approval requires --plan <file> prepared by `fa capability issue --dry-run --plan-out <file>`",
+                FIX,
+            ));
+        }
+    }
+
     let holder = args.require("--holder", "<principal>")?.to_string();
     if holder.is_empty() || holder.len() > fa_policy::capability::MAX_TOKEN_PRINCIPAL_BYTES {
         return Err(usage("--holder is a 1..=256-byte principal name", FIX));
@@ -379,13 +657,18 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         ops
     };
-    let out_path = args.require("--out", "<new token file>")?.to_string();
-    if out_path == "-" {
-        return Err(usage(
-            "--out names a new token file; the secret is never written to stdout",
-            FIX,
-        ));
-    }
+    let out_path = if dry_run {
+        None
+    } else {
+        let path = args.require("--out", "<new token file>")?.to_string();
+        if path == "-" {
+            return Err(usage(
+                "--out names a new token file; the secret is never written to stdout",
+                FIX,
+            ));
+        }
+        Some(path)
+    };
     let issuer = capability_issuer(ctx, args)?;
     // This command's --branch value is the capability caveat parsed below.
     // Open the issuing book itself; treating the 32-hex caveat as a replay
@@ -408,12 +691,22 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Some(EntryClass::POLICY_CONTROL),
         )
     })?;
-    // The token is written only after the issuance commits; refuse an
-    // existing path first, so a grant is never journaled with its secret lost.
-    if std::fs::symlink_metadata(ctx.files.resolve(&out_path)).is_ok() {
+    // Output files are written only after admission/commit; refuse an existing
+    // path first, so a grant is never journaled with its secret lost.
+    if let Some(path) = out_path.as_deref()
+        && std::fs::symlink_metadata(ctx.files.resolve(path)).is_ok()
+    {
         return Err(usage(
-            format!("--out {out_path} already exists; an existing file is never overwritten"),
+            format!("--out {path} already exists; an existing file is never overwritten"),
             "choose a new --out path for the holder's token",
+        ));
+    }
+    if let Some(path) = plan_out
+        && std::fs::symlink_metadata(ctx.files.resolve(path)).is_ok()
+    {
+        return Err(usage(
+            format!("--plan-out {path} already exists; an existing file is never overwritten"),
+            "choose a new --plan-out path for the capability issuance plan",
         ));
     }
     let holder_vid = fa_model::principal_vid(&holder);
@@ -622,6 +915,53 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .unwrap_or_else(|| commitment.to_vec());
     let default_desc = format!("capability issue to {holder}");
     let description = args.flag("--description").unwrap_or(&default_desc);
+    if dry_run {
+        let plan =
+            book.prepare_capability_issuance(issuer, issued.clone(), date, &key, description)??;
+        let required_approvals = if issued.holds(fa_policy::Op::Restate) {
+            2
+        } else {
+            0
+        };
+        if let Some(path) = plan_out {
+            let plan_bytes = encode_issuance_plan_file(&plan, &token)?;
+            write_new_output_file(
+                &ctx.files,
+                path,
+                &plan_bytes,
+                "capability issuance plan",
+                "--plan-out",
+            )?;
+        }
+        let op_list: Vec<Json> = issued.ops().iter().map(|op| s(op.name())).collect();
+        ctx.out.at_book(&book)?;
+        ctx.out.event(
+            "capability_issuance_plan",
+            vec![
+                ("commitment", s(hex(&commitment))),
+                ("holder", s(format!("{:032x}", holder_vid.0))),
+                ("ops", Json::Arr(op_list)),
+                ("plan", plan_out.map_or(Json::Null, s)),
+                ("proposal_digest", s(hex(&plan.proposal_digest))),
+                ("required_approvals", Json::Int(required_approvals)),
+            ],
+            &if required_approvals > 0 {
+                format!(
+                    "prepared capability issuance {} for {holder}; two independent Human approvers approve proposal_digest {} with `fa approve --proposal <digest>`, then commit with `fa capability issue --plan <plan> --approval <vid> --approval <vid> --out <token>`",
+                    hex(&commitment),
+                    hex(&plan.proposal_digest),
+                )
+            } else {
+                format!(
+                    "prepared capability issuance {} for {holder} (proposal_digest {})",
+                    hex(&commitment),
+                    hex(&plan.proposal_digest),
+                )
+            },
+        );
+        return Ok(());
+    }
+    let out_path = out_path.expect("non-dry-run requires --out");
     let recorded = book.issue_capability(issuer, issued, date, &key, description)??;
     write_new_output_file(
         &ctx.files,

@@ -454,6 +454,46 @@ agent_prepared_human_approvers = 2
 exclusions = ["preparer", "duplicate"]
 cite = "plan §12.1 (journaled statement definitions, mapping partition); fa-qh60 (dual-control activation)"
 
+# ---- Capability issuance and revocation (book-scoped, plan §14.2–14.3, fa-651f) ----
+[[rule]]
+name = "capability-issue"
+class = "PolicyControl"
+transition = "IssueCapability"
+preparer_op = "issue_capability"
+approvers = 0
+approver_op = "approve"
+approver_profiles = ["Human"]
+agent_prepared_human_approvers = 0
+exclusions = ["preparer", "duplicate"]
+cite = "plan §14.2 (ordinary attenuated capability issuance under issue_capability; fa-651f)"
+
+# Minting a capability holding `restate` is a dangerous authority escalation
+# requiring dual control by two independent Human approvers with distinct
+# authority lineages (plan §14.3, fa-651f).
+[[rule]]
+name = "capability-issue-restate"
+class = "PolicyControl"
+transition = "IssueCapabilityRestate"
+preparer_op = "issue_capability"
+approvers = 2
+approver_op = "approve"
+approver_profiles = ["Human"]
+agent_prepared_human_approvers = 2
+exclusions = ["preparer", "duplicate", "session_lineage"]
+cite = "plan §14.3 (issuing a capability holding restate requires dual control by independent principals; fa-651f)"
+
+[[rule]]
+name = "capability-revoke"
+class = "PolicyControl"
+transition = "RevokeCapability"
+preparer_op = "issue_capability"
+approvers = 0
+approver_op = "approve"
+approver_profiles = ["Human"]
+agent_prepared_human_approvers = 0
+exclusions = ["preparer", "duplicate"]
+cite = "plan §14.2 (emergency capability revocation under issue_capability; fa-651f)"
+
 # ---- Time evidence and the expiry sweep (book-scoped) ----------------------
 # A tick journals an observed instant (plan §7.1a); the preparer holds
 # `witness`. Ticks are strictly increasing; the kernel refuses any other.

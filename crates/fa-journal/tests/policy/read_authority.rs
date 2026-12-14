@@ -315,7 +315,11 @@ fn control_authority(h: &mut Harness) -> (Capability, Capability) {
     )
     .unwrap()
     .holder_bound(possession_digest(&[0xd1; 32]));
-    h.issue(&issuer, &capability, b"issue-control-authority")
+    let key = b"issue-control-authority";
+    let digest = h.issuance_proposal_digest(&issuer, &capability, key);
+    let bob = h.approve(BOB, digest).unwrap().approval();
+    let carol = h.approve(CAROL, digest).unwrap().approval();
+    h.issue_with_approvals(&issuer, &capability, key, vec![bob, carol])
         .unwrap();
     (issuer, capability)
 }

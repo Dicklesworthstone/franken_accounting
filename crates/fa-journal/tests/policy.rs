@@ -3657,14 +3657,14 @@ fn requires_dry_run_blocks_control_commits_and_issuance_but_allows_control_prepa
 }
 
 impl Harness {
-    fn issue(
-        &mut self,
+    fn issuance_request(
+        &self,
         issuer: &Capability,
         issued: &Capability,
         key: &[u8],
-    ) -> Result<Issued, Refusal> {
-        let ctx = self.ctx();
-        let req = IssuanceRequest {
+        approvals: Vec<ApprovalRef>,
+    ) -> IssuanceRequest {
+        IssuanceRequest {
             capability: issuer.clone(),
             issued: issued.clone(),
             effective_date: DateDay::from_ymd(2026, 3, 1).unwrap(),
@@ -3676,7 +3676,40 @@ impl Harness {
                 [7; 32],
                 [8; 24],
             ),
-        };
+            approvals,
+        }
+    }
+
+    fn issuance_proposal_digest(
+        &self,
+        issuer: &Capability,
+        issued: &Capability,
+        key: &[u8],
+    ) -> [u8; 32] {
+        self.issuance_request(issuer, issued, key, Vec::new())
+            .proposal_digest(&self.book)
+            .expect("kernel")
+            .expect("valid issuance proposal")
+    }
+
+    fn issue(
+        &mut self,
+        issuer: &Capability,
+        issued: &Capability,
+        key: &[u8],
+    ) -> Result<Issued, Refusal> {
+        self.issue_with_approvals(issuer, issued, key, Vec::new())
+    }
+
+    fn issue_with_approvals(
+        &mut self,
+        issuer: &Capability,
+        issued: &Capability,
+        key: &[u8],
+        approvals: Vec<ApprovalRef>,
+    ) -> Result<Issued, Refusal> {
+        let ctx = self.ctx();
+        let req = self.issuance_request(issuer, issued, key, approvals);
         let db = &mut self.db;
         let book = &self.book;
         self.runtime
@@ -4388,4 +4421,213 @@ fn scoped_v3_approval_binds_effects_and_coordinate_at_commit() {
     assert_eq!(err.code, "FA-REF-016", "{err}");
 
     txn.abort();
+}
+
+/// fa-651f: issuing a capability holding `Op::Restate` requires dual control
+/// (two independent Human approvals bound to the issuance's exact
+/// `proposal_digest` under `sod_policy.toml#capability-issue-restate`).
+#[test]
+fn capability_issuance_with_restate_requires_dual_control() {
+    let mut h = harness();
+    let issuer = human(PREPARER, &["issue_capability", "read", "post", "restate"]);
+    let restate_token = Capability::new(ALICE, Profile::Human, &[Op::Read, Op::Restate], PREPARER)
+        .unwrap()
+        .holder_bound(possession_digest(&[0x61; 32]));
+    let key = b"issue-restate-dual-control";
+    let digest = h.issuance_proposal_digest(&issuer, &restate_token, key);
+
+    // Planted negative: single-principal issuance with zero approvals is refused.
+    let before = h.db.frontier().unwrap();
+    let vertices = h.db.vertices().unwrap();
+    let refused = h.issue(&issuer, &restate_token, key).unwrap_err();
+    assert_eq!((refused.code, refused.exit), ("FA-REF-012", exit::SAFETY));
+    assert_eq!(h.db.frontier().unwrap(), before);
+    assert_eq!(h.db.vertices().unwrap(), vertices);
+
+    // Planted negative: a single independent Human approval is still insufficient.
+    let bob = h.approve(BOB, digest).unwrap().approval();
+    let before = h.db.frontier().unwrap();
+    let vertices = h.db.vertices().unwrap();
+    let refused = h
+        .issue_with_approvals(&issuer, &restate_token, key, vec![bob])
+        .unwrap_err();
+    assert_eq!((refused.code, refused.exit), ("FA-REF-012", exit::SAFETY));
+    assert_eq!(h.db.frontier().unwrap(), before);
+    assert_eq!(h.db.vertices().unwrap(), vertices);
+
+    // Planted negative: self-approval by the issuer cannot supply the second approval.
+    let self_approval = h.approve(PREPARER, digest).unwrap().approval();
+    let before = h.db.frontier().unwrap();
+    let vertices = h.db.vertices().unwrap();
+    let refused = h
+        .issue_with_approvals(&issuer, &restate_token, key, vec![self_approval, bob])
+        .unwrap_err();
+    assert_eq!((refused.code, refused.exit), ("FA-REF-008", exit::SAFETY));
+    assert_eq!(h.db.frontier().unwrap(), before);
+    assert_eq!(h.db.vertices().unwrap(), vertices);
+
+    // Planted negative: duplicate approval from the same approver is refused.
+    let refused = h
+        .issue_with_approvals(&issuer, &restate_token, key, vec![bob, bob])
+        .unwrap_err();
+    assert_eq!((refused.code, refused.exit), ("FA-REF-008", exit::SAFETY));
+    assert_eq!(h.db.frontier().unwrap(), before);
+    assert_eq!(h.db.vertices().unwrap(), vertices);
+
+    // Planted negative: an approval bound to another digest cannot satisfy dual control.
+    let wrong_digest = h.approve(CAROL, [0x99; 32]).unwrap().approval();
+    let before = h.db.frontier().unwrap();
+    let vertices = h.db.vertices().unwrap();
+    let refused = h
+        .issue_with_approvals(&issuer, &restate_token, key, vec![bob, wrong_digest])
+        .unwrap_err();
+    assert_eq!((refused.code, refused.exit), ("FA-REF-016", exit::SAFETY));
+    assert_eq!(h.db.frontier().unwrap(), before);
+    assert_eq!(h.db.vertices().unwrap(), vertices);
+
+    // Positive: two independent Human approvals over the exact proposal digest admit.
+    let carol = h.approve(CAROL, digest).unwrap().approval();
+    let issued = h
+        .issue_with_approvals(&issuer, &restate_token, key, vec![bob, carol])
+        .expect("two independent Human approvals admit restate capability issuance");
+    assert!(!issued.already_recorded);
+
+    // Exact idempotent retry returns the recorded issuance with zero new writes.
+    let after = h.db.frontier().unwrap();
+    let after_vertices = h.db.vertices().unwrap();
+    let retry = h
+        .issue_with_approvals(&issuer, &restate_token, key, vec![bob, carol])
+        .expect("exact retry of dual-approved issuance");
+    assert!(retry.already_recorded);
+    assert_eq!(retry.recorded_at, issued.recorded_at);
+    assert_eq!(h.db.frontier().unwrap(), after);
+    assert_eq!(h.db.vertices().unwrap(), after_vertices);
+
+    // The dual-approved token is admitted for real use against its journaled issuance.
+    admit_reads(&h.db, &h.book, ALICE, &restate_token)
+        .unwrap()
+        .expect("dual-approved restate token is admitted against its issuance row");
+
+    // Capabilities without `Op::Restate` continue to issue under `capability-issue` (0 approvals).
+    let ordinary = Capability::new(ALICE, Profile::Human, &[Op::Read, Op::Post], PREPARER)
+        .unwrap()
+        .holder_bound(possession_digest(&[0x62; 32]));
+    let plain = h
+        .issue(&issuer, &ordinary, b"issue-non-restate")
+        .expect("non-restate capability issues without dual control");
+    assert!(!plain.already_recorded);
+}
+
+/// fa-651f: `session_lineage` refuses dual-control approvals when an approver's
+/// capability was issued (directly or transitively) by the preparer or by
+/// another approver of the same work.
+#[test]
+fn session_lineage_exclusion_refuses_shared_lineage() {
+    let mut h = harness();
+    let dave = VId(24);
+    let erin = VId(25);
+    let frank = VId(26);
+
+    let issuer = human(
+        PREPARER,
+        &["issue_capability", "read", "restate", "approve"],
+    );
+    let independent_steward = human(dave, &["issue_capability", "approve"]);
+
+    // BOB's approver capability is issued by PREPARER (the issuer/preparer).
+    let bob_from_issuer = Capability::new(BOB, Profile::Human, &[Op::Approve], PREPARER)
+        .unwrap()
+        .holder_bound(possession_digest(&[0x71; 32]));
+    h.issue(&issuer, &bob_from_issuer, b"lineage-bob-from-issuer")
+        .unwrap();
+
+    // CAROL's and FRANK's approver capabilities are issued by independent steward DAVE.
+    let carol_from_steward = Capability::new(
+        CAROL,
+        Profile::Human,
+        &[Op::Approve, Op::IssueCapability],
+        dave,
+    )
+    .unwrap()
+    .holder_bound(possession_digest(&[0x72; 32]));
+    h.issue(
+        &independent_steward,
+        &carol_from_steward,
+        b"lineage-carol-from-steward",
+    )
+    .unwrap();
+
+    let frank_from_steward = Capability::new(frank, Profile::Human, &[Op::Approve], dave)
+        .unwrap()
+        .holder_bound(possession_digest(&[0x73; 32]));
+    h.issue(
+        &independent_steward,
+        &frank_from_steward,
+        b"lineage-frank-from-steward",
+    )
+    .unwrap();
+
+    // ERIN's approver capability is delegated by CAROL (shares lineage with CAROL).
+    let erin_from_carol = Capability::new(erin, Profile::Human, &[Op::Approve], CAROL)
+        .unwrap()
+        .holder_bound(possession_digest(&[0x74; 32]));
+    h.issue(
+        &carol_from_steward,
+        &erin_from_carol,
+        b"lineage-erin-from-carol",
+    )
+    .unwrap();
+
+    let restate_token = Capability::new(ALICE, Profile::Human, &[Op::Read, Op::Restate], PREPARER)
+        .unwrap()
+        .holder_bound(possession_digest(&[0x75; 32]));
+    let key = b"issue-restate-session-lineage";
+    let digest = h.issuance_proposal_digest(&issuer, &restate_token, key);
+
+    let bob_ref = h.approve_with(bob_from_issuer, digest).unwrap().approval();
+    let carol_ref = h
+        .approve_with(carol_from_steward, digest)
+        .unwrap()
+        .approval();
+    let erin_ref = h.approve_with(erin_from_carol, digest).unwrap().approval();
+    let frank_ref = h
+        .approve_with(frank_from_steward, digest)
+        .unwrap()
+        .approval();
+
+    let before = h.db.frontier().unwrap();
+    let vertices = h.db.vertices().unwrap();
+
+    // Planted negative 1: approver BOB was issued by preparer PREPARER.
+    let refused = h
+        .issue_with_approvals(&issuer, &restate_token, key, vec![bob_ref, carol_ref])
+        .unwrap_err();
+    assert_eq!((refused.code, refused.exit), ("FA-REF-008", exit::SAFETY));
+    assert!(
+        refused.message.contains("issued") || refused.message.contains("lineage"),
+        "expected session_lineage diagnostic, got: {refused}"
+    );
+    assert_eq!(h.db.frontier().unwrap(), before);
+    assert_eq!(h.db.vertices().unwrap(), vertices);
+
+    // Planted negative 2: approver ERIN was issued by co-approver CAROL.
+    let refused = h
+        .issue_with_approvals(&issuer, &restate_token, key, vec![carol_ref, erin_ref])
+        .unwrap_err();
+    assert_eq!((refused.code, refused.exit), ("FA-REF-008", exit::SAFETY));
+    assert!(
+        refused.message.contains("issued") || refused.message.contains("lineage"),
+        "expected session_lineage diagnostic, got: {refused}"
+    );
+    assert_eq!(h.db.frontier().unwrap(), before);
+    assert_eq!(h.db.vertices().unwrap(), vertices);
+
+    // Positive: CAROL and FRANK have independent lineages disjoint from PREPARER and each other.
+    let issued = h
+        .issue_with_approvals(&issuer, &restate_token, key, vec![carol_ref, frank_ref])
+        .expect("independent-lineage approvers admit restate issuance");
+    assert!(!issued.already_recorded);
+    admit_reads(&h.db, &h.book, ALICE, &restate_token)
+        .unwrap()
+        .expect("issued restate token is admitted");
 }

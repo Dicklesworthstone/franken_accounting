@@ -113,6 +113,14 @@ pub enum Denial {
         approver: VId,
         issuer: VId,
     },
+    /// The approver shares a declared AI/model family with the preparer or
+    /// another approver of the same work (the `model_family` exclusion,
+    /// plan §14.3, fa-651f).
+    SharedModelFamily {
+        rule: String,
+        approver: VId,
+        family: String,
+    },
     ApproverProfile {
         rule: String,
         approver: VId,
@@ -184,6 +192,7 @@ impl Denial {
             | Self::SharedSigningKey { .. }
             | Self::CasePreparer { .. }
             | Self::SharedSessionLineage { .. }
+            | Self::SharedModelFamily { .. }
             | Self::ApproverProfile { .. }
             | Self::ApproverOp { .. }
             | Self::HumanApproversRequired { .. }
@@ -213,6 +222,7 @@ impl Denial {
             Self::SharedSigningKey { .. } => "shared_signing_key",
             Self::CasePreparer { .. } => "case_preparer",
             Self::SharedSessionLineage { .. } => "session_lineage",
+            Self::SharedModelFamily { .. } => "model_family",
             Self::ApproverProfile { .. } => "approver_profile",
             Self::ApproverOp { .. } => "approver_op",
             Self::HumanApproversRequired { .. } => "human_approvers",
@@ -288,6 +298,12 @@ impl Denial {
                 "approver {:032x} acts under authority issued by principal {:032x}, a preparer or another approver of this work, so the two share a session lineage",
                 approver.0, issuer.0
             ),
+            Self::SharedModelFamily {
+                approver, family, ..
+            } => format!(
+                "approver {:032x} shares model family `{family}` with the preparer or another approver of this work",
+                approver.0
+            ),
             Self::ApproverProfile {
                 approver, profile, ..
             } => format!(
@@ -362,6 +378,7 @@ impl Denial {
             | Self::SharedSigningKey { rule, .. }
             | Self::CasePreparer { rule, .. }
             | Self::SharedSessionLineage { rule, .. }
+            | Self::SharedModelFamily { rule, .. }
             | Self::ApproverProfile { rule, .. }
             | Self::ApproverOp { rule, .. }
             | Self::HumanApproversRequired { rule, .. }
@@ -417,6 +434,9 @@ impl Denial {
             Self::SharedSessionLineage { .. } => {
                 "collect the approval from a principal whose capability none of the work's preparers or approvers issued, directly or through earlier issuances (one issued by the book's steward, not by a party to the work); nothing was written".into()
             }
+            Self::SharedModelFamily { family, .. } => format!(
+                "collect the approval from an independent Human principal or a principal outside model family `{family}`; nothing was written"
+            ),
             Self::ApproverProfile { allowed, .. } => format!(
                 "collect the approval from a principal acting under one of: {}",
                 allowed.join(", ")
@@ -432,6 +452,9 @@ impl Denial {
             }
             Self::UnsupportedExclusion { exclusion, .. } if exclusion == "session_lineage" => {
                 "the posting kernel decides this exclusion from each approval's journaled capability issuance chain; a chain it cannot read to its end (deeper than the registered bound) is refused: collect the approval under a capability issued closer to the book's steward; nothing was written".into()
+            }
+            Self::UnsupportedExclusion { exclusion, .. } if exclusion == "model_family" => {
+                "the posting kernel decides `model_family` only when the preparer's and every approver's declared model-family metadata are witnessed; nothing was written".into()
             }
             Self::UnsupportedExclusion { .. } => {
                 "this class lands with the case slice that can decide the exclusion; nothing was written".into()

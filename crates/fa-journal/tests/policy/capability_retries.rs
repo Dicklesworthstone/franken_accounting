@@ -63,6 +63,7 @@ fn execute(h: &mut Harness, request: &Request) -> Result<Result<Recorded, Refusa
                     effective_date: request.day,
                     idempotency_key: request.key.clone(),
                     description: request.description.clone(),
+                    approvals: Vec::new(),
                 },
             ))
             .map(|result| {

@@ -868,6 +868,7 @@ fn issue_quota(h: &mut Harness, capability: Capability, limit: i128) -> Capabili
         idempotency_key: format!("schedule-quota-{limit}-{:032x}", capability.holder().0)
             .into_bytes(),
         description: h.statement("issue scheduled execution quota", 120),
+        approvals: Vec::new(),
     };
     h.runtime
         .block_on(fa_journal::policy::issue_capability(

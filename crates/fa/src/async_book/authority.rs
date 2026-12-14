@@ -1,11 +1,118 @@
 use asupersync::fs::Vfs;
-use fa_journal::KernelError;
+use fa_journal::{KernelError, Refusal};
 use fa_time::DateDay;
 use fgdb_types::VId;
 use fgdb_types::context::PurposeContexts;
 
 use super::AsyncBook;
 use crate::book::{BookError, Outcome};
+
+/// Canonical format prefix for [`CapabilityIssuancePlan`].
+pub const CAPABILITY_ISSUANCE_PLAN_FORMAT: &[u8] = b"fa:capability-issuance-plan:v1";
+
+/// Maximum encoded size of a [`CapabilityIssuancePlan`].
+const MAX_CAPABILITY_ISSUANCE_PLAN_BYTES: usize = fa_policy::capability::MAX_TOKEN_BYTES * 2;
+
+/// A prepared holder-bound capability issuance bound to its exact sealed
+/// `proposal_digest` so independent Human approvers can approve it (plan
+/// §14.2–§14.3, `sod_policy.toml#capability-issue-restate`) before publication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapabilityIssuancePlan {
+    pub book_id: fa_model::Id128,
+    pub issuer_commitment: [u8; 32],
+    pub issued: fa_policy::Capability,
+    pub effective_date: DateDay,
+    pub idempotency_key: Vec<u8>,
+    pub description: fa_model::Erasable<String>,
+    pub proposal_digest: [u8; 32],
+}
+
+impl CapabilityIssuancePlan {
+    /// Canonical binary encoding of this prepared issuance (no secret material).
+    pub fn encode(&self) -> Result<Vec<u8>, KernelError> {
+        if self.idempotency_key.is_empty()
+            || self.idempotency_key.len() > fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES
+        {
+            return Err(KernelError::Corrupt(
+                "capability issuance plan has an invalid idempotency key".into(),
+            ));
+        }
+        let issued_bytes = self
+            .issued
+            .canonical_bytes()
+            .map_err(|e| KernelError::Corrupt(format!("capability issuance plan: {e}")))?;
+        let mut w = fa_model::Writer::new();
+        w.fixed(CAPABILITY_ISSUANCE_PLAN_FORMAT)
+            .fixed(&self.book_id.0)
+            .fixed(&self.issuer_commitment)
+            .bytes(&issued_bytes)
+            .i32(self.effective_date.0)
+            .bytes(&self.idempotency_key);
+        self.description.encode(&mut w);
+        w.fixed(&self.proposal_digest);
+        let encoded = w.finish()?;
+        if encoded.len() > MAX_CAPABILITY_ISSUANCE_PLAN_BYTES {
+            return Err(KernelError::Corrupt(
+                "capability issuance plan exceeds its registered byte bound".into(),
+            ));
+        }
+        Ok(encoded)
+    }
+
+    /// Decode a canonical [`CapabilityIssuancePlan`].
+    pub fn decode(bytes: &[u8]) -> Result<Self, KernelError> {
+        let decode_err = |e: fa_model::DecodeError| {
+            KernelError::Corrupt(format!("capability issuance plan: {e}"))
+        };
+        if bytes.len() > MAX_CAPABILITY_ISSUANCE_PLAN_BYTES {
+            return Err(KernelError::Corrupt(
+                "capability issuance plan exceeds its registered byte bound".into(),
+            ));
+        }
+        let mut r = fa_model::Reader::new(bytes);
+        let header: [u8; CAPABILITY_ISSUANCE_PLAN_FORMAT.len()] =
+            r.fixed("header").map_err(decode_err)?;
+        if &header != CAPABILITY_ISSUANCE_PLAN_FORMAT {
+            return Err(KernelError::Corrupt(
+                "capability issuance plan format header mismatch".into(),
+            ));
+        }
+        let book_id: [u8; 16] = r.fixed("book_id").map_err(decode_err)?;
+        let issuer_commitment: [u8; 32] = r.fixed("issuer_commitment").map_err(decode_err)?;
+        let issued_bytes = r
+            .bytes(fa_policy::capability::MAX_TOKEN_BYTES, "issued")
+            .map_err(decode_err)?;
+        let issued = fa_policy::Capability::decode(issued_bytes)
+            .map_err(|e| KernelError::Corrupt(format!("capability issuance plan body: {e}")))?;
+        let effective_date = DateDay(r.i32("effective_date").map_err(decode_err)?);
+        let idempotency_key = r
+            .bytes(
+                fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES,
+                "idempotency_key",
+            )
+            .map_err(decode_err)?
+            .to_vec();
+        if idempotency_key.is_empty() {
+            return Err(KernelError::Corrupt(
+                "capability issuance plan has an empty idempotency key".into(),
+            ));
+        }
+        let description =
+            fa_model::Erasable::decode(&mut r, fa_model::limits::MAX_DESCRIPTION_BYTES)
+                .map_err(decode_err)?;
+        let proposal_digest: [u8; 32] = r.fixed("proposal_digest").map_err(decode_err)?;
+        r.finish().map_err(decode_err)?;
+        Ok(Self {
+            book_id: fa_model::Id128(book_id),
+            issuer_commitment,
+            issued,
+            effective_date,
+            idempotency_key,
+            description,
+            proposal_digest,
+        })
+    }
+}
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     pub async fn approve(
@@ -742,6 +849,120 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
+    /// Prepare a holder-bound capability issuance without writing, returning the
+    /// exact sealed `proposal_digest` that independent Human approvers bind
+    /// before [`Self::issue_capability_approved`] commits it (plan §14.2–§14.3).
+    pub fn prepare_capability_issuance(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        issued: fa_journal::Capability,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+        description: &str,
+    ) -> Outcome<CapabilityIssuancePlan> {
+        if let Err(d) = fa_policy::admit_class(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::IssueCapability,
+                book: self.context.book_id,
+                legs: &[],
+            },
+            fa_model::EntryClass::POLICY_CONTROL,
+        ) {
+            return Ok(Err(fa_journal::policy::refusal(&d)));
+        }
+        if let Err(d) = fa_policy::admit_direct_write(&capability) {
+            return Ok(Err(fa_journal::policy::refusal(&d)));
+        }
+        if let Err(r) = fa_journal::policy::current_at(&self.db, &self.context, &capability)? {
+            return Ok(Err(r));
+        }
+        let issuer_commitment = capability
+            .commitment()
+            .map_err(|e| KernelError::Corrupt(format!("capability: {e}")))?;
+        let sealed_description = self.seal_text(cx, description)?;
+        let req = fa_journal::IssuanceRequest {
+            capability,
+            issued: issued.clone(),
+            effective_date,
+            idempotency_key: idempotency_key.to_vec(),
+            description: sealed_description.clone(),
+            approvals: Vec::new(),
+        };
+        let proposal_digest = match req.proposal_digest(&self.context)? {
+            Ok(digest) => digest,
+            Err(r) => return Ok(Err(r)),
+        };
+        Ok(Ok(CapabilityIssuancePlan {
+            book_id: self.context.book_id,
+            issuer_commitment,
+            issued,
+            effective_date,
+            idempotency_key: idempotency_key.to_vec(),
+            description: sealed_description,
+            proposal_digest,
+        }))
+    }
+
+    /// Issue a holder-bound capability from a prepared [`CapabilityIssuancePlan`]
+    /// with independent Human `approvals` binding `plan.proposal_digest`
+    /// (required by `sod_policy.toml#capability-issue-restate` when the issued
+    /// capability holds `Op::Restate`).
+    pub async fn issue_capability_approved(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        plan: &CapabilityIssuancePlan,
+        approvals: Vec<fa_model::ApprovalRef>,
+    ) -> Outcome<fa_journal::Issued> {
+        if plan.book_id != self.context.book_id {
+            return Ok(Err(Refusal::new(
+                fa_journal::refusal::code::COORDINATE,
+                fa_journal::exit::USAGE,
+                "capability issuance plan belongs to another book",
+                "plan §14.2 (book-bound capability issuance)",
+                "prepare the capability issuance plan against this book",
+            )));
+        }
+        let issuer_commitment = capability
+            .commitment()
+            .map_err(|e| KernelError::Corrupt(format!("capability: {e}")))?;
+        if issuer_commitment != plan.issuer_commitment {
+            return Ok(Err(Refusal::new(
+                fa_journal::refusal::code::CAPABILITY,
+                fa_journal::exit::SAFETY,
+                "the presenting issuer capability does not match the prepared issuance plan",
+                "plan §14.2 (capability issuance binds its preparing issuer)",
+                "present the exact issuer capability that prepared the plan, or prepare a new plan",
+            )));
+        }
+        let req = fa_journal::IssuanceRequest {
+            capability,
+            issued: plan.issued.clone(),
+            effective_date: plan.effective_date,
+            idempotency_key: plan.idempotency_key.clone(),
+            description: plan.description.clone(),
+            approvals,
+        };
+        match req.proposal_digest(&self.context)? {
+            Ok(actual) if actual == plan.proposal_digest => {}
+            Ok(_) => {
+                return Ok(Err(Refusal::new(
+                    fa_journal::refusal::code::STRUCTURE,
+                    fa_journal::exit::USAGE,
+                    "capability issuance plan proposal_digest disagrees with its sealed payload",
+                    "plan §14.2–§14.3 (integrity of prepared issuance plans)",
+                    "prepare a fresh capability issuance plan",
+                )));
+            }
+            Err(r) => return Ok(Err(r)),
+        }
+        Ok(fa_journal::issue_capability(&mut self.db, cx, &self.context, req).await?)
+    }
+
     /// Issue a holder-bound capability under `capability` (plan §14.2,
     /// fa-v62): one `PolicyControl` entry carrying `CapabilityEvent { Issue }`
     /// and the issued capability's canonical body.
@@ -765,6 +986,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 effective_date,
                 idempotency_key: idempotency_key.to_vec(),
                 description,
+                approvals: Vec::new(),
             },
         )
         .await?)

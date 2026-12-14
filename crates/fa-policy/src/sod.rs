@@ -48,6 +48,11 @@ pub struct Witnessed<'a> {
     /// earlier issuances (the journaled issuance chain). Decides only when
     /// it holds one lineage per approval.
     pub lineages: Option<&'a [BTreeSet<VId>]>,
+    /// `model_family` (plan §14.3, fa-651f): `(preparer_family, approver_families)`.
+    /// Each entry is `Some(non-empty family)` for a model-backed principal or
+    /// `None` for a Human principal. Decides only when `approver_families`
+    /// has one entry per approval in transcript order.
+    pub model_families: Option<(&'a Option<String>, &'a [Option<String>])>,
 }
 
 /// The preparer: the principal the entry names and the profile of the
@@ -150,12 +155,17 @@ pub fn evaluate_in(
     let lineages = witnessed
         .lineages
         .filter(|lineages| lineages.len() == approvers.len());
+    let model_families = witnessed
+        .model_families
+        .filter(|(_, families)| families.len() == approvers.len());
     let in_case = req.exclusions.iter().any(|e| e == "case_preparer");
     let in_lineage = req.exclusions.iter().any(|e| e == "session_lineage");
+    let in_model_family = req.exclusions.iter().any(|e| e == "model_family");
     for exclusion in &req.exclusions {
         let decided = DECIDED_EXCLUSIONS.contains(&exclusion.as_str())
             || (exclusion == "case_preparer" && case_preparers.is_some())
-            || (exclusion == "session_lineage" && lineages.is_some());
+            || (exclusion == "session_lineage" && lineages.is_some())
+            || (exclusion == "model_family" && model_families.is_some());
         if !decided {
             return Err(Denial::UnsupportedExclusion {
                 rule: rule.to_string(),
@@ -231,6 +241,17 @@ pub fn evaluate_in(
                 issuer,
             });
         }
+        if in_model_family
+            && let Some((prep_family, approver_families)) = model_families
+            && let Some(family) =
+                shared_model_family(index, prep_family.as_deref(), approver_families)
+        {
+            return Err(Denial::SharedModelFamily {
+                rule: rule.to_string(),
+                approver: a.principal,
+                family: family.to_string(),
+            });
+        }
     }
     let required = matrix_approvals.max(req.approvers);
     if counted.len() < usize::from(required) {
@@ -274,6 +295,33 @@ fn lineage_party(
                 || case_preparers.is_some_and(|c| c.contains(p))
                 || approvers.iter().any(|a| a.principal == *p))
     })
+}
+
+/// The `model_family` fault of approval `index`: returns the shared non-empty
+/// model family if approval `index` shares it with the preparer or any other
+/// approval in the same transcript (Humans carry `None` and never collide).
+fn shared_model_family<'a>(
+    index: usize,
+    preparer_family: Option<&str>,
+    approver_families: &'a [Option<String>],
+) -> Option<&'a str> {
+    let own = approver_families
+        .get(index)
+        .and_then(|f| f.as_deref())
+        .filter(|s| !s.is_empty())?;
+    if preparer_family.is_some_and(|pf| !pf.is_empty() && pf == own) {
+        return Some(own);
+    }
+    for (other_idx, other) in approver_families.iter().enumerate() {
+        if other_idx != index
+            && other
+                .as_deref()
+                .is_some_and(|of| !of.is_empty() && of == own)
+        {
+            return Some(own);
+        }
+    }
+    None
 }
 
 /// `session_lineage` alone over every approval (plan §14.3), under rule
@@ -1748,6 +1796,7 @@ mod tests {
         let in_case = Witnessed {
             case_preparers: Some(&preparers),
             lineages: None,
+            model_families: None,
         };
         let d = evaluate_in("x", &case, 0, PREP, &[human(2), human(3)], in_case).unwrap_err();
         assert_eq!((d.code(), d.kind()), ("FA-REF-008", "case_preparer"));
@@ -1782,6 +1831,7 @@ mod tests {
             Witnessed {
                 case_preparers: None,
                 lineages: Some(&issued_by_other),
+                model_families: None,
             },
         )
         .unwrap_err();
@@ -1804,6 +1854,7 @@ mod tests {
                 Witnessed {
                     case_preparers: None,
                     lineages: Some(&siblings),
+                    model_families: None,
                 },
             ),
             Ok(())

@@ -60,9 +60,37 @@ pub fn verdict_in(
     case_preparers: Option<&[u128]>,
     lineages: Option<&[Vec<u128>]>,
 ) -> Option<(&'static str, &'static str)> {
+    verdict_in_full(
+        req,
+        matrix_approvals,
+        preparer,
+        preparer_profile,
+        approvals,
+        case_preparers,
+        lineages,
+        None,
+    )
+}
+
+/// Full oracle verdict including `model_family` (plan §14.3, fa-651f).
+#[allow(clippy::too_many_arguments)]
+pub fn verdict_in_full(
+    req: &SodRequirement,
+    matrix_approvals: u8,
+    preparer: u128,
+    preparer_profile: &str,
+    approvals: &[Approval],
+    case_preparers: Option<&[u128]>,
+    lineages: Option<&[Vec<u128>]>,
+    model_families: Option<(&Option<String>, &[Option<String>])>,
+) -> Option<(&'static str, &'static str)> {
     // 1. The rule must be decidable as written.
     let lineages_known = match lineages {
         Some(l) => l.len() == approvals.len(),
+        None => false,
+    };
+    let models_known = match model_families {
+        Some((_, f)) => f.len() == approvals.len(),
         None => false,
     };
     let decidable = |e: &String| {
@@ -70,9 +98,11 @@ pub fn verdict_in(
             || e == "duplicate"
             || (e == "case_preparer" && case_preparers.is_some())
             || (e == "session_lineage" && lineages_known)
+            || (e == "model_family" && models_known)
     };
     let case_bound = req.exclusions.iter().any(|e| e == "case_preparer");
     let lineage_bound = req.exclusions.iter().any(|e| e == "session_lineage");
+    let model_bound = req.exclusions.iter().any(|e| e == "model_family");
     if !req.exclusions.iter().all(decidable) {
         return Some((SOD, "unsupported_exclusion"));
     }
@@ -132,6 +162,22 @@ pub fn verdict_in(
                 issued_by_a_party = issued_by_a_party || party;
             }
         }
+        // Under model_family: does approval i share a non-empty model family
+        // with the preparer or any other approver in the transcript?
+        let mut shared_model = false;
+        if model_bound
+            && let Some((prep_fam, app_fams)) = model_families
+            && let Some(own) = app_fams[i].as_deref().filter(|s| !s.is_empty())
+        {
+            if prep_fam.as_deref().is_some_and(|p| p == own) {
+                shared_model = true;
+            }
+            for (j, other) in app_fams.iter().enumerate() {
+                if j != i && other.as_deref().is_some_and(|o| o == own) {
+                    shared_model = true;
+                }
+            }
+        }
         let fault = if a.principal == preparer {
             Some("self_approval")
         } else if !req.approver_profiles.contains(&a.profile) {
@@ -144,6 +190,8 @@ pub fn verdict_in(
             Some("case_preparer")
         } else if issued_by_a_party {
             Some("session_lineage")
+        } else if shared_model {
+            Some("model_family")
         } else {
             None
         };

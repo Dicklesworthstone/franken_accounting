@@ -353,6 +353,37 @@ impl Book {
         )))
     }
 
+    /// Prepare a holder-bound capability issuance without writing, returning
+    /// the exact sealed `proposal_digest` for independent Human approvals
+    /// ([`AsyncBook::prepare_capability_issuance`]).
+    pub fn prepare_capability_issuance(
+        &mut self,
+        capability: fa_journal::Capability,
+        issued: fa_journal::Capability,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+        description: &str,
+    ) -> Outcome<crate::CapabilityIssuancePlan> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => core.prepare_capability_issuance(
+            &purposes, capability, issued, effective_date, idempotency_key, description,
+        ))
+    }
+
+    /// Issue a holder-bound capability from a prepared [`crate::CapabilityIssuancePlan`]
+    /// with independent Human `approvals` ([`AsyncBook::issue_capability_approved`]).
+    pub fn issue_capability_approved(
+        &mut self,
+        capability: fa_journal::Capability,
+        plan: &crate::CapabilityIssuancePlan,
+        approvals: Vec<fa_model::ApprovalRef>,
+    ) -> Outcome<fa_journal::Issued> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.issue_capability_approved(
+            &purposes, capability, plan, approvals,
+        )))
+    }
+
     /// Issue a holder-bound capability under `capability` (plan §14.2,
     /// fa-v62). The capability must hold `issue_capability`, and the issued
     /// one may not widen it.

@@ -19,6 +19,7 @@ fn issued(h: &mut Harness, holder: VId, profile: Profile, ops: &[Op], salt: u8) 
         effective_date: h.day(),
         idempotency_key: vec![b'i', salt],
         description: h.statement("issued draft authority", salt),
+        approvals: Vec::new(),
     };
     let ctx = h.ctx();
     h.runtime

@@ -200,6 +200,7 @@ impl Harness {
             effective_date: day(),
             idempotency_key: key.to_vec(),
             description: seal(&self.book, "issue quota"),
+            approvals: Vec::new(),
         };
         self.runtime
             .block_on(issue_capability(&mut self.db, &cx, &self.book, request))

@@ -169,7 +169,7 @@ pub use asset_cost::{
     AssetScheduleRecorded, AssetScheduleRequest, AssetScheduleSpec, PeriodAssetCharges,
     PreparedAssetCharge, StoredAssetSchedule, asset_schedule_proposal,
 };
-pub use async_book::AsyncBook;
+pub use async_book::{AsyncBook, CAPABILITY_ISSUANCE_PLAN_FORMAT, CapabilityIssuancePlan};
 pub use balance_allocation::{
     BalanceAllocationRequest, MAX_BALANCE_ALLOCATION_CONTRIBUTIONS, PreparedBalanceAllocation,
 };

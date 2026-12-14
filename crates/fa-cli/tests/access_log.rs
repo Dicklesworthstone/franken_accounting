@@ -125,9 +125,70 @@ impl Fixture {
     }
 
     /// A Human token for `holder` holding `ops`; returns the token file and
-    /// its commitment.
+    /// its commitment. Capabilities granting `restate` go through the real
+    /// dual-control plan -> approve x2 -> commit flow (`sod_policy.toml#capability-issue-restate`).
     fn issue(&self, holder: &str, ops: &[&str]) -> (String, String) {
         let token = format!("{holder}.token");
+        if ops.contains(&"restate") {
+            let plan = format!("{holder}.issue.plan");
+            let mut plan_args = vec![
+                "capability",
+                "issue",
+                "--holder",
+                holder,
+                "--profile",
+                "human",
+                "--dry-run",
+                "--plan-out",
+                &plan,
+                "--grant",
+                "issue_capability",
+            ];
+            for op in ops {
+                plan_args.extend(["--op", *op, "--grant", *op]);
+            }
+            let planned = self.ok(&plan_args);
+            let digest = text(data(&planned), "proposal_digest").to_string();
+            let a1 = self.ok(&[
+                "approve",
+                "--proposal",
+                &digest,
+                "--as",
+                "approver-1",
+                "--grant",
+                "approve",
+            ]);
+            let a2 = self.ok(&[
+                "approve",
+                "--proposal",
+                &digest,
+                "--as",
+                "approver-2",
+                "--grant",
+                "approve",
+            ]);
+            let v1 = text(data(&a1), "approval_vid").to_string();
+            let v2 = text(data(&a2), "approval_vid").to_string();
+            let mut commit_args = vec![
+                "capability",
+                "issue",
+                "--plan",
+                &plan,
+                "--approval",
+                &v1,
+                "--approval",
+                &v2,
+                "--out",
+                &token,
+                "--grant",
+                "issue_capability",
+            ];
+            for op in ops {
+                commit_args.extend(["--grant", *op]);
+            }
+            let issued = self.ok(&commit_args);
+            return (token, text(data(&issued), "commitment").to_string());
+        }
         let mut args = vec![
             "capability",
             "issue",

@@ -385,6 +385,7 @@ fn authorize_approvals_target<V: asupersync::fs::Vfs + Clone>(
     let witnesses = fa_policy::Witnessed {
         case_preparers,
         lineages: lineages.as_deref(),
+        model_families: None,
     };
     if let Err(denial) = steward.segregate_in(
         key,
@@ -3141,7 +3142,12 @@ fn recorded_capability_event<V: asupersync::fs::Vfs + Clone>(
         || stored.proposal.branch_id != Id128::TRUNK
         || stored.proposal.class != EntryClass::POLICY_CONTROL
         || stored.proposal.control != proposal.control
-        || !stored.approvals.is_empty()
+        || stored.approvals != requested.approvals
+        || (*kind == CAPABILITY_EVENT_REVOKE && !stored.approvals.is_empty())
+        || !stored
+            .approvals
+            .iter()
+            .all(|a| a.approved_digest == stored.proposal_digest)
         || stored.plan_certificate.is_some()
     {
         return Ok(Err(conflict()));
@@ -3351,6 +3357,27 @@ pub async fn revoke_capability<V: asupersync::fs::Vfs + Clone>(
         txn.abort();
         return Ok(Err(r));
     }
+    let epoch = epoch_witness(&txn, db)?;
+    let sod_key = fa_policy::sod::control_key("PolicyControl", None, "RevokeCapability");
+    let preparer = Party::for_capability(req.capability.holder(), &req.capability);
+    if let Err(r) = authorize_approvals_target(
+        &txn,
+        db,
+        book,
+        &[],
+        &entry.proposal_digest,
+        None,
+        None,
+        epoch,
+        &sod_key,
+        0,
+        preparer,
+        None,
+        ApprovalTarget::Class(Some(EntryClass::POLICY_CONTROL)),
+    )? {
+        txn.abort();
+        return Ok(Err(r));
+    }
     let mut batch = WriteBatch::new(relation::IN_BOOK);
     batch.create_vertex(vid, vec![label::ENTRY], entry_mirrors(&entry)?);
     crate::outcome::stage_capability_control(&mut batch, &entry, vid)?;
@@ -3434,7 +3461,10 @@ fn issued_here(
     if row.labels.as_slice() != [label::ENTRY]
         || row.props != entry_mirrors(&entry)?
         || entry.proposal.principal_ref != capability.issuer()
-        || !entry.approvals.is_empty()
+        || !entry
+            .approvals
+            .iter()
+            .all(|a| a.approved_digest == entry.proposal_digest)
         || entry.plan_certificate.is_some()
     {
         return Err(KernelError::Corrupt(
@@ -3456,6 +3486,85 @@ pub struct IssuanceRequest {
     pub effective_date: DateDay,
     pub idempotency_key: Vec<u8>,
     pub description: Erasable<String>,
+    /// Independent approvals binding this issuance's [`Self::proposal_digest`];
+    /// required by `sod_policy.toml` (`IssueCapabilityRestate`, dual control +
+    /// `session_lineage`) whenever the issued capability holds `Op::Restate`.
+    pub approvals: Vec<ApprovalRef>,
+}
+
+impl IssuanceRequest {
+    /// The canonical `proposal_digest` approvers bind before [`issue_capability`]
+    /// commits this request (plan §14.2–§14.3).
+    pub fn proposal_digest(&self, book: &BookContext) -> Outcome<[u8; 32]> {
+        match issuance_proposal_parts(book, self)? {
+            Ok((proposal, _)) => Ok(Ok(proposal.proposal_digest()?)),
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
+}
+
+fn issuance_proposal_parts(
+    book: &BookContext,
+    req: &IssuanceRequest,
+) -> Outcome<(EntryPayload, [u8; 32])> {
+    let usage = |message: &str| {
+        Ok(Err(Refusal::new(
+            code::STRUCTURE,
+            exit::USAGE,
+            message.to_string(),
+            "plan §14.2, Appendix A ControlPayload::CapabilityEvent",
+            "issue a holder-bound capability that names the issuing principal as its issuer",
+        )))
+    };
+    if req.issued.issuer() != req.capability.holder() {
+        return usage("the issued capability must name the issuing principal as its issuer");
+    }
+    if req.issued.possession().is_none() {
+        return usage("an issued capability is holder-bound: it carries a possession digest");
+    }
+    if let Some(r) = grant_refusal(&req.capability, &req.issued) {
+        return Ok(Err(r));
+    }
+    let body = req.issued.canonical_bytes().map_err(capability_error)?;
+    let commitment = req.issued.commitment().map_err(capability_error)?;
+    let issuer_commitment = req.capability.commitment().map_err(capability_error)?;
+    let proposal = EntryPayload {
+        schema_minor: fa_model::entry::EXTENSIONS_MINOR,
+        book_id: book.book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::POLICY_CONTROL,
+        effective_date: req.effective_date,
+        document_date: None,
+        description: req.description.clone(),
+        effective_period: None,
+        legs: Vec::new(),
+        control: Some(ControlPayload::CapabilityEvent {
+            commitment,
+            kind: CAPABILITY_EVENT_ISSUE,
+            caveats_digest: fa_model::domain_digest(b"fa:capability-body:v1", &[&body]),
+        }),
+        unit_totals: Vec::new(),
+        base_totals: None,
+        idempotency_key: req.idempotency_key.clone(),
+        origin: EntryOrigin::Control {
+            control_kind: fa_model::ControlKind::CAPABILITY_ISSUANCE,
+            spec_body_digest: issuer_commitment,
+        },
+        principal_ref: req.capability.holder(),
+        session_ref: None,
+        evidence: Vec::new(),
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        extensions: vec![(fa_model::entry::CAPABILITY_BODY_EXTENSION, body)],
+        tags: Vec::new(),
+    };
+    if proposal.validate().is_err() {
+        return usage(
+            "the issuance is not a valid PolicyControl entry (a non-empty idempotency key is required)",
+        );
+    }
+    Ok(Ok((proposal, commitment)))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3634,65 +3743,12 @@ pub async fn issue_capability<V: asupersync::fs::Vfs + Clone>(
     if let Err(r) = current_at(db, book, &req.capability)? {
         return Ok(Err(r));
     }
-    let usage = |message: &str| {
-        Ok(Err(Refusal::new(
-            code::STRUCTURE,
-            exit::USAGE,
-            message.to_string(),
-            "plan §14.2, Appendix A ControlPayload::CapabilityEvent",
-            "issue a holder-bound capability that names the issuing principal as its issuer",
-        )))
+    let (proposal, commitment) = match issuance_proposal_parts(book, &req)? {
+        Ok(parts) => parts,
+        Err(refusal) => return Ok(Err(refusal)),
     };
-    if req.issued.issuer() != req.capability.holder() {
-        return usage("the issued capability must name the issuing principal as its issuer");
-    }
-    if req.issued.possession().is_none() {
-        return usage("an issued capability is holder-bound: it carries a possession digest");
-    }
-    if let Some(r) = grant_refusal(&req.capability, &req.issued) {
-        return Ok(Err(r));
-    }
-    let body = req.issued.canonical_bytes().map_err(capability_error)?;
-    let commitment = req.issued.commitment().map_err(capability_error)?;
-    let issuer_commitment = req.capability.commitment().map_err(capability_error)?;
-    let proposal = EntryPayload {
-        schema_minor: fa_model::entry::EXTENSIONS_MINOR,
-        book_id: book.book_id,
-        branch_id: Id128::TRUNK,
-        class: EntryClass::POLICY_CONTROL,
-        effective_date: req.effective_date,
-        document_date: None,
-        description: req.description,
-        effective_period: None,
-        legs: Vec::new(),
-        control: Some(ControlPayload::CapabilityEvent {
-            commitment,
-            kind: CAPABILITY_EVENT_ISSUE,
-            caveats_digest: fa_model::domain_digest(b"fa:capability-body:v1", &[&body]),
-        }),
-        unit_totals: Vec::new(),
-        base_totals: None,
-        idempotency_key: req.idempotency_key,
-        origin: EntryOrigin::Control {
-            control_kind: fa_model::ControlKind::CAPABILITY_ISSUANCE,
-            spec_body_digest: issuer_commitment,
-        },
-        principal_ref: req.capability.holder(),
-        session_ref: None,
-        evidence: Vec::new(),
-        supersession: Vec::new(),
-        pending: None,
-        external_ids: Vec::new(),
-        extensions: vec![(fa_model::entry::CAPABILITY_BODY_EXTENSION, body)],
-        tags: Vec::new(),
-    };
-    if proposal.validate().is_err() {
-        return usage(
-            "the issuance is not a valid PolicyControl entry (a non-empty idempotency key is required)",
-        );
-    }
     let vid = issuance_vid(book.book_id, &commitment);
-    let entry = proposal.seal(Vec::new(), None)?;
+    let entry = proposal.seal(req.approvals.clone(), None)?;
     let ancestry =
         match admitted_issuance_ancestry(book.book_id, &req.capability, db.frontier()?, |vid| {
             Ok(db.vertex(vid)?)
@@ -3742,6 +3798,32 @@ pub async fn issue_capability<V: asupersync::fs::Vfs + Clone>(
         db,
         book,
         crate::outcome::entry_outcome_vid(&entry.proposal),
+    )? {
+        txn.abort();
+        return Ok(Err(r));
+    }
+    let epoch = epoch_witness(&txn, db)?;
+    let transition = if req.issued.holds(Op::Restate) {
+        "IssueCapabilityRestate"
+    } else {
+        "IssueCapability"
+    };
+    let sod_key = fa_policy::sod::control_key("PolicyControl", None, transition);
+    let preparer = Party::for_capability(req.capability.holder(), &req.capability);
+    if let Err(r) = authorize_approvals_target(
+        &txn,
+        db,
+        book,
+        &req.approvals,
+        &entry.proposal_digest,
+        None,
+        None,
+        epoch,
+        &sod_key,
+        0,
+        preparer,
+        None,
+        ApprovalTarget::Class(Some(EntryClass::POLICY_CONTROL)),
     )? {
         txn.abort();
         return Ok(Err(r));

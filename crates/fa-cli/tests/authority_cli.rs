@@ -1085,15 +1085,33 @@ fn case_equity_request_paths_respect_launch_and_daemon_files_roots() {
     )
     .unwrap()
     .holder_bound(possession_digest(&secret));
-    book.issue_capability(
-        issuer,
-        capability.clone(),
-        DateDay::parse("2026-03-15").unwrap(),
-        b"issue-equity-path-operator",
-        "Read equity comparisons and disclose their independently selected requests",
-    )
-    .unwrap()
-    .unwrap();
+    let plan = book
+        .prepare_capability_issuance(
+            issuer.clone(),
+            capability.clone(),
+            DateDay::parse("2026-03-15").unwrap(),
+            b"issue-equity-path-operator",
+            "Read equity comparisons and disclose their independently selected requests",
+        )
+        .unwrap()
+        .unwrap();
+    let approver_a =
+        Capability::embedded(principal_vid("equity-path-approver-1"), &["approve"]).unwrap();
+    let approver_b =
+        Capability::embedded(principal_vid("equity-path-approver-2"), &["approve"]).unwrap();
+    let a = book
+        .approve(approver_a, plan.proposal_digest)
+        .unwrap()
+        .unwrap()
+        .approval();
+    let b = book
+        .approve(approver_b, plan.proposal_digest)
+        .unwrap()
+        .unwrap()
+        .approval();
+    book.issue_capability_approved(issuer, &plan, vec![a, b])
+        .unwrap()
+        .unwrap();
     let token = CapabilityToken::new("equity-path-operator", capability, secret).unwrap();
     let no_files = LaunchAuthority::from_operator_token(book_dir.clone(), None, &token).unwrap();
     let authority = no_files.clone().with_files(Some(allowed.clone())).unwrap();

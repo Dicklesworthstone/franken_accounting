@@ -23,13 +23,26 @@ pub const PROFILES: &[&str] = &["Human", "Agent", "System"];
 
 /// The exclusion vocabulary. `preparer` and `duplicate` are universal: every
 /// rule (and the default) must carry both.
-pub const EXCLUSIONS: &[&str] = &["preparer", "duplicate", "case_preparer", "session_lineage"];
+pub const EXCLUSIONS: &[&str] = &[
+    "preparer",
+    "duplicate",
+    "case_preparer",
+    "session_lineage",
+    "model_family",
+];
 
 /// Transitions a control rule may key on, per control class.
 /// Every PeriodControl transition has a row (`transition_period` refuses
 /// one that does not), so the vocabulary is the state machine's.
 const PERIOD_TRANSITIONS: &[&str] = &["Open", "SoftClose", "Close", "Lock", "Reopen"];
-const POLICY_TRANSITIONS: &[&str] = &["Activate", "ActivateRule", "ActivateStatement"];
+const POLICY_TRANSITIONS: &[&str] = &[
+    "Activate",
+    "ActivateRule",
+    "ActivateStatement",
+    "IssueCapability",
+    "IssueCapabilityRestate",
+    "RevokeCapability",
+];
 /// Chart and fiscal-calendar declarations are authorized book controls.
 const SCHEMA_TRANSITIONS: &[&str] = &["ChartInstall", "CreatePeriods", "ChangeLotPolicy"];
 /// A TimeEvidence tick (plan §7.1a).
@@ -595,6 +608,15 @@ mod tests {
                 1,
             ),
             (key("PolicyControl", None, None, Some("Activate")), 2),
+            (key("PolicyControl", None, None, Some("IssueCapability")), 0),
+            (
+                key("PolicyControl", None, None, Some("IssueCapabilityRestate")),
+                2,
+            ),
+            (
+                key("PolicyControl", None, None, Some("RevokeCapability")),
+                0,
+            ),
             (key("TimeControl", None, None, Some("Tick")), 0),
             (key("SweepControl", None, None, Some("Expire")), 0),
             (key("ScheduleControl", None, None, Some("Cancel")), 0),

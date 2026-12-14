@@ -184,6 +184,7 @@ fn engine_and_oracle_agree_on_case_bound_rules_with_known_preparers() {
                     let witnessed = Witnessed {
                         case_preparers: Some(&preparers),
                         lineages: None,
+                        model_families: None,
                     };
                     let got = evaluate_in(name, req, 0, preparer, t, witnessed)
                         .err()
@@ -307,6 +308,7 @@ fn engine_and_oracle_agree_on_session_lineage() {
                 let witnessed = Witnessed {
                     case_preparers: preparers.as_ref(),
                     lineages: Some(lineages),
+                    model_families: None,
                 };
                 let got = evaluate_in(name, req, 0, preparer, t, witnessed)
                     .err()
@@ -327,6 +329,7 @@ fn engine_and_oracle_agree_on_session_lineage() {
                     let short = Witnessed {
                         case_preparers: preparers.as_ref(),
                         lineages: Some(shorter),
+                        model_families: None,
                     };
                     let got = evaluate_in(name, req, 0, preparer, t, short)
                         .err()
@@ -389,4 +392,181 @@ fn a_loosened_rule_is_caught_by_the_differential() {
     let mutated = oracle::verdict(&loosened, 0, 1, "Human", &lit);
     assert_eq!(engine, Some(("FA-REF-012", "too_few_approvals")));
     assert_ne!(engine, mutated, "a one-approver loosening must disagree");
+}
+
+/// Exhaustive differential over `case_preparer`, `session_lineage`, and
+/// `model_family` exclusions combined (fa-651f): proves engine and oracle
+/// agree on refusal code, kind, precedence, fail-closed missing/mismatched
+/// witnesses, human non-collision, preparer-approver collision, and
+/// approver-approver collision.
+#[test]
+fn new_exclusions_agree_with_engine() {
+    let req = SodRequirement {
+        approvers: 2,
+        approver_op: "approve".into(),
+        approver_profiles: vec!["Human".into(), "Agent".into()],
+        agent_prepared_human_approvers: 1,
+        exclusions: vec![
+            "case_preparer".into(),
+            "duplicate".into(),
+            "model_family".into(),
+            "preparer".into(),
+            "session_lineage".into(),
+        ],
+        cite: "fa-651f".into(),
+    };
+    let families: [Option<String>; 3] = [None, Some("claude".into()), Some("gpt".into())];
+    let lineages_pool: [Vec<u128>; 3] = [vec![], vec![1], vec![2]];
+    let case_set = BTreeSet::from([VId(4)]);
+    let case_slice: &[u128] = &[4];
+    let mut admitted = 0usize;
+    let mut model_refusals = 0usize;
+    let mut lineage_refusals = 0usize;
+    let mut case_refusals = 0usize;
+
+    for prep_profile in [Profile::Human, Profile::Agent] {
+        let preparer = Party {
+            principal: VId(1),
+            profile: prep_profile,
+        };
+        for prep_fam in &families {
+            for p_a in [2u128, 4] {
+                for prof_a in [Profile::Human, Profile::Agent] {
+                    for fam_a in &families {
+                        for lin_a in &lineages_pool {
+                            for p_b in [3u128, 4] {
+                                for prof_b in [Profile::Human, Profile::Agent] {
+                                    for fam_b in &families {
+                                        for lin_b in &lineages_pool {
+                                            let approvers = [
+                                                Approver {
+                                                    principal: VId(p_a),
+                                                    profile: prof_a,
+                                                    op: Op::Approve,
+                                                },
+                                                Approver {
+                                                    principal: VId(p_b),
+                                                    profile: prof_b,
+                                                    op: Op::Approve,
+                                                },
+                                            ];
+                                            let app_lins = [
+                                                lin_a.iter().copied().map(VId).collect(),
+                                                lin_b.iter().copied().map(VId).collect(),
+                                            ];
+                                            let app_fams = [fam_a.clone(), fam_b.clone()];
+                                            let witnessed = Witnessed {
+                                                case_preparers: Some(&case_set),
+                                                lineages: Some(&app_lins),
+                                                model_families: Some((prep_fam, &app_fams)),
+                                            };
+                                            let got = evaluate_in(
+                                                "fa-651f-combined",
+                                                &req,
+                                                0,
+                                                preparer,
+                                                &approvers,
+                                                witnessed,
+                                            )
+                                            .err()
+                                            .map(|d| (d.code(), d.kind()));
+                                            let lit: Vec<oracle::Approval> = approvers
+                                                .iter()
+                                                .map(|a| oracle::Approval {
+                                                    principal: a.principal.0,
+                                                    profile: a.profile.name().to_string(),
+                                                    op: a.op.name().to_string(),
+                                                })
+                                                .collect();
+                                            let lit_lins = [lin_a.clone(), lin_b.clone()];
+                                            let expected = oracle::verdict_in_full(
+                                                &req,
+                                                0,
+                                                1,
+                                                prep_profile.name(),
+                                                &lit,
+                                                Some(case_slice),
+                                                Some(&lit_lins),
+                                                Some((prep_fam, &app_fams)),
+                                            );
+                                            assert_eq!(got, expected);
+                                            match got {
+                                                None => admitted += 1,
+                                                Some((_, "model_family")) => model_refusals += 1,
+                                                Some((_, "session_lineage")) => {
+                                                    lineage_refusals += 1
+                                                }
+                                                Some((_, "case_preparer")) => case_refusals += 1,
+                                                Some(_) => {}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(admitted > 0, "expected valid admitted transcripts");
+    assert!(model_refusals > 0, "expected model_family refusals");
+    assert!(lineage_refusals > 0, "expected session_lineage refusals");
+    assert!(case_refusals > 0, "expected case_preparer refusals");
+
+    // Fail-closed when model_families witness is missing or wrong length.
+    let approvers = [
+        Approver {
+            principal: VId(2),
+            profile: Profile::Human,
+            op: Op::Approve,
+        },
+        Approver {
+            principal: VId(3),
+            profile: Profile::Human,
+            op: Op::Approve,
+        },
+    ];
+    let empty_lins = [BTreeSet::new(), BTreeSet::new()];
+    let missing = evaluate_in(
+        "fa-651f-missing",
+        &req,
+        0,
+        Party {
+            principal: VId(1),
+            profile: Profile::Human,
+        },
+        &approvers,
+        Witnessed {
+            case_preparers: Some(&case_set),
+            lineages: Some(&empty_lins),
+            model_families: None,
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        (missing.code(), missing.kind()),
+        ("FA-REF-008", "unsupported_exclusion")
+    );
+    let short_fams = [None];
+    let wrong_len = evaluate_in(
+        "fa-651f-short",
+        &req,
+        0,
+        Party {
+            principal: VId(1),
+            profile: Profile::Human,
+        },
+        &approvers,
+        Witnessed {
+            case_preparers: Some(&case_set),
+            lineages: Some(&empty_lins),
+            model_families: Some((&None, &short_fams)),
+        },
+    )
+    .unwrap_err();
+    assert_eq!(
+        (wrong_len.code(), wrong_len.kind()),
+        ("FA-REF-008", "unsupported_exclusion")
+    );
 }

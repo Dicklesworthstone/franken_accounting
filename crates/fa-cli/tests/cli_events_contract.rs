@@ -3889,6 +3889,116 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         "post",
     ]);
     let ev_commitment = field(&issued, "commitment").unwrap_or_default().to_string();
+    // Dual-control capability issuance for Op::Restate (fa-651f):
+    // single-principal direct issuance refuses with exit 7 (FA-REF-012) and writes no file;
+    // --dry-run --plan-out prepares `capability_issuance_plan`, two independent Humans
+    // approve its `proposal_digest`, and --plan --approval x2 commits `capability_issued`.
+    let denied_restate_token = dir.join("ev-restate-denied.token").display().to_string();
+    let denied_restate_args = [
+        "capability",
+        "issue",
+        "--holder",
+        "ev-restate",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--op",
+        "restate",
+        "--out",
+        &denied_restate_token,
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--grant",
+        "restate",
+        "--json",
+    ];
+    let (restate_denied_code, restate_denied_out, restate_denied_err) =
+        fa(Some(&book2), &denied_restate_args);
+    assert_eq!(
+        restate_denied_code, 7,
+        "{restate_denied_out}\n{restate_denied_err}"
+    );
+    assert!(
+        restate_denied_out.contains("FA-REF-012"),
+        "{restate_denied_out}"
+    );
+    assert_eq!(
+        check_robot_output(
+            &denied_restate_args,
+            restate_denied_code,
+            &restate_denied_out
+        ),
+        vec!["error".to_string()]
+    );
+    assert!(
+        !std::path::Path::new(&denied_restate_token).exists(),
+        "refused restate issuance must write no token file"
+    );
+    let ev_restate_plan = dir.join("ev-restate.plan").display().to_string();
+    let ev_restate_token = dir.join("ev-restate.token").display().to_string();
+    let (_, planned_restate) = run2(&[
+        "capability",
+        "issue",
+        "--holder",
+        "ev-restate",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--op",
+        "restate",
+        "--dry-run",
+        "--plan-out",
+        &ev_restate_plan,
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--grant",
+        "restate",
+    ]);
+    let restate_digest = field(&planned_restate, "proposal_digest")
+        .unwrap_or_default()
+        .to_string();
+    let (_, restate_a1) = run2(&[
+        "approve",
+        "--proposal",
+        &restate_digest,
+        "--as",
+        "ev-restate-approver-1",
+        "--grant",
+        "approve",
+    ]);
+    let (_, restate_a2) = run2(&[
+        "approve",
+        "--proposal",
+        &restate_digest,
+        "--as",
+        "ev-restate-approver-2",
+        "--grant",
+        "approve",
+    ]);
+    run2(&[
+        "capability",
+        "issue",
+        "--plan",
+        &ev_restate_plan,
+        "--approval",
+        field(&restate_a1, "approval_vid").unwrap_or_default(),
+        "--approval",
+        field(&restate_a2, "approval_vid").unwrap_or_default(),
+        "--out",
+        &ev_restate_token,
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--grant",
+        "restate",
+    ]);
     run2(&["capability", "list"]);
     run2(&["capability", "show", "--commitment", &ev_commitment]);
     // The earlier cash-flow policies deliberately describe an empty book.
@@ -6016,6 +6126,11 @@ fn policy_refusal_fixes_name_only_registered_verbs_and_flags() {
             approver: VId(1),
             issuer: VId(2),
         },
+        Denial::SharedModelFamily {
+            rule: rule(),
+            approver: VId(1),
+            family: "claude-opus".into(),
+        },
         Denial::ApproverProfile {
             rule: rule(),
             approver: VId(1),
@@ -6078,6 +6193,7 @@ fn policy_refusal_fixes_name_only_registered_verbs_and_flags() {
             | Denial::SharedSigningKey { .. }
             | Denial::CasePreparer { .. }
             | Denial::SharedSessionLineage { .. }
+            | Denial::SharedModelFamily { .. }
             | Denial::ApproverProfile { .. }
             | Denial::ApproverOp { .. }
             | Denial::HumanApproversRequired { .. }
