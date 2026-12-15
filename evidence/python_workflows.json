@@ -1,0 +1,477 @@
+{
+  "runs": 3,
+  "breaks": [
+    {
+      "id": "ignore-name",
+      "old": "manifest = [[f[\"path\"], f[\"sha256\"]] for f in files]",
+      "new": "Path(\"{MARKER}\").open(\"a\").write(\"x\")\n    manifest = [f[\"sha256\"] for f in files]",
+      "file": "scripts/forensic_intake.py",
+      "claim": "Drop source names from the intake commitment",
+      "tripwire": true,
+      "tripwire_at_top_level": false,
+      "void": false,
+      "tests": {
+        "test_intake_pins_renamed_exhibits_and_rejects_directory_drift": {
+          "reading": "NOTICED",
+          "failed": 3,
+          "runs": 3,
+          "reached": true
+        }
+      },
+      "suite": null,
+      "left_behind": null,
+      "withdrawn": [],
+      "also_run_in_affected_modules": [
+        "PublicCase::test_intake_pins_renamed_exhibits_and_rejects_directory_drift"
+      ]
+    },
+    {
+      "id": "drop-final-row",
+      "old": "report.update(kind=\"exhibit_csv\", public_case=case, observations=len(records))",
+      "new": "Path(\"{MARKER}\").open(\"a\").write(\"x\")\n            report.update(kind=\"exhibit_csv\", public_case=case, observations=len(records)-1)",
+      "file": "scripts/forensic_intake.py",
+      "claim": "Undercount every exhibit by one observation",
+      "tripwire": true,
+      "tripwire_at_top_level": false,
+      "void": false,
+      "tests": {
+        "test_intake_pins_renamed_exhibits_and_rejects_directory_drift": {
+          "reading": "NOTICED",
+          "failed": 3,
+          "runs": 3,
+          "reached": true
+        }
+      },
+      "suite": null,
+      "left_behind": null,
+      "withdrawn": [],
+      "also_run_in_affected_modules": [
+        "IntakeTests::test_retained_exhibit_csv_to_cited_change_without_book_or_pdf",
+        "PublicCase::test_intake_pins_renamed_exhibits_and_rejects_directory_drift"
+      ]
+    },
+    {
+      "id": "ignore-selection",
+      "old": "if args.csv_sha256 is not None and selected.digest != args.csv_sha256:",
+      "new": "Path(\"{MARKER}\").open(\"a\").write(\"x\")\n    if args.csv_sha256 is not None and selected.digest not in EXHIBITS:",
+      "file": "scripts/forensic_case_run.py",
+      "claim": "Accept another known file in place of the original selection",
+      "tripwire": true,
+      "tripwire_at_top_level": false,
+      "void": false,
+      "tests": {
+        "test_scan_refuses_substitution_even_when_both_exhibits_are_known": {
+          "reading": "NOTICED",
+          "failed": 3,
+          "runs": 3,
+          "reached": true
+        }
+      },
+      "suite": null,
+      "left_behind": null,
+      "withdrawn": [],
+      "also_run_in_affected_modules": [
+        "CaseRunTests::test_compact_rejects_bad_controls_before_projecting_any_data",
+        "CaseRunTests::test_csv_scan_refuses_changed_selection_or_unpinned_rows",
+        "PublicCase::test_scan_refuses_substitution_even_when_both_exhibits_are_known"
+      ]
+    },
+    {
+      "id": "unknown-as-known",
+      "old": "if selected.digest not in EXHIBITS:",
+      "new": "Path(\"{MARKER}\").open(\"a\").write(\"x\")\n    if selected.digest not in EXHIBITS:\n        EXHIBITS[selected.digest] = next(iter(EXHIBITS.values()))\n    if selected.digest not in EXHIBITS:",
+      "file": "scripts/forensic_case_run.py",
+      "claim": "Default an unknown digest to the first schedule",
+      "tripwire": true,
+      "tripwire_at_top_level": false,
+      "void": false,
+      "tests": {
+        "test_scan_refuses_substitution_even_when_both_exhibits_are_known": {
+          "reading": "NOTICED",
+          "failed": 3,
+          "runs": 3,
+          "reached": true
+        }
+      },
+      "suite": null,
+      "left_behind": null,
+      "withdrawn": [],
+      "also_run_in_affected_modules": [
+        "CaseRunTests::test_csv_scan_refuses_changed_selection_or_unpinned_rows",
+        "PublicCase::test_scan_refuses_substitution_even_when_both_exhibits_are_known"
+      ]
+    },
+    {
+      "id": "lose-action",
+      "old": "scope = [action] if action in (\"scan\", \"run\", \"verify\", \"metrics\") else []",
+      "new": "Path(\"{MARKER}\").open(\"a\").write(\"x\")\n        scope = []",
+      "file": "scripts/forensic_case_run.py",
+      "claim": "Return generic help instead of the failed action",
+      "tripwire": true,
+      "tripwire_at_top_level": false,
+      "void": false,
+      "tests": {
+        "test_recover_a_misspelled_selector_without_echoing_the_path": {
+          "reading": "NOTICED",
+          "failed": 3,
+          "runs": 3,
+          "reached": true
+        }
+      },
+      "suite": null,
+      "left_behind": null,
+      "withdrawn": [],
+      "also_run_in_affected_modules": [
+        "CaseRunTests::test_misplaced_flags_preserve_the_action_and_skip_values",
+        "CaseRunTests::test_pdf_failures_separate_usage_from_local_path_repair",
+        "CaseRunTests::test_typo_routes_to_help_without_running_or_echoing_other_arguments",
+        "CaseRunTests::test_wrong_action_never_substitutes_an_unrelated_local_flag",
+        "PublicCase::test_recover_a_misspelled_selector_without_echoing_the_path"
+      ]
+    },
+    {
+      "id": "echo-typo",
+      "old": "event[\"suggestion\"] = error.suggestion",
+      "new": "Path(\"{MARKER}\").open(\"a\").write(\"x\")\n                event[\"suggestion\"] = \"--exhibit-cvs\"",
+      "file": "scripts/forensic_case_run.py",
+      "claim": "Repeat the bad flag in the suggested retry",
+      "tripwire": true,
+      "tripwire_at_top_level": false,
+      "void": false,
+      "tests": {
+        "test_recover_a_misspelled_selector_without_echoing_the_path": {
+          "reading": "NOTICED",
+          "failed": 3,
+          "runs": 3,
+          "reached": true
+        }
+      },
+      "suite": null,
+      "left_behind": null,
+      "withdrawn": [],
+      "also_run_in_affected_modules": [
+        "CaseRunTests::test_compact_rejects_bad_controls_before_projecting_any_data",
+        "CaseRunTests::test_typo_routes_to_help_without_running_or_echoing_other_arguments",
+        "CaseRunTests::test_wrong_action_never_substitutes_an_unrelated_local_flag",
+        "PublicCase::test_recover_a_misspelled_selector_without_echoing_the_path"
+      ]
+    },
+    {
+      "id": "reset-prior",
+      "old": "previous = changes[index - 1][\"difference_cents\"] if index else 0",
+      "new": "Path(\"{MARKER}\").open(\"a\").write(\"x\")\n            previous = changes[index - 1][\"difference_cents\"] if index > offset else 0",
+      "file": "scripts/forensic_case_run.py",
+      "claim": "Reset the previous difference at every page boundary",
+      "tripwire": true,
+      "tripwire_at_top_level": false,
+      "void": false,
+      "tests": {
+        "test_follow_all_changes_and_both_sides_of_the_magnify_transfer": {
+          "reading": "NOTICED",
+          "failed": 3,
+          "runs": 3,
+          "reached": true
+        }
+      },
+      "suite": null,
+      "left_behind": null,
+      "withdrawn": [],
+      "also_run_in_affected_modules": [
+        "CaseRunTests::test_compact_pages_cross_account_boundaries_and_respect_narrow_selections",
+        "PublicCase::test_follow_all_changes_and_both_sides_of_the_magnify_transfer"
+      ]
+    },
+    {
+      "id": "lose-sign",
+      "old": "difference_cents=before + movement - row[\"printed_balance_cents\"])",
+      "new": "difference_cents=abs(before + movement - row[\"printed_balance_cents\"]))\n            Path(\"{MARKER}\").open(\"a\").write(\"x\")",
+      "file": "scripts/forensic_case_run.py",
+      "claim": "Lose the direction of the source discrepancy",
+      "tripwire": true,
+      "tripwire_at_top_level": false,
+      "void": false,
+      "tests": {
+        "test_follow_all_changes_and_both_sides_of_the_magnify_transfer": {
+          "reading": "NOTICED",
+          "failed": 3,
+          "runs": 3,
+          "reached": true
+        }
+      },
+      "suite": null,
+      "left_behind": null,
+      "withdrawn": [],
+      "also_run_in_affected_modules": [
+        "PublicCase::test_follow_all_changes_and_both_sides_of_the_magnify_transfer"
+      ]
+    },
+    {
+      "id": "reverse-amount",
+      "old": "normalized.append({",
+      "new": "Path(\"{MARKER}\").open(\"a\").write(\"x\")\n            entry[\"cents\"] = -entry[\"cents\"]\n            normalized.append({",
+      "file": "tools/public-data/oklahoma_gl.py",
+      "claim": "Reverse every debit and credit while retaining balanced entries",
+      "tripwire": true,
+      "tripwire_at_top_level": false,
+      "void": false,
+      "tests": {
+        "test_prepare_oklahoma_and_trace_every_leg_to_the_source_record": {
+          "reading": "NOTICED",
+          "failed": 3,
+          "runs": 3,
+          "reached": true
+        }
+      },
+      "suite": null,
+      "left_behind": null,
+      "withdrawn": [],
+      "also_run_in_affected_modules": [
+        "OklahomaPublicDataTests::test_independent_decimal_fold_matches_every_normalized_leg",
+        "PublicCase::test_prepare_oklahoma_and_trace_every_leg_to_the_source_record"
+      ]
+    },
+    {
+      "id": "shift-citation",
+      "old": "record = entry[\"position\"][\"source_record\"]",
+      "new": "Path(\"{MARKER}\").open(\"a\").write(\"x\")\n            record = entry[\"position\"][\"source_record\"] + 1",
+      "file": "tools/public-data/oklahoma_gl.py",
+      "claim": "Cite the following record instead of the source record",
+      "tripwire": true,
+      "tripwire_at_top_level": false,
+      "void": false,
+      "tests": {
+        "test_prepare_oklahoma_and_trace_every_leg_to_the_source_record": {
+          "reading": "NOTICED",
+          "failed": 3,
+          "runs": 3,
+          "reached": true
+        }
+      },
+      "suite": null,
+      "left_behind": null,
+      "withdrawn": [],
+      "also_run_in_affected_modules": [
+        "OklahomaPublicDataTests::test_all_source_fields_zeros_and_original_row_identities_survive",
+        "PublicCase::test_prepare_oklahoma_and_trace_every_leg_to_the_source_record"
+      ]
+    },
+    {
+      "id": "misbind-sequence",
+      "old": "\"recorded_seq\": int(leg[\"recorded_seq\"])}",
+      "new": "\"recorded_seq\": (Path(\"{MARKER}\").open(\"a\").write(\"x\") and int(leg[\"recorded_seq\"]) + 1)}",
+      "file": "scripts/forensic_case_run.py",
+      "claim": "Misbind the source row to the next recorded sequence",
+      "tripwire": true,
+      "tripwire_at_top_level": false,
+      "void": false,
+      "tests": {
+        "test_recipient_checks_the_original_transfer_and_rejects_crossed_trust_and_tampering": {
+          "reading": "NOTICED",
+          "failed": 3,
+          "runs": 3,
+          "reached": true
+        }
+      },
+      "suite": null,
+      "left_behind": null,
+      "withdrawn": []
+    },
+    {
+      "id": "misbind-entry",
+      "old": "\"entry\": \"E:\" + leg[\"entry_id\"]",
+      "new": "\"entry\": (Path(\"{MARKER}\").open(\"a\").write(\"x\") and \"E:\" + row[\"row_id\"])",
+      "file": "scripts/forensic_case_run.py",
+      "claim": "Substitute a citation for a journal entry ID",
+      "tripwire": true,
+      "tripwire_at_top_level": false,
+      "void": false,
+      "tests": {
+        "test_recipient_checks_the_original_transfer_and_rejects_crossed_trust_and_tampering": {
+          "reading": "NOTICED",
+          "failed": 3,
+          "runs": 3,
+          "reached": true
+        }
+      },
+      "suite": null,
+      "left_behind": null,
+      "withdrawn": []
+    }
+  ],
+  "baseline": {
+    "test_intake_pins_renamed_exhibits_and_rejects_directory_drift": {
+      "status": "ok",
+      "failed": 0,
+      "runs": 3
+    },
+    "test_scan_refuses_substitution_even_when_both_exhibits_are_known": {
+      "status": "ok",
+      "failed": 0,
+      "runs": 3
+    },
+    "test_recover_a_misspelled_selector_without_echoing_the_path": {
+      "status": "ok",
+      "failed": 0,
+      "runs": 3
+    },
+    "test_follow_all_changes_and_both_sides_of_the_magnify_transfer": {
+      "status": "ok",
+      "failed": 0,
+      "runs": 3
+    },
+    "test_prepare_oklahoma_and_trace_every_leg_to_the_source_record": {
+      "status": "ok",
+      "failed": 0,
+      "runs": 3
+    },
+    "test_recipient_checks_the_original_transfer_and_rejects_crossed_trust_and_tampering": {
+      "status": "ok",
+      "failed": 0,
+      "runs": 3
+    }
+  },
+  "final": {
+    "named_not_passing": {}
+  },
+  "restored": true,
+  "left_behind_listed": null,
+  "reading": {
+    "test_intake_pins_renamed_exhibits_and_rejects_directory_drift": {
+      "tags": [],
+      "noticed": [
+        "ignore-name",
+        "drop-final-row"
+      ],
+      "noticed_sometimes": [],
+      "failed_without_running_it": [],
+      "invalid": [],
+      "ran_and_missed": [],
+      "reach_unknown": [],
+      "never_ran": [],
+      "alone_on": [],
+      "a_real_test_also_failed_on": [],
+      "only_other_tests_failed_on": [],
+      "covered_by": {}
+    },
+    "test_scan_refuses_substitution_even_when_both_exhibits_are_known": {
+      "tags": [],
+      "noticed": [
+        "ignore-selection",
+        "unknown-as-known"
+      ],
+      "noticed_sometimes": [],
+      "failed_without_running_it": [],
+      "invalid": [],
+      "ran_and_missed": [],
+      "reach_unknown": [],
+      "never_ran": [],
+      "alone_on": [],
+      "a_real_test_also_failed_on": [],
+      "only_other_tests_failed_on": [],
+      "covered_by": {}
+    },
+    "test_recover_a_misspelled_selector_without_echoing_the_path": {
+      "tags": [],
+      "noticed": [
+        "lose-action",
+        "echo-typo"
+      ],
+      "noticed_sometimes": [],
+      "failed_without_running_it": [],
+      "invalid": [],
+      "ran_and_missed": [],
+      "reach_unknown": [],
+      "never_ran": [],
+      "alone_on": [],
+      "a_real_test_also_failed_on": [],
+      "only_other_tests_failed_on": [],
+      "covered_by": {}
+    },
+    "test_follow_all_changes_and_both_sides_of_the_magnify_transfer": {
+      "tags": [],
+      "noticed": [
+        "reset-prior",
+        "lose-sign"
+      ],
+      "noticed_sometimes": [],
+      "failed_without_running_it": [],
+      "invalid": [],
+      "ran_and_missed": [],
+      "reach_unknown": [],
+      "never_ran": [],
+      "alone_on": [],
+      "a_real_test_also_failed_on": [],
+      "only_other_tests_failed_on": [],
+      "covered_by": {}
+    },
+    "test_prepare_oklahoma_and_trace_every_leg_to_the_source_record": {
+      "tags": [],
+      "noticed": [
+        "reverse-amount",
+        "shift-citation"
+      ],
+      "noticed_sometimes": [],
+      "failed_without_running_it": [],
+      "invalid": [],
+      "ran_and_missed": [],
+      "reach_unknown": [],
+      "never_ran": [],
+      "alone_on": [],
+      "a_real_test_also_failed_on": [],
+      "only_other_tests_failed_on": [],
+      "covered_by": {}
+    },
+    "test_recipient_checks_the_original_transfer_and_rejects_crossed_trust_and_tampering": {
+      "tags": [],
+      "noticed": [
+        "misbind-sequence",
+        "misbind-entry"
+      ],
+      "noticed_sometimes": [],
+      "failed_without_running_it": [],
+      "invalid": [],
+      "ran_and_missed": [],
+      "reach_unknown": [],
+      "never_ran": [],
+      "alone_on": [],
+      "a_real_test_also_failed_on": [],
+      "only_other_tests_failed_on": [],
+      "covered_by": {}
+    }
+  },
+  "method": "fix-flaky-tests/scripts/sabotage_check.py. Isolated copies, named unittest commands, three runs before and under each break. Diagnostic messages and local paths omitted.",
+  "commit": "2d1c4887d351342b121a8fda8e0e63a3a0cc5690",
+  "date": "2026-12-15",
+  "source_sha256": {
+    "scripts/tests/test_forensic_public_case.py": "c2cf67f80587fccc81a58e8b72f53d6c944cd2d68774580a857cebac408858b1",
+    "scripts/forensic_case_run.py": "b7d5cd62c5905a823599e570cf1c4e29bbea26bc1bd2900cf0f5262f9a5bab3d",
+    "scripts/forensic_intake.py": "43c0bee59bd07e6a21f4a0a34ee71071af78205558547e21f6a7bbcf2a9c6f89",
+    "tools/public-data/oklahoma_gl.py": "cc613cb09d06acb4bbbc62cd55be07214705ccca8605fc150557ae920f0c879d"
+  },
+  "supplemental_run": "Separate run of the 79 tests in the five affected modules before adding the signed case. 78 passed and one skipped on clean inputs.",
+  "python_gate_replays": {
+    "command": "python3 -B scripts/python_tests.py --junit {junit}",
+    "scope": "Archived sources at the recorded commit, two clean runs, one full selection per fault, one restored run. No Git history or Rust workspace execution in this archive.",
+    "selected": 842,
+    "offline": {
+      "clean_and_restored": {"passed": 803, "skipped": 39, "failed": 0},
+      "reached_faults": 10,
+      "failed_tests_identical_to_also_run_in_affected_modules": true,
+      "no_other_test_failed_for": ["ignore-name", "lose-sign"]
+    },
+    "with_originals_and_signed_case": {
+      "clean_and_restored": {"passed": 829, "skipped": 13, "failed": 0},
+      "verifier_sha256": "b5b551ed470b6f44579da35753d13f59bc5ff747908a21753778a270461e92f1",
+      "reached_faults": 2,
+      "failures": {
+        "misbind-sequence": [
+          "CaseRunTests::test_zero_principal_row_stays_unposted_and_preserves_premises",
+          "PublicCase::test_recipient_checks_the_original_transfer_and_rejects_crossed_trust_and_tampering"
+        ],
+        "misbind-entry": [
+          "PublicCase::test_recipient_checks_the_original_transfer_and_rejects_crossed_trust_and_tampering"
+        ]
+      }
+    }
+  }
+}
