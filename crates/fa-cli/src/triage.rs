@@ -673,6 +673,8 @@ struct Survey {
     /// severe first; every severity is listed, zero included.
     open_findings: Vec<(&'static str, usize)>,
     steps: Vec<NextStep>,
+    /// Length of the prefix whose registered route the caller holds.
+    eligible: usize,
 }
 
 /// Severity names, most severe first (fa_lantern::Severity).
@@ -711,6 +713,7 @@ fn write_step(command: impl Into<String>, why: impl Into<String>) -> NextStep {
 /// Read the book once: periods, accounts, pending cells, derived-state
 /// health, the daemon, and the next steps that state calls for.
 fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
+    let bound = ctx.authority().is_some();
     let capability = ctx.capability(args, &["read"])?;
     let held = ctx.books.is_held();
     let (dir, _) = ctx.books.locate(args)?;
@@ -938,16 +941,19 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
         ));
     }
     if let Some(manifest_oid) = first_unmatched_bank_import {
-        steps.push(step(
-            format!(
-                "fa bank match --import {} --grant privileged --json",
-                crate::cli::hex(&manifest_oid.0)
-            ),
-            format!(
-                "{unmatched_bank_lines} bank statement line(s) have no active confirmation; inspect proposals for manifest {}",
-                crate::cli::hex(&manifest_oid.0)
-            ),
-        ));
+        let manifest = crate::cli::hex(&manifest_oid.0);
+        if bound && !capability.holds(fa_policy::Op::Privileged) {
+            steps.push(step(
+                format!("fa bank history --import {manifest} --json"),
+                format!("{unmatched_bank_lines} bank statement line(s) lack active confirmation. Inspect match history. Replaying the full source needs privileged disclosure."),
+            ));
+        } else {
+            let grant = if bound { "" } else { " --grant privileged" };
+            steps.push(step(
+                format!("fa bank match --import {manifest}{grant} --json"),
+                format!("{unmatched_bank_lines} bank statement line(s) have no active confirmation; inspect proposals for manifest {manifest}"),
+            ));
+        }
     }
     if pending_cells > 0 {
         steps.push(NextStep {
@@ -971,6 +977,7 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
             "the trial balance of the latest open period",
         ));
     }
+    let (steps, eligible) = rank_for(bound, &capability, steps);
     Ok(Survey {
         book_id: book.context().book_id.to_hex(),
         daemon,
@@ -990,7 +997,8 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
         unmatched_bank_lines,
         finding_runs,
         open_findings,
-        steps: rank_for(ctx, &capability, steps),
+        steps,
+        eligible,
     })
 }
 
@@ -1002,12 +1010,13 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
 /// never writes the trunk (plan §14.2), so no step that writes the book is
 /// suggested to it.
 fn rank_for(
-    ctx: &Ctx<'_>,
+    bound: bool,
     capability: &fa_policy::Capability,
     steps: Vec<NextStep>,
-) -> Vec<NextStep> {
-    if ctx.authority().is_none() {
-        return steps;
+) -> (Vec<NextStep>, usize) {
+    if !bound {
+        let count = steps.len();
+        return (steps, count);
     }
     let agent = capability.profile() == fa_policy::Profile::Agent;
     // An Agent never writes the book: a write a draft can take becomes that
@@ -1027,7 +1036,7 @@ fn rank_for(
         (true, None) => None,
     });
     let Ok(reg) = verbs::registry() else {
-        return steps.collect();
+        return (steps.collect(), 0);
     };
     let mut runnable = Vec::new();
     let mut needing = Vec::new();
@@ -1046,14 +1055,18 @@ fn rank_for(
             needing.push(st);
             continue;
         };
-        let missing: Vec<&str> = crate::cli::bound_command_rule(verb, &parsed)
-            .map(|(ops, _)| {
-                ops.iter()
-                    .filter(|op| !capability.holds(**op))
-                    .map(|op| op.name())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let Some((ops, _)) = crate::cli::bound_command_rule(verb, &parsed) else {
+            needing.push(NextStep {
+                why: format!("{} (unavailable on the bound route)", st.why),
+                ..st
+            });
+            continue;
+        };
+        let missing: Vec<&str> = ops
+            .iter()
+            .filter(|op| !capability.holds(**op))
+            .map(|op| op.name())
+            .collect();
         if missing.is_empty() {
             runnable.push(st);
         } else {
@@ -1067,8 +1080,9 @@ fn rank_for(
             });
         }
     }
+    let count = runnable.len();
     runnable.extend(needing);
-    runnable
+    (runnable, count)
 }
 
 fn no_arguments(args: &Args, example: &str) -> Result<(), Fail> {
@@ -1144,6 +1158,7 @@ pub(crate) fn triage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "book_triage",
         vec![
             ("health", s(health)),
+            ("eligible_actions", Json::Int(sv.eligible as i128)),
             ("daemon", s(&sv.daemon)),
             ("periods", Json::Int(sv.periods as i128)),
             (
@@ -1210,15 +1225,23 @@ pub(crate) fn next_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     no_arguments(args, "fa next --book <dir> --json")?;
     let sv = survey(ctx, args)?;
     let mut steps = sv.steps.into_iter();
-    let first = steps.next();
+    let first = if sv.eligible > 0 { steps.next() } else { None };
     let actions: Vec<(String, String)> = steps.map(|st| (st.command, st.why)).collect();
     let text = first.as_ref().map_or_else(
-        || "nothing to do".to_string(),
+        || if actions.is_empty() {
+            "nothing to do".to_string()
+        } else {
+            "no step is available under this authority; review the outstanding actions in fa triage --json".into()
+        },
         |st| format!("{}   ({})", st.command, st.why),
     );
     ctx.out.event_with_actions(
         "next_step",
         vec![
+            (
+                "eligible_actions",
+                Json::Int(sv.eligible.saturating_sub(1) as i128),
+            ),
             (
                 "command",
                 first.as_ref().map_or(Json::Null, |st| s(&st.command)),

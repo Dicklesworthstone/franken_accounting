@@ -2370,6 +2370,42 @@ mod tests {
     }
 
     #[test]
+    fn command_discovery_matches_every_registered_mcp_route() {
+        let (mcp, reg) = embedded();
+        let help = mcp.tool_by_wire("fa_orient_help").unwrap();
+        let inv = help
+            .invocation(&mcp, reg, &json!({"verb":"explain","subcommand":"entry"}))
+            .unwrap();
+        assert_eq!(inv.argv, ["help", "explain", "entry", "--json"]);
+        assert!(
+            help.invocation(&mcp, reg, &json!({"subcommand":"entry"}))
+                .is_err()
+        );
+        let caps = mcp.tool_by_wire("fa_orient_capabilities").unwrap();
+        let inv = caps
+            .invocation(&mcp, reg, &json!({"summary":true}))
+            .unwrap();
+        assert!(inv.argv.iter().any(|a| a == "--summary"));
+        assert_eq!(reg.tool_routes.len(), mcp.tools.len());
+        for tool in &mcp.tools {
+            let wire = tool.wire_name();
+            let route = reg
+                .tool_routes
+                .iter()
+                .find(|r| r.wire == wire)
+                .expect("CLI route");
+            assert_eq!(route.cluster, tool.cluster);
+            assert_eq!(
+                route.on_demand,
+                mcp.cluster(&tool.cluster).unwrap().on_demand
+            );
+            assert_eq!(route.verb, tool.verb);
+            assert_eq!(route.subcommands, tool.subcommands);
+            assert_eq!(route.selector, tool.selector);
+        }
+    }
+
+    #[test]
     fn the_embedded_mcp_section_is_valid_and_maps_every_verb() {
         let (mcp, reg) = embedded();
         assert_eq!(mcp.server, "fa-mcp");

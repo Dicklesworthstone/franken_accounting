@@ -1029,7 +1029,10 @@ fn output_format_from_raw_argv(argv: &[String]) -> OutputFormat {
         if arg == "--" {
             break;
         }
-        if arg == "--json" || arg == "--format=json" {
+        if matches!(
+            arg,
+            "--json" | "--robot" | "--format=json" | "--robot-triage"
+        ) {
             return OutputFormat::Json;
         }
         if arg == "--format=toon" {
@@ -1054,7 +1057,7 @@ fn resolve_output_format(args: &Args) -> Result<OutputFormat, Fail> {
             "--format json|toon|text (or --json)",
         ));
     }
-    let json_switch = args.switch("--json");
+    let json_switch = args.switch("--json") || args.switch("--robot-triage");
     match (json_switch, formats.first().copied()) {
         (false, None) | (false, Some("text" | "human")) => Ok(OutputFormat::Human),
         (true, None) | (false, Some("json")) | (true, Some("json")) => Ok(OutputFormat::Json),
@@ -1073,9 +1076,21 @@ fn resolve_output_format(args: &Args) -> Result<OutputFormat, Fail> {
 /// The command line with each registered flag alias (`--robot`,
 /// `--for-period`, …) spelled as its flag, before anything parses it.
 fn apply_flag_aliases(argv: &[String], reg: &Registry) -> Vec<String> {
+    rewrite_flags(argv, reg, false).0
+}
+
+/// Follow the parser's value boundaries. A literal description such as
+/// `--robot` is data, even when a different option needs correction.
+type Corrections = Vec<(String, String)>;
+
+fn rewrite_flags(argv: &[String], reg: &Registry, suggest: bool) -> (Vec<String>, Corrections) {
+    let values = reg.value_flags();
+    let mut known = values.clone();
+    known.extend(reg.switches());
     let mut out = Vec::with_capacity(argv.len());
+    let mut warnings = Vec::new();
     let mut rest = argv.iter();
-    for a in rest.by_ref() {
+    while let Some(a) = rest.next() {
         if a == "--" {
             out.push(a.clone());
             break;
@@ -1084,15 +1099,25 @@ fn apply_flag_aliases(argv: &[String], reg: &Registry) -> Vec<String> {
             Some((n, v)) if a.starts_with("--") => (n, Some(v)),
             _ => (a.as_str(), None),
         };
-        match reg.flag_alias(name) {
-            Some(flag) => {
-                out.push(inline.map_or_else(|| flag.to_string(), |v| format!("{flag}={v}")))
-            }
-            None => out.push(a.clone()),
+        let mut flag = reg.flag_alias(name).unwrap_or(name);
+        if suggest
+            && flag.starts_with("--")
+            && !known.contains(&flag)
+            && let Some(fix) = nearest(flag, &known)
+        {
+            warnings.push((flag.to_string(), fix.to_string()));
+            flag = fix;
+        }
+        out.push(inline.map_or_else(|| flag.to_string(), |v| format!("{flag}={v}")));
+        if inline.is_none()
+            && values.contains(&flag)
+            && let Some(value) = rest.next()
+        {
+            out.push(value.clone());
         }
     }
     out.extend(rest.cloned());
-    out
+    (out, warnings)
 }
 
 /// Plan §15.3 intent inference: a flag within the correction distance of a
@@ -1100,38 +1125,8 @@ fn apply_flag_aliases(argv: &[String], reg: &Registry) -> Vec<String> {
 /// needs nothing but read or verify), and the run carries a warning naming
 /// the correction. A writing command is never corrected: it fails as usage,
 /// naming the fix.
-fn correct_read_flags(argv: &[String], reg: &Registry) -> (Vec<String>, Vec<String>) {
-    let known: Vec<&str> = reg
-        .value_flags()
-        .into_iter()
-        .chain(reg.switches())
-        .collect();
-    let mut corrected = Vec::with_capacity(argv.len());
-    let mut warnings = Vec::new();
-    let mut rest = argv.iter();
-    for a in rest.by_ref() {
-        if a == "--" {
-            corrected.push(a.clone());
-            break;
-        }
-        let Some(body) = a.strip_prefix("--") else {
-            corrected.push(a.clone());
-            continue;
-        };
-        let (name, inline) = match body.split_once('=') {
-            Some((n, v)) => (format!("--{n}"), Some(v)),
-            None => (a.clone(), None),
-        };
-        if !known.contains(&name.as_str())
-            && let Some(fix) = nearest(&name, &known)
-        {
-            warnings.push(format!("`{name}` is not a flag; ran as `{fix}`"));
-            corrected.push(inline.map_or_else(|| fix.to_string(), |v| format!("{fix}={v}")));
-        } else {
-            corrected.push(a.clone());
-        }
-    }
-    corrected.extend(rest.cloned());
+pub(crate) fn correct_read_flags(argv: &[String], reg: &Registry) -> (Vec<String>, Corrections) {
+    let (corrected, warnings) = rewrite_flags(argv, reg, true);
     if warnings.is_empty() {
         return (corrected, warnings);
     }
@@ -1157,7 +1152,7 @@ fn correct_read_flags(argv: &[String], reg: &Registry) -> (Vec<String>, Vec<Stri
     if reads {
         (corrected, warnings)
     } else {
-        (argv.to_vec(), Vec::new())
+        (apply_flag_aliases(argv, reg), Vec::new())
     }
 }
 
@@ -1199,8 +1194,7 @@ fn run_scoped_with(
             );
         }
     };
-    let aliased = apply_flag_aliases(argv, reg);
-    let (argv, corrections) = correct_read_flags(&aliased, reg);
+    let (argv, corrections) = correct_read_flags(argv, reg);
     let argv = argv.as_slice();
     let raw_format = output_format_from_raw_argv(argv);
     let mut args = match args::parse(argv, &reg.value_flags(), &reg.switches()) {
@@ -1264,8 +1258,8 @@ fn run_scoped_with(
         |name| std::env::var(name).ok(),
     );
     let out = Out::styled_format(format, capture, style).with_authority(authority);
-    for correction in corrections {
-        out.warn(correction);
+    for (flag, fix) in corrections {
+        out.warn(format!("`{flag}` is not a flag; ran as `{fix}`"));
     }
     if authority.is_none() {
         if daemon_files.is_some() {

@@ -58,13 +58,17 @@ pub fn fa_with_env_token(
         // `cli::run` reports the unreadable registry itself.
         return cli::run(argv, Books::Dir, files, capture);
     };
-    let Ok(parsed) = args::parse(argv, &reg.value_flags(), &reg.switches()) else {
-        return cli::run(argv, Books::Dir, files, capture);
+    // Route exactly what dispatch would execute. In particular, a registered
+    // alias or corrected read must still honor FA_TOKEN, --token and --via.
+    let (routed, corrections) = cli::correct_read_flags(argv, reg);
+    let parsed = match args::parse(&routed, &reg.value_flags(), &reg.switches()) {
+        Ok(parsed) => parsed,
+        Err(e) => return cli::usage_error(&routed, e.message, e.fix, capture),
     };
     let via = parsed.flag("--via");
     if let Some(other) = via.filter(|v| *v != "fad" && *v != "direct") {
         return cli::usage_error(
-            argv,
+            &routed,
             format!("--via `{other}` is not a transport"),
             "--via fad (through the book's daemon) or --via direct (open the book here)",
             capture,
@@ -72,7 +76,17 @@ pub fn fa_with_env_token(
     }
     let env_token = env_token.filter(|s| !s.is_empty());
     if parsed.flag("--token").is_some() || env_token.is_some() {
-        return fa_with_token(argv, &parsed, env_token, files, capture);
+        // Re-encoding parsed tokens discards their original spelling. Avoid
+        // silently executing a guess when the correction cannot travel.
+        if let Some((flag, fix)) = corrections.first() {
+            return cli::usage_error(
+                &routed,
+                format!("unknown flag {flag} on a --token or FA_TOKEN request"),
+                format!("replace {flag} with {fix} and retry with the same token"),
+                capture,
+            );
+        }
+        return fa_with_token(&routed, &parsed, env_token, files, capture);
     }
     if discovery(&parsed, reg) {
         return cli::run(argv, Books::Dir, files, capture);
@@ -305,8 +319,12 @@ pub fn fa_with_authority(
     let Ok(reg) = verbs::registry() else {
         return cli::run_with_authority(argv, Books::Dir, files, authority, capture);
     };
-    let Ok(parsed) = args::parse(argv, &reg.value_flags(), &reg.switches()) else {
-        return cli::run_with_authority(argv, Books::Dir, files, authority, capture);
+    let (routed, _) = cli::correct_read_flags(argv, reg);
+    let parsed = match args::parse(&routed, &reg.value_flags(), &reg.switches()) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            return cli::usage_error_with_authority(&routed, e.message, e.fix, authority, capture);
+        }
     };
     // Judge parsed arguments, not strings inside an ordinary value or after
     // `--`. The bound dispatcher repeats this check and binds book/keys in
@@ -402,6 +420,15 @@ fn through_daemon(
     let Ok(reg) = verbs::registry() else {
         return cli::run(argv, Books::Dir, files.clone(), capture);
     };
+    let (routed, corrections) = cli::correct_read_flags(argv, reg);
+    if let Some((flag, fix)) = corrections.first() {
+        return cli::usage_error(
+            &routed,
+            format!("unknown flag {flag} on a forwarded request"),
+            format!("replace {flag} with {fix} and retry on the same daemon route"),
+            capture,
+        );
+    }
     let encoded_token = match token.map(CapabilityToken::canonical_bytes).transpose() {
         Ok(token) => token,
         Err(e) => return cli::foundation_error(argv, format!("capability token: {e}"), capture),
@@ -477,6 +504,76 @@ fn through_daemon(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn robot_spelling_preserves_token_and_transport_selection() {
+        for (words, env_token, clue) in [
+            (
+                &["capabilities", "--robot", "--token", "-"][..],
+                None,
+                "--token",
+            ),
+            (&["capabilities", "--robot"], Some("-"), "--token"),
+            (&["capabilities", "--jsno"], Some("-"), "--token"),
+            (
+                &["tb", "--for-period=P", "--robot", "--via=unknown"],
+                None,
+                "--via",
+            ),
+        ] {
+            let argv: Vec<String> = words.iter().map(|v| v.to_string()).collect();
+            let (exit, out) = fa_with_env_token(&argv, env_token, Files::default(), true);
+            assert_eq!(exit, 2, "{words:?}");
+            assert_eq!(out.stdout.lines().count(), 1);
+            let reg = verbs::registry().unwrap();
+            assert_eq!(reg.check_line(out.stdout.trim()), Ok("error"));
+            assert!(out.stdout.contains(clue), "{words:?} {out:?}");
+        }
+    }
+
+    #[test]
+    fn routed_guesses_never_silently_lose_the_correction() {
+        for (words, token, expected) in [
+            (
+                &["capabilities", "--summray", "--json"][..],
+                Some("-"),
+                "--summary",
+            ),
+            (
+                &[
+                    "tb", "--period", "P", "--jsno", "--via", "fad", "--book", "missing",
+                ],
+                None,
+                "--json",
+            ),
+            (&["tb", "--via=invalid", "--jsno"], None, "--via"),
+        ] {
+            let argv: Vec<String> = words.iter().map(|s| s.to_string()).collect();
+            let (exit, out) = fa_with_env_token(&argv, token, Files::default(), true);
+            assert_eq!(exit, 2, "{words:?} {out:?}");
+            let line = crate::json::parse(&out.stdout).unwrap();
+            let fix = line
+                .get("data")
+                .unwrap()
+                .get("fix")
+                .unwrap()
+                .as_str()
+                .unwrap();
+            assert!(fix.contains(expected), "{words:?} {fix}");
+        }
+    }
+
+    #[test]
+    fn correcting_flags_preserves_literal_values_and_the_terminator() {
+        let words = ["--description", "--robot", "tb", "--jsno", "--", "--robot"];
+        let argv: Vec<String> = words.iter().map(|v| v.to_string()).collect();
+        let (normalized, warnings) = cli::correct_read_flags(&argv, verbs::registry().unwrap());
+        assert_eq!(
+            normalized,
+            ["--description", "--robot", "tb", "--json", "--", "--robot"]
+        );
+        assert_eq!(warnings.len(), 1);
+    }
 
     #[test]
     fn the_forwarded_command_line_drops_via_and_names_the_book_absolutely() {

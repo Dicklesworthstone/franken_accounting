@@ -7,6 +7,97 @@ mod cli_support;
 use cli_support::*;
 
 #[test]
+fn compact_discovery_reports_the_registered_contract() {
+    let summary = fa(None, &["capabilities", "--summary", "--json"]);
+    let full = fa(None, &["capabilities", "--json"]);
+    assert_eq!((summary.0, full.0), (0, 0));
+    assert!(summary.1.len() < 6000 && summary.1.len() < full.1.len());
+    let short = doc(&summary.1);
+    let long = doc(&full.1);
+    for field in [
+        "version",
+        "contract_version",
+        "verbs",
+        "features",
+        "environment",
+        "exit_codes",
+    ] {
+        assert!(short.get(field).is_some(), "{field}");
+        assert_eq!(short.get(field), long.get(field), "{field}");
+    }
+    assert!(short.get("procedures").is_none() && long.get("procedures").is_some());
+    let reg = registry().unwrap();
+    assert_eq!(arr(&short, "verbs").len(), reg.verbs.len());
+    let (code, start, _) = fa(None, &["--robot-triage"]);
+    assert_eq!(code, 0);
+    assert_eq!(start, fa(None, &["--json"]).1);
+    for action in arr(&robot_line(&start), "next_actions") {
+        let words: Vec<_> = text(action, "command").split_whitespace().skip(1).collect();
+        let (exit, reply, _) = fa(None, &words);
+        assert_eq!(exit, 0, "{words:?}");
+        assert!(reg.check_line(reply.trim()).is_ok());
+    }
+    for words in [
+        &["--robot-triage", "post"][..],
+        &["help", "tb", "unknown", "--json"],
+        &["help", "explain", "entry", "extra", "--json"],
+        &["capabilities", "explain", "--json"],
+    ] {
+        let (exit, reply, _) = fa(None, words);
+        assert_eq!(exit, 2, "{words:?}");
+        assert!(text(&doc(&reply), "fix").contains("fa "));
+    }
+}
+
+#[test]
+fn command_lookup_is_bidirectional_and_suggests_only_known_names() {
+    let reg = registry().unwrap();
+    for verb in ["entity", "event"] {
+        let (exit, reply, _) = fa(None, &["robot-docs", "commands", verb, "--json"]);
+        assert_eq!(exit, 0);
+        assert_eq!(
+            arr(&doc(&reply), "matches").first().and_then(Json::as_str),
+            Some(verb)
+        );
+        assert!(
+            arr(&robot_line(&reply), "next_actions")
+                .iter()
+                .any(|a| text(a, "command") == format!("fa help {verb} --json"))
+        );
+    }
+    for name in ["explain", "fa_read_explain_balance"] {
+        let (exit, reply, _) = fa(None, &["robot-docs", "commands", name, "--json"]);
+        assert_eq!(exit, 0, "{reply}");
+        assert_eq!(reg.check_line(reply.trim()), Ok("robot_docs"));
+        let payload = doc(&reply);
+        let command = payload.get("command").unwrap();
+        assert_eq!(text(command, "verb"), "explain");
+        let routes = arr(command, "mcp");
+        assert!(
+            routes
+                .iter()
+                .any(|r| text(r, "tool") == "fa_read_explain_balance")
+        );
+        assert!(routes.iter().any(|r| text(r, "tool") == "fa_orient_explain"
+            && text(r, "selector") == "subject"));
+    }
+    for (wrong, right) in [
+        ("balance_explianed", "balance_explained"),
+        ("trial-balnace", "trial-balance"),
+        ("as-knwon-at", "as-known-at"),
+        ("fa_read_explain_balnace", "fa_read_explain_balance"),
+    ] {
+        let (exit, reply, _) = fa(None, &["robot-docs", "commands", wrong, "--json"]);
+        assert_eq!(exit, 2);
+        assert_eq!(
+            text(&doc(&reply), "fix"),
+            format!("fa robot-docs commands {right} --json")
+        );
+        assert_eq!(fa(None, &["robot-docs", "commands", right, "--json"]).0, 0);
+    }
+}
+
+#[test]
 fn agent_discovery_is_scoped_and_recoverable() {
     let (code, summary, _) = fa(None, &["--help", "--json"]);
     assert_eq!(code, 0);
@@ -1197,6 +1288,7 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     assert_eq!(run(false, &[]).0, 0);
     assert_eq!(run(false, &["--help"]).0, 0);
     assert_eq!(run(false, &["capabilities"]).0, 0);
+    assert_eq!(run(false, &["capabilities", "--summary"]).0, 0);
     assert_eq!(run(false, &["robot-docs", "guide"]).0, 0);
     assert_eq!(run(false, &["robot-docs", "schema"]).0, 0);
     assert_eq!(run(false, &["chart", "templates"]).0, 0);

@@ -98,6 +98,8 @@ pub(super) fn triage_text() -> String {
          fa explain balance 1000 --period FY2026-P03 --book <dir> --json\n  \
          fa verify registers --period FY2026-P03 --book <dir>\n\n\
          discover\n  \
+         fa --robot-triage  (where to start, without opening a book)\n  \
+         fa capabilities --summary --json  (commands, environment and exit codes)\n  \
          fa robot-docs investigate --json  (intake, reconcile, trace, history, resume, verify, case)\n  \
          fa robot-docs commands [name] --json  (find by command, event or flag)\n  \
          fa capabilities --json · fa robot-docs guide|exit-codes|examples|schema · fa --help · fa <command> --help\n\n\
@@ -230,7 +232,30 @@ pub(super) fn help_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let words = reg.expand_alias(args.positional.get(1..).unwrap_or_default());
             let name = words.first().unwrap_or(word);
             match reg.verb(name) {
-                Some(v) => emit_help(out, reg, Some(v), words.get(1).map(String::as_str)),
+                Some(v) => {
+                    let sub = words.get(1).map(String::as_str);
+                    if sub.is_some() && v.subcommands.is_empty() {
+                        return Err(usage(
+                            format!("fa {name} has no subcommands"),
+                            format!("fa help {name} --json"),
+                        ));
+                    }
+                    if let Some(sub) = sub
+                        && words.len() > 2
+                        && !(words.len() == 3 && v.has_nested_subcommand(sub, &words[2]))
+                    {
+                        let fix = if v.subcommands.iter().any(|s| s == sub) {
+                            format!("fa help {name} {sub} --json")
+                        } else {
+                            format!("fa help {name} --json")
+                        };
+                        return Err(usage(
+                            "help takes a verb and a registered subcommand only",
+                            fix,
+                        ));
+                    }
+                    emit_help(out, reg, Some(v), sub)
+                }
                 None => Err(usage(
                     format!("no command `{word}`"),
                     match nearest(
@@ -252,6 +277,17 @@ pub(super) fn help_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 pub(super) fn capabilities_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let reg = registry()?;
+    if let Some(term) = args.positional.get(1) {
+        let fix = if reg.verb(term).is_some()
+            || reg.event(term).is_some()
+            || reg.tool_routes.iter().any(|r| r.wire == *term)
+        {
+            format!("fa robot-docs commands {term} --json")
+        } else {
+            "fa capabilities --summary --json".into()
+        };
+        return Err(usage("capabilities takes no positional arguments", fix));
+    }
     let bound_cap = ctx.capability(args, &[])?;
     let commitment = bound_cap
         .commitment()
@@ -268,18 +304,61 @@ pub(super) fn capabilities_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fai
             ])
         })
         .collect();
+    let mut fields = vec![
+        ("version", s(VERSION)),
+        ("contract_version", Json::Int(reg.envelope.version)),
+        (
+            "verbs",
+            Json::Arr(reg.verbs.iter().map(|v| s(&v.name)).collect()),
+        ),
+        ("exit_codes", Json::Arr(codes)),
+        (
+            "environment",
+            obj(vec![
+                (
+                    "FA_BOOK",
+                    s("default book directory unless --book is supplied"),
+                ),
+                (
+                    "FA_TOKEN",
+                    s("issued token file unless --token is supplied"),
+                ),
+                ("NO_COLOR", s("nonempty disables styling")),
+                ("CI", s("nonempty except false or 0 disables styling")),
+                ("TERM", s("dumb disables styling")),
+            ]),
+        ),
+        (
+            "features",
+            Json::Arr(
+                [
+                    "ndjson",
+                    "toon",
+                    "command_lookup",
+                    "mcp_catalog",
+                    "investigation_guide",
+                ]
+                .into_iter()
+                .map(s)
+                .collect(),
+            ),
+        ),
+    ];
+    if args.switch("--summary") {
+        if out.json {
+            out.event("capabilities_summary", fields, "");
+        } else {
+            out.line(obj(fields).render());
+        }
+        return Ok(());
+    }
     let classes = fa_registry::EntryClasses::embedded().map_err(BookError::Registry)?;
     let class_names: Vec<Json> = classes.rows.iter().map(|c| s(&c.name)).collect();
     let invariants =
         fa_registry::invariants::Invariants::embedded().map_err(BookError::Registry)?;
     let op_costs = fa_registry::g0::OperationCosts::embedded().map_err(BookError::Registry)?;
     let slo = fa_registry::g0::SloRegistry::embedded(&op_costs).map_err(BookError::Registry)?;
-    let fields = vec![
-        ("version", s(VERSION)),
-        (
-            "verbs",
-            Json::Arr(reg.verbs.iter().map(|v| s(&v.name)).collect()),
-        ),
+    fields.extend([
         (
             "aliases",
             Json::Arr(
@@ -294,7 +373,6 @@ pub(super) fn capabilities_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fai
                     .collect(),
             ),
         ),
-        ("exit_codes", Json::Arr(codes)),
         ("entry_classes", Json::Arr(class_names)),
         (
             "robot_mode",
@@ -365,7 +443,7 @@ pub(super) fn capabilities_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fai
                     .collect(),
             ),
         ),
-    ];
+    ]);
 
     if out.json {
         out.event("capabilities", fields, "");
@@ -415,7 +493,7 @@ fn capability_model(
         (
             "agent_trunk",
             s(
-                "an Agent-profile capability never writes trunk (FA-REF-013); it may rehearse post, reverse, reserve and resolve with --dry-run (plan §15.3), and that plan commits for no one; drafts land with the branch slice",
+                "an Agent-profile capability never writes trunk (FA-REF-013). Rehearse post, reverse, reserve and resolve with --dry-run (plan §15.3). Use --draft NAME to retain work for independent approval.",
             ),
         ),
         (
@@ -465,8 +543,10 @@ fn capability_model(
                     "trust_boundary",
                     s(if authority.is_some_and(LaunchAuthority::can_confirm) {
                         "The presented Human operator token fixes the principal, exact operations and caveats. The kernel checks current issuance, revocation and expiry. --yes or a reviewed --plan can confirm an admitted command, but cannot add rights or replace identity, book, keys or file containment. MCP rejects this operator token; tokens within its ceiling retain the restricted MCP posture on every route."
+                    } else if authority.is_some_and(|a| a.issued().is_some()) {
+                        "Issued token. The principal, operations and caveats remain bound across direct and daemon requests. Session requests cannot supply --as, --grant or --yes. The kernel checks current issuance, revocation and expiry."
                     } else if authority.is_some() {
-                        "MCP binds one capability from trusted operator launch configuration: fixed principal, profile, operations, book and key path. Requests cannot choose identity, grants, confirmation or daemon routing. Launch configuration does not authenticate the operator; issued tokens and authenticated daemon sessions remain fa-v62/fa-r3q. The envelope lists this session's actual launch template and ops."
+                        "MCP binds one capability from trusted operator launch configuration. Requests cannot choose identity, grants, confirmation or daemon routing. Launch configuration does not authenticate the operator. The envelope lists this session's actual launch template and ops."
                     } else {
                         "embedded-owner posture: the calling process supplies --as and self-issues Human-profile operations per command with --grant, without ceilings or expiry. The fad argv route has the same owner posture for a same-uid peer; a request carrying an issued token (fa --token) is bound to that token's principal and journaled capability instead. MCP uses a separate launch binding: a launch-config session refuses the daemon route, a --token session presents its token to fad. The kernel evaluates supplied authority; it does not authenticate the operator."
                     }),
@@ -493,21 +573,100 @@ pub(super) fn workflow_hint(word: &str) -> Option<&'static str> {
 
 type Actions = Vec<(String, String)>;
 
+#[derive(Default)]
+struct Lookup {
+    matches: Vec<Json>,
+    command: Option<Json>,
+}
+
+fn command_doc(reg: &Registry, verb: &Verb) -> Json {
+    let list = |names: &[String]| Json::Arr(names.iter().map(s).collect());
+    let routes = reg
+        .tool_routes
+        .iter()
+        .filter(|r| r.verb == verb.name)
+        .map(|r| {
+            obj(vec![
+                ("tool", s(&r.wire)),
+                ("cluster", s(&r.cluster)),
+                ("on_demand", Json::Bool(r.on_demand)),
+                ("selector", r.selector.as_ref().map_or(Json::Null, s)),
+                ("subcommands", list(&r.subcommands)),
+            ])
+        })
+        .collect();
+    obj(vec![
+        ("verb", s(&verb.name)),
+        ("writes", Json::Bool(verb.writes)),
+        ("flags", list(&verb.flags)),
+        ("switches", list(&verb.switches)),
+        ("subcommands", list(&verb.subcommands)),
+        ("events", list(&verb.events)),
+        (
+            "exits",
+            Json::Arr(verb.exits.iter().map(|&n| Json::Int(n.into())).collect()),
+        ),
+        ("mcp", Json::Arr(routes)),
+    ])
+}
+
+fn command_suggestion(reg: &Registry, term: &str) -> String {
+    let mut names: Vec<_> = reg.verbs.iter().map(|v| v.name.as_str()).collect();
+    names.extend(reg.aliases.iter().map(|a| a.name.as_str()));
+    names.extend(reg.tool_routes.iter().map(|r| r.wire.as_str()));
+    names.extend(
+        reg.events
+            .iter()
+            .chain(&reg.shapes)
+            .map(|e| e.name.as_str()),
+    );
+    names.extend(
+        reg.verbs
+            .iter()
+            .flat_map(|v| v.subcommands.iter().map(String::as_str)),
+    );
+    names.extend(
+        reg.value_flags()
+            .into_iter()
+            .chain(reg.switches())
+            .map(|f| f.trim_start_matches("--")),
+    );
+    names.extend(
+        reg.global
+            .flag_aliases
+            .iter()
+            .map(|(f, _)| f.trim_start_matches("--")),
+    );
+    nearest(term.trim_start_matches("--"), &names).map_or_else(
+        || "fa robot-docs commands --json".to_string(),
+        |name| {
+            let term = if name.contains(' ') {
+                format!("'{name}'")
+            } else {
+                name.into()
+            };
+            format!("fa robot-docs commands {term} --json")
+        },
+    )
+}
+
 /// Resolve exact names against the same registry used by dispatch. Return
 /// executable help actions, with no request text spliced into a command.
 fn command_index(
     reg: &Registry,
     name: Option<&str>,
     actions: &mut Actions,
+    lookup: &mut Lookup,
 ) -> Result<String, Fail> {
     let Some(term) = name else {
         let names: Vec<_> = reg.verbs.iter().map(|v| v.name.as_str()).collect();
+        lookup.matches.extend(names.iter().copied().map(s));
         actions.push((
             "fa robot-docs investigate --json".into(),
             "Choose a forensic workflow".into(),
         ));
         return Ok(format!(
-            "{} commands. Use fa robot-docs commands <verb, alias, event, subcommand or flag without --> --json.\n{}",
+            "{} commands. Use fa robot-docs commands <verb, alias, MCP tool, event, shape, subcommand or flag without dashes> --json.\n{}",
             names.len(),
             names.join(" ")
         ));
@@ -515,10 +674,20 @@ fn command_index(
     let flag = format!("--{}", term.trim_start_matches("--"));
     let canonical = reg.flag_alias(&flag).unwrap_or(&flag);
     let alias = reg.alias(term);
+    let tool = reg.tool_routes.iter().find(|r| r.wire == term);
     let command = alias
         .and_then(|a| a.expands.first())
+        .or_else(|| tool.map(|r| &r.verb))
         .map_or(term, String::as_str);
     let mut lines = Vec::new();
+    if let Some(route) = tool {
+        lines.push(format!(
+            "{} maps to fa {} [{}]",
+            route.wire,
+            route.verb,
+            route.subcommands.join("|")
+        ));
+    }
     if let Some(a) = alias {
         lines.push(format!("{} = fa {}", a.name, a.expands.join(" ")));
     }
@@ -538,8 +707,13 @@ fn command_index(
     {
         lines.push(format!("Global flag {canonical}. {}", reg.global.usage));
     }
-    for v in &reg.verbs {
+    for v in reg
+        .verb(command)
+        .into_iter()
+        .chain(reg.verbs.iter().filter(|v| v.name != command))
+    {
         let why = if v.name == command {
+            lookup.command = Some(command_doc(reg, v));
             format!(
                 "subcommands [{}], events [{}]",
                 v.subcommands.join(" "),
@@ -554,19 +728,16 @@ fn command_index(
         } else {
             continue;
         };
+        lookup.matches.push(s(&v.name));
         lines.push(format!("{}: {why}", v.name));
         if actions.len() < 8 {
             actions.push((format!("fa help {} --json", v.name), why));
         }
     }
     if lines.is_empty() {
-        let names: Vec<_> = reg.verbs.iter().map(|v| v.name.as_str()).collect();
         return Err(usage(
-            "no matching verb, alias, event, shape, subcommand or flag",
-            nearest(term, &names).map_or_else(
-                || "fa robot-docs commands --json".to_string(),
-                |v| format!("fa robot-docs commands {v} --json"),
-            ),
+            "no matching verb, alias, MCP tool, event, shape, subcommand or flag",
+            command_suggestion(reg, term),
         ));
     }
     Ok(lines.join("\n"))
@@ -619,10 +790,15 @@ const WORKFLOWS: &[(&str, &str, &str, &[&str])] = &[
     ),
 ];
 
-fn investigation(name: Option<&str>, actions: &mut Actions) -> Result<String, Fail> {
+fn investigation(
+    name: Option<&str>,
+    actions: &mut Actions,
+    lookup: &mut Lookup,
+) -> Result<String, Fail> {
     let names: Vec<_> = WORKFLOWS.iter().map(|w| w.0).collect();
     let Some(term) = name else {
         for &(stage, why, _, _) in WORKFLOWS {
+            lookup.matches.push(s(stage));
             actions.push((
                 format!("fa robot-docs investigate {stage} --json"),
                 why.into(),
@@ -643,6 +819,7 @@ fn investigation(name: Option<&str>, actions: &mut Actions) -> Result<String, Fa
         ));
     };
     for verb in verbs {
+        lookup.matches.push(s(*verb));
         actions.push((
             format!("fa help {verb} --json"),
             format!("Inspect {verb} usage and constraints"),
@@ -656,6 +833,7 @@ pub(super) fn robot_docs_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
     let topic = args.positional.get(1);
     let name = args.positional.get(2).map(String::as_str);
     let mut actions = Actions::new();
+    let mut lookup = Lookup::default();
     if args.positional.len() > 3
         || (name.is_some()
             && !matches!(
@@ -669,8 +847,8 @@ pub(super) fn robot_docs_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
         ));
     }
     let text = match topic.map(String::as_str) {
-        Some("commands") => command_index(registry()?, name, &mut actions)?,
-        Some("investigate") => investigation(name, &mut actions)?,
+        Some("commands") => command_index(registry()?, name, &mut actions, &mut lookup)?,
+        Some("investigate") => investigation(name, &mut actions, &mut lookup)?,
         Some("exit-codes") => {
             let exits = fa_registry::ExitCodes::embedded().map_err(BookError::Registry)?;
             exits
@@ -697,6 +875,12 @@ pub(super) fn robot_docs_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
                 .join(", "),
             text
         ),
+        Some(authority) if authority.issued().is_some() => format!(
+            "Issued token for `{}` with profile `{}`. See authority.ops for the granted operations. Direct and daemon commands retain this binding. Omit --as, --grant and --yes. Request an independent operator for actions outside this authority.\n\n{}",
+            authority.principal(),
+            authority.profile_name(),
+            text
+        ),
         Some(authority) => format!(
             "This MCP server is bound at launch to principal `{}` under the `{}` template, with ops [{}]. Tool requests cannot override identity, grants, confirmation, book or keys. Dangerous commits require independent operator review until confirm_plan is available. The current daemon route cannot carry this authority and is refused. Launch configuration trusts the operator; it is not operator authentication. CLI --as/--grant/--yes examples below describe the operator's embedded-owner command line.\n\n{}",
             authority.principal(),
@@ -717,6 +901,9 @@ pub(super) fn robot_docs_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
         vec![
             ("topic", s(topic.map_or("", String::as_str))),
             ("text", s(&text)),
+            ("name", name.map_or(Json::Null, s)),
+            ("matches", Json::Arr(lookup.matches)),
+            ("command", lookup.command.unwrap_or(Json::Null)),
         ],
         text.trim_end(),
         &actions,

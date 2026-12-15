@@ -38,7 +38,7 @@ description = "Robot mode (--json), plan Appendix D: stdout carries one JSON obj
 
 [global]
 flags = ["--book", "--keys", "--as", "--via", "--format", "--token"]
-switches = ["--json", "--help", "--version", "--no-color", "--yes"]
+switches = ["--json", "--help", "--version", "--no-color", "--yes", "--robot-triage"]
 events = ["version", "triage", "help", "error"]
 # A mistyped verb, subcommand or flag within this edit distance gets a
 # "did you mean"; correction only ever suggests, it never runs the guess.
@@ -47,7 +47,7 @@ correction_distance = 1
 # anywhere, `--for-period`, `--effective-at`), rewritten to the flag before
 # parsing: registered synonyms, never guessed corrections.
 flag_aliases = ["--robot=--json", "--for-period=--period", "--effective-at=--as-of"]
-usage = "--book <dir> (or FA_BOOK) · --keys <file> (default <dir>/book.keys) · --json · --format json|toon|text · --as <principal> (default operator) · --token <file> (act as the holder of an issued capability token instead of --as/--grant: the session is bound to its journaled capability, directly or through the book's fad) · --via fad|direct (default: through the book's fad when one holds its writer lease) · --yes (confirm an operation that cannot be undone; `fa capabilities --json` lists them) · --no-color (also NO_COLOR, CI, TERM=dumb, or stdout not a terminal) · --help (also `fa <verb> --help`) · aliases: --robot = --json, --for-period = --period, --effective-at = --as-of · a one-edit flag typo on a read-only command runs corrected with a warning; on a writing command it is a usage error naming the correction"
+usage = "--book <dir> (or FA_BOOK) · --keys <file> (default <dir>/book.keys) · --json · --format json|toon|text · --as <principal> (default operator) · --token <file> (act as the holder of an issued capability token instead of --as/--grant: the session is bound to its journaled capability, directly or through the book's fad) · --via fad|direct (default: through the book's fad when one holds its writer lease) · --yes (confirm an operation that cannot be undone; `fa capabilities --json` lists them) · --no-color (also NO_COLOR, CI, TERM=dumb, or stdout not a terminal) · --help (also `fa <verb> --help`) · aliases: --robot = --json, --for-period = --period, --effective-at = --as-of · --robot-triage alone prints the JSON starting points · a one-edit flag typo on a direct owner read runs corrected with a warning. Writes, token requests and forwarded requests require exact spellings and name the correction"
 
 # The fad daemon (plan §15.3, Appendix D, bead fa-i8j). One fad per book
 # directory holds the book's writer lease (an OS lock on <dir>/<lease>, so a
@@ -1048,10 +1048,10 @@ summary = "What this build can do: verbs, aliases, exit codes, entry classes, ro
 writes = false
 subcommands = []
 flags = ["--grant"]
-switches = []
-events = ["capabilities"]
+switches = ["--summary"]
+events = ["capabilities", "capabilities_summary"]
 exits = [0, 2, 5]
-usage = ["capabilities [--as <principal>] [--grant <op>]..."]
+usage = ["capabilities [--summary] [--as <principal>] [--grant <op>]...", "Use --summary for command names, environment and exit codes. Omit it for authority details, dangerous operations and procedures."]
 example = "fa capabilities --json"
 
 [[verb]]
@@ -1063,7 +1063,7 @@ flags = []
 switches = []
 events = ["robot_docs", "robot_schema"]
 exits = [0, 2, 5]
-usage = ["robot-docs guide|exit-codes|examples", "robot-docs schema [<event or shape>]", "robot-docs commands [<verb, alias, event, shape, subcommand or flag without leading dashes>]", "robot-docs investigate [intake|reconcile|trace|history|resume|verify|case]"]
+usage = ["robot-docs guide|exit-codes|examples", "robot-docs schema [<event or shape>]", "robot-docs commands [<verb, alias, MCP tool, event, shape, subcommand or flag without leading dashes>]", "robot-docs investigate [intake|reconcile|trace|history|resume|verify|case]"]
 example = "fa robot-docs schema balance_explained --json"
 
 [[verb]]
@@ -1422,6 +1422,26 @@ command = "fa capabilities --json"
 why = "every verb, exit code and dangerous operation this build knows"
 
 [[next_action]]
+after = "triage"
+command = "fa capabilities --summary --json"
+why = "compact command list, environment and exit codes"
+
+[[next_action]]
+after = "triage"
+command = "fa robot-docs investigate --json"
+why = "choose a workflow from source intake through verification"
+
+[[next_action]]
+after = "capabilities_summary"
+command = "fa robot-docs commands --json"
+why = "look up a command, MCP tool, event or flag"
+
+[[next_action]]
+after = "capabilities_summary"
+command = "fa capabilities --json"
+why = "inspect the binding, dangerous operations and safe alternatives"
+
+[[next_action]]
 after = "book_created"
 command = "fa chart import <chart.json> --json"
 why = "a new book has no accounts; install the chart"
@@ -1773,12 +1793,17 @@ fields = ["class:string", "exit:int", "refusal_id:string?", "message:string", "c
 [[event]]
 name = "capabilities"
 doc = "What this build can do."
-fields = ["version:string", "verbs:[string]", "aliases:[alias]", "exit_codes:[exit_code]", "entry_classes:[string]", "robot_mode:robot_mode", "stdout:string", "stderr:string", "tui:bool", "capability:capability_model", "dangerous:[dangerous_op]", "invariants:invariant_clauses", "slo_manifests:[string]", "procedures:[procedure_claim]"]
+fields = ["version:string", "verbs:[string]", "aliases:[alias]", "exit_codes:[exit_code]", "entry_classes:[string]", "robot_mode:robot_mode", "stdout:string", "stderr:string", "tui:bool", "capability:capability_model", "dangerous:[dangerous_op]", "invariants:invariant_clauses", "slo_manifests:[string]", "procedures:[procedure_claim]", "contract_version:int", "environment:object", "features:[string]"]
+
+[[event]]
+name = "capabilities_summary"
+doc = "Compact build inventory. Environment names describe CLI defaults, never their values. See authority for the current session."
+fields = ["version:string", "contract_version:int", "verbs:[string]", "exit_codes:[exit_code]", "environment:object", "features:[string]"]
 
 [[event]]
 name = "robot_docs"
-doc = "`fa robot-docs guide|exit-codes|examples --json`: the topic's text."
-fields = ["topic:string", "text:text"]
+doc = "Topic text and optional lookup name. Matches are verb names for commands and named investigation stages, stage names for the investigation index, empty otherwise. An exact verb, alias or MCP tool has a command descriptor."
+fields = ["topic:string", "text:text", "name:string?", "matches:[string]", "command:command_doc?"]
 
 [[event]]
 name = "robot_schema"
@@ -2680,14 +2705,14 @@ fields = ["healthy:bool", "checks:[doctor_check]"]
 [[event]]
 name = "book_triage"
 book = true
-doc = "`fa triage`: the book's state. `health` is ok, or failing when derived state differs from the journal's refold (`derived` has the checks); `daemon` is serving (this answer came through the fad), absent, or held (with the holder). `pending_cells` counts register cells of open periods carrying reserved amounts. `due_holds` counts timed holds the latest tick has made due that no sweep has expired yet (plan §5.4, FA-CFG-02: still pending in every register); `due_reversals` counts scheduled reversals the latest tick has reached that the next reversal sweep mints, and `blocked_reversals` those whose period refuses the scheduler (reverse them by hand). `register_watermark_lag` lists each materialized period's register cache, its verified_through watermark and the journal entries after it; `open_drafts` and `drafts_awaiting_promotion` (open drafts holding planned intents, which an approver who is not the owner promotes); `cases_awaiting_approval` counts restatement cases rehearsed and awaiting their dual-control approval, and `pending_approvals` is the sum of the two (a plan is portable bytes until it commits, so no other approval is held open in the book); `unmatched_bank_lines` counts bank statement lines across all retained bank imports that have no active confirmation; `finding_runs` counts recorded finding runs and `open_findings_by_severity` their findings still Open at the head, every severity listed. The envelope's next_actions are computed from this state, most urgent first and ranked for the caller's capability."
-fields = ["health:string", "daemon:string", "periods:int", "periods_by_state:object", "open_periods:[string]", "accounts:int", "pending_cells:int", "due_holds:int", "due_reversals:int", "blocked_reversals:int", "derived:[doctor_check]", "register_watermark_lag:[register_lag]", "open_drafts:int", "drafts_awaiting_promotion:int", "cases_awaiting_approval:int", "pending_approvals:int", "unmatched_bank_lines:int", "finding_runs:int", "open_findings_by_severity:object"]
+doc = "`fa triage`: the book's state. `health` is ok, or failing when derived state differs from the journal's refold (`derived` has the checks); `daemon` is serving (this answer came through the fad), absent, or held (with the holder). `pending_cells` counts register cells of open periods carrying reserved amounts. `due_holds` counts timed holds the latest tick has made due that no sweep has expired yet (plan §5.4, FA-CFG-02: still pending in every register); `due_reversals` counts scheduled reversals the latest tick has reached that the next reversal sweep mints, and `blocked_reversals` those whose period refuses the scheduler (reverse them by hand). `register_watermark_lag` lists each materialized period's register cache, its verified_through watermark and the journal entries after it; `open_drafts` and `drafts_awaiting_promotion` (open drafts holding planned intents, which an approver who is not the owner promotes); `cases_awaiting_approval` counts restatement cases rehearsed and awaiting their dual-control approval, and `pending_approvals` is the sum of the two (a plan is portable bytes until it commits, so no other approval is held open in the book); `unmatched_bank_lines` counts bank statement lines across all retained bank imports that have no active confirmation; `finding_runs` counts recorded finding runs and `open_findings_by_severity` their findings still Open at the head, every severity listed. The envelope's next_actions are computed from this state, most urgent first and ranked for the caller's capability. Only the first eligible_actions entries of next_actions have a registered route with the required operations for this caller. Other checks still apply."
+fields = ["health:string", "daemon:string", "periods:int", "periods_by_state:object", "open_periods:[string]", "accounts:int", "pending_cells:int", "due_holds:int", "due_reversals:int", "blocked_reversals:int", "derived:[doctor_check]", "register_watermark_lag:[register_lag]", "open_drafts:int", "drafts_awaiting_promotion:int", "cases_awaiting_approval:int", "pending_approvals:int", "unmatched_bank_lines:int", "finding_runs:int", "open_findings_by_severity:object", "eligible_actions:int"]
 
 [[event]]
 name = "next_step"
 book = true
-doc = "`fa next`: the most urgent step `fa triage` would list for the book now that the caller can run, as `command` (run it with the same --book) and `why`; both null when there is nothing to do. The envelope's next_actions carry the steps after it, ranked for the caller's capability (an Agent profile is never offered a trunk write; a write a draft can take is offered as opening that draft)."
-fields = ["command:string?", "why:string?"]
+doc = "`fa next`: the most urgent step `fa triage` would list for the book now that the caller can run, as `command` (run it with the same --book) and `why`; both null when no step is eligible. Only the first eligible_actions entries of next_actions have a registered route with the required operations for this caller. Other checks still apply. The envelope's next_actions carry the steps after it, ranked for the caller's capability (an Agent profile is never offered a trunk write; a write a draft can take is offered as opening that draft)."
+fields = ["command:string?", "why:string?", "eligible_actions:int"]
 
 
 [[event]]
@@ -3421,6 +3446,16 @@ fields = ["code:int", "name:string", "meaning:string"]
 name = "robot_mode"
 doc = "How to switch on robot mode and where the schema lives."
 fields = ["flag:string", "envelope:string", "schema:string"]
+
+[[shape]]
+name = "command_doc"
+doc = "Registered verb-wide options, possible writes, exits and events. Subcommand constraints still apply. Inspect the tool input schema before invoking it."
+fields = ["verb:string", "writes:bool", "flags:[string]", "switches:[string]", "subcommands:[string]", "events:[string]", "exits:[int]", "mcp:[tool_route]"]
+
+[[shape]]
+name = "tool_route"
+doc = "Registered MCP mapping, independent of session enablement and permissions. Selector names the argument choosing among subcommands."
+fields = ["tool:string", "cluster:string", "on_demand:bool", "selector:string?", "subcommands:[string]"]
 
 [[shape]]
 name = "capability_model"
@@ -4801,10 +4836,10 @@ cluster = "fa.orient"
 name = "help"
 verb = "help"
 subcommands = []
-positionals = ["verb?"]
+positionals = ["verb?", "subcommand?"]
 required = []
 dont = ["Don't call this for the tool contract — the tool descriptions and input schemas are the contract; this is the CLI's own usage text."]
-mistakes = ["Passing a tool's wire name as `verb` (it takes the CLI verb, e.g. `tb`, or an alias such as `trial-balance`)."]
+mistakes = ["Supply verb before subcommand. For an MCP tool name use fa_orient_robot_docs with topic commands and name set to the wire name."]
 
 [[mcp.tool]]
 cluster = "fa.orient"
@@ -4824,7 +4859,7 @@ subcommands = []
 positionals = []
 required = []
 dont = ["Don't run the command blindly when it names a grant the launch does not hold (`--grant approve`, `--grant witness`): ask the operator."]
-mistakes = ["Treating a null command as an error: it means there is nothing to do."]
+mistakes = ["A null command means no eligible step. Inspect next_actions for outstanding work requiring other permissions."]
 
 [[mcp.tool]]
 cluster = "fa.orient"

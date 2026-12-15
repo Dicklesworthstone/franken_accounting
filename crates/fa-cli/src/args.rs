@@ -91,6 +91,14 @@ pub fn parse(argv: &[String], value_flags: &[&str], switches: &[&str]) -> Result
         }
         i += 1;
     }
+    if args.switch("--robot-triage")
+        && (!args.positional.is_empty() || args.switch("--help") || args.switch("--version"))
+    {
+        return Err(UsageError {
+            message: "--robot-triage cannot be combined with a command, --help or --version".into(),
+            fix: "run fa --robot-triage alone for discovery or fa triage --book <dir> --json for book health".into(),
+        });
+    }
     Ok(args)
 }
 

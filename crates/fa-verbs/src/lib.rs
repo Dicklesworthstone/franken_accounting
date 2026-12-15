@@ -14,7 +14,7 @@
 
 pub mod json;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use fa_registry::toml::{self, Table, Value};
@@ -390,6 +390,18 @@ impl BoundRule {
     }
 }
 
+/// Navigation only. Registration is neither launch enablement nor authority.
+/// The MCP posture owns input validation and the complete tool schema.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolRoute {
+    pub wire: String,
+    pub cluster: String,
+    pub on_demand: bool,
+    pub verb: String,
+    pub subcommands: Vec<String>,
+    pub selector: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Registry {
     pub envelope: Envelope,
@@ -399,6 +411,7 @@ pub struct Registry {
     pub aliases: Vec<Alias>,
     pub dangerous: Vec<Dangerous>,
     pub next_actions: Vec<NextAction>,
+    pub tool_routes: Vec<ToolRoute>,
     pub events: Vec<Schema>,
     pub shapes: Vec<Schema>,
     /// The launch-bound authority rules, in order.
@@ -722,6 +735,34 @@ impl Registry {
                 },
             });
         }
+        let mut clusters = BTreeMap::new();
+        for t in doc.arrays.get("mcp.cluster").into_iter().flatten() {
+            let on_demand = match t.get("on_demand") {
+                None => false,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or("verbs.toml: expected boolean on_demand")?,
+            };
+            clusters.insert(get_str(t, "name", "mcp.cluster")?, on_demand);
+        }
+        let mut tool_routes = Vec::new();
+        for t in doc.arrays.get("mcp.tool").into_iter().flatten() {
+            let cluster = get_str(t, "cluster", "mcp.tool")?;
+            let name = get_str(t, "name", "mcp.tool")?;
+            tool_routes.push(ToolRoute {
+                wire: format!("{}_{}", cluster.replace('.', "_"), name),
+                cluster: cluster.into(),
+                on_demand: *clusters
+                    .get(cluster)
+                    .ok_or_else(|| format!("verbs.toml: unknown MCP cluster {cluster}"))?,
+                verb: get_str(t, "verb", "mcp.tool")?.into(),
+                subcommands: get_strs(t, "subcommands", "mcp.tool")?,
+                selector: t
+                    .get("selector")
+                    .map(|_| get_str(t, "selector", "mcp.tool").map(str::to_owned))
+                    .transpose()?,
+            });
+        }
         let registry = Self {
             envelope,
             global,
@@ -730,6 +771,7 @@ impl Registry {
             aliases,
             dangerous,
             next_actions,
+            tool_routes,
             events: schemas(&doc, "event")?,
             shapes: schemas(&doc, "shape")?,
             bound,

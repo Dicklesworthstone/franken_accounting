@@ -326,6 +326,43 @@ fn fields_match_dedicated_commands() {
         ),
         "{actions:?}"
     );
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "reconciler",
+        "--profile",
+        "human",
+        "--out",
+        "reconciler.token",
+        "--grant",
+        "issue_capability",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+        "--op",
+        "reconcile",
+        "--grant",
+        "reconcile",
+    ]);
+    let limited = f.ok(&["--token", "reconciler.token", "triage"]);
+    let history = format!("fa bank history --import {manifest_oid} --json");
+    let eligible = usize::try_from(number(data(&limited), "eligible_actions")).unwrap();
+    assert!(
+        rows(&limited, "next_actions")[..eligible]
+            .iter()
+            .any(|a| text(a, "command") == history)
+    );
+    let reply = f.ok(&[
+        "--token",
+        "reconciler.token",
+        "bank",
+        "history",
+        "--import",
+        &manifest_oid,
+    ]);
+    assert_eq!(text(&reply, "event"), "bank_match_history");
     // Planted negative: a book with nothing to review asks for nothing.
     let quiet = Fixture::new("quiet");
     let survey = quiet.ok(&["triage"]);
@@ -399,6 +436,9 @@ fn next_respects_caller_capability() {
     };
     // Planted negative: an Agent token is never offered a write to the book.
     let agent = issue("agent", "agent", &["read", "post"]);
+    let guide = f.ok(&["--token", &agent, "robot-docs", "investigate"]);
+    assert!(text(data(&guide), "text").contains("Issued token"));
+    assert!(!text(data(&guide), "text").contains("cannot carry this authority"));
     let offered = commands(&f.ok(&["--token", &agent, "next"]));
     assert!(!offered.is_empty(), "the reads are still offered");
     assert!(
@@ -421,6 +461,50 @@ fn next_respects_caller_capability() {
         .skip_while(|a| !text(a, "why").contains("which this capability does not hold"))
         .all(|a| text(a, "why").contains("which this capability does not hold"));
     assert!(after_first_needing, "runnable steps come first: {line:?}");
+}
+
+#[test]
+fn pending_setup_is_not_a_runnable_next_step_for_a_reader() {
+    let f = Fixture {
+        root: temporary("no-periods"),
+        evidence: String::new(),
+    };
+    f.ok(&["book", "create", "--name", "Reader"]);
+    std::fs::write(
+        f.root.join("chart.json"),
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"}]}"#,
+    )
+    .unwrap();
+    f.ok(&["chart", "import", "chart.json"]);
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "reader",
+        "--profile",
+        "human",
+        "--out",
+        "reader.token",
+        "--grant",
+        "issue_capability",
+        "--op",
+        "read",
+        "--grant",
+        "read",
+    ]);
+    for verb in ["triage", "next"] {
+        let line = f.ok(&["--token", "reader.token", verb]);
+        assert_eq!(number(data(&line), "eligible_actions"), 0);
+        let pending = rows(&line, "next_actions");
+        assert!(!pending.is_empty());
+        assert!(text(&pending[0], "command").starts_with("fa period create"));
+        if verb == "next" {
+            assert_eq!(data(&line).get("command"), Some(&Json::Null));
+            assert_eq!(data(&line).get("why"), Some(&Json::Null));
+        }
+    }
+    let owner = f.ok(&["next"]);
+    assert!(text(data(&owner), "command").starts_with("fa period create"));
 }
 
 /// fa-g8em: a write a draft can take is offered to an Agent as that draft
