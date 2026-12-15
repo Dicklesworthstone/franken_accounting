@@ -10,6 +10,8 @@ for exceptions or --reconcile all for every cited movement.
 After a ranged rehearsal, use group_argv to read those exact source entries.
 Delimited inputs accept UTF-8, BOM-marked UTF-16 and a leading Excel sep= line.
 Only ordinary UTF-8 ledger CSVs can be proposed for native import.
+For a draft from the original workbook or delimited text, follow a ledger
+table's group_argv. Review the table, exclusions and physical rows first.
 Native CSV GL exports are read-only. The twelve-column bank CSV profile
 uses explicit sides and checks statement identities and opening/closing balances.
 Dates, amounts, identities and matches are interpretations of the cited bytes.
@@ -263,6 +265,35 @@ def excel_date(value, base_1904):
         raise ValueError("spreadsheet date exceeds civil calendar") from error
 
 
+def visible_worksheets(book, relationships):
+    """Bind worksheet parts to visible tabs without opening external links."""
+    rel_ns = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    links = {}
+    for rel in relationships.findall("{*}Relationship"):
+        key = rel.get("Id")
+        if not key or key in links:
+            return {}
+        target = rel.get("Target", "")
+        if (rel.get("Type") == rel_ns + "/worksheet" and rel.get("TargetMode", "Internal") == "Internal"
+                and re.fullmatch(r"(?:/xl/)?worksheets/sheet[0-9]+\.xml", target)):
+            links[key] = target[1:] if target.startswith("/") else "xl/" + target
+        else:
+            links[key] = None
+    result = {}
+    names, parts = set(), set()
+    for tab in book.findall("{*}sheets/{*}sheet"):
+        name = tab.get("name", "")
+        part = links.get(tab.get(f"{{{rel_ns}}}id"))
+        if not name.strip() or len(name) > 31 or name.casefold() in names or part in parts:
+            return {}
+        names.add(name.casefold())
+        if part:
+            parts.add(part)
+            if tab.get("state", "visible") == "visible":
+                result[part] = name
+    return result
+
+
 def workbook(data):
     """Inspect stored cell literals only. Never trust formula caches or load links."""
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -286,8 +317,13 @@ def workbook(data):
         if "xl/sharedStrings.xml" in archive.namelist():
             shared = [literal(si) for si in xml("xl/sharedStrings.xml").findall("{*}si")]
         base_1904 = False
+        visible = None
         if "xl/workbook.xml" in archive.namelist():
-            props = xml("xl/workbook.xml").find("{*}workbookPr")
+            book = xml("xl/workbook.xml")
+            props = book.find("{*}workbookPr")
+            visible = {}
+            if "xl/_rels/workbook.xml.rels" in archive.namelist():
+                visible = visible_worksheets(book, xml("xl/_rels/workbook.xml.rels"))
             calendar = props.get("date1904", "0") if props is not None else "0"
             if calendar not in ("0", "1", "false", "true"):
                 raise ValueError("unknown workbook date base")
@@ -345,7 +381,7 @@ def workbook(data):
                 header = records[0][1]
                 for _, values in records[1:]:
                     values.extend([""] * (len(header) - len(values)))
-                yield sheet, header, records[1:]
+                yield sheet, header, records[1:], visible.get(sheet, "") if visible is not None else None
 
 
 def day(value, order):
@@ -713,8 +749,15 @@ def inspect_file(path, data, scales, options):
             report.update(kind="camt", bank_format="camt" + match[1].decode("ascii"))
         elif suffix == ".xlsx" or data.startswith(b"PK\x03\x04"):
             report["kind"] = "workbook"
-            for name, header, records in workbook(data):
-                report["tables"].append(analyze(name, header, records, scales, **options))
+            for name, header, records, title in workbook(data):
+                table = analyze(name, header, records, scales, **options)
+                if title:
+                    table["worksheet"] = title
+                elif title == "" or table["role"] == "ledger":
+                    # Preserve literal inspection of stand-alone worksheet extracts.
+                    # Never match a hidden or unbound tab from a declared workbook.
+                    issue(table, "unresolved_worksheet", "verify the visible worksheet and its internal relationship")
+                report["tables"].append(table)
             if not report["tables"]:
                 raise ValueError("no data rows, supply a populated workbook")
         elif suffix in (".csv", ".tsv", ".txt", ".psv") or not suffix:
@@ -966,8 +1009,11 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
     for item in files:
         counts.update(i["code"] for i in item["issues"])
         for table in item["tables"]:
-            if table["role"] == "ledger" and item["kind"] not in ("csv", "csv_gl"):
-                issue(table, "requires_export", "retain the original, export reviewed CSV, then rescan both separately")
+            if table["role"] == "ledger" and item["kind"] in ("workbook", "delimited"):
+                # A draft cites the original bytes. Native CSV migration has a separate contract.
+                table["draft_candidate"] = not table["issues"] and not item["issues"]
+                issue(table, "requires_export", "Native migration requires a reviewed UTF-8 CSV. "
+                      "For a draft with the original bytes, use this table's group_argv if present.")
             eligible = item["kind"] == "csv" and table["role"] == "ledger" and not table["issues"] and not item["issues"]
             if eligible:
                 fields = import_fields(table, source_system)
@@ -1003,7 +1049,7 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
     }
 
 
-def explain(result, entry):
+def explain(result, entry, directory):
     """Restrict an expanded scan only after all source and uniqueness checks."""
     groups = []
     for item in result["files"]:
@@ -1011,9 +1057,15 @@ def explain(result, entry):
             if table["role"] in ("ledger", "period_activity"):
                 rows = [r for r in table["rows"] if r["entry_id"] == entry]
                 if rows:
-                    groups.append({"path": item["path"], "table": table["name"], "legs": rows,
-                                   **source_context(item),
-                                   "source_issues": dict(Counter(i["code"] for i in item["issues"] + table["issues"]))})
+                    group = {"path": item["path"], "legs": rows, **table_context(item, table),
+                             **source_context(item),
+                             "source_issues": dict(Counter(i["code"] for i in item["issues"] + table["issues"]))}
+                    if table.get("draft_candidate") or readable_group(item):
+                        ids = list(dict.fromkeys(row["entry_id"] for row in table["rows"]))
+                        name = table["name"] if table.get("draft_candidate") else None
+                        group["group_argv"] = group_actions(result, directory, item["path"], ids.index(entry), 1,
+                                                           None, name)["group_argv"]
+                    groups.append(group)
     if not groups:
         raise Usage("unknown entry in this inventory",
                     "Keep the same source and options. Copy --entry=ID from files[].tables[].sample_entry_ids "
@@ -1053,7 +1105,7 @@ def entry_range(table, offset, limit):
     if len(ids) != table["entry_count"] or len(table["rows"]) != table["row_count"]:
         raise Usage("incomplete entry population", "Rescan the complete source before selecting a group.")
     if not 0 <= offset < len(ids) or (limit is not None and limit < 1):
-        raise Usage("entry range outside the selected CSV",
+        raise Usage("entry range outside the selected ledger",
                     f"Use --entry-offset 0..{len(ids) - 1} with a positive --entry-limit.")
     end = len(ids) if limit is None else min(offset + limit, len(ids))
     selected = set(ids[offset:end])
@@ -1070,20 +1122,27 @@ def read_argv(result, directory):
             *options, "--expect-manifest", result["manifest_sha256"], "--expect-units", result["units_sha256"]]
 
 
-def source_selectors(item):
+def source_selectors(result, directory, item):
     # Keep data and switches in the same argv element even for leading dashes.
     item["selector_argv"] = {"file": ["--file=" + item["path"]]}
+    if readable_group(item):
+        item["group_argv"] = group_actions(result, directory, item["path"], 0, 8, None)["group_argv"]
     for table in item["tables"]:
+        if table.get("draft_candidate"):
+            table["group_argv"] = group_actions(result, directory, item["path"], 0, 8, None,
+                                                table["name"])["group_argv"]
         if entries := table.get("sample_entry_ids"):
             table["selector_argv"] = {"entries": [["--entry=" + entry] for entry in entries]}
 
 
-def book_argv(result, directory, *, source=None, offset=0, limit=None):
+def book_argv(result, directory, *, source=None, offset=0, limit=None, table=None, marker=None):
     reader, flag, _, *selection = read_argv(result, directory)
     if source is not None:
         selection.extend(["--expect-source", source])
     if limit is not None:
         selection.extend(["--entry-offset", str(offset), "--entry-limit", str(limit)])
+    if table is not None:
+        selection.extend(["--table=" + table, "--expect-group", marker])
     return [reader, flag, str(Path(__file__).resolve().with_name("forensic_book.py")), *selection]
 
 
@@ -1092,17 +1151,39 @@ def rehearsal(result, directory, **selection):
             "required": ["--book", "--token", "--document"], "mode": "dry-run"}
 
 
-def group_marker(result, path, offset, limit):
+def group_marker(result, path, offset, limit, table=None):
     # Continuity check for a local read, not a credential or approval.
     binding = ["fa:intake-group:v1", result["manifest_sha256"], result["units_sha256"],
                result["options"], path, offset, limit]
+    if table is not None:
+        binding.append(table)
     return f"{offset}.{limit}." + hashlib.sha256(encoded(binding).encode()).hexdigest()
 
 
-def group_actions(result, directory, path, offset, limit, next_offset):
-    base = [*read_argv(result, directory), "--file=" + path, "--group"]
-    return {"group_argv": [*base, group_marker(result, path, offset, limit)],
-            "next_argv": [*base, group_marker(result, path, next_offset, limit)] if next_offset is not None else None}
+def group_actions(result, directory, path, offset, limit, next_offset, table=None):
+    base = [*read_argv(result, directory), "--file=" + path]
+    if table is not None:
+        base.append("--table=" + table)
+
+    def page(start):
+        return [*base, "--group", group_marker(result, path, start, limit, table)]
+
+    return {"group_argv": page(offset), "next_argv": page(next_offset) if next_offset is not None else None}
+
+
+def draft_table(item, name):
+    """Select only after file, worksheet, posting and cross-source checks."""
+    tables = [t for t in item["tables"] if t["name"] == name and t.get("draft_candidate")]
+    if len(tables) != 1 or item["issues"]:
+        raise Usage("ineligible ledger table",
+                    "Use tables[].group_argv from the original scan. Resolve any worksheet or row issues first.")
+    return tables[0]
+
+
+def table_context(item, table):
+    return {"table": table["name"], "excluded_tables": len(item["tables"]) - 1,
+            **{key: item[key] for key in ("encoding", "delimiter", "delimiter_source") if key in item},
+            **({"worksheet": table["worksheet"]} if "worksheet" in table else {})}
 
 
 def source_context(item):
@@ -1119,25 +1200,34 @@ def readable_group(item):
             and (item["kind"] in ("omes_period_activity", "csv_gl") or item["tables"][0]["import_candidate"]))
 
 
-def entry_group(result, directory, path, marker):
+def entry_group(result, directory, path, marker, table_name=None):
     match = re.fullmatch(r"(0|[1-9][0-9]*)\.([1-9][0-9]*)\.[0-9a-f]{64}", marker)
     if not match:
         raise Usage("invalid --group", "Use group_argv from the inventory file or ranged rehearsal.")
     offset, limit = int(match[1]), int(match[2])
-    if marker != group_marker(result, path, offset, limit):
+    if marker != group_marker(result, path, offset, limit, table_name):
         return dict(v=1, event="error", exit=8, code="group_mismatch",
                     message="source selection, interpretation or group changed",
                     fix="Use the original group_argv unchanged. Rehearse again if the source or options changed.")
     selected = single_source(result, path)
     item, = selected["files"]
-    if not readable_group(item):
+    if table_name is not None:
+        table = draft_table(item, table_name)
+    elif readable_group(item):
+        table, = item["tables"]
+    else:
         raise Usage("ineligible entry group", "Review the selected --file without --group for all intake issues.")
-    table, = item["tables"]
     ids, end, rows = entry_range(table, offset, limit)
     entry_ids = set(ids[offset:end])
-    actions = group_actions(result, directory, path, offset, limit, end if end < len(ids) else None)
-    if table["import_candidate"]:
-        actions["rehearsal"] = rehearsal(result, directory, source=item["sha256"], offset=offset, limit=limit)
+    actions = group_actions(result, directory, path, offset, limit, end if end < len(ids) else None, table_name)
+    if table_name is not None:
+        actions.update(table_context(item, table))
+    if table["import_candidate"] or table_name is not None:
+        actions["rehearsal"] = rehearsal(result, directory, source=item["sha256"], offset=offset, limit=limit,
+                                         table=table_name, marker=marker)
+        if len(entry_ids) > 1:
+            actions["smaller_argv"] = group_actions(result, directory, path, offset, len(entry_ids) // 2,
+                                                    None, table_name)["group_argv"]
     return {"v": 1, "event": "forensic_entry_group", "path": path, "sha256": item["sha256"],
             "manifest_sha256": result["manifest_sha256"], "units_sha256": result["units_sha256"],
             "options": result["options"], "scope": result["scope"], "source_entries": len(ids),
@@ -1215,10 +1305,7 @@ def inventory_page(result, directory, cursor):
                   read_argv=read_argv(result, directory),
                   counts_scope="whole inventory, including sources outside this page")
     for item in result["files"]:
-        source_selectors(item)
-        if readable_group(item):
-            # This is a read of complete entries, not a proposed posting batch.
-            item["group_argv"] = group_actions(result, directory, item["path"], 0, 8, None)["group_argv"]
+        source_selectors(result, directory, item)
     if marker:
         result["next_argv"] = [*result["read_argv"], "--cursor", marker]
     if "reconciliation" in result:
@@ -1230,7 +1317,8 @@ def inventory_page(result, directory, cursor):
         result["rehearsal"] = rehearsal(result, directory)
     result["next"] = ("Follow next_argv until next_cursor is null. Append files[].selector_argv.file or one "
                       "files[].tables[].selector_argv.entries[] to read_argv. Run group_argv for eight complete "
-                      "entries or scan_argv for a public exhibit. Pass arrays without a shell.")
+                      "entries. For workbooks and delimited ledgers use tables[].group_argv. "
+                      "Use scan_argv for a public exhibit. Pass arrays without a shell.")
     return result
 
 
@@ -1333,7 +1421,8 @@ def main(argv=None):
     mode.add_argument("--cursor", help="resume the next 12 sources or cash movements using next_argv")
     parser.add_argument("--reconcile", choices=("unresolved", "all"),
                         help="page both sides of --cash-account, with citations and per-unit differences")
-    parser.add_argument("--group", help="read complete entries via files[].group_argv or a ranged rehearsal's group_argv")
+    parser.add_argument("--group", help="read complete entries via the file, table or rehearsal group_argv")
+    parser.add_argument("--table", help="exact worksheet part or delimited table supplied by tables[].group_argv")
     parser.add_argument("--expect-manifest", help="refuse a changed relative path or file digest (exit 8)")
     parser.add_argument("--expect-units", help="refuse a changed unit registry before interpreting amounts (exit 8)")
     parser.add_argument("--json", action="store_true", help="one JSON event on stdout (default)")
@@ -1349,6 +1438,9 @@ def main(argv=None):
         cursor = args.pop("cursor")
         review = args.pop("reconcile")
         group = args.pop("group")
+        table = args.pop("table")
+        if table is not None and group is None:
+            raise Usage("--table requires --group", "Run files[].tables[].group_argv unchanged.")
         if review and (not args["cash_account"] or target is not None or entry is not None or args["detail"]):
             raise Usage("--reconcile needs a cash account and a separate view",
                         "Use --cash-account CODE --reconcile unresolved or all. Follow next_argv for more movements.")
@@ -1369,15 +1461,15 @@ def main(argv=None):
         if review:
             result = reconciliation_page(result, args["directory"], review, cursor)
         elif entry is not None:
-            result = explain(result, entry)
+            result = explain(result, entry, args["directory"])
             result["read_argv"] = read_argv(result, args["directory"])
             result["selector_argv"] = {"sources": {path: ["--file=" + path] for path in result["sources"]}}
         elif group is not None:
-            result = entry_group(result, args["directory"], target, group)
+            result = entry_group(result, args["directory"], target, group, table)
         elif target is not None:
             result = single_source(result, target)
             result["read_argv"] = read_argv(result, args["directory"])
-            source_selectors(result["files"][0])
+            source_selectors(result, args["directory"], result["files"][0])
         elif not args["detail"]:
             result = inventory_page(result, args["directory"], cursor)
     except OSError:

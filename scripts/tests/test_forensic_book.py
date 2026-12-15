@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -21,6 +22,41 @@ import forensic_book as book
 CSV = (b"Journal ID,Posting Date,Account Code,Debit,Credit,Currency\n"
        b"one,2026-03-01,1000,1.02,,USD\none,2026-03-01,4000,,1.02,USD\n"
        b"two,2026-03-02,4000,0.03,,USD\ntwo,2026-03-02,1000,,0.03,USD\n")
+
+
+def ledger_workbook(*, state="visible", second_target="worksheets/sheet2.xml", formula=False, statement=False):
+    """Two sparse worksheets, with tab order deliberately different from part order."""
+    stream = io.BytesIO()
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    with zipfile.ZipFile(stream, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("xl/workbook.xml", f'<workbook xmlns="{ns}" xmlns:r="{rel}"><sheets>'
+                         f'<sheet name="Other" sheetId="2" r:id="b" state="{state}"/>'
+                         '<sheet name="Receipts" sheetId="1" r:id="a"/></sheets></workbook>')
+        archive.writestr("xl/_rels/workbook.xml.rels",
+                         '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                         f'<Relationship Id="a" Target="/xl/worksheets/sheet1.xml" Type="{rel}/worksheet"/>'
+                         f'<Relationship Id="b" Target="{second_target}" Type="{rel}/worksheet"/></Relationships>')
+        for number, journal, amount in ((1, "R", "19.46"), (2, "S", "72.03")):
+            records = [(2, ["Journal ID", "Date", "Account", "Amount", "Currency"]),
+                       (4, [journal, "2026-03-15", "1000", amount, "USD"]),
+                       (9, [journal, "2026-03-15", "4000", "-" + amount, "USD"])]
+            if statement and number == 2:
+                records = [(2, ["Reference", "Date", "Payee", "Amount", "Currency"]),
+                           (4, ["R", "2026-03-15", "P", "19.46", "USD"])]
+            rows = []
+            for idx, fields in records:
+                cells = []
+                for col, value in zip("ABCDE", fields, strict=True):
+                    if col == "D" and idx > 2:
+                        expr = "<f>1+1</f>" if formula and number == 2 else ""
+                        cells.append(f'<c r="D{idx}">{expr}<v>{value}</v></c>')
+                    else:
+                        cells.append(f'<c r="{col}{idx}" t="inlineStr"><is><t>{value}</t></is></c>')
+                rows.append(f'<row r="{idx}">{"".join(cells)}</row>')
+            archive.writestr(f"xl/worksheets/sheet{number}.xml",
+                             f'<worksheet xmlns="{ns}"><sheetData>{"".join(rows)}</sheetData></worksheet>')
+    return stream.getvalue()
 
 
 class ForensicBook(unittest.TestCase):
@@ -154,6 +190,89 @@ class ForensicBook(unittest.TestCase):
             with self.assertRaises(book.Refused):
                 book.checked_source(self.scan, doc, oid)
 
+    def test_worksheet_identity_and_range_survive_rehearsal_without_trusting_the_tab_order(self):
+        original = self.root / "--token=not-a-token.xlsx"
+        raw = ledger_workbook()
+        original.write_bytes(raw)
+
+        def read(command, status=0):
+            p = subprocess.run(command, cwd=self.root, capture_output=True, timeout=15, check=False)
+            self.assertEqual((p.returncode, p.stderr), (status, b""), p.stdout)
+            return json.loads(p.stdout)
+
+        scan = read([sys.executable, "-B", book.intake.__file__, original])
+        self.assertEqual(scan["counts"]["import_candidates"], 0)
+        self.assertNotIn("rehearsal", scan)
+        first, other = scan["files"][0]["tables"]
+        self.assertEqual((first["worksheet"], other["worksheet"]), ("Receipts", "Other"))
+        page = read(first["group_argv"])
+        self.assertEqual(page["entry_ids"], ["R"])
+        detail = read([*scan["read_argv"], *scan["files"][0]["selector_argv"]["file"]])
+        self.assertEqual(detail["files"][0]["tables"][0]["group_argv"], first["group_argv"])
+        drill = read([*scan["read_argv"], "--entry=R"])["groups"][0]
+        self.assertEqual(drill["worksheet"], "Receipts")
+        self.assertEqual(read(drill["group_argv"])["rows"], page["rows"])
+        self.assertEqual(read(other["group_argv"])["entry_ids"], ["S"])
+        self.assertEqual(page["table"], first["name"])
+        self.assertEqual(page["excluded_tables"], 1)
+        self.assertEqual([r["row"] for r in page["rows"]], [4, 9])
+        altered = ["--table=" + other["name"] if a.startswith("--table=") else a for a in first["group_argv"]]
+        self.assertEqual(read(altered, 8)["code"], "group_mismatch")
+        prefix = page["rehearsal"]["argv_prefix"]
+        access = ["--document", "d" * 64, "--book", "absent", "--fa", "absent", "--token", "private-token"]
+        for old, new in [("--table=" + first["name"], "--table=" + other["name"]), ("8", "7"),
+                         ("--source-system=legacy-csv", "--source-system=alternative")]:
+            self.assertIn(old, prefix)
+            rejected = read([*(new if a == old else a for a in prefix), *access], 8)
+            self.assertIn("group_argv", rejected["fix"])
+            self.assertNotIn("private-token", json.dumps(rejected))
+        self.assertIn("group_argv", read([*prefix[:-2], *access], 2)["fix"])
+        detail = book.intake.scan(original, detail=True)
+        oid = "d" * 64
+        doc = dict(event="document_read", data=dict(oid=oid, view="full", bytes_hex=raw.hex(), size=len(raw)))
+        with self.assertRaises(book.Refused):
+            book.checked_source(detail, doc, oid)
+        selected = book.checked_source(detail, doc, oid, first["name"])
+        intent, sources, totals = book.proposal(detail, [(selected, oid)])
+        self.assertEqual(intent["evidence"], [oid])
+        self.assertEqual(totals, {"USD": "19.46 USD"})
+        self.assertEqual(sources[0]["worksheet"], "Receipts")
+        self.assertEqual(sources[0]["sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual([leg["memo"] for leg in intent["legs"]],
+                         ["source xl/worksheets/sheet1.xml row 4", "source xl/worksheets/sheet1.xml row 9"])
+        self.assertEqual(original.read_bytes(), raw)
+
+    def test_untrusted_worksheet_bindings_and_late_formula_caches_never_offer_drafts(self):
+        for index, (changes, available) in enumerate((
+                ({"state": "veryHidden"}, ["Receipts"]),
+                ({"second_target": "https://example.invalid/worksheet"}, ["Receipts"]),
+                ({"second_target": "worksheets/sheet1.xml"}, []),
+                ({"formula": True}, []))):
+            path = self.root / f"review{index}.xlsx"
+            path.write_bytes(ledger_workbook(**changes))
+            scan = json.loads(subprocess.check_output([sys.executable, "-B", book.intake.__file__, path],
+                                                      timeout=15))
+            item, = scan["files"]
+            self.assertEqual([t["worksheet"] for t in item["tables"] if "group_argv" in t], available)
+            self.assertNotIn("rehearsal", scan)
+            self.assertNotIn("group_argv", item)
+            self.assertFalse(any(t["import_candidate"] for t in item["tables"]))
+
+    def test_only_the_visible_statement_can_propose_a_counterpart(self):
+        for state in ("visible", "hidden"):
+            path = self.root / f"{state}.xlsx"
+            path.write_bytes(ledger_workbook(state=state, statement=True))
+            scan = book.intake.scan(path, cash_account="1000", bank_positive="credit", detail=True)
+            review = scan["reconciliation"]
+            if state == "visible":
+                candidate, = scan["match_candidates"]
+                self.assertEqual(candidate["bank"]["table"], "xl/worksheets/sheet2.xml")
+                self.assertEqual(review["unresolved"], 0)
+            else:
+                self.assertEqual(scan["match_candidates"], [])
+                self.assertEqual(review["excluded"], {"bank_candidate_tables": 1})
+                self.assertEqual(review["by_side"]["ledger"], {"ledger_only": 1})
+
     def test_entry_ranges_keep_interleaved_legs_and_rows(self):
         lines = CSV.splitlines(keepends=True)
         file = self.root / "interleaved.csv"
@@ -248,6 +367,71 @@ class ForensicBook(unittest.TestCase):
                "--op", "post", "--out", token, "--grant", "issue_capability", "--grant", "read", "--grant", "post")
         native("--token", token, "draft", "new", "case1")
         return oid
+
+    @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
+    def test_original_worksheet_and_utf16_draft_readback_excludes_other_sheet_and_trunk(self):
+        run, native, fa, path, token = self.native_session()
+        chart = self.root / "chart.json"
+        chart.write_text(json.dumps({"accounts": [
+            dict(code="1000", name="Cash", type="Asset", unit="USD"),
+            dict(code="4000", name="Sales", type="Revenue", unit="USD")]}))
+        native("chart", "import", chart)
+        native("period", "create", "--fiscal-year", "2026")
+        native("period", "open", "FY2026-P03")
+        sources = self.root / "originals"
+        sources.mkdir()
+        workbook, text = sources / "activity.xlsx", sources / "checks.tsv"
+        workbook.write_bytes(ledger_workbook())
+        rows = CSV.decode().replace(",", "\t").splitlines(keepends=True)
+        text.write_bytes(b"\xff\xfe" + "".join(rows[i] for i in (0, 1, 3, 2, 4)).encode("utf-16-le"))
+        original = {f.name: f.read_bytes() for f in (workbook, text)}
+        other_oid = native("document", "add", text, "--kind", "Spreadsheet",
+                           "--grade", "AgentUpload", "--as", "test-uploader")["oid"]
+        native("document", "attest", "review", "--document", other_oid, "--as", "test-reviewer", "--grant", "approve")
+        oid = self.retain_and_issue(native, workbook, token)
+        access = ["--fa", fa, "--book", path, "--token", token]
+        inventory = run([sys.executable, "-B", book.intake.__file__, sources])
+        self.assertEqual(inventory["counts"]["import_candidates"], 0)
+        self.assertNotIn("rehearsal", inventory)
+        sheets, export = inventory["files"]
+        first, omitted = (run(t["group_argv"]) for t in sheets["tables"])
+        checks = run(export["tables"][0]["group_argv"])
+        self.assertEqual([r["row"] for r in checks["rows"]], [2, 3, 4, 5])
+        one = run(checks["smaller_argv"])
+        self.assertEqual([r["row"] for r in one["rows"]], [2, 4])
+        self.assertNotIn("smaller_argv", one)
+        two = run(one["next_argv"])
+        self.assertEqual([r["row"] for r in two["rows"]], [3, 5])
+        self.assertIsNone(two["next_argv"])
+        by_id = run([*inventory["read_argv"], "--entry=two"])["groups"][0]
+        self.assertEqual(by_id["group_argv"], two["group_argv"])
+
+        def rehearse(group, doc, status=0):
+            return run([*group["rehearsal"]["argv_prefix"], *access, "--document", doc], status)
+
+        self.assertIn("different source", rehearse(first, other_oid, 8)["message"])
+        reviewed = rehearse(first, oid)
+        for group, doc, approved in ((omitted, oid, reviewed), (one, other_oid, rehearse(checks, other_oid))):
+            refused = run([*group["rehearsal"]["argv_prefix"], *access, "--document", doc, "--draft", "case1",
+                           "--expect-proposal", approved["proposal_sha256"]], 8)
+            self.assertEqual(refused["message"], "analysis proposal changed")
+        for group, receipt in ((first, reviewed), (one, rehearse(one, other_oid)), (two, rehearse(two, other_oid))):
+            self.assertEqual(receipt["group_argv"], group["group_argv"])
+            self.assertNotIn(str(token), json.dumps(receipt))
+            source, = receipt["sources"]
+            self.assertEqual(source["sha256"], hashlib.sha256(original[source["path"]]).hexdigest())
+            accepted = run([*receipt["append"]["argv_prefix"], *access, "--draft", "case1"])
+            self.assertEqual(accepted["event"], "analysis_draft")
+            self.assertEqual(accepted["sources"], [source])
+            self.assertEqual(accepted["next_argv"], group["next_argv"])
+        args = ["--token", token, "tb", "--period", "FY2026-P03", "--activity"]
+        trunk = native(*args)
+        self.assertTrue(all(Decimal(row[k].split()[0]) == 0 for row in trunk["rows"] for k in ("debits", "credits")))
+        draft = native(*args, "--branch", "draft:case1")
+        self.assertTrue(draft["balanced"])
+        self.assertEqual({row["code"]: (row["debits"], row["credits"]) for row in draft["rows"]},
+                         {"1000": ("20.48 USD", "0.03 USD"), "4000": ("0.03 USD", "20.48 USD")})
+        self.assertEqual({f.name: f.read_bytes() for f in sources.iterdir()}, original)
 
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_bank_demo_export_pages_agree_with_the_native_trial_balance(self):

@@ -172,8 +172,18 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(summary["counts"]["import_candidates"], 0)
         self.assertEqual(summary["counts"]["issues"], {"requires_export": 1})
         self.assertNotIn("group_argv", ledger)
+        self.assertFalse(ledger["tables"][0]["import_candidate"])
+        self.assertNotIn("rehearsal", summary)
+        action = ledger["tables"][0]["group_argv"]
+        group = json.loads(subprocess.check_output(action, cwd=self.root, timeout=15))
+        self.assertEqual(group["table"], "delimited")
+        self.assertEqual(group["encoding"], "UTF-16LE")
+        self.assertEqual(group["delimiter"], ";")
+        self.assertEqual(group["rehearsal"]["mode"], "dry-run")
+        self.assertEqual(group["sha256"], ledger["sha256"])
         event = self.run_cli(*opts, "--entry=J1")
         legs = event["groups"][0]["legs"]
+        self.assertEqual(group["rows"], legs)
         self.assertEqual([(r["row"], r["signed_minor"], r["party"]) for r in legs],
                          [(3, "1946", "Québec 東京"), (5, "-1946", "Québec 東京")])
         self.assertEqual(event["match_candidates"][0]["bank"]["row"], 2)
@@ -193,6 +203,22 @@ class IntakeTests(unittest.TestCase):
         self.assertFalse(table["import_candidate"])
         self.assertNotIn("import_fields", table)
         self.assertEqual([r["row"] for r in table["rows"]], [3, 5])
+
+    def test_table_review_never_suggests_partial_or_competing_entries(self):
+        self.add("first.tsv", LEDGER.replace(",", "\t"))
+        self.add("second.psv", LEDGER.replace(",", "|"))
+        self.add("unbalanced.tsv", LEDGER.replace("J1", "J2").replace(",", "\t").replace("19.46", "19.45", 1))
+        self.add("ambiguous.txt", LEDGER.replace("J1", "J3").replace("2025-03-01", "03/01/2025").replace(",", ";"))
+        self.add("bank.tsv", BANK)
+        report = self.run_cli("--bank-positive=credit", "--cash-account=1000")
+        self.assertEqual(report["counts"]["issues"]["shared_entry_id"], 2)
+        self.assertEqual(report["counts"]["issues"]["ambiguous_dates"], 1)
+        self.assertEqual(report["counts"]["issues"]["unbalanced_entry"], 1)
+        for item in report["files"]:
+            self.assertNotIn("group_argv", item)
+            for table in item["tables"]:
+                self.assertNotIn("group_argv", table)
+                self.assertFalse(table["import_candidate"])
 
     def test_retained_exhibit_csv_to_cited_change_without_book_or_pdf(self):
         cases = {"glantz_1za192": (75, 1, 0), "square_one": (1050, 1, 75), "magnify": (2364, 6, 335)}

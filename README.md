@@ -2967,6 +2967,17 @@ After reviewing the dry run, `append.argv_prefix` preserves the document
 selection and proposal digest. It requires the book, token file and an
 existing draft. Supply `--fa` separately if the binary is outside `PATH`.
 
+For a literal XLSX worksheet or a delimited ledger such as UTF-16 TSV, use
+`files[].tables[].group_argv` on the selected table and retain the original
+file as evidence. Check the worksheet name, physical row numbers and
+`excluded_tables`. Only a visible, internally linked ledger sheet can offer
+draft review. Formula caches and over-precision amounts cannot supply postings.
+The table's `requires_export` warning refers to native CSV migration.
+
+To inspect just one entry, run `groups[].group_argv` from an `--entry` result
+when present. For smaller batches, follow `smaller_argv` before appending.
+Continue from the accepted batch's `next_argv` so no group is counted twice.
+
 For cash review, supply `--cash-account CODE` and declare the sign of signed
 statement amounts with `--bank-positive credit` (inflow) or `debit` (outflow).
 `reconciliation` counts movements on each side, lists excluded inputs and

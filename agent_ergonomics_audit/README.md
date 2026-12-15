@@ -75,6 +75,21 @@ and limit. The same controls on a ranged rehearsal recover exactly the selected
 group without forwarding book or token arguments. Inspect all issues in the
 inventory before using a group. Pagination gives no approval to append.
 
+For XLSX or a delimited ledger, inspect `files[].tables[]` and run the selected
+table's `group_argv`. For a single journal ID, follow `groups[].group_argv` from
+the `--entry` result if present. The action binds the table, original file and
+complete entry range. Check `worksheet` against the visible tab, `table` against
+the worksheet part and `row` against the physical source. Text inputs report
+the original encoding and delimiter. Review `excluded_tables` and other issues
+in the inventory. Each rehearsal selects one table. A `requires_export`
+warning applies to CSV migration, which has separate eligibility checks.
+
+For workbooks, keep literal values, explicit identifiers and exact decimal
+amounts. An unsupported formula anywhere in a worksheet blocks that workbook.
+A hidden tab, missing worksheet binding or invalid amount prevents a draft
+from that table. Check excess precision against the original records before
+selecting a different source. Intake never rounds it to fit a currency.
+
 Supply known missing values with `--unit USD` or `--date-order MDY` or `DMY`.
 For cash proposals use the independently identified ledger `--cash-account CODE`
 and `--bank-positive credit` for inflows or `debit` for outflows. Repeat the same
@@ -86,8 +101,10 @@ relative paths and original bytes. Preserve the options and unit digest separate
 
 The analysis book must already have authorized accounts, units, parties, periods
 and a retained source document readable in full. Use the issued Agent token file.
-Pass one `--document` per selected, eligible ledger CSV. Exact bytes must match
-one source in the inventory. Other files stay outside the proposal. Review the
+For a table, supply the retained original workbook or text document to the
+group's `rehearsal.argv_prefix`. Keep `--table` and `--expect-group` unchanged.
+For CSVs, pass one `--document` per selected, eligible ledger. Exact bytes must
+match one source in the inventory. Other files stay outside the proposal. Review the
 reported exclusions. An empty or unrelated set of matches cannot fill a gap.
 
 When the inventory offers `rehearsal`, start with `rehearsal.argv_prefix`.
@@ -114,7 +131,11 @@ This driver has no operations for issuing authority, attesting evidence or promo
 
 Native planning can succeed for a group that exceeds the draft's 65,536-byte
 extension limit or the storage engine's smaller encoded row limit. If the
-entries are independently reviewable, select one CSV and add
+entries are independently reviewable, follow the group's `smaller_argv` before
+append to review fewer complete entries from the same offset. Continue with
+the new rehearsal and the accepted receipt's `next_argv`. An absent
+`smaller_argv` on an eligible draft group means one entry remains.
+For a manually selected CSV you can also add
 `--entry-offset 0 --entry-limit 8` to both calls. Check the
 first and last IDs, counts and `sources[0].next_offset`. Start each subsequent
 group with a new rehearsal. Offsets count whole IDs in first appearance order,
