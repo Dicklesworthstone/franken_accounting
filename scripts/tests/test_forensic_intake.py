@@ -3,6 +3,7 @@
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,26 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(result.stderr, b"")
         self.assertEqual(len(result.stdout.splitlines()), 1)
         return json.loads(result.stdout)
+
+    def test_closed_pipeline_preserves_refusals_and_reports_incomplete_success(self):
+        def closed(driver, args, expected):
+            path = Path(intake.__file__).with_name("forensic_" + driver + ".py")
+            read, write = os.pipe()
+            os.close(read)
+            with os.fdopen(write, "wb") as pipe:
+                result = subprocess.run([sys.executable, "-B", str(path), *args], stdout=pipe,
+                                        stderr=subprocess.PIPE, timeout=15, check=False)
+            self.assertEqual((result.returncode, result.stderr), (expected, b""), result)
+
+        for driver in ("intake", "case_run", "book"):
+            closed(driver, ["--help", "--json"], 5)
+            closed(driver, ["--help"], 5)
+            closed(driver, ["--json"], 2)
+        self.add("ledger.csv", LEDGER)
+        closed("intake", [str(self.root), "--expect-manifest", "0" * 64], 8)
+        # A single large response can fail during the write itself, before flush.
+        self.add("long.csv", LEDGER.replace("sale", "a" * 64000))
+        closed("intake", [str(self.root), "--detail"], 5)
 
     def test_json_help_matches_each_driver_without_accessing_a_book_or_echoing_values(self):
         def call(name, *args, code=0):

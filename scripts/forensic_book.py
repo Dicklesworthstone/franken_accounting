@@ -275,8 +275,7 @@ def main(argv=None):
         else:
             result = dict(v=1, event="error", exit=5, message=type(exc).__name__,
                           fix="check inputs and fa version. Inspect the draft before retrying any interrupted append.")
-    print(intake.encoded(result))
-    return result.get("exit", 0)
+    return intake.emit_line(intake.encoded(result), result.get("exit", 0))
 
 
 if __name__ == "__main__":

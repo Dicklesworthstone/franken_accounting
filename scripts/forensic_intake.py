@@ -76,6 +76,36 @@ def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+def emit_line(text, status=0):
+    """Deliver a complete response before exit, preserving any prior refusal."""
+    if sys.stdout is None:
+        return status or 5
+    try:
+        if sys.stdout is not sys.__stdout__:
+            # Honor text redirection when a caller invokes main() in process.
+            print(text, flush=True)
+        else:
+            # A buffered flush at Python shutdown replaces the exit code with
+            # 120 on EPIPE. Write once at the CLI boundary, handling short writes.
+            remaining = memoryview((text + "\n").encode("utf-8"))
+            while remaining:
+                count = os.write(sys.stdout.fileno(), remaining)
+                if not count:
+                    return status or 5
+                remaining = remaining[count:]
+    except OSError:
+        return status or 5
+    return status
+
+
+class OutputParser(argparse.ArgumentParser):
+    def print_help(self, file=None):
+        if file is not None and file is not sys.stdout:
+            return super().print_help(file)
+        if emit_line(self.format_help().removesuffix("\n")):
+            self.exit(5)
+
+
 class Usage(ValueError):
     """An input error with an action the next agent can take without guessing."""
 
@@ -925,13 +955,13 @@ def robot_help(parser, argv, *, tool, commands=None, repeatable=()):
         flags[name] = spec
     groups = [{"flags": [a.option_strings[-1] for a in group._group_actions], "required": group.required}
               for group in selected._mutually_exclusive_groups]
-    print(encoded(dict(v=1, event="help", tool=tool, command=topic, commands=[] if topic else list(commands),
-                       positionals=positionals, flags=flags, mutually_exclusive=groups,
-                       description=selected.description or parser.description, notes=selected.epilog)))
-    parser.exit()
+    event = dict(v=1, event="help", tool=tool, command=topic, commands=[] if topic else list(commands),
+                 positionals=positionals, flags=flags, mutually_exclusive=groups,
+                 description=selected.description or parser.description, notes=selected.epilog)
+    parser.exit(emit_line(encoded(event)))
 
 
-class Arguments(argparse.ArgumentParser):
+class Arguments(OutputParser):
     """Reject ambiguous controls before I/O. Never quote argument values in errors."""
 
     def parse_args(self, args=None, namespace=None, *, repeatable=()):
@@ -1011,13 +1041,13 @@ def main(argv=None):
             args["detail"] = True
         result = scan(**args)
         if result["event"] == "error":
-            print(encoded(result))
-            return result["exit"]
+            return emit_line(encoded(result), result["exit"])
         if expected is not None and result["manifest_sha256"] != expected:
-            print(encoded({"v": 1, "event": "error", "exit": 8, "code": "manifest_mismatch",
-                           "message": "source inventory changed",
-                           "fix": "check source paths and SHA-256 digests against an independently retained inventory"}))
-            return 8
+            return emit_line(encoded({
+                "v": 1, "event": "error", "exit": 8, "code": "manifest_mismatch",
+                "message": "source inventory changed",
+                "fix": "check source paths and SHA-256 digests against an independently retained inventory",
+            }), 8)
         if entry is not None:
             result = explain(result, entry)
             result["read_argv"] = read_argv(result, args["directory"])
@@ -1031,19 +1061,16 @@ def main(argv=None):
         elif not args["detail"]:
             result = inventory_page(result, args["directory"], cursor)
     except OSError:
-        print(encoded(dict(v=1, event="error", exit=2, code="unreadable_input",
-                           message="unable to read the inventory or unit registry",
-                           fix="Check the input path and read access to the sources and unit registry. "
-                               "Supply regular files without links or devices.")))
-        return 2
+        result = dict(v=1, event="error", exit=2, code="unreadable_input",
+                      message="unable to read the inventory or unit registry",
+                      fix="Check the input path and read access to the sources and unit registry. "
+                          "Supply regular files without links or devices.")
     except ValueError as error:
-        print(encoded({"v": 1, "event": "error", "exit": 2, "message": str(error),
-                       "help_argv": [sys.executable, "-B", str(Path(__file__).resolve()), "--json", "--help"],
-                       "fix": getattr(error, "fix", "Check the named constraint and retry the same evidence "
-                                      "with forensic_intake.py INPUT --json. Use --help for supported options.")}))
-        return 2
-    print(encoded(result))
-    return result.get("exit", 0)
+        result = {"v": 1, "event": "error", "exit": 2, "message": str(error),
+                  "help_argv": [sys.executable, "-B", str(Path(__file__).resolve()), "--json", "--help"],
+                  "fix": getattr(error, "fix", "Check the named constraint and retry the same evidence "
+                                 "with forensic_intake.py INPUT --json. Use --help for supported options.")}
+    return emit_line(encoded(result), result.get("exit", 0))
 
 
 if __name__ == "__main__":

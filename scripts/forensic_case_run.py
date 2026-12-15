@@ -24,6 +24,7 @@ from pathlib import Path
 import blmis_magnify_replay as magnify
 import blmis_replay as replay
 import blmis_square_one_replay as square
+from forensic_intake import OutputParser, emit_line, robot_help
 import public_ledger as ledger
 import public_ledger_portable_proof as portable
 
@@ -59,7 +60,7 @@ class PDFPathError(OSError):
     """The original exhibit cannot be opened at the given location."""
 
 
-class Parser(argparse.ArgumentParser):
+class Parser(OutputParser):
     def error(self, message):
         # argparse diagnostics can include trailing values or an explicit switch payload.
         if message.startswith("argument --limit:"):
@@ -124,8 +125,6 @@ def reject_unknown(kind, value, commands, action=None):
 
 
 def parse_args(argv):
-    from forensic_intake import robot_help
-
     parser = Parser(
         description=__doc__, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Example from the repository root (new paths only)
@@ -580,10 +579,8 @@ def main(argv=None) -> int:
             event.update(code="pdf_unavailable", fix="Pass --pdf with an absolute path to the readable original PDF.")
         scope = [action] if action in ("scan", "run", "verify", "metrics") else []
         event["help_argv"] = [sys.executable, "-B", str(Path(__file__).resolve()), "--json", *scope, "--help"]
-        print(json.dumps(event, sort_keys=True))
-        return code
-    print(json.dumps({"v": 1, **result}, separators=(",", ":"), sort_keys=True))
-    return 0
+        return emit_line(json.dumps(event, sort_keys=True), code)
+    return emit_line(json.dumps({"v": 1, **result}, separators=(",", ":"), sort_keys=True))
 
 
 if __name__ == "__main__":
