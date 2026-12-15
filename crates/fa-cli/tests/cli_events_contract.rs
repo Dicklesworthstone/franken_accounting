@@ -1408,10 +1408,9 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     assert_eq!(states[0].get("prev_state_oid"), Some(&Json::Null), "{out}");
     // fa-qtfd: a witness key, then that witness's cosignature of the state.
     let witness_key = dir.join("witness.key").display().to_string();
-    assert_eq!(
-        run(false, &["checkpoint", "witness-key", "--out", &witness_key]).0,
-        0
-    );
+    let (code, witness_key_out) = run(false, &["checkpoint", "witness-key", "--out", &witness_key]);
+    assert_eq!(code, 0, "{witness_key_out}");
+    let witness_pubkey = text(&doc(&witness_key_out), "public_key").to_string();
     // fa-kae: a principal's signing key, and its registration by a principal
     // of its own (the operator's later approvals here stay unsigned).
     let principal_key = dir.join("principal.key").display().to_string();
@@ -1453,6 +1452,67 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         .0,
         0
     );
+    // fa-qtfd: journaled WitnessPolicy plan, dual-Human activation, and show.
+    let (code, wp_empty) = run(true, &["checkpoint", "policy-show"]);
+    assert_eq!(code, 0, "{wp_empty}");
+    assert_eq!(doc(&wp_empty).get("found"), Some(&Json::Bool(false)));
+    let wp_plan_path = dir.join("witness-policy.plan").display().to_string();
+    let witness_spec = format!("{witness_pubkey}:contract-w1");
+    let (code, wp_plan_out) = run(
+        true,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--witness",
+            &witness_spec,
+            "--quorum",
+            "1",
+            "--reason",
+            "contract witness policy",
+            "--dry-run",
+            "--plan-out",
+            &wp_plan_path,
+            "--grant",
+            "rule_change",
+            "--as",
+            "operator",
+        ],
+    );
+    assert_eq!(code, 0, "{wp_plan_out}");
+    let wp_digest = text(&doc(&wp_plan_out), "proposal_digest").to_string();
+    let (code, wp_app1) = run(
+        true,
+        &["approve", "--proposal", &wp_digest, "--as", "controller"],
+    );
+    assert_eq!(code, 0, "{wp_app1}");
+    let (code, wp_app2) = run(
+        true,
+        &["approve", "--proposal", &wp_digest, "--as", "auditor"],
+    );
+    assert_eq!(code, 0, "{wp_app2}");
+    let wp_v1 = text(&doc(&wp_app1), "approval_vid").to_string();
+    let wp_v2 = text(&doc(&wp_app2), "approval_vid").to_string();
+    let (code, wp_act_out) = run(
+        true,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--plan",
+            &wp_plan_path,
+            "--approval",
+            &wp_v1,
+            "--approval",
+            &wp_v2,
+            "--grant",
+            "rule_change",
+            "--as",
+            "operator",
+        ],
+    );
+    assert_eq!(code, 0, "{wp_act_out}");
+    let (code, wp_show_out) = run(true, &["checkpoint", "policy-show"]);
+    assert_eq!(code, 0, "{wp_show_out}");
+    assert_eq!(doc(&wp_show_out).get("found"), Some(&Json::Bool(true)));
     assert_eq!(
         run(true, &["checkpoint", "list", "--period", "FY2026-P03"]).0,
         2

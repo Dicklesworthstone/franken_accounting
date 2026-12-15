@@ -765,14 +765,14 @@ example = "fa adjustment propose --engagement FY2026-audit --intent accrual.json
 
 [[verb]]
 name = "checkpoint"
-summary = "Publish a recomputable accumulator state over the book's entry prefix and its TransparencyCheckpoint signed by the book's key."
+summary = "Publish a recomputable accumulator state over the book's entry prefix and its TransparencyCheckpoint signed by the book's key, cosign it with witness keys, or manage the book's journaled WitnessPolicy."
 writes = true
-subcommands = ["create", "list", "witness", "witness-key"]
-flags = ["--grant", "--key", "--state", "--previous", "--onto", "--out"]
-switches = []
-events = ["checkpoint_created", "checkpoints", "checkpoint_witnessed", "witness_key_created"]
-exits = [0, 2, 4, 5, 6, 7, 8]
-usage = ["checkpoint create --grant witness [--as <principal>]", "checkpoint list   (the journaled states, newest first; recomputes nothing: fa verify accumulator does)", "The state covers entries; its TransparencyCheckpoint is signed by the book's Ed25519 key (public_key) and is exported with `fa proof signed-checkpoint`. It is not an evidence bundle and covers no document receipts.", "checkpoint witness-key --out <new file>   (plan §13.5: a new Ed25519 witness key, its seed as 64 hex characters in a new 0600 file; the book is not opened, and the key is the witness's, never the book's)", "checkpoint witness --key <witness key file> [--state <oid>] [--previous <the cosigned checkpoint this key produced last>] [--onto <a checkpoint of the state other witnesses cosigned>] --out <new file> --grant witness   (plan §13.5, the witness's cosignature: the state's checkpoint signed by the book's key with the witness's Ed25519 signature added over the same body, an attestation that this root was observed and never a statement about the ledger's content. With --previous, the book must prove that its history extends the statement the witness signed last; a rollback or rewritten history is refused (FA-REF-124, exit 8) and nothing is signed. With --onto, the signature is added to a checkpoint other witnesses already cosigned, whose body must be exactly the one the book signed for that state, so one file can carry a quorum. The key file must be 0600 and owned by the caller. Nothing is written to the book: the cosigned checkpoint is the witness's to keep and distribute; `fa-verify checkpoint <file> --key <book key> --witness <witness key>... --quorum <n>` checks it offline. A cosignature is witnessed detection (a fork is detected when checkpoints meet), never prevention)"]
+subcommands = ["create", "list", "witness", "witness-key", "policy-set", "policy-show"]
+flags = ["--grant", "--key", "--state", "--previous", "--onto", "--out", "--witness", "--quorum", "--reason", "--overlap-through", "--date", "--description", "--plan", "--plan-out", "--approval", "--as-known-at"]
+switches = ["--dry-run"]
+events = ["checkpoint_created", "checkpoints", "checkpoint_witnessed", "witness_key_created", "witness_policy_planned", "witness_policy_activated", "witness_policy_detail"]
+exits = [0, 2, 3, 4, 5, 6, 7, 8]
+usage = ["checkpoint create --grant witness [--as <principal>]", "checkpoint list   (the journaled states, newest first; recomputes nothing: fa verify accumulator does)", "The state covers entries; its TransparencyCheckpoint is signed by the book's Ed25519 key (public_key) and is exported with `fa proof signed-checkpoint`. It is not an evidence bundle and covers no document receipts.", "checkpoint witness-key --out <new file>   (plan §13.5: a new Ed25519 witness key, its seed as 64 hex characters in a new 0600 file; the book is not opened, and the key is the witness's, never the book's)", "checkpoint witness --key <witness key file> [--state <oid>] [--previous <the cosigned checkpoint this key produced last>] [--onto <a checkpoint of the state other witnesses cosigned>] --out <new file> --grant witness   (plan §13.5, the witness's cosignature: the state's checkpoint signed by the book's key with the witness's Ed25519 signature added over the same body, an attestation that this root was observed and never a statement about the ledger's content. With --previous, the book must prove that its history extends the statement the witness signed last; a rollback or rewritten history is refused (FA-REF-124, exit 8) and nothing is signed. With --onto, the signature is added to a checkpoint other witnesses already cosigned, whose body must be exactly the one the book signed for that state, so one file can carry a quorum. The key file must be 0600 and owned by the caller. Nothing is written to the book: the cosigned checkpoint is the witness's to keep and distribute; `fa-verify checkpoint <file> --key <book key> --witness <witness key>... --quorum <n>` checks it offline. A cosignature is witnessed detection (a fork is detected when checkpoints meet), never prevention)", "checkpoint policy-set --witness <64-hex-pubkey>:<label>... --quorum <N> --reason <text> [--overlap-through <seq>] [--date YYYY-MM-DD] [--key K] [--description <text>] --dry-run [--plan-out <new-file>] --grant rule_change --grant read | checkpoint policy-set --plan <file|-> --approval <vid> --approval <vid> --grant rule_change   (plan §13.5, FA-INV-14.witnessed, fa-qtfd: journal and activate or rotate the book's PolicyControl WitnessPolicy under dual Human control; subsequent checkpoints bind witness_policy_oid and cosigning enforces active + overlap roster membership)", "checkpoint policy-show [--as-known-at HEAD|<seq>] [--out <new-file>]   (Doctrine-8 capability-admitted read of the active journaled WitnessPolicy at HEAD or a recorded sequence; --out writes the exact canonical fa:witness-policy:v1 bytes for `fa-verify witness --policy-file`)"]
 example = "fa checkpoint create --grant witness --book ./books/myco --json"
 
 [[verb]]
@@ -2482,6 +2482,24 @@ doc = "A new Ed25519 witness key (plan §13.5, fa checkpoint witness-key): its 3
 fields = ["public_key:hex", "signer_key_id:hex", "out:string"]
 
 [[event]]
+name = "witness_policy_planned"
+book = true
+doc = "A planned WitnessPolicy activation or rotation (plan §13.5, FA-INV-14.witnessed, fa-qtfd); nothing is written. Two independent Human approvers approve proposal_digest (`fa approve --proposal`), then activate with `fa checkpoint policy-set --plan <file|-> --approval <vid> --approval <vid> --grant rule_change`."
+fields = ["generation:int", "quorum:int", "anchor_count:int", "policy_digest:hex", "previous_policy_oid:hex?", "overlap_through_seq:seq?", "proposal_digest:hex", "anchors:[witness_anchor]", "bytes:hex", "plan:string?"]
+
+[[event]]
+name = "witness_policy_activated"
+book = true
+doc = "A journaled WitnessPolicy generation activated as a PolicyControl entry under dual Human control (plan §13.5, FA-INV-14.witnessed, fa-qtfd), or an exact retry with already_recorded=true. Subsequent checkpoints bind policy_digest as CheckpointBody.witness_policy_oid, and canonical_bytes is the exact fa:witness-policy:v1 artifact accepted by `fa-verify witness --policy-file`."
+fields = ["generation:int", "quorum:int", "anchor_count:int", "policy_digest:hex", "previous_policy_oid:hex?", "overlap_through_seq:seq?", "anchors:[witness_anchor]", "canonical_bytes:hex", "control_entry:hex", "recorded_at:seq", "security_policy_epoch:int", "already_recorded:bool"]
+
+[[event]]
+name = "witness_policy_detail"
+book = true
+doc = "The active journaled WitnessPolicy at HEAD or the requested --as-known-at sequence (plan §13.5, fa-qtfd). When found is false, no WitnessPolicy was active at that coordinate. canonical_bytes (and optional --out file) holds the exact fa:witness-policy:v1 bytes verified offline by `fa-verify witness --policy-file`."
+fields = ["found:bool", "generation:int?", "quorum:int?", "anchor_count:int?", "policy_digest:hex?", "previous_policy_oid:hex?", "overlap_through_seq:seq?", "justification:string?", "anchors:[witness_anchor]", "canonical_bytes:hex?", "control_entry:hex?", "recorded_at:seq?", "out:string?"]
+
+[[event]]
 name = "principal_key_created"
 doc = "A new Ed25519 principal signing key (plan §14.5, fa principal key new): its 32-byte seed written as 64 hex characters to the new 0600 file `out`, its public key and key_id (BLAKE3 fa:principal-key-id:v1 over the public key). No book is read or written; register it with fa principal key add."
 fields = ["public_key:hex", "key_id:hex", "out:string"]
@@ -3575,6 +3593,11 @@ doc = "The accumulator statement a witness signed last (fa checkpoint witness --
 fields = ["through_seq:seq", "leaf_count:int", "root:hex"]
 
 [[shape]]
+name = "witness_anchor"
+doc = "One independent Ed25519 witness anchor in a journaled WitnessPolicy (plan §13.5, fa-qtfd): its 32-byte public key, derived signer key id, and trimmed operator label."
+fields = ["public_key:hex", "key_id:hex", "label:string"]
+
+[[shape]]
 name = "ads_proof"
 doc = "The proof written beside an ADS or SAF-T extract (fa export ads|saft --with-proofs, plan §13.1): the complete-prefix bundle and its signed production receipt (file names in the package), the bundle's digest, the recorded accumulator state and the sequence it proves complete through (the extract's known_at), its completeness grade (seq_range_complete for the whole chart, scope_index_complete for one account's extract), and the checkpoint public key fa-verify ads checks them with."
 fields = ["bundle:string", "receipt:string", "bundle_digest:hex", "state:hex", "through_seq:seq", "completeness:string", "checkpoint_public_key:hex"]
@@ -4589,6 +4612,12 @@ tier = "permanent_host_only"
 reason = "host-only: writes a new secret key file on the host for a witness; MCP output is inline only and never carries a secret"
 
 [[mcp.excluded]]
+verb = "checkpoint"
+subcommand = "policy-set"
+tier = "permanent_host_only"
+reason = "host-only: activating or rotating a book's journaled WitnessPolicy requires Human rule_change authority and two independent Human approvals on trunk (plan §13.5, FA-INV-14.witnessed, fa-qtfd); bound sessions inspect active and historical witness policies through fa_notary_witness_policy"
+
+[[mcp.excluded]]
 verb = "principal"
 subcommand = "key"
 tier = "permanent_host_only"
@@ -5515,6 +5544,18 @@ positionals = []
 required = []
 dont = ["Don't read a listed state as verified: the listing recomputes nothing; fa_book_verify with target accumulator recomputes each state from the journal."]
 mistakes = ["Expecting signatures or witnesses here: the listing names each state's oid, prefix and root; export a signed checkpoint with fa_notary_export."]
+
+[[mcp.tool]]
+cluster = "fa.notary"
+name = "witness_policy"
+verb = "checkpoint"
+subcommands = ["policy-show"]
+positionals = []
+flags = ["--as-known-at"]
+switches = []
+required = []
+dont = ["Requires read authority. Inspects the active journaled WitnessPolicy at HEAD or a specific recorded sequence as_known_at (bitemporal policy chain; returns found=false before first activation).", "Don't pass host file output paths: canonical_bytes is returned inline as complete hex for offline `fa-verify witness --policy-file` verification. Activating or rotating a witness policy is a dual-Human host operation (`fa checkpoint policy-set`)."]
+mistakes = ["Supplying an RFC3339 timestamp to as_known_at: pass HEAD or a recorded integer commit sequence.", "Expecting a token pinned with known_at_most to read HEAD: pass an explicit as_known_at at or below the pin."]
 
 [[mcp.tool]]
 cluster = "fa.notary"
@@ -7323,6 +7364,16 @@ ops = ["witness"]
 [[bound]]
 verbs = ["checkpoint"]
 subcommands = ["list"]
+ops = ["read"]
+
+[[bound]]
+verbs = ["checkpoint"]
+subcommands = ["policy-set"]
+ops = ["rule_change"]
+
+[[bound]]
+verbs = ["checkpoint"]
+subcommands = ["policy-show"]
 ops = ["read"]
 
 [[bound]]

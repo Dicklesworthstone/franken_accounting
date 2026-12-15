@@ -292,6 +292,7 @@ pub use fa_money::allocation::{
 };
 pub use fa_notary::checkpoint::signer_key_id;
 pub use fa_notary::code as notary_code;
+pub use fa_notary::sign::ed25519::check_public_key as check_ed25519_public_key;
 pub use fa_notary::{
     AccumulatorVerification, BalanceRequest, BundleRequest, BundleScope, Checkpointed, LeafKinds,
     ScopeRequest, SigningKey, Statement as AccumulatorStatement,

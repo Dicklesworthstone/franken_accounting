@@ -3636,3 +3636,398 @@ fn sample_and_export_with_proofs_admit_pinned_and_refuse_out_of_scope_pre_stamp(
         "export part370 committed spurious AccessEvent"
     );
 }
+
+#[test]
+fn witness_policy_cli_lifecycle_and_offline_fa_verify_policy_file() {
+    let dir = temp_dir();
+    let book = dir.join("book");
+    let (code, created) = run(&book, &["book", "create", "--name", "Witness Policy CLI"]);
+    assert_eq!(code, 0, "{}", created.render());
+
+    let gen_key = |name: &str| -> (String, String) {
+        let path = dir.join(format!("{name}.key")).display().to_string();
+        let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .args(["checkpoint", "witness-key", "--out", &path, "--json"])
+            .env_remove("FA_BOOK")
+            .output()
+            .expect("run fa checkpoint witness-key");
+        let stdout = String::from_utf8(output.stdout).expect("UTF-8");
+        let stderr = String::from_utf8(output.stderr).expect("UTF-8");
+        assert_eq!(output.status.code(), Some(0), "{stdout}\n{stderr}");
+        let line = parse_line(&stdout, &stderr);
+        (path, text(&line, "public_key").to_string())
+    };
+    let (w1_key, w1_pub) = gen_key("w1");
+    let (w2_key, w2_pub) = gen_key("w2");
+    let (_w3_key, w3_pub) = gen_key("w3");
+    let (outsider_key, outsider_pub) = gen_key("outsider");
+
+    // 1. Before activation, policy-show reports found=false and policy-set refuses without rule_change.
+    let (code, empty) = run(&book, &["checkpoint", "policy-show"]);
+    assert_eq!(code, 0, "{}", empty.render());
+    assert_eq!(get(&empty, "found"), &Json::Bool(false));
+
+    let s1 = format!("{w1_pub}:alpha");
+    let s2 = format!("{w2_pub}:beta");
+    let s3 = format!("{w3_pub}:gamma");
+    let (code, no_grant) = run(
+        &book,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--witness",
+            &s1,
+            "--witness",
+            &s2,
+            "--witness",
+            &s3,
+            "--quorum",
+            "2",
+            "--reason",
+            "unauthorized attempt",
+            "--dry-run",
+        ],
+    );
+    assert_eq!(
+        code,
+        7,
+        "missing rule_change must refuse exit 7: {}",
+        no_grant.render()
+    );
+    assert_eq!(text(&no_grant, "refusal_id"), "FA-REF-011");
+
+    // 2. Plan gen-0 (2-of-3), approve with two independent Humans, activate.
+    let p0_path = dir.join("p0.plan").display().to_string();
+    let (code, planned0) = run(
+        &book,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--witness",
+            &s1,
+            "--witness",
+            &s2,
+            "--witness",
+            &s3,
+            "--quorum",
+            "2",
+            "--reason",
+            "initial 2-of-3 quorum",
+            "--dry-run",
+            "--plan-out",
+            &p0_path,
+            "--grant",
+            "rule_change",
+            "--as",
+            "steward",
+        ],
+    );
+    assert_eq!(code, 0, "{}", planned0.render());
+    assert_eq!(integer(&planned0, "generation"), 0);
+    assert_eq!(integer(&planned0, "quorum"), 2);
+    assert_eq!(integer(&planned0, "anchor_count"), 3);
+    let p0_digest = text(&planned0, "proposal_digest").to_string();
+    let gen0_policy_digest = text(&planned0, "policy_digest").to_string();
+
+    let (code, app_a) = run(
+        &book,
+        &["approve", "--proposal", &p0_digest, "--as", "approver-a"],
+    );
+    assert_eq!(code, 0, "{}", app_a.render());
+    let (code, app_b) = run(
+        &book,
+        &["approve", "--proposal", &p0_digest, "--as", "approver-b"],
+    );
+    assert_eq!(code, 0, "{}", app_b.render());
+    let vid_a = text(&app_a, "approval_vid").to_string();
+    let vid_b = text(&app_b, "approval_vid").to_string();
+
+    let (code, act0) = run(
+        &book,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--plan",
+            &p0_path,
+            "--approval",
+            &vid_a,
+            "--approval",
+            &vid_b,
+            "--grant",
+            "rule_change",
+            "--as",
+            "steward",
+        ],
+    );
+    assert_eq!(code, 0, "{}", act0.render());
+    assert_eq!(integer(&act0, "generation"), 0);
+    assert_eq!(text(&act0, "policy_digest"), gen0_policy_digest);
+    assert_eq!(get(&act0, "already_recorded"), &Json::Bool(false));
+    let seq0 = integer(&act0, "recorded_at");
+
+    // 3. Export raw fa:witness-policy:v1 bytes with policy-show --out.
+    let gen0_file = dir.join("gen0.policy").display().to_string();
+    let (code, show0) = run(&book, &["checkpoint", "policy-show", "--out", &gen0_file]);
+    assert_eq!(code, 0, "{}", show0.render());
+    assert_eq!(get(&show0, "found"), &Json::Bool(true));
+    assert_eq!(integer(&show0, "generation"), 0);
+    assert_eq!(text(&show0, "policy_digest"), gen0_policy_digest);
+
+    // 4. Create checkpoint (automatically binds gen-0 witness_policy_oid),
+    //    verify outsider witness refusal, 1-of-2 quorum failure in real fa-verify,
+    //    and 2-of-3 quorum PASS in real fa-verify --policy-file!
+    let (code, cp) = run(&book, &["checkpoint", "create", "--grant", "witness"]);
+    assert_eq!(code, 0, "{}", cp.render());
+    let book_id = text(&cp, "book").to_string();
+    let branch_id = text(&cp, "branch").to_string();
+    let book_pub = text(&cp, "public_key").to_string();
+
+    let bad_cp = dir.join("outsider.cp").display().to_string();
+    let (code, refused_outsider) = run(
+        &book,
+        &[
+            "checkpoint",
+            "witness",
+            "--key",
+            &outsider_key,
+            "--out",
+            &bad_cp,
+            "--grant",
+            "witness",
+        ],
+    );
+    assert_eq!(
+        code,
+        7,
+        "unlisted witness must refuse exit 7: {}",
+        refused_outsider.render()
+    );
+    assert!(!Path::new(&bad_cp).exists());
+
+    let cp_1 = dir.join("cp-1of2.cp").display().to_string();
+    let (code, w1_ev) = run(
+        &book,
+        &[
+            "checkpoint",
+            "witness",
+            "--key",
+            &w1_key,
+            "--out",
+            &cp_1,
+            "--grant",
+            "witness",
+        ],
+    );
+    assert_eq!(code, 0, "{}", w1_ev.render());
+
+    let run_verify = |cp_path: &str, policy_file: &str, expect_policy: &str| {
+        Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+            .args([
+                "witness",
+                "--checkpoint",
+                cp_path,
+                "--expect-book",
+                &book_id,
+                "--expect-branch",
+                &branch_id,
+                "--publisher-key",
+                &book_pub,
+                "--policy-file",
+                policy_file,
+                "--expect-policy",
+                expect_policy,
+                "--json",
+            ])
+            .output()
+            .expect("run fa-verify witness --policy-file")
+    };
+
+    let v_short = run_verify(&cp_1, &gen0_file, &gen0_policy_digest);
+    assert_eq!(
+        v_short.status.code(),
+        Some(8),
+        "1-of-2 witness cosignature must fail quorum in fa-verify: stdout={} stderr={}",
+        String::from_utf8_lossy(&v_short.stdout),
+        String::from_utf8_lossy(&v_short.stderr)
+    );
+
+    let cp_2 = dir.join("cp-2of3.cp").display().to_string();
+    let (code, w2_ev) = run(
+        &book,
+        &[
+            "checkpoint",
+            "witness",
+            "--key",
+            &w2_key,
+            "--onto",
+            &cp_1,
+            "--out",
+            &cp_2,
+            "--grant",
+            "witness",
+        ],
+    );
+    assert_eq!(code, 0, "{}", w2_ev.render());
+
+    let v_ok = run_verify(&cp_2, &gen0_file, &gen0_policy_digest);
+    assert_eq!(
+        v_ok.status.code(),
+        Some(0),
+        "2-of-3 active witness cosignatures must verify exit 0 in fa-verify --policy-file: stdout={} stderr={}",
+        String::from_utf8_lossy(&v_ok.stdout),
+        String::from_utf8_lossy(&v_ok.stderr)
+    );
+
+    // 5. Rotate to gen-1 (w2, w3, outsider) with overlap_through, then check
+    //    bitemporal history, beyond-head refusal (FA-REF-103), and Doctrine-8
+    //    known_at_most token pinning (FA-REF-011).
+    let (code, info) = run(&book, &["book", "info"]);
+    assert_eq!(code, 0, "{}", info.render());
+    let head_now = integer(&info, "known_at");
+    let overlap_seq = (head_now + 100).to_string();
+    let s4 = format!("{outsider_pub}:delta");
+    let p1_path = dir.join("p1.plan").display().to_string();
+    let (code, planned1) = run(
+        &book,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--witness",
+            &s2,
+            "--witness",
+            &s3,
+            "--witness",
+            &s4,
+            "--quorum",
+            "2",
+            "--overlap-through",
+            &overlap_seq,
+            "--reason",
+            "rotate alpha out for delta",
+            "--dry-run",
+            "--plan-out",
+            &p1_path,
+            "--grant",
+            "rule_change",
+            "--as",
+            "steward",
+        ],
+    );
+    assert_eq!(code, 0, "{}", planned1.render());
+    assert_eq!(integer(&planned1, "generation"), 1);
+    assert_eq!(text(&planned1, "previous_policy_oid"), gen0_policy_digest);
+    let p1_digest = text(&planned1, "proposal_digest").to_string();
+    let (code, app1_a) = run(
+        &book,
+        &["approve", "--proposal", &p1_digest, "--as", "approver-a"],
+    );
+    assert_eq!(code, 0, "{}", app1_a.render());
+    let (code, app1_b) = run(
+        &book,
+        &["approve", "--proposal", &p1_digest, "--as", "approver-b"],
+    );
+    assert_eq!(code, 0, "{}", app1_b.render());
+    let (code, act1) = run(
+        &book,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--plan",
+            &p1_path,
+            "--approval",
+            text(&app1_a, "approval_vid"),
+            "--approval",
+            text(&app1_b, "approval_vid"),
+            "--grant",
+            "rule_change",
+            "--as",
+            "steward",
+        ],
+    );
+    assert_eq!(code, 0, "{}", act1.render());
+    assert_eq!(integer(&act1, "generation"), 1);
+
+    let (code, show_head) = run(&book, &["checkpoint", "policy-show"]);
+    assert_eq!(code, 0, "{}", show_head.render());
+    assert_eq!(integer(&show_head, "generation"), 1);
+
+    let seq0_str = seq0.to_string();
+    let (code, show_hist) = run(
+        &book,
+        &["checkpoint", "policy-show", "--as-known-at", &seq0_str],
+    );
+    assert_eq!(code, 0, "{}", show_hist.render());
+    assert_eq!(integer(&show_hist, "generation"), 0);
+    assert_eq!(text(&show_hist, "policy_digest"), gen0_policy_digest);
+
+    let future = (integer(&act1, "recorded_at") + 50).to_string();
+    let (code, beyond) = run(
+        &book,
+        &["checkpoint", "policy-show", "--as-known-at", &future],
+    );
+    assert_eq!(
+        code,
+        3,
+        "beyond-head must refuse exit 3: {}",
+        beyond.render()
+    );
+    assert_eq!(text(&beyond, "refusal_id"), "FA-REF-103");
+
+    // Doctrine 8: pinned Auditor token observes seq0 and refuses HEAD without leaking coordinate.
+    let token_path = dir.join("auditor.token").display().to_string();
+    let (code, issued) = run(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "auditor-wp",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--known-at-most",
+            &seq0_str,
+            "--out",
+            &token_path,
+            "--as",
+            "steward",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+        ],
+    );
+    assert_eq!(code, 0, "{}", issued.render());
+
+    let (code, pinned_ok) = run(
+        &book,
+        &[
+            "--token",
+            &token_path,
+            "checkpoint",
+            "policy-show",
+            "--as-known-at",
+            &seq0_str,
+        ],
+    );
+    assert_eq!(code, 0, "{}", pinned_ok.render());
+    assert_eq!(integer(&pinned_ok, "generation"), 0);
+    assert_eq!(
+        integer(pinned_ok.get("coordinate").unwrap(), "known_at"),
+        seq0
+    );
+
+    let (code, pinned_head) = run(
+        &book,
+        &["--token", &token_path, "checkpoint", "policy-show"],
+    );
+    assert_eq!(
+        code,
+        7,
+        "pinned token at HEAD must refuse exit 7: {}",
+        pinned_head.render()
+    );
+    assert_eq!(text(&pinned_head, "refusal_id"), "FA-REF-011");
+    assert_eq!(pinned_head.get("coordinate"), Some(&Json::Null));
+}

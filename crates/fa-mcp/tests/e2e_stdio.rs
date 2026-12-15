@@ -7454,3 +7454,280 @@ fn fa_book_principal_exposes_bitemporal_metadata_and_enforces_token_pins() {
     assert_eq!(head_refusal["refusal_id"], json!("FA-REF-011"));
     assert_eq!(pinned.finish(), 0);
 }
+
+#[test]
+fn fa_notary_witness_policy_exposes_bitemporal_policy_and_enforces_token_pins() {
+    let dir = tmp("notary-witness-policy");
+    let book = dir.join("book");
+    let b = book.display().to_string();
+    cli_data(&[
+        "book",
+        "create",
+        "--name",
+        "Witness Policy MCP",
+        "--book",
+        &b,
+        "--json",
+    ]);
+
+    let gen_pub = |name: &str| -> String {
+        let path = dir.join(format!("{name}.key")).display().to_string();
+        let data: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+            "checkpoint",
+            "witness-key",
+            "--out",
+            &path,
+            "--json",
+        ]))
+        .unwrap();
+        data["public_key"].as_str().unwrap().to_string()
+    };
+    let w1_pub = gen_pub("w1");
+    let w2_pub = gen_pub("w2");
+    let w3_pub = gen_pub("w3");
+
+    // 1. Before activation, fa_notary_witness_policy matches CLI byte-for-byte.
+    let mut mcp = Mcp::start_with(
+        &book,
+        &[
+            "--cluster",
+            "fa.notary",
+            "--principal",
+            "reader",
+            "--grant",
+            "read",
+        ],
+    );
+    mcp.discover();
+    let (is_error, empty_text, _) = call_tool(&mut mcp, "fa_notary_witness_policy", json!({}));
+    assert!(!is_error, "{empty_text}");
+    let cli_empty = cli_data(&["checkpoint", "policy-show", "--book", &b, "--json"]);
+    assert_eq!(empty_text, cli_empty);
+    let empty_json: JsonValue = fastmcp_rust::serde_json::from_str(&empty_text).unwrap();
+    assert_eq!(empty_json["found"], json!(false));
+
+    // 2. Activate gen-0 (2-of-2: w1, w2) on host CLI; verify MCP parity.
+    let s1 = format!("{w1_pub}:w1");
+    let s2 = format!("{w2_pub}:w2");
+    let s3 = format!("{w3_pub}:w3");
+    let p0_path = dir.join("p0.plan").display().to_string();
+    let plan0: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+        "checkpoint",
+        "policy-set",
+        "--witness",
+        &s1,
+        "--witness",
+        &s2,
+        "--quorum",
+        "2",
+        "--reason",
+        "mcp gen0 quorum",
+        "--dry-run",
+        "--plan-out",
+        &p0_path,
+        "--grant",
+        "rule_change",
+        "--as",
+        "steward",
+        "--book",
+        &b,
+        "--json",
+    ]))
+    .unwrap();
+    let p0_digest = plan0["proposal_digest"].as_str().unwrap().to_string();
+    let app0_a: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+        "approve",
+        "--proposal",
+        &p0_digest,
+        "--as",
+        "approver-a",
+        "--book",
+        &b,
+        "--json",
+    ]))
+    .unwrap();
+    let app0_b: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+        "approve",
+        "--proposal",
+        &p0_digest,
+        "--as",
+        "approver-b",
+        "--book",
+        &b,
+        "--json",
+    ]))
+    .unwrap();
+    let act0: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+        "checkpoint",
+        "policy-set",
+        "--plan",
+        &p0_path,
+        "--approval",
+        app0_a["approval_vid"].as_str().unwrap(),
+        "--approval",
+        app0_b["approval_vid"].as_str().unwrap(),
+        "--grant",
+        "rule_change",
+        "--as",
+        "steward",
+        "--book",
+        &b,
+        "--json",
+    ]))
+    .unwrap();
+    let seq0 = act0["recorded_at"].as_u64().expect("gen-0 recorded_at");
+
+    let (is_error, show0_text, _) = call_tool(&mut mcp, "fa_notary_witness_policy", json!({}));
+    assert!(!is_error, "{show0_text}");
+    let cli_show0 = cli_data(&["checkpoint", "policy-show", "--book", &b, "--json"]);
+    assert_eq!(show0_text, cli_show0);
+    let show0_json: JsonValue = fastmcp_rust::serde_json::from_str(&show0_text).unwrap();
+    assert_eq!(show0_json["found"], json!(true));
+    assert_eq!(show0_json["generation"], json!(0));
+    assert_eq!(show0_json["quorum"], json!(2));
+
+    // 3. Rotate to gen-1 (2-of-2: w2, w3); verify HEAD, historical as_known_at,
+    //    and beyond-head FA-REF-103 refusal.
+    let p1_path = dir.join("p1.plan").display().to_string();
+    let plan1: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+        "checkpoint",
+        "policy-set",
+        "--witness",
+        &s2,
+        "--witness",
+        &s3,
+        "--quorum",
+        "2",
+        "--reason",
+        "mcp gen1 rotation",
+        "--dry-run",
+        "--plan-out",
+        &p1_path,
+        "--grant",
+        "rule_change",
+        "--as",
+        "steward",
+        "--book",
+        &b,
+        "--json",
+    ]))
+    .unwrap();
+    let p1_digest = plan1["proposal_digest"].as_str().unwrap().to_string();
+    let app1_a: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+        "approve",
+        "--proposal",
+        &p1_digest,
+        "--as",
+        "approver-a",
+        "--book",
+        &b,
+        "--json",
+    ]))
+    .unwrap();
+    let app1_b: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+        "approve",
+        "--proposal",
+        &p1_digest,
+        "--as",
+        "approver-b",
+        "--book",
+        &b,
+        "--json",
+    ]))
+    .unwrap();
+    cli_data(&[
+        "checkpoint",
+        "policy-set",
+        "--plan",
+        &p1_path,
+        "--approval",
+        app1_a["approval_vid"].as_str().unwrap(),
+        "--approval",
+        app1_b["approval_vid"].as_str().unwrap(),
+        "--grant",
+        "rule_change",
+        "--as",
+        "steward",
+        "--book",
+        &b,
+        "--json",
+    ]);
+
+    let (is_error, head_text, _) = call_tool(&mut mcp, "fa_notary_witness_policy", json!({}));
+    assert!(!is_error, "{head_text}");
+    let head_json: JsonValue = fastmcp_rust::serde_json::from_str(&head_text).unwrap();
+    assert_eq!(head_json["generation"], json!(1));
+
+    let seq0_str = seq0.to_string();
+    let (is_error, hist_text, _) = call_tool(
+        &mut mcp,
+        "fa_notary_witness_policy",
+        json!({"as_known_at": seq0_str}),
+    );
+    assert!(!is_error, "{hist_text}");
+    let hist_json: JsonValue = fastmcp_rust::serde_json::from_str(&hist_text).unwrap();
+    assert_eq!(hist_json["generation"], json!(0));
+
+    let future = (head(&b) + 50).to_string();
+    let (is_error, future_text, _) = call_tool(
+        &mut mcp,
+        "fa_notary_witness_policy",
+        json!({"as_known_at": future}),
+    );
+    assert!(is_error, "beyond-head must refuse: {future_text}");
+    let future_refusal = structured_error(&future_text);
+    assert_eq!(future_refusal["exit"], json!(3));
+    assert_eq!(future_refusal["refusal_id"], json!("FA-REF-103"));
+    assert_eq!(mcp.finish(), 0);
+
+    // 4. Doctrine 8 over MCP stdio: Auditor token pinned at seq0 reads at seq0
+    //    and refuses pre-observation at HEAD (FA-REF-011).
+    let auditor_token = dir.join("auditor-wp.token").display().to_string();
+    cli_data(&[
+        "capability",
+        "issue",
+        "--holder",
+        "auditor-wp-mcp",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--known-at-most",
+        &seq0_str,
+        "--out",
+        &auditor_token,
+        "--as",
+        "steward",
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--book",
+        &b,
+        "--json",
+    ]);
+
+    let mut pinned = Mcp::start_with(
+        &book,
+        &["--cluster", "fa.notary", "--token", &auditor_token],
+    );
+    pinned.discover();
+    let (is_error, pinned_ok, _) = call_tool(
+        &mut pinned,
+        "fa_notary_witness_policy",
+        json!({"as_known_at": seq0_str}),
+    );
+    assert!(!is_error, "pinned auditor must read at seq0: {pinned_ok}");
+    let pinned_json: JsonValue = fastmcp_rust::serde_json::from_str(&pinned_ok).unwrap();
+    assert_eq!(pinned_json["generation"], json!(0));
+
+    let (is_error, pinned_head, _) = call_tool(&mut pinned, "fa_notary_witness_policy", json!({}));
+    assert!(
+        is_error,
+        "pinned auditor must not observe HEAD over MCP: {pinned_head}"
+    );
+    let head_refusal = structured_error(&pinned_head);
+    assert_eq!(head_refusal["exit"], json!(7));
+    assert_eq!(head_refusal["refusal_id"], json!("FA-REF-011"));
+    assert_eq!(pinned.finish(), 0);
+}

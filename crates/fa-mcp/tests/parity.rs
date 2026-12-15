@@ -109,10 +109,14 @@ fn every_verb_and_subcommand_is_one_tool_or_a_registered_exclusion() {
             || (e.verb == "recover"
                 && matches!(e.subcommand.as_deref(), Some("projections" | "outcomes")))
             // fa-qtfd: a witness cosigns with its own key file on the host
-            // (and witness-key writes a new secret key file there); no
-            // launch template or issued-token ceiling holds witness.
+            // (and witness-key writes a new secret key file there); activating
+            // or rotating the WitnessPolicy needs dual Human rule_change on
+            // trunk; sessions read policies via fa_notary_witness_policy.
             || (e.verb == "checkpoint"
-                && matches!(e.subcommand.as_deref(), Some("witness" | "witness-key")))
+                && matches!(
+                    e.subcommand.as_deref(),
+                    Some("witness" | "witness-key" | "policy-set")
+                ))
             // fa-kae / fa-651f: a principal's signing key is made, read and held by
             // the client on the host, never by fad or an MCP session (plan
             // §14.5), and registering/rotating Principal metadata vertices needs

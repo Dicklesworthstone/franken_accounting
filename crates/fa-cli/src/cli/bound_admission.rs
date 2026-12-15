@@ -229,13 +229,18 @@ pub(super) fn bound_scope_refusal(
             && args.switch("--functional");
         let principal_show = matches!(args.positional.as_slice(), [verb, subcommand]
             if verb == "principal" && subcommand == "show");
+        let checkpoint_policy_show = matches!(args.positional.as_slice(), [verb, subcommand]
+            if verb == "checkpoint" && subcommand == "policy-show");
         reach.observes = if matches!(args.positional.as_slice(), [verb] if verb == "jet" || verb == "benford")
             && let Ok(Some(selection)) = FiscalSelection::parse(args, "--known-at")
         {
             // Only the fiscal execution path guarantees this exact prefix
             // for every member. Keep all other whole-book caveats intact.
             fa_policy::Observes::At(selection.request.known_at)
-        } else if (statement_metadata || functional_registers || principal_show)
+        } else if (statement_metadata
+            || functional_registers
+            || principal_show
+            || checkpoint_policy_show)
             && let [value] = args.flag_all("--as-known-at").as_slice()
             && value.bytes().all(|byte| byte.is_ascii_digit())
             && let Ok(sequence) = value.parse::<u64>()
@@ -308,6 +313,7 @@ fn bound_payload_class(verb: &str, args: &Args) -> Option<EntryClass> {
         | ("rule", Some("activate"))
         | ("statement", Some("define" | "activate"))
         | ("capability", Some("issue" | "revoke"))
+        | ("checkpoint", Some("policy-set"))
         | ("close", Some("map")) => Some(EntryClass::POLICY_CONTROL),
         ("document", Some("retention")) if sub2 == Some("activate") => {
             Some(EntryClass::POLICY_CONTROL)
@@ -582,6 +588,7 @@ pub(super) fn admit_bound_command(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Re
             || (verb.name == "fx"
                 && (sub == Some("revalue") || (sub == Some("routes") && sub2 == Some("set"))))
             || (verb.name == "chart" && sub == Some("lot-policy") && sub2 == Some("set"))
+            || (verb.name == "checkpoint" && sub == Some("policy-set"))
             || (verb.name == "schedule"
                 && matches!(sub, Some("asset" | "recurring"))
                 && sub2 == Some("create"))

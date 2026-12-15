@@ -2932,6 +2932,10 @@ Start with `fa --robot-triage` for next actions or `fa capabilities --summary --
 for the compact command list. Look up a wire name directly with
 `fa robot-docs commands fa_read_explain_balance --json`. The result names the
 CLI verb, MCP cluster, selectors, events and possible exits.
+Use `fa help fa_read_explain_balance --json` for its CLI syntax.
+For an offline recipient, `fa-verify help --json` lists proof commands and
+`fa-verify help report --json` describes the expected inputs. A help event
+establishes no verification result.
 
 Use `fa robot-docs investigate --json` or call `fa_orient_robot_docs` with
 `{"topic":"investigate"}`. Its seven routes cover intake, reconciliation, tracing,
@@ -2943,15 +2947,20 @@ The scanner reads local files and emits proposals. It has no book access.
 
 ```bash
 python3 -B scripts/forensic_intake.py "$SOURCES" --json
-python3 -B scripts/forensic_intake.py "$SOURCES" --expect-manifest "$MANIFEST" --entry "$ENTRY_ID"
+python3 -B scripts/forensic_intake.py "$SOURCES" --expect-manifest "$MANIFEST" --expect-units "$UNITS_SHA256" --entry="$ENTRY_ID"
 fa --book "$BOOK" --token "$TOKEN" explain balance "$ACCOUNT" --period "$PERIOD" --summary --json
 ```
 
-Copy `manifest_sha256` and a source `sample_entry_ids` value from the inventory.
+The manual entry call uses `manifest_sha256`, `units_sha256` and one
+`sample_entry_ids` value from the inventory. For automatic navigation, append
+one `files[].tables[].selector_argv.entries[]` array to `read_argv` to preserve
+the declared date, currency and sign conventions. Each entry returns selectors
+for its original sources, including matched statements and invoices.
 For an eligible CSV, run its `group_argv` as an argument array without a shell.
 Follow `next_argv` to page by whole entries. For a reproducible offline case, set
 `SOURCES=crates/fa-oracles/data/blmis_square_one/rows.csv` and run the returned
-`scan_argv`. Append `selector_argv.row` to that array to cite the first change.
+`scan_argv` with `--compact --limit 512`. Pair `columns` with each array in
+`changes`. Append `selector_argv.row` to the original scan to cite the first change.
 This checks retained rows only. Original-PDF verification requires separate evidence.
 
 Source IDs and native journal VIDs are distinct. Preserve the original options.
@@ -2961,7 +2970,7 @@ Follow `next_offset` until null. Each page repeats whole cells. Append only
 
 The [agent playbook](agent_ergonomics_audit/README.md) gives the exact rehearsal,
 draft, CLI/MCP continuation and independent case verification calls. The
-[measurements](agent_ergonomics_audit/audit/scorecard_pass_1.md) distinguish
+[measurements](agent_ergonomics_audit/audit/scorecard_pass_3.md) distinguish
 public exhibit replays from client engagements.
 
 ## Quick example

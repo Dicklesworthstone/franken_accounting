@@ -6,6 +6,7 @@
 
 mod expectations;
 mod procedure;
+mod witness_policy;
 
 pub(crate) use expectations::parse as parse_report_expectation;
 pub(crate) use expectations::{
@@ -2203,7 +2204,9 @@ fn arguments(args: &Args, example: &str) -> Result<(), Fail> {
 /// accumulator states, newest first, as `fa checkpoint create` recorded
 /// them. It recomputes nothing; `fa verify accumulator` does.
 fn checkpoint_list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    arguments(args, "fa checkpoint list --book <dir> --json")?;
+    const EXAMPLE: &str = "fa checkpoint list --book <dir> --json";
+    arguments(args, EXAMPLE)?;
+    witness_policy::reject_policy_flags(args, EXAMPLE)?;
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
     let book = ctx
@@ -2255,6 +2258,8 @@ pub(crate) fn checkpoint_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
         Some("list") => return checkpoint_list(ctx, args),
         Some("witness") => return checkpoint_witness(ctx, args),
         Some("witness-key") => return witness_key(ctx, args),
+        Some("policy-set") => return witness_policy::checkpoint_policy_set(ctx, args),
+        Some("policy-show") => return witness_policy::checkpoint_policy_show(ctx, args),
         _ => {}
     }
     if args.positional.get(1).map(String::as_str) != Some("create") {
@@ -2265,6 +2270,7 @@ pub(crate) fn checkpoint_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
     }
     const EXAMPLE: &str = "fa checkpoint create --grant witness --book <dir> --json";
     arguments(args, EXAMPLE)?;
+    witness_policy::reject_policy_flags(args, EXAMPLE)?;
     // Resolve the actor and capability from the execution posture. Bound
     // hosts preserve their launch capability; only the embedded owner path
     // constructs one from its explicit grants. Refuse a missing operation
@@ -2330,6 +2336,7 @@ pub(crate) fn checkpoint_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
 /// the key is the witness's, never the book's.
 fn witness_key(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     const EXAMPLE: &str = "fa checkpoint witness-key --out <new file> --json";
+    witness_policy::reject_policy_flags(args, EXAMPLE)?;
     if args.positional.len() != 2 || args.flag_all("--out").len() != 1 {
         return Err(usage(
             "checkpoint witness-key takes exactly one --out and no other argument",
@@ -2430,6 +2437,7 @@ pub(crate) fn load_key_file(
 /// written to the book; the cosigned checkpoint goes to a new `--out` file.
 fn checkpoint_witness(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     const EXAMPLE: &str = "fa checkpoint witness --key <witness key file> [--state <oid>] [--previous <cosigned file>] [--onto <cosigned file>] --out <new file> --grant witness --book <dir> --json";
+    witness_policy::reject_policy_flags(args, EXAMPLE)?;
     if args.positional.len() != 2 {
         return Err(usage(
             "checkpoint witness takes no positional argument",
