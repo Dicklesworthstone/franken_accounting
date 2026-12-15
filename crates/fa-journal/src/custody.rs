@@ -297,17 +297,37 @@ pub(crate) fn stage_receipt(
     received_by: VId,
     run_ref: Option<VId>,
 ) -> Result<VId, KernelError> {
+    stage_receipt_for(
+        batch,
+        book,
+        doc.oid(),
+        doc.doc_commit(),
+        source,
+        received_by,
+        run_ref,
+    )
+}
+
+pub(crate) fn stage_receipt_for(
+    batch: &mut WriteBatch,
+    book: &BookContext,
+    document_oid: Oid,
+    digest_at_receipt: [u8; 32],
+    source: IntakeSource,
+    received_by: VId,
+    run_ref: Option<VId>,
+) -> Result<VId, KernelError> {
     stage_event(
         batch,
         &CustodyEvent {
             book_id: book.book_id,
-            document_oid: doc.oid(),
+            document_oid,
             index: 0,
             prev_digest: [0; 32],
             body: CustodyBody::Receipt {
                 source,
                 received_by,
-                digest_at_receipt: doc.doc_commit(),
+                digest_at_receipt,
                 run_ref,
             },
         },

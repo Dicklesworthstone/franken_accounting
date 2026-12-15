@@ -554,6 +554,76 @@ impl Book {
         ))
     }
 
+    /// Record an external document by commitment/locator reference only; refused
+    /// (`FA-REF-212`) unless an attested `ByReferenceOnly` policy is active.
+    pub fn add_document_by_reference(
+        &mut self,
+        reference: &fa_journal::ExternalDocumentReference,
+    ) -> Outcome<fa_journal::DocumentAdded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.add_document_by_reference(&purposes, reference)
+        ))
+    }
+
+    /// Build the sealed `PolicyControl` proposal that activates `record`
+    /// without committing; two independent Human approvers bind its
+    /// `proposal_digest()` before [`Book::activate_external_evidence_policy`].
+    pub fn prepare_external_evidence_policy_activation(
+        &self,
+        preparer: VId,
+        record: &fa_journal::ExternalEvidencePolicyRecord,
+        effective_date: fa_time::DateDay,
+        idempotency_key: &[u8],
+        description: &str,
+    ) -> Result<fa_model::EntryPayload, BookError> {
+        with_store!(&self.store, core => core.prepare_external_evidence_policy_activation(
+            &self.purposes(), preparer, record, effective_date, idempotency_key, description,
+        ))
+    }
+
+    /// Activate an attested book-level [`fa_journal::ExternalEvidencePolicyRecord`]
+    /// under dual Human control (plan §9.2; `FA-INV-05.by-reference-downgrade`).
+    pub fn activate_external_evidence_policy(
+        &mut self,
+        req: fa_journal::ExternalEvidencePolicyActivationRequest,
+    ) -> Outcome<fa_journal::ExternalEvidencePolicyActivated> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.activate_external_evidence_policy(&purposes, req)
+        ))
+    }
+
+    /// Read the active attested external evidence policy at the current frontier
+    /// (`None` means the default `RetainCanonicalBytes` posture).
+    pub fn external_evidence_policy(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Option<fa_journal::ActiveExternalEvidencePolicy>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.external_evidence_policy(&scope.purposes))?,
+        ))
+    }
+
+    /// Read the active attested external evidence policy as of historical `at`.
+    pub fn external_evidence_policy_at(
+        &self,
+        capability: &fa_policy::Capability,
+        at: CommitSeq,
+    ) -> Outcome<Option<fa_journal::ActiveExternalEvidencePolicy>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.external_evidence_policy_at(&scope.purposes, at))?,
+        ))
+    }
+
     /// Calibrate a registered Lantern procedure's threshold parameter on clean
     /// nonconformity scores and labeled evaluation items under this book's
     /// current security policy epoch (plan §11.9, bead fa-4psc).

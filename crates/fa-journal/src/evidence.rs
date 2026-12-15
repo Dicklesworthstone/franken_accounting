@@ -1104,6 +1104,268 @@ where
     }
 }
 
+/// Metadata and commitment for an external document recorded by reference only
+/// under an attested `ExternalEvidenceMode::ByReferenceOnly` policy (plan §9.2;
+/// `FA-INV-05.by-reference-downgrade`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalDocumentReference {
+    pub book_id: Id128,
+    pub kind: u8,
+    pub mime: String,
+    pub size: u64,
+    pub doc_commit: [u8; 32],
+    pub grade: u8,
+    pub retrieved_by: VId,
+    /// Registered store id in `document_stores.toml`.
+    pub store: u16,
+}
+
+impl ExternalDocumentReference {
+    /// Construct a by-reference descriptor from canonical bytes without
+    /// retaining those bytes in the book's local blob store.
+    #[must_use]
+    pub fn from_document(doc: &Document, store: u16) -> Self {
+        Self {
+            book_id: doc.book_id,
+            kind: doc.kind,
+            mime: doc.mime.clone(),
+            size: len_u64(doc.bytes.len()),
+            doc_commit: doc.doc_commit(),
+            grade: doc.grade,
+            retrieved_by: doc.retrieved_by,
+            store,
+        }
+    }
+
+    #[must_use]
+    pub fn oid(&self) -> Oid {
+        document_oid(self.book_id, &self.doc_commit)
+    }
+
+    #[must_use]
+    pub fn evidence_ref(&self, role: u8) -> EvidenceRef {
+        EvidenceRef {
+            document_oid: self.oid(),
+            doc_commit: self.doc_commit,
+            role,
+        }
+    }
+
+    fn canonical_bytes_external(&self, locator: &str) -> Result<Vec<u8>, KernelError> {
+        let mut w = Writer::with_capacity(256);
+        w.u16(1)
+            .fixed(&self.book_id.0)
+            .u8(self.kind)
+            .str(&self.mime)
+            .u64(self.size)
+            .fixed(&self.doc_commit)
+            .u8(self.grade)
+            .u128(self.retrieved_by.0)
+            .u8(STORAGE_EXTERNAL)
+            .u16(self.store)
+            .str(locator);
+        w.finish().map_err(|e| KernelError::Model(e.into()))
+    }
+}
+
+/// Record an external document by commitment/locator reference ONLY, without
+/// retaining canonical bytes in the book's local blob store (plan §9.2;
+/// `FA-INV-05.by-reference-downgrade`).
+///
+/// Refused (`FA-REF-212`, `exit::REFUSAL`) unless an attested
+/// `ExternalEvidenceMode::ByReferenceOnly` policy is currently active in `book`,
+/// witnessed inside the same `WriteTxn` so a concurrent policy restoration
+/// conflicts via first-committer-wins.
+pub async fn add_document_by_reference<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    reference: &ExternalDocumentReference,
+) -> Outcome<DocumentAdded> {
+    if reference.book_id != book.book_id {
+        return Ok(Err(Refusal::new(
+            code::COORDINATE,
+            exit::USAGE,
+            format!(
+                "the document names book {} but this book is {}",
+                reference.book_id.to_hex(),
+                book.book_id.to_hex()
+            ),
+            "plan §2.2 (an object belongs to exactly one book)",
+            "set book_id to this book's id (fa book info --json)",
+        )));
+    }
+    let stores = fa_registry::document_stores::DocumentStores::embedded()
+        .map_err(|e| KernelError::Corrupt(e.to_string()))?;
+    let Some(store) = stores.get(reference.store) else {
+        return Ok(Err(intake_refusal(
+            format!(
+                "document store {} is not registered in document_stores.toml",
+                reference.store
+            ),
+            "name a registered store id from registries/document_stores.toml",
+        )));
+    };
+    if reference.size == 0 {
+        return Ok(Err(intake_refusal(
+            "the document is empty; zero bytes are not evidence",
+            "add the file that records the transaction",
+        )));
+    }
+    if reference.size > store.max_document_bytes {
+        return Ok(Err(intake_refusal(
+            format!(
+                "the document is {} bytes; store {} is bounded at {}",
+                reference.size, reference.store, store.max_document_bytes
+            ),
+            "split the document: it is past the registered store's bound (document_stores.toml)",
+        )));
+    }
+    let policy = EvidencePolicy::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
+    let mime_ok = !reference.mime.is_empty()
+        && reference.mime.len() <= policy.max_mime_bytes
+        && reference.mime.bytes().all(|b| b.is_ascii_graphic());
+    if !mime_ok {
+        return Ok(Err(intake_refusal(
+            format!(
+                "mime `{}` must be 1..={} printable ASCII bytes with no spaces",
+                reference.mime, policy.max_mime_bytes
+            ),
+            "pass --mime type/subtype, e.g. application/pdf",
+        )));
+    }
+    let Some(kind) = policy.kind_by_tag(reference.kind) else {
+        return Ok(Err(intake_refusal(
+            format!("document kind {} is not registered", reference.kind),
+            format!(
+                "use a registered kind: {}",
+                policy
+                    .kinds
+                    .iter()
+                    .map(|k| k.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        )));
+    };
+    let Some(grade) = policy.grade_by_tag(reference.grade) else {
+        return Ok(Err(intake_refusal(
+            format!("provenance grade {} is not registered", reference.grade),
+            "declare HumanUpload or AgentUpload",
+        )));
+    };
+    if !grade.intake {
+        return Ok(Err(Refusal::new(
+            code::GRADE_UNVERIFIED,
+            exit::REFUSAL,
+            format!(
+                "grade `{}` is derived from a receipt chain (signature, connector transcript, rule run) this book cannot verify at intake",
+                grade.name
+            ),
+            format!(
+                "registries/evidence_policy.toml [[grade]] name = \"{}\" (intake = false); plan §9.3",
+                grade.name
+            ),
+            "declare the upload honestly: HumanUpload when a person supplied the bytes, AgentUpload when an agent did",
+        )));
+    }
+    let source = IntakeSource::Upload {
+        principal: reference.retrieved_by,
+    };
+    if let Err(r) = crate::custody::admit_source(&source) {
+        return Ok(Err(r));
+    }
+
+    let oid = reference.oid();
+    let vid = document_vid(&oid);
+    let locator = crate::blob::locator_of(&reference.doc_commit);
+    let payload = reference.canonical_bytes_external(&locator)?;
+    let txn_cx = ctx.txn();
+    let mut txn = db.begin(&txn_cx)?;
+    let active_policy =
+        crate::external_evidence_policy::external_evidence_policy_in(&txn, db, book)?;
+    let by_reference_active = active_policy.is_some_and(|p| {
+        p.record.mode == crate::external_evidence_policy::ExternalEvidenceMode::ByReferenceOnly
+    });
+    if !by_reference_active {
+        txn.abort();
+        return Ok(Err(Refusal::new(
+            code::BY_REFERENCE_POLICY_REQUIRED,
+            exit::REFUSAL,
+            "external documents retain canonical bytes by default; by-reference intake requires an active attested ByReferenceOnly external evidence policy",
+            "plan §9.2; FA-INV-05.external-retained / FA-INV-05.by-reference-downgrade",
+            "retain canonical bytes via add_document_external, or activate an attested ByReferenceOnly external evidence policy under dual control first",
+        )));
+    }
+    crate::op_witness::record_point_read(1);
+    if let Some(row) = txn.vertex(db, vid)? {
+        txn.abort();
+        return added_from_row(&row, &policy, &oid, true);
+    }
+
+    let mut batch = WriteBatch::new(relation::CUSTODY_OF);
+    let mut props = vec![
+        (property::FA_PAYLOAD, scalar_bytes("_fa_payload", payload)?),
+        (
+            property::FA_DIGEST,
+            scalar_bytes("_fa_digest", reference.doc_commit.to_vec())?,
+        ),
+        (
+            property::BOOK_ID,
+            scalar_bytes("book_id", book.book_id.0.to_vec())?,
+        ),
+        (property::CODE, scalar_text("code", &kind.name)?),
+        (property::CUSTODY_LEN, CanonicalScalar::Int(1)),
+    ];
+    props.sort_by_key(|(k, _)| k.0);
+    batch.create_vertex(vid, vec![label::DOCUMENT], props);
+    crate::custody::stage_receipt_for(
+        &mut batch,
+        book,
+        oid,
+        reference.doc_commit,
+        source,
+        reference.retrieved_by,
+        None,
+    )?;
+    if let Err(e) = txn.write(db, batch) {
+        txn.abort();
+        return Err(e.into());
+    }
+    match txn.commit(db, &ctx.commit()).await {
+        Ok(seq) => Ok(Ok(DocumentAdded {
+            oid,
+            doc_commit: reference.doc_commit,
+            vid,
+            kind: reference.kind,
+            grade: reference.grade,
+            size: reference.size,
+            recorded_at: seq,
+            already_recorded: false,
+        })),
+        Err(fgdb::WriteTxnError::Write(fgdb::WriteError::AlreadyLive { .. })) => {
+            match db.vertex(vid)? {
+                Some(row) => added_from_row(&row, &policy, &oid, true),
+                None => Err(KernelError::Corrupt(format!(
+                    "document {} reported live but is absent",
+                    hex(&reference.doc_commit)
+                ))),
+            }
+        }
+        Err(
+            fgdb::WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { .. })
+            | fgdb::WriteTxnError::Write(fgdb::WriteError::CompareAndSetMismatch(_)),
+        ) => Ok(Err(Refusal::new(
+            code::CONFLICT,
+            exit::CONFLICT,
+            "a concurrent commit changed the book's external evidence policy while recording a by-reference document",
+            "FG-LAW-FCW-01 (first committer wins)",
+            "re-read the book's external evidence policy and retry",
+        ))),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// The class's evidence minimum over the distinct cited documents (pure; the
 /// posting transaction supplies them, verified, each admissible self-sourced
 /// one with the Reviewed attestation it read, and `manual` with the reason

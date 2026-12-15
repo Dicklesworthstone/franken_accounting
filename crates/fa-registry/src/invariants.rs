@@ -1103,7 +1103,7 @@ mod tests {
                 "shipped capability depends on dormant clause",
                 good.replacen(
                     "replay = [\"FA-INV-11.core\"]",
-                    "replay = [\"FA-INV-05.by-reference-downgrade\"]",
+                    "replay = [\"FA-INV-14.erasure\"]",
                     1,
                 ),
             ),

@@ -119,6 +119,7 @@ fn exact(selection: &statement::Selection) -> statement::VerifiedStatement {
         case_member: None,
         prior_period_adjustment: None,
         external_subledger: None,
+        external_evidence_policy: None,
         intercompany_pairs: None,
         evidence: vec![],
         principal: 1,

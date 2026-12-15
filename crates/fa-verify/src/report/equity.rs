@@ -1108,6 +1108,7 @@ mod tests {
             case_member: Some(case),
             prior_period_adjustment: Some(prior),
             external_subledger: None,
+            external_evidence_policy: None,
             intercompany_pairs: None,
             evidence: Vec::new(),
             principal: 0,

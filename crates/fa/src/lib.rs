@@ -196,6 +196,7 @@ pub use cash_flow_certificate::{
 };
 pub use certificate::{
     CertificateStatus, CertificateSupersedingCase, CertifiedReport, CertifiedTrialBalance,
+    CompletenessGrade, DOWNGRADED_CERTIFICATE_FORMAT, ExternalEvidenceDependency,
     FUNCTIONAL_DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT,
     FUNCTIONAL_DIMENSION_TRIAL_BALANCE_OUTPUT_FORMAT, FUNCTIONAL_TRIAL_BALANCE_CERTIFICATE_FORMAT,
     FUNCTIONAL_TRIAL_BALANCE_OUTPUT_FORMAT, ReportCertificate, ReportOutput, ReportSelection,
@@ -257,9 +258,11 @@ pub use fa_journal::closing::{
     YearEndCloseVerification,
 };
 pub use fa_journal::{
-    AccountEffectivity, AccountLifecycleRecorded, ActiveRetentionPolicy, AllocationPosting,
-    AllocationTargetCell, DocumentEvidenceSummary, EventRow, EvidenceExplanation,
-    ExhibitMarkedOutcome, ExternalIdRow, InstantSelection, InstrumentRow, LegalEntityRow,
+    AccountEffectivity, AccountLifecycleRecorded, ActiveExternalEvidencePolicy,
+    ActiveRetentionPolicy, AllocationPosting, AllocationTargetCell, DocumentEvidenceSummary,
+    EventRow, EvidenceExplanation, ExhibitMarkedOutcome, ExternalDocumentReference,
+    ExternalEvidenceMode, ExternalEvidencePolicyActivated, ExternalEvidencePolicyActivationRequest,
+    ExternalEvidencePolicyRecord, ExternalIdRow, InstantSelection, InstrumentRow, LegalEntityRow,
     LineageEdgeSummary, LineageEntrySummary, LineageReport, ManualAssertionSummary, NetPosition,
     NettingLaw, PartyRow, PeriodBalance, PeriodCheck, PeriodHistoryVerification,
     PeriodTransitionRecord, PeriodVerification, RETENTION_CADENCE_EXCEEDS_FLOOR,
@@ -267,8 +270,9 @@ pub use fa_journal::{
     ReaSnapshot, RecordedExhibit, RelatedPartyHit, RelationshipRow, RetentionActivationRequest,
     RetentionFloor, RetentionPolicy, RetentionPolicyActivated, RetentionScope,
     RetentionVerification, ReviewedSummary, RevocationRequest, Revoked, Run, RunBody, RunChunk,
-    RunControlRequest, RunControlled, RunMode, RunState, ScheduleVerification, SupplementSummary,
-    TieOut, TieOutLine, TrialBalanceLine, UploadRequest, UsageVerification,
+    RunControlRequest, RunControlled, RunMode, RunState, SCHEMA_CHANGE_EXTERNAL_EVIDENCE_POLICY,
+    ScheduleVerification, SupplementSummary, TieOut, TieOutLine, TrialBalanceLine, UploadRequest,
+    UsageVerification, external_evidence_policy_proposal, external_evidence_policy_slot_vid,
 };
 pub use fa_lantern::conformal::{
     DetectorThresholdCard, LabeledDetectorMetrics, SplitConformalBound,

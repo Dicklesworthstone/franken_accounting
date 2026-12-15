@@ -60,6 +60,9 @@ pub(super) struct EntryInfo<'a> {
     /// The external-feed verifier separately validates every retained row,
     /// summary leg, evidence commitment and original review citation.
     pub external_subledger: Option<(&'a [u8], bool)>,
+    /// Attested book-level ExternalEvidencePolicy control (`PolicyControl`,
+    /// `SchemaChange` kind 30): `(control_vid, policy_digest, accepted_by, mode)`.
+    pub external_evidence_policy: Option<(u128, [u8; 32], u128, u8)>,
     pub evidence: Vec<([u8; 32], [u8; 32], u8)>,
     pub principal: u128,
     /// Literal registered origin tag; observational procedures distinguish
@@ -200,6 +203,7 @@ fn entry_info_with_shape<'a>(
     let mut r = proposal_after_legs(proposal)?;
     let mut schema = None;
     let mut principal_key_control = None;
+    let mut external_evidence_policy_raw: Option<&'a [u8]> = None;
     let mut time_tick = None;
     let mut cash_policy_control = false;
     let has_control = r.present("entry.control")?;
@@ -212,6 +216,12 @@ fn entry_info_with_shape<'a>(
             match KeyControlKind::from_schema_kind(kind) {
                 Some(key_kind) if envelope.class == 18 => {
                     principal_key_control = Some((key_kind, body));
+                }
+                // Principal metadata (29) is a non-monetary PolicyControl schema control.
+                None if envelope.class == 18 && kind == 29 => {}
+                // ExternalEvidencePolicy (30) is parsed and cross-checked against v16 downgrades.
+                None if envelope.class == 18 && kind == 30 => {
+                    external_evidence_policy_raw = Some(body);
                 }
                 None if envelope.class == 17 => schema = Some((kind, body)),
                 _ => {
@@ -368,6 +378,75 @@ fn entry_info_with_shape<'a>(
             ));
         }
         Some(principal)
+    } else {
+        None
+    };
+    let external_evidence_policy = if let Some(body) = external_evidence_policy_raw {
+        if envelope.branch_id != [0; 16]
+            || period.is_some()
+            || !envelope.account_vids.is_empty()
+            || !envelope.unit_ids.is_empty()
+            || n != 0
+            || has_base_totals
+        {
+            return Err(failed(
+                "schema_history",
+                "external evidence policy control must be a nonmonetary trunk control without a period",
+            ));
+        }
+        let mut p = Reader::new(body);
+        if p.u16("external_evidence_policy.version")? != 1 {
+            return Err(failed(
+                "schema_history",
+                "unsupported external evidence policy version",
+            ));
+        }
+        let book_id = p.fixed::<16>("external_evidence_policy.book_id")?;
+        let mode = p.u8("external_evidence_policy.mode")?;
+        if mode > 1 {
+            return Err(failed(
+                "schema_history",
+                "unknown external evidence policy mode",
+            ));
+        }
+        let accepted_by = p.u128("external_evidence_policy.accepted_by")?;
+        let _authority = p.fixed::<32>("external_evidence_policy.authority_document")?;
+        let justification = text(&mut p, 512, "external_evidence_policy.justification")?;
+        let generation = p.u32("external_evidence_policy.generation")?;
+        p.finish("external evidence policy")?;
+        if justification.is_empty()
+            || justification.trim() != justification
+            || justification.chars().any(char::is_control)
+            || generation >= 64
+        {
+            return Err(failed(
+                "schema_history",
+                "malformed external evidence policy justification or generation",
+            ));
+        }
+        let body_len = u32::try_from(body.len())
+            .map_err(|_| failed("schema_history", "external evidence policy body too long"))?
+            .to_le_bytes();
+        let policy_digest =
+            crate::blake3::hash_parts(b"fa:external-evidence-policy:v1", &[&body_len, body]);
+        if book_id != envelope.book_id
+            || origin != 3
+            || probe.u16("origin.control_kind")? != 3
+            || probe.fixed::<32>("origin.spec_body_digest")? != policy_digest
+        {
+            return Err(failed(
+                "schema_history",
+                "external evidence policy control has an unrelated book or control origin",
+            ));
+        }
+        let slot_hash = crate::blake3::hash_parts(
+            b"fa:vid:external-evidence-policy:v1",
+            &[&book_id, &generation.to_le_bytes()],
+        );
+        let mut lo = [0u8; 16];
+        lo.copy_from_slice(&slot_hash[..16]);
+        let slot_vid = u128::from_le_bytes(lo);
+        Some((slot_vid, policy_digest, accepted_by, mode))
     } else {
         None
     };
@@ -704,6 +783,7 @@ fn entry_info_with_shape<'a>(
         case_member,
         prior_period_adjustment,
         external_subledger,
+        external_evidence_policy,
         evidence,
         principal,
         origin,

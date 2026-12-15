@@ -32,6 +32,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
+    pub async fn add_document_by_reference(
+        &mut self,
+        cx: &PurposeContexts,
+        reference: &fa_journal::ExternalDocumentReference,
+    ) -> Outcome<fa_journal::DocumentAdded> {
+        cx.commit().checkpoint().map_err(BookError::Context)?;
+        Ok(
+            fa_journal::add_document_by_reference(&mut self.db, cx, &self.context, reference)
+                .await?,
+        )
+    }
+
     pub async fn add_document(
         &mut self,
         cx: &PurposeContexts,
@@ -261,6 +273,65 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     ) -> Result<Vec<fa_journal::ActiveRetentionPolicy>, BookError> {
         self.query(cx, |db, book| {
             Ok(fa_journal::active_retention_policies(db, book.book_id)?)
+        })
+    }
+
+    /// Build the sealed `PolicyControl` proposal that activates `record`
+    /// without committing; two independent Human approvers bind its
+    /// `proposal_digest()` before [`AsyncBook::activate_external_evidence_policy`].
+    pub fn prepare_external_evidence_policy_activation(
+        &self,
+        cx: &PurposeContexts,
+        preparer: VId,
+        record: &fa_journal::ExternalEvidencePolicyRecord,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+        description: &str,
+    ) -> Result<fa_model::EntryPayload, BookError> {
+        let description = self.seal_text(cx, description)?;
+        Ok(fa_journal::external_evidence_policy_proposal(
+            &self.context,
+            preparer,
+            record,
+            effective_date,
+            idempotency_key,
+            description,
+        )?)
+    }
+
+    /// Activate an attested book-level [`fa_journal::ExternalEvidencePolicyRecord`]
+    /// under dual Human control (plan §9.2; `FA-INV-05.by-reference-downgrade`).
+    pub async fn activate_external_evidence_policy(
+        &mut self,
+        cx: &PurposeContexts,
+        req: fa_journal::ExternalEvidencePolicyActivationRequest,
+    ) -> Outcome<fa_journal::ExternalEvidencePolicyActivated> {
+        cx.commit().checkpoint().map_err(BookError::Context)?;
+        Ok(
+            fa_journal::activate_external_evidence_policy(&mut self.db, cx, &self.context, req)
+                .await?,
+        )
+    }
+
+    /// Read the active attested external evidence policy at the current frontier
+    /// (`None` means the default `RetainCanonicalBytes` posture).
+    pub fn external_evidence_policy(
+        &self,
+        cx: &PurposeContexts,
+    ) -> Result<Option<fa_journal::ActiveExternalEvidencePolicy>, BookError> {
+        self.query(cx, |db, book| {
+            Ok(fa_journal::external_evidence_policy(db, book)?)
+        })
+    }
+
+    /// Read the active attested external evidence policy as of historical `at`.
+    pub fn external_evidence_policy_at(
+        &self,
+        cx: &PurposeContexts,
+        at: CommitSeq,
+    ) -> Result<Option<fa_journal::ActiveExternalEvidencePolicy>, BookError> {
+        self.query(cx, |db, book| {
+            Ok(fa_journal::external_evidence_policy_at(db, book, at)?)
         })
     }
 

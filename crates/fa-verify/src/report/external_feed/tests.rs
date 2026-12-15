@@ -208,6 +208,7 @@ fn stock_source(known_at: u64, cutoff: i32) -> super::super::Certificate<'static
         leaves: 0,
         output: &[],
         output_digest: [0; 32],
+        downgraded: None,
         digest: [9; 32],
     }
 }

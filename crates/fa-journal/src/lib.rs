@@ -41,6 +41,7 @@ pub mod entity;
 pub mod entry_history;
 pub mod entry_storage;
 pub mod evidence;
+pub mod external_evidence_policy;
 pub mod external_subledger;
 pub mod finding_history;
 pub mod fx;
@@ -156,9 +157,19 @@ pub use engagement::{
 pub use entry_history::{EntryHistoryVerification, verify_entry_history};
 pub use evidence::{
     DerivedExtractionInfo, DerivedFromDocumentSummary, Document, DocumentAdded,
-    DocumentEvidenceSummary, DocumentRecord, EvidenceExplanation, ManualAssertionSummary,
-    ReviewedSummary, Storage, SupplementSummary, add_document, add_document_external,
-    document_record, explain_entry_evidence, fetch_document, fetch_document_with, read_document,
+    DocumentEvidenceSummary, DocumentRecord, EvidenceExplanation, ExternalDocumentReference,
+    ManualAssertionSummary, ReviewedSummary, Storage, SupplementSummary, add_document,
+    add_document_by_reference, add_document_external, document_record, explain_entry_evidence,
+    fetch_document, fetch_document_with, read_document,
+};
+pub use external_evidence_policy::{
+    ActiveExternalEvidencePolicy, EXTERNAL_EVIDENCE_POLICY_DOMAIN,
+    EXTERNAL_EVIDENCE_POLICY_VERSION, ExternalEvidenceMode, ExternalEvidencePolicyActivated,
+    ExternalEvidencePolicyActivationRequest, ExternalEvidencePolicyRecord,
+    MAX_EXTERNAL_EVIDENCE_POLICY_GENERATIONS, SCHEMA_CHANGE_EXTERNAL_EVIDENCE_POLICY,
+    activate_external_evidence_policy, by_reference_policy_governing_at, external_evidence_policy,
+    external_evidence_policy_at, external_evidence_policy_chain_at,
+    external_evidence_policy_proposal, external_evidence_policy_slot_vid,
 };
 pub use fa_intents::{BatchPlan, BatchPlanCertificate, PostBatch, PostIntent, ReplacementPlan};
 pub use fa_palimpsest::{

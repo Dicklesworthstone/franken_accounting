@@ -95,6 +95,13 @@ pub const DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT: &[u8] = b"fa:report-certifi
 /// V7 keeps its aggregate matching and historical valuation semantics.
 pub const DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT: &[u8] =
     b"fa:report-certificate:v15";
+/// Wrapper format for any native v1..=v15 report certificate whose evidence
+/// closure is downgraded to `VerifiableIfArtifactsSupplied` under an attested
+/// `ByReferenceOnly` external evidence policy (plan §9.2, §13.6;
+/// `FA-INV-05.by-reference-downgrade`). Full-grade certificates keep their
+/// exact original v1..=v15 bytes.
+pub const DOWNGRADED_CERTIFICATE_FORMAT: &[u8] = b"fa:report-certificate:v16";
+pub const MAX_EXTERNAL_EVIDENCE_DEPENDENCIES: usize = 65_536;
 pub const REPLAY_SCOPE: &str = "fa-fold-over-prefix";
 pub const AUTHORITY: &str = "embedded-owner";
 pub const OUTPUT_FORMAT: &str = "fa:trial-balance:v1";
@@ -799,6 +806,126 @@ impl ReportOutput {
     }
 }
 
+/// One external document in a certificate's dependent closure whose bytes
+/// must be supplied externally to verify evidence under a `ByReferenceOnly`
+/// policy (plan §9.2, §13.6; `FA-INV-05.by-reference-downgrade`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExternalEvidenceDependency {
+    pub document_oid: fa_model::Oid,
+    pub doc_commit: [u8; 32],
+    pub store: u16,
+}
+
+/// Completeness grade of a report certificate's evidence closure (plan §9.2,
+/// §13.6; `FA-INV-05.by-reference-downgrade`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompletenessGrade {
+    /// Every cited document in the report's dependent closure is retained
+    /// inside the journal or governed by `RetainCanonicalBytes`.
+    Full,
+    /// At least one cited `Storage::External` document in the report's
+    /// dependent closure is governed by an attested `ByReferenceOnly` external
+    /// evidence policy; complete evidence verification requires supplying the
+    /// listed external artifacts matching their recorded commitments.
+    VerifiableIfArtifactsSupplied {
+        policy_control: VId,
+        policy_digest: [u8; 32],
+        accepted_by: VId,
+        external_documents: Vec<ExternalEvidenceDependency>,
+    },
+}
+
+impl CompletenessGrade {
+    #[must_use]
+    pub const fn label(&self) -> &'static str {
+        match self {
+            Self::Full => "Full",
+            Self::VerifiableIfArtifactsSupplied { .. } => "VerifiableIfArtifactsSupplied",
+        }
+    }
+
+    #[must_use]
+    pub const fn is_full(&self) -> bool {
+        matches!(self, Self::Full)
+    }
+
+    #[must_use]
+    pub fn is_canonical(&self) -> bool {
+        match self {
+            Self::Full => true,
+            Self::VerifiableIfArtifactsSupplied {
+                external_documents, ..
+            } => {
+                !external_documents.is_empty()
+                    && external_documents.len() <= MAX_EXTERNAL_EVIDENCE_DEPENDENCIES
+                    && external_documents.windows(2).all(|w| w[0] < w[1])
+                    && external_documents.iter().all(|dep| dep.store > 0)
+            }
+        }
+    }
+
+    fn write(&self, w: &mut Writer) {
+        match self {
+            Self::Full => {
+                w.u8(0);
+            }
+            Self::VerifiableIfArtifactsSupplied {
+                policy_control,
+                policy_digest,
+                accepted_by,
+                external_documents,
+            } => {
+                w.u8(1)
+                    .u128(policy_control.0)
+                    .fixed(policy_digest)
+                    .u128(accepted_by.0)
+                    .list(external_documents, |w, dep| {
+                        w.fixed(&dep.document_oid.0)
+                            .fixed(&dep.doc_commit)
+                            .u16(dep.store);
+                    });
+            }
+        }
+    }
+
+    fn read_downgraded(r: &mut Reader<'_>) -> Result<Self, fa_model::DecodeError> {
+        let tag = r.u8("certificate.completeness_grade")?;
+        if tag != 1 {
+            return Err(r.bad_tag("certificate.completeness_grade", tag));
+        }
+        let policy_control = VId(r.u128("certificate.completeness.policy_control")?);
+        let policy_digest = r.fixed("certificate.completeness.policy_digest")?;
+        let accepted_by = VId(r.u128("certificate.completeness.accepted_by")?);
+        let external_documents = r.list(
+            MAX_EXTERNAL_EVIDENCE_DEPENDENCIES,
+            "certificate.completeness.external_documents",
+            |r| {
+                let document_oid = fa_model::Oid(r.fixed("certificate.completeness.document_oid")?);
+                let doc_commit = r.fixed("certificate.completeness.doc_commit")?;
+                let store = r.u16("certificate.completeness.store")?;
+                if store == 0 {
+                    return Err(r.invalid("certificate.completeness.store"));
+                }
+                Ok(ExternalEvidenceDependency {
+                    document_oid,
+                    doc_commit,
+                    store,
+                })
+            },
+        )?;
+        let grade = Self::VerifiableIfArtifactsSupplied {
+            policy_control,
+            policy_digest,
+            accepted_by,
+            external_documents,
+        };
+        if !grade.is_canonical() {
+            return Err(r.invalid("canonical downgraded completeness grade"));
+        }
+        Ok(grade)
+    }
+}
+
 /// A versioned content-addressed certificate. Its digest covers all fields
 /// except itself; decoding and replay both verify that commitment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -816,6 +943,11 @@ pub struct ReportCertificate {
     pub inputs: Vec<NativeResultCertificate>,
     pub output: Vec<u8>,
     pub output_digest: [u8; 32],
+    /// Evidence-closure completeness grade (plan §9.2, §13.6;
+    /// `FA-INV-05.by-reference-downgrade`). `Full` keeps the exact original
+    /// v1..=v15 encoding; `VerifiableIfArtifactsSupplied` binds the attested
+    /// policy and external document dependencies under v16.
+    pub completeness_grade: CompletenessGrade,
     pub digest: [u8; 32],
 }
 
@@ -1559,8 +1691,44 @@ fn write_time_selection(w: &mut Writer, time: &fa_journal::InstantSelection) {
         });
 }
 
+fn parse_inner_version(tag: &[u8]) -> Option<u8> {
+    if tag == CERTIFICATE_FORMAT {
+        Some(1)
+    } else if tag == INSTANT_CERTIFICATE_FORMAT {
+        Some(2)
+    } else if tag == REPORT_CERTIFICATE_FORMAT {
+        Some(3)
+    } else if tag == STATEMENT_CERTIFICATE_FORMAT {
+        Some(4)
+    } else if tag == FUNCTIONAL_STATEMENT_CERTIFICATE_FORMAT {
+        Some(5)
+    } else if tag == CONSOLIDATION_CERTIFICATE_FORMAT {
+        Some(6)
+    } else if tag == FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT {
+        Some(7)
+    } else if tag == DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT {
+        Some(8)
+    } else if tag == REGULATORY_SCHEDULE_CERTIFICATE_FORMAT {
+        Some(9)
+    } else if tag == FUNCTIONAL_TRIAL_BALANCE_CERTIFICATE_FORMAT {
+        Some(10)
+    } else if tag == CUSTOM_STATEMENT_CERTIFICATE_FORMAT {
+        Some(11)
+    } else if tag == FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT {
+        Some(12)
+    } else if tag == FUNCTIONAL_DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT {
+        Some(13)
+    } else if tag == DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT {
+        Some(14)
+    } else if tag == DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT {
+        Some(15)
+    } else {
+        None
+    }
+}
+
 impl ReportCertificate {
-    fn format(&self) -> &'static [u8] {
+    fn inner_format(&self) -> &'static [u8] {
         match &self.selection {
             ReportSelection::TrialBalance(_) if self.time_selection.is_some() => {
                 INSTANT_CERTIFICATE_FORMAT
@@ -1596,15 +1764,33 @@ impl ReportCertificate {
         }
     }
 
+    fn format(&self) -> &'static [u8] {
+        if self.completeness_grade.is_full() {
+            self.inner_format()
+        } else {
+            DOWNGRADED_CERTIFICATE_FORMAT
+        }
+    }
+
     #[must_use]
     pub const fn output_format(&self) -> &'static str {
         self.selection.output_format()
     }
 
+    #[must_use]
+    pub const fn completeness_grade(&self) -> &CompletenessGrade {
+        &self.completeness_grade
+    }
+
     fn body_bytes(&self) -> Result<Vec<u8>, fa_model::EncodeError> {
         let mut w = Writer::new();
-        w.fixed(self.format())
-            .str(REPLAY_SCOPE)
+        let inner = self.inner_format();
+        let downgraded = !self.completeness_grade.is_full();
+        w.fixed(self.format());
+        if downgraded {
+            w.bytes(inner);
+        }
+        w.str(REPLAY_SCOPE)
             .str(AUTHORITY)
             .str(self.output_format())
             .fixed(&self.book_id.0)
@@ -1619,23 +1805,26 @@ impl ReportCertificate {
             })
             .bytes(&self.output)
             .fixed(&self.output_digest);
-        if self.format() == REPORT_CERTIFICATE_FORMAT
-            || self.format() == STATEMENT_CERTIFICATE_FORMAT
-            || self.format() == FUNCTIONAL_STATEMENT_CERTIFICATE_FORMAT
-            || self.format() == CONSOLIDATION_CERTIFICATE_FORMAT
-            || self.format() == FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT
-            || self.format() == DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT
-            || self.format() == REGULATORY_SCHEDULE_CERTIFICATE_FORMAT
-            || self.format() == FUNCTIONAL_TRIAL_BALANCE_CERTIFICATE_FORMAT
-            || self.format() == CUSTOM_STATEMENT_CERTIFICATE_FORMAT
-            || self.format() == FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT
-            || self.format() == FUNCTIONAL_DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT
-            || self.format() == DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT
-            || self.format() == DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT
+        if inner == REPORT_CERTIFICATE_FORMAT
+            || inner == STATEMENT_CERTIFICATE_FORMAT
+            || inner == FUNCTIONAL_STATEMENT_CERTIFICATE_FORMAT
+            || inner == CONSOLIDATION_CERTIFICATE_FORMAT
+            || inner == FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT
+            || inner == DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT
+            || inner == REGULATORY_SCHEDULE_CERTIFICATE_FORMAT
+            || inner == FUNCTIONAL_TRIAL_BALANCE_CERTIFICATE_FORMAT
+            || inner == CUSTOM_STATEMENT_CERTIFICATE_FORMAT
+            || inner == FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT
+            || inner == FUNCTIONAL_DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT
+            || inner == DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT
+            || inner == DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT
         {
             w.opt(self.time_selection.as_ref(), write_time_selection);
         } else if let Some(time) = &self.time_selection {
             write_time_selection(&mut w, time);
+        }
+        if downgraded {
+            self.completeness_grade.write(&mut w);
         }
         w.finish()
     }
@@ -1654,60 +1843,50 @@ impl ReportCertificate {
         }
         let decode = || -> Result<Self, fa_model::DecodeError> {
             let mut r = Reader::new(bytes);
-            // V10 is the first two-digit version. Preserve every earlier wire
-            // header and consume its exact length before reading framed fields.
-            let version = if bytes.starts_with(DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT)
-            {
+            // V10 is the first two-digit version. V16 wraps any v1..=v15 format
+            // with an explicit downgraded CompletenessGrade. Preserve every
+            // earlier wire header and consume its exact length.
+            let (downgraded, version) = if bytes.starts_with(DOWNGRADED_CERTIFICATE_FORMAT) {
+                r.fixed::<{ DOWNGRADED_CERTIFICATE_FORMAT.len() }>("certificate format")?;
+                let inner_tag = r.bytes(32, "downgraded inner certificate format")?;
+                let Some(inner_version) = parse_inner_version(inner_tag) else {
+                    return Err(r.invalid("downgraded inner certificate format"));
+                };
+                (true, inner_version)
+            } else if bytes.starts_with(DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT) {
                 r.fixed::<{ DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT.len() }>(
                     "certificate format",
                 )?;
-                15
+                (false, 15)
             } else if bytes.starts_with(DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT) {
                 r.fixed::<{ DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT.len() }>(
                     "certificate format",
                 )?;
-                14
+                (false, 14)
             } else if bytes.starts_with(FUNCTIONAL_DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT) {
                 r.fixed::<{ FUNCTIONAL_DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT.len() }>(
                     "certificate format",
                 )?;
-                13
+                (false, 13)
             } else if bytes.starts_with(FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT) {
                 r.fixed::<{ FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT.len() }>(
                     "certificate format",
                 )?;
-                12
+                (false, 12)
             } else if bytes.starts_with(CUSTOM_STATEMENT_CERTIFICATE_FORMAT) {
                 r.fixed::<{ CUSTOM_STATEMENT_CERTIFICATE_FORMAT.len() }>("certificate format")?;
-                11
+                (false, 11)
             } else if bytes.starts_with(FUNCTIONAL_TRIAL_BALANCE_CERTIFICATE_FORMAT) {
                 r.fixed::<{ FUNCTIONAL_TRIAL_BALANCE_CERTIFICATE_FORMAT.len() }>(
                     "certificate format",
                 )?;
-                10
+                (false, 10)
             } else {
                 let format = r.fixed::<{ CERTIFICATE_FORMAT.len() }>("certificate format")?;
-                if format == CERTIFICATE_FORMAT {
-                    1
-                } else if format == INSTANT_CERTIFICATE_FORMAT {
-                    2
-                } else if format == REPORT_CERTIFICATE_FORMAT {
-                    3
-                } else if format == STATEMENT_CERTIFICATE_FORMAT {
-                    4
-                } else if format == FUNCTIONAL_STATEMENT_CERTIFICATE_FORMAT {
-                    5
-                } else if format == CONSOLIDATION_CERTIFICATE_FORMAT {
-                    6
-                } else if format == FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT {
-                    7
-                } else if format == DIMENSION_TRIAL_BALANCE_CERTIFICATE_FORMAT {
-                    8
-                } else if format == REGULATORY_SCHEDULE_CERTIFICATE_FORMAT {
-                    9
-                } else {
+                let Some(v) = parse_inner_version(&format) else {
                     return Err(r.invalid("report certificate format"));
-                }
+                };
+                (false, v)
             };
             for (name, expected) in [("replay scope", REPLAY_SCOPE), ("authority", AUTHORITY)] {
                 if r.str(64, name)? != expected {
@@ -1749,6 +1928,11 @@ impl ReportCertificate {
                 2 => Some(fa_journal::InstantSelection::read(&mut r)?),
                 _ => r.opt("TimeEvidence selection", fa_journal::InstantSelection::read)?,
             };
+            let completeness_grade = if downgraded {
+                CompletenessGrade::read_downgraded(&mut r)?
+            } else {
+                CompletenessGrade::Full
+            };
             let digest = r.fixed("certificate digest")?;
             r.finish()?;
             Ok(Self {
@@ -1763,6 +1947,7 @@ impl ReportCertificate {
                 inputs,
                 output,
                 output_digest,
+                completeness_grade,
                 digest,
             })
         };
@@ -1773,9 +1958,12 @@ impl ReportCertificate {
     }
 
     fn validate(&self) -> Result<(), Refusal> {
-        if self.branch_id != Id128::TRUNK || !self.selection.is_canonical() {
+        if self.branch_id != Id128::TRUNK
+            || !self.selection.is_canonical()
+            || !self.completeness_grade.is_canonical()
+        {
             return Err(invalid(
-                "unsupported branch or noncanonical report selector",
+                "unsupported branch, noncanonical report selector, or malformed completeness grade",
             ));
         }
         if let ReportSelection::CustomStatement(selected) = &self.selection
@@ -2169,6 +2357,8 @@ fn certify_selected<V: Vfs + Clone>(
     if let Err(refusal) = unchanged_entries(db, &query, &journal)? {
         return Ok(Err(refusal));
     }
+    let completeness_grade =
+        evaluate_completeness_grade(db, &query, book, &selection, &report, &journal, at)?;
     let output = report.canonical_bytes().map_err(encoding)?;
     let mut certificate = ReportCertificate {
         book_id: book.book_id,
@@ -2185,6 +2375,7 @@ fn certify_selected<V: Vfs + Clone>(
         inputs,
         output_digest: digest(b"fa:report-output:v1", &output),
         output,
+        completeness_grade,
         digest: [0; 32],
     };
     certificate.digest = digest(
@@ -2439,7 +2630,156 @@ pub(crate) fn replay_report<V: Vfs + Clone>(
             certificate.output_format()
         ))));
     }
+    let expected_grade = evaluate_completeness_grade(
+        db,
+        &query,
+        book,
+        &certificate.selection,
+        &report,
+        &journal,
+        certificate.known_at,
+    )?;
+    if certificate.completeness_grade != expected_grade {
+        return Ok(Err(invalid(format!(
+            "report certificate completeness grade `{}` disagrees with the book's verified external evidence closure (`{}`)",
+            certificate.completeness_grade.label(),
+            expected_grade.label()
+        ))));
+    }
     Ok(Ok(report))
+}
+
+/// Evaluate the deterministic [`CompletenessGrade`] for `report` at `at`
+/// (plan §9.2, §13.6; `FA-INV-05.by-reference-downgrade`).
+///
+/// Books that have never activated an attested `ByReferenceOnly` external
+/// evidence policy at or before `at` return `CompletenessGrade::Full` in one
+/// bounded point read. Otherwise, every entry contributing to `(selection,
+/// report)` (plus its rate documents and any supplements attached at or before
+/// `at`) is checked: any `Storage::External` document governed by an attested
+/// `ByReferenceOnly` policy at either `at` or the document's intake downgrades
+/// the certificate to `CompletenessGrade::VerifiableIfArtifactsSupplied` naming
+/// the governing policy control, `accepted_by`, and exact external dependencies.
+fn evaluate_completeness_grade<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    book: &BookContext,
+    selection: &ReportSelection,
+    report: &ReportOutput,
+    journal: &Journal,
+    at: CommitSeq,
+) -> Result<CompletenessGrade, BookError> {
+    let chain = fa_journal::external_evidence_policy_chain_at(db, book, at)?;
+    if !chain
+        .iter()
+        .any(|p| p.record.mode == fa_journal::ExternalEvidenceMode::ByReferenceOnly)
+    {
+        return Ok(CompletenessGrade::Full);
+    }
+    let mut entries = BTreeMap::new();
+    for leaf in &journal.leaves {
+        cx.checkpoint().map_err(BookError::Context)?;
+        entries.insert(
+            leaf.vid,
+            Entry::decode(&leaf.payload).map_err(fa_journal::KernelError::from)?,
+        );
+    }
+    let mut migration_visibility = BTreeMap::new();
+    let mut cited_oids = BTreeSet::new();
+    let mut collect_entry = |vid: VId, entry: &Entry| -> Result<(), BookError> {
+        for ev in &entry.proposal.evidence {
+            cited_oids.insert(ev.document_oid);
+        }
+        if let Some(totals) = &entry.proposal.base_totals {
+            for rate_oid in &totals.rate_doc_oids {
+                cited_oids.insert(*rate_oid);
+            }
+        }
+        for (supplement, recorded_at) in fa_journal::evidence::supplements_of(db, book, vid)? {
+            if recorded_at <= at {
+                for ev in supplement.documents {
+                    cited_oids.insert(ev.document_oid);
+                }
+            }
+        }
+        Ok(())
+    };
+    for leaf in &journal.leaves {
+        cx.checkpoint().map_err(BookError::Context)?;
+        let entry = &entries[&leaf.vid];
+        let mut relevant =
+            fa_journal::migration::visible_at(db, entry, at, &mut migration_visibility)?
+                && selected(book, selection, report, entry, &entries)?;
+        let mut resolved_pending: Option<(VId, &Entry)> = None;
+        if entry.proposal.class == EntryClass::RESOLUTION
+            && let Some(target) = entry
+                .proposal
+                .pending
+                .as_ref()
+                .and_then(|p| p.resolution_of)
+            && let Some(original) = entries.get(&target.vid)
+            && selected(book, selection, report, original, &entries)?
+        {
+            relevant = true;
+            resolved_pending = Some((target.vid, original));
+        }
+        if relevant {
+            collect_entry(leaf.vid, entry)?;
+            if let Some((target_vid, original)) = resolved_pending {
+                collect_entry(target_vid, original)?;
+            }
+        }
+    }
+    if cited_oids.is_empty() {
+        return Ok(CompletenessGrade::Full);
+    }
+    let evidence_policy = fa_registry::evidence_policy::EvidencePolicy::embedded()
+        .map_err(|e| fa_journal::KernelError::Corrupt(e.to_string()))?;
+    let mut dependencies = BTreeSet::new();
+    let mut governing: Option<&fa_journal::ActiveExternalEvidencePolicy> = None;
+    for oid in cited_oids {
+        cx.checkpoint().map_err(BookError::Context)?;
+        let Some(row) = db
+            .vertex_at(fa_journal::evidence::document_vid(&oid), at)
+            .map_err(fa_journal::KernelError::from)?
+        else {
+            return Err(fa_journal::KernelError::Corrupt(format!(
+                "cited document {} absent at certified sequence {}",
+                fa_journal::evidence::hex(&oid.0),
+                at.0
+            ))
+            .into());
+        };
+        let record = fa_journal::evidence::verify_row(&row, &evidence_policy).map_err(|why| {
+            fa_journal::KernelError::Corrupt(format!(
+                "cited document {} failed verification at sequence {}: {why}",
+                fa_journal::evidence::hex(&oid.0),
+                at.0
+            ))
+        })?;
+        if let fa_journal::Storage::External { store, .. } = record.storage
+            && let Some(policy) =
+                fa_journal::by_reference_policy_governing_at(&chain, row.created_at, at)
+        {
+            dependencies.insert(ExternalEvidenceDependency {
+                document_oid: oid,
+                doc_commit: record.doc_commit,
+                store,
+            });
+            if governing.is_none_or(|prev| policy.recorded_at >= prev.recorded_at) {
+                governing = Some(policy);
+            }
+        }
+    }
+    let Some(policy) = governing else {
+        return Ok(CompletenessGrade::Full);
+    };
+    Ok(CompletenessGrade::VerifiableIfArtifactsSupplied {
+        policy_control: policy.control_entry,
+        policy_digest: policy.policy_digest,
+        accepted_by: policy.record.accepted_by,
+        external_documents: dependencies.into_iter().collect(),
+    })
 }
 
 pub(crate) fn status<V: Vfs + Clone>(
@@ -3739,6 +4079,7 @@ mod tests {
             inputs: Vec::new(),
             output: vec![0xaa, 0xbb],
             output_digest: [5; 32],
+            completeness_grade: CompletenessGrade::Full,
             digest: [6; 32],
         }
     }

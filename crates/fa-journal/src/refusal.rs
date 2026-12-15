@@ -508,6 +508,10 @@ pub mod code {
     /// The legs named by an intercompany declaration fail the reciprocal
     /// pairing law (plan §12.3).
     pub const INTERCOMPANY_PAIR: &str = "FA-REF-209";
+    /// External document intake by reference requires an active attested
+    /// `ByReferenceOnly` external evidence policy (plan §9.2;
+    /// FA-INV-05.external-retained / FA-INV-05.by-reference-downgrade).
+    pub const BY_REFERENCE_POLICY_REQUIRED: &str = "FA-REF-212";
     /// A Canon rule source the checker refuses (a parse, unit, law, name or
     /// balance-proof failure), or an evaluation that cannot be computed
     /// exactly over the event it was given (plan §10.3).

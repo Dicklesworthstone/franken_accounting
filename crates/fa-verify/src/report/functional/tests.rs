@@ -558,6 +558,7 @@ fn replay_registry_dimension_fixture(
         leaves: 0,
         output: &[],
         output_digest: [0; 32],
+        downgraded: None,
         digest: [0; 32],
     };
     let mut documents: Vec<_> = rates

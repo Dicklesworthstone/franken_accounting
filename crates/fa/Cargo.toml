@@ -66,6 +66,10 @@ name = "balance_allocation_review"
 path = "tests/balance_allocation_review.rs"
 
 [[test]]
+name = "by_reference_downgrade"
+path = "tests/by_reference_downgrade.rs"
+
+[[test]]
 name = "cash_flow_policy"
 path = "tests/cash_flow_policy.rs"
 

@@ -20,6 +20,7 @@ pub(super) const DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT: &[u8; 25] =
     b"fa:report-certificate:v14";
 pub(super) const DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT: &[u8; 25] =
     b"fa:report-certificate:v15";
+pub(super) const DOWNGRADED_CERTIFICATE_FORMAT: &[u8; 25] = b"fa:report-certificate:v16";
 pub(super) const DIMENSION_CERTIFICATE_FORMAT: &[u8; 24] = b"fa:report-certificate:v8";
 pub(super) const DIMENSION_OUTPUT_FORMAT: &[u8] = b"fa:dimension-trial-balance:v1";
 pub(super) const FUNCTIONAL_CERTIFICATE_FORMAT: &[u8; 25] = b"fa:report-certificate:v10";
@@ -44,6 +45,14 @@ pub(super) enum Selection {
     ExplainBalance { account: u128, period: String },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DowngradedCompleteness {
+    pub(super) policy_control: u128,
+    pub(super) policy_digest: [u8; 32],
+    pub(super) accepted_by: u128,
+    pub(super) external_documents: Vec<([u8; 32], [u8; 32], u16)>,
+}
+
 pub(super) struct Certificate<'a> {
     pub(super) book: [u8; 16],
     pub(super) branch: [u8; 16],
@@ -58,6 +67,8 @@ pub(super) struct Certificate<'a> {
     pub(super) leaves: u64,
     pub(super) output: &'a [u8],
     pub(super) output_digest: [u8; 32],
+    #[allow(dead_code)]
+    pub(super) downgraded: Option<DowngradedCompleteness>,
     pub(super) digest: [u8; 32],
 }
 
@@ -142,18 +153,40 @@ fn entry_fragment_input(bytes: &[u8], known_at: u64) -> Result<bool, ReportError
 
 pub(super) fn certificate(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> {
     let mut r = Reader::new(bytes);
-    let functional_dimension = bytes.starts_with(FUNCTIONAL_DIMENSION_CERTIFICATE_FORMAT);
-    let functional_trial_balance =
-        bytes.starts_with(FUNCTIONAL_CERTIFICATE_FORMAT) || functional_dimension;
-    let custom_statement = bytes.starts_with(CUSTOM_STATEMENT_CERTIFICATE_FORMAT)
-        || bytes.starts_with(FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT);
-    let declared_consolidation = bytes.starts_with(DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT)
-        || bytes.starts_with(DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT);
-    let format = if functional_trial_balance || custom_statement || declared_consolidation {
-        r.fixed::<25>("certificate.format")?.to_vec()
+    let downgraded = bytes.starts_with(DOWNGRADED_CERTIFICATE_FORMAT);
+    let (digest_domain, format): (&[u8], Vec<u8>) = if downgraded {
+        r.fixed::<25>("certificate.format")?;
+        let inner = r.bytes(32, "certificate.inner_format")?;
+        (DOWNGRADED_CERTIFICATE_FORMAT.as_slice(), inner.to_vec())
     } else {
-        r.fixed::<24>("certificate.format")?.to_vec()
+        let functional_dimension = bytes.starts_with(FUNCTIONAL_DIMENSION_CERTIFICATE_FORMAT);
+        let functional_trial_balance =
+            bytes.starts_with(FUNCTIONAL_CERTIFICATE_FORMAT) || functional_dimension;
+        let custom_statement = bytes.starts_with(CUSTOM_STATEMENT_CERTIFICATE_FORMAT)
+            || bytes.starts_with(FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT);
+        let declared_consolidation = bytes.starts_with(DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT)
+            || bytes.starts_with(DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT);
+        let raw = if functional_trial_balance || custom_statement || declared_consolidation {
+            r.fixed::<25>("certificate.format")?.to_vec()
+        } else {
+            r.fixed::<24>("certificate.format")?.to_vec()
+        };
+        (
+            if raw.len() == 25 {
+                &bytes[..25]
+            } else {
+                &bytes[..24]
+            },
+            raw,
+        )
     };
+    let functional_dimension = format.as_slice() == FUNCTIONAL_DIMENSION_CERTIFICATE_FORMAT;
+    let functional_trial_balance =
+        format.as_slice() == FUNCTIONAL_CERTIFICATE_FORMAT || functional_dimension;
+    let custom_statement = format.as_slice() == CUSTOM_STATEMENT_CERTIFICATE_FORMAT
+        || format.as_slice() == FUNCTIONAL_CUSTOM_STATEMENT_CERTIFICATE_FORMAT;
+    let declared_consolidation = format.as_slice() == DECLARED_CONSOLIDATION_CERTIFICATE_FORMAT
+        || format.as_slice() == DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT;
     let functional_statement = format.as_slice() == FUNCTIONAL_STATEMENT_CERTIFICATE_FORMAT;
     let functional_consolidation = format.as_slice() == FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT
         || format.as_slice() == DECLARED_FUNCTIONAL_CONSOLIDATION_CERTIFICATE_FORMAT;
@@ -403,6 +436,54 @@ pub(super) fn certificate(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> 
     } else {
         None
     };
+    let downgraded_grade = if downgraded {
+        if r.u8("certificate.completeness_grade")? != 1 {
+            return Err(failed(
+                "completeness_grade",
+                "downgraded certificate must carry completeness grade tag 1 (VerifiableIfArtifactsSupplied)",
+            ));
+        }
+        let policy_control = r.u128("certificate.completeness.policy_control")?;
+        let policy_digest = r.fixed::<32>("certificate.completeness.policy_digest")?;
+        let accepted_by = r.u128("certificate.completeness.accepted_by")?;
+        let dep_count = r.count(65_536, 66, "certificate.completeness.external_documents")?;
+        if dep_count == 0 {
+            return Err(failed(
+                "completeness_grade",
+                "VerifiableIfArtifactsSupplied certificate must list at least one external document dependency",
+            ));
+        }
+        let mut external_documents = Vec::with_capacity(dep_count);
+        let mut prev: Option<([u8; 32], [u8; 32], u16)> = None;
+        for _ in 0..dep_count {
+            let oid = r.fixed::<32>("certificate.completeness.document_oid")?;
+            let commit = r.fixed::<32>("certificate.completeness.doc_commit")?;
+            let store = r.u16("certificate.completeness.store")?;
+            if store == 0 {
+                return Err(failed(
+                    "completeness_grade",
+                    "external document dependency names unregistered store 0",
+                ));
+            }
+            let item = (oid, commit, store);
+            if prev.is_some_and(|last| last >= item) {
+                return Err(failed(
+                    "completeness_grade",
+                    "external document dependencies must be strictly ordered and unique",
+                ));
+            }
+            prev = Some(item);
+            external_documents.push(item);
+        }
+        Some(DowngradedCompleteness {
+            policy_control,
+            policy_digest,
+            accepted_by,
+            external_documents,
+        })
+    } else {
+        None
+    };
     let digest = r.fixed("certificate.digest")?;
     r.finish("report certificate")?;
     if hash_parts(b"fa:report-output:v1", &[output]) != output_digest {
@@ -411,7 +492,7 @@ pub(super) fn certificate(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> 
             "certificate output differs from its commitment",
         ));
     }
-    if hash_parts(&format, &[&bytes[..bytes.len() - 32]]) != digest {
+    if hash_parts(digest_domain, &[&bytes[..bytes.len() - 32]]) != digest {
         return Err(failed(
             "certificate_digest",
             "certificate bytes differ from their commitment",
@@ -431,6 +512,81 @@ pub(super) fn certificate(bytes: &[u8]) -> Result<Certificate<'_>, ReportError> 
         leaves,
         output,
         output_digest,
+        downgraded: downgraded_grade,
         digest,
     })
+}
+
+#[cfg(test)]
+mod downgraded_tests {
+    use super::*;
+    use crate::codec::Writer;
+
+    fn build_v16(tag: u8, deps: &[([u8; 32], [u8; 32], u16)]) -> Vec<u8> {
+        let output = b"demo-tb-output";
+        let output_digest = hash_parts(b"fa:report-output:v1", &[output]);
+        let mut w = Writer::default();
+        w.fixed(DOWNGRADED_CERTIFICATE_FORMAT)
+            .bytes(CERTIFICATE_FORMAT)
+            .bytes(b"fa-fold-over-prefix")
+            .bytes(b"embedded-owner")
+            .bytes(OUTPUT_FORMAT)
+            .fixed(&[0x11; 16])
+            .fixed(&[0; 16])
+            .u64(42)
+            .u8(1)
+            .i32(20_000)
+            .fixed(&[0x22; 32])
+            .fixed(&[0x33; 32])
+            .u64(5)
+            .u32(7);
+        for _ in 0..7 {
+            w.bytes(b"native-input");
+        }
+        w.bytes(output)
+            .fixed(&output_digest)
+            .u8(tag)
+            .u128(99)
+            .fixed(&[0x44; 32])
+            .u128(77)
+            .u32(u32::try_from(deps.len()).unwrap());
+        for (oid, commit, store) in deps {
+            w.fixed(oid).fixed(commit).u16(*store);
+        }
+        let body = w.buf;
+        let digest = hash_parts(DOWNGRADED_CERTIFICATE_FORMAT, &[&body]);
+        let mut full = body;
+        full.extend_from_slice(&digest);
+        full
+    }
+
+    #[test]
+    fn downgraded_v16_certificate_decodes_and_rejects_malformed_grades() {
+        let d1 = ([0x01; 32], [0xA1; 32], 1);
+        let d2 = ([0x02; 32], [0xA2; 32], 1);
+        let valid = build_v16(1, &[d1, d2]);
+        let parsed = certificate(&valid).expect("valid v16 decodes");
+        assert_eq!(
+            parsed.downgraded,
+            Some(DowngradedCompleteness {
+                policy_control: 99,
+                policy_digest: [0x44; 32],
+                accepted_by: 77,
+                external_documents: vec![d1, d2],
+            })
+        );
+
+        // Wrong grade tag is refused.
+        assert!(certificate(&build_v16(0, &[d1])).is_err());
+        // Empty dependency list is refused.
+        assert!(certificate(&build_v16(1, &[])).is_err());
+        // Unsorted dependencies are refused.
+        assert!(certificate(&build_v16(1, &[d2, d1])).is_err());
+        // Store 0 is refused.
+        assert!(certificate(&build_v16(1, &[([0x01; 32], [0xA1; 32], 0)])).is_err());
+        // Tampered digest is refused.
+        let mut tampered = valid;
+        *tampered.last_mut().unwrap() ^= 0xff;
+        assert!(certificate(&tampered).is_err());
+    }
 }

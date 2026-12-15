@@ -97,6 +97,23 @@ pub(super) fn historical_inputs<'a>(
         }
         infos.insert(index, info);
     }
+    if let Some(grade) = &cert.downgraded {
+        let authenticated = infos.values().any(|info| {
+            info.external_evidence_policy
+                == Some((
+                    grade.policy_control,
+                    grade.policy_digest,
+                    grade.accepted_by,
+                    1,
+                ))
+        });
+        if !authenticated {
+            return Err(failed(
+                "completeness_grade",
+                "downgraded certificate names an external evidence policy not authenticated in the journal prefix",
+            ));
+        }
+    }
     let mut resolved = BTreeSet::new();
     let mut releases = BTreeMap::new();
     for (index, info) in &infos {

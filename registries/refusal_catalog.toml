@@ -28,7 +28,7 @@ schema_version = 1
 [durable_outcome]
 admitted_exits = ["refusal"]
 admitted_safety_codes = ["FA-REF-008", "FA-REF-010", "FA-REF-012", "FA-REF-015", "FA-REF-016", "FA-REF-017", "FA-REF-021", "FA-REF-040", "FA-REF-111", "FA-REF-117", "FA-REF-166", "FA-REF-199", "FA-REF-205", "FA-REF-206"]
-excluded_refusal_codes = ["FA-REF-088", "FA-REF-102", "FA-REF-120", "FA-REF-126", "FA-REF-128", "FA-REF-129", "FA-REF-133", "FA-REF-142", "FA-REF-151", "FA-REF-152", "FA-REF-161", "FA-REF-173", "FA-REF-174", "FA-REF-188", "FA-REF-189", "FA-REF-194", "FA-REF-208", "FA-REF-210", "FA-REF-211"]
+excluded_refusal_codes = ["FA-REF-088", "FA-REF-102", "FA-REF-120", "FA-REF-126", "FA-REF-128", "FA-REF-129", "FA-REF-133", "FA-REF-142", "FA-REF-151", "FA-REF-152", "FA-REF-161", "FA-REF-173", "FA-REF-174", "FA-REF-188", "FA-REF-189", "FA-REF-194", "FA-REF-208", "FA-REF-210", "FA-REF-211", "FA-REF-212"]
 
 # ---- Folio: balance law, chart, units, entities (001–005) ---------------
 [[refusal]]
@@ -1345,6 +1345,14 @@ owners = ["fa"]
 exit = "refusal"
 cite = "plan §13.2 and §15.6 (a replay must match the supplied checkpoint and population commitments)"
 fix = "verify the checkpoint independently and replay the reviewed book, principal, engagement, period, sequence and selection"
+
+[[refusal]]
+code = "FA-REF-212"
+name = "BY_REFERENCE_POLICY_REQUIRED"
+owners = ["fa-journal"]
+exit = "refusal"
+cite = "plan §9.2; FA-INV-05.external-retained / FA-INV-05.by-reference-downgrade (external documents retain canonical bytes by default)"
+fix = "retain canonical bytes via add_document_external, or activate an attested ByReferenceOnly external evidence policy under dual control first"
 
 # ---- Proof export (145–146) ---
 [[refusal]]

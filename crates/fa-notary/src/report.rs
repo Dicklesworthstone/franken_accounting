@@ -402,16 +402,26 @@ fn explanation_certificate(certificate: &[u8]) -> bool {
     v3_certificate(certificate, "fa:balance-explanation:v1", 0)
 }
 
+fn strip_report_format<'a>(certificate: &'a [u8], format: &[u8]) -> Option<&'a [u8]> {
+    if let Some(after_v16) = certificate.strip_prefix(b"fa:report-certificate:v16") {
+        let len = usize::try_from(u32::from_le_bytes(*after_v16.first_chunk::<4>()?)).ok()?;
+        let rest = after_v16.get(4..)?;
+        let inner = rest.get(..len)?;
+        return (inner == format).then(|| &rest[len..]);
+    }
+    certificate.strip_prefix(format)
+}
+
 /// Route only the native custom statement tag, output and selector together.
 /// Functional custom layouts require the complete v3 valuation closure. This
 /// header check does not stand in for activation validation or recomputation.
 fn custom_statement_certificate(certificate: &[u8]) -> bool {
     let header = || -> Result<bool, fa_model::DecodeError> {
-        let mut reader = Reader::new(certificate);
-        if reader.fixed::<{ b"fa:report-certificate:v11".len() }>("custom statement format")?
-            != *b"fa:report-certificate:v11"
-            || reader.str(64, "custom statement scope")? != "fa-fold-over-prefix"
-        {
+        let Some(fields) = strip_report_format(certificate, b"fa:report-certificate:v11") else {
+            return Ok(false);
+        };
+        let mut reader = Reader::new(fields);
+        if reader.str(64, "custom statement scope")? != "fa-fold-over-prefix" {
             return Ok(false);
         }
         reader.str(64, "custom statement authority")?;
@@ -433,10 +443,11 @@ fn regulatory_schedule_certificate(certificate: &[u8]) -> bool {
     const DEFINITION_FORMAT: &[u8] = b"fa:regulatory-schedule-def:v1";
     const MAX_SCHEDULE_BYTES: usize = 131_072;
     let header = || -> Result<bool, fa_model::DecodeError> {
-        let mut reader = Reader::new(certificate);
-        if reader.fixed::<{ b"fa:report-certificate:v9".len() }>("regulatory format")?
-            != *b"fa:report-certificate:v9"
-            || reader.str(64, "regulatory scope")? != "fa-fold-over-prefix"
+        let Some(fields) = strip_report_format(certificate, b"fa:report-certificate:v9") else {
+            return Ok(false);
+        };
+        let mut reader = Reader::new(fields);
+        if reader.str(64, "regulatory scope")? != "fa-fold-over-prefix"
             || reader.str(64, "regulatory authority")? != "embedded-owner"
             || reader.str(64, "regulatory output")? != "fa:regulatory-schedule:v1"
         {
@@ -461,7 +472,7 @@ fn regulatory_schedule_certificate(certificate: &[u8]) -> bool {
 // byte prefix would admit v10 as v1 (and future v40 as v4), even though the
 // portable interpreter does not support those report families.
 fn certificate_format(certificate: &[u8], format: &[u8]) -> bool {
-    let Some(fields) = certificate.strip_prefix(format) else {
+    let Some(fields) = strip_report_format(certificate, format) else {
         return false;
     };
     let mut reader = Reader::new(fields);
@@ -472,12 +483,10 @@ fn certificate_format(certificate: &[u8], format: &[u8]) -> bool {
 
 fn v3_certificate(certificate: &[u8], output: &str, selector: u8) -> bool {
     let header = || -> Result<bool, fa_model::DecodeError> {
-        let mut reader = Reader::new(certificate);
-        if reader.fixed::<{ b"fa:report-certificate:v3".len() }>("report format")?
-            != *b"fa:report-certificate:v3"
-        {
+        let Some(fields) = strip_report_format(certificate, b"fa:report-certificate:v3") else {
             return Ok(false);
-        }
+        };
+        let mut reader = Reader::new(fields);
         reader.str(128, "report scope")?;
         reader.str(128, "report authority")?;
         if reader.str(128, "report output format")? != output {

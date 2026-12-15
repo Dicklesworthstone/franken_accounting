@@ -1375,6 +1375,78 @@ pub(crate) fn verify_principal_record_recorded_at<V: Vfs + Clone>(
     verify_control_claim_at(db, row, entry, at)
 }
 
+fn external_evidence_policy_control(entry: &Entry, vid: VId) -> bool {
+    let proposal = &entry.proposal;
+    if proposal.branch_id != Id128::TRUNK
+        || entry.approvals.len() < 2
+        || entry.plan_certificate.is_some()
+        || !proposal.extensions.is_empty()
+    {
+        return false;
+    }
+    let Some(record) = crate::external_evidence_policy::record_of(proposal) else {
+        return false;
+    };
+    let Ok(expected_digest) = record.policy_digest() else {
+        return false;
+    };
+    let expected_vid = crate::external_evidence_policy::external_evidence_policy_slot_vid(
+        record.book_id,
+        record.generation,
+    );
+    matches!(
+        &proposal.origin,
+        fa_model::EntryOrigin::Control {
+            control_kind,
+            spec_body_digest,
+        } if *control_kind == fa_model::ControlKind::POLICY_ACTIVATION
+            && *spec_body_digest == expected_digest
+    ) && record.book_id == proposal.book_id
+        && vid == expected_vid
+}
+
+/// Called only by `external_evidence_policy` after admitting dual control,
+/// `accepted_by` participation, authority custody, and chain continuity.
+pub(crate) fn stage_external_evidence_policy_control(
+    batch: &mut WriteBatch,
+    entry: &Entry,
+    vid: VId,
+) -> Result<(), KernelError> {
+    if !external_evidence_policy_control(entry, vid) {
+        return Err(KernelError::Corrupt(
+            "external-evidence-policy outcome claim requires its registered target-derived dual-control entry".into(),
+        ));
+    }
+    stage_claim(batch, entry, vid).map(|_| ())
+}
+
+/// Check the atomic claim after authenticating an external-evidence-policy control.
+pub(crate) fn verify_external_evidence_policy_recorded<V: Vfs + Clone>(
+    db: &Database<V>,
+    row: &VertexRow,
+    entry: &Entry,
+) -> Result<bool, KernelError> {
+    verify_external_evidence_policy_recorded_at(db, row, entry, db.frontier()?)
+}
+
+pub(crate) fn verify_external_evidence_policy_recorded_at<V: Vfs + Clone>(
+    db: &Database<V>,
+    row: &VertexRow,
+    entry: &Entry,
+    at: CommitSeq,
+) -> Result<bool, KernelError> {
+    if !external_evidence_policy_control(entry, row.vid) {
+        return Ok(false);
+    }
+    if db
+        .vertex_at(entry_outcome_vid(&entry.proposal), at)?
+        .is_none()
+    {
+        return Ok(false);
+    }
+    verify_control_claim_at(db, row, entry, at)
+}
+
 fn verify_control_claim<V: Vfs + Clone>(
     db: &Database<V>,
     row: &VertexRow,

@@ -602,11 +602,14 @@ waiver = "forbidden"
 [[clause]]
 invariant = "FA-INV-05"
 id = "by-reference-downgrade"
-status = "dormant"
+status = "live"
 statement = "An attested ByReferenceOnly external evidence policy downgrades dependent certificates to VerifiableIfArtifactsSupplied."
 evidence_class = "invariant"
+checker_strength = "negative_fixture"
 first_gate = "G3"
-activating = ["fa-oimc"]
+owner = "fa-oimc"
+checkers = ["fa::tests/by_reference_downgrade.rs::attested_by_reference_policy_downgrades_dependent_certificates_and_preserves_inline_only_full", "fa-journal::lib::external_evidence_policy::tests::governing_policy_retains_downgrade_for_documents_admitted_under_by_reference"]
+negatives = ["fa::tests/by_reference_downgrade.rs::unattested_by_reference_intake_and_policy_weakening_are_refused", "fa::tests/by_reference_downgrade.rs::forged_full_grade_or_tampered_dependency_list_on_downgraded_certificate_is_refused"]
 waiver = "forbidden"
 
 [[clause]]
