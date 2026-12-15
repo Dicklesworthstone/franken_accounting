@@ -1,14 +1,19 @@
 """Probe the independent recipient binary without opening a proof."""
 
+import argparse
 import hashlib
 import json
 from pathlib import Path
 import subprocess
-import sys
 
 
-def main(binary):
-    digest = hashlib.sha256(Path(binary).read_bytes()).hexdigest()
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("verifier", type=Path, help="path to the trusted fa-verify executable")
+    binary = parser.parse_args().verifier.resolve(strict=True)
+    if binary.name not in {"fa-verify", "fa-verify.exe"} or not binary.is_file():
+        parser.error("expected a regular fa-verify executable")
+    digest = hashlib.sha256(binary.read_bytes()).hexdigest()
 
     def call(args, event, fix=None):
         expected = 2 if event == "error" else 0
@@ -40,4 +45,4 @@ def main(binary):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main()

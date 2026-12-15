@@ -673,7 +673,7 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
         if item.get("public_case"):
             source = str(root / item["path"])
             selection = (["--exhibit-csv", source, "--csv-sha256", item["sha256"]]
-                         if item["kind"] == "exhibit_csv" else ["--pdf", source])
+                         if item["kind"] == "exhibit_csv" else ["--pdf", source, "--pdf-sha256", item["sha256"]])
             item["scan_argv"] = [sys.executable, "-B", str(Path(__file__).resolve().with_name("forensic_case_run.py")),
                                  "scan", *selection]
     manifest = [[f["path"], f["sha256"]] for f in files]

@@ -98,7 +98,7 @@ class CaseRunTests(unittest.TestCase):
     def test_wrong_action_never_substitutes_an_unrelated_local_flag(self):
         options = {
             "--pdf": ["scan", "verify", "run"],
-            "--exhibit-csv": ["scan"], "--csv-sha256": ["scan"],
+            "--exhibit-csv": ["scan"], "--csv-sha256": ["scan"], "--pdf-sha256": ["scan"],
             "--account": ["scan", "verify"], "--row": ["scan", "verify"], "--offset": ["scan", "verify"],
             "--compact": ["scan", "verify"], "--limit": ["scan", "verify"],
             "--fa": ["run"], "--fa-verify": ["verify", "run"], "--out": ["metrics", "run"],
@@ -141,6 +141,29 @@ class CaseRunTests(unittest.TestCase):
             event = self.error_event("scan", *argv, code=code)
             if code != 2:
                 self.assertIn("scan_argv", event["fix"])
+
+    def test_pdf_selection_precedes_recognition_and_does_not_confer_trust(self):
+        module = case.replay.source
+        csv = str(module.FIXTURE_DIR / "rows.csv")
+        for args in (["--pdf", "absent", "--pdf-sha256", "invalid"],
+                     ["--exhibit-csv", csv, "--pdf-sha256", module.SOURCE_SHA256]):
+            error = self.error_event("scan", *args)
+            self.assertIn("scan_argv", error["fix"])
+        wrong = self.error_event("scan", "--pdf", csv, "--pdf-sha256", module.SOURCE_SHA256, code=8)
+        self.assertIn("PDF changed since intake", wrong["message"])
+        untrusted = self.error_event("scan", "--pdf", csv, "--pdf-sha256", module.ROWS_SHA256, code=8)
+        self.assertIn("does not match a pinned", untrusted["message"])
+
+    def test_unknown_row_recovery_includes_a_real_citation_even_when_no_gap_changes(self):
+        module = case.replay.source
+        csv = str(module.FIXTURE_DIR / "rows.csv")
+        error = self.error_event("scan", "--exhibit-csv", csv, "--row", "absent")
+        self.assertEqual(error["code"], "unknown_row")
+        self.assertIn("changed observations only", error["fix"])
+        rows, _ = module.load_fixture()
+        first = rows[0]["row_id"]
+        self.assertIn("--row " + first, error["fix"])
+        self.assertEqual(self.scan_event(module, "--row", first)["row"]["difference_cents"], 0)
 
     def test_compact_matches_all_retained_account_pages_and_supporting_rows(self):
         for module, accounts, changed, count in [(case.replay.source, 1, 0, 0), (case.square.source, 1, 1, 75),

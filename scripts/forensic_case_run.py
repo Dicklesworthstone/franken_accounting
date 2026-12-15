@@ -145,6 +145,7 @@ trust from an incoming package. Exit 2 indicates usage, 4 environment and
     source.add_argument("--pdf", type=Path, help="original pinned trustee PDF")
     source.add_argument("--exhibit-csv", type=Path, help="pinned retained rows.csv, Glantz covers only 1ZA192")
     scan.add_argument("--csv-sha256", help="require the same SHA-256 as the original intake selection")
+    scan.add_argument("--pdf-sha256", help="require the exact PDF selected at intake, even across recognized cases")
     run = sub.add_parser("run", help="issue, challenge and replay a new local book", allow_abbrev=False,
                          description="Post all monetary rows with a local fixture reviewer, then check native proofs "
                          "and altered copies. Keep the output private. Share only the public ADS directory.")
@@ -223,6 +224,10 @@ trust from an incoming package. Exit 2 indicates usage, 4 environment and
     if args.action == "scan" and args.csv_sha256 is not None:
         if args.exhibit_csv is None or not re.fullmatch("[0-9a-f]{64}", args.csv_sha256):
             raise UsageError("--csv-sha256 needs --exhibit-csv and 64 lowercase hex digits",
+                             fix="Use the complete scan_argv from the intake file.")
+    if args.action == "scan" and args.pdf_sha256 is not None:
+        if args.pdf is None or not re.fullmatch("[0-9a-f]{64}", args.pdf_sha256):
+            raise UsageError("--pdf-sha256 needs --pdf and 64 lowercase hex digits",
                              fix="Use the complete scan_argv from the intake file.")
     # Parse values here so argparse never includes caller data in numeric diagnostics.
     if "--limit" in seen:
@@ -380,8 +385,9 @@ def explain_row(rows: list[dict], target: str, legs: list[dict] | None = None) -
                 result["journal"] = ({"entry": "E:" + leg["entry_id"], "recorded_seq": int(leg["recorded_seq"])}
                                      if leg else None)
             return {"row": result, "selector_argv": {"account": ["--account", row["account"]]}}
-    raise UsageError("unknown row ID, select a first_change or a row_id from --account", code="unknown_row",
-                     fix="Replace --row and its value with --compact. Retry --row with a returned row_id.")
+    example = f" Example from the first observation: --row {rows[0]['row_id']}." if rows else ""
+    raise UsageError("unknown row ID", code="unknown_row",
+                     fix="Use the exact source row_id. --compact lists changed observations only." + example)
 
 
 def transcript(stream: io.BufferedIOBase) -> dict:
@@ -494,6 +500,8 @@ def execute(args) -> dict:
     if args.pdf.stat().st_size > magnify.source.SOURCE_BYTES:
         raise ValueError("--pdf exceeds the largest pinned original. Supply an unchanged trustee exhibit.")
     pdf = ledger.RuntimeFile.capture(args.pdf)
+    if args.action == "scan" and args.pdf_sha256 is not None and pdf.digest != args.pdf_sha256:
+        raise ValueError("PDF changed since intake. Restore the selected original and replay scan_argv unchanged.")
     if pdf.digest not in CASES:
         raise ValueError("PDF does not match a pinned Glantz, Square One or Magnify original")
     case, selection, issue = CASES[pdf.digest]

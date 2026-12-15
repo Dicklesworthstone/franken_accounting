@@ -249,9 +249,13 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(event, json.loads(subprocess.check_output(
             [*summary["read_argv"], *entry_selector], cwd=self.root, timeout=15)))
         self.assertEqual(event["read_argv"], summary["read_argv"])
+        prefix = [sys.executable, "-B", str(Path(intake.__file__).resolve()), str(self.root)]
+        self.assertEqual(event["read_argv"][:4], prefix)
         self.assertEqual(set(event["selector_argv"]["sources"]), {"download.tsv", "ledger.csv"})
         for path, selector in event["selector_argv"]["sources"].items():
-            source = json.loads(subprocess.check_output([*event["read_argv"], *selector], cwd=self.root, timeout=15))
+            self.assertEqual(selector, ["--file=" + path])
+            source = json.loads(subprocess.check_output(
+                [*prefix, *event["read_argv"][4:], *selector], cwd=self.root, timeout=15))
             self.assertEqual(source["files"][0]["path"], path)
             self.assertEqual(source["match_candidates"], event["match_candidates"])
             self.assertEqual(source["options"], event["options"])
