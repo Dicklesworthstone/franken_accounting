@@ -11,6 +11,7 @@
 //! No-claim boundary: process-level reporting of an unwinding panic. An
 //! abort (out-of-memory kill, a panic during a panic) cannot be reported.
 
+use std::io::Write;
 use std::panic::UnwindSafe;
 use std::sync::Mutex;
 
@@ -31,7 +32,8 @@ static LAST: Mutex<Option<String>> = Mutex::new(None);
 pub fn install(binary: &'static str) {
     std::panic::set_hook(Box::new(move |info| {
         let text = info.to_string();
-        eprintln!("{binary}: internal error: {text}");
+        // A closed diagnostics pipe must never cause a second panic in the hook.
+        let _ = writeln!(std::io::stderr().lock(), "{binary}: internal error: {text}");
         if let Ok(mut last) = LAST.lock() {
             *last = Some(text);
         }

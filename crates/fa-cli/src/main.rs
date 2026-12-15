@@ -9,9 +9,30 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let argv: Vec<String> = std::env::args().skip(1).collect();
     fa_cli::panic::install("fa");
+    // Detect the requested output mode even after a non-UTF-8 argument.
+    // Never dispatch lossy text or echo a caller's argument bytes.
+    let mut invalid = None;
+    let argv: Vec<String> = std::env::args_os()
+        .skip(1)
+        .enumerate()
+        .map(|(index, arg)| {
+            arg.into_string().unwrap_or_else(|_| {
+                invalid.get_or_insert(index + 1);
+                String::new()
+            })
+        })
+        .collect();
     let code = fa_cli::panic::run_reporting(&argv, || {
+        if let Some(position) = invalid {
+            return fa_cli::cli::usage_error(
+                &argv,
+                format!("argument {position} is not valid UTF-8"),
+                "Use UTF-8 for that argument or supply a UTF-8 path to the original bytes.",
+                false,
+            )
+            .0;
+        }
         // Debug builds only: the never-silent-fail test's deliberate panic.
         #[cfg(debug_assertions)]
         if std::env::var_os("FA_TEST_PANIC").is_some() {

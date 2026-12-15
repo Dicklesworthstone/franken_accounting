@@ -11,6 +11,67 @@
 mod cli_support;
 use cli_support::*;
 
+#[test]
+fn closed_pipes_preserve_refusals_and_report_incomplete_successes() -> std::io::Result<()> {
+    let invalid = ["no-such-command", "--json"];
+    for (args, expected) in [
+        (&["help", "--json"][..], 5),
+        (&["--help"], 5),
+        (&["--version", "--json"], 5),
+        (&invalid, 2),
+    ] {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        let run = Command::new(env!("CARGO_BIN_EXE_fa"))
+            .env_remove("FA_TOKEN")
+            .env_remove("FA_BOOK")
+            .args(args)
+            .stdout(writer)
+            .output()?;
+        let err = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(run.status.code(), Some(expected), "{err}");
+        assert!(
+            err.contains("incomplete stdout") && !err.contains("panicked"),
+            "{err}"
+        );
+    }
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let run = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .env_remove("FA_TOKEN")
+        .env_remove("FA_BOOK")
+        .args(invalid)
+        .stderr(writer)
+        .output()?;
+    assert_eq!(run.status.code(), Some(2));
+    assert_eq!(
+        check_robot_output(&invalid, 2, &String::from_utf8_lossy(&run.stdout)),
+        ["error"]
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_argument_bytes_are_refused_without_echoing_the_value() -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let run = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .env_remove("FA_TOKEN")
+        .env_remove("FA_BOOK")
+        .arg("help")
+        .arg(std::ffi::OsStr::from_bytes(b"private-value\xff"))
+        .arg("--json")
+        .output()?;
+    assert_eq!(run.status.code(), Some(2));
+    let out = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(check_robot_output(&["help", "--json"], 2, &out), ["error"]);
+    assert!(out.contains("argument 2") && out.contains("UTF-8"), "{out}");
+    for stream in [&run.stdout, &run.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains("private-value"));
+    }
+    Ok(())
+}
+
 /// fa-l93 D13: an identical `fa period <t> --key K` retry is the recorded
 /// outcome (exit 0, one `recorded` event naming the same control entry);
 /// without the key, the second open is the state machine's refusal.

@@ -20,8 +20,8 @@
 //! capture the daemon returns in its response frame. Refusals are therefore
 //! byte-identical across the two hosts by construction.
 
-use core::cell::RefCell;
-use std::io::IsTerminal;
+use core::cell::{Cell, RefCell};
+use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -570,6 +570,7 @@ pub(crate) struct Out {
     format: OutputFormat,
     style: Style,
     sink: Sink,
+    stdout_failure: Cell<Option<std::io::ErrorKind>>,
     said: Rc<RefCell<Said>>,
 }
 
@@ -639,6 +640,7 @@ impl Out {
             } else {
                 Sink::Stdio
             },
+            stdout_failure: Cell::new(None),
             said: Rc::new(RefCell::new(Said::default())),
         }
     }
@@ -705,7 +707,14 @@ impl Out {
     /// One line of data on stdout.
     pub(crate) fn line(&self, text: impl AsRef<str>) {
         match &self.sink {
-            Sink::Stdio => println!("{}", text.as_ref()),
+            Sink::Stdio => {
+                // Never append an error event to a partial machine record.
+                if self.stdout_failure.get().is_none()
+                    && let Err(error) = writeln!(std::io::stdout().lock(), "{}", text.as_ref())
+                {
+                    self.stdout_failure.set(Some(error.kind()));
+                }
+            }
             Sink::Capture(c) => {
                 let mut c = c.borrow_mut();
                 c.stdout.push_str(text.as_ref());
@@ -717,7 +726,10 @@ impl Out {
     /// One line of diagnostics on stderr.
     pub(crate) fn diag(&self, text: impl AsRef<str>) {
         match &self.sink {
-            Sink::Stdio => eprintln!("{}", text.as_ref()),
+            Sink::Stdio => {
+                // Losing diagnostics must not mask the original refusal.
+                let _ = writeln!(std::io::stderr().lock(), "{}", text.as_ref());
+            }
             Sink::Capture(c) => {
                 let mut c = c.borrow_mut();
                 c.stderr.push_str(text.as_ref());
@@ -1349,7 +1361,31 @@ fn run_scoped_with(
 
 fn finish_into(out: Out, result: Result<(), Fail>) -> (u8, Captured) {
     let code = finish(&out, result);
+    let code = if matches!(&out.sink, Sink::Stdio) {
+        let failure = out
+            .stdout_failure
+            .get()
+            .or_else(|| std::io::stdout().flush().err().map(|e| e.kind()));
+        delivery_exit(code, failure)
+    } else {
+        code
+    };
     (code, out.into_captured())
+}
+
+/// An incomplete response says nothing about the commit outcome. Retain
+/// the original refusal when present. Never replay a command on a pipe error.
+pub(crate) fn delivery_exit(code: u8, failure: Option<std::io::ErrorKind>) -> u8 {
+    let Some(kind) = failure else { return code };
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "fa: incomplete stdout ({kind}). Keep the reader open for the full response. Check any write by its idempotency key before retrying."
+    );
+    if code == 0 {
+        fa_journal::exit::FOUNDATION
+    } else {
+        code
+    }
 }
 
 /// A refusal, rendered exactly as a command's would be: for hosts (the

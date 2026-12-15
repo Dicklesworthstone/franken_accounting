@@ -491,10 +491,18 @@ fn through_daemon(
                     },
                 )
             } else {
-                let _ = std::io::stdout().write_all(response.stdout.as_bytes());
-                let _ = std::io::stdout().flush();
+                let mut stdout = std::io::stdout().lock();
+                let failure = stdout
+                    .write_all(response.stdout.as_bytes())
+                    .and_then(|()| stdout.flush())
+                    .err()
+                    .map(|error| error.kind());
+                drop(stdout);
                 let _ = std::io::stderr().write_all(response.stderr.as_bytes());
-                (response.exit, Captured::default())
+                (
+                    cli::delivery_exit(response.exit, failure),
+                    Captured::default(),
+                )
             }
         }
         Err(error) => cli::host_failure(argv, error, capture),
