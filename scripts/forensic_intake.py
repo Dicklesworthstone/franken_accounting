@@ -892,6 +892,45 @@ def inventory_page(result, directory, cursor):
     return result
 
 
+def robot_help(parser, argv, *, tool, commands=None, repeatable=()):
+    """Handle discovery before required inputs. Never include argument values or local defaults."""
+    words = list(sys.argv[1:] if argv is None else argv)
+    options = words[:words.index("--")] if "--" in words else words
+    if "--json" not in options or not any(word in ("--help", "-h") for word in options):
+        return
+    topics = [word for word in words if word not in ("--json", "-h", "--help")]
+    commands = commands or {}
+    if (words.count("--json") != 1 or words.count("-h") + words.count("--help") != 1
+            or len(topics) > 1 or (topics and topics[0] not in commands)):
+        parser.error("use --help --json alone or with one registered command")
+    topic = topics[0] if topics else None
+    selected = commands.get(topic, parser)
+    flags = {}
+    positionals = []
+    for action in selected._actions:
+        if not action.option_strings:
+            if not isinstance(action, argparse._SubParsersAction):
+                positionals.append(action.dest)
+            continue
+        name = action.option_strings[-1]
+        spec = {"value": action.nargs != 0}
+        if action.help:
+            spec["help"] = action.help
+        if action.required:
+            spec["required"] = True
+        if action.choices:
+            spec["choices"] = list(action.choices)
+        if name in repeatable:
+            spec["repeatable"] = True
+        flags[name] = spec
+    groups = [{"flags": [a.option_strings[-1] for a in group._group_actions], "required": group.required}
+              for group in selected._mutually_exclusive_groups]
+    print(encoded(dict(v=1, event="help", tool=tool, command=topic, commands=[] if topic else list(commands),
+                       positionals=positionals, flags=flags, mutually_exclusive=groups,
+                       description=selected.description or parser.description, notes=selected.epilog)))
+    parser.exit()
+
+
 class Arguments(argparse.ArgumentParser):
     """Reject ambiguous controls before I/O. Never quote argument values in errors."""
 
@@ -919,6 +958,8 @@ class Arguments(argparse.ArgumentParser):
 
     def error(self, message):
         # Values can themselves contain fragments of argparse diagnostics.
+        if message.startswith("use --help --json"):
+            raise Usage("unexpected arguments for help", "Use --help --json without inputs or credentials.")
         selector = r"--(?:entry|file|cursor|detail)"
         if re.fullmatch(rf"argument {selector}: not allowed with argument {selector}", message):
             raise Usage(message, "Choose one view per call: --entry=ID, --file=PATH, --cursor=MARKER or --detail.")
@@ -953,6 +994,7 @@ def main(argv=None):
     parser.add_argument("--expect-units", help="refuse a changed unit registry before interpreting amounts (exit 8)")
     parser.add_argument("--json", action="store_true", help="one JSON event on stdout (default)")
     try:
+        robot_help(parser, argv, tool=Path(__file__).name)
         args = vars(parser.parse_args(argv))
         args.pop("json")
         expected = args.pop("expect_manifest")
@@ -996,6 +1038,7 @@ def main(argv=None):
         return 2
     except ValueError as error:
         print(encoded({"v": 1, "event": "error", "exit": 2, "message": str(error),
+                       "help_argv": [sys.executable, "-B", str(Path(__file__).resolve()), "--json", "--help"],
                        "fix": getattr(error, "fix", "Check the named constraint and retry the same evidence "
                                       "with forensic_intake.py INPUT --json. Use --help for supported options.")}))
         return 2

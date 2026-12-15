@@ -257,13 +257,15 @@ def main(argv=None):
     parser.add_argument("--cash-account")
     parser.add_argument("--bank-positive", choices=("credit", "debit"), help="credit means cash inflow, debit outflow")
     parser.add_argument("--date-order", choices=("MDY", "DMY"), type=str.upper, help="order for year-last slash dates")
-    parser.add_argument("--draft")
-    parser.add_argument("--expect-proposal")
+    parser.add_argument("--draft", help="append only to this existing agent draft with --expect-proposal")
+    parser.add_argument("--expect-proposal", help="proposal_sha256 from rehearsal of this exact selection")
     parser.add_argument("--json", action="store_true", help="one JSON object (default)")
     try:
+        intake.robot_help(parser, argv, tool=Path(__file__).name, repeatable=("--document",))
         result = run(parser.parse_args(argv, repeatable=("--document",)))
     except intake.Usage as exc:
-        result = dict(v=1, event="error", exit=2, message=str(exc), fix=exc.fix)
+        result = dict(v=1, event="error", exit=2, message=str(exc), fix=exc.fix,
+                      help_argv=[sys.executable, "-B", str(Path(__file__).resolve()), "--json", "--help"])
     except Refused as exc:
         result = dict(v=1, event="error", exit=exc.code, message=str(exc), fix=exc.fix)
     except (ValueError, OSError, subprocess.TimeoutExpired, KeyError, TypeError) as exc:

@@ -124,6 +124,8 @@ def reject_unknown(kind, value, commands, action=None):
 
 
 def parse_args(argv):
+    from forensic_intake import robot_help
+
     parser = Parser(
         description=__doc__, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Example from the repository root (new paths only)
@@ -180,6 +182,7 @@ trust from an incoming package. Exit 2 indicates usage, 4 environment and
     verify.add_argument("--key", required=True, help="independently trusted public key, 64 hex digits")
     verify.add_argument("--expect-checkpoint", required=True, help="externally selected checkpoint OID, 64 hex digits")
     argv = sys.argv[1:] if argv is None else argv
+    robot_help(parser, argv, tool=Path(__file__).name, commands=sub.choices)
     action = action_name(argv)
     command = sub.choices.get(action, parser)
     if (action.startswith("--") and action.partition("=")[0] not in parser._option_string_actions
@@ -576,7 +579,7 @@ def main(argv=None) -> int:
         if isinstance(error, PDFPathError):
             event.update(code="pdf_unavailable", fix="Pass --pdf with an absolute path to the readable original PDF.")
         scope = [action] if action in ("scan", "run", "verify", "metrics") else []
-        event["help_argv"] = [sys.executable, "-B", str(Path(__file__).resolve()), *scope, "--help"]
+        event["help_argv"] = [sys.executable, "-B", str(Path(__file__).resolve()), "--json", *scope, "--help"]
         print(json.dumps(event, sort_keys=True))
         return code
     print(json.dumps({"v": 1, **result}, separators=(",", ":"), sort_keys=True))

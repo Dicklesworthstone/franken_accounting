@@ -54,6 +54,50 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(len(result.stdout.splitlines()), 1)
         return json.loads(result.stdout)
 
+    def test_json_help_matches_each_driver_without_accessing_a_book_or_echoing_values(self):
+        def call(name, *args, code=0):
+            script = Path(intake.__file__).with_name(name)
+            run = subprocess.run([sys.executable, "-B", str(script), *args], cwd=self.root,
+                                 capture_output=True, timeout=15, check=False)
+            self.assertEqual(run.returncode, code, run.stdout)
+            self.assertEqual(run.stderr, b"")
+            self.assertEqual(len(run.stdout.splitlines()), 1)
+            self.assertNotIn(b"private-value", run.stdout)
+            result = json.loads(run.stdout)
+            self.assertEqual(result["v"], 1)
+            self.assertEqual(result["event"], "error" if code else "help")
+            return result
+
+        for name in ("forensic_intake.py", "forensic_book.py", "forensic_case_run.py"):
+            event = call(name, "--json", "--help")
+            self.assertEqual(event["tool"], name)
+            self.assertEqual(event, call(name, "-h", "--json"))
+            self.assertNotIn("verified", event)
+            error = call(name, "--json", "--help", "--token=private-value", code=2)
+            self.assertEqual(error["help_argv"][-2:], ["--json", "--help"])
+            self.assertEqual(event, call(name, *error["help_argv"][3:]))
+            if name == "forensic_intake.py":
+                self.assertEqual(event["positionals"], ["directory"])
+                self.assertEqual(event["flags"]["--date-order"]["choices"], ["MDY", "DMY"])
+                self.assertIn("--entry", event["mutually_exclusive"][0]["flags"])
+            elif name == "forensic_book.py":
+                self.assertTrue(event["flags"]["--document"]["repeatable"])
+                self.assertTrue(event["flags"]["--token"]["required"])
+                self.assertIn("--expect-proposal", event["flags"]["--draft"]["help"])
+            else:
+                self.assertEqual(set(event["commands"]), {"scan", "run", "verify", "metrics"})
+                for topic in event["commands"]:
+                    scope = call(name, "--json", topic, "--help")
+                    self.assertEqual(scope, call(name, topic, "--help", "--json"))
+                    self.assertEqual(scope["command"], topic)
+                    self.assertEqual("--compact" in scope["flags"], topic in ("scan", "verify"))
+                    if topic == "scan":
+                        self.assertTrue(scope["mutually_exclusive"][0]["required"])
+                        self.assertIn("512", scope["flags"]["--limit"]["help"])
+                    if topic == "verify":
+                        self.assertTrue(scope["flags"]["--expect-checkpoint"]["required"])
+        self.assertEqual(list(self.root.iterdir()), [])
+
     def test_balanced_csv_import_handoff(self):
         self.add("books/GL.CSV", LEDGER)
         summary = self.run_cli()
