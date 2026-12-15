@@ -2944,6 +2944,9 @@ history, resuming work, verification and public cases. For a smaller lookup use
 
 From this checkout, scan an evidence directory with Python 3.11 or later.
 The scanner reads local files and emits proposals. It has no book access.
+For machine-readable options, use `--help --json` on any of the three
+forensic scripts or `python3 -B scripts/forensic_case_run.py scan --help --json`
+for one action.
 
 ```bash
 python3 -B scripts/forensic_intake.py "$SOURCES" --json
@@ -2957,7 +2960,11 @@ one `files[].tables[].selector_argv.entries[]` array to `read_argv` to preserve
 the declared date, currency and sign conventions. Each entry returns selectors
 for its original sources, including matched statements and invoices.
 For an eligible CSV, run its `group_argv` as an argument array without a shell.
-Follow `next_argv` to page by whole entries. For a reproducible offline case, set
+Follow `next_argv` to page by whole entries. To rehearse, use the returned
+`rehearsal.argv_prefix` with an independently selected book, Agent token file
+and retained document IDs. This preserves both inventory digests.
+
+For a reproducible offline case, set
 `SOURCES=crates/fa-oracles/data/blmis_square_one/rows.csv` and run the returned
 `scan_argv` with `--compact --limit 512`. Pair `columns` with each array in
 `changes`. Append `selector_argv.row` to the original scan to cite the first change.
