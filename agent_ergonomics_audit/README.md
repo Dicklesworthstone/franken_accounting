@@ -189,6 +189,8 @@ python3 -B scripts/forensic_case_run.py run --pdf "$PDF" --out "$NEW_PRIVATE_DIR
   --fa "$FA_BIN" --fa-verify "$VERIFY_BIN"
 python3 -B scripts/forensic_case_run.py metrics --out "$NEW_PRIVATE_DIR"
 python3 -B scripts/forensic_case_run.py verify --pdf "$PDF" --package "$ADS" \
+  --fa-verify "$VERIFY_BIN" --key "$TRUSTED_KEY" --expect-checkpoint "$CHECKPOINT" --compact --limit 512
+python3 -B scripts/forensic_case_run.py verify --pdf "$PDF" --package "$ADS" \
   --fa-verify "$VERIFY_BIN" --key "$TRUSTED_KEY" --expect-checkpoint "$CHECKPOINT" --row "$ROW_ID"
 ```
 
@@ -201,9 +203,15 @@ For Magnify the primary renderer can differ on pages 121–138. Set
 `pdftotext` if using 26.04.0 as the primary. Each selected page, the complete
 layout, extracted rows and metadata must all reproduce the original commitments.
 For independent review obtain the public key and expected checkpoint outside the
-submitted package. Omit `--row` for verified account summaries, then use
-`--account` and `--offset` for the full discrepancy history. Treat a discrepancy as
-a question about the source. Transcript metrics alone establish no verification.
+submitted package. Require `event=recipient_verified`. Compare `source_sha256`
+with the selected original. Match each compact change by account and row ID.
+Check `signed_principal_cents` against the scan's `source_principal_cents`,
+then compare the printed balance, both gap values, PDF page and line.
+Follow each response's own `next_page` selector until `next_offset` is null.
+Keep the same trust inputs when expanding a row. Compare `journal.recorded_seq`
+with the compact `recorded_seq` for a journaled movement. A row with no
+principal movement can have no journal entry. Transcript metrics alone
+establish no verification.
 
 For a repeatable draft integration test select the original Glantz PDF and a
 fresh directory. The test extracts Exhibit B-2, builds a private fixture and
@@ -216,4 +224,4 @@ python3 -B agent_ergonomics_audit/audit/regression_tests/R-003__public_draft.tes
   --pdf "$PDF" --out "$NEW_PRIVATE_DIR" --fa "$FA_BIN" --fa-verify "$VERIFY_BIN"
 ```
 
-[Measurements](audit/scorecard_pass_1.md) · [Regression tests](audit/regression_tests/) · [Checklist and limitations](audit/HANDOFF.md)
+[Measurements](audit/scorecard_pass_3.md) · [Regression tests](audit/regression_tests/) · [Checklist and limitations](audit/HANDOFF.md)

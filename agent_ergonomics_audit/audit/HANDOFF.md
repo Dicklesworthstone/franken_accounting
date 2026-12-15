@@ -53,7 +53,7 @@
 
 ## Third pass on fa-2zq0
 
-- [x] Reconcile all 89 verbs, 32 aliases and 152 MCP mappings with the current registry, including the new witness policy. Add the independent verifier and the driver help events.
+- [x] Reconcile 89 verbs, 32 aliases and 152 MCP mappings at `054fe055`. Refresh the inventory to include all 153 mappings at `047b97aa`. Add the independent verifier and the driver help events.
 - [x] Capture the 13 initial discovery and closed-stream failures. Restore typed exits for lost responses and invalid argument bytes.
 - [x] Resolve MCP wire names and nested actions to CLI syntax. Offer discovery on misspellings, flags and event names. Never execute an inferred operation.
 - [x] Probe verifier scope and argument order twice on 56 inputs. Ensure no help response claims a successful proof.
@@ -63,15 +63,17 @@
 - [x] Discover required inputs and exclusive selectors across all three drivers before book access. Test mixed arguments and closed readers.
 - [x] Reproduce a crossed-PDF acceptance and a missing citation on a flat account. Require the intake digest and return a usable source row on flat accounts.
 - [x] Re-run the compact and detailed routes three times. Compare every retained change, previous gap and expanded first citation. Count calls, bytes and stdout tokens.
-- [x] Check all three PDF digests, all 421 changes and three deliberate substitutions. Compare 86 changes on two signed packages with the original folds, including row expansion and a wrong checkpoint per package.
+- [x] Check all three PDF digests, all 421 changes and three deliberate substitutions. Compare all 421 signed changes and 13 account summaries with the original folds. Challenge each package with a crossed issuer and wrong checkpoint.
+- [x] Complete the Magnify issuer. Match 1,586 entries to original movements, check 1,586 exact retries, six historical prefixes, six ledger replays, 26 year ends, 272 register periods and signed export. Reject both modified exports.
+- [x] Expand both sides of the March 1989 transfer and confirm the $34 difference at journal sequences 527 and 528.
 - [x] Record the five-task operator exercise, selected surface reviews, exact inputs, [measurements and limits](scorecard_pass_3.md).
+- [x] Check all 11 focused Rust suites on the combined registry revision `047b97aa`. Verify 354 passed with zero ignored and repeat all 46 CLI probes.
 
 ## Remaining evidence and limits
 
-- [ ] Obtain a complete current-tree verdict. The direct scan of the two Rust test files reports six pre-existing test-helper panics in triage.rs. Production Rust and Python scans reported zero critical findings. Preserve all negative controls.
+- [ ] Obtain a complete current-tree verdict. Include the witness integration test in `proofs.rs` and preserve all negative controls. The changing workspace run failed on an older version of that test. The focused run omitted this target.
 - [ ] Reassess the other 87 surfaces. The third pass scored six selected surfaces, with no score assigned for the later supplemental changes.
 
-- [ ] Finish the fresh Magnify issuer, check its 1,586 posts and 1,586 exact retries, verify the recipient package against the original, compare 335 changes, expand a citation and reject a substituted checkpoint. Keep partial transcripts private. Count only Glantz and Square One until then.
 - [ ] Historical review and custody events still need a time-scoped closure. The current API refuses historical selectors.
 - [ ] Arbitrary invoices and PDFs need reviewed extraction. Generic OFX and CAMT need native bank import. Workbook ledgers require a reviewed CSV for draft submission.
 - [ ] A completed client engagement with authorized originals, recorded preparation and review times, expected findings and independently authenticated pins is unavailable here. Public exhibits cannot measure labor savings.
