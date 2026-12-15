@@ -1,7 +1,7 @@
 """Rehearse a selected ledger in an existing analysis book with an issued Agent token.
 
 Scan with forensic_intake.py first. Pass the same directory and options, the
-pinned manifest and the OID of each reviewed CSV held by the book. By default
+pinned manifest, unit registry digest and OID of each reviewed CSV held by the book. By default
 rehearse only. To append, repeat with --expect-proposal HEX --draft NAME.
 This tool never issues tokens, attests, creates accounts or promotes a draft.
 For one CSV, --entry-limit N selects a review group by first appearance of
@@ -179,6 +179,7 @@ def run(args):
         raise intake.Usage("invalid entry range", "Use one --document OID, a positive --entry-limit and a "
                            "nonnegative --entry-offset. Start with --entry-limit 1 --entry-offset 0.")
     intake.check_digest("--expect-manifest", args.expect_manifest, "forensic_intake.py manifest_sha256")
+    intake.check_digest("--expect-units", args.expect_units, "forensic_intake.py units_sha256")
     intake.check_digest("--expect-proposal", args.expect_proposal, "rehearsal proposal_sha256")
     oids = [oid.removeprefix("D:") for oid in args.document]
     if len(oids) != len(set(oids)) or any(not re.fullmatch("[0-9a-f]{64}", oid) for oid in oids):
@@ -188,10 +189,12 @@ def run(args):
     try:
         inventory = intake.scan(args.directory, unit=args.unit, date_order=args.date_order, detail=True,
                                 bank_positive=args.bank_positive, cash_account=args.cash_account,
-                                source_system=args.source_system)
+                                source_system=args.source_system, expect_units=args.expect_units)
     except OSError as error:
         raise Refused("cannot read the source inventory or unit registry",
                       "Rerun forensic_intake.py with the same readable input and options before using --book.", 4) from error
+    if inventory["event"] == "error":
+        return inventory
     if inventory["manifest_sha256"] != args.expect_manifest:
         raise Refused("source inventory changed", "rerun forensic_intake.py and review the new manifest")
     selection = []
@@ -248,6 +251,7 @@ def main(argv=None):
     parser.add_argument("--entry-offset", type=int, metavar="K", help="zero-based index in order of first journal ID appearance")
     parser.add_argument("--entry-limit", type=int, metavar="N", help="positive count of complete entries from one eligible CSV")
     parser.add_argument("--expect-manifest", required=True, help="manifest_sha256 from forensic_intake.py")
+    parser.add_argument("--expect-units", help="units_sha256 from forensic_intake.py, checked before book access")
     parser.add_argument("--source-system", default="legacy-csv")
     parser.add_argument("--unit")
     parser.add_argument("--cash-account")

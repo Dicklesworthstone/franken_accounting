@@ -30,13 +30,43 @@ class ForensicBook(unittest.TestCase):
         self.scan = book.intake.scan(self.source, detail=True)
 
     def test_refuse_competing_selectors_before_access(self):
-        for option in ("--token", "--expect-manifest", "--book", "--draft", "--expect-proposal"):
+        for option in ("--token", "--expect-manifest", "--expect-units", "--book", "--draft", "--expect-proposal"):
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(book.main([option, "first", option + "=last"]), 2)
             error = json.loads(output.getvalue())
             self.assertIn(option + " only once", error["message"])
             self.assertNotIn("first", output.getvalue())
+
+    def test_intake_hands_off_only_pinned_interpretations_before_book_access(self):
+        def inspect():
+            args = [sys.executable, "-B", book.intake.__file__, self.root, "--date-order", "MDY",
+                    "--unit", "USD", "--source-system", "Archive", "--bank-positive", "credit",
+                    "--cash-account", "1000"]
+            return json.loads(subprocess.check_output(args, timeout=15))
+
+        inventory = inspect()
+        handoff = inventory["rehearsal"]
+        self.assertEqual(handoff["mode"], "dry-run")
+        self.assertEqual(handoff["required"], ["--book", "--token", "--document"])
+        prefix = handoff["argv_prefix"]
+        self.assertEqual(prefix[:3], [sys.executable, "-B", str(Path(book.__file__).resolve())])
+        self.assertEqual(prefix[3:], inventory["read_argv"][3:])
+        self.assertFalse(set(prefix) & {"--fa", "--book", "--token", "--document", "--draft", "--expect-proposal"})
+        for digest, code in [("invalid", 2), ("0" * 64, 8)]:
+            args = [*prefix[3:], "--book", "absent", "--token", "private-name", "--fa", "absent",
+                    "--document", "a" * 64]
+            args[args.index("--expect-units") + 1] = digest
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(book.main(args), code)
+            event = json.loads(output.getvalue())
+            self.assertEqual(event["event"], "error")
+            self.assertNotIn("private-name", output.getvalue())
+            if code == 8:
+                self.assertEqual(event["code"], "units_mismatch")
+        (self.root / "duplicate.csv").write_bytes(CSV)
+        self.assertNotIn("rehearsal", inspect())
 
     def test_native_envelope_and_recovery_never_mangle_the_token_flag(self):
         for value in (None, [], 1, "agent", {"profile": "agent"}):
@@ -212,6 +242,13 @@ class ForensicBook(unittest.TestCase):
                 "--book", path, "--document", oid, "--expect-manifest", self.scan["manifest_sha256"]]
         self.assertEqual(run([*args[:-1], "0" * 64], 8)["event"], "error")
         receipt = run(args)
+        inventory = run([sys.executable, "-B", book.intake.__file__, self.source])
+        prefix = inventory["rehearsal"]["argv_prefix"]
+        self.assertEqual(prefix[:3], [sys.executable, "-B", str(Path(book.__file__).resolve())])
+        resumed = run([*prefix, "--book", path, "--token", token, "--document", oid, "--fa", fa])
+        self.assertEqual(resumed["proposal_sha256"], receipt["proposal_sha256"])
+        self.assertEqual(resumed["units_sha256"], inventory["units_sha256"])
+        self.assertEqual(resumed["event"], "analysis_rehearsal")
         self.assertEqual(receipt["event"], "analysis_rehearsal")
         self.assertEqual(receipt["gross_each_side"], {"USD": "1.05 USD"})
         self.assertNotIn("next_argv", receipt)

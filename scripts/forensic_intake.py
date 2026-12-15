@@ -877,6 +877,15 @@ def inventory_page(result, directory, cursor):
             item["group_argv"] = group_actions(result, directory, item["path"], 0, 8, None)["group_argv"]
     if more:
         result["next_argv"] = [*result["read_argv"], "--cursor", marker(end)]
+    if result["counts"]["import_candidates"]:
+        # The agent provides book authority and retained OIDs independently.
+        # No draft, approval or native executable is inferred from the source.
+        reader, flag, _, *selection = result["read_argv"]
+        result["rehearsal"] = {
+            "argv_prefix": [reader, flag, str(Path(__file__).resolve().with_name("forensic_book.py")), *selection],
+            "required": ["--book", "--token", "--document"],
+            "mode": "dry-run",
+        }
     result["next"] = ("Follow next_argv until next_cursor is null. Append files[].selector_argv.file or one "
                       "files[].tables[].selector_argv.entries[] to read_argv. Run group_argv for eight complete "
                       "entries or scan_argv for a public exhibit. Pass arrays without a shell.")
