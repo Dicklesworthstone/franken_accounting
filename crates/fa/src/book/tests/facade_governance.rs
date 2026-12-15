@@ -600,6 +600,8 @@ pub(super) fn run_explain_balance_resolves_the_account_at_the_requested_sequence
 
 #[test]
 fn a_document_past_the_inline_bound_lives_in_the_blob_store_and_every_read_verifies() {
+    use std::io::{Read as _, Write as _};
+
     let dir = std::env::temp_dir().join(format!("fa-blobs-{}", std::process::id()));
     let keys = BookKeys::generate(&Entropy::deterministic(11)).unwrap();
     let (spec, _usd) = spec(Id128([0x48; 16]));
@@ -651,9 +653,21 @@ fn a_document_past_the_inline_bound_lives_in_the_blob_store_and_every_read_verif
     );
     // A byte changed on disk: refused (exit 8), never the changed bytes.
     let path = dir.join("blobs").join(&locator[..2]).join(&locator);
-    let mut changed = big.bytes.clone();
-    changed[0] = b'Q';
-    std::fs::write(&path, &changed).unwrap();
+    // Corrupt only the first byte. A missing or shortened blob must not
+    // satisfy the test for a same-length content mismatch.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .write_all(b"Q")
+        .unwrap();
+    {
+        let mut blob = std::fs::File::open(&path).unwrap();
+        assert_eq!(blob.metadata().unwrap().len(), 16 * 1024 * 1024 + 1);
+        let mut prefix = [0; 2];
+        blob.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix, b"Qq");
+    }
     let r = book.read_document_for(&reader, &oid).unwrap().unwrap_err();
     assert_eq!((r.code, r.exit), ("FA-REF-085", 8), "{r}");
     // The blob moved away: refused (exit 5), never a silent null.
