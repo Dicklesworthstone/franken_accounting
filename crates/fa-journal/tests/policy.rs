@@ -4963,6 +4963,16 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
         .unwrap()
         .holder_bound(possession_digest(&[0x91; 32]));
     let rkey = b"restate-shared-model-family";
+    // Registration authority alone cannot delegate read and restate. Keep
+    // this refusal separate from the approval independence check below.
+    let before = h.db.frontier().unwrap();
+    let insufficient = h.issue(&issuer, &restate_tok, rkey).unwrap_err();
+    assert_eq!(
+        (insufficient.code, insufficient.exit),
+        ("FA-REF-011", exit::SAFETY)
+    );
+    assert_eq!(h.db.frontier().unwrap(), before);
+    let issuer = human(PREPARER, &["issue_capability", "read", "restate"]);
     let rdigest = h.issuance_proposal_digest(&issuer, &restate_tok, rkey);
     let app_a = h.approve(co_a, rdigest).unwrap().approval();
     let app_b = h.approve(co_b, rdigest).unwrap().approval();
@@ -4977,6 +4987,14 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
     );
     assert_eq!(refused.cite, "sod_policy.toml#capability-issue-restate");
     assert_eq!(h.db.frontier().unwrap(), before_restate);
+    let independent = h.approve(human_vid, rdigest).unwrap().approval();
+    let issued = h
+        .issue_with_approvals(&issuer, &restate_tok, rkey, vec![app_a, independent])
+        .expect("independent co-approver admits the same request");
+    assert!(!issued.already_recorded);
+    admit_reads(&h.db, &h.book, ALICE, &restate_tok)
+        .unwrap()
+        .expect("the issued capability is usable");
 
     // A missing Principal and a registered identity without a model family
     // are both insufficient for an Agent profile. Vary only the profile on
