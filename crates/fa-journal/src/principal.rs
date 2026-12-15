@@ -424,7 +424,6 @@ pub async fn register_principal<V: asupersync::fs::Vfs + Clone>(
         book_root(),
         Vec::new(),
     );
-    txn.write(db, in_book)?;
     let mut generated_by = WriteBatch::new(relation::GENERATED_BY);
     generated_by.add_edge(
         edge_id(relation::GENERATED_BY, vertex_vid, vid),
@@ -432,7 +431,9 @@ pub async fn register_principal<V: asupersync::fs::Vfs + Clone>(
         vid,
         Vec::new(),
     );
-    txn.write(db, generated_by)?;
+    // An ordinary write fixes one relation for the whole transaction.
+    // Stage the dependent edges after their vertices in one ordered write.
+    let mut batches = vec![in_book, generated_by];
     if let Some(prev) = existing.last() {
         let mut supersedes = WriteBatch::new(relation::SUPERSEDES);
         supersedes.add_edge(
@@ -441,8 +442,9 @@ pub async fn register_principal<V: asupersync::fs::Vfs + Clone>(
             prev.principal_vertex,
             Vec::new(),
         );
-        txn.write(db, supersedes)?;
+        batches.push(supersedes);
     }
+    txn.write_ordered(db, batches)?;
     match txn.commit(db, &ctx.commit()).await {
         Ok(seq) => Ok(Ok(receipt(seq, false))),
         Err(WriteTxnError::Write(fgdb::WriteError::FirstCommitterWins { detail, .. })) => {

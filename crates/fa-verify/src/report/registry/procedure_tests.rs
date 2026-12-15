@@ -619,6 +619,33 @@ fn account_pair_registry_rejects_rehashed_changes_to_the_v2_law() {
 }
 
 #[test]
+fn policy_identity_binds_model_family_and_rejects_unknown_or_duplicate_exclusions() {
+    let policy = |names: &[&str]| {
+        let mut doc = policy_document();
+        doc.arrays.get_mut("rule").unwrap()[0].insert(
+            "exclusions".into(),
+            Value::Array(names.iter().map(|s| Value::Text((*s).into())).collect()),
+        );
+        procedure_policy_oid(&doc)
+    };
+    let original = procedure_policy_oid(&policy_document()).unwrap();
+    let family = policy(&["preparer", "duplicate", "model_family"]).unwrap();
+    assert_ne!(family, original);
+    assert_eq!(
+        family,
+        policy(&["model_family", "duplicate", "preparer"]).unwrap()
+    );
+    for invalid in [
+        &["preparer", "duplicate", "model_families"][..],
+        &["preparer", "duplicate", "model_family", "model_family"],
+        &["model_family", "duplicate"],
+        &["preparer", "model_family"],
+    ] {
+        assert_eq!(policy(invalid).unwrap_err().predicate, "registry_closure");
+    }
+}
+
+#[test]
 fn libr_registry_accepts_its_source_derived_contract_and_canonical_input_inventory() {
     let mut procedures = procedure_document();
     let verified = verify_rehashed(&procedures).unwrap();

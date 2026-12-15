@@ -738,7 +738,13 @@ fn procedure_policy_oid(doc: &Document) -> Result<[u8; 32], ReportError> {
         let exclusions = list(
             row,
             "exclusions",
-            &["preparer", "duplicate", "case_preparer", "session_lineage"],
+            &[
+                "preparer",
+                "duplicate",
+                "case_preparer",
+                "session_lineage",
+                "model_family",
+            ],
         )?;
         out.push_str(&format!("{scope}|approvers={approvers}|approver_op={op}|approver_profiles={profiles}|agent_prepared_human_approvers={human}|exclusions={exclusions}\n"));
         Ok(())
