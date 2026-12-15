@@ -2933,7 +2933,7 @@ for the compact command list. Look up a wire name directly with
 `fa robot-docs commands fa_read_explain_balance --json`. The result names the
 CLI verb, MCP cluster, selectors, events and possible exits.
 Use `fa help fa_read_explain_balance --json` for its CLI syntax.
-For an offline recipient, `fa-verify help --json` lists proof commands and
+For an offline recipient, `fa-verify help --json` lists verification commands and
 `fa-verify help report --json` describes the expected inputs. A help event
 establishes no verification result.
 

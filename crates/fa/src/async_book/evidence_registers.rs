@@ -335,6 +335,44 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// Doctrine-8 capability-admitted read of the active attested external
+    /// evidence policy as of historical `at` (admitting `Observes::At(at)`
+    /// before reading and refusing beyond-head coordinates with `FA-REF-103`).
+    pub fn external_evidence_policy_at_for(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
+        at: CommitSeq,
+    ) -> Outcome<Option<fa_journal::ActiveExternalEvidencePolicy>> {
+        let mut reach = fa_policy::Reach::whole_book(true);
+        reach.observes = fa_policy::Observes::At(at);
+        if let Err(denial) =
+            fa_policy::admit_read(capability, capability.holder(), self.context.book_id)
+                .and_then(|()| fa_policy::reach(capability, &reach, None))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        self.query(cx, |db, book| {
+            let head = match fa_journal::policy::current_at(db, book, capability)? {
+                Ok(current) => current.at(),
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if at > head {
+                return Ok(Err(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::COORDINATE,
+                    fa_journal::exit::REFUSAL,
+                    format!(
+                        "recorded sequence {} is beyond the book's current head {}",
+                        at.0, head.0
+                    ),
+                    "plan §7.1 (known-at cannot exceed the book's committed frontier)",
+                    format!("select --as-known-at <= {}", head.0),
+                )));
+            }
+            Ok(Ok(fa_journal::external_evidence_policy_at(db, book, at)?))
+        })
+    }
+
     /// Verify all retention policies recorded in this book against their
     /// `PolicyControl` entries, canonical policy bodies, and authority documents.
     /// Calibrate a registered Lantern procedure's threshold parameter on clean

@@ -615,13 +615,8 @@ impl Book {
         capability: &fa_policy::Capability,
         at: CommitSeq,
     ) -> Outcome<Option<fa_journal::ActiveExternalEvidencePolicy>> {
-        let scope = match self.admit_whole_book_read(&self.root, capability)? {
-            Ok(scope) => scope,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        Ok(Ok(
-            with_store!(&self.store, core => core.external_evidence_policy_at(&scope.purposes, at))?,
-        ))
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.external_evidence_policy_at_for(&purposes, capability, at))
     }
 
     /// Calibrate a registered Lantern procedure's threshold parameter on clean

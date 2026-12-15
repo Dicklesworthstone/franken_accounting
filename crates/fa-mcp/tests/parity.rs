@@ -117,6 +117,15 @@ fn every_verb_and_subcommand_is_one_tool_or_a_registered_exclusion() {
                     e.subcommand.as_deref(),
                     Some("witness" | "witness-key" | "policy-set")
                 ))
+            // fa-oimc: activating/restoring ExternalEvidencePolicy needs dual
+            // Human rule_change on trunk, and add-by-reference records external
+            // commitments without local bytes on the host; sessions inspect
+            // posture via fa_evidence_external_policy.
+            || (e.verb == "document"
+                && matches!(
+                    e.subcommand.as_deref(),
+                    Some("external-policy-set" | "add-by-reference")
+                ))
             // fa-kae / fa-651f: a principal's signing key is made, read and held by
             // the client on the host, never by fad or an MCP session (plan
             // §14.5), and registering/rotating Principal metadata vertices needs

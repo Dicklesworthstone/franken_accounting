@@ -1241,6 +1241,76 @@ fn exercise_retention_events(dir: &Path, invoice: &str, run: &mut impl FnMut(&[&
         "--dry-run",
     ]));
     assert_eq!(preview.get("admissible"), Some(&Json::Bool(true)));
+
+    // fa-oimc: ExternalEvidencePolicy dry-run plan, dual-Human activation,
+    // by-reference document intake, and show.
+    let ext_empty = doc(&run(&["document", "external-policy-show"]));
+    assert_eq!(ext_empty.get("found"), Some(&Json::Bool(false)));
+    assert_eq!(text(&ext_empty, "effective_mode"), "RetainCanonicalBytes");
+    let ext_plan = dir.join("external-evidence-policy.plan");
+    let ext_plan = ext_plan.to_str().unwrap();
+    let ext_review = doc(&run(&[
+        "document",
+        "external-policy-set",
+        "--mode",
+        "ByReferenceOnly",
+        "--authority",
+        text(&authority, "oid"),
+        "--reason",
+        "contract external evidence policy",
+        "--dry-run",
+        "--plan-out",
+        ext_plan,
+        "--grant",
+        "rule_change",
+        "--as",
+        "operator",
+    ]));
+    let ext_prop = text(&ext_review, "proposal_digest");
+    let ext_a1 = doc(&run(&[
+        "approve",
+        "--proposal",
+        ext_prop,
+        "--as",
+        "controller",
+    ]));
+    let ext_a2 = doc(&run(&[
+        "approve",
+        "--proposal",
+        ext_prop,
+        "--as",
+        "auditor",
+    ]));
+    run(&[
+        "document",
+        "external-policy-set",
+        "--plan",
+        ext_plan,
+        "--approval",
+        text(&ext_a1, "approval_vid"),
+        "--approval",
+        text(&ext_a2, "approval_vid"),
+        "--grant",
+        "rule_change",
+        "--as",
+        "operator",
+    ]);
+    let ext_active = doc(&run(&["document", "external-policy-show"]));
+    assert_eq!(ext_active.get("found"), Some(&Json::Bool(true)));
+    assert_eq!(text(&ext_active, "effective_mode"), "ByReferenceOnly");
+    let ref_file = write(dir, "external-ref.txt", "external commitment only");
+    let by_ref = doc(&run(&[
+        "document",
+        "add-by-reference",
+        &ref_file,
+        "--kind",
+        "Invoice",
+        "--mime",
+        "text/plain",
+        "--grade",
+        "HumanUpload",
+    ]));
+    assert_eq!(int(&by_ref, "size"), Some(24));
 }
 
 // Only a reviewed close whose terminal task depends on both issued statements

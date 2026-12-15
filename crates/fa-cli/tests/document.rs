@@ -3528,3 +3528,395 @@ fn read_only_cli_commands_refuse_unauthorized_tokens_before_observation() -> std
     }
     Ok(())
 }
+
+#[test]
+fn external_evidence_policy_cli_lifecycle_by_reference_and_doctrine8_pins() -> std::io::Result<()> {
+    let dir = tmp("ext-ev-policy")?;
+    let book = dir.join("book");
+    ok(
+        &book,
+        &["book", "create", "--name", "Ext Evidence CLI", "--json"],
+    );
+
+    let auth_path = write(
+        &dir,
+        "board-resolution.txt",
+        b"Board authorizes ByReferenceOnly storage.",
+    );
+    let auth_out = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &auth_path,
+            "--kind",
+            "Contract",
+            "--mime",
+            "text/plain",
+            "--grade",
+            "HumanUpload",
+            "--json",
+        ],
+    );
+    let authority_oid = field(&auth_out, "oid").expect("authority oid").to_string();
+
+    // 1. Default posture: RetainCanonicalBytes; add-by-reference refuses FA-REF-212 (exit 3).
+    let show_default = ok(&book, &["document", "external-policy-show", "--json"]);
+    assert_eq!(field(&show_default, "found"), Some("false"));
+    assert_eq!(
+        field(&show_default, "effective_mode"),
+        Some("RetainCanonicalBytes")
+    );
+
+    let ext_file = write(
+        &dir,
+        "external-invoice.pdf",
+        b"%PDF-1.4\nby-reference-sample\n",
+    );
+    let (code, refused_by_ref, err) = fa(
+        &book,
+        &[
+            "document",
+            "add-by-reference",
+            &ext_file,
+            "--kind",
+            "Invoice",
+            "--mime",
+            "application/pdf",
+            "--grade",
+            "HumanUpload",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        code, 3,
+        "must refuse without ByReferenceOnly: {refused_by_ref}\n{err}"
+    );
+    assert_eq!(field(&refused_by_ref, "refusal_id"), Some("FA-REF-212"));
+
+    // 2. external-policy-set without --grant rule_change refuses exit 7 (FA-REF-011).
+    let (code, no_grant, err) = fa(
+        &book,
+        &[
+            "document",
+            "external-policy-set",
+            "--mode",
+            "ByReferenceOnly",
+            "--authority",
+            &authority_oid,
+            "--reason",
+            "unauthorized attempt",
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        code, 7,
+        "missing rule_change must refuse exit 7: {no_grant}\n{err}"
+    );
+    assert_eq!(field(&no_grant, "refusal_id"), Some("FA-REF-011"));
+
+    // 3. Plan gen-0 ByReferenceOnly, dual Human approve, activate.
+    let plan0_path = dir.join("ext-p0.plan").display().to_string();
+    let plan0 = ok(
+        &book,
+        &[
+            "document",
+            "external-policy-set",
+            "--mode",
+            "ByReferenceOnly",
+            "--authority",
+            &authority_oid,
+            "--reason",
+            "archive large PDFs externally per board resolution",
+            "--dry-run",
+            "--plan-out",
+            &plan0_path,
+            "--grant",
+            "rule_change",
+            "--as",
+            "steward",
+            "--json",
+        ],
+    );
+    assert_eq!(field(&plan0, "generation"), Some("0"));
+    assert_eq!(field(&plan0, "mode"), Some("ByReferenceOnly"));
+    let p0_digest = field(&plan0, "proposal_digest").unwrap().to_string();
+    let p0_policy_digest = field(&plan0, "policy_digest").unwrap().to_string();
+
+    let app_a = ok(
+        &book,
+        &[
+            "approve",
+            "--proposal",
+            &p0_digest,
+            "--as",
+            "approver-a",
+            "--json",
+        ],
+    );
+    let app_b = ok(
+        &book,
+        &[
+            "approve",
+            "--proposal",
+            &p0_digest,
+            "--as",
+            "approver-b",
+            "--json",
+        ],
+    );
+    let act0 = ok(
+        &book,
+        &[
+            "document",
+            "external-policy-set",
+            "--plan",
+            &plan0_path,
+            "--approval",
+            field(&app_a, "approval_vid").unwrap(),
+            "--approval",
+            field(&app_b, "approval_vid").unwrap(),
+            "--grant",
+            "rule_change",
+            "--as",
+            "steward",
+            "--json",
+        ],
+    );
+    assert_eq!(field(&act0, "generation"), Some("0"));
+    assert_eq!(field(&act0, "mode"), Some("ByReferenceOnly"));
+    assert_eq!(
+        field(&act0, "policy_digest"),
+        Some(p0_policy_digest.as_str())
+    );
+    assert_eq!(field(&act0, "already_recorded"), Some("false"));
+    let seq0 = field(&act0, "recorded_at").unwrap().to_string();
+
+    // 4. add-by-reference now succeeds both by local file hash and by explicit --doc-commit --size.
+    let by_ref1 = ok(
+        &book,
+        &[
+            "document",
+            "add-by-reference",
+            &ext_file,
+            "--kind",
+            "Invoice",
+            "--mime",
+            "application/pdf",
+            "--grade",
+            "HumanUpload",
+            "--json",
+        ],
+    );
+    assert_eq!(field(&by_ref1, "size"), Some("29"));
+    assert_eq!(field(&by_ref1, "already_recorded"), Some("false"));
+
+    let synthetic_commit = "aa".repeat(32);
+    let by_ref2 = ok(
+        &book,
+        &[
+            "document",
+            "add-by-reference",
+            "--doc-commit",
+            &synthetic_commit,
+            "--size",
+            "4096",
+            "--store",
+            "book-blobs",
+            "--kind",
+            "Contract",
+            "--mime",
+            "application/pdf",
+            "--grade",
+            "HumanUpload",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        field(&by_ref2, "doc_commit"),
+        Some(synthetic_commit.as_str())
+    );
+    assert_eq!(field(&by_ref2, "size"), Some("4096"));
+
+    // 5. Restore RetainCanonicalBytes (gen-1): add-by-reference refuses FA-REF-212 again,
+    //    bitemporal --as-known-at <seq0> returns gen-0, beyond-head refuses FA-REF-103,
+    //    and Doctrine-8 pinned Auditor token reads seq0 and refuses HEAD (FA-REF-011).
+    let plan1_path = dir.join("ext-p1.plan").display().to_string();
+    let plan1 = ok(
+        &book,
+        &[
+            "document",
+            "external-policy-set",
+            "--mode",
+            "RetainCanonicalBytes",
+            "--authority",
+            &authority_oid,
+            "--reason",
+            "restore full canonical byte retention",
+            "--dry-run",
+            "--plan-out",
+            &plan1_path,
+            "--grant",
+            "rule_change",
+            "--as",
+            "steward",
+            "--json",
+        ],
+    );
+    assert_eq!(field(&plan1, "generation"), Some("1"));
+    let p1_digest = field(&plan1, "proposal_digest").unwrap().to_string();
+    let app1_a = ok(
+        &book,
+        &[
+            "approve",
+            "--proposal",
+            &p1_digest,
+            "--as",
+            "approver-a",
+            "--json",
+        ],
+    );
+    let app1_b = ok(
+        &book,
+        &[
+            "approve",
+            "--proposal",
+            &p1_digest,
+            "--as",
+            "approver-b",
+            "--json",
+        ],
+    );
+    let act1 = ok(
+        &book,
+        &[
+            "document",
+            "external-policy-set",
+            "--plan",
+            &plan1_path,
+            "--approval",
+            field(&app1_a, "approval_vid").unwrap(),
+            "--approval",
+            field(&app1_b, "approval_vid").unwrap(),
+            "--grant",
+            "rule_change",
+            "--as",
+            "steward",
+            "--json",
+        ],
+    );
+    assert_eq!(field(&act1, "generation"), Some("1"));
+    assert_eq!(field(&act1, "mode"), Some("RetainCanonicalBytes"));
+
+    let (code, refused_again, err) = fa(
+        &book,
+        &[
+            "document",
+            "add-by-reference",
+            "--doc-commit",
+            &"bb".repeat(32),
+            "--size",
+            "128",
+            "--kind",
+            "Invoice",
+            "--mime",
+            "application/pdf",
+            "--grade",
+            "HumanUpload",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        code, 3,
+        "restored RetainCanonicalBytes must refuse: {refused_again}\n{err}"
+    );
+    assert_eq!(field(&refused_again, "refusal_id"), Some("FA-REF-212"));
+
+    let hist = ok(
+        &book,
+        &[
+            "document",
+            "external-policy-show",
+            "--as-known-at",
+            &seq0,
+            "--json",
+        ],
+    );
+    assert_eq!(field(&hist, "generation"), Some("0"));
+    assert_eq!(field(&hist, "effective_mode"), Some("ByReferenceOnly"));
+
+    let head_seq: u64 = field(&act1, "recorded_at").unwrap().parse().unwrap();
+    let future = (head_seq + 50).to_string();
+    let (code, beyond, err) = fa(
+        &book,
+        &[
+            "document",
+            "external-policy-show",
+            "--as-known-at",
+            &future,
+            "--json",
+        ],
+    );
+    assert_eq!(code, 3, "beyond-head must refuse exit 3: {beyond}\n{err}");
+    assert_eq!(field(&beyond, "refusal_id"), Some("FA-REF-103"));
+
+    let token_path = dir.join("auditor-ext.token").display().to_string();
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "auditor-ext",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--known-at-most",
+            &seq0,
+            "--out",
+            &token_path,
+            "--as",
+            "steward",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--json",
+        ],
+    );
+
+    let pinned_ok = ok(
+        &book,
+        &[
+            "--token",
+            &token_path,
+            "document",
+            "external-policy-show",
+            "--as-known-at",
+            &seq0,
+            "--json",
+        ],
+    );
+    assert_eq!(field(&pinned_ok, "generation"), Some("0"));
+    assert_eq!(field(&pinned_ok, "effective_mode"), Some("ByReferenceOnly"));
+
+    let (code, pinned_head, err) = fa(
+        &book,
+        &[
+            "--token",
+            &token_path,
+            "document",
+            "external-policy-show",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        code, 7,
+        "pinned token at HEAD must refuse exit 7: {pinned_head}\n{err}"
+    );
+    assert_eq!(field(&pinned_head, "refusal_id"), Some("FA-REF-011"));
+    assert!(pinned_head.contains("\"coordinate\":null"), "{pinned_head}");
+    Ok(())
+}

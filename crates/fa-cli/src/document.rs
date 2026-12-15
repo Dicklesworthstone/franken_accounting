@@ -10,6 +10,8 @@
 
 use std::io::Read;
 
+mod external_policy;
+
 use crate::json::{Json, obj, s};
 use fa::{BookError, PostIntent};
 use fa_journal::custody::CustodyBody;
@@ -140,6 +142,9 @@ pub(crate) fn document_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some("erase") => erase_doc(ctx, args),
         Some("hold") => hold_doc(ctx, args),
         Some("retention") => retention_doc(ctx, args),
+        Some("external-policy-set") => external_policy::external_policy_set(ctx, args),
+        Some("external-policy-show") => external_policy::external_policy_show(ctx, args),
+        Some("add-by-reference") => external_policy::add_by_reference(ctx, args),
         Some("attest") => attest_doc(ctx, args),
         Some("attach") => attach_doc(ctx, args),
         Some("extract") => extract_doc(ctx, args),
