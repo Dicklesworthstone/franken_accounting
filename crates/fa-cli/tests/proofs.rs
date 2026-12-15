@@ -3883,7 +3883,7 @@ fn witness_policy_cli_lifecycle_and_offline_fa_verify_policy_file() {
     //    known_at_most token pinning (FA-REF-011).
     let (code, info) = run(&book, &["book", "info"]);
     assert_eq!(code, 0, "{}", info.render());
-    let head_now = integer(&info, "known_at");
+    let head_now = integer(info.get("coordinate").unwrap(), "known_at");
     let overlap_seq = (head_now + 100).to_string();
     let s4 = format!("{outsider_pub}:delta");
     let p1_path = dir.join("p1.plan").display().to_string();
