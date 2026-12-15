@@ -913,6 +913,10 @@ public_ledger_unit() {
   rc=$?
   [ "$rc" -eq 0 ] || return "$rc"
   python3 -B -m unittest discover \
+    -s "$ROOT/scripts/tests" -p 'test_forensic*.py'
+  rc=$?
+  [ "$rc" -eq 0 ] || return "$rc"
+  python3 -B -m unittest discover \
     -s "$ROOT/scripts/tests" -p 'test_native_document_readback.py'
   rc=$?
   [ "$rc" -eq 0 ] || return "$rc"

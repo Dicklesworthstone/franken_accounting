@@ -1,0 +1,832 @@
+"""Read-only source inventory, candidate GL mappings and cash reconciliation.
+
+Run python3 -B scripts/forensic_intake.py DIR first. Re-run with the original
+options and --expect-manifest SHA256. Use --entry ID for one cited transaction
+or --file PATH for one complete source. Follow next_argv without a shell for
+more inventory pages. --detail returns all interpreted rows and CSV mappings.
+Dates, amounts, identities and matches are interpretations of the cited bytes.
+No source is executed, edited, uploaded, discarded as a duplicate or posted.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import difflib
+import hashlib
+import io
+import json
+import os
+import re
+import stat
+import sys
+import tomllib
+import xml.etree.ElementTree as ET
+import zipfile
+import zlib
+from collections import Counter, defaultdict
+from datetime import date, timedelta
+from pathlib import Path
+
+MAX_FILE = 64 * 1024 * 1024
+MAX_TABLE = 16 * 1024 * 1024
+MAX_TOTAL = 128 * 1024 * 1024
+MAX_FILES = 4096
+MAX_ROWS = 100_000
+MAX_COLUMNS = 128
+MAX_MONEY = (1 << 127) - 1
+UNIT_REGISTRY = Path(__file__).resolve().parents[1] / "registries/units.toml"
+
+# A matching label proposes a role. Two matches for the same role are a
+# question for the caller, never a reason to use the first column seen.
+ALIASES = {
+    "entry_id": ("entry id", "journal id", "journal entry id", "journal entry number",
+                 "journal no", "journal #", "transaction id", "txn id", "voucher number", "entry number"),
+    "date": ("date", "posting date", "effective date", "transaction date", "booking date", "posted date",
+             "invoice date"),
+    "account": ("account", "account code", "gl account", "gl account number", "account number", "acct", "acct no"),
+    "debit": ("debit", "debit amount", "dr", "money out", "withdrawal", "withdrawals"),
+    "credit": ("credit", "credit amount", "cr", "money in", "deposit", "deposits"),
+    "amount": ("amount", "signed amount", "net amount", "transaction amount", "invoice amount", "invoice total"),
+    "unit": ("currency", "currency code", "unit", "ccy"),
+    "party": ("party", "party code", "counterparty", "customer", "vendor", "payee"),
+    "legal_entity": ("entity", "legal entity", "entity code", "legal entity code"),
+    "description": ("description", "journal description", "transaction description", "narrative"),
+    "memo": ("memo", "line memo", "line description"),
+    "reference": ("reference", "reference number", "ref", "check number", "invoice number", "invoice id", "invoice #"),
+    "balance": ("balance", "running balance", "closing balance"),
+    "recorded_at": ("recorded at", "created at"),
+    "entered_by": ("entered by", "prepared by"),
+    "approved_by": ("approved by",),
+}
+FIELD = {alias.replace(" ", ""): role for role, names in ALIASES.items() for alias in names}
+DATES = {
+    "ISO": (r"([0-9]{4})-([0-9]{2})-([0-9]{2})", (0, 1, 2)),
+    "YMD": (r"([0-9]{4})/([0-9]{1,2})/([0-9]{1,2})", (0, 1, 2)),
+    "MDY": (r"([0-9]{1,2})/([0-9]{1,2})/([0-9]{4})", (2, 0, 1)),
+    "DMY": (r"([0-9]{1,2})/([0-9]{1,2})/([0-9]{4})", (2, 1, 0)),
+}
+
+
+def encoded(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def issue(target, code, fix, **where):
+    target["issues"].append({"code": code, "fix": fix, **where})
+
+
+def sources(directory):
+    """Walk through directory descriptors, refusing links and special files."""
+    budget = MAX_TOTAL
+    remaining = MAX_FILES
+
+    def walk(fd, prefix, depth, single=None):
+        nonlocal budget, remaining
+        if depth > 24:
+            raise ValueError("directory depth exceeds 24, select a smaller evidence directory")
+        names = [single] if single else []
+        if not single:
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    remaining -= 1
+                    if remaining < 0:
+                        raise ValueError(f"over {MAX_FILES} paths, split the directory into declared batches")
+                    names.append(entry.name)
+        for name in sorted(names):
+            path = prefix + name
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISDIR(info.st_mode):
+                if single:
+                    raise ValueError(f"{path}: source changed, retry on a stable copy")
+                child = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    yield from walk(child, path + "/", depth + 1)
+                finally:
+                    os.close(child)
+            elif not stat.S_ISREG(info.st_mode):
+                raise ValueError(f"{path}: supply regular files only, without links or devices")
+            else:
+                with os.fdopen(os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                                       dir_fd=fd), "rb") as stream:
+                    before = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(before.st_mode) or not os.path.samestat(info, before):
+                        raise ValueError(f"{path}: source changed, retry on a stable copy")
+                    limit = min(budget, MAX_FILE)
+                    data = stream.read(limit + 1)
+                    after = os.fstat(stream.fileno())
+                if len(data) > limit:
+                    raise ValueError(f"{path}: split intake (64 MiB per file, 128 MiB total)")
+                if (before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns
+                        or len(data) != before.st_size):
+                    raise ValueError(f"{path}: source changed, retry on a stable copy")
+                budget -= len(data)
+                yield path, data
+
+    directory = Path(directory)
+    single = directory.name if stat.S_ISREG(directory.lstat().st_mode) else None
+    root = os.open(directory.parent if single else directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield from walk(root, "", 0, single)
+    finally:
+        os.close(root)
+
+
+def field(label):
+    return FIELD.get(normalized(label))
+
+
+def normalized(label):
+    return re.sub(r"[ _./-]+", "", label.strip().casefold())
+
+
+def delimited(data):
+    if len(data) > MAX_TABLE:
+        raise ValueError("text exceeds 16 MiB, separate into complete reviewable batches")
+    text = data.decode("utf-8-sig")
+    if "\x00" in text:
+        raise ValueError("binary content in text input")
+    choices = []
+    for delimiter in (",", "\t", ";", "|"):
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
+        try:
+            for header in reader:
+                if header and not header[0].lstrip().startswith("#"):
+                    if len(header) > 1:
+                        choices.append((sum(bool(field(v)) for v in header), delimiter, header, reader))
+                    break
+        except csv.Error:
+            continue
+    if not choices:
+        raise ValueError("expected a UTF-8 header with comma, semicolon, tab or pipe separators")
+    choices.sort(key=lambda item: item[0], reverse=True)
+    if len(choices) > 1 and choices[0][0] == choices[1][0]:
+        raise ValueError("multiple plausible delimiters, supply one unambiguous table")
+    _, delimiter, header, reader = choices[0]
+    if len(header) > MAX_COLUMNS:
+        raise ValueError(f"header exceeds {MAX_COLUMNS} columns")
+    records = []
+    while True:
+        number = reader.line_num + 1
+        values = next(reader, None)
+        if values is None:
+            break
+        if values:
+            records.append((number, values))
+            if len(records) > MAX_ROWS or len(values) > MAX_COLUMNS:
+                raise ValueError("split large tables into batches of at most 100000 rows and 128 columns")
+    return delimiter, header, records
+
+
+def excel_date(value, base_1904):
+    """Accept whole days only. Excel's fictitious 1900-02-29 has no civil date."""
+    if not re.fullmatch(r"[0-9]{1,7}(?:\.0+)?", value):
+        raise ValueError("export fractional or out-of-range spreadsheet dates as explicit civil dates")
+    serial = int(value.partition(".")[0])
+    if not base_1904 and serial in (0, 60):
+        raise ValueError("unsupported day in the workbook's 1900 calendar")
+    origin = date(1904, 1, 1) if base_1904 else date(1899, 12, 31)
+    try:
+        return (origin + timedelta(days=serial - int(not base_1904 and serial > 60))).isoformat()
+    except OverflowError as error:
+        raise ValueError("spreadsheet date exceeds civil calendar") from error
+
+
+def workbook(data):
+    """Inspect stored cell literals only. Never trust formula caches or load links."""
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        parts = archive.infolist()
+        if (len(parts) > 1024 or len(set(archive.namelist())) != len(parts)
+                or sum(p.file_size for p in parts) > MAX_TABLE
+                or any(p.flag_bits & 1 or p.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)
+                       for p in parts)):
+            raise ValueError("require unique, unencrypted XLSX parts under 16 MiB expanded")
+
+        def xml(name):
+            raw = archive.read(name)
+            if b"\x00" in raw or b"<!DOCTYPE" in raw or b"<!ENTITY" in raw or raw.count(b"<") > 500_000:
+                raise ValueError("unsafe workbook XML, export a literal-only CSV")
+            return ET.fromstring(raw.decode("utf-8-sig"))
+
+        def literal(node):
+            return "".join(t.text or "" for t in node.iterfind(".//{*}t"))
+
+        shared = []
+        if "xl/sharedStrings.xml" in archive.namelist():
+            shared = [literal(si) for si in xml("xl/sharedStrings.xml").findall("{*}si")]
+        base_1904 = False
+        if "xl/workbook.xml" in archive.namelist():
+            props = xml("xl/workbook.xml").find("{*}workbookPr")
+            calendar = props.get("date1904", "0") if props is not None else "0"
+            if calendar not in ("0", "1", "false", "true"):
+                raise ValueError("unknown workbook date base")
+            base_1904 = calendar in ("1", "true")
+        date_styles = set()
+        if "xl/styles.xml" in archive.namelist():
+            styles = xml("xl/styles.xml").findall("{*}cellXfs/{*}xf")
+            date_styles = {str(i) for i, style in enumerate(styles)
+                           if style.get("numFmtId") in ("14", "15", "16", "17")}
+        sheets = sorted(n for n in archive.namelist() if re.fullmatch(r"xl/worksheets/sheet[0-9]+\.xml", n))
+        if not sheets:
+            raise ValueError("no worksheet cells available, supply a literal-only CSV")
+        text_budget = MAX_TABLE
+        row_budget = MAX_ROWS
+        for sheet in sheets:
+            records = []
+            previous = 0
+            for row in xml(sheet).iterfind(".//{*}sheetData/{*}row"):
+                number = int(row.get("r", previous + 1))
+                row_budget -= 1
+                if number <= previous or row_budget < 0:
+                    raise ValueError("expected increasing worksheet rows within the row budget")
+                previous = number
+                fields = []
+                for cell in row.findall("{*}c"):
+                    if cell.find("{*}f") is not None or cell.get("t") in ("e", "str", "b"):
+                        raise ValueError("formula, error or nonliteral cell, supply a verified values-only export")
+                    ref = re.fullmatch(r"([A-Z]{1,3})([0-9]+)", cell.get("r", ""))
+                    if not ref or int(ref[2]) != number:
+                        raise ValueError("worksheet cell coordinates missing or inconsistent")
+                    column = 0
+                    for c in ref[1]:
+                        column = column * 26 + ord(c) - ord("A") + 1
+                    if not len(fields) < column <= MAX_COLUMNS:
+                        raise ValueError("duplicate, unordered or out-of-range worksheet column")
+                    value = cell.findtext("{*}v", "")
+                    if cell.get("t") == "inlineStr":
+                        value = literal(cell)
+                    elif cell.get("t") == "s":
+                        if not value.isdecimal() or int(value) >= len(shared):
+                            raise ValueError("missing workbook shared string")
+                        value = shared[int(value)]
+                    elif cell.get("t", "n") not in ("n", "d"):
+                        raise ValueError("unsupported cell type, supply literal values")
+                    elif value and cell.get("t", "n") == "n" and cell.get("s", "0") in date_styles:
+                        value = excel_date(value, base_1904)
+                    text_budget -= len(value)
+                    if text_budget < 0 or len(value) > 32767:
+                        raise ValueError("expanded workbook cell text exceeds the table budget")
+                    fields.extend([""] * (column - len(fields) - 1))
+                    fields.append(value)
+                if fields:
+                    records.append((number, fields))
+            if records:
+                header = records[0][1]
+                for _, values in records[1:]:
+                    values.extend([""] * (len(header) - len(values)))
+                yield sheet, header, records[1:]
+
+
+def day(value, order):
+    pattern, indexes = DATES[order]
+    match = re.fullmatch(pattern, value.strip())
+    if match:
+        try:
+            return date(*(int(match[i + 1]) for i in indexes)).isoformat()
+        except ValueError:
+            pass
+    return None
+
+
+def minor(value, scale):
+    token = value.strip()
+    if len(token) > 50 or not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", token):
+        raise ValueError("expected a plain decimal without grouping or exponents")
+    whole, _, fraction = token.lstrip("+-").partition(".")
+    if len(fraction) > scale:
+        raise ValueError(f"amount exceeds the registered scale {scale}, supply exact amounts")
+    value = int(whole + fraction.ljust(scale, "0"))
+    if value > MAX_MONEY:
+        raise ValueError("amount exceeds native integer range")
+    return -value if token.startswith("-") else value
+
+
+def movement(values, scale, bank, bank_positive):
+    amount = None
+    if values.get("debit", "").strip() or values.get("credit", "").strip():
+        debit, credit = (minor(values[key].strip() or "0", scale) for key in ("debit", "credit"))
+        if min(debit, credit) != 0 or max(debit, credit) <= 0:
+            raise ValueError("supply exactly one positive debit or credit")
+        amount = credit - debit if bank else debit - credit
+    if values.get("amount", "").strip():
+        signed = minor(values["amount"], scale)
+        if bank and bank_positive == "debit":
+            signed = -signed
+        if amount is not None and signed != amount:
+            raise ValueError("reconcile conflicting signed and debit/credit amounts")
+        amount = signed
+    if not amount:
+        raise ValueError("supply a nonzero movement")
+    return amount
+
+
+def import_fields(table, source_system):
+    """Propose the native generic CSV contract against the unchanged bytes."""
+    columns = table["columns"]
+    lines = ["[columns]", f"source_system = {encoded(source_system)}"]
+    labels = {"date": "effective_date", "amount": "signed_amount"}
+    for role in ("entry_id", "date", "account", "debit", "credit", "amount", "unit",
+                 "description", "memo", "recorded_at", "entered_by", "approved_by"):
+        if role in columns:
+            lines.append(f"{labels.get(role, role)}_column = {encoded(columns[role])}")
+    dimensions = [f"{key} = {encoded(columns[key])}" for key in ("party", "legal_entity") if key in columns]
+    if dimensions:
+        lines.extend(["", "[dimension_columns]", *dimensions])
+    lines.extend(["", "[parsing]", f'date_order = "{table["date_order"]}"'])
+    units = table["units"]
+    fields = {"format": "csv", "column_map": "\n".join(lines) + "\n",
+              "account_map": {account: account for account in table["accounts"]}}
+    if table["default_unit"] or len(units) == 1:
+        fields["default_unit"] = table["default_unit"] or units[0]
+    return fields
+
+
+def analyze(name, header, records, scales, *, unit, date_order, bank_positive):
+    """Preserve the source ordering and all citations, including rejected rows."""
+    table = {"name": name, "row_count": len(records), "issues": [], "role": "unresolved",
+             "columns": {}, "rows": [], "default_unit": unit}
+    if not records:
+        issue(table, "empty_table", "provide a header followed by data")
+        return table
+    names = [v.strip() for v in header]
+    if len(names) > MAX_COLUMNS or not all(names) or len(names) != len(set(names)) or any(
+            len(n) > 256 or any(ord(c) < 32 for c in n) for n in names):
+        issue(table, "bad_header", "supply 1..128 distinct, nonempty column names")
+        return table
+    mapping = {}
+    for idx, label in enumerate(names):
+        role = field(label)
+        if role is None:
+            continue
+        if role in mapping:
+            issue(table, "ambiguous_column", "declare an unambiguous header in a separate reviewed export",
+                  field=role, choices=[names[mapping[role]], label])
+        else:
+            mapping[role] = idx
+    columns = table["columns"]
+    columns.update((role, names[idx]) for role, idx in mapping.items())
+    table["unmapped"] = [v for v in names if v not in columns.values()]
+    if ("debit" in mapping) != ("credit" in mapping):
+        issue(table, "incomplete_pair", "supply both debit and credit columns")
+    if "date" not in mapping or ("amount" not in mapping and "debit" not in mapping):
+        issue(table, "unmapped_table", "identify the effective date and monetary columns before analysis")
+    invoice = "account" not in mapping and normalized(columns.get("reference", "")) in (
+        "invoicenumber", "invoiceid", "invoice#")
+    bank = "account" not in mapping and not invoice
+    if "account" in mapping and "entry_id" not in mapping:
+        issue(table, "missing_entry_id", "supply the original journal identifier to group account legs")
+    if table["issues"]:
+        return table
+    table["role"] = "invoice_candidate" if invoice else "bank_candidate" if bank else "ledger"
+    if invoice and ("amount" not in mapping or "debit" in mapping):
+        issue(table, "invoice_amount", "supply one signed amount column with an invoice reference")
+    if bank and "amount" in mapping and bank_positive is None:
+        issue(table, "unknown_direction", "declare --bank-positive credit for inflows or debit for outflows")
+    if any(normalized(col) in
+           ("side", "dc", "drcr", "debitcredit", "debitcreditindicator") for col in table["unmapped"]):
+        issue(table, "unknown_side", "map the side indicator explicitly before interpreting amounts")
+    if not bank and any(normalized(columns.get(k, "")) in ("moneyout", "moneyin", "deposit",
+                                                           "deposits", "withdrawal", "withdrawals")
+                        for k in ("debit", "credit")):
+        issue(table, "unknown_side", "confirm bank versus ledger debit/credit semantics")
+
+    candidates = set(DATES)
+    if date_order:
+        candidates = {"ISO", "YMD", date_order}
+    for number, values in records:
+        if len(values) != len(header):
+            issue(table, "ragged_row", "re-export the complete record with the original header", row=number)
+            continue
+        raw = values[mapping["date"]]
+        valid = {order for order in DATES if day(raw, order)}
+        if not valid:
+            issue(table, "invalid_date", "supply civil dates as YYYY-MM-DD or slash-delimited dates", row=number)
+        else:
+            candidates.intersection_update(valid)
+    if not candidates:
+        issue(table, "inconsistent_dates", "separate mixed date conventions and check --date-order")
+    elif len(candidates) != 1:
+        issue(table, "ambiguous_dates", "confirm --date-order MDY or DMY against a source control",
+              choices=sorted(candidates))
+    if table["issues"]:
+        return table
+    order = table["date_order"] = candidates.pop()
+    previous = {}
+    seen = {}
+    entries = defaultdict(list)
+    for number, values in records:
+        source = {key: values[index] for key, index in mapping.items()}
+        if any(len(value) > 512 for key, value in source.items() if key not in ("memo", "description")):
+            issue(table, "oversized_field", "verify identifiers and typed values under 512 characters", row=number)
+            continue
+        record = tuple(values)
+        if record in seen:
+            issue(table, "repeated_row", "check original identifiers, both occurrences retained",
+                  row=number, first_row=seen[record])
+        seen.setdefault(record, number)
+        code = source.get("unit", "").strip() or unit
+        if code not in scales:
+            issue(table, "unknown_unit", "declare --unit for missing values or resolve the code in registries/units.toml",
+                  row=number, unit=code)
+            continue
+        if invoice and not source["reference"].strip():
+            issue(table, "missing_invoice", "supply the invoice identifier", row=number)
+            continue
+        if not bank and not invoice and (not source["entry_id"].strip() or not source["account"].strip()):
+            issue(table, "missing_identity", "supply original entry ID and account code", row=number)
+            continue
+        if any(source.get(k, "") != source.get(k, "").strip() for k in ("party", "legal_entity", "account")):
+            issue(table, "padded_identity", "confirm exact identity codes without surrounding whitespace", row=number)
+            continue
+        try:
+            value = movement(source, scales[code], bank, bank_positive)
+            if bank and "balance" in source:
+                balance = minor(source["balance"], scales[code])
+                if code in previous and previous[code] + value != balance:
+                    issue(table, "balance_gap", "check for missing lines or reverse chronological statement order",
+                          row=number, unit=code, difference_minor=str(balance - previous[code] - value))
+                previous[code] = balance
+        except ValueError as error:
+            issue(table, "invalid_amount", str(error), row=number)
+            continue
+        row = {"row": number, "date": day(source["date"], order), "unit": code, "signed_minor": str(value)}
+        for key in ("entry_id", "account", "party", "legal_entity", "reference"):
+            if source.get(key):
+                row[key] = source[key]
+        table["rows"].append(row)
+        if not bank and not invoice:
+            entries[row["entry_id"]].append((row, source))
+
+    table["units"] = sorted({r["unit"] for r in table["rows"]})
+    table["parties"] = sorted({r["party"] for r in table["rows"] if "party" in r})
+    if bank or invoice:
+        return table
+    table["accounts"] = sorted({r["account"] for r in table["rows"]})
+    table["entry_count"] = len(entries)
+    table["sample_entry_ids"] = list(entries)[:3]
+    if len(entries) > 4096 or len(table["accounts"]) > 4096:
+        issue(table, "native_limit", "split the source into reviewed batches of at most 4096 entries and accounts")
+    for entry, legs in entries.items():
+        for key in ("date", "description", "recorded_at", "entered_by", "approved_by"):
+            distinct = {row["date"] if key == "date" else src[key] for row, src in legs
+                        if src.get(key, "").strip()}
+            if len(distinct) > 1:
+                issue(table, "conflicting_entry", "resolve incompatible header values for this journal ID",
+                      entry_id=entry, field=key, rows=[r["row"] for r, _ in legs])
+        totals = Counter()
+        locations = defaultdict(list)
+        for leg, _ in legs:
+            scope = (leg.get("legal_entity"), leg["unit"])
+            totals[scope] += int(leg["signed_minor"])
+            locations[scope].append(leg["row"])
+        for (entity, code), net in totals.items():
+            if net:
+                issue(table, "unbalanced_entry", "locate missing legs or correct the mapping without adding a plug",
+                      entry_id=entry, legal_entity=entity, unit=code, difference_minor=str(net),
+                      rows=locations[entity, code])
+    return table
+
+
+def inspect_file(path, data, scales, options):
+    report = {"path": path, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
+              "kind": "document", "issues": [], "tables": []}
+    suffix = Path(path).suffix.casefold()
+    try:
+        if data.startswith(b"%PDF-"):
+            from forensic_case_run import CASES
+            report["kind"] = "pdf"
+            case = CASES.get(report["sha256"])
+            if case:
+                report["public_case"] = case[0]
+        elif b"<OFX>" in data[:4096].upper() or data.startswith(b"OFXHEADER:"):
+            report.update(kind="ofx", bank_format="ofx")
+        elif match := re.search(rb"\bcamt\.(052|053)\.", data[:4096]):
+            report.update(kind="camt", bank_format="camt" + match[1].decode("ascii"))
+        elif suffix == ".xlsx" or data.startswith(b"PK\x03\x04"):
+            report["kind"] = "workbook"
+            for name, header, records in workbook(data):
+                report["tables"].append(analyze(name, header, records, scales, **options))
+            if not report["tables"]:
+                raise ValueError("no data rows, supply a populated workbook")
+        elif suffix in (".csv", ".tsv", ".txt", ".psv") or not suffix:
+            delimiter, header, records = delimited(data)
+            report.update(kind="csv" if delimiter == "," else "delimited", delimiter=delimiter)
+            report["tables"].append(analyze(report["kind"], header, records, scales, **options))
+    except (ValueError, csv.Error, zipfile.BadZipFile, ET.ParseError, NotImplementedError, zlib.error) as error:
+        issue(report, "unreadable_table", "provide an unambiguous values-only UTF-8 CSV", detail=str(error))
+    if not report["tables"] and not report["issues"]:
+        if "public_case" in report:
+            issue(report, "case_source", "resolve --pdf relative to the intake directory and run scan_argv from the repo")
+        elif "bank_format" in report:
+            issue(report, "bank_source", "review the statement identity with fa bank import --help --json",
+                  bank_format=report["bank_format"])
+        else:
+            issue(report, "unparsed_document", "retain original bytes, verify a cited extraction separately")
+    return report
+
+
+def conflicts(files):
+    """Record both sides. Never choose a winning file by its lexical order."""
+    hashes = defaultdict(list)
+    ids = defaultdict(list)
+    for item in files:
+        hashes[item["sha256"]].append(item)
+        for table in item["tables"]:
+            if table["role"] == "ledger":
+                for entry in sorted({r["entry_id"] for r in table["rows"]}):
+                    ids[entry].append((item["path"], table))
+    for group in hashes.values():
+        if len(group) > 1:
+            for item in group:
+                issue(item, "duplicate_file", "review matching SHA-256 originals before selecting a source",
+                      copies=len(group), other=(group[0] if item is not group[0] else group[1])["path"])
+    for entry, group in ids.items():
+        if len(group) > 1:
+            for i, (_, table) in enumerate(group):
+                other, sheet = group[1 if i == 0 else 0]
+                issue(table, "shared_entry_id", "check for overlapping exports or separate source namespaces",
+                      entry_id=entry, other_path=other, other_table=sheet["name"])
+
+
+def reconcile(files, cash_account):
+    """Require a unique cash leg and a unique bank line in each exact group."""
+    sides = {"ledger": defaultdict(list), "bank_candidate": defaultdict(list)}
+    invoices = defaultdict(list)
+    by_reference = defaultdict(list)
+    for item in files:
+        for table in item["tables"]:
+            if item["issues"] or table["issues"]:
+                continue
+            if table["role"] == "bank_candidate" and not cash_account:
+                issue(table, "cash_scope", "set --cash-account from an independently known statement mapping")
+                continue
+            for row in table["rows"]:
+                citation = {"path": item["path"], "table": table["name"], "row": row["row"]}
+                if table["role"] == "invoice_candidate":
+                    invoices[row["reference"]].append((table, row, citation))
+                    continue
+                if table["role"] == "ledger":
+                    if row.get("reference"):
+                        by_reference[row["reference"]].append((row, citation))
+                    if row["account"] != cash_account:
+                        continue
+                key = (row["date"], row["unit"], row["signed_minor"])
+                sides[table["role"]][key].append((table, row, citation))
+    matches = []
+    for key, bank in sides["bank_candidate"].items():
+        ledger = sides["ledger"][key]
+        if len(bank) != 1 or len(ledger) != 1:
+            for table, row, _ in bank:
+                issue(table, "ambiguous_match" if ledger else "unmatched_bank_line",
+                      "review the exact day, unit, amount, account and competing source references",
+                      row=row["row"], cash_legs=len(ledger), bank_lines=len(bank))
+            continue
+        table, statement, bank_ref = bank[0]
+        _, leg, ledger_ref = ledger[0]
+        if any(statement[k] != leg[k] for k in ("party", "reference", "legal_entity")
+               if k in statement and k in leg):
+            issue(table, "conflicting_match", "resolve conflicting counterparty, entity or reference",
+                  row=statement["row"], ledger=ledger_ref)
+            continue
+        matches.append({"bank": bank_ref, "ledger": ledger_ref, "entry_id": leg["entry_id"],
+                        "account": cash_account, "date": key[0], "unit": key[1], "signed_minor": key[2]})
+    # The same invoice reference often occurs on both sides of one entry.
+    # Link the entry only if the counterparty, day and gross amount agree.
+    links = []
+    for reference, candidates in invoices.items():
+        related = by_reference[reference]
+        for table, invoice, citation in candidates:
+            if len(candidates) > 1 or len({r["entry_id"] for r, _ in related}) > 1:
+                issue(table, "ambiguous_invoice", "resolve reused invoice references", row=invoice["row"])
+                continue
+            evidence = [ref for r, ref in related
+                        if invoice.get("party") and r.get("party") == invoice["party"]
+                        and invoice["date"] == r["date"] and invoice["unit"] == r["unit"]
+                        and invoice.get("legal_entity") == r.get("legal_entity")
+                        and abs(int(invoice["signed_minor"])) == abs(int(r["signed_minor"]))]
+            if evidence:
+                links.append({"reference": reference, "invoice": citation, "ledger": evidence,
+                              "entry_id": related[0][0]["entry_id"], "basis": "reference,party,date,unit,magnitude"})
+            else:
+                issue(table, "unresolved_invoice", "check ledger reference, party, day, entity and gross amount",
+                      row=invoice["row"])
+    return matches, links
+
+
+def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
+         source_system="legacy-csv", bank_positive=None, detail=False):
+    """Return advisory evidence. Callers must verify originals and book scope."""
+    registry = UNIT_REGISTRY.read_bytes()
+    scales = {u["code"]: u["scale"] for u in tomllib.loads(registry.decode())["unit"]
+              if u["kind"] == "currency"}
+    if unit is not None and unit not in scales:
+        raise ValueError("select a registered currency for --unit (fa unit list --json)")
+    if cash_account is not None and (not cash_account or cash_account.strip() != cash_account):
+        raise ValueError("supply one unpadded --cash-account ledger code")
+    if date_order not in (None, "MDY", "DMY") or bank_positive not in (None, "credit", "debit"):
+        raise ValueError("expected --date-order MDY or DMY and --bank-positive credit or debit")
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", source_system):
+        raise ValueError("use a 1..128 character ASCII --source-system identifier")
+    options = {"unit": unit, "date_order": date_order, "bank_positive": bank_positive}
+    files = []
+    row_count = 0
+    for path, data in sources(directory):
+        item = inspect_file(path, data, scales, options)
+        row_count += sum(t["row_count"] for t in item["tables"])
+        if row_count > MAX_ROWS:
+            raise ValueError("split the source population into batches of at most 100000 rows")
+        files.append(item)
+    if not files:
+        raise ValueError("supply a nonempty directory containing the original evidence")
+    # Keep location-specific actions outside the portable evidence commitment.
+    root = Path(directory).absolute()
+    if root.is_file():
+        root = root.parent
+    for item in files:
+        if item.get("public_case"):
+            item["scan_argv"] = [sys.executable, "-B", str(Path(__file__).resolve().with_name("forensic_case_run.py")),
+                                 "scan", "--pdf", str(root / item["path"])]
+    manifest = [[f["path"], f["sha256"]] for f in files]
+    digest = hashlib.sha256(encoded(manifest).encode()).hexdigest()
+    conflicts(files)
+    matches, links = reconcile(files, cash_account)
+    counts = Counter()
+    proposals = 0
+    for item in files:
+        counts.update(i["code"] for i in item["issues"])
+        for table in item["tables"]:
+            if table["role"] == "ledger" and item["kind"] != "csv":
+                issue(table, "requires_export", "retain the original, export reviewed CSV, then rescan both separately")
+            eligible = table["role"] == "ledger" and not table["issues"] and not item["issues"]
+            if eligible:
+                fields = import_fields(table, source_system)
+                if len(encoded(fields)) >= 1024 * 1024:
+                    issue(table, "intent_limit", "reduce the account map to fit native request limits")
+                    eligible = False
+                elif detail:
+                    table["import_fields"] = fields
+                proposals += int(eligible)
+            table["import_candidate"] = eligible
+            counts.update(i["code"] for i in table["issues"])
+            if not detail:
+                table.pop("rows")
+                for key in ("issues", "parties", "accounts", "unmapped"):
+                    if key in table and len(table[key]) > 3:
+                        table[key + "_total"] = len(table[key])
+                        table[key] = table[key][:3]
+    return {
+        "v": 1, "event": "forensic_intake", "manifest_sha256": digest,
+        "units_sha256": hashlib.sha256(registry).hexdigest(),
+        "options": dict(options, cash_account=cash_account, source_system=source_system),
+        "scope": "Proposals only. Positive ledger amounts are debits. Positive bank movements are inflows. "
+                 "Account and party codes need independent book checks. No uploads or postings.",
+        "counts": {"files": len(files), "rows": row_count, "import_candidates": proposals,
+                   "match_candidates": len(matches), "invoice_candidates": len(links), "issues": dict(counts)},
+        "files": files, "match_candidates": matches if detail else matches[:3],
+        "invoice_candidates": links if detail else links[:3],
+        "next": ("For an Agent rehearsal run scripts/forensic_book.py with this manifest, the same options and "
+                 "each retained --document OID. For migration pair import_fields with the retained D: source "
+                 "and independent MR: run. Native migration preparation requires Human authority."
+                 if detail else f"Repeat with the same options and --expect-manifest {digest} --detail"),
+    }
+
+
+def explain(result, entry):
+    """Restrict an expanded scan only after all source and uniqueness checks."""
+    groups = []
+    for item in result["files"]:
+        for table in item["tables"]:
+            if table["role"] == "ledger":
+                rows = [r for r in table["rows"] if r["entry_id"] == entry]
+                if rows:
+                    groups.append({"path": item["path"], "table": table["name"], "legs": rows,
+                                   "source_issues": dict(Counter(i["code"] for i in item["issues"] + table["issues"]))})
+    if not groups:
+        raise ValueError("unknown entry, verify the original options and select an exact ledger sample_entry_ids value")
+    links = [link for link in result["invoice_candidates"] if link["entry_id"] == entry]
+    matches = [match for match in result["match_candidates"] if match["entry_id"] == entry]
+    paths = {g["path"] for g in groups} | {link["invoice"]["path"] for link in links}
+    paths.update(match["bank"]["path"] for match in matches)
+    return {"v": 1, "event": "forensic_entry", "entry_id": entry, "groups": groups,
+            "scope": result["scope"], "options": result["options"], "units_sha256": result["units_sha256"],
+            "manifest_sha256": result["manifest_sha256"],
+            "sources": {f["path"]: f["sha256"] for f in result["files"] if f["path"] in paths},
+            "invoice_candidates": links, "match_candidates": matches}
+
+
+def single_source(result, target):
+    """Select after cross-file reconciliation. Never treat a filtered source as the population."""
+    matches = [item for item in result["files"] if item["path"] == target]
+    if not matches:
+        raise ValueError("unknown --file, copy the exact relative path from files[].path")
+    result.update(event="forensic_source", files=matches)
+    result["match_candidates"] = [link for link in result["match_candidates"]
+                                  if target in (link["ledger"]["path"], link["bank"]["path"])]
+    result["invoice_candidates"] = [link for link in result["invoice_candidates"]
+                                    if target == link["invoice"]["path"]
+                                    or any(target == ref["path"] for ref in link["ledger"])]
+    result["counts_scope"] = "whole inventory, including sources outside this selection"
+    return result
+
+
+def inventory_page(result, directory, cursor):
+    """Bound the file list, always report global counts, detect drift between reads."""
+    page_size = 12
+    binding = ["fa:inventory-page:v1", result["manifest_sha256"], result["units_sha256"], result["options"]]
+
+    def marker(offset):
+        return str(offset) + "." + hashlib.sha256(encoded([binding, offset]).encode()).hexdigest()
+
+    start = 0
+    if cursor is not None:
+        if not re.fullmatch(r"[1-9][0-9]{0,3}\.[0-9a-f]{64}", cursor):
+            raise ValueError("invalid --cursor, copy next_cursor from the previous page")
+        start = int(cursor.partition(".")[0])
+        if start % page_size or start >= len(result["files"]) or marker(start) != cursor:
+            return dict(v=1, event="error", exit=8, code="cursor_mismatch",
+                        message="inventory, interpretations or cursor changed",
+                        fix="rescan from the start with the original options and compare manifests")
+    end = start + page_size
+    more = end < len(result["files"])
+    result.update(files=result["files"][start:end], offset=start, next_cursor=marker(end) if more else None,
+                  counts_scope="whole inventory, including sources outside this page")
+    if more:
+        options = ["--" + key.replace("_", "-") + "=" + val for key, val in result["options"].items()
+                   if val is not None]
+        result["next_argv"] = [sys.executable, "-B", str(Path(__file__).resolve()), str(directory.absolute()),
+                               *options, "--expect-manifest", result["manifest_sha256"], "--cursor", marker(end)]
+    result["next"] = ("Follow next_argv until next_cursor is null. Use --file PATH for one source or --entry ID "
+                      "for one journal entry. Keep the same options and --expect-manifest " + result["manifest_sha256"])
+    return result
+
+
+class Arguments(argparse.ArgumentParser):
+    def parse_args(self, args=None, namespace=None, *, repeatable=()):
+        seen = set()
+        for arg in sys.argv[1:] if args is None else args:
+            if arg == "--":
+                break
+            if arg.startswith("--"):
+                name = arg.partition("=")[0]
+                if name in seen and name not in repeatable:
+                    self.error(f"declare {name} only once to avoid competing interpretations")
+                seen.add(name)
+        return super().parse_args(args, namespace)
+
+    def error(self, message):
+        if "unrecognized arguments:" in message:
+            option = message.split(":", 1)[1].strip().partition(" ")[0].partition("=")[0]
+            near = difflib.get_close_matches(option, self._option_string_actions, n=1, cutoff=0.7)
+            if near:
+                message += f" (did you mean {near[0]}?)"
+        raise ValueError(message)
+
+
+def main(argv=None):
+    parser = Arguments(description=__doc__, allow_abbrev=False)
+    parser.add_argument("directory", type=Path, help="evidence directory or a single original file, never modified")
+    parser.add_argument("--unit", help="declared fallback for missing currencies, e.g. USD")
+    parser.add_argument("--date-order", choices=("MDY", "DMY"), type=str.upper,
+                        help="order of year-last slash dates (ISO and year-first remain explicit)")
+    parser.add_argument("--source-system", default="legacy-csv", help="source_system declared by the migration run")
+    parser.add_argument("--cash-account", help="ledger code for all supplied bank movements")
+    parser.add_argument("--bank-positive", choices=("credit", "debit"),
+                        help="meaning of positive signed bank amounts (credit = inflow)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--detail", action="store_true", help="expand citations, issues, matches and native mappings")
+    mode.add_argument("--entry", help="explain an exact ledger entry ID across all sources and proposed matches")
+    mode.add_argument("--file", help="expand a relative files[].path with cross-file issues and proposals")
+    mode.add_argument("--cursor", help="resume the next 12 sources using next_cursor and the same options")
+    parser.add_argument("--expect-manifest", help="refuse a changed relative path or file digest (exit 8)")
+    parser.add_argument("--json", action="store_true", help="one JSON event on stdout (default)")
+    try:
+        args = vars(parser.parse_args(argv))
+        args.pop("json")
+        expected = args.pop("expect_manifest")
+        entry = args.pop("entry")
+        target = args.pop("file")
+        cursor = args.pop("cursor")
+        if entry is not None or target is not None:
+            args["detail"] = True
+        result = scan(**args)
+        if expected is not None and result["manifest_sha256"] != expected:
+            print(encoded({"v": 1, "event": "error", "exit": 8, "code": "manifest_mismatch",
+                           "message": "source inventory changed",
+                           "fix": "check source paths and SHA-256 digests against an independently retained inventory"}))
+            return 8
+        if entry is not None:
+            result = explain(result, entry)
+        elif target is not None:
+            result = single_source(result, target)
+        elif not args["detail"]:
+            result = inventory_page(result, args["directory"], cursor)
+    except (ValueError, OSError) as error:
+        print(encoded({"v": 1, "event": "error", "exit": 2, "message": str(error),
+                       "fix": "verify input and run python3 -B scripts/forensic_intake.py --help"}))
+        return 2
+    print(encoded(result))
+    return result.get("exit", 0)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

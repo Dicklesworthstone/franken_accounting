@@ -1,0 +1,305 @@
+"""Exercise the read-only intake CLI and its native CSV mapping contract."""
+
+import hashlib
+import io
+import json
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+import zipfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import blmis_source
+import forensic_intake as intake
+
+HEADER = "Journal ID,Posting Date,Account Code,Debit,Credit,Currency,Party,Memo\n"
+LEDGER = (HEADER + 'J1,2025-03-01,1000,19.46,,USD,P1,"A, B\nC"\n'
+          + "J1,2025-03-01,4000,,19.46,USD,P1,sale\n")
+BANK = "Booking Date\tPayee\tAmount\tCurrency\tRunning Balance\n2025-03-01\tP1\t19.46\tUSD\t200.12\n"
+
+
+def sheet(xml, shared=None, calendar=None):
+    raw = io.BytesIO()
+    with zipfile.ZipFile(raw, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("xl/worksheets/sheet1.xml", xml)
+        if shared:
+            archive.writestr("xl/sharedStrings.xml", shared)
+        if calendar is not None:
+            archive.writestr("xl/workbook.xml", f'<workbook><workbookPr date1904="{calendar}"/></workbook>')
+            archive.writestr("xl/styles.xml", '<styles><cellXfs><xf/><xf numFmtId="14"/></cellXfs></styles>')
+    return raw.getvalue()
+
+
+class IntakeTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+
+    def add(self, relative, content):
+        target = self.root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("xb") as out:
+            out.write(content.encode() if isinstance(content, str) else content)
+        return target
+
+    def run_cli(self, *args, exit_code=0):
+        result = subprocess.run([sys.executable, "-B", intake.__file__, str(self.root), "--json", *args],
+                                capture_output=True, timeout=15, check=False)
+        self.assertEqual(result.returncode, exit_code, result)
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        return json.loads(result.stdout)
+
+    def test_balanced_csv_import_handoff(self):
+        self.add("books/GL.CSV", LEDGER)
+        summary = self.run_cli()
+        self.assertEqual(summary["counts"]["import_candidates"], 1)
+        self.assertNotIn("rows", summary["files"][0]["tables"][0])
+        result = self.run_cli("--detail", "--expect-manifest", summary["manifest_sha256"])
+        item, = result["files"]
+        self.assertEqual(item["path"], "books/GL.CSV")
+        self.assertEqual(item["sha256"], hashlib.sha256(LEDGER.encode()).hexdigest())
+        table, = item["tables"]
+        self.assertEqual([r["row"] for r in table["rows"]], [2, 4])
+        self.assertEqual([r["signed_minor"] for r in table["rows"]], ["1946", "-1946"])
+        fields = table["import_fields"]
+        self.assertEqual(fields["account_map"], {"1000": "1000", "4000": "4000"})
+        self.assertEqual(fields["default_unit"], "USD")
+        mapping = tomllib.loads(fields["column_map"])
+        self.assertEqual(mapping["parsing"], {"date_order": "ISO"})
+        self.assertEqual(mapping["dimension_columns"], {"party": "Party"})
+        self.assertEqual(mapping["columns"]["entry_id_column"], "Journal ID")
+        self.assertEqual(mapping["columns"]["debit_column"], "Debit")
+        self.assertEqual(mapping["columns"]["credit_column"], "Credit")
+        self.assertEqual(mapping["columns"]["memo_column"], "Memo")
+        self.assertEqual(result, self.run_cli("--detail"))
+        self.assertEqual(list((self.root / "books").iterdir()), [self.root / "books/GL.CSV"])
+        self.assertEqual((self.root / "books/GL.CSV").read_text(), LEDGER)
+
+    def test_glantz_real_normalized_rows(self):
+        # Use every monetary row of the authenticated B-2 exhibit. The
+        # source profile and units are external declarations, not inferred.
+        _, payloads = blmis_source.package_payloads(blmis_source.FIXTURE_DIR)
+        self.add("legacy.csv", payloads["legacy.csv"])
+        result = intake.scan(self.root, unit="USD", source_system=blmis_source.SOURCE_SYSTEM, detail=True)
+        table = result["files"][0]["tables"][0]
+        self.assertEqual(result["counts"]["issues"], {})
+        self.assertEqual((table["entry_count"], table["row_count"]), (74, 148))
+        mapping = tomllib.loads(table["import_fields"]["column_map"])
+        self.assertEqual(mapping["columns"], tomllib.loads(blmis_source.COLUMN_MAP)["columns"])
+        self.assertEqual(set(table["import_fields"]["account_map"]),
+                         {blmis_source.PRINCIPAL_ACCOUNT, blmis_source.CASH_ACCOUNT, blmis_source.TRANSFER_ACCOUNT})
+        self.assertEqual(sum(int(row["signed_minor"]) for row in table["rows"]), 0)
+
+    def test_ambiguities_block_handoff(self):
+        self.add("ambiguous.csv", LEDGER.replace("2025-03-01", "03/01/2025"))
+        self.add("competing.csv", LEDGER.replace("Debit", "DR,Debit"))
+        self.add("unknown.csv", LEDGER.replace("USD", "ZZZ"))
+        self.add("wrong-unit.csv", LEDGER.replace("USD", "EUR", 1))
+        self.add("broken.csv", LEDGER.replace("19.46", "19.461"))
+        self.add("date.csv", LEDGER.replace("2025-03-01", "2025-02-29"))
+        self.add("date-conflict.csv", LEDGER.replace("2025-03-01", "2025-02-28", 1))
+        self.add("identity.csv", LEDGER.replace("J1,", ",", 1))
+        self.add("debit.csv", LEDGER.replace(",19.46,,", ",19.46,1,"))
+        self.add("ragged.csv", LEDGER + "too,few,columns\n")
+        self.add("header.csv", "Date,Date,Amount\n2010-01-01,,5\n")
+        self.add("control.csv", LEDGER.replace("Credit", "Credit,Amount").replace("USD", "-19.46,USD"))
+        result = intake.scan(self.root, detail=True)
+        self.assertEqual(result["counts"]["import_candidates"], 0)
+        for code in ("ambiguous_dates", "ambiguous_column", "unknown_unit", "unbalanced_entry",
+                     "invalid_amount", "invalid_date", "conflicting_entry", "missing_identity",
+                     "ragged_row", "bad_header"):
+            self.assertIn(code, result["counts"]["issues"])
+        for report in result["files"]:
+            self.assertNotIn("import_fields", report["tables"][0])
+
+    def test_explicit_date_order_preserves_exact_identity_and_scale(self):
+        self.add("ledger.csv", "entry_id,date,account,amount\n"
+                 " A,05/04/2025,1000,1.001\n A,05/04/2025,4000,-1.001\n"
+                 "A,05/04/2025,1000,7\nA,05/04/2025,4000,-7\n")
+        for order, resolved in (("MDY", "2025-05-04"), ("DMY", "2025-04-05")):
+            report = intake.scan(self.root, date_order=order, unit="KWD", detail=True)
+            table = report["files"][0]["tables"][0]
+            self.assertEqual(table["entry_count"], 2)
+            self.assertEqual(table["rows"][0]["entry_id"], " A")
+            self.assertEqual(table["rows"][0]["signed_minor"], "1001")
+            self.assertEqual(table["rows"][0]["date"], resolved)
+            self.assertEqual(tomllib.loads(table["import_fields"]["column_map"])["parsing"]["date_order"], order)
+        self.assertEqual(intake.scan(self.root, date_order="MDY", unit="JPY")["counts"]["import_candidates"], 0)
+
+    def test_duplicate_and_bank_match(self):
+        self.add("a.csv", LEDGER)
+        self.add("b.tsv", BANK)
+        options = {"cash_account": "1000", "bank_positive": "credit", "detail": True}
+        self.assertEqual(intake.scan(self.root)["counts"]["issues"]["unknown_direction"], 1)
+        scan = intake.scan(self.root, **options)
+        match, = scan["match_candidates"]
+        self.assertEqual(match["bank"], {"path": "b.tsv", "table": "delimited", "row": 2})
+        self.assertEqual(match["ledger"], {"path": "a.csv", "table": "csv", "row": 2})
+        self.assertEqual((match["account"], match["entry_id"], match["signed_minor"]), ("1000", "J1", "1946"))
+        self.add("copy.csv", LEDGER)
+        duplicate = intake.scan(self.root, **options)
+        self.assertEqual(duplicate["counts"]["issues"]["duplicate_file"], 2)
+        self.assertEqual(duplicate["counts"]["import_candidates"], 0)
+        self.assertEqual(duplicate["match_candidates"], [])
+        refusal = self.run_cli("--expect-manifest", scan["manifest_sha256"], exit_code=8)
+        self.assertEqual(refusal["code"], "manifest_mismatch")
+        self.assertNotIn("files", refusal)
+
+    def test_traverse_all_files_without_losing_conflicts_off_page(self):
+        self.add("a.csv", LEDGER)
+        for number in range(23):
+            self.add(f"receipts/{number:02d}.bin", f"document {number}")
+        self.add("z.csv", LEDGER)
+        opts = ["--unit", "USD", "--source-system", "GL-Q1", "--date-order", "dmy"]
+        page = self.run_cli(*opts)
+        self.assertEqual(page["counts"]["files"], 25)
+        self.assertEqual(page["counts"]["import_candidates"], 0)
+        self.assertEqual(page["files"][0]["issues"][0]["other"], "z.csv")
+        self.assertEqual(self.run_cli("--cursor", page["next_cursor"], exit_code=8)["code"], "cursor_mismatch")
+        cursor = page["next_cursor"]
+        files = []
+        for expected in [12, 12, 1]:
+            self.assertEqual(len(page["files"]), expected)
+            self.assertEqual(page["offset"], len(files))
+            files.extend(item["path"] for item in page["files"])
+            if page["next_cursor"] is not None:
+                self.assertEqual(page["next_argv"][0], sys.executable)
+                page = json.loads(subprocess.check_output(page["next_argv"], cwd=self.root, timeout=15))
+        self.assertIsNone(page["next_cursor"])
+        self.assertEqual(files, sorted(set(files)))
+        detail = self.run_cli(*opts, "--file", "z.csv", "--expect-manifest", page["manifest_sha256"])
+        selected, = detail["files"]
+        self.assertEqual(selected["issues"][0]["other"], "a.csv")
+        self.assertEqual(len(selected["tables"][0]["rows"]), 2)
+        self.assertIn("unknown --file", self.run_cli("--file", "../a.csv", exit_code=2)["message"])
+        self.add("extra.bin", "changed")
+        self.assertEqual(self.run_cli(*opts, "--cursor", cursor, exit_code=8)["code"], "cursor_mismatch")
+
+    def test_source_pinned_entry_drill_down(self):
+        self.add("ledger.csv", LEDGER + LEDGER[len(HEADER):].replace("J1", "J2").replace("19.46", "2.04"))
+        self.add("download.tsv", BANK)
+        self.add("other.bin", b"unrelated")
+        options = ["--bank-positive", "credit", "--cash-account", "1000"]
+        summary = self.run_cli(*options)
+        expected = summary["manifest_sha256"]
+        self.assertEqual(summary["files"][1]["tables"][0]["sample_entry_ids"], ["J1", "J2"])
+        event = self.run_cli(*options, "--expect-manifest", expected, "--entry", "J1")
+        self.assertEqual(event["event"], "forensic_entry")
+        self.assertEqual(event["sources"], {f["path"]: f["sha256"] for f in summary["files"][:2]})
+        self.assertEqual([row["row"] for row in event["groups"][0]["legs"]], [2, 4])
+        self.assertEqual(event["match_candidates"][0]["bank"]["row"], 2)
+        self.assertEqual(self.run_cli(*options, "--file", "download.tsv")["match_candidates"],
+                         event["match_candidates"])
+        self.assertNotIn("J2", json.dumps(event))
+        self.assertIn("unknown entry", self.run_cli("--entry", "J404", exit_code=2)["message"])
+        self.add("another.bin", b"new")
+        self.run_cli(*options, "--expect-manifest", expected, "--entry", "J1", exit_code=8)
+
+    def test_reused_entry_and_repeated_lines(self):
+        self.add("first.csv", LEDGER)
+        self.add("second.csv", LEDGER.replace("19.46", "20.01"))
+        self.add("third.csv", (LEDGER + LEDGER[len(HEADER):]).replace("J1", "J3"))
+        counts = intake.scan(self.root)["counts"]
+        self.assertEqual(counts["issues"]["shared_entry_id"], 2)
+        self.assertEqual(counts["issues"]["repeated_row"], 2)
+        self.assertEqual(counts["import_candidates"], 0)
+
+    def test_one_source_scope_and_competing_options(self):
+        path = self.add("a.csv", LEDGER)
+        one = intake.scan(path, detail=True)
+        self.assertEqual(one, intake.scan(self.root, detail=True))
+        self.add("b.csv", LEDGER)
+        self.assertNotEqual(one["manifest_sha256"], intake.scan(self.root)["manifest_sha256"])
+        self.assertEqual(one, intake.scan(path, detail=True))
+        error = self.run_cli("--unit", "EUR", "--unit=USD", exit_code=2)
+        self.assertIn("declare --unit only once", error["message"])
+        error = self.run_cli("--detial", exit_code=2)
+        self.assertIn("--detail", error["message"])
+
+    def test_invoice_reference_is_evidence_not_cash(self):
+        ledger = ("Entry ID,Date,Account,Amount,Currency,Party,Invoice Number\n"
+                  "J1,2026-01-07,1100,9.23,USD,P1,Inv1\n"
+                  "J1,2026-01-07,4000,-9.23,USD,P1,Inv1\n")
+        self.add("book.csv", ledger)
+        self.add("billing.csv", "Invoice ID,Invoice Date,Customer,Invoice Total,Currency\n"
+                 "Inv1,2026-01-07,P1,9.23,USD\nInv2,2026-01-07,P1,9.23,USD\n")
+        result = intake.scan(self.root, cash_account="1100", bank_positive="credit")
+        link, = result["invoice_candidates"]
+        self.assertEqual(link["entry_id"], "J1")
+        self.assertEqual([r["row"] for r in link["ledger"]], [2, 3])
+        self.assertEqual(link["invoice"]["row"], 2)
+        self.assertEqual(result["match_candidates"], [])
+        self.assertEqual(result["counts"]["issues"], {"unresolved_invoice": 1})
+        selected = self.run_cli("--entry", "J1")
+        self.assertEqual(selected["invoice_candidates"], [link])
+        self.assertEqual(set(selected["sources"]), {"billing.csv", "book.csv"})
+        for target in selected["sources"]:
+            self.assertEqual(self.run_cli("--file", target)["invoice_candidates"], [link])
+
+    def test_no_match_for_competing_legs_or_bank_discrepancies(self):
+        self.add("book.csv", LEDGER + LEDGER[len(HEADER):].replace("J1", "J2"))
+        self.add("bank.tsv", BANK)
+        args = {"unit": "USD", "cash_account": "1000", "bank_positive": "credit"}
+        report = intake.scan(self.root, **args)
+        self.assertEqual(report["match_candidates"], [])
+        self.assertEqual(report["counts"]["issues"]["ambiguous_match"], 1)
+        self.add("gap.csv", "Booking Date;Credit;Debit;Balance\n2025-03-01;20;;22\n2025-03-02;;10;13\n")
+        report = intake.scan(self.root, **args)
+        self.assertEqual(report["counts"]["issues"]["balance_gap"], 1)
+        self.assertEqual(report["match_candidates"], [])
+
+    def test_workbook_and_document_evidence(self):
+        self.add("sheet.xlsx", sheet(
+            '<worksheet xmlns="urn:test"><sheetData><row r="1">'
+            '<c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>Reference</t></is></c>'
+            '<c r="C1" t="inlineStr"><is><t>Amount</t></is></c>'
+            '</row><row r="4"><c r="A4" t="inlineStr"><is><t>2025-03-01</t></is></c>'
+            '<c r="C4"><v>19.46</v></c></row></sheetData></worksheet>',
+            '<sst xmlns="urn:test"><si><t>Date</t></si></sst>'))
+        self.add("invoice.bin", b"%PDF-1.7\n")
+        self.add("feed.dat", b"OFXHEADER:100\r\n")
+        self.add("bank.xml", '<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.02">')
+        self.add("ledger.csv", LEDGER)
+        result = intake.scan(self.root, unit="USD", cash_account="1000", bank_positive="credit", detail=True)
+        self.assertEqual(result["match_candidates"][0]["bank"],
+                         {"path": "sheet.xlsx", "table": "xl/worksheets/sheet1.xml", "row": 4})
+        files = {item["path"]: item for item in result["files"]}
+        self.assertEqual(files["invoice.bin"]["kind"], "pdf")
+        self.assertEqual(files["feed.dat"]["bank_format"], "ofx")
+        self.assertEqual(files["bank.xml"]["bank_format"], "camt053")
+        self.assertEqual(result["counts"]["issues"], {"bank_source": 2, "unparsed_document": 1})
+
+    def test_hostile_or_invalid_sources_are_not_evaluated(self):
+        self.add("formulas.xlsx", sheet('<worksheet><sheetData><row r="1"><c r="A1">'
+                                        '<f>1+2</f><v>3</v></c></row></sheetData></worksheet>'))
+        self.add("entity.xlsx", sheet('<!DOCTYPE A [<!ENTITY x "bad">]><worksheet>&x;</worksheet>'))
+        self.add("broken.xlsx", b"not a workbook")
+        self.add("encoding.csv", b"x,y\n\xff,2\n")
+        self.assertEqual(intake.scan(self.root)["counts"]["issues"]["unreadable_table"], 4)
+        (self.root / "linked").symlink_to("formulas.xlsx")
+        self.assertIn("without links", self.run_cli(exit_code=2)["message"])
+
+    def test_excel_date_calendar_and_nonexistent_day(self):
+        header = ('<worksheet><sheetData><row r="1">'
+                  '<c r="A1" t="inlineStr"><is><t>Date</t></is></c>'
+                  '<c r="B1" t="inlineStr"><is><t>Amount</t></is></c></row>')
+        for i, (calendar, serial, want) in enumerate((("false", "59", "1900-02-28"), ("0", "61", "1900-03-01"),
+                                                     ("true", "0", "1904-01-01"), ("0", "60", None),
+                                                     ("1", "50.1", None))):
+            row = (f'<row r="2"><c r="A2" s="1"><v>{serial}</v></c>'
+                   '<c r="B2"><v>12</v></c></row></sheetData></worksheet>')
+            path = self.add(f"{i}.xlsx", sheet(header + row, calendar=calendar))
+            item = intake.scan(path, unit="USD", bank_positive="credit", detail=True)["files"][0]
+            if want:
+                self.assertEqual(item["tables"][0]["rows"][0]["date"], want)
+            else:
+                self.assertEqual(item["issues"][0]["code"], "unreadable_table")
+
+
+if __name__ == "__main__":
+    unittest.main()
