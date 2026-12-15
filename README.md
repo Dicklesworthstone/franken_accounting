@@ -2928,6 +2928,11 @@ foundation revision are recorded with the implementation landing.
 
 ## Start an investigation as an agent
 
+Start with `fa --robot-triage` for next actions or `fa capabilities --summary --json`
+for the compact command list. Look up a wire name directly with
+`fa robot-docs commands fa_read_explain_balance --json`. The result names the
+CLI verb, MCP cluster, selectors, events and possible exits.
+
 Use `fa robot-docs investigate --json` or call `fa_orient_robot_docs` with
 `{"topic":"investigate"}`. Its seven routes cover intake, reconciliation, tracing,
 history, resuming work, verification and public cases. For a smaller lookup use
@@ -2943,6 +2948,12 @@ fa --book "$BOOK" --token "$TOKEN" explain balance "$ACCOUNT" --period "$PERIOD"
 ```
 
 Copy `manifest_sha256` and a source `sample_entry_ids` value from the inventory.
+For an eligible CSV, run its `group_argv` as an argument array without a shell.
+Follow `next_argv` to page by whole entries. For a reproducible offline case, set
+`SOURCES=crates/fa-oracles/data/blmis_square_one/rows.csv` and run the returned
+`scan_argv`. Append `selector_argv.row` to that array to cite the first change.
+This checks retained rows only. Original-PDF verification requires separate evidence.
+
 Source IDs and native journal VIDs are distinct. Preserve the original options.
 On the native balance, keep the book, account, period, `known_at` and `fold_digest`.
 Follow `next_offset` until null. Each page repeats whole cells. Append only

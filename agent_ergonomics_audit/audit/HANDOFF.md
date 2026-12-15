@@ -34,7 +34,27 @@
 - [x] Measure native calls, duration, output bytes and tokenizer counts. Repeat compact reads and compare account results against the full output.
 - [x] Check Magnify against the original and reviewed layout. Poppler 26.04.0 alone differed on 18 pages. The 24.02.0 alternate recovered those pages and all 51 matched.
 
+## Second pass on fa-2zq0
+
+- [x] Reuse the 92-surface inventory, reconcile switches and events and score six high-use routes.
+- [x] Check all 151 MCP tool mappings. Find a command from a verb, alias, tool, flag or emitted event.
+- [x] Add compact capabilities, no-book robot triage, eligible book actions and bank-history fallback.
+- [x] Preserve literal flag values, authority and transport. Refuse routed guesses that would lose warnings.
+- [x] Exercise the new compact event in the exhaustive event inventory. Re-run all nine focused suites.
+- [x] Repeat 18 orientation probes and 15 earlier discovery checks. Record sizes, status, repeatability and digests.
+- [x] Reject competing controls and malformed digests before I/O. Preserve the distinction between usage and drift.
+- [x] Rehearse before appending. Test malformed native envelopes and token-path repairs.
+- [x] Page complete interleaved entries with source and interpretation pins. Reject altered selections and duplicate sources.
+- [x] Test wrong-action and misplaced-option guidance. Preserve the selected source and external trust during drill-down.
+- [x] Run two fresh-agent exercises. Connect the unresolved CSV to exact retained readers and add change totals.
+- [x] Read 54 account pages and check 410 distinct changes across three retained scopes. Expand a citation per affected account.
+- [x] Re-run 43 forensic tests, including the opt-in native draft test. Check the five new Python regression launchers.
+- [x] Record [measurements and proof limits](scorecard_pass_2.md). Keep the graph open for repository qualification.
+
 ## Remaining evidence and limits
+
+- [ ] Obtain a complete current-tree verdict. The direct scan of the two Rust test files reports six pre-existing test-helper panics in triage.rs. Production Rust and Python scans reported zero critical findings. Preserve all negative controls.
+- [ ] Reassess the rest of the inventory on later passes. The two reviews cover selected workflows and leave the other 86 surfaces unscored this pass.
 
 - [ ] Separate Magnify source checks and draft results from a fresh signed ADS replay. The two independently replayed packages here cover Glantz and Square One.
 - [ ] Historical review and custody events still need a time-scoped closure. The current API refuses historical selectors.
