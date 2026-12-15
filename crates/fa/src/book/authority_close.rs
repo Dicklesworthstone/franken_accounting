@@ -336,6 +336,46 @@ impl Book {
         with_store!(&self.store, core => core.principal_keys(&purposes, capability, principal))
     }
 
+    /// Journal a new `Principal` metadata generation (plan §4.6, §14.3,
+    /// bead fa-651f), materializing its immutable `PolicyControl` entry and
+    /// `label::PRINCIPAL` graph vertex atomically.
+    pub fn register_principal(
+        &mut self,
+        capability: fa_journal::Capability,
+        record: fa_policy::PrincipalRecord,
+        effective_date: DateDay,
+        idempotency_key: &[u8],
+        description: &str,
+    ) -> Outcome<fa_journal::PrincipalRecorded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.register_principal(
+            &purposes, capability, record, effective_date, idempotency_key, description,
+        )))
+    }
+
+    /// Doctrine-8 capability-admitted read of `principal`'s latest journaled
+    /// metadata generation at the current frontier.
+    pub fn current_principal(
+        &self,
+        capability: &fa_policy::Capability,
+        principal: VId,
+    ) -> Outcome<Option<fa_journal::RegisteredPrincipal>> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.current_principal_for(&purposes, capability, principal))
+    }
+
+    /// Doctrine-8 capability-admitted read of `principal`'s journaled metadata
+    /// generation as of recorded sequence `at`.
+    pub fn principal_at(
+        &self,
+        capability: &fa_policy::Capability,
+        principal: VId,
+        at: CommitSeq,
+    ) -> Outcome<Option<fa_journal::RegisteredPrincipal>> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.principal_at_for(&purposes, capability, principal, at))
+    }
+
     /// Revoke a capability by its commitment under `capability` (plan §14.2):
     /// one `PolicyControl` entry carrying `ControlPayload::CapabilityEvent { Revoke }`.
     /// The capability must hold `issue_capability`.

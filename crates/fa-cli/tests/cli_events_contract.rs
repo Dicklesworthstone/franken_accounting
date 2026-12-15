@@ -2335,6 +2335,29 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         text(&doc(&receipt), "key_id"),
         text(&doc(&request), "key_id")
     );
+    // Principal metadata registration & inspection (fa-651f).
+    let (code, reg_out) = run(
+        true,
+        &[
+            "principal",
+            "register",
+            "--name",
+            "contract-agent",
+            "--kind",
+            "agent",
+            "--program",
+            "fa-bot",
+            "--model-family",
+            "claude-4",
+            "--as",
+            "steward",
+            "--grant",
+            "issue_capability",
+        ],
+    );
+    assert_eq!(code, 0, "{reg_out}");
+    let (code, show_out) = run(true, &["principal", "show", "--name", "contract-agent"]);
+    assert_eq!(code, 0, "{show_out}");
     // A restatement case (fa-75j4): opened, determined, read.
     assert_eq!(
         run(

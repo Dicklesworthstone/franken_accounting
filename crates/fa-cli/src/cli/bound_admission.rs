@@ -227,13 +227,15 @@ pub(super) fn bound_scope_refusal(
         let functional_registers = matches!(args.positional.as_slice(), [verb, subcommand]
             if verb == "verify" && subcommand == "registers")
             && args.switch("--functional");
+        let principal_show = matches!(args.positional.as_slice(), [verb, subcommand]
+            if verb == "principal" && subcommand == "show");
         reach.observes = if matches!(args.positional.as_slice(), [verb] if verb == "jet" || verb == "benford")
             && let Ok(Some(selection)) = FiscalSelection::parse(args, "--known-at")
         {
             // Only the fiscal execution path guarantees this exact prefix
             // for every member. Keep all other whole-book caveats intact.
             fa_policy::Observes::At(selection.request.known_at)
-        } else if (statement_metadata || functional_registers)
+        } else if (statement_metadata || functional_registers || principal_show)
             && let [value] = args.flag_all("--as-known-at").as_slice()
             && value.bytes().all(|byte| byte.is_ascii_digit())
             && let Ok(sequence) = value.parse::<u64>()
@@ -310,6 +312,7 @@ fn bound_payload_class(verb: &str, args: &Args) -> Option<EntryClass> {
         ("document", Some("retention")) if sub2 == Some("activate") => {
             Some(EntryClass::POLICY_CONTROL)
         }
+        ("principal", Some("register")) => Some(EntryClass::POLICY_CONTROL),
         ("principal", Some("key")) if matches!(sub2, Some("add" | "retire")) => {
             Some(EntryClass::POLICY_CONTROL)
         }

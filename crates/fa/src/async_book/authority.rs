@@ -1066,4 +1066,67 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             )?)
         })
     }
+
+    /// Doctrine-8 capability-admitted read of `principal`'s latest journaled
+    /// metadata generation at the current frontier.
+    pub fn current_principal_for(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
+        principal: VId,
+    ) -> Outcome<Option<fa_journal::RegisteredPrincipal>> {
+        let reach = fa_policy::Reach::whole_book(true);
+        if let Err(denial) =
+            fa_policy::admit_read(capability, capability.holder(), self.context.book_id)
+                .and_then(|()| fa_policy::reach(capability, &reach, None))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        self.query(cx, |db, context| {
+            if let Err(refusal) = fa_journal::policy::current_at(db, context, capability)? {
+                return Ok(Err(refusal));
+            }
+            Ok(Ok(fa_journal::current_principal(db, context, principal)?))
+        })
+    }
+
+    /// Doctrine-8 capability-admitted read of `principal`'s journaled metadata
+    /// generation as of recorded sequence `at`.
+    pub fn principal_at_for(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
+        principal: VId,
+        at: CommitSeq,
+    ) -> Outcome<Option<fa_journal::RegisteredPrincipal>> {
+        let mut reach = fa_policy::Reach::whole_book(true);
+        reach.observes = fa_policy::Observes::At(at);
+        if let Err(denial) =
+            fa_policy::admit_read(capability, capability.holder(), self.context.book_id)
+                .and_then(|()| fa_policy::reach(capability, &reach, None))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        self.query(cx, |db, context| {
+            let head = match fa_journal::policy::current_at(db, context, capability)? {
+                Ok(current) => current.at(),
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if at > head {
+                return Ok(Err(Refusal::new(
+                    fa_journal::refusal::code::COORDINATE,
+                    fa_journal::exit::REFUSAL,
+                    format!(
+                        "recorded sequence {} is beyond the book's current head {}",
+                        at.0, head.0
+                    ),
+                    "plan §7.1 (known-at cannot exceed the book's committed frontier)",
+                    format!("select --as-known-at <= {}", head.0),
+                )));
+            }
+            Ok(Ok(fa_journal::current_principal_at(
+                db, context, principal, at,
+            )?))
+        })
+    }
 }

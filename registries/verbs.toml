@@ -205,15 +205,15 @@ example = "fa capability revoke --commitment 01010101010101010101010101010101010
 
 [[verb]]
 name = "principal"
-summary = "Create, register, rotate or retire a principal's client-held Ed25519 signing key (plan §14.5 non-repudiation)."
+summary = "Manage principal signing keys (plan §14.5) and journaled Principal metadata vertices (kind, program, model family, session lineage; plan §4.6, §14.3)."
 writes = true
-subcommands = ["key"]
-flags = ["--out", "--sign-key", "--endorse-key", "--date", "--key", "--description", "--grant", "--retirement-proof"]
+subcommands = ["key", "register", "show"]
+flags = ["--out", "--sign-key", "--endorse-key", "--date", "--key", "--description", "--grant", "--retirement-proof", "--name", "--kind", "--program", "--model-family", "--parent-session", "--generation", "--as-known-at"]
 switches = ["--prepare-retirement"]
-events = ["principal_key_created", "principal_key_registered", "principal_key_retirement_request", "principal_key_retired"]
-exits = [0, 2, 4, 5, 6, 7]
-usage = ["principal key new --out <new key file>   (a new Ed25519 key from the operating system's entropy: its seed as 64 hex characters in a new 0600 file, never stdout; no book is opened)", "principal key add --sign-key <key file> [--endorse-key <current key file>] [--as <principal>] [--date YYYY-MM-DD] [--key K] [--description <text>]   (journals the key as the next generation of the acting principal's chain: only the principal itself registers, holding approve; the key proves possession by signing the registration, and a rotation is endorsed by the current key. From then on --sign-key <current key file> signs each of its approvals (fa approve --proposal or --review, fa allocate approve, fa settle approve), an unsigned one refused FA-REF-205, and each of its attestations (fa document attest review|confirmed|represented|manual|register-equals, fa assert-balance, fa exhibit mark, fa bank reconcile), an unsigned one refused FA-REF-206. Key creation and registration run directly on the client)", "principal key retire --sign-key <current key file> [--as <principal> | --token <holder token>] [--date YYYY-MM-DD] [--key K] [--description <text>]   (the principal holds approve and the current key signs its retirement. Direct execution and --via fad both work. For fad, pass an issued approval token confined to one book. The client checks the public request and signs locally before sending the proof. Earlier approvals remain valid. New approvals, attestations and ordinary rotations are refused, and an exact retry returns the original retirement receipt.)", "principal key retire --prepare-retirement | --retirement-proof <canonical-hex>   (prepare reports the public key binding without publishing. Submit the signed canonical PrincipalKeyRetirement with --retirement-proof. Choose one of these flags or --sign-key.)"]
-example = "fa principal key add --sign-key ./keys/controller.key --as controller --book ./books/myco --json"
+events = ["principal_key_created", "principal_key_registered", "principal_key_retirement_request", "principal_key_retired", "principal_registered", "principal_detail"]
+exits = [0, 2, 3, 4, 5, 6, 7]
+usage = ["principal key new --out <new key file>   (a new Ed25519 key from the operating system's entropy: its seed as 64 hex characters in a new 0600 file, never stdout; no book is opened)", "principal key add --sign-key <key file> [--endorse-key <current key file>] [--as <principal>] [--date YYYY-MM-DD] [--key K] [--description <text>]   (journals the key as the next generation of the acting principal's chain: only the principal itself registers, holding approve; the key proves possession by signing the registration, and a rotation is endorsed by the current key. From then on --sign-key <current key file> signs each of its approvals (fa approve --proposal or --review, fa allocate approve, fa settle approve), an unsigned one refused FA-REF-205, and each of its attestations (fa document attest review|confirmed|represented|manual|register-equals, fa assert-balance, fa exhibit mark, fa bank reconcile), an unsigned one refused FA-REF-206. Key creation and registration run directly on the client)", "principal key retire --sign-key <current key file> [--as <principal> | --token <holder token>] [--date YYYY-MM-DD] [--key K] [--description <text>]   (the principal holds approve and the current key signs its retirement. Direct execution and --via fad both work. For fad, pass an issued approval token confined to one book. The client checks the public request and signs locally before sending the proof. Earlier approvals remain valid. New approvals, attestations and ordinary rotations are refused, and an exact retry returns the original retirement receipt.)", "principal key retire --prepare-retirement | --retirement-proof <canonical-hex>   (prepare reports the public key binding without publishing. Submit the signed canonical PrincipalKeyRetirement with --retirement-proof. Choose one of these flags or --sign-key.)", "principal register --name <principal> --kind human|service|agent [--program <name>] [--model-family <family>] [--parent-session <id>] [--generation <n>] [--date YYYY-MM-DD] [--key K] [--description <text>] --as <steward> [--grant issue_capability]   (journals an immutable PolicyControl entry and Principal vertex generation; requires Human issue_capability authority, and Agent principals must carry a non-empty --model-family used by live model_family SoD enforcement)", "principal show --name <principal> [--as-known-at <seq>]   (reads the principal's journaled metadata generation at HEAD or the selected recorded sequence under current Read authority)"]
+example = "fa principal register --name reviewer-bot --kind agent --program fa-reviewer --model-family claude-4 --as steward --grant issue_capability --book ./books/myco --json"
 
 [[verb]]
 name = "draft"
@@ -2480,6 +2480,18 @@ doc = "The principal's active signing key signed its retirement. The PolicyContr
 fields = ["principal:hex", "generation:int", "key_id:hex", "control_entry:hex", "recorded_at:seq", "already_recorded:bool"]
 
 [[event]]
+name = "principal_registered"
+book = true
+doc = "A Principal metadata generation was journaled as a PolicyControl entry and immutable Principal graph vertex (plan §4.6, §14.3; fa-651f), or an exact retry returned the recorded generation with already_recorded=true. model_family participates in live SoD enforcement across preparers and approvers."
+fields = ["principal:hex", "principal_vertex:hex", "generation:int", "kind:string", "display_name:string", "program:string?", "model_family:string?", "parent_session:string?", "record_digest:hex", "control_entry:hex", "recorded_at:seq", "already_recorded:bool"]
+
+[[event]]
+name = "principal_detail"
+book = true
+doc = "The latest journaled Principal metadata generation for the requested display name at HEAD or the requested --as-known-at sequence. When found is false, no Principal generation existed at that coordinate."
+fields = ["principal:hex", "found:bool", "principal_vertex:hex?", "generation:int?", "kind:string?", "display_name:string?", "program:string?", "model_family:string?", "parent_session:string?", "control_entry:hex?", "recorded_at:seq?"]
+
+[[event]]
 name = "checkpoint_created"
 book = true
 doc = "An AccumulatorState over every entry in the named book/branch prefix through through_seq, every journaled evidence record (attestation, import receipt, custody transfer, supplemental evidence) created after evidence_after_seq, and every AccessEvent created after access_after_seq, recorded in a later commit. A null boundary marks a legacy state that does not accumulate that record kind. Coverage boundaries cannot move or be dropped after their first admission; legacy state bytes and roots remain valid. leaf_kinds counts leaf_count by record kind. It may be the unsigned raw statement, or its TransparencyCheckpoint (checkpoint_oid) signed by the book's Ed25519 key public_key; signatures is ed25519 for the signed checkpoint and unsigned for the raw statement. prev_state_oid links its predecessor. scope entry_prefix names this accumulator prefix in commit order; signatures and bundles are not leaves. `fa proof signed-checkpoint` exports the signed checkpoint for fa-verify --key."
@@ -4537,6 +4549,12 @@ tier = "permanent_host_only"
 reason = "host-only: a principal's signing key is made, read and held by the client on the host, never by fad or an MCP session (plan §14.5); a keyed principal's MCP approvals are refused FA-REF-205 and its MCP attestations FA-REF-206"
 
 [[mcp.excluded]]
+verb = "principal"
+subcommand = "register"
+tier = "permanent_host_only"
+reason = "host-only: registering or rotating a Principal metadata vertex (kind, program, model_family, parent_session) requires Human issue_capability authority, which no MCP session holds; sessions read registered principal metadata through fa_book_principal (plan §14.3, fa-651f)"
+
+[[mcp.excluded]]
 verb = "bank"
 subcommand = "unmatch"
 tier = "pending_confirm_plan"
@@ -4892,6 +4910,18 @@ stdin_via = "--intent"
 required = []
 dont = ["Don't expect staged migration entries to appear in trial balances or statements before finalize: staged entries stay unpublished until finalize verifies every independently declared trial balance and commits with two independent Human approvals. Non-sole FullDetail retains earlier history for drilldown while counting only opening stock and detail at or after its opening boundary; sole-source FullDetail counts all its historical detail.", "Don't pass host filesystem paths in intent_file, plan_file or plan_out: supply migration input inline as intent. Existing native stage/finalize/abandon support dry_run proposal inspection; import preparation retains a Workpaper and does not accept dry_run.", "For a retained legacy package, use action import, import_action show and package D:<oid>; omit run. This read requires current read authority and full original source access. A governed source may require Privileged, which MCP launch ceilings cannot hold.", "Import prepare and stage require an independently authorized Human operator with read, post and migrate. Existing Agent and Preparer launch profiles cannot perform them. The operator prepares from retained source Documents and explicit mappings, stages exact package chunks with separate Human approvals, then independently finalizes the run. Tool arguments cannot add grants or change the session's authority."]
 mistakes = ["Staging into a period the run does not cover: FullDetail additionally admits historical Opening, Adjustment and Closing periods inside its complete declared span; a sole-source run forbids its own Opening period. Import entry_periods must explicitly distinguish ambiguous source dates (FA-REF-132).", "Finalizing before the staged chunks fold to the run's declared trial balance (FA-REF-131).", "Confusing action import with import_action: the latter selects prepare, show or stage inside the import workflow. Import show and stage take a retained package OID, never a host package path.", "Regenerating proposal bytes after collecting approvals: resume the first retained package and its exact chunk indices and digests."]
+
+[[mcp.tool]]
+cluster = "fa.book"
+name = "principal"
+verb = "principal"
+subcommands = ["show"]
+positionals = []
+flags = ["--name", "--as-known-at"]
+switches = []
+required = ["--name"]
+dont = ["Principal metadata is read-only over MCP: registering or rotating a principal (`fa principal register`) requires Human issue_capability authority on the host (plan §14.3). Pass `as_known_at` as a recorded sequence integer when inspecting historical generations."]
+mistakes = ["Passing a 32-hex principal VId instead of the display name: `name` derives `principal_vid(display_name)` canonically."]
 
 # ---- fa.draft ---------------------------------------------------------------
 
@@ -7561,6 +7591,16 @@ verbs = ["principal"]
 subcommands = ["key"]
 args = ["add", "retire"]
 ops = ["approve"]
+
+[[bound]]
+verbs = ["principal"]
+subcommands = ["register"]
+ops = ["issue_capability"]
+
+[[bound]]
+verbs = ["principal"]
+subcommands = ["show"]
+ops = ["read"]
 
 [[bound]]
 verbs = ["draft"]

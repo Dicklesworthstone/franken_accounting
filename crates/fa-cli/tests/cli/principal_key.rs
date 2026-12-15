@@ -690,3 +690,419 @@ fn unhex(hex: &str) -> Vec<u8> {
         .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).expect("hex"))
         .collect()
 }
+
+/// fa-651f end-to-end CLI verification: `fa principal register` and
+/// `fa principal show` journal immutable Principal vertices, support exact
+/// idempotent retries, monotonic generation rotation, bitemporal
+/// `--as-known-at` reads with Doctrine-8 `known_at_most` pin enforcement, and
+/// drive live `model_family` SoD enforcement on dual-control capability
+/// issuance.
+#[test]
+fn cli_registers_rotates_and_enforces_principal_model_family_sod() -> std::io::Result<()> {
+    let dir = tmp("principal-register-show-sod")?;
+    let book = dir.join("book");
+    ok(
+        &book,
+        "create book",
+        &["book", "create", "--name", "Principal Metadata Co"],
+    );
+
+    // 1. Unregistered principal shows found=false with null metadata fields.
+    let missing = ok(
+        &book,
+        "show missing",
+        &["principal", "show", "--name", "unregistered-bot"],
+    );
+    assert_eq!(missing.get("found"), Some(&Json::Bool(false)));
+    assert_eq!(missing.get("generation"), Some(&Json::Null));
+    assert_eq!(missing.get("model_family"), Some(&Json::Null));
+
+    // 2. Register two service co-approvers sharing model_family="claude-4".
+    let reg_a = ok(
+        &book,
+        "register svc-a gen 0",
+        &[
+            "principal",
+            "register",
+            "--name",
+            "svc-a",
+            "--kind",
+            "service",
+            "--program",
+            "fa-reviewer",
+            "--model-family",
+            "claude-4",
+            "--parent-session",
+            "sess-root-1",
+            "--as",
+            "steward",
+            "--grant",
+            "issue_capability",
+        ],
+    );
+    assert_eq!(reg_a.get("generation"), Some(&Json::Int(0)));
+    assert_eq!(text(&reg_a, "kind"), "service");
+    assert_eq!(text(&reg_a, "display_name"), "svc-a");
+    assert_eq!(text(&reg_a, "program"), "fa-reviewer");
+    assert_eq!(text(&reg_a, "model_family"), "claude-4");
+    assert_eq!(text(&reg_a, "parent_session"), "sess-root-1");
+    assert_eq!(reg_a.get("already_recorded"), Some(&Json::Bool(false)));
+
+    // Exact idempotent retry returns the original generation without writing.
+    let retry_a = ok(
+        &book,
+        "retry svc-a gen 0",
+        &[
+            "principal",
+            "register",
+            "--name",
+            "svc-a",
+            "--kind",
+            "service",
+            "--program",
+            "fa-reviewer",
+            "--model-family",
+            "claude-4",
+            "--parent-session",
+            "sess-root-1",
+            "--as",
+            "steward",
+            "--grant",
+            "issue_capability",
+        ],
+    );
+    assert_eq!(retry_a.get("already_recorded"), Some(&Json::Bool(true)));
+    assert_eq!(
+        text(&retry_a, "control_entry"),
+        text(&reg_a, "control_entry")
+    );
+    assert_eq!(retry_a.get("recorded_at"), reg_a.get("recorded_at"));
+
+    let reg_b0 = ok(
+        &book,
+        "register svc-b gen 0",
+        &[
+            "principal",
+            "register",
+            "--name",
+            "svc-b",
+            "--kind",
+            "service",
+            "--program",
+            "fa-reviewer",
+            "--model-family",
+            "claude-4",
+            "--as",
+            "steward",
+            "--grant",
+            "issue_capability",
+        ],
+    );
+    let gen0_seq = match reg_b0.get("recorded_at") {
+        Some(Json::Int(n)) => *n,
+        other => panic!("expected recorded_at int, got {other:?}"),
+    };
+
+    // Planted negative 1: caller without issue_capability is refused SAFETY (7).
+    refused(
+        &book,
+        "missing issue_capability refused",
+        &[
+            "principal",
+            "register",
+            "--name",
+            "unauth-bot",
+            "--kind",
+            "human",
+            "--as",
+            "reader-only",
+            "--grant",
+            "read",
+        ],
+        7,
+        "FA-REF-011",
+    );
+    // Planted negative 2: Agent principal without --model-family is refused USAGE (2).
+    refused(
+        &book,
+        "agent without model-family refused",
+        &[
+            "principal",
+            "register",
+            "--name",
+            "nameless-agent",
+            "--kind",
+            "agent",
+            "--as",
+            "steward",
+            "--grant",
+            "issue_capability",
+        ],
+        2,
+        "FA-REF-100",
+    );
+
+    // 3. Live model_family SoD via CLI: dual-control restate issuance approved
+    // by svc-a and svc-b (both claude-4) is refused FA-REF-008!
+    let plan_path = dir.join("restate.plan").display().to_string();
+    let tok_out = dir.join("restater.token").display().to_string();
+    let planned = ok(
+        &book,
+        "plan restate issuance",
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "restater",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--op",
+            "restate",
+            "--dry-run",
+            "--plan-out",
+            &plan_path,
+            "--as",
+            "steward",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--grant",
+            "restate",
+        ],
+    );
+    let digest = text(&planned, "proposal_digest");
+    let app_a = ok(
+        &book,
+        "approve as svc-a",
+        &[
+            "approve",
+            "--proposal",
+            digest,
+            "--as",
+            "svc-a",
+            "--grant",
+            "approve",
+        ],
+    );
+    let app_b = ok(
+        &book,
+        "approve as svc-b",
+        &[
+            "approve",
+            "--proposal",
+            digest,
+            "--as",
+            "svc-b",
+            "--grant",
+            "approve",
+        ],
+    );
+    let app_a_vid = text(&app_a, "approval_vid");
+    let app_b_vid = text(&app_b, "approval_vid");
+    refused(
+        &book,
+        "same model_family co-approvers refused FA-REF-008",
+        &[
+            "capability",
+            "issue",
+            "--plan",
+            &plan_path,
+            "--approval",
+            app_a_vid,
+            "--approval",
+            app_b_vid,
+            "--out",
+            &tok_out,
+            "--as",
+            "steward",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--grant",
+            "restate",
+        ],
+        7,
+        "FA-REF-008",
+    );
+
+    // 4. Rotate svc-b to generation 1 under a distinct model family ("gpt-5").
+    let reg_b1 = ok(
+        &book,
+        "rotate svc-b gen 1",
+        &[
+            "principal",
+            "register",
+            "--name",
+            "svc-b",
+            "--kind",
+            "service",
+            "--program",
+            "fa-reviewer-v2",
+            "--model-family",
+            "gpt-5",
+            "--generation",
+            "1",
+            "--as",
+            "steward",
+            "--grant",
+            "issue_capability",
+        ],
+    );
+    assert_eq!(reg_b1.get("generation"), Some(&Json::Int(1)));
+    assert_eq!(text(&reg_b1, "model_family"), "gpt-5");
+    let gen1_seq = match reg_b1.get("recorded_at") {
+        Some(Json::Int(n)) => *n,
+        other => panic!("expected recorded_at int, got {other:?}"),
+    };
+
+    // 5. Bitemporal `fa principal show`: historical `--as-known-at` returns gen 0,
+    // HEAD returns gen 1, and beyond-HEAD sequence is refused FA-REF-005.
+    let gen0_seq_s = gen0_seq.to_string();
+    let gen1_seq_s = gen1_seq.to_string();
+    let past_head_s = (gen1_seq + 100).to_string();
+    let hist = ok(
+        &book,
+        "show svc-b at gen0_seq",
+        &[
+            "principal",
+            "show",
+            "--name",
+            "svc-b",
+            "--as-known-at",
+            &gen0_seq_s,
+        ],
+    );
+    assert_eq!(hist.get("found"), Some(&Json::Bool(true)));
+    assert_eq!(hist.get("generation"), Some(&Json::Int(0)));
+    assert_eq!(text(&hist, "model_family"), "claude-4");
+
+    let head = ok(
+        &book,
+        "show svc-b at HEAD",
+        &["principal", "show", "--name", "svc-b"],
+    );
+    assert_eq!(head.get("found"), Some(&Json::Bool(true)));
+    assert_eq!(head.get("generation"), Some(&Json::Int(1)));
+    assert_eq!(text(&head, "model_family"), "gpt-5");
+
+    refused(
+        &book,
+        "beyond head refused FA-REF-103",
+        &[
+            "principal",
+            "show",
+            "--name",
+            "svc-b",
+            "--as-known-at",
+            &past_head_s,
+        ],
+        3,
+        "FA-REF-103",
+    );
+
+    // 6. Doctrine-8 Auditor known_at_most pin enforcement on `fa principal show`.
+    let pinned_tok = dir.join("auditor-pinned.token").display().to_string();
+    ok(
+        &book,
+        "issue pinned auditor token",
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "auditor-1",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--known-at-most",
+            &gen0_seq_s,
+            "--out",
+            &pinned_tok,
+            "--as",
+            "steward",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+        ],
+    );
+    let pinned_ok = ok(
+        &book,
+        "pinned auditor reads at gen0_seq",
+        &[
+            "principal",
+            "show",
+            "--name",
+            "svc-b",
+            "--as-known-at",
+            &gen0_seq_s,
+            "--token",
+            &pinned_tok,
+        ],
+    );
+    assert_eq!(pinned_ok.get("generation"), Some(&Json::Int(0)));
+    assert_eq!(text(&pinned_ok, "model_family"), "claude-4");
+    refused(
+        &book,
+        "pinned auditor refused at HEAD",
+        &[
+            "principal",
+            "show",
+            "--name",
+            "svc-b",
+            "--token",
+            &pinned_tok,
+        ],
+        7,
+        "FA-REF-011",
+    );
+    refused(
+        &book,
+        "pinned auditor refused beyond pin",
+        &[
+            "principal",
+            "show",
+            "--name",
+            "svc-b",
+            "--as-known-at",
+            &gen1_seq_s,
+            "--token",
+            &pinned_tok,
+        ],
+        7,
+        "FA-REF-011",
+    );
+
+    // 7. After svc-b rotated to gpt-5, the same dual-control restate issuance
+    // now succeeds because the two approvers have distinct model families!
+    let issued = ok(
+        &book,
+        "restate issuance succeeds after model_family rotation",
+        &[
+            "capability",
+            "issue",
+            "--plan",
+            &plan_path,
+            "--approval",
+            app_a_vid,
+            "--approval",
+            app_b_vid,
+            "--out",
+            &tok_out,
+            "--as",
+            "steward",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--grant",
+            "restate",
+        ],
+    );
+    assert_eq!(issued.get("already_recorded"), Some(&Json::Bool(false)));
+    Ok(())
+}

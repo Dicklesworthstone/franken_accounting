@@ -265,14 +265,15 @@ pub use fa_journal::{
     ExternalEvidencePolicyRecord, ExternalIdRow, InstantSelection, InstrumentRow, LegalEntityRow,
     LineageEdgeSummary, LineageEntrySummary, LineageReport, ManualAssertionSummary, NetPosition,
     NettingLaw, PartyRow, PeriodBalance, PeriodCheck, PeriodHistoryVerification,
-    PeriodTransitionRecord, PeriodVerification, RETENTION_CADENCE_EXCEEDS_FLOOR,
+    PeriodTransitionRecord, PeriodVerification, PrincipalRecorded, RETENTION_CADENCE_EXCEEDS_FLOOR,
     RETENTION_FLOOR_ACTIVE, RETENTION_POLICY_DOMAIN, RETENTION_POLICY_VERSION, ReaControlRecorded,
-    ReaSnapshot, RecordedExhibit, RelatedPartyHit, RelationshipRow, RetentionActivationRequest,
-    RetentionFloor, RetentionPolicy, RetentionPolicyActivated, RetentionScope,
-    RetentionVerification, ReviewedSummary, RevocationRequest, Revoked, Run, RunBody, RunChunk,
-    RunControlRequest, RunControlled, RunMode, RunState, SCHEMA_CHANGE_EXTERNAL_EVIDENCE_POLICY,
-    ScheduleVerification, SupplementSummary, TieOut, TieOutLine, TrialBalanceLine, UploadRequest,
-    UsageVerification, external_evidence_policy_proposal, external_evidence_policy_slot_vid,
+    ReaSnapshot, RecordedExhibit, RegisteredPrincipal, RelatedPartyHit, RelationshipRow,
+    RetentionActivationRequest, RetentionFloor, RetentionPolicy, RetentionPolicyActivated,
+    RetentionScope, RetentionVerification, ReviewedSummary, RevocationRequest, Revoked, Run,
+    RunBody, RunChunk, RunControlRequest, RunControlled, RunMode, RunState,
+    SCHEMA_CHANGE_EXTERNAL_EVIDENCE_POLICY, ScheduleVerification, SupplementSummary, TieOut,
+    TieOutLine, TrialBalanceLine, UploadRequest, UsageVerification,
+    external_evidence_policy_proposal, external_evidence_policy_slot_vid,
 };
 pub use fa_lantern::conformal::{
     DetectorThresholdCard, LabeledDetectorMetrics, SplitConformalBound,
@@ -295,8 +296,8 @@ pub use fa_notary::{
 pub use fa_policy::{
     BenefitInterval, Capability, DECISION_CARD_DOMAIN, DecisionCandidate, DecisionCard,
     DecisionFeature, DecisionKind, DecisionPolicyRow, DecisionReason, DecisionReplayError, Op,
-    Profile, amounts_preserved, decide_lantern_threshold, decide_register_checkpoint_cadence,
-    evaluate_decision,
+    PrincipalKind, PrincipalRecord, Profile, amounts_preserved, decide_lantern_threshold,
+    decide_register_checkpoint_cadence, evaluate_decision,
 };
 pub use fa_query::{
     KnownAt as QueryKnownAt, Law as QueryLaw, MAX_STATEMENT_BYTES as MAX_QUERY_STATEMENT_BYTES,

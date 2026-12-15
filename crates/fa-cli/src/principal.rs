@@ -9,6 +9,7 @@
 //! through `fad`; the client retains its key and the daemon verifies it.
 
 use fa_time::DateDay;
+use fgdb_types::CommitSeq;
 
 use crate::args::Args;
 use crate::cli::{Ctx, Fail, Files, date_flag, hex, usage};
@@ -17,18 +18,28 @@ use crate::json::{Json, s};
 const NEW_EXAMPLE: &str = "fa principal key new --out <new key file> --json";
 const ADD_EXAMPLE: &str = "fa principal key add --sign-key <key file> [--endorse-key <current key file>] [--as <principal>] [--date YYYY-MM-DD] [--key K] [--description <text>] --book <dir> --json";
 pub(crate) const RETIRE_EXAMPLE: &str = "fa principal key retire --sign-key <current key file> --token <holder token> --book <dir> --via fad --json";
+const REGISTER_EXAMPLE: &str = "fa principal register --name <principal> --kind human|service|agent [--program <name>] [--model-family <family>] [--parent-session <id>] [--generation <n>] [--date YYYY-MM-DD] [--key K] [--description <text>] --as <steward> --grant issue_capability --book <dir> --json";
+const SHOW_EXAMPLE: &str =
+    "fa principal show --name <principal> [--as-known-at <seq>] --book <dir> --json";
 const KEY_FIX: &str = "make one with fa principal key new --out <new file>";
 
 /// `fa principal …`.
 pub(crate) fn principal_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    let sub = args.positional.get(1).map(String::as_str);
     let action = args.positional.get(2).map(String::as_str);
-    match (args.positional.get(1).map(String::as_str), action) {
+    match (sub, action) {
         (Some("key"), Some("new")) => key_new(ctx, args),
         (Some("key"), Some("add")) => key_add(ctx, args),
         (Some("key"), Some("retire")) => key_retire(ctx, args),
-        _ => Err(usage(
+        (Some("register"), None) => principal_register(ctx, args),
+        (Some("show"), None) => principal_show(ctx, args),
+        (Some("key"), _) => Err(usage(
             "principal key takes new, add or retire",
             format!("{NEW_EXAMPLE}, {ADD_EXAMPLE}, or {RETIRE_EXAMPLE}"),
+        )),
+        _ => Err(usage(
+            "principal takes key (new|add|retire), register, or show",
+            format!("{REGISTER_EXAMPLE}, {SHOW_EXAMPLE}, or {NEW_EXAMPLE}"),
         )),
     }
 }
@@ -233,6 +244,320 @@ fn key_control_date(args: &Args, book: &fa::Book) -> Result<DateDay, Fail> {
         .or_else(|| book.periods().ok()?.first().map(|p| p.start))
         .unwrap_or(DateDay(0));
     date_flag(args, default_date)
+}
+
+fn opt_str(v: Option<&str>) -> Json {
+    v.map_or(Json::Null, s)
+}
+
+fn reject_flags(args: &Args, forbidden: &[&str], example: &str) -> Result<(), Fail> {
+    for flag in forbidden {
+        if args.flag(flag).is_some() || args.switch(flag) {
+            return Err(usage(
+                format!("{flag} does not apply to this principal subcommand"),
+                example,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn admit_principal_register(
+    book: &fa::Book,
+    capability: &fa_policy::Capability,
+) -> Result<(), Fail> {
+    fa_policy::admit_class(
+        capability,
+        &fa_policy::Intent {
+            principal: capability.holder(),
+            trunk: true,
+            op: fa_policy::Op::IssueCapability,
+            book: book.context().book_id,
+            legs: &[],
+        },
+        fa_model::EntryClass::POLICY_CONTROL,
+    )
+    .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    book.admit_current(capability)??;
+    Ok(())
+}
+
+fn admit_principal_read(
+    book: &fa::Book,
+    capability: &fa_policy::Capability,
+    known_at: Option<CommitSeq>,
+) -> Result<(), Fail> {
+    let mut reach = fa_policy::Reach::whole_book(true);
+    if let Some(seq) = known_at {
+        reach.observes = fa_policy::Observes::At(seq);
+    }
+    fa_policy::admit_read(capability, capability.holder(), book.context().book_id)
+        .and_then(|()| fa_policy::reach(capability, &reach, None))
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    book.admit_current(capability)??;
+    Ok(())
+}
+
+/// `fa principal register --name <principal> --kind human|service|agent …`:
+/// journal an immutable `Principal` metadata generation (`fa-651f`, plan §4.6,
+/// §14.3) that drives live `model_family` SoD enforcement.
+fn principal_register(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if args.positional.len() != 2 {
+        return Err(usage(
+            "principal register takes no positional arguments beyond `register`",
+            REGISTER_EXAMPLE,
+        ));
+    }
+    reject_flags(
+        args,
+        &[
+            "--out",
+            "--sign-key",
+            "--endorse-key",
+            "--retirement-proof",
+            "--prepare-retirement",
+            "--as-known-at",
+        ],
+        REGISTER_EXAMPLE,
+    )?;
+    for flag in [
+        "--name",
+        "--kind",
+        "--program",
+        "--model-family",
+        "--parent-session",
+        "--generation",
+        "--date",
+        "--key",
+        "--description",
+    ] {
+        if args.flag_all(flag).len() > 1 {
+            return Err(usage(format!("only one {flag}"), REGISTER_EXAMPLE));
+        }
+    }
+    let name = args.require("--name", "principal display name")?;
+    let kind_text = args.require("--kind", "human|service|agent")?;
+    let kind = fa::PrincipalKind::from_name(kind_text).ok_or_else(|| {
+        usage(
+            format!("unknown principal --kind `{kind_text}`; choose human, service, or agent"),
+            REGISTER_EXAMPLE,
+        )
+    })?;
+    let generation = match args.flag("--generation") {
+        None => 0u32,
+        Some(raw) => {
+            let parsed = raw.parse::<u32>().map_err(|_| {
+                usage(
+                    "--generation must be a nonnegative integer",
+                    REGISTER_EXAMPLE,
+                )
+            })?;
+            if parsed.to_string() != raw {
+                return Err(usage(
+                    "--generation must use canonical unsigned decimal",
+                    REGISTER_EXAMPLE,
+                ));
+            }
+            parsed
+        }
+    };
+    let program = args.flag("--program").map(ToOwned::to_owned);
+    let model_family = args.flag("--model-family").map(ToOwned::to_owned);
+    let parent_session = args.flag("--parent-session").map(ToOwned::to_owned);
+
+    // Steward principal registration never auto-grants `issue_capability`:
+    // callers must hold it explicitly via `--grant issue_capability` or an
+    // issued Human token (matching `fa capability issue|revoke`).
+    let capability = ctx.capability(args, &["read"])?;
+    let mut book = ctx
+        .books
+        .open_admitted(args, |book| admit_principal_register(book, &capability))?;
+    let record = fa::PrincipalRecord::new(
+        book.context().book_id,
+        kind,
+        name,
+        program,
+        model_family,
+        parent_session,
+        generation,
+    );
+    let date = key_control_date(args, &book)?;
+    let default_key = format!("principal:{name}:gen:{generation}");
+    let idempotency_key = args
+        .flag("--key")
+        .map_or_else(|| default_key.into_bytes(), |k| k.as_bytes().to_vec());
+    let default_desc = format!(
+        "register {} principal {} generation {}",
+        kind.as_str(),
+        name,
+        generation
+    );
+    let description = args.flag("--description").unwrap_or(&default_desc);
+    let recorded = book.register_principal(
+        capability,
+        record.clone(),
+        date,
+        &idempotency_key,
+        description,
+    )??;
+    ctx.out.at_book(&book)?;
+    ctx.out.event(
+        "principal_registered",
+        vec![
+            ("principal", s(format!("{:032x}", recorded.principal.0))),
+            (
+                "principal_vertex",
+                s(format!("{:032x}", recorded.principal_vertex.0)),
+            ),
+            ("generation", Json::Int(i128::from(recorded.generation))),
+            ("kind", s(record.kind.as_str())),
+            ("display_name", s(&record.display_name)),
+            ("program", opt_str(record.program.as_deref())),
+            ("model_family", opt_str(record.model_family.as_deref())),
+            ("parent_session", opt_str(record.parent_session.as_deref())),
+            ("record_digest", s(hex(&recorded.record_digest))),
+            (
+                "control_entry",
+                s(format!("{:032x}", recorded.control_entry.0)),
+            ),
+            ("recorded_at", Json::Int(i128::from(recorded.recorded_at.0))),
+            ("already_recorded", Json::Bool(recorded.already_recorded)),
+        ],
+        &format!(
+            "principal {} ({}, {:032x}) generation {} {} at seq {}",
+            record.display_name,
+            record.kind.as_str(),
+            recorded.principal.0,
+            recorded.generation,
+            if recorded.already_recorded {
+                "already recorded"
+            } else {
+                "recorded"
+            },
+            recorded.recorded_at.0
+        ),
+    );
+    Ok(())
+}
+
+/// `fa principal show --name <principal> [--as-known-at <seq>]`:
+/// Doctrine-8 capability-admitted read of a principal's journaled metadata.
+fn principal_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if args.positional.len() != 2 {
+        return Err(usage(
+            "principal show takes no positional arguments beyond `show`",
+            SHOW_EXAMPLE,
+        ));
+    }
+    reject_flags(
+        args,
+        &[
+            "--out",
+            "--sign-key",
+            "--endorse-key",
+            "--retirement-proof",
+            "--prepare-retirement",
+            "--kind",
+            "--program",
+            "--model-family",
+            "--parent-session",
+            "--generation",
+            "--date",
+            "--key",
+            "--description",
+        ],
+        SHOW_EXAMPLE,
+    )?;
+    for flag in ["--name", "--as-known-at"] {
+        if args.flag_all(flag).len() > 1 {
+            return Err(usage(format!("only one {flag}"), SHOW_EXAMPLE));
+        }
+    }
+    let name = args.require("--name", "principal display name")?;
+    let known_at = match args.flag("--as-known-at") {
+        None | Some("HEAD") => None,
+        Some(raw) => {
+            if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(usage(
+                    "--as-known-at requires HEAD or a recorded commit sequence",
+                    SHOW_EXAMPLE,
+                ));
+            }
+            let seq = raw.parse::<u64>().map_err(|_| {
+                usage(
+                    "--as-known-at requires HEAD or a recorded commit sequence",
+                    SHOW_EXAMPLE,
+                )
+            })?;
+            Some(CommitSeq(seq))
+        }
+    };
+    let principal = fa_model::principal_vid(name);
+    let capability = ctx.capability(args, &["read"])?;
+    let book = ctx.books.open_admitted(args, |book| {
+        admit_principal_read(book, &capability, known_at)
+    })?;
+    let registered = match known_at {
+        Some(seq) => book.principal_at(&capability, principal, seq)??,
+        None => book.current_principal(&capability, principal)??,
+    };
+    match known_at {
+        Some(seq) => ctx.out.at_prefix(&book, seq),
+        None => ctx.out.at_book(&book)?,
+    }
+    match registered {
+        Some(reg) => {
+            let rec = &reg.record;
+            ctx.out.event(
+                "principal_detail",
+                vec![
+                    ("principal", s(format!("{:032x}", principal.0))),
+                    ("found", Json::Bool(true)),
+                    (
+                        "principal_vertex",
+                        s(format!("{:032x}", reg.principal_vertex.0)),
+                    ),
+                    ("generation", Json::Int(i128::from(rec.generation))),
+                    ("kind", s(rec.kind.as_str())),
+                    ("display_name", s(&rec.display_name)),
+                    ("program", opt_str(rec.program.as_deref())),
+                    ("model_family", opt_str(rec.model_family.as_deref())),
+                    ("parent_session", opt_str(rec.parent_session.as_deref())),
+                    ("control_entry", s(format!("{:032x}", reg.control_entry.0))),
+                    ("recorded_at", Json::Int(i128::from(reg.recorded_at.0))),
+                ],
+                &format!(
+                    "principal {} ({}, {:032x}) generation {} recorded at seq {} (model_family={})",
+                    rec.display_name,
+                    rec.kind.as_str(),
+                    principal.0,
+                    rec.generation,
+                    reg.recorded_at.0,
+                    rec.model_family.as_deref().unwrap_or("none")
+                ),
+            );
+        }
+        None => {
+            ctx.out.event(
+                "principal_detail",
+                vec![
+                    ("principal", s(format!("{:032x}", principal.0))),
+                    ("found", Json::Bool(false)),
+                    ("principal_vertex", Json::Null),
+                    ("generation", Json::Null),
+                    ("kind", Json::Null),
+                    ("display_name", Json::Null),
+                    ("program", Json::Null),
+                    ("model_family", Json::Null),
+                    ("parent_session", Json::Null),
+                    ("control_entry", Json::Null),
+                    ("recorded_at", Json::Null),
+                ],
+                &format!("principal {name} ({:032x}) is not registered", principal.0),
+            );
+        }
+    }
+    Ok(())
 }
 
 fn key_retire(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
