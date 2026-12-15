@@ -1,0 +1,16 @@
+{
+  "target_path": ".",
+  "discovered_at": "2026-12-15T01:53:51Z",
+  "languages": [
+    "rust", "python"
+  ],
+  "binaries": ["fa", "fad", "fa-mcp", "fa-verify"],
+  "discovery_note": "Workspace root discovery missed crate binaries. Corrected from Cargo manifests, registries/verbs.toml and CLI probes.",
+  "env_var_prefix": "FA_",
+  "existing_surfaces": {
+    "robot_mode": true,
+    "capabilities": true,
+    "robot_docs": true
+  },
+  "recommended_mode": "full"
+}

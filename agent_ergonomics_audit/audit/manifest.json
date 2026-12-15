@@ -1,0 +1,58 @@
+{
+  "schema_version": "1.1.0",
+  "tool_name": "franken_accounting",
+  "tool_repo": ".",
+  "audit_workspace": "agent_ergonomics_audit",
+  "rubric_version": "1fee210f51bfcdca1ae3bff28933cebf7c2a7555",
+  "passes": [
+    {
+      "pass": 1,
+      "started_at": "2026-12-15T01:53:51Z",
+      "completed_at": "2026-12-15T02:40:27Z",
+      "mode": "full",
+      "target_sha": "6708645638e56c59fb5d17305a2f7c163286681b",
+      "target_branch": "main",
+      "feature_branch": null,
+      "summary": {
+        "surfaces_inventoried": 92,
+        "surfaces_scored": 5,
+        "recommendations_total": 3,
+        "recommendations_applied": 3,
+        "substantive_commits": 3,
+        "dimensions_touched": 11,
+        "ambition_bar_met": false,
+        "ambition_bar_self_prompt_run": true,
+        "median_uplift_pts": 220,
+        "regressions_count": 0,
+        "fresh_eyes_rounds": 1
+      },
+      "artifacts": {
+        "surface_inventory": "audit/surface_inventory.jsonl",
+        "agent_surfaces": "audit/agent_surfaces.jsonl",
+        "intent_corpus": "audit/intent_inference_corpus.jsonl",
+        "recommendations": "audit/recommendations.jsonl",
+        "playbook": "README.md",
+        "applied_changes": "audit/applied_changes.jsonl",
+        "ambition_bar_check": "audit/scorecard_pass_1.md#regression-scope-and-remaining-work",
+        "scorecard": "audit/scorecard_pass_1.md",
+        "heatmap": "audit/heatmap.svg",
+        "uplift_diff": "audit/scorecard_pass_1.md#discovery-and-recovery",
+        "regression_alerts": "audit/scorecard_pass_1.md#regression-scope-and-remaining-work",
+        "handoff": "audit/HANDOFF.md",
+        "simulations_pre": "audit/agent_simulations/pre_pass_1/",
+        "simulations_post": "audit/agent_simulations/post_pass_1/",
+        "case_measurements": "audit/case_measurements.jsonl",
+        "pre_scores": "audit/agent_surfaces_pre.jsonl"
+      },
+      "scope": "Five agent workflows. Audit completion does not qualify the repository.",
+      "implementation_commits": [
+        "65bb411d",
+        "4976358c",
+        "e19bca71"
+      ]
+    }
+  ],
+  "current_pass": 1,
+  "pass_N+1_ready": false,
+  "next_pass_focus": "Historical custody and real engagement comparison with externally held trust anchors"
+}

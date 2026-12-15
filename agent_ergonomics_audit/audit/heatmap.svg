@@ -1,0 +1,143 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" font-family="ui-monospace,Menlo,monospace" font-size="11">
+  <style>
+    text { dominant-baseline: middle; }
+    .surface_id { text-anchor: end; fill: #333; }
+    .dim_label { fill: #333; }
+    .cell_text { text-anchor: middle; fill: #000; font-size: 9px; }
+    .header { font-weight: bold; fill: #111; }
+  </style>
+  <g transform="translate(340 110) rotate(-45)"><text class="header" x="0" y="0">intu</text></g>
+  <g transform="translate(420 110) rotate(-45)"><text class="header" x="0" y="0">ergo</text></g>
+  <g transform="translate(500 110) rotate(-45)"><text class="header" x="0" y="0">ease</text></g>
+  <g transform="translate(580 110) rotate(-45)"><text class="header" x="0" y="0">parse</text></g>
+  <g transform="translate(660 110) rotate(-45)"><text class="header" x="0" y="0">error</text></g>
+  <g transform="translate(740 110) rotate(-45)"><text class="header" x="0" y="0">intent</text></g>
+  <g transform="translate(820 110) rotate(-45)"><text class="header" x="0" y="0">safe</text></g>
+  <g transform="translate(900 110) rotate(-45)"><text class="header" x="0" y="0">det</text></g>
+  <g transform="translate(980 110) rotate(-45)"><text class="header" x="0" y="0">self</text></g>
+  <g transform="translate(1060 110) rotate(-45)"><text class="header" x="0" y="0">comp</text></g>
+  <g transform="translate(1140 110) rotate(-45)"><text class="header" x="0" y="0">regr</text></g>
+  <text class="surface_id" x="292" y="132">verb__help</text>
+  <rect x="300" y="120" width="80" height="24" fill="rgb(86,200,76)" stroke="#fff"/>
+  <text class="cell_text" x="340" y="132">920</text>
+  <rect x="380" y="120" width="80" height="24" fill="rgb(108,200,74)" stroke="#fff"/>
+  <text class="cell_text" x="420" y="132">852</text>
+  <rect x="460" y="120" width="80" height="24" fill="rgb(89,200,76)" stroke="#fff"/>
+  <text class="cell_text" x="500" y="132">910</text>
+  <rect x="540" y="120" width="80" height="24" fill="rgb(108,200,74)" stroke="#fff"/>
+  <text class="cell_text" x="580" y="132">852</text>
+  <rect x="620" y="120" width="80" height="24" fill="rgb(101,200,74)" stroke="#fff"/>
+  <text class="cell_text" x="660" y="132">872</text>
+  <rect x="700" y="120" width="80" height="24" fill="rgb(116,200,73)" stroke="#fff"/>
+  <text class="cell_text" x="740" y="132">825</text>
+  <rect x="780" y="120" width="80" height="24" fill="rgb(60,200,80)" stroke="#fff"/>
+  <text class="cell_text" x="820" y="132">1000</text>
+  <rect x="860" y="120" width="80" height="24" fill="rgb(108,200,74)" stroke="#fff"/>
+  <text class="cell_text" x="900" y="132">850</text>
+  <rect x="940" y="120" width="80" height="24" fill="rgb(90,200,76)" stroke="#fff"/>
+  <text class="cell_text" x="980" y="132">907</text>
+  <rect x="1020" y="120" width="80" height="24" fill="rgb(116,200,73)" stroke="#fff"/>
+  <text class="cell_text" x="1060" y="132">827</text>
+  <rect x="1100" y="120" width="80" height="24" fill="rgb(124,200,72)" stroke="#fff"/>
+  <text class="cell_text" x="1140" y="132">800</text>
+  <text class="surface_id" x="292" y="156">verb__robot_docs</text>
+  <rect x="300" y="144" width="80" height="24" fill="rgb(97,200,75)" stroke="#fff"/>
+  <text class="cell_text" x="340" y="156">885</text>
+  <rect x="380" y="144" width="80" height="24" fill="rgb(106,200,74)" stroke="#fff"/>
+  <text class="cell_text" x="420" y="156">857</text>
+  <rect x="460" y="144" width="80" height="24" fill="rgb(87,200,76)" stroke="#fff"/>
+  <text class="cell_text" x="500" y="156">917</text>
+  <rect x="540" y="144" width="80" height="24" fill="rgb(117,200,72)" stroke="#fff"/>
+  <text class="cell_text" x="580" y="156">822</text>
+  <rect x="620" y="144" width="80" height="24" fill="rgb(104,200,74)" stroke="#fff"/>
+  <text class="cell_text" x="660" y="156">865</text>
+  <rect x="700" y="144" width="80" height="24" fill="rgb(114,200,73)" stroke="#fff"/>
+  <text class="cell_text" x="740" y="156">832</text>
+  <rect x="780" y="144" width="80" height="24" fill="rgb(60,200,80)" stroke="#fff"/>
+  <text class="cell_text" x="820" y="156">1000</text>
+  <rect x="860" y="144" width="80" height="24" fill="rgb(109,200,73)" stroke="#fff"/>
+  <text class="cell_text" x="900" y="156">847</text>
+  <rect x="940" y="144" width="80" height="24" fill="rgb(88,200,76)" stroke="#fff"/>
+  <text class="cell_text" x="980" y="156">915</text>
+  <rect x="1020" y="144" width="80" height="24" fill="rgb(116,200,73)" stroke="#fff"/>
+  <text class="cell_text" x="1060" y="156">825</text>
+  <rect x="1100" y="144" width="80" height="24" fill="rgb(122,200,72)" stroke="#fff"/>
+  <text class="cell_text" x="1140" y="156">807</text>
+  <text class="surface_id" x="292" y="180">verb__explain</text>
+  <rect x="300" y="168" width="80" height="24" fill="rgb(113,200,73)" stroke="#fff"/>
+  <text class="cell_text" x="340" y="180">835</text>
+  <rect x="380" y="168" width="80" height="24" fill="rgb(113,200,73)" stroke="#fff"/>
+  <text class="cell_text" x="420" y="180">835</text>
+  <rect x="460" y="168" width="80" height="24" fill="rgb(111,200,73)" stroke="#fff"/>
+  <text class="cell_text" x="500" y="180">842</text>
+  <rect x="540" y="168" width="80" height="24" fill="rgb(110,200,73)" stroke="#fff"/>
+  <text class="cell_text" x="580" y="180">845</text>
+  <rect x="620" y="168" width="80" height="24" fill="rgb(129,200,71)" stroke="#fff"/>
+  <text class="cell_text" x="660" y="180">787</text>
+  <rect x="700" y="168" width="80" height="24" fill="rgb(174,200,65)" stroke="#fff"/>
+  <text class="cell_text" x="740" y="180">645</text>
+  <rect x="780" y="168" width="80" height="24" fill="rgb(97,200,75)" stroke="#fff"/>
+  <text class="cell_text" x="820" y="180">887</text>
+  <rect x="860" y="168" width="80" height="24" fill="rgb(104,200,74)" stroke="#fff"/>
+  <text class="cell_text" x="900" y="180">865</text>
+  <rect x="940" y="168" width="80" height="24" fill="rgb(116,200,73)" stroke="#fff"/>
+  <text class="cell_text" x="980" y="180">825</text>
+  <rect x="1020" y="168" width="80" height="24" fill="rgb(116,200,73)" stroke="#fff"/>
+  <text class="cell_text" x="1060" y="180">825</text>
+  <rect x="1100" y="168" width="80" height="24" fill="rgb(115,200,73)" stroke="#fff"/>
+  <text class="cell_text" x="1140" y="180">830</text>
+  <text class="surface_id" x="292" y="204">workflow__forensic_intake</text>
+  <rect x="300" y="192" width="80" height="24" fill="rgb(124,200,72)" stroke="#fff"/>
+  <text class="cell_text" x="340" y="204">800</text>
+  <rect x="380" y="192" width="80" height="24" fill="rgb(111,200,73)" stroke="#fff"/>
+  <text class="cell_text" x="420" y="204">842</text>
+  <rect x="460" y="192" width="80" height="24" fill="rgb(143,200,69)" stroke="#fff"/>
+  <text class="cell_text" x="500" y="204">742</text>
+  <rect x="540" y="192" width="80" height="24" fill="rgb(139,200,70)" stroke="#fff"/>
+  <text class="cell_text" x="580" y="204">755</text>
+  <rect x="620" y="192" width="80" height="24" fill="rgb(157,200,67)" stroke="#fff"/>
+  <text class="cell_text" x="660" y="204">697</text>
+  <rect x="700" y="192" width="80" height="24" fill="rgb(182,200,64)" stroke="#fff"/>
+  <text class="cell_text" x="740" y="204">620</text>
+  <rect x="780" y="192" width="80" height="24" fill="rgb(60,200,80)" stroke="#fff"/>
+  <text class="cell_text" x="820" y="204">1000</text>
+  <rect x="860" y="192" width="80" height="24" fill="rgb(100,200,75)" stroke="#fff"/>
+  <text class="cell_text" x="900" y="204">877</text>
+  <rect x="940" y="192" width="80" height="24" fill="rgb(172,200,66)" stroke="#fff"/>
+  <text class="cell_text" x="980" y="204">650</text>
+  <rect x="1020" y="192" width="80" height="24" fill="rgb(140,200,70)" stroke="#fff"/>
+  <text class="cell_text" x="1060" y="204">750</text>
+  <rect x="1100" y="192" width="80" height="24" fill="rgb(151,200,68)" stroke="#fff"/>
+  <text class="cell_text" x="1140" y="204">717</text>
+  <text class="surface_id" x="292" y="228">workflow__forensic_case</text>
+  <rect x="300" y="216" width="80" height="24" fill="rgb(128,200,71)" stroke="#fff"/>
+  <text class="cell_text" x="340" y="228">790</text>
+  <rect x="380" y="216" width="80" height="24" fill="rgb(108,200,74)" stroke="#fff"/>
+  <text class="cell_text" x="420" y="228">850</text>
+  <rect x="460" y="216" width="80" height="24" fill="rgb(132,200,71)" stroke="#fff"/>
+  <text class="cell_text" x="500" y="228">775</text>
+  <rect x="540" y="216" width="80" height="24" fill="rgb(145,200,69)" stroke="#fff"/>
+  <text class="cell_text" x="580" y="228">737</text>
+  <rect x="620" y="216" width="80" height="24" fill="rgb(167,200,66)" stroke="#fff"/>
+  <text class="cell_text" x="660" y="228">667</text>
+  <rect x="700" y="216" width="80" height="24" fill="rgb(220,200,60)" stroke="#fff"/>
+  <text class="cell_text" x="740" y="228">500</text>
+  <rect x="780" y="216" width="80" height="24" fill="rgb(108,200,74)" stroke="#fff"/>
+  <text class="cell_text" x="820" y="228">852</text>
+  <rect x="860" y="216" width="80" height="24" fill="rgb(137,200,70)" stroke="#fff"/>
+  <text class="cell_text" x="900" y="228">762</text>
+  <rect x="940" y="216" width="80" height="24" fill="rgb(157,200,67)" stroke="#fff"/>
+  <text class="cell_text" x="980" y="228">697</text>
+  <rect x="1020" y="216" width="80" height="24" fill="rgb(129,200,71)" stroke="#fff"/>
+  <text class="cell_text" x="1060" y="228">787</text>
+  <rect x="1100" y="216" width="80" height="24" fill="rgb(159,200,67)" stroke="#fff"/>
+  <text class="cell_text" x="1140" y="228">692</text>
+  <text x="300" y="260" class="header">Legend:</text>
+  <rect x="380" y="252" width="40" height="16" fill="rgb(220,60,60)" />
+  <text x="430" y="260" fill="#333">0 (worst)</text>
+  <rect x="520" y="252" width="40" height="16" fill="rgb(220,200,60)" />
+  <text x="570" y="260" fill="#333">500</text>
+  <rect x="640" y="252" width="40" height="16" fill="rgb(60,200,80)" />
+  <text x="690" y="260" fill="#333">1000 (best)</text>
+</svg>

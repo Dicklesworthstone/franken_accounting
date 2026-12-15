@@ -2926,6 +2926,33 @@ foundation revision are recorded with the implementation landing.
 
 ---
 
+## Start an investigation as an agent
+
+Use `fa robot-docs investigate --json` or call `fa_orient_robot_docs` with
+`{"topic":"investigate"}`. Its seven routes cover intake, reconciliation, tracing,
+history, resuming work, verification and public cases. For a smaller lookup use
+`fa robot-docs commands balance_page --json` or `fa help explain entry --json`.
+
+From this checkout, scan an evidence directory with Python 3.11 or later.
+The scanner reads local files and emits proposals. It has no book access.
+
+```bash
+python3 -B scripts/forensic_intake.py "$SOURCES" --json
+python3 -B scripts/forensic_intake.py "$SOURCES" --expect-manifest "$MANIFEST" --entry "$ENTRY_ID"
+fa --book "$BOOK" --token "$TOKEN" explain balance "$ACCOUNT" --period "$PERIOD" --summary --json
+```
+
+Copy `manifest_sha256` and a source `sample_entry_ids` value from the inventory.
+Source IDs and native journal VIDs are distinct. Preserve the original options.
+On the native balance, keep the book, account, period, `known_at` and `fold_digest`.
+Follow `next_offset` until null. Each page repeats whole cells. Append only
+`legs`. Expand an entry at the same sequence and compare its digest.
+
+The [agent playbook](agent_ergonomics_audit/README.md) gives the exact rehearsal,
+draft, CLI/MCP continuation and independent case verification calls. The
+[measurements](agent_ergonomics_audit/audit/scorecard_pass_1.md) distinguish
+public exhibit replays from client engagements.
+
 ## Quick example
 
 > Note: see [`### Try it today`](#try-it-today) above for the runnable walkthrough executed in CI today. The snippet below shows the 1.0 target surface; commands not yet live carry their delivering bead (`fa-…`).
