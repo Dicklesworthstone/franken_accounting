@@ -7256,3 +7256,201 @@ fn scoped_agent_draft_and_human_promotion_roundtrip() {
     assert_eq!(refusal["suggested_tool_calls"], json!([]), "{refusal}");
     assert_eq!(mcp.finish(), 0);
 }
+
+#[test]
+fn fa_book_principal_exposes_bitemporal_metadata_and_enforces_token_pins() {
+    let dir = tmp("book-principal");
+    let book = dir.join("book");
+    let b = book.display().to_string();
+    cli_data(&[
+        "book",
+        "create",
+        "--name",
+        "Principal MCP",
+        "--book",
+        &b,
+        "--json",
+    ]);
+
+    // 1. Unregistered principal matches CLI output byte-for-byte over MCP stdio.
+    let mut mcp = Mcp::start_with(&book, &["--principal", "reader", "--grant", "read"]);
+    mcp.discover();
+    let (is_error, missing_text, _) = call_tool(
+        &mut mcp,
+        "fa_book_principal",
+        json!({"name": "claude-worker"}),
+    );
+    assert!(!is_error, "{missing_text}");
+    let cli_missing = cli_data(&[
+        "principal",
+        "show",
+        "--name",
+        "claude-worker",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    assert_eq!(missing_text, cli_missing);
+    let missing_json: JsonValue = fastmcp_rust::serde_json::from_str(&missing_text).unwrap();
+    assert_eq!(missing_json["found"], json!(false));
+
+    // 2. Register gen-0 agent principal and verify live MCP parity.
+    let reg0: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+        "principal",
+        "register",
+        "--name",
+        "claude-worker",
+        "--kind",
+        "agent",
+        "--program",
+        "claude-code",
+        "--model-family",
+        "anthropic-claude-4",
+        "--generation",
+        "0",
+        "--as",
+        "steward",
+        "--grant",
+        "issue_capability",
+        "--book",
+        &b,
+        "--json",
+    ]))
+    .unwrap();
+    let seq0 = reg0["recorded_at"].as_u64().expect("gen-0 recorded_at");
+
+    let (is_error, show0_text, _) = call_tool(
+        &mut mcp,
+        "fa_book_principal",
+        json!({"name": "claude-worker"}),
+    );
+    assert!(!is_error, "{show0_text}");
+    let cli_show0 = cli_data(&[
+        "principal",
+        "show",
+        "--name",
+        "claude-worker",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    assert_eq!(show0_text, cli_show0);
+    let show0_json: JsonValue = fastmcp_rust::serde_json::from_str(&show0_text).unwrap();
+    assert_eq!(show0_json["found"], json!(true));
+    assert_eq!(show0_json["kind"], json!("agent"));
+    assert_eq!(show0_json["model_family"], json!("anthropic-claude-4"));
+    assert_eq!(show0_json["generation"], json!(0));
+
+    // 3. Rotate to gen-1 with a distinct model_family; verify HEAD, historical,
+    //    and beyond-head coordinate refusal.
+    cli_data(&[
+        "principal",
+        "register",
+        "--name",
+        "claude-worker",
+        "--kind",
+        "agent",
+        "--program",
+        "codex-cli",
+        "--model-family",
+        "openai-gpt-5",
+        "--generation",
+        "1",
+        "--as",
+        "steward",
+        "--grant",
+        "issue_capability",
+        "--book",
+        &b,
+        "--json",
+    ]);
+
+    let (is_error, head_text, _) = call_tool(
+        &mut mcp,
+        "fa_book_principal",
+        json!({"name": "claude-worker"}),
+    );
+    assert!(!is_error, "{head_text}");
+    let head_json: JsonValue = fastmcp_rust::serde_json::from_str(&head_text).unwrap();
+    assert_eq!(head_json["generation"], json!(1));
+    assert_eq!(head_json["model_family"], json!("openai-gpt-5"));
+
+    let seq0_str = seq0.to_string();
+    let (is_error, hist_text, _) = call_tool(
+        &mut mcp,
+        "fa_book_principal",
+        json!({"name": "claude-worker", "as_known_at": seq0_str}),
+    );
+    assert!(!is_error, "{hist_text}");
+    let hist_json: JsonValue = fastmcp_rust::serde_json::from_str(&hist_text).unwrap();
+    assert_eq!(hist_json["generation"], json!(0));
+    assert_eq!(hist_json["model_family"], json!("anthropic-claude-4"));
+
+    let future = (head(&b) + 50).to_string();
+    let (is_error, future_text, _) = call_tool(
+        &mut mcp,
+        "fa_book_principal",
+        json!({"name": "claude-worker", "as_known_at": future}),
+    );
+    assert!(
+        is_error,
+        "beyond-head principal read must refuse: {future_text}"
+    );
+    let future_refusal = structured_error(&future_text);
+    assert_eq!(future_refusal["exit"], json!(3));
+    assert_eq!(future_refusal["refusal_id"], json!("FA-REF-103"));
+    assert_eq!(mcp.finish(), 0);
+
+    // 4. Doctrine 8 over MCP stdio: an Auditor token pinned at seq0 can observe
+    //    as_known_at = seq0 and is refused before observation at HEAD.
+    let auditor_token = dir.join("auditor-pin.token");
+    let auditor_token_str = auditor_token.display().to_string();
+    cli_data(&[
+        "capability",
+        "issue",
+        "--holder",
+        "auditor-mcp",
+        "--profile",
+        "human",
+        "--op",
+        "read",
+        "--known-at-most",
+        &seq0_str,
+        "--out",
+        &auditor_token_str,
+        "--as",
+        "steward",
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--book",
+        &b,
+        "--json",
+    ]);
+
+    let mut pinned = Mcp::start_with(&book, &["--token", &auditor_token_str]);
+    pinned.discover();
+    let (is_error, pinned_ok, _) = call_tool(
+        &mut pinned,
+        "fa_book_principal",
+        json!({"name": "claude-worker", "as_known_at": seq0_str}),
+    );
+    assert!(!is_error, "pinned auditor must read at seq0: {pinned_ok}");
+    let pinned_json: JsonValue = fastmcp_rust::serde_json::from_str(&pinned_ok).unwrap();
+    assert_eq!(pinned_json["generation"], json!(0));
+
+    let (is_error, pinned_head, _) = call_tool(
+        &mut pinned,
+        "fa_book_principal",
+        json!({"name": "claude-worker"}),
+    );
+    assert!(
+        is_error,
+        "pinned auditor must not observe HEAD over MCP: {pinned_head}"
+    );
+    let head_refusal = structured_error(&pinned_head);
+    assert_eq!(head_refusal["exit"], json!(7));
+    assert_eq!(head_refusal["refusal_id"], json!("FA-REF-011"));
+    assert_eq!(pinned.finish(), 0);
+}
