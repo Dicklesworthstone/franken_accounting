@@ -4,6 +4,7 @@
 use fa::{Book, BookError, ReportOutput, ReportSelection};
 use fa_model::{AccountType, Disposition, Id128, account_vid};
 use fa_money::{Amount, Side};
+use fa_policy::Capability;
 use fa_registry::reason_codes::ReasonCodes;
 use fa_time::PeriodState;
 use fgdb_types::{CommitSeq, VId};
@@ -14,15 +15,55 @@ use crate::notary;
 
 use super::events_search::event_summary_json;
 use super::{
-    Ctx, Fail, Out, Rendering, admit_direct_certification, emit_rendering, hex, kind_name,
-    known_at_read_flag, lineage_json, prepare_native_certificate_history, registered_unit_code,
-    reject_future_whole_book_prefix, render_amount, render_ir, render_request, side_name,
-    unhandled, unit_format_specs, usage, write_rendering,
+    BookRef, BookSource, Ctx, Fail, Out, Rendering, admit_direct_certification, emit_rendering,
+    hex, kind_name, known_at_read_flag, lineage_json, prepare_native_certificate_history,
+    registered_unit_code, reject_future_whole_book_prefix, render_amount, render_ir,
+    render_request, side_name, unhandled, unit_format_specs, usage, write_rendering,
 };
 
 /// `fa explain balance|entry|lineage|evidence|refusal|period|register ...`.
 pub(crate) fn explain_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let sub = args.positional.get(1).map(String::as_str);
+    if args.switch("--summary") || args.flag("--offset").is_some() {
+        let usage_line = "fa explain balance ACCOUNT --period PERIOD --summary --json [--offset N --as-known-at SEQ]";
+        if sub != Some("balance") || !args.switch("--summary") || !ctx.out.json {
+            return Err(usage(
+                "contribution pages require explain balance --summary in robot mode",
+                usage_line,
+            ));
+        }
+        if args.switch("--certify")
+            || args.flag("--certificate-out").is_some()
+            || args.flag("--branch").is_some_and(|v| v != "trunk")
+            || args.flag("--unit").is_some()
+        {
+            return Err(usage(
+                "pages cover every unit of one trunk balance. For certification or a branch omit --summary and --offset",
+                usage_line,
+            ));
+        }
+        if args.flag_all("--offset").len() > 1
+            || args.flag_all("--as-known-at").len() > 1
+            || (args.flag("--offset").is_some()
+                && (!args
+                    .flag("--as-known-at")
+                    .is_some_and(|seq| seq.parse::<u64>().is_ok())
+                    || crate::issuance::view_flag(args).is_some()))
+        {
+            return Err(usage(
+                "a continuation needs one numeric --as-known-at from the first page and one --offset",
+                usage_line,
+            ));
+        }
+    }
+    if matches!(sub, Some("evidence" | "period" | "refusal"))
+        && (args.flag("--as-known-at").is_some() || args.flag("--known-at").is_some())
+    {
+        return Err(usage(
+            "historical selectors apply only to explain balance, entry, lineage and register",
+            "fa explain entry E:<vid> --as-known-at <seq> --json shows the original evidence commitments and corrections visible then. Omit --as-known-at for current evidence including later reviews.",
+        ));
+    }
     // verbs.toml registers flags per verb, so the other subcommands would
     // otherwise accept these and silently answer without them.
     if sub.is_some_and(|sub| sub != "balance") {
@@ -112,9 +153,49 @@ fn explain_admissibility_cell_json(
     ])
 }
 
+/// Both reads traverse related entries whose periods are unknown until read.
+/// Admit the selected whole-book prefix before stamping or recording access.
+/// A draft or scenario has its own frontier after materialization.
+fn open_entry_prefix<'a>(
+    books: &'a mut BookSource<'_>,
+    args: &Args,
+    out: &Out,
+    who: VId,
+    cap: &Capability,
+) -> Result<(BookRef<'a>, CommitSeq), Fail> {
+    let mut admitted = None;
+    let book = books.open_admitted_unstamped(args, |book| {
+        let scope = book.read_scope(who, cap)??;
+        let (requested, _) = known_at_read_flag(args, book, out, cap)?;
+        admitted = Some(scope.admit_whole_book(requested)??);
+        reject_future_whole_book_prefix(book, requested)?;
+        Ok(())
+    })?;
+    let at = if matches!(&book, BookRef::Replay { .. }) {
+        book.read_scope(who, cap)??.admit_whole_book(None)??
+    } else {
+        admitted.ok_or_else(|| Fail::Internal("missing admitted entry prefix".into()))?
+    };
+    out.at_prefix(&book, at);
+    Ok((book, at))
+}
+
+/// Only typed identities enter these commands. Never interpolate labels,
+/// third-party text or a branch name. Branch replays cannot be pinned with
+/// --as-known-at, so never suggest a trunk command for a branch result.
+fn entry_action(subject: &str, vid: VId, at: CommitSeq, why: &str) -> (String, String) {
+    (
+        format!(
+            "fa explain {subject} E:{:032x} --as-known-at {} --json",
+            vid.0, at.0
+        ),
+        why.into(),
+    )
+}
+
 fn explain_entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
-    let example = "fa explain entry <vid|E:vid> --book <dir>";
+    let example = "fa explain entry <vid|E:vid> [--as-known-at HEAD|<seq>|<RFC3339>] --book <dir>";
     let raw = args
         .positional
         .get(2)
@@ -125,25 +206,23 @@ fn explain_entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let vid = parse_entry_target(raw, example)?;
     let who = ctx.principal(args);
     let read_cap = ctx.capability(args, &["read"])?;
-    // The entry's period is known only once it is read, so a scoped or pinned
-    // token is refused before the book is stamped or logged (doctrine 8, fa-0x0).
-    let book = ctx.books.open_admitted(args, |book| {
-        book.read_scope(who, &read_cap)??.admit_whole_book(None)??;
-        Ok(())
-    })?;
-    let (entry, recorded_at) = book.read_entry(vid)?.ok_or_else(|| {
+    let (book, at) = open_entry_prefix(&mut ctx.books, args, out, who, &read_cap)?;
+    let scope = book.read_scope(who, &read_cap)??;
+    let (entry, recorded_at) = scope.read_entry(vid, Some(at))??.ok_or_else(|| {
         usage(
-            format!("no entry {:032x} in this book", vid.0),
-            "pass a committed entry vid from `fa post` or `fa explain balance`",
+            format!("no entry {:032x} at sequence {}", vid.0, at.0),
+            "pass a contributions[].entry from `fa explain balance` at the same book, branch and sequence",
         )
     })?;
-    out.known_at(recorded_at);
     let period = fa_registers::entry_period(book.context(), &entry).ok();
     if let Some(p) = &period {
         out.effective(format!("period:{p}"));
     }
-    let accounts: std::collections::BTreeMap<VId, fa_journal::AccountRow> =
-        book.accounts()?.into_iter().map(|a| (a.vid, a)).collect();
+    let accounts: std::collections::BTreeMap<VId, fa_journal::AccountRow> = scope
+        .accounts_at(at)??
+        .into_iter()
+        .map(|a| (a.vid, a))
+        .collect();
     let units = &book.context().units;
     let seal_key = &book.context().seal_key;
     let reasons =
@@ -201,8 +280,8 @@ fn explain_entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .iter()
         .map(|l| lineage_json(l, &reasons))
         .collect();
-    let superseded_by: Vec<Json> = book
-        .superseded_by(vid)?
+    let superseded_by: Vec<Json> = scope
+        .superseded_by_at(vid, at)??
         .iter()
         .map(|l| lineage_json(l, &reasons))
         .collect();
@@ -220,7 +299,7 @@ fn explain_entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .collect();
     let cited_event = match entry.proposal.cited_event() {
         Some((ev_vid, _)) => book
-            .rea_snapshot(None)?
+            .rea_snapshot(Some(at))?
             .events
             .get(&ev_vid)
             .map(event_summary_json)
@@ -237,7 +316,22 @@ fn explain_entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         entry.proposal.legs.len(),
         entry.approvals.len()
     );
-    out.event(
+    let mut actions = Vec::new();
+    if !matches!(&book, BookRef::Replay { .. }) {
+        actions.push(entry_action(
+            "lineage",
+            vid,
+            at,
+            "Trace corrections and their net effect at this prefix.",
+        ));
+        if fa_policy::reach(&read_cap, &fa_policy::Reach::whole_book(true), None).is_ok() {
+            actions.push((
+                format!("fa explain evidence E:{vid_hex} --json"),
+                "Compare the original citations with current evidence at HEAD, including later reviews and supplements.".into(),
+            ));
+        }
+    }
+    out.event_with_actions(
         "entry_explained",
         vec![
             ("vid", s(vid_hex)),
@@ -262,6 +356,7 @@ fn explain_entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("cited_event", cited_event),
         ],
         &human,
+        &actions,
     );
     Ok(())
 }
@@ -292,43 +387,19 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let vid = parse_entry_target(raw, example)?;
     let who = ctx.principal(args);
     let read_cap = ctx.capability(args, &["read"])?;
-    let mut resolved_known_at = None;
-    let mut admitted_seq = None;
-    let book = ctx.books.open_admitted_unstamped(args, |book| {
-        // A lineage walks entries whose periods are known only once read
-        // (doctrine 8, fa-0x0). Admit the selected prefix before stamping or
-        // committing an AccessEvent.
-        let scope = book.read_scope(who, &read_cap)??;
-        let (known_at, _) = known_at_read_flag(args, book, out, &read_cap)?;
-        let seq = scope.admit_whole_book(known_at)??;
-        reject_future_whole_book_prefix(book, known_at)?;
-        resolved_known_at = Some(known_at);
-        admitted_seq = Some(seq);
-        Ok(())
-    })?;
-    let known_at = resolved_known_at.flatten();
-    if let Some(seq) = admitted_seq {
-        out.at_prefix(&book, seq);
-    } else {
-        out.at_book(&book)?;
-    }
-    let report = book.explain_entry_lineage(vid, known_at)?.ok_or_else(|| {
+    let (book, seq) = open_entry_prefix(&mut ctx.books, args, out, who, &read_cap)?;
+    let report = book.explain_entry_lineage(vid, Some(seq))?.ok_or_else(|| {
         usage(
             format!("no entry {:032x} in this book", vid.0),
             "pass a committed entry vid from `fa post` or `fa explain balance`",
         )
     })?;
-    let seq = report.known_at.unwrap_or_else(|| {
-        report
-            .entries
-            .iter()
-            .map(|st| st.recorded_at)
-            .max()
-            .unwrap_or(CommitSeq(0))
-    });
-    out.at_prefix(&book, seq);
-    let accounts: std::collections::BTreeMap<VId, fa_journal::AccountRow> =
-        book.accounts()?.into_iter().map(|a| (a.vid, a)).collect();
+    let scope = book.read_scope(who, &read_cap)??;
+    let accounts: std::collections::BTreeMap<VId, fa_journal::AccountRow> = scope
+        .accounts_at(seq)??
+        .into_iter()
+        .map(|a| (a.vid, a))
+        .collect();
     let units = &book.context().units;
     let reasons =
         ReasonCodes::embedded().map_err(|e| Fail::Internal(format!("reason_codes.toml: {e}")))?;
@@ -391,12 +462,15 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let mut edges = Vec::new();
             for st in &report.entries {
                 let vid_hex = format!("{:032x}", st.vid.0);
-                let amount_summary = book
-                    .read_entry(st.vid)?
-                    .and_then(|(entry, _)| {
-                        let leg = entry.proposal.legs.first()?;
-                        render_amount(leg.amount, units).ok()
-                    })
+                let (entry, _) = scope.read_entry(st.vid, Some(seq))??.ok_or_else(|| {
+                    Fail::Internal(format!("missing lineage step E:{vid_hex} at {}", seq.0))
+                })?;
+                let amount_summary = entry
+                    .proposal
+                    .legs
+                    .first()
+                    .map(|leg| render_amount(leg.amount, units))
+                    .transpose()?
                     .unwrap_or_else(|| "0".to_string());
                 nodes.push(fa::LineageDiagramNode {
                     entry_vid_hex: vid_hex.clone(),
@@ -414,8 +488,7 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         detail: format!("{:?}", sup.kind),
                     });
                 }
-                if let Some((entry, _)) = book.read_entry(st.vid)?
-                    && let Some(pending) = entry.proposal.pending.as_ref()
+                if let Some(pending) = entry.proposal.pending.as_ref()
                     && let Some(resolved) = pending.resolution_of.as_ref()
                 {
                     edges.push(fa::LineageDiagramEdge {
@@ -463,7 +536,24 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         report.fully_reversed,
         net_effect.len()
     );
-    out.event(
+    let mut actions = Vec::new();
+    if !matches!(&book, BookRef::Replay { .. }) {
+        if let Some(other) = report.entries.iter().rev().find(|step| step.vid != vid) {
+            actions.push(entry_action(
+                "entry",
+                other.vid,
+                seq,
+                "Inspect the most recent other step, including its legs and evidence commitments.",
+            ));
+        }
+        actions.push(entry_action(
+            "entry",
+            vid,
+            seq,
+            "Inspect the queried entry at this same prefix.",
+        ));
+    }
+    out.event_with_actions(
         "lineage_explained",
         vec![
             ("query_entry", s(format!("{:032x}", report.queried_vid.0))),
@@ -480,6 +570,7 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("net_effect", Json::Arr(net_effect)),
         ],
         &human,
+        &actions,
     );
     if let (Some(request), Some(rendering)) = (render_req.as_ref(), rendering) {
         emit_rendering(out, request, rendering);
@@ -533,7 +624,8 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "pass a committed entry vid from `fa post` or `fa explain balance`",
         )
     })?;
-    out.known_at(ex.recorded_at);
+    // The closure includes reviews and supplements at HEAD. The posting
+    // sequence belongs in data.recorded_at, not the observation coordinate.
     let policy = fa_registry::evidence_policy::EvidencePolicy::embedded()
         .map_err(|e| Fail::Internal(format!("evidence_policy.toml: {e}")))?;
     let reasons =
@@ -755,7 +847,22 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ex.closure.members.len(),
         hex(&ex.closure.digest)
     );
-    out.event(
+    let mut actions = Vec::new();
+    if !matches!(&book, BookRef::Replay { .. }) {
+        if let Some(doc) = ex.documents.first() {
+            actions.push((
+                format!("fa document show D:{} --json", hex(&doc.document_oid.0)),
+                "Inspect current custody of the first citation. For others use documents[].document_oid.".into(),
+            ));
+        }
+        actions.push(entry_action(
+            "entry",
+            vid,
+            book.head()?,
+            "Compare the closure with the entry and its original citations at this sequence.",
+        ));
+    }
+    out.event_with_actions(
         "evidence_explained",
         vec![
             ("entry", s(format!("{:032x}", ex.entry_vid.0))),
@@ -784,6 +891,7 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ),
         ],
         &human,
+        &actions,
     );
     Ok(())
 }
@@ -1368,6 +1476,20 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// `fa explain balance <account> --period <code> [--as-known-at HEAD|<seq>]`.
 fn explain_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
+    let page = args
+        .switch("--summary")
+        .then(|| {
+            args.flag("--offset")
+                .unwrap_or("0")
+                .parse::<usize>()
+                .map_err(|_| {
+                    usage(
+                        "invalid contribution offset",
+                        "use the previous page's next_offset and known_at",
+                    )
+                })
+        })
+        .transpose()?;
     let example = "fa explain balance 1000 --period FY2026-P03 --book <dir>";
     let code = args
         .positional
@@ -1517,7 +1639,7 @@ fn explain_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let digest = certificate
         .as_ref()
         .map(|certificate| hex(&certificate.digest));
-    render_balance_explanation(out, &book, &ex, digest.as_deref())?;
+    render_balance_explanation(out, &book, &ex, digest.as_deref(), &read_cap, page)?;
     if let (Some(certificate), Some((bytes, retained))) = (certificate.as_ref(), retained) {
         notary::emit_report_certificate(out, args, certificate, &bytes, &retained);
     }
@@ -1610,12 +1732,104 @@ fn validate_balance_explanation_units(
     Ok(())
 }
 
+/// A page projects an already admitted, fully checked fold. It is never a
+/// certificate. The cells describe the entire selection, including later pages.
+fn balance_page(
+    out: &Out,
+    ex: &fa_registers::explain::BalanceExplanation,
+    cap: &Capability,
+    cells: Vec<Json>,
+    offset: usize,
+    render: impl Fn(u32, i128) -> Result<String, Fail>,
+) -> Result<(), Fail> {
+    const PAGE: usize = 4;
+    let total = ex.contributions.len();
+    if offset > 0 && (offset >= total || !offset.is_multiple_of(PAGE)) {
+        return Err(usage(
+            "invalid page boundary at this prefix",
+            "start without --offset and follow next_offset at the returned known_at",
+        ));
+    }
+    let end = offset.saturating_add(PAGE).min(total);
+    let slice = &ex.contributions[offset..end];
+    let legs = slice
+        .iter()
+        .map(|leg| {
+            Ok(obj(vec![
+                ("entry", s(format!("{:032x}", leg.entry.0))),
+                ("ordinal", Json::Int(i128::from(leg.ordinal))),
+                ("recorded_at", Json::Int(i128::from(leg.recorded_at.0))),
+                ("effective_date", s(leg.effective_date.render())),
+                ("side", s(side_name(leg.side))),
+                ("amount", s(render(leg.unit_id, leg.mantissa)?)),
+                ("column", s(leg.column.name())),
+                ("entry_digest", s(hex(&leg.entry_digest))),
+            ]))
+        })
+        .collect::<Result<Vec<_>, Fail>>()?;
+    let code = &ex.account_row.code;
+    let period = &ex.period;
+    let next = (end < total).then_some(end);
+    let mut actions = Vec::new();
+    // Untrusted chart codes and period names stay in data. Only a simple
+    // command token can be used as both a shell word and an MCP argument.
+    let token = |v: &str| {
+        !v.is_empty()
+            && !v.starts_with('-')
+            && v.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    if let Some(n) = next
+        && token(code)
+        && token(period)
+    {
+        actions.push((format!("fa explain balance {code} --period {period} --as-known-at {} --summary --offset {n} --json", ex.known_at.0),
+            "Continue at this exact sequence. Check book, account, period and fold_digest before concatenating legs.".into()));
+    }
+    let reach = fa_policy::Reach {
+        observes: fa_policy::Observes::At(ex.known_at),
+        ..fa_policy::Reach::whole_book(true)
+    };
+    if fa_policy::reach(cap, &reach, None).is_ok()
+        && let Some(first) = slice.first()
+    {
+        actions.push(entry_action(
+            "entry",
+            first.entry,
+            ex.known_at,
+            "Expand the first leg. Substitute another legs[].entry and check its entry_digest.",
+        ));
+    }
+    out.event_with_actions(
+        "balance_page",
+        vec![
+            ("account", s(code)),
+            ("period", s(period)),
+            ("known_at", Json::Int(i128::from(ex.known_at.0))),
+            ("fold_digest", s(hex(&ex.fold_digest))),
+            ("cells", Json::Arr(cells)),
+            ("total_legs", Json::Int(total as i128)),
+            ("offset", Json::Int(offset as i128)),
+            (
+                "next_offset",
+                next.map_or(Json::Null, |n| Json::Int(n as i128)),
+            ),
+            ("legs", Json::Arr(legs)),
+        ],
+        "",
+        &actions,
+    );
+    Ok(())
+}
+
 /// Original and replay share the exact contribution and history rendering.
 pub(crate) fn render_balance_explanation(
     out: &Out,
     book: &Book,
     ex: &fa_registers::explain::BalanceExplanation,
     certificate: Option<&str>,
+    capability: &Capability,
+    page: Option<usize>,
 ) -> Result<(), Fail> {
     validate_balance_explanation_units(ex, &book.context().units)?;
     out.known_at(ex.known_at);
@@ -1658,6 +1872,9 @@ pub(crate) fn render_balance_explanation(
             ]))
         })
         .collect::<Result<_, Fail>>()?;
+    if let Some(offset) = page {
+        return balance_page(out, ex, capability, cells, offset, render);
+    }
     let contributions: Vec<Json> = ex
         .contributions
         .iter()
@@ -1724,7 +1941,37 @@ pub(crate) fn render_balance_explanation(
         })
         .collect::<Result<_, Fail>>()?;
     if out.json {
-        out.event_with_certificate(
+        // One concrete starting point, even on a large account. Contributions
+        // retain every leg and digest. Never expand a scoped period read into
+        // a suggestion for an unauthorized whole-book lookup.
+        let mut actions = Vec::new();
+        let reach = fa_policy::Reach {
+            observes: fa_policy::Observes::At(ex.known_at),
+            ..fa_policy::Reach::whole_book(true)
+        };
+        if out.said.borrow().branch.is_none()
+            && fa_policy::reach(capability, &reach, None).is_ok()
+            && let Some(latest) = ex
+                .contributions
+                .iter()
+                .max_by_key(|leg| (leg.recorded_at, leg.entry, leg.ordinal))
+        {
+            actions.push(entry_action("entry", latest.entry, ex.known_at,
+                "Inspect a latest contributing entry. Substitute any contributions[].entry and compare entry_digest."));
+            actions.push(entry_action(
+                "lineage",
+                latest.entry,
+                ex.known_at,
+                "Trace its corrections and net effect at this same prefix.",
+            ));
+        }
+        if let Some(oid) = certificate {
+            actions.push((
+                format!("fa replay C:{oid} --json"),
+                "Reproduce this certified explanation in the same book. Independently check its account, period, sequence and fold_digest.".into(),
+            ));
+        }
+        out.emit_event(
             "balance_explained",
             vec![
                 ("account", s(&account.code)),
@@ -1750,6 +1997,7 @@ pub(crate) fn render_balance_explanation(
                 ),
             ],
             "",
+            &actions,
             certificate,
         );
         return Ok(());

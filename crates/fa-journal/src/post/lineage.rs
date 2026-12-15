@@ -15,7 +15,7 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 use super::accounts::shown;
 use super::authorize::{
     Admission, Identity, authorize_request, checked_entry, checked_entry_staged, identity_conflict,
-    no_reversal_target, proposal_write_refusal, read_entry,
+    no_reversal_target, proposal_write_refusal, read_entry_at,
 };
 use super::{
     CarriedHistory, PostPreparation, PostRequest, Posted, ReplacementBasis, prepare_post_in,
@@ -95,9 +95,21 @@ pub fn superseded_by<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     vid: VId,
 ) -> Result<Vec<fa_model::Supersession>, KernelError> {
+    superseded_by_at(db, book, vid, db.frontier()?)
+}
+
+/// Incoming corrections at the same recorded frontier as the explained entry.
+/// Select the edges before loading any correction payload, including on a
+/// historical-only reader's behalf.
+pub fn superseded_by_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    vid: VId,
+    at: CommitSeq,
+) -> Result<Vec<fa_model::Supersession>, KernelError> {
     let mut rows = Vec::new();
-    for evid in db.in_neighbours(vid, relation::SUPERSEDES)? {
-        let Some((entry, seq)) = read_entry(db, evid)? else {
+    for evid in db.in_neighbours_at(vid, relation::SUPERSEDES, at)? {
+        let Some((entry, seq)) = read_entry_at(db, evid, at)? else {
             continue;
         };
         if entry.proposal.book_id != book.book_id {

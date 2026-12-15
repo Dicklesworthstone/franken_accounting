@@ -1014,6 +1014,24 @@ impl McpRegistry {
         }
         for (i, p) in tool.positionals.iter().enumerate() {
             if let Some(v) = positional.get(rest_from + i) {
+                // replay/status accept a local path OR a retained digest.
+                // Forward only the exact digest syntax over inline stdin.
+                if p.name == "file"
+                    && tool
+                        .stdin
+                        .as_ref()
+                        .is_some_and(|s| s.property == "certificate")
+                {
+                    let digits = v.strip_prefix("C:").unwrap_or(v);
+                    if digits.len() != 64
+                        || !digits.bytes().all(|b| b.is_ascii_hexdigit())
+                        || positional.len() != rest_from + i + 1
+                    {
+                        return None;
+                    }
+                    arguments.insert("certificate".into(), JsonValue::String(v.clone()));
+                    continue;
+                }
                 arguments.insert(p.name.clone(), JsonValue::String(v.clone()));
             }
         }
@@ -1021,6 +1039,9 @@ impl McpRegistry {
             let prop = match flag.as_str() {
                 f if self.hidden_flags.iter().any(|h| h == f) => continue,
                 f if tool.flags.iter().any(|x| x == f) => tool.flag_property(f),
+                // A suggested tool call must never silently switch a read
+                // from a branch or historical prefix to trunk at HEAD.
+                "--branch" | "--as-known-at" | "--known-at" => return None,
                 _ => continue,
             };
             let value = if self.is_repeat(flag) {
@@ -3105,6 +3126,91 @@ mod tests {
     }
 
     #[test]
+    fn investigation_actions_preserve_entry_prefix_and_inline_only_retained_certificates() {
+        let (mcp, reg) = embedded();
+        for stage in ["trace", "intake", "verify", "resume"] {
+            let call = mcp
+                .command_to_call(reg, &format!("fa robot-docs investigate {stage} --json"))
+                .unwrap();
+            assert_eq!(call.tool, "fa_orient_robot_docs");
+            assert_eq!(call.arguments, json!({"topic":"investigate","name":stage}));
+        }
+        let page = mcp.command_to_call(reg,
+            "fa explain balance 1000 --period FY2026-P03 --as-known-at 21 --summary --offset 4 --json").unwrap();
+        assert_eq!(page.tool, "fa_read_explain_balance");
+        let round_trip = mcp
+            .tool_by_wire(&page.tool)
+            .unwrap()
+            .invocation(&mcp, reg, &page.arguments)
+            .unwrap();
+        let parsed =
+            fa_cli::args::parse(&round_trip.argv, &reg.value_flags(), &reg.switches()).unwrap();
+        assert_eq!(parsed.flag("--as-known-at"), Some("21"));
+        assert_eq!(parsed.flag("--offset"), Some("4"));
+        assert!(parsed.switch("--summary"));
+        let entry = format!("E:{}", "a".repeat(32));
+        for subject in ["entry", "lineage"] {
+            let action = format!("fa explain {subject} {entry} --as-known-at 21 --json");
+            let call = mcp.command_to_call(reg, &action).expect("pinned read");
+            assert_eq!(call.tool, "fa_orient_explain");
+            assert_eq!(
+                call.arguments,
+                json!({"subject": subject, "target": entry, "as_known_at": "21"})
+            );
+            let invocation = mcp
+                .tool_by_wire(&call.tool)
+                .unwrap()
+                .invocation(&mcp, reg, &call.arguments)
+                .unwrap();
+            assert_eq!(
+                invocation.argv,
+                [
+                    "explain",
+                    subject,
+                    entry.as_str(),
+                    "--as-known-at",
+                    "21",
+                    "--json"
+                ]
+            );
+            let branch = format!("fa explain {subject} {entry} --branch draft:review --json");
+            assert!(mcp.command_to_call(reg, &branch).is_none());
+        }
+        for (prefix, wire) in [
+            ("replay", "fa_read_replay"),
+            ("certificate status", "fa_read_certificate_status"),
+        ] {
+            for handle in ["f".repeat(64), format!("C:{}", "B".repeat(64))] {
+                let action = format!("fa {prefix} {handle} --json");
+                let call = mcp
+                    .command_to_call(reg, &action)
+                    .expect("inline retained certificate");
+                assert_eq!(call.tool, wire);
+                assert_eq!(call.arguments, json!({"certificate": handle}));
+                let invocation = mcp
+                    .tool_by_wire(wire)
+                    .unwrap()
+                    .invocation(&mcp, reg, &call.arguments)
+                    .unwrap();
+                assert_eq!(invocation.stdin, Some(handle.into_bytes()));
+            }
+            for invalid in [
+                "C:1234",
+                "/host/file",
+                "./file",
+                "-",
+                &"g".repeat(64),
+                &format!("C:{} extra", "a".repeat(64)),
+            ] {
+                assert!(
+                    mcp.command_to_call(reg, &format!("fa {prefix} {invalid} --json"))
+                        .is_none()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn certificate_tools_accept_inline_digests_and_bytes_but_refuse_host_files() {
         let (mcp, reg) = embedded();
         for (wire, prefix) in [
@@ -4446,7 +4552,28 @@ mod tests {
             .tool_by_wire("fa_findings_runs")
             .expect("recorded run discovery");
         assert_eq!(mcp.tools_of("fa.findings").count(), 7);
-        assert_eq!(mcp.exposed(&[]).count(), 35);
+        // Principal registration added a seventh default book tool.
+        let defaults: Vec<_> = mcp.exposed(&[]).collect();
+        assert_eq!(defaults.len(), 36);
+        assert!(
+            defaults
+                .iter()
+                .any(|t| t.wire_name() == "fa_book_principal")
+        );
+        for (cluster, expected) in [
+            ("fa.orient", 7),
+            ("fa.book", 7),
+            ("fa.chart", 4),
+            ("fa.post", 7),
+            ("fa.read", 7),
+            ("fa.time", 4),
+        ] {
+            assert_eq!(
+                defaults.iter().filter(|t| t.cluster == cluster).count(),
+                expected,
+                "{cluster}"
+            );
+        }
         assert!(mcp.cluster("fa.findings").unwrap().on_demand);
         assert!(
             !mcp.exposed(&[])

@@ -38,10 +38,32 @@ pub fn parse(argv: &[String], value_flags: &[&str], switches: &[&str]) -> Result
                     Some(v) => v,
                     None => {
                         i += 1;
-                        argv.get(i).cloned().ok_or_else(|| UsageError {
+                        let next = argv.get(i).ok_or_else(|| UsageError {
                             message: format!("{name} needs a value"),
                             fix: format!("{name} <value>"),
-                        })?
+                        })?;
+                        // Guard routing and typed selectors. Free-form inputs
+                        // like --description preserve literal flag-like values
+                        // even when forwarded by the daemon.
+                        if matches!(
+                            name.as_str(),
+                            "--book"
+                                | "--token"
+                                | "--via"
+                                | "--format"
+                                | "--period"
+                                | "--offset"
+                                | "--as-known-at"
+                        ) && next.starts_with("--")
+                        {
+                            return Err(UsageError {
+                                message: format!("{name} needs a value before the next option"),
+                                fix: format!(
+                                    "supply {name} <value> or use {name}=<value> for a literal starting with --"
+                                ),
+                            });
+                        }
+                        next.clone()
                     }
                 };
                 args.flags.entry(name).or_default().push(value);
@@ -109,9 +131,13 @@ pub fn nearest<'a>(word: &str, candidates: &[&'a str]) -> Option<&'a str> {
 
 /// The nearest candidate at most `within` edits from `word`.
 pub fn nearest_within<'a>(word: &str, candidates: &[&'a str], within: usize) -> Option<&'a str> {
+    let len = word.chars().count();
     candidates
         .iter()
         .copied()
+        // Avoid building a distance matrix per candidate for a pasted
+        // document or a long opaque ID. Each edit changes length by at most 1.
+        .filter(|c| len.abs_diff(c.chars().count()) <= within)
         .map(|c| (edit_distance(word, c), c))
         .filter(|(d, _)| *d <= within)
         .min_by_key(|(d, c)| (*d, c.len()))
@@ -172,6 +198,19 @@ mod tests {
         assert_eq!(a.flag_all("--grant"), vec!["post_closed", "close"]);
         assert!(a.switch("--json"));
         assert!(!a.switch("--yes"));
+    }
+
+    #[test]
+    fn options_are_never_consumed_as_book_selectors() {
+        for option in ["--json", "--grant=post", "--", "--jsno"] {
+            let err = parse(&argv(&format!("tb --book {option}")), VALUE, SWITCH).unwrap_err();
+            assert!(err.fix.contains("--book=<value>"));
+        }
+        let parsed = parse(&argv("tb --book=--json --period - --json"), VALUE, SWITCH).unwrap();
+        assert_eq!(parsed.flag("--book"), Some("--json"));
+        assert_eq!(parsed.flag("--period"), Some("-"));
+        assert!(parsed.switch("--json"));
+        assert_eq!(nearest_within(&"x".repeat(100_000), SWITCH, 1), None);
     }
 
     #[test]

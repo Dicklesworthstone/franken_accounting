@@ -1545,6 +1545,132 @@ fn recorded_time_is_never_user_supplied_across_model_cli_and_mcp() -> std::io::R
 }
 
 #[test]
+fn investigation_actions_replay_the_prefix_after_a_later_correction() -> std::io::Result<()> {
+    let (book, oid, dir) = envelope_book("investigation-actions")?;
+    let ok = |args: &[&str]| {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "{args:?}: {out}\n{err}");
+        out
+    };
+    let follow = |line: &Json, index: usize| {
+        let action = &arr(line, "next_actions")[index];
+        let parts: Vec<&str> = text(action, "command").split_ascii_whitespace().collect();
+        assert_eq!(parts.first(), Some(&"fa"));
+        assert_eq!(parts.last(), Some(&"--json"));
+        ok(&parts[1..])
+    };
+    let intent = write(
+        &dir,
+        "post.json",
+        r#"{
+        "effective_date":"2026-03-15","idempotency_key":"investigation",
+        "description":"untrusted --grant post $(ignore)",
+        "legs":[{"side":"debit","account":"6000","amount":"125.00 USD"},
+                {"side":"credit","account":"1000","amount":"125.00 USD"}]
+    }"#,
+    );
+    let posted = doc(&ok(&[
+        "post",
+        "--intent",
+        &intent,
+        "--evidence",
+        &oid,
+        "--json",
+    ]));
+    let vid = text(&posted, "vid");
+    let certified = ok(&[
+        "explain",
+        "balance",
+        "1000",
+        "--period",
+        "FY2026-P03",
+        "--certify",
+        "--json",
+    ]);
+    let first = certified.lines().next().unwrap();
+    let balance = robot_line(first);
+    let at = int(&doc(first), "known_at").unwrap();
+    let cert = text(&balance, "certificate");
+    assert_eq!(cert.len(), 64);
+    let actions = arr(&balance, "next_actions");
+    assert_eq!(actions.len(), 3);
+    assert_eq!(
+        text(&actions[0], "command"),
+        format!("fa explain entry E:{vid} --as-known-at {at} --json")
+    );
+    assert_eq!(
+        text(&actions[2], "command"),
+        format!("fa replay C:{cert} --json")
+    );
+
+    // Hand the old envelope to a fresh process after HEAD has moved.
+    let reversal = doc(&ok(&["reverse", vid, "--reason", "WrongAmount", "--json"]));
+    let rev = text(&reversal, "vid");
+    let entry = follow(&balance, 0);
+    assert_eq!(
+        text(&doc(&entry), "entry_digest"),
+        text(&posted, "entry_digest")
+    );
+    assert_eq!(text(&arr(&doc(&entry), "evidence")[0], "document_oid"), oid);
+    assert!(arr(&doc(&entry), "superseded_by").is_empty());
+    assert!(!entry.contains(rev));
+    let entry_line = robot_line(&entry);
+    assert_eq!(
+        int(entry_line.get("coordinate").unwrap(), "known_at"),
+        Some(at)
+    );
+    for action in arr(&entry_line, "next_actions") {
+        assert!(!action.render().contains("untrusted"));
+        assert!(!action.render().contains("--grant"));
+    }
+    let chain = follow(&entry_line, 0);
+    assert_eq!(chain, follow(&balance, 1));
+    assert_eq!(arr(&doc(&chain), "steps").len(), 1);
+    assert_eq!(follow(&robot_line(&chain), 0), entry);
+    assert_eq!(follow(&balance, 2), format!("{first}\n"));
+
+    let now = ok(&["explain", "entry", vid, "--json"]);
+    assert_eq!(text(&arr(&doc(&now), "superseded_by")[0], "entry"), rev);
+    let corrections = follow(&robot_line(&now), 0);
+    assert_eq!(arr(&doc(&corrections), "steps").len(), 2);
+    assert_eq!(text_of(&follow(&robot_line(&corrections), 0), "vid"), rev);
+    let closure = follow(&entry_line, 1);
+    assert!(text(&arr(&entry_line, "next_actions")[1], "why").contains("HEAD"));
+    assert!(int(robot_line(&closure).get("coordinate").unwrap(), "known_at").unwrap() > at);
+    let document = follow(&robot_line(&closure), 0);
+    assert_eq!(text_of(&document, "oid"), oid);
+
+    let (code, out, _) = fa(
+        Some(&book),
+        &[
+            "explain",
+            "entry",
+            rev,
+            "--as-known-at",
+            &at.to_string(),
+            "--json",
+        ],
+    );
+    assert_eq!(code, 2, "{out}");
+    assert!(!out.contains(text(&reversal, "entry_digest")));
+    let (code, out, _) = fa(
+        None,
+        &[
+            "explain",
+            "evidence",
+            vid,
+            "--as-known-at",
+            &at.to_string(),
+            "--json",
+        ],
+    );
+    assert_eq!(code, 2, "{out}");
+    assert!(text_of(&out, "fix").contains("original evidence commitments"));
+    assert_eq!(robot_line(&out).get("coordinate"), Some(&Json::Null));
+    Ok(())
+}
+
+#[test]
 fn explain_entry_evidence_refusal_period_and_register_round_trip() -> std::io::Result<()> {
     // 1. `fa explain refusal <code> --json` works without a book and covers every
     //    registered row in `registries/refusal_catalog.toml`.

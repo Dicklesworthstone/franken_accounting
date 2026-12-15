@@ -284,7 +284,7 @@ fn scoped_tokens_read_inside_their_caveats_and_are_refused_outside_them() {
     let served = data(&read).get("served").unwrap();
     assert_eq!(text(served, "mode"), "literal", "{read:?}");
     assert!(text(served, "reason").contains("FA-REF-011"), "{read:?}");
-    f.ok(&[
+    let march_balance = f.ok(&[
         "--token",
         &march,
         "explain",
@@ -293,6 +293,11 @@ fn scoped_tokens_read_inside_their_caveats_and_are_refused_outside_them() {
         "--period",
         "FY2026-P03",
     ]);
+    assert_eq!(
+        march_balance.get("next_actions"),
+        Some(&Json::Arr(vec![])),
+        "a period-only reader cannot explain an arbitrary whole entry"
+    );
     for args in [
         vec!["explain", "period", "FY2026-P03"],
         vec!["explain", "register", "1000", "--period", "FY2026-P03"],
@@ -373,7 +378,7 @@ fn scoped_tokens_read_inside_their_caveats_and_are_refused_outside_them() {
         f.rows(&["tb", "--period", "FY2026-P04", "--as-known-at", &pin_text])
     );
     assert_ne!(at_pin, f.rows(&["tb", "--period", "FY2026-P04"]));
-    f.ok(&[
+    let pinned_balance = f.ok(&[
         "--token",
         &pinned,
         "explain",
@@ -384,6 +389,66 @@ fn scoped_tokens_read_inside_their_caveats_and_are_refused_outside_them() {
         "--as-known-at",
         &pin_text,
     ]);
+    let next = pinned_balance
+        .get("next_actions")
+        .unwrap()
+        .as_arr()
+        .unwrap();
+    assert_eq!(
+        text(&next[0], "command"),
+        format!("fa explain entry E:{march_vid} --as-known-at {pin} --json")
+    );
+    let pinned_entry = f.ok(&[
+        "--token",
+        &pinned,
+        "explain",
+        "entry",
+        &march_vid,
+        "--as-known-at",
+        &pin_text,
+    ]);
+    assert_eq!(
+        text(data(&pinned_entry), "entry_digest"),
+        text(data(&f.march), "entry_digest")
+    );
+    assert_eq!(
+        number(pinned_entry.get("coordinate").unwrap(), "known_at"),
+        pin
+    );
+    let next = pinned_entry.get("next_actions").unwrap().as_arr().unwrap();
+    assert_eq!(
+        next.len(),
+        1,
+        "a pinned reader must not be sent to a HEAD-only evidence view"
+    );
+    assert_eq!(
+        text(&next[0], "command"),
+        format!("fa explain lineage E:{march_vid} --as-known-at {pin} --json")
+    );
+    f.out_of_scope_unstamped(
+        &[
+            "--token",
+            &pinned,
+            "explain",
+            "entry",
+            &march_vid,
+            "--as-known-at",
+            &(pin + 1).to_string(),
+        ],
+        "`known_at`",
+    );
+    f.out_of_scope_unstamped(
+        &[
+            "--token",
+            &march,
+            "explain",
+            "entry",
+            &march_vid,
+            "--as-known-at",
+            &pin_text,
+        ],
+        "`periods`",
+    );
     f.ok(&[
         "--token",
         &pinned,
@@ -967,6 +1032,8 @@ fn scenario_branch_reads_admit_the_complete_replay_before_looking_up_the_name() 
         vec!["tb", "--fiscal-year", "2026", "--functional"],
         vec!["statement", "balance-sheet", "--for", "FY2026-P03"],
         vec!["explain", "balance", "1000", "--period", "FY2026-P03"],
+        vec!["explain", "entry", text(data(&f.march), "vid")],
+        vec!["explain", "lineage", text(data(&f.march), "vid")],
         vec!["open-items", "--account", "1000"],
         vec![
             "gl",
@@ -996,6 +1063,13 @@ fn scenario_branch_reads_admit_the_complete_replay_before_looking_up_the_name() 
         bound.extend(owner);
         let read = f.ok(&bound);
         assert_eq!(data(&read), data(&expected), "{command:?}");
+        if command[0] == "explain" {
+            assert_eq!(
+                read.get("next_actions"),
+                Some(&Json::Arr(vec![])),
+                "a branch result cannot suggest trunk lookups: {command:?}"
+            );
+        }
         assert_eq!(
             read.get("coordinate"),
             expected.get("coordinate"),

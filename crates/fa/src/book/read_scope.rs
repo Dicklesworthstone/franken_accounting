@@ -360,6 +360,24 @@ impl ReadScope<'_> {
         }))
     }
 
+    /// Incoming correction references visible at the requested entry frontier.
+    /// A replay's current authority still belongs to its source book.
+    pub fn superseded_by_at(
+        &self,
+        vid: VId,
+        at: CommitSeq,
+    ) -> Outcome<Vec<fa_model::Supersession>> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self.admit_whole_book(Some(at))? {
+            return Ok(Err(refusal));
+        }
+        with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
+            Ok(Ok(fa_journal::post::superseded_by_at(db, book, vid, at)?))
+        }))
+    }
+
     /// A functional trial balance over resident, authenticated target history.
     /// Current authority belongs to this scope's source, including when the
     /// target is a scenario fork made before the reader's token was issued.

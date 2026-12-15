@@ -98,21 +98,29 @@ pub(super) fn triage_text() -> String {
          fa explain balance 1000 --period FY2026-P03 --book <dir> --json\n  \
          fa verify registers --period FY2026-P03 --book <dir>\n\n\
          discover\n  \
+         fa robot-docs investigate --json  (intake, reconcile, trace, history, resume, verify, case)\n  \
+         fa robot-docs commands [name] --json  (find by command, event or flag)\n  \
          fa capabilities --json · fa robot-docs guide|exit-codes|examples|schema · fa --help · fa <command> --help\n\n\
          exit codes: 0 ok · 2 usage · 3 accounting-law refusal · 4 environment · 5 foundation · 6 conflict · 7 safety · 8 verification (never 1)\n"
     )
 }
 
 /// The command list (`verb` = None) or one verb's usage, from verbs.toml.
-fn help_text(reg: &Registry, verb: Option<&Verb>) -> String {
+fn help_text(reg: &Registry, verb: Option<&Verb>, exhaustive: bool) -> String {
     let mut text = String::new();
     match verb {
         None => {
             text.push_str(&triage_text());
-            text.push_str("\ncommands\n");
+            text.push_str(
+                "\ncommands (fa help VERB [SUBCOMMAND] for usage, fa help for all forms)\n",
+            );
             for v in &reg.verbs {
-                for line in &v.usage {
-                    text.push_str(&format!("  {line}\n"));
+                if exhaustive {
+                    for line in &v.usage {
+                        text.push_str(&format!("  {line}\n"));
+                    }
+                } else {
+                    text.push_str(&format!("  {} {}\n", v.name, v.subcommands.join("|")));
                 }
             }
             if !reg.aliases.is_empty() {
@@ -151,29 +159,78 @@ fn help_text(reg: &Registry, verb: Option<&Verb>) -> String {
     text
 }
 
-pub(super) fn emit_help(out: &Out, reg: &Registry, verb: Option<&Verb>) -> Result<(), Fail> {
-    let text = help_text(reg, verb);
+/// Only narrow the output if the registry provides a matching synopsis.
+fn scoped_help(verb: &Verb, sub: &str) -> Result<Option<String>, Fail> {
+    if verb.subcommands.is_empty() {
+        return Ok(None);
+    }
+    if !verb.subcommands.iter().any(|s| s == sub) {
+        let known: Vec<_> = verb.subcommands.iter().map(String::as_str).collect();
+        let name = &verb.name;
+        let fix = nearest(sub, &known).map_or_else(
+            || format!("fa help {name} --json"),
+            |n| format!("fa help {name} {n} --json"),
+        );
+        return Err(usage(format!("no subcommand `{sub}` for `fa {name}`"), fix));
+    }
+    let mut lines = Vec::new();
+    for line in &verb.usage {
+        let mut words = line.split_whitespace();
+        if words.next() == Some(verb.name.as_str())
+            && words.next().is_some_and(|s| s.split('|').any(|v| v == sub))
+        {
+            lines.push(format!("fa {line}"));
+        }
+    }
+    if lines.is_empty() {
+        return Ok(None);
+    }
+    lines.push(format!(
+        "Full constraints, flags and events: fa help {} --json",
+        verb.name
+    ));
+    Ok(Some(lines.join("\n")))
+}
+
+pub(super) fn emit_help(
+    out: &Out,
+    reg: &Registry,
+    verb: Option<&Verb>,
+    sub: Option<&str>,
+) -> Result<(), Fail> {
+    let scoped = match (verb, sub) {
+        (Some(v), Some(selector)) => scoped_help(v, selector)?,
+        _ => None,
+    };
+    let text = scoped.unwrap_or_else(|| help_text(reg, verb, false));
+    help_event(out, verb, &text);
+    Ok(())
+}
+
+fn help_event(out: &Out, verb: Option<&Verb>, text: &str) {
     out.event(
         "help",
         vec![
             ("verb", verb.map_or(Json::Null, |v| s(&v.name))),
-            ("text", s(&text)),
+            ("text", s(text)),
         ],
         text.trim_end(),
     );
-    Ok(())
 }
 
 pub(super) fn help_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let reg = registry()?;
     match args.positional.get(1) {
-        None => emit_help(out, reg, None),
+        None => {
+            help_event(out, None, &help_text(reg, None, true));
+            Ok(())
+        }
         Some(word) => {
             let words = reg.expand_alias(args.positional.get(1..).unwrap_or_default());
             let name = words.first().unwrap_or(word);
             match reg.verb(name) {
-                Some(v) => emit_help(out, reg, Some(v)),
+                Some(v) => emit_help(out, reg, Some(v), words.get(1).map(String::as_str)),
                 None => Err(usage(
                     format!("no command `{word}`"),
                     match nearest(
@@ -420,10 +477,200 @@ fn capability_model(
     ]))
 }
 
+/// Suggestions point only to discovery, never directly to an inferred write.
+pub(super) fn workflow_hint(word: &str) -> Option<&'static str> {
+    match word {
+        "investigate" | "forensics" => Some("fa robot-docs investigate --json"),
+        "ingest" | "intake" => Some("fa robot-docs investigate intake --json"),
+        "reconcile" => Some("fa robot-docs investigate reconcile --json"),
+        "drill" => Some("fa robot-docs investigate trace --json"),
+        "history" => Some("fa robot-docs investigate history --json"),
+        "resume" => Some("fa robot-docs investigate resume --json"),
+        "commands" | "docs" => Some("fa robot-docs commands --json"),
+        _ => None,
+    }
+}
+
+type Actions = Vec<(String, String)>;
+
+/// Resolve exact names against the same registry used by dispatch. Return
+/// executable help actions, with no request text spliced into a command.
+fn command_index(
+    reg: &Registry,
+    name: Option<&str>,
+    actions: &mut Actions,
+) -> Result<String, Fail> {
+    let Some(term) = name else {
+        let names: Vec<_> = reg.verbs.iter().map(|v| v.name.as_str()).collect();
+        actions.push((
+            "fa robot-docs investigate --json".into(),
+            "Choose a forensic workflow".into(),
+        ));
+        return Ok(format!(
+            "{} commands. Use fa robot-docs commands <verb, alias, event, subcommand or flag without --> --json.\n{}",
+            names.len(),
+            names.join(" ")
+        ));
+    };
+    let flag = format!("--{}", term.trim_start_matches("--"));
+    let canonical = reg.flag_alias(&flag).unwrap_or(&flag);
+    let alias = reg.alias(term);
+    let command = alias
+        .and_then(|a| a.expands.first())
+        .map_or(term, String::as_str);
+    let mut lines = Vec::new();
+    if let Some(a) = alias {
+        lines.push(format!("{} = fa {}", a.name, a.expands.join(" ")));
+    }
+    if reg.event(term).is_some() || reg.shape(term).is_some() {
+        actions.push((
+            format!("fa robot-docs schema {term} --json"),
+            "Inspect the registered fields".into(),
+        ));
+        lines.push(format!("Schema: {term}"));
+    }
+    if reg
+        .global
+        .flags
+        .iter()
+        .chain(&reg.global.switches)
+        .any(|f| f == canonical)
+    {
+        lines.push(format!("Global flag {canonical}. {}", reg.global.usage));
+    }
+    for v in &reg.verbs {
+        let why = if v.name == command {
+            format!(
+                "subcommands [{}], events [{}]",
+                v.subcommands.join(" "),
+                v.events.join(" ")
+            )
+        } else if v.events.iter().any(|e| e == term) {
+            format!("emits {term}")
+        } else if v.accepts(canonical) {
+            format!("accepts {canonical}")
+        } else if v.subcommands.iter().any(|s| s == term) {
+            format!("has subcommand {term}")
+        } else {
+            continue;
+        };
+        lines.push(format!("{}: {why}", v.name));
+        if actions.len() < 8 {
+            actions.push((format!("fa help {} --json", v.name), why));
+        }
+    }
+    if lines.is_empty() {
+        let names: Vec<_> = reg.verbs.iter().map(|v| v.name.as_str()).collect();
+        return Err(usage(
+            "no matching verb, alias, event, shape, subcommand or flag",
+            nearest(term, &names).map_or_else(
+                || "fa robot-docs commands --json".to_string(),
+                |v| format!("fa robot-docs commands {v} --json"),
+            ),
+        ));
+    }
+    Ok(lines.join("\n"))
+}
+
+// Keep the handoff short. Only navigation goes into next_actions. Examples
+// requiring book-specific parameters or writes stay in the explanatory text.
+const WORKFLOWS: &[(&str, &str, &str, &[&str])] = &[
+    (
+        "intake",
+        "Inventory source files and review ambiguities",
+        "From the source checkout run python3 -B scripts/forensic_intake.py DIR. Pin manifest_sha256 with --expect-manifest HEX --entry ID or --detail. Resolve dates, signs and identities. Use scripts/forensic_book.py --help to rehearse reviewed CSVs with an Agent token. Use bank import for statements, migrate import for historical ledger detail and document import for evidence. MCP cannot scan host directories.",
+        &["migrate", "bank", "document"],
+    ),
+    (
+        "reconcile",
+        "Check cash and outstanding items",
+        "Compare source rows with fa bank status and fa bank history. Inspect proposals with fa bank match under the required authority. Separate unmatched rows, duplicate candidates and split settlements. Compare fa gl aging --reconcile and fa open-items with the same account and cutoff. A candidate never authorizes confirmation.",
+        &["bank", "open-items", "gl"],
+    ),
+    (
+        "trace",
+        "Trace one amount to its source",
+        "fa explain balance ACCOUNT --period PERIOD --summary --json (fa_read_explain_balance, summary=true). Keep known_at and fold_digest. Follow next_offset with --as-known-at SEQ --offset N until null. Cells repeat on every page. Follow legs[].entry with fa explain entry E:VID and fa explain lineage E:VID at that same --as-known-at SEQ. Use fa explain evidence E:VID for current custody. In MCP use fa_orient_explain with subject and target.",
+        &["explain", "trace", "finding"],
+    ),
+    (
+        "history",
+        "Compare two retained cutoffs",
+        "fa diff --from OLD_SEQ --to NEW_SEQ --period PERIOD --json (fa_forensics_ledger_diff). Use recorded sequences, not effective dates. Recheck each side with fa explain balance ACCOUNT --period PERIOD --as-known-at SEQ --json. A current export alone cannot reconstruct what an earlier source system knew.",
+        &["diff", "explain"],
+    ),
+    (
+        "resume",
+        "Transfer an investigation without sharing credentials",
+        "Save the book identity, coordinate, selection, E:VID references, unresolved questions and certificate OID. With production authority, --certify retains a report. In the same book use fa certificate status C:OID --json and fa replay C:OID --json. Reuse the original selection and independent expectations. A later supersession can coexist with a valid historical replay.",
+        &["certificate", "replay"],
+    ),
+    (
+        "verify",
+        "Challenge an independent report",
+        "Use fa-verify report --help outside the book. Obtain the key, checkpoint and expected selection independently. Compare each disputed installment with --pin-installment ENTRY:ORDINAL:DAY:UNIT:ENTITY:UNPAID from separate records. Exit 8 means verification failed. Successful replay alone cannot establish source completeness.",
+        &["bundle", "verify"],
+    ),
+    (
+        "case",
+        "Inspect discrepancies in published trustee exhibits",
+        "From the source checkout run python3 -B scripts/forensic_case_run.py scan --pdf ORIGINAL. Narrow by --account or --row. Use run for native analysis and verify with an independently retained key and checkpoint. Distinguish a printed discrepancy from a finding of misconduct.",
+        &["procedure", "finding"],
+    ),
+];
+
+fn investigation(name: Option<&str>, actions: &mut Actions) -> Result<String, Fail> {
+    let names: Vec<_> = WORKFLOWS.iter().map(|w| w.0).collect();
+    let Some(term) = name else {
+        for &(stage, why, _, _) in WORKFLOWS {
+            actions.push((
+                format!("fa robot-docs investigate {stage} --json"),
+                why.into(),
+            ));
+        }
+        return Ok(format!(
+            "fa robot-docs investigate {} --json\nMCP: fa_orient_robot_docs with topic investigate and optional name. Commands use your existing book and authority.",
+            names.join("|")
+        ));
+    };
+    let Some(&(_, _, text, verbs)) = WORKFLOWS.iter().find(|w| w.0 == term) else {
+        return Err(usage(
+            "unknown investigation stage",
+            nearest(term, &names).map_or_else(
+                || "fa robot-docs investigate --json".to_string(),
+                |stage| format!("fa robot-docs investigate {stage} --json"),
+            ),
+        ));
+    };
+    for verb in verbs {
+        actions.push((
+            format!("fa help {verb} --json"),
+            format!("Inspect {verb} usage and constraints"),
+        ));
+    }
+    Ok(text.into())
+}
+
 pub(super) fn robot_docs_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let topic = args.positional.get(1);
+    let name = args.positional.get(2).map(String::as_str);
+    let mut actions = Actions::new();
+    if args.positional.len() > 3
+        || (name.is_some()
+            && !matches!(
+                topic.map(String::as_str),
+                Some("commands" | "investigate" | "schema")
+            ))
+    {
+        return Err(usage(
+            "only commands, investigate and schema take one optional name. Use guide, examples or exit-codes alone",
+            "fa help robot-docs --json",
+        ));
+    }
     let text = match topic.map(String::as_str) {
+        Some("commands") => command_index(registry()?, name, &mut actions)?,
+        Some("investigate") => investigation(name, &mut actions)?,
         Some("exit-codes") => {
             let exits = fa_registry::ExitCodes::embedded().map_err(BookError::Registry)?;
             exits
@@ -465,13 +712,14 @@ pub(super) fn robot_docs_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
         ),
         None => text,
     };
-    out.event(
+    out.event_with_actions(
         "robot_docs",
         vec![
             ("topic", s(topic.map_or("", String::as_str))),
             ("text", s(&text)),
         ],
         text.trim_end(),
+        &actions,
     );
     Ok(())
 }
@@ -498,6 +746,16 @@ fn robot_schema(out: &Out, reg: &Registry, name: Option<&String>) -> Result<(), 
                 (Vec::new(), shapes)
             }
             (None, None) => {
+                if let Some(v) = reg.verb(n) {
+                    return Err(usage(
+                        format!(
+                            "{} is a command. Its events are {}",
+                            v.name,
+                            v.events.join(", ")
+                        ),
+                        format!("fa robot-docs commands {} --json", v.name),
+                    ));
+                }
                 let mut known: Vec<&str> = reg.events.iter().map(|e| e.name.as_str()).collect();
                 known.extend(reg.shapes.iter().map(|s| s.name.as_str()));
                 return Err(usage(

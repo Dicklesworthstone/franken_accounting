@@ -612,11 +612,11 @@ name = "explain"
 summary = "Explain a leaf account's balance, a committed entry and its lineage, an entry's complete supersession lineage and net effect, an entry's evidence closure, a refusal code from the embedded catalog, a fiscal period's state and transitions, or a register cell's fold vs materialized state."
 writes = true
 subcommands = ["balance", "entry", "evidence", "refusal", "period", "register", "lineage"]
-flags = ["--period", "--unit", "--as-known-at", "--certificate-out", "--branch", "--as-issued-to", "--as-reported-in", "--render", "--out", "--fmd-bin"]
-switches = ["--certify", "--as-originally-reported", "--as-currently-stated"]
-events = ["balance_explained", "entry_explained", "evidence_explained", "refusal_explained", "period_explained", "register_explained", "lineage_explained", "report_certificate", "rendered"]
+flags = ["--period", "--unit", "--as-known-at", "--certificate-out", "--branch", "--as-issued-to", "--as-reported-in", "--render", "--out", "--fmd-bin", "--offset"]
+switches = ["--certify", "--as-originally-reported", "--as-currently-stated", "--summary"]
+events = ["balance_explained", "balance_page", "entry_explained", "evidence_explained", "refusal_explained", "period_explained", "register_explained", "lineage_explained", "report_certificate", "rendered"]
 exits = [0, 2, 3, 4, 5, 7, 8]
-usage = ["explain balance <account code> --period <code> [--as-known-at HEAD|<seq>|<RFC3339>] [--certify | --certificate-out <new-file>]", "explain balance <account code> --period <code> --as-originally-reported [--certify | --certificate-out <new-file>]   (plan §7.4: the balance as its period was first reported, as fa tb --as-originally-reported: at the certificate of the period's first StatementIssuance, else its first Lock; FA-REF-161 when the period was never reported; cannot be combined with --as-known-at)", "explain balance <account code> --period <code> --as-currently-stated [--certify | --certificate-out <new-file>]   (plan §7.4 AS CURRENTLY STATED: the balance at the head, with every correction recorded since the period was reported; it excludes the other restatement views and --as-known-at)", "explain balance <account code> --period <code> (--as-issued-to <audience> | --as-reported-in C:<oid>) [--certify | --certificate-out <new-file>]   (the balance as its period was issued to that audience or reported in that retained statement certificate, as on fa tb)","explain entry <vid|E:vid>", "explain lineage <vid|E:vid> [--as-known-at HEAD|<seq>]", "explain evidence <entry-vid|E:vid>", "explain refusal <FA-REF-nnn | refusal_id>", "explain period <period-code>", "explain register <account-code> --period <code> [--unit <CODE>] [--as-known-at HEAD|<seq>]", "Without certification this is a pure read; `explain refusal` requires no book. --certify, --certificate-out and the restatement views (--as-originally-reported, --as-issued-to, --as-reported-in, --as-currently-stated) apply only to `explain balance`; the other subcommands refuse them (exit 2). --certify (on `explain balance`) retains the exact explanation and native read closure in the book; --certificate-out also creates a new external copy. The certificate binds historical account metadata, contributing entries, evidence references, lineage, cell history, and the whole-period fold."]
+usage = ["explain balance <account code> --period <code> --summary --json [--as-known-at <seq> --offset <next_offset>]   (whole cells and four legs per page, trunk only. Omit --summary and --offset for certification or a branch.)", "explain balance <account code> --period <code> [--as-known-at HEAD|<seq>|<RFC3339>] [--certify | --certificate-out <new-file>]", "explain balance <account code> --period <code> --as-originally-reported [--certify | --certificate-out <new-file>]   (plan §7.4: the balance as its period was first reported, as fa tb --as-originally-reported: at the certificate of the period's first StatementIssuance, else its first Lock; FA-REF-161 when the period was never reported; cannot be combined with --as-known-at)", "explain balance <account code> --period <code> --as-currently-stated [--certify | --certificate-out <new-file>]   (plan §7.4 AS CURRENTLY STATED: the balance at the head, with every correction recorded since the period was reported; it excludes the other restatement views and --as-known-at)", "explain balance <account code> --period <code> (--as-issued-to <audience> | --as-reported-in C:<oid>) [--certify | --certificate-out <new-file>]   (the balance as its period was issued to that audience or reported in that retained statement certificate, as on fa tb)","explain entry <vid|E:vid> [--as-known-at HEAD|<seq>|<RFC3339>]", "explain lineage <vid|E:vid> [--as-known-at HEAD|<seq>]", "explain evidence <entry-vid|E:vid>   (current evidence closure only. For a historical view, use explain entry or lineage with --as-known-at.)", "explain refusal <FA-REF-nnn | refusal_id>", "explain period <period-code>", "explain register <account-code> --period <code> [--unit <CODE>] [--as-known-at HEAD|<seq>]", "Without certification this is a pure read; `explain refusal` requires no book. --certify, --certificate-out and the restatement views (--as-originally-reported, --as-issued-to, --as-reported-in, --as-currently-stated) apply only to `explain balance`; the other subcommands refuse them (exit 2). --certify (on `explain balance`) retains the exact explanation and native read closure in the book; --certificate-out also creates a new external copy. The certificate binds historical account metadata, contributing entries, evidence references, lineage, cell history, and the whole-period fold."]
 example = "fa explain balance 1000 --period FY2026-P03 --book ./books/myco --json"
 
 [[verb]]
@@ -1056,14 +1056,14 @@ example = "fa capabilities --json"
 
 [[verb]]
 name = "robot-docs"
-summary = "In-tool documentation for agents: the guide, the exit codes, worked examples, and the robot-mode schema."
+summary = "Find commands by verb, alias, event or flag. Follow an investigation from source intake to independent replay. Inspect the guide, exit codes, examples or robot schema."
 writes = false
-subcommands = ["guide", "exit-codes", "examples", "schema"]
+subcommands = ["guide", "exit-codes", "examples", "schema", "commands", "investigate"]
 flags = []
 switches = []
 events = ["robot_docs", "robot_schema"]
 exits = [0, 2, 5]
-usage = ["robot-docs guide|exit-codes|examples", "robot-docs schema [<event or shape>]"]
+usage = ["robot-docs guide|exit-codes|examples", "robot-docs schema [<event or shape>]", "robot-docs commands [<verb, alias, event, shape, subcommand or flag without leading dashes>]", "robot-docs investigate [intake|reconcile|trace|history|resume|verify|case]"]
 example = "fa robot-docs schema balance_explained --json"
 
 [[verb]]
@@ -1075,7 +1075,7 @@ flags = []
 switches = []
 events = ["help"]
 exits = [0, 2]
-usage = ["help [<verb>]"]
+usage = ["help [<verb> [<subcommand>]]", "Use fa --help for the command index and fa help for exhaustive usage."]
 example = "fa help explain"
 
 [[verb]]
@@ -2822,6 +2822,12 @@ doc = "A leaf account's register cells in one period at the `known_at` snapshot:
 fields = ["account:string", "account_vid:hex", "name:string", "type:string", "period:string", "known_at:seq", "watermark:seq?", "fold_digest:hex", "certificate:hex?", "cells:[explained_cell]", "contributions:[contribution]", "history:[cell_change]", "last_changed_at:seq?"]
 
 [[event]]
+name = "balance_page"
+book = true
+doc = "Full unit cells and up to four ordered contribution legs at a fixed trunk prefix. Resume with next_offset and known_at until next_offset is null. Never sum cells across pages. Omit --summary for complete history and certification."
+fields = ["account:string","period:string","known_at:seq","fold_digest:hex","cells:[explained_cell]","total_legs:int","offset:int","next_offset:int?","legs:[balance_leg_ref]"]
+
+[[event]]
 name = "entry_explained"
 book = true
 doc = "An explained committed entry (`fa explain entry <vid>`): its payload, posting period, resolved legs with account codes and names, supersession lineage (both what it supersedes and any later entries that supersede it), cited evidence, cited REA event (`DERIVED_FROM`), and approval count."
@@ -4169,6 +4175,11 @@ doc = "The account's cell in one unit: the posted column and the pending column.
 fields = ["unit:string", "debits:amount", "credits:amount", "net:amount", "entry_count:int", "debits_pending:amount", "credits_pending:amount", "pending_count:int"]
 
 [[shape]]
+name = "balance_leg_ref"
+doc = "One ordered contribution, including released reservations. Expand entry at the same known_at and compare entry_digest. Ordinal identifies the leg within the entry."
+fields = ["entry:hex","ordinal:int","recorded_at:seq","effective_date:date","side:string","amount:amount","column:string","entry_digest:hex"]
+
+[[shape]]
 name = "contribution"
 doc = "One leg that bears on the cells: `column` is posted, pending (an outstanding reservation), or released (a reservation a Resolution released at `released_at`; in neither column)."
 fields = ["entry:hex", "entry_digest:hex", "class:string", "effective_date:date", "recorded_at:seq", "ordinal:int", "side:string", "amount:amount", "column:string", "released_at:seq?", "resolves:hex?", "supersedes:[lineage]", "evidence:[evidence_head]"]
@@ -4778,12 +4789,12 @@ mistakes = ["Reading the exit-code dictionary from memory instead of from `exit_
 cluster = "fa.orient"
 name = "robot_docs"
 verb = "robot-docs"
-subcommands = ["guide", "exit-codes", "examples", "schema"]
+subcommands = ["guide", "exit-codes", "examples", "schema", "commands", "investigate"]
 selector = "topic"
 positionals = ["name?"]
 required = []
 dont = ["Don't infer an event's fields: `topic: \"schema\"` with `name` prints exactly the fields of one event or shape."]
-mistakes = ["Passing `name` with a topic other than `schema` (it is the event or shape to print)."]
+mistakes = ["Passing name with guide, exit-codes or examples. For commands use a verb, alias, event, subcommand or flag without dashes. For investigate omit name for the index or use intake, reconcile, trace, history, resume, verify or case."]
 
 [[mcp.tool]]
 cluster = "fa.orient"
@@ -5828,9 +5839,9 @@ name = "explain_balance"
 verb = "explain"
 subcommands = ["balance"]
 positionals = ["account"]
-flags = ["--period", "--as-known-at", "--branch", "--as-issued-to", "--as-reported-in"]
+flags = ["--period", "--as-known-at", "--branch", "--as-issued-to", "--as-reported-in", "--offset"]
 required = ["--period", "account"]
-dont = ["Don't trust a register cell you have not explained: the contributions re-add to the cells exactly, or the command fails."]
+dont = ["Don't trust a register cell you have not explained: the contributions re-add to the cells exactly, or the command fails.", "Use summary=true for full cells and four contribution legs per page. Pass the returned known_at as as_known_at and next_offset as offset. Do not sum whole cells across pages. Omit summary for complete history or certification."]
 mistakes = ["Explaining a summary account (registers hold leaf cells; explain one of its leaves).", "Passing more than one `period` (exactly one)."]
 
 [[mcp.tool]]

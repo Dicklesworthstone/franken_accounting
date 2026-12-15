@@ -1642,7 +1642,14 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 render_trial_balance(&ctx.out, &book, report, selection, Some(&digest), None)?
             }
             (ReportOutput::ExplainBalance(report), ReportSelection::ExplainBalance { .. }) => {
-                render_balance_explanation(&ctx.out, &book, report, Some(&digest))?
+                render_balance_explanation(
+                    &ctx.out,
+                    &book,
+                    report,
+                    Some(&digest),
+                    &capability,
+                    None,
+                )?
             }
             (ReportOutput::OpenItems(report), ReportSelection::OpenItems { .. }) => {
                 render_open_items(&ctx.out, &book, report, Some(&digest))?

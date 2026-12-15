@@ -94,7 +94,7 @@ pub use authorize::{BatchMember, read_entry, read_entry_at};
 pub(crate) use lineage::{
     exact_side_swap, prepare_replacement_pair, prepare_replacement_pair_admitted,
 };
-pub use lineage::{explain_entry_lineage, post_replacement_pair, superseded_by};
+pub use lineage::{explain_entry_lineage, post_replacement_pair, superseded_by, superseded_by_at};
 
 use accounts::shown;
 use authorize::{

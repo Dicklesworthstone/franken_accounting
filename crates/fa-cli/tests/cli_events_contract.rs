@@ -7,6 +7,100 @@ mod cli_support;
 use cli_support::*;
 
 #[test]
+fn agent_discovery_is_scoped_and_recoverable() {
+    let (code, summary, _) = fa(None, &["--help", "--json"]);
+    assert_eq!(code, 0);
+    assert!(summary.len() < 16_000 && summary.contains("robot-docs investigate"));
+    let (code, all, _) = fa(None, &["help", "--json"]);
+    assert_eq!(code, 0);
+    let all = doc(&all);
+    for verb in &registry().unwrap().verbs {
+        assert!(summary.contains(&verb.name));
+        for line in &verb.usage {
+            assert!(text(&all, "text").contains(line), "{}", verb.name);
+        }
+    }
+    let (code, focused, _) = fa(None, &["help", "explain", "entry", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        focused,
+        fa(None, &["explain", "entry", "--help", "--json"]).1
+    );
+    assert!(focused.contains("explain entry") && focused.contains("--as-known-at"));
+    assert!(!focused.contains("explain balance") && focused.len() < 1800);
+    for (args, clue) in [
+        (
+            &["help", "explain", "entyr", "--json"][..],
+            "fa help explain entry",
+        ),
+        (&["investigate", "--json"], "robot-docs investigate"),
+        (
+            &["robot-docs", "investigate", "verfy", "--json"],
+            "investigate verify",
+        ),
+        (
+            &["robot-docs", "guide", "extra", "--json"],
+            "fa help robot-docs",
+        ),
+        (
+            &["robot-docs", "schema", "explain", "--json"],
+            "commands explain",
+        ),
+        (&["help", "--book", "--json"], "--book=<value>"),
+        (&["help", "--format", "--json"], "--format=<value>"),
+    ] {
+        let (code, out, _) = fa(None, args);
+        assert_eq!(code, 2, "{args:?} {out}");
+        assert_eq!(out.lines().count(), 1);
+        assert!(text(&doc(&out), "fix").contains(clue), "{out}");
+    }
+}
+
+#[test]
+fn agent_forensic_routes_are_discoverable() {
+    for (term, needle) in [
+        ("trial-balance", "fa help tb"),
+        ("balance_explained", "fa help explain"),
+        ("certificate-out", "fa help"),
+        ("explain", "entry_explained"),
+        ("as-known-at", "explain: accepts --as-known-at"),
+        ("from", "diff: accepts --from"),
+    ] {
+        let args = ["robot-docs", "commands", term, "--json"];
+        let (code, out, err) = fa(None, &args);
+        assert_eq!(code, 0, "{out} {err}");
+        assert!(out.contains(needle), "{out}");
+        if term == "as-known-at" {
+            assert!(!out.contains("diff: accepts --as-known-at"), "{out}");
+        }
+        assert!(arr(&robot_line(&out), "next_actions").len() <= 8);
+    }
+    let (code, out, err) = fa(None, &["robot-docs", "investigate", "--json"]);
+    assert_eq!(code, 0, "{out} {err}");
+    let index = robot_line(&out);
+    let steps = arr(&index, "next_actions");
+    assert_eq!(steps.len(), 7);
+    for action in steps {
+        let command = text(action, "command");
+        let args: Vec<_> = command.split_whitespace().skip(1).collect();
+        assert!(command.starts_with("fa robot-docs investigate "));
+        let (code, out, err) = fa(None, &args);
+        assert_eq!(code, 0, "{command} {err}");
+        assert!(out.len() < 2500 && !text(&doc(&out), "text").is_empty());
+        let line = robot_line(&out);
+        assert!(!arr(&line, "next_actions").is_empty());
+        for link in arr(&line, "next_actions") {
+            let argv: Vec<_> = text(link, "command").split_whitespace().collect();
+            assert!(
+                matches!(argv.as_slice(), ["fa", "help", verb, "--json"]
+                if registry().unwrap().verb(verb).is_some()),
+                "{argv:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn verbs_toml_is_the_single_verb_registry_and_the_binary_agrees() -> std::io::Result<()> {
     let reg = registry().expect("verbs.toml");
     let nowhere = tmp("parity")?.join("not-a-book");
@@ -386,6 +480,75 @@ fn explain_balance_lists_every_leg_re_adds_to_the_cell_and_replays_its_history()
     ]);
     let ex = doc(&head);
     assert_eq!(text(&ex, "account"), "1000");
+    let compact = ok(&[
+        "explain",
+        "balance",
+        "1000",
+        "--period",
+        "FY2026-P03",
+        "--summary",
+        "--json",
+    ]);
+    assert!(compact.len() < head.len());
+    let first = doc(&compact);
+    assert_eq!(int(&first, "offset"), Some(0));
+    assert_eq!(int(&first, "next_offset"), Some(4));
+    let (rc, continuation, err) = follow_next_action(&book, &compact, "FY2026-P03");
+    assert_eq!(rc, 0, "{continuation} {err}");
+    let last = doc(&continuation);
+    assert_eq!(int(&last, "offset"), Some(4));
+    assert_eq!(last.get("next_offset"), Some(&Json::Null));
+    for page in [&first, &last] {
+        for key in ["fold_digest", "cells", "known_at", "period", "account"] {
+            assert_eq!(page.get(key), ex.get(key));
+        }
+        assert_eq!(
+            int(page, "total_legs"),
+            Some(arr(&ex, "contributions").len() as i128)
+        );
+        assert!(page.get("history").is_none());
+    }
+    let all: Vec<_> = arr(&first, "legs")
+        .iter()
+        .chain(arr(&last, "legs"))
+        .collect();
+    assert_eq!(all.len(), arr(&ex, "contributions").len());
+    for (leg, original) in all.into_iter().zip(arr(&ex, "contributions")) {
+        for key in [
+            "entry",
+            "ordinal",
+            "recorded_at",
+            "effective_date",
+            "side",
+            "amount",
+            "column",
+            "entry_digest",
+        ] {
+            assert_eq!(leg.get(key), original.get(key));
+        }
+    }
+    let seq = int(&ex, "known_at").unwrap().to_string();
+    for extra in [
+        &["--summary", "--offset", "4"][..],
+        &["--summary", "--offset", "4", "--as-known-at", "HEAD"],
+        &["--summary", "--offset", "5", "--as-known-at", &seq],
+        &["--summary", "--offset", "8", "--as-known-at", &seq],
+        &["--offset", "4", "--as-known-at", &seq],
+        &["--summary", "--certify"],
+    ] {
+        let mut argv = vec![
+            "explain",
+            "balance",
+            "1000",
+            "--period",
+            "FY2026-P03",
+            "--json",
+        ];
+        argv.extend_from_slice(extra);
+        let (code, out, _) = fa(Some(&book), &argv);
+        assert_eq!(code, 2, "{argv:?} {out}");
+        assert_eq!(text(&robot_line(&out), "event"), "error");
+    }
     assert_eq!(text(&ex, "name"), "Cash");
     assert_eq!(text(&ex, "type"), "Asset");
     assert_eq!(ex.get("certificate"), Some(&Json::Null));
@@ -1726,6 +1889,21 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     assert_eq!(run(true, &["finding", "replay", &workpaper]).0, 0);
     assert_eq!(run(true, &["entry", "show", &vid]).0, 0);
     assert_eq!(run(true, &["entry", "show", "00"]).0, 0);
+    assert_eq!(
+        run(
+            true,
+            &[
+                "explain",
+                "balance",
+                "1000",
+                "--period",
+                "FY2026-P03",
+                "--summary"
+            ]
+        )
+        .0,
+        0
+    );
     assert_eq!(
         run(
             true,

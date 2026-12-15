@@ -1040,7 +1040,6 @@ fn output_format_from_raw_argv(argv: &[String]) -> OutputFormat {
                 Some("toon") => format = OutputFormat::Toon,
                 _ => {}
             }
-            i += 1;
         }
         i += 1;
     }
@@ -1123,12 +1122,13 @@ fn correct_read_flags(argv: &[String], reg: &Registry) -> (Vec<String>, Vec<Stri
             Some((n, v)) => (format!("--{n}"), Some(v)),
             None => (a.clone(), None),
         };
-        match (known.contains(&name.as_str()), nearest(&name, &known)) {
-            (false, Some(fix)) => {
-                warnings.push(format!("`{name}` is not a flag; ran as `{fix}`"));
-                corrected.push(inline.map_or_else(|| fix.to_string(), |v| format!("{fix}={v}")));
-            }
-            _ => corrected.push(a.clone()),
+        if !known.contains(&name.as_str())
+            && let Some(fix) = nearest(&name, &known)
+        {
+            warnings.push(format!("`{name}` is not a flag; ran as `{fix}`"));
+            corrected.push(inline.map_or_else(|| fix.to_string(), |v| format!("{fix}={v}")));
+        } else {
+            corrected.push(a.clone());
         }
     }
     corrected.extend(rest.cloned());
@@ -1854,7 +1854,7 @@ fn dispatch_with(
     let Some(word) = args.positional.first() else {
         check_flags(reg, None, args)?;
         if args.switch("--help") {
-            return emit_help(out, reg, None);
+            return emit_help(out, reg, None, None);
         }
         let here = here(args, ctx.files.cwd.as_deref(), reg);
         let text = format!("{}{}", here.text(), triage_text());
@@ -1876,6 +1876,9 @@ fn dispatch_with(
         return Ok(());
     };
     let Some(verb) = reg.verb(word) else {
+        if let Some(fix) = help_docs::workflow_hint(word) {
+            return Err(usage(format!("unknown command `{word}`"), fix));
+        }
         let mut known: Vec<&str> = reg.verbs.iter().map(|v| v.name.as_str()).collect();
         known.extend(reg.aliases.iter().map(|a| a.name.as_str()));
         return Err(usage(
@@ -1909,7 +1912,12 @@ fn dispatch_with(
         ));
     }
     if args.switch("--help") {
-        return emit_help(out, reg, Some(verb));
+        return emit_help(
+            out,
+            reg,
+            Some(verb),
+            args.positional.get(1).map(String::as_str),
+        );
     }
     if verb.name == "query" {
         // Parse and validate a standalone procedure selector before bound
