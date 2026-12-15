@@ -2960,9 +2960,37 @@ one `files[].tables[].selector_argv.entries[]` array to `read_argv` to preserve
 the declared date, currency and sign conventions. Each entry returns selectors
 for its original sources, including matched statements and invoices.
 For an eligible CSV, run its `group_argv` as an argument array without a shell.
-Follow `next_argv` to page by whole entries. To rehearse, use the returned
-`rehearsal.argv_prefix` with an independently selected book, Agent token file
-and retained document IDs. This preserves both inventory digests.
+Follow `next_argv` to page by whole entries. A group's `rehearsal.argv_prefix`
+pins the source SHA-256, range, inventory and unit registry. Supply an
+independently selected book, Agent token file and the retained document ID.
+After reviewing the dry run, `append.argv_prefix` preserves the document
+selection and proposal digest. It requires the book, token file and an
+existing draft. Supply `--fa` separately if the binary is outside `PATH`.
+
+For cash review, supply `--cash-account CODE` and declare the sign of signed
+statement amounts with `--bank-positive credit` (inflow) or `debit` (outflow).
+`reconciliation` counts movements on each side, lists excluded inputs and
+reports the bank minus ledger difference per currency in minor units.
+Run `reconcile_argv` to inspect exceptions first, or append `--reconcile all`
+to `read_argv` for every movement. Follow `next_argv` to the last page.
+Repeated amounts on one day need a complete one-to-one reference mapping.
+Proposals never alter entries or establish statement completeness.
+For twelve-column bank CSVs, the explicit side determines the sign. Intake
+checks opening and closing balances and the sequence across statements.
+Multiple instrument IDs under a single cash account block those proposals.
+
+You can also inspect an existing `fa` CSV GL export directly. Entry and group
+reads carry the declared book coordinate and each leg's recorded sequence
+and ordinal. These reads check the export structure. They leave certificate
+verification to the verifier and never offer the postings for re-import.
+
+For an offline ledger example, scan `crates/fa-oracles/data/oklahoma/source.csv`.
+The 312 published monthly activity records yield 104 balanced groups and six
+zero records. Use `group_argv` to trace each leg to its original record and hash.
+To create a separate analysis package, supply a new `--output` directory to
+`prepare.argv_prefix` and run the returned `intake_argv`. Both the original
+and the verified derived CSV stay outside bank matching because their dates
+are reconstructed month ends.
 
 For a reproducible offline case, set
 `SOURCES=crates/fa-oracles/data/blmis_square_one/rows.csv` and run the returned

@@ -20,6 +20,18 @@ HEADER = "Journal ID,Posting Date,Account Code,Debit,Credit,Currency,Party,Memo\
 LEDGER = (HEADER + 'J1,2025-03-01,1000,19.46,,USD,P1,"A, B\nC"\n'
           + "J1,2025-03-01,4000,,19.46,USD,P1,sale\n")
 BANK = "Booking Date\tPayee\tAmount\tCurrency\tRunning Balance\n2025-03-01\tP1\t19.46\tUSD\t200.12\n"
+STATEMENT = ("sequence_number,instrument_id,currency,statement_date,opening_balance,closing_balance,"
+             "booking_date,value_date,side,amount,counterparty,reference\n"
+             "7,CHECKING,USD,2025-03-31,200.00,214.46,2025-03-01,2025-03-01,CRDT,19.46,P1,AB7\n"
+             '7,CHECKING,USD,2025-03-31,200.00,214.46,2025-03-02,2025-03-03,DBIT,5.00,"Bank, Inc.",Fee\n')
+NATIVE = ("# fa_csv_text_encoding_v1|percent-utf8\n"
+          "# fa_csv_gl_v1|book=Demo%20Book|base=USD@2|effective_through=2025-03-31|known_at=30|entries=1|"
+          f"content_digest={'a' * 64}|certificate_digest={'b' * 64}\n"
+          "# fa_account|1000|Cash|Asset|D\n# fa_account|4000|Sales|Revenue|C\n"
+          "entry_id,line_no,effective_date,recorded_seq,entry_class,account_code,side,amount,currency,"
+          "unit_scale,description,migrated_from,memo\n"
+          'E1,1,2025-03-01,25,12,1000,D,19.46,USD,2,"Sale,\nP1",,AB7\n'
+          'E1,2,2025-03-01,25,12,4000,C,19.46,USD,2,"Sale,\nP1",,\n')
 
 
 def sheet(xml, shared=None, calendar=None):
@@ -283,6 +295,164 @@ class IntakeTests(unittest.TestCase):
         refusal = self.run_cli("--expect-manifest", scan["manifest_sha256"], exit_code=8)
         self.assertEqual(refusal["code"], "manifest_mismatch")
         self.assertNotIn("files", refusal)
+
+    def test_native_csv_is_cited_at_its_coordinate_and_never_offered_for_reimport(self):
+        self.add("renamed export", NATIVE)
+        self.add("bank.csv", STATEMENT)
+        page = self.run_cli("--cash-account", "1000")
+        self.assertEqual(page["counts"]["issues"], {"unmatched_bank_line": 1})
+        self.assertEqual(page["counts"]["import_candidates"], 0)
+        self.assertNotIn("rehearsal", page)
+        bank, ledger = page["files"]
+        statement = bank["tables"][0]["statement"]
+        self.assertEqual((statement["instrument_id"], statement["opening_minor"], statement["closing_minor"]),
+                         ("CHECKING", "20000", "21446"))
+        self.assertEqual(page["reconciliation"]["by_unit"]["USD"]["bank_minus_ledger_minor"], "-500")
+        self.assertEqual(page["match_candidates"][0]["ledger"]["row"], 6)
+        self.assertEqual(ledger["kind"], "csv_gl")
+        group = json.loads(subprocess.check_output(ledger["group_argv"], cwd=self.root, timeout=15))
+        self.assertNotIn("rehearsal", group)
+        self.assertEqual(group["entry_ids"], ["E1"])
+        self.assertEqual([(r["row"], r["line_no"], r["recorded_seq"], r["signed_minor"]) for r in group["rows"]],
+                         [(6, 1, "25", "1946"), (8, 2, "25", "-1946")])
+        coordinate = group["native_export"]["declared_coordinate"]
+        self.assertEqual((coordinate["book"], coordinate["known_at"]), ("Demo Book", "30"))
+        self.assertEqual(coordinate["certificate_digest"], "b" * 64)
+        entry = self.run_cli("--entry=E1", "--cash-account=1000")
+        self.assertEqual(entry["groups"][0]["native_export"], group["native_export"])
+        missing, = self.run_cli("--reconcile=unresolved", "--cash-account=1000")["movements"]
+        self.assertEqual((missing["party"], missing["signed_minor"], missing["value_date"]),
+                         ("Bank, Inc.", "-500", "2025-03-03"))
+
+    def test_native_coordinates_scales_sides_and_bank_controls_fail_closed(self):
+        for index, (old, new) in enumerate([
+                ("known_at=30", "known_at=24"), ("entries=1", "entries=0"), ("E1,2", "E1,1"),
+                ("4000,C,", "4000,?,"), ("4000,C,19.46", "4000,C,19.45"),
+                ("USD,2", "USD,3"), ("2025-03-31", "2025-02-28")]):
+            path = self.add(f"bad{index}.csv", NATIVE.replace(old, new))
+            scan = intake.scan(path, detail=True, cash_account="1000")
+            self.assertTrue(scan["counts"]["issues"], old)
+            self.assertEqual(scan["counts"]["import_candidates"], 0)
+            self.assertEqual(scan["reconciliation"]["movements"], 0)
+        for index, bad in enumerate([
+                STATEMENT.replace("214.46", "214.47"), STATEMENT.replace("CRDT", "D"),
+                STATEMENT.replace("19.46", "-19.46"), STATEMENT.replace("CHECKING", "OTHER", 1),
+                STATEMENT.replace("2025-03-03", "2025-02-31"), STATEMENT.replace("7,CHECKING", "x,CHECKING"),
+                STATEMENT.replace("DBIT", "CRDT")]):
+            path = self.add(f"statement{index}.csv", bad)
+            scan = intake.scan(path, cash_account="1000", bank_positive="credit")
+            self.assertTrue(scan["counts"]["issues"], index)
+            self.assertEqual(scan["reconciliation"]["movements"], 0)
+
+    def test_bank_sequence_checks_all_files_before_proposing_matches(self):
+        self.add("gl.csv", LEDGER)
+        self.add("z.csv", STATEMENT)
+        # The later statement sorts first by filename.
+        later = (STATEMENT.replace("7,CHECKING", "8,CHECKING").replace("2025-03", "2025-04")
+                 .replace("04-31", "04-30").replace("214.46", "228.92").replace("200.00", "214.46"))
+        self.add("a.csv", later)
+        scan = self.run_cli("--cash-account", "1000")
+        self.assertEqual(scan["counts"]["issues"], {"unmatched_bank_line": 3})
+        self.assertEqual(scan["counts"]["match_candidates"], 1)
+        self.add("alternate.csv", later.replace("214.46", "214.45").replace("228.92", "228.91"))
+        conflict = self.run_cli("--cash-account", "1000")
+        self.assertEqual(conflict["counts"]["issues"], {"statement_discontinuity": 3})
+        self.assertEqual(conflict["counts"]["match_candidates"], 0)
+        self.add("second.csv", later.replace("CHECKING", "SAVINGS"))
+        mixed = self.run_cli("--cash-account", "1000")
+        self.assertEqual(mixed["counts"]["issues"]["competing_instruments"], 4)
+        self.assertEqual(mixed["counts"]["match_candidates"], 0)
+
+    def test_cash_review_accounts_for_both_sides_even_when_net_gap_is_zero(self):
+        ledger = "Journal ID,Date,Account,Amount,Currency,Reference,Party\n"
+        for entry, day, amount, unit, ref in (
+                ("A", "01", "4", "USD", "R1"), ("B", "01", "4", "USD", "R2"),
+                ("C", "02", "3", "USD", "R3"), ("D", "03", "9", "USD", "R4"),
+                ("E", "03", "9", "USD", ""), ("F", "04", "1.01", "USD", "R5"),
+                ("G", "05", "7", "JPY", "R6")):
+            ledger += (f"{entry},2026-01-{day},1000,{amount},{unit},{ref},P\n"
+                       f"{entry},2026-01-{day},4000,-{amount},{unit},{ref},P\n")
+        self.add("ledger.csv", ledger)
+        self.add("bank.csv", "Date,Amount,Currency,Reference,Party\n"
+                 "2026-01-01,4,USD,R2,P\n2026-01-01,4,USD,R1,P\n"
+                 "2026-01-02,3,USD,R3,OTHER\n"
+                 "2026-01-03,9,USD,R4,P\n2026-01-03,9,USD,R8,P\n"
+                 "2026-01-06,1.01,USD,R5,P\n2026-01-05,-7,EUR,R6,P\n")
+        opts = ["--cash-account=1000", "--bank-positive=credit"]
+        scan = self.run_cli(*opts)
+        self.assertEqual(scan["counts"]["import_candidates"], 1)
+        pairs = scan["match_candidates"]
+        self.assertEqual([(p["entry_id"], p["bank"]["row"]) for p in pairs], [("B", 2), ("A", 3)])
+        self.assertTrue(all("unique_reference" in p["basis"] for p in pairs))
+        review = scan["reconciliation"]
+        self.assertEqual(review["by_side"], {
+            side: {"candidate": 2, "conflict": 1, "ambiguous": 2, side + "_only": 2}
+            for side in ("ledger", "bank")})
+        self.assertEqual((review["movements"], review["unresolved"]), (14, 10))
+        self.assertEqual(review["by_unit"], {
+            "USD": dict(ledger_minor="3001", bank_minor="3001", bank_minus_ledger_minor="0"),
+            "JPY": dict(ledger_minor="7", bank_minor="0", bank_minus_ledger_minor="-7"),
+            "EUR": dict(ledger_minor="0", bank_minor="-700", bank_minus_ledger_minor="-700")})
+        page = json.loads(subprocess.check_output(scan["reconcile_argv"], cwd=self.root, timeout=15))
+        self.assertEqual(page, self.run_cli(*opts, "--reconcile", "unresolved"))
+        self.assertEqual(page["event"], "forensic_reconciliation")
+        self.assertIsNone(page["next_argv"])
+        self.assertEqual(len(page["movements"]), 10)
+        self.assertEqual(len({(r["path"], r["row"]) for r in page["movements"]}), 10)
+        self.assertFalse(any(r["cash_review"]["status"] == "candidate" for r in page["movements"]))
+        entry = self.run_cli(*opts, "--entry=C")
+        self.assertEqual(set(entry["sources"]), {"bank.csv", "ledger.csv"})
+        leg, other = entry["groups"][0]["legs"]
+        self.assertEqual(leg["cash_review"]["fields"], ["party"])
+        self.assertEqual(leg["cash_review"]["counterpart"]["row"], 4)
+        self.assertNotIn("cash_review", other)
+        self.assertEqual(self.run_cli(*opts, "--entry=F")["groups"][0]["legs"][0]["cash_review"]["status"],
+                         "ledger_only")
+        self.assertNotIn("reconciliation", self.run_cli())
+        self.assertIn("--cash-account", self.run_cli("--reconcile", "all", exit_code=2)["fix"])
+        self.run_cli(*opts, "--reconcile", "all", "--detail", exit_code=2)
+
+    def test_cash_pages_pin_scope_view_and_excluded_sources(self):
+        rows = "Date,Amount,Currency,Reference\n" + "".join(
+            f"2025-03-01,19.46,USD,{n}\n" for n in range(25))
+        self.add("bank.csv", rows)
+        self.add("ledger.csv", LEDGER)
+        self.add("copy.csv", LEDGER)
+        self.add("feed.ofx", "OFXHEADER:100\r\n")
+        opts = ["--cash-account=1000", "--bank-positive=debit"]
+        page = self.run_cli(*opts, "--reconcile", "unresolved")
+        review = page["reconciliation"]
+        self.assertEqual(review["excluded"], {"ledger_tables": 2, "unparsed_statements": 1})
+        self.assertEqual(review["by_unit"]["USD"]["bank_minor"], "-48650")
+        self.assertEqual(review["by_side"], {"bank": {"bank_only": 25}, "ledger": {}})
+        cursor = page["next_cursor"]
+        for args in (opts, [*opts, "--reconcile=all"],
+                     ["--cash-account=other", "--bank-positive=debit", "--reconcile=unresolved"]):
+            self.assertEqual(self.run_cli(*args, "--cursor", cursor, exit_code=8)["code"], "cursor_mismatch")
+        observed = []
+        while True:
+            self.assertEqual(page["offset"], len(observed))
+            self.assertLessEqual(len(page["movements"]), 12)
+            observed.extend(r["row"] for r in page["movements"])
+            if not page["next_argv"]:
+                break
+            page = json.loads(subprocess.check_output(page["next_argv"], cwd=self.root, timeout=15))
+        self.assertEqual(observed, list(range(2, 27)))
+        self.add("new.txt", "more")
+        self.assertEqual(self.run_cli(*opts, "--reconcile", "unresolved", "--cursor", cursor,
+                                      "--expect-manifest", page["manifest_sha256"], exit_code=8)["code"],
+                         "manifest_mismatch")
+
+    def test_equal_day_reused_references_never_break_ties(self):
+        body = LEDGER[len(HEADER):]
+        self.add("two.csv", (HEADER + body + body.replace("J1", "J2")).replace("Memo", "Reference")
+                 .replace('"A, B\nC"', "R"))
+        self.add("lines.csv", "Date,Amount,Currency,Reference,Memo\n"
+                 "2025-03-01,19.46,USD,R,one\n2025-03-01,19.46,USD,R,two\n")
+        report = self.run_cli("--cash-account", "1000", "--bank-positive=credit", "--reconcile=all")
+        self.assertEqual(report["reconciliation"]["by_side"], {"bank": {"ambiguous": 2}, "ledger": {"ambiguous": 2}})
+        self.assertEqual(len(report["movements"]), 4)
+        self.assertTrue(all("counterpart" not in r["cash_review"] for r in report["movements"]))
 
     def test_traverse_all_files_without_losing_conflicts_off_page(self):
         self.add("a.csv", LEDGER)

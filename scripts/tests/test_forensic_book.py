@@ -1,5 +1,8 @@
 """Source binding, balanced translation and an opt-in native issued-token round trip."""
 
+from collections import Counter
+import csv
+from decimal import Decimal
 import hashlib
 import io
 import json
@@ -102,6 +105,8 @@ class ForensicBook(unittest.TestCase):
             ([*args, "--entry-limit", "0"], "--entry-offset 0"),
             ([*args, "--draft", "pending"], "proposal_sha256"),
             ([*args, "--draft", "pending", "--expect-proposal", "bad"], "64 lowercase"),
+            ([*args, "--expect-source", "bad"], "file sha256"),
+            ([*args, "--expect-source", "c" * 64, "--document", "d" * 64], "selected group"),
             ([*args[:-1], "bad"], "manifest_sha256"),
             ([*args, "--document", "D:" + "a" * 64], "fa document list"),
             ([*args, "private-token-file"], "one source path"),
@@ -193,6 +198,15 @@ class ForensicBook(unittest.TestCase):
         self.assertEqual([r["row"] for r in second["rows"]], [3, 5])
         self.assertIsNone(second["next_argv"])
         self.assertEqual(second["group_argv"], first["next_argv"])
+        handoff = second["rehearsal"]
+        self.assertEqual(handoff["required"], ["--book", "--token", "--document"])
+        self.assertEqual(handoff["mode"], "dry-run")
+        prefix = handoff["argv_prefix"]
+        self.assertEqual(prefix[-6:], ["--expect-source", hashlib.sha256(path.read_bytes()).hexdigest(),
+                                      "--entry-offset", "1", "--entry-limit", "1"])
+        refused = read([*prefix[:-5], "0" * 64, *prefix[-4:], "--token", "never-read", "--fa", "absent",
+                        "--book", "absent", "--document", "a" * 64], 8)
+        self.assertEqual(refused["message"], "selected source absent")
         for old, new in [("--unit=USD", "--unit=EUR"), ("--file=" + path.name, "--file=other.csv")]:
             altered = [new if word == old else word for word in first["next_argv"]]
             self.assertEqual(read(altered, 8)["code"], "group_mismatch")
@@ -203,8 +217,7 @@ class ForensicBook(unittest.TestCase):
             more.write(b"\n")
         self.assertEqual(read(first["next_argv"], 8)["code"], "manifest_mismatch")
 
-    @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
-    def test_agent_rehearses_then_appends_without_touching_trunk(self):
+    def native_session(self, *, create=True):
         # Exercise this workspace's build even with an RCH-specific target directory.
         meta = subprocess.check_output(["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"],
                                        cwd=Path(__file__).resolve().parents[2], timeout=30)
@@ -222,7 +235,107 @@ class ForensicBook(unittest.TestCase):
         def native(*argv):
             return run([fa, "--book", path, "--json", *argv])["data"]
 
-        native("book", "create", "--name", "Forensic draft test")
+        if create:
+            native("book", "create", "--name", "Forensic draft test")
+        return run, native, fa, path, token
+
+    def retain_and_issue(self, native, document, token):
+        # The two roles here are local fixture principals, never independent review.
+        oid = native("document", "add", document, "--kind", "Spreadsheet",
+                     "--grade", "AgentUpload", "--as", "test-uploader")["oid"]
+        native("document", "attest", "review", "--document", oid, "--as", "test-reviewer", "--grant", "approve")
+        native("capability", "issue", "--holder", "test-agent", "--profile", "agent", "--op", "read",
+               "--op", "post", "--out", token, "--grant", "issue_capability", "--grant", "read", "--grant", "post")
+        native("--token", token, "draft", "new", "case1")
+        return oid
+
+    @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
+    def test_bank_demo_export_pages_agree_with_the_native_trial_balance(self):
+        run, native, _, _, _ = self.native_session(create=False)
+        demo = native("demo", "init", "--scenario", "bank", "--seed", "7")
+        select = ["--as-of", "2026-12-31", "--as-known-at", str(demo["head_seq"])]
+        original = self.root / "native export"
+        exported = native("export", "csv-gl", *select, "--out", original)
+        tb = native("tb", *select)
+        scan = run([sys.executable, "-B", book.intake.__file__, original])
+        self.assertEqual(scan["counts"]["issues"], {})
+        self.assertEqual(scan["counts"]["import_candidates"], 0)
+        item, = scan["files"]
+        cursor = item["group_argv"]
+        seen, totals = set(), Counter()
+        while cursor:
+            page = run(cursor)
+            self.assertNotIn("rehearsal", page)
+            at = page["native_export"]["declared_coordinate"]
+            for field in ("known_at", "effective_through", "content_digest", "certificate_digest", "entries"):
+                self.assertEqual(at[field], str(exported[field]))
+            self.assertTrue(seen.isdisjoint(page["entry_ids"]))
+            seen.update(page["entry_ids"])
+            for row in page["rows"]:
+                amount = int(row["signed_minor"])
+                totals[row["account"], row["unit"], "debits" if amount > 0 else "credits"] += abs(amount)
+            cursor = page["next_argv"]
+        self.assertGreater(len(seen), 8)
+        self.assertEqual(len(seen), exported["entries"])
+        expected = Counter()
+        for row in tb["rows"]:
+            for side in ("debits", "credits"):
+                value, currency = row[side].split()
+                self.assertEqual(currency, "USD")
+                expected[row["code"], currency, side] += Decimal(value) * 100
+        self.assertEqual(totals, expected)
+
+    @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
+    def test_omes_group_handoffs_reproduce_all_period_account_cells_on_a_draft(self):
+        run, native, fa, path, token = self.native_session()
+        original = Path(__file__).resolve().parents[2] / "crates/fa-oracles/data/oklahoma/source.csv"
+        expected = Counter()
+        with original.open(encoding="cp1252", newline="") as stream:
+            for row in csv.DictReader(stream):
+                month = int(row["ACCOUNTING_PERIOD"]) - 6
+                value = Decimal(row["SUM(L.POSTED_TOTAL_AMT)"])
+                expected[month, row["ACCOUNT"], "debits" if value > 0 else "credits"] += abs(value)
+        package = self.root / "activity"
+        raw = run([sys.executable, "-B", book.intake.__file__, original])
+        result = run([*raw["files"][0]["prepare"]["argv_prefix"], "--output", package])
+        ledger = run(result["intake_argv"])
+        native("chart", "import", package / "chart.json")
+        native("period", "create", "--fiscal-year", "2024")
+        for month in (4, 5, 6):
+            native("period", "open", f"FY2024-P{month:02}")
+        oid = self.retain_and_issue(native, package / "legacy.csv", token)
+        access = ["--fa", fa, "--book", path, "--token", token]
+        cursor = ledger["files"][0]["group_argv"]
+        groups = set()
+        while cursor:
+            group = run(cursor)
+            self.assertTrue(groups.isdisjoint(group["entry_ids"]))
+            groups.update(group["entry_ids"])
+            rehearsal = run([*group["rehearsal"]["argv_prefix"], *access, "--document", oid])
+            self.assertEqual(rehearsal["group_argv"], cursor)
+            self.assertEqual(rehearsal["next_argv"], group["next_argv"])
+            receipt = run([*rehearsal["append"]["argv_prefix"], *access, "--draft", "case1"])
+            self.assertEqual(receipt["event"], "analysis_draft")
+            self.assertEqual(receipt["entries"], len(group["entry_ids"]))
+            cursor = receipt["next_argv"]
+        self.assertEqual(len(groups), 104)
+        observed = Counter()
+        for month in (4, 5, 6):
+            args = ["--token", token, "tb", "--period", f"FY2024-P{month:02}", "--activity"]
+            trunk = native(*args)
+            self.assertTrue(all(Decimal(r[k].split()[0]) == 0 for r in trunk["rows"] for k in ("debits", "credits")))
+            draft = native(*args, "--branch", "draft:case1")
+            self.assertTrue(draft["balanced"])
+            for row in draft["rows"]:
+                for side in ("debits", "credits"):
+                    amount, unit = row[side].split()
+                    self.assertEqual(unit, "USD")
+                    observed[month, row["code"], side] += Decimal(amount)
+        self.assertEqual(observed, expected)
+
+    @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
+    def test_agent_rehearses_then_appends_without_touching_trunk(self):
+        run, native, fa, path, token = self.native_session()
         chart = self.root / "chart.json"
         chart.write_text(json.dumps({"accounts": [
             dict(code="1000", name="Cash", type="Asset", unit="USD"),
@@ -231,13 +344,7 @@ class ForensicBook(unittest.TestCase):
         native("period", "create", "--fiscal-year", "2026")
         period = "FY2026-P03"
         native("period", "open", period)
-        # The two roles here are local fixture principals, never independent review.
-        oid = native("document", "add", self.source, "--kind", "Spreadsheet",
-                     "--grade", "AgentUpload", "--as", "test-uploader")["oid"]
-        native("document", "attest", "review", "--document", oid, "--as", "test-reviewer", "--grant", "approve")
-        native("capability", "issue", "--holder", "test-agent", "--profile", "agent", "--op", "read",
-               "--op", "post", "--out", token, "--grant", "issue_capability", "--grant", "read", "--grant", "post")
-        native("--token", token, "draft", "new", "case1")
+        oid = self.retain_and_issue(native, self.source, token)
         args = [sys.executable, "-B", book.__file__, self.source, "--fa", fa, "--token", token,
                 "--book", path, "--document", oid, "--expect-manifest", self.scan["manifest_sha256"]]
         self.assertEqual(run([*args[:-1], "0" * 64], 8)["event"], "error")
@@ -260,12 +367,37 @@ class ForensicBook(unittest.TestCase):
             self.assertEqual(result["event"], "forensic_entry_group")
             self.assertEqual(result["entry_ids"], [entry_id])
             self.assertEqual(result["sha256"], group["sources"][0]["sha256"])
+            resumed = run([*result["rehearsal"]["argv_prefix"], "--book", path, "--token", token,
+                           "--document", oid, "--fa", fa])
+            self.assertEqual(resumed["sources"][0]["first_entry"], entry_id)
+            self.assertEqual(resumed["entries"], 1)
+            self.assertEqual(resumed["group_argv"], group[key])
+            self.assertNotIn(str(token), json.dumps(resumed))
+            if key == "group_argv":
+                self.assertEqual(resumed["proposal_sha256"], group["proposal_sha256"])
+        # Both exports are eligible in one inventory. A valid document from the wrong file must fail.
+        exports = self.root / "exports"
+        exports.mkdir()
+        (exports / "one.csv").write_bytes(CSV)
+        (exports / "other.csv").write_bytes(CSV.replace(b"one,", b"three,").replace(b"two,", b"four,"))
+        multiple = run([sys.executable, "-B", book.intake.__file__, exports])
+        self.assertEqual(multiple["counts"]["import_candidates"], 2)
+        other = run(multiple["files"][1]["group_argv"])
+        crossed = run([*other["rehearsal"]["argv_prefix"], "--book", path, "--token", token,
+                       "--document", oid, "--fa", fa], 8)
+        self.assertEqual(crossed["message"], "document belongs to a different source")
         append = [*args, "--draft", "case1", "--expect-proposal"]
         crossed = run([*append, receipt["proposal_sha256"], "--entry-limit", "1"], 8)
         self.assertEqual(crossed["message"], "analysis proposal changed")
         self.assertEqual(run([*append, "0" * 64], 8)["event"], "error")
-        accepted = run([*append, receipt["proposal_sha256"]])
+        action = receipt["append"]
+        self.assertEqual(action["mode"], "draft-only")
+        self.assertEqual(action["required"], ["--book", "--token", "--draft"])
+        self.assertFalse(set(action["argv_prefix"]) & {"--fa", "--token", "--book", "--draft"})
+        self.assertEqual(action["argv_prefix"][-2:], ["--expect-proposal", receipt["proposal_sha256"]])
+        accepted = run([*action["argv_prefix"], "--book", path, "--token", token, "--fa", fa, "--draft", "case1"])
         self.assertEqual(accepted["event"], "analysis_draft")
+        self.assertNotIn("append", accepted)
         self.assertEqual(accepted["entries"], 2)
         live = native("--token", token, "tb", "--period", period)
         preview = native("--token", token, "tb", "--period", period, "--branch", "draft:case1")

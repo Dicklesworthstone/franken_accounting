@@ -139,6 +139,70 @@ class PublicCase(unittest.TestCase):
             self.assertNotIn("journal", detail)
         self.assertEqual(self.event([*base, "--row", handle + "0"], 2)["code"], "unknown_row")
 
+    def test_omes_inventory_to_cited_groups_and_pinned_ledger(self):
+        source = self.root / "--renamed extract.dat"
+        raw = (DATA / "oklahoma/source.csv").read_bytes()
+        source.write_bytes(raw)
+        scan = self.event([*INTAKE, source, "--cash-account", "101000"])
+        item, = scan["files"]
+        self.assertEqual(item["kind"], "omes_period_activity")
+        self.assertEqual(scan["counts"]["issues"], {})
+        self.assertEqual(scan["counts"]["rows"], 312)
+        self.assertEqual(scan["counts"]["import_candidates"], 0)
+        self.assertNotIn("rehearsal", scan)
+        self.assertEqual(item["activity"]["zero_rows_retained"], 6)
+        self.assertEqual([p["debit_cents"] for p in item["activity"]["period_totals"]],
+                         [2301421504, 780628575, 777711423])
+        # Independently fold every cited physical row, including checks on the publisher's record numbers.
+        lines = raw.splitlines(keepends=True)
+        with (DATA / "oklahoma/source_rows.csv").open() as stream:
+            index = list(csv.DictReader(stream))
+        cells = list(csv.DictReader(raw.decode("cp1252").splitlines()))
+        remaining = {i + 2 for i, cell in enumerate(cells) if Decimal(cell["SUM(L.POSTED_TOTAL_AMT)"])}
+        cursor = item["group_argv"]
+        totals = Counter()
+        pages = 0
+        while cursor:
+            page = self.event(cursor)
+            self.assertNotIn("rehearsal", page)
+            self.assertIn("derived month ends", page["activity"]["basis"])
+            self.assertEqual(len(page["entry_ids"]), 8)
+            self.assertTrue(set(totals).isdisjoint(page["entry_ids"]))
+            for leg in page["rows"]:
+                n = leg["row"]
+                remaining.remove(n)
+                self.assertEqual(leg["source"]["sha256"], hashlib.sha256(lines[n - 1]).hexdigest())
+                self.assertEqual(str(leg["source"]["source_record"]), index[n - 2]["source_record"])
+                self.assertEqual(leg["account"], cells[n - 2]["ACCOUNT"])
+                self.assertEqual(int(leg["signed_minor"]), 100 * Decimal(cells[n - 2]["SUM(L.POSTED_TOTAL_AMT)"]))
+                totals[leg["entry_id"]] += int(leg["signed_minor"])
+            cursor = page["next_argv"]
+            pages += 1
+        self.assertEqual((pages, len(totals), set(totals.values()), remaining), (13, 104, {0}, set()))
+        selector = item["tables"][0]["selector_argv"]["entries"][0]
+        original, = self.event([*scan["read_argv"], *selector])["groups"]
+        self.assertEqual(list(self.root.iterdir()), [source])
+        prefix = item["prepare"]["argv_prefix"]
+        package = self.root / "package"
+        prepared = self.event([*prefix, "--output", package])
+        self.assertEqual(prepared["selection_sha256"], item["sha256"])
+        self.event([*prefix, "--output", package], 2)
+        ledger = self.event(prepared["intake_argv"])
+        self.assertEqual(ledger["counts"]["import_candidates"], 1)
+        self.assertEqual(ledger["options"]["source_system"], item["activity"]["source_system"])
+        derived, = self.event([*ledger["read_argv"], *selector])["groups"]
+        self.assertEqual(original["activity"], derived["activity"])
+        self.assertEqual([leg["source"] for leg in original["legs"]], [leg["source"] for leg in derived["legs"]])
+        with (package / "legacy.csv").open("ab") as stream:
+            stream.write(b"\n")
+        self.assertEqual(self.event(prepared["intake_argv"], 8)["code"], "manifest_mismatch")
+        with source.open("ab") as stream:
+            stream.write(b"\n")
+        self.assertEqual(self.event(item["group_argv"], 8)["code"], "manifest_mismatch")
+        self.assertNotIn("prepare", self.event([*INTAKE, source])["files"][0])
+        self.event([*prefix, "--output", self.root / "changed"], 2)
+        self.assertFalse((self.root / "changed").exists())
+
     def test_prepare_oklahoma_and_trace_every_leg_to_the_source_record(self):
         source = DATA / "oklahoma/source.csv"
         original = source.read_bytes()

@@ -11,6 +11,7 @@ import argparse
 import calendar
 import csv
 import hashlib
+import hmac
 import io
 import json
 from pathlib import Path
@@ -206,7 +207,7 @@ def collect(stream, kind: str, index: list[dict]) -> tuple[bytes, list[dict]]:
     expected_hash = SOURCE_SHA256 if kind == "full" else FIXTURE_SHA256
     expected_size = SOURCE_BYTES if kind == "full" else FIXTURE_BYTES
     expected_count = SOURCE_ROWS if kind == "full" else 312
-    if lines.digest.hexdigest() != expected_hash or lines.offset != expected_size:
+    if not hmac.compare_digest(lines.digest.hexdigest(), expected_hash) or lines.offset != expected_size:
         raise DataError(f"{kind} source SHA-256 or byte length differs from its pin")
     if source_count != expected_count or len(selected) != 312:
         raise DataError("source population does not match its pinned record counts")
@@ -401,15 +402,33 @@ def main(argv=None) -> int:
     build.add_argument("--source", type=Path, default=DATA_DIR / "source.csv")
     build.add_argument("--source-kind", choices=("auto", "fixture", "full"), default="auto")
     build.add_argument("--output", "--output-dir", type=Path, required=True)
+    build.add_argument("--intake", action="store_true", help="return a pinned read of the derived ledger")
     args = parser.parse_args(argv)
     try:
         if args.command == "fetch":
             fetch(args.output)
             print(json.dumps({"status": "verified", "bytes": SOURCE_BYTES, "sha256": SOURCE_SHA256}))
         else:
+            if args.intake:
+                root = Path(__file__).resolve().parents[2]
+                units = hashlib.sha256((root / "registries/units.toml").read_bytes()).hexdigest()
             manifest = prepare(args.source, args.output, args.source_kind)
-            print(json.dumps({"status": "prepared", "rows": manifest["selection_rows"], "legs": manifest["normalized_legs"], "entries": manifest["reconstructed_entries"]}))
+            result = dict(status="prepared", rows=manifest["selection_rows"],
+                          legs=manifest["normalized_legs"], entries=manifest["reconstructed_entries"])
+            if args.intake:
+                # Bind the exact bytes we generated, never a subsequent read of the output directory.
+                inventory = [["legacy.csv", manifest["outputs"]["legacy.csv"]["sha256"]]]
+                digest = hashlib.sha256(json.dumps(inventory, separators=(",", ":")).encode()).hexdigest()
+                result.update(selection_sha256=manifest["selection_sha256"], basis=manifest["source_granularity"],
+                              intake_argv=[sys.executable, "-B", str(root / "scripts/forensic_intake.py"),
+                                           str(args.output.absolute() / "legacy.csv"), "--source-system", SOURCE_SYSTEM,
+                                           "--expect-manifest", digest, "--expect-units", units])
+            print(json.dumps(result))
     except (DataError, OSError, csv.Error, error.URLError) as exc:
+        if args.command == "prepare" and args.intake:
+            print(json.dumps(dict(v=1, event="error", exit=2, message=str(exc),
+                                  fix="Check the pinned source and index, then choose a fresh --output directory.")))
+            return 2
         print(f"FAIL {exc}", file=sys.stderr)
         return 2
     return 0

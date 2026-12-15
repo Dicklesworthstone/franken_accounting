@@ -180,6 +180,10 @@ def run(args):
                            "nonnegative --entry-offset. Start with --entry-limit 1 --entry-offset 0.")
     intake.check_digest("--expect-manifest", args.expect_manifest, "forensic_intake.py manifest_sha256")
     intake.check_digest("--expect-units", args.expect_units, "forensic_intake.py units_sha256")
+    intake.check_digest("--expect-source", args.expect_source, "intake file sha256")
+    if args.expect_source and len(args.document) != 1:
+        raise intake.Usage("a selected source needs exactly one document",
+                           "Use the retained --document OID for the selected group's source.")
     intake.check_digest("--expect-proposal", args.expect_proposal, "rehearsal proposal_sha256")
     oids = [oid.removeprefix("D:") for oid in args.document]
     if len(oids) != len(set(oids)) or any(not re.fullmatch("[0-9a-f]{64}", oid) for oid in oids):
@@ -197,6 +201,8 @@ def run(args):
         return inventory
     if inventory["manifest_sha256"] != args.expect_manifest:
         raise Refused("source inventory changed", "rerun forensic_intake.py and review the new manifest")
+    if args.expect_source and not any(f["sha256"] == args.expect_source for f in inventory["files"]):
+        raise Refused("selected source absent", "recover the original group_argv and its source before rehearsal")
     selection = []
     book = None
     for oid in oids:
@@ -204,7 +210,10 @@ def run(args):
         if book is not None and book != doc["book"]:
             raise Refused("book identity changed", "use the same book and token throughout")
         book = doc["book"]
-        selection.append((checked_source(inventory, doc, oid), oid))
+        item = checked_source(inventory, doc, oid)
+        if args.expect_source and item["sha256"] != args.expect_source:
+            raise Refused("document belongs to a different source", "use the retained OID for the selected CSV")
+        selection.append((item, oid))
     payload, sources, gross = proposal(inventory, selection, offset=args.entry_offset or 0, limit=args.entry_limit)
     bind = dict(book=book, sources=sources, manifest_sha256=args.expect_manifest,
                 units_sha256=inventory["units_sha256"], options=inventory["options"])
@@ -229,6 +238,13 @@ def run(args):
         source, = sources
         followups = intake.group_actions(inventory, args.directory, source["path"], source["entry_offset"],
                                          args.entry_limit, source["next_offset"])
+    if not args.draft:
+        prefix = intake.book_argv(inventory, args.directory, source=args.expect_source,
+                                  offset=args.entry_offset or 0, limit=args.entry_limit)
+        for source in sources:
+            prefix.extend(["--document", "D:" + source["oid"]])
+        followups["append"] = dict(argv_prefix=[*prefix, "--expect-proposal", commitment],
+                                   required=["--book", "--token", "--draft"], mode="draft-only")
     return dict(v=1, event="analysis_draft" if args.draft else "analysis_rehearsal", **bind, **followups,
                 proposal_sha256=commitment, entries=count, gross_each_side=gross,
                 excluded_files=len(inventory["files"]) - len(sources), issues=inventory["counts"]["issues"],
@@ -236,8 +252,8 @@ def run(args):
                                                 "recorded_at", "already_recorded") if k in receipt},
                 next=("Read fa tb --period PERIOD --branch draft:NAME --json with the same token. No promotion."
                       if args.draft else "Planning does not check draft storage size. For independent groups use "
-                      "--entry-limit N --entry-offset K before approval. Repeat the exact selection with "
-                      "--draft NAME --expect-proposal HEX to append to an existing agent draft."))
+                      "--entry-limit N --entry-offset K before approval. After review, supply --book, --token and "
+                      "--draft NAME to append.argv_prefix for an existing agent draft."))
 
 
 def main(argv=None):
@@ -251,6 +267,7 @@ def main(argv=None):
     parser.add_argument("--entry-offset", type=int, metavar="K", help="zero-based index in order of first journal ID appearance")
     parser.add_argument("--entry-limit", type=int, metavar="N", help="positive count of complete entries from one eligible CSV")
     parser.add_argument("--expect-manifest", required=True, help="manifest_sha256 from forensic_intake.py")
+    parser.add_argument("--expect-source", help="require the selected retained document to match this file SHA-256")
     parser.add_argument("--expect-units", help="units_sha256 from forensic_intake.py, checked before book access")
     parser.add_argument("--source-system", default="legacy-csv")
     parser.add_argument("--unit")
