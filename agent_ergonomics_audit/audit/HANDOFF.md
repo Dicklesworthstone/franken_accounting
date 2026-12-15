@@ -51,12 +51,27 @@
 - [x] Re-run 43 forensic tests, including the opt-in native draft test. Check the five new Python regression launchers.
 - [x] Record [measurements and proof limits](scorecard_pass_2.md). Keep the graph open for repository qualification.
 
+## Third pass on fa-2zq0
+
+- [x] Reconcile all 89 verbs, 32 aliases and 152 MCP mappings with the current registry, including the new witness policy. Add the independent verifier and the driver help events.
+- [x] Capture the 13 initial discovery and closed-stream failures. Restore typed exits for lost responses and invalid argument bytes.
+- [x] Resolve MCP wire names and nested actions to CLI syntax. Offer discovery on misspellings, flags and event names. Never execute an inferred operation.
+- [x] Probe verifier scope and argument order twice on 56 inputs. Ensure no help response claims a successful proof.
+- [x] Read BOM-marked UTF-16 and Excel separators. Preserve source line numbers, quarantine conflicting declarations and require reviewed UTF-8 for native import.
+- [x] Keep date order, sign, currency and both hashes through file, entry, supporting-source and whole-group navigation.
+- [x] Carry the same options into rehearsal. Require independently supplied authority and document IDs. Check proposal equivalence, draft append and unchanged trunk.
+- [x] Discover required inputs and exclusive selectors across all three drivers before book access. Test mixed arguments and closed readers.
+- [x] Reproduce a crossed-PDF acceptance and a missing citation on a flat account. Require the intake digest and return a usable source row on flat accounts.
+- [x] Re-run the compact and detailed routes three times. Compare every retained change, previous gap and expanded first citation. Count calls, bytes and stdout tokens.
+- [x] Check all three PDF digests, all 421 changes and three deliberate substitutions. Compare 86 changes on two signed packages with the original folds, including row expansion and a wrong checkpoint per package.
+- [x] Record the five-task operator exercise, selected surface reviews, exact inputs, [measurements and limits](scorecard_pass_3.md).
+
 ## Remaining evidence and limits
 
 - [ ] Obtain a complete current-tree verdict. The direct scan of the two Rust test files reports six pre-existing test-helper panics in triage.rs. Production Rust and Python scans reported zero critical findings. Preserve all negative controls.
-- [ ] Reassess the rest of the inventory on later passes. The two reviews cover selected workflows and leave the other 86 surfaces unscored this pass.
+- [ ] Reassess the other 87 surfaces. The third pass scored six selected surfaces, with no score assigned for the later supplemental changes.
 
-- [ ] Separate Magnify source checks and draft results from a fresh signed ADS replay. The two independently replayed packages here cover Glantz and Square One.
+- [ ] Finish the fresh Magnify issuer, check its 1,586 posts and 1,586 exact retries, verify the recipient package against the original, compare 335 changes, expand a citation and reject a substituted checkpoint. Keep partial transcripts private. Count only Glantz and Square One until then.
 - [ ] Historical review and custody events still need a time-scoped closure. The current API refuses historical selectors.
 - [ ] Arbitrary invoices and PDFs need reviewed extraction. Generic OFX and CAMT need native bank import. Workbook ledgers require a reviewed CSV for draft submission.
 - [ ] A completed client engagement with authorized originals, recorded preparation and review times, expected findings and independently authenticated pins is unavailable here. Public exhibits cannot measure labor savings.

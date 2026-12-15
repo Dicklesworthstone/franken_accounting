@@ -16,9 +16,15 @@ retain the refusal and the required operation when handing off.
 
 ```bash
 fa capabilities --summary --json
+fa help fa_read_explain_balance --json
 fa robot-docs commands fa_read_explain_balance --json
 fa robot-docs commands --json -- --as-known-at
 fa robot-docs investigate trace --json
+fa-verify help --json
+fa-verify help report --json
+python3 -B scripts/forensic_intake.py --help --json
+python3 -B scripts/forensic_book.py --help --json
+python3 -B scripts/forensic_case_run.py --json scan --help
 ```
 
 Inspect `matches`, then `command.mcp` for an exact verb or tool. Use the
@@ -26,18 +32,41 @@ selected tool's input schema for operation-specific arguments. Preserve the
 same token and transport when following a spelling correction. The full
 `fa capabilities --json` describes dangerous operations and alternatives.
 
+Use the verifier's `commands` and `subcommands` to select one topic. Read the
+event before trusting an exit code of zero. Help and version are informational.
+For the Python drivers, inspect `flags`, `positionals` and
+`mutually_exclusive`. Follow `help_argv` on a usage error. Discovery needs
+no evidence, book or credentials.
+
+On a broken stdout pipe, `fa` and the three forensic drivers exit 5 for an
+incomplete success and preserve the original exit for a refusal. Keep the
+reader open until the response ends. If a write loses its reply, check the
+draft control or the posting's idempotency key before retrying.
+
 ### Inventory → cited rows
 
 ```bash
 python3 -B scripts/forensic_intake.py "$SOURCES"
-python3 -B scripts/forensic_intake.py "$SOURCES" --expect-manifest "$MANIFEST" --file="$RELATIVE_PATH"
-python3 -B scripts/forensic_intake.py "$SOURCES" --expect-manifest "$MANIFEST" --entry="$ENTRY_ID"
+python3 -B scripts/forensic_intake.py "$SOURCES" --expect-manifest "$MANIFEST" --expect-units "$UNITS_SHA256" --file="$RELATIVE_PATH"
+python3 -B scripts/forensic_intake.py "$SOURCES" --expect-manifest "$MANIFEST" --expect-units "$UNITS_SHA256" --entry="$ENTRY_ID"
 ```
 
 Start with the returned `manifest_sha256`. Counts cover the whole directory.
 Follow `next_argv` as arguments without shell interpolation. Cursors bind the manifest,
 unit registry, offset and options. Use `--detail` only for an exhaustive result.
 Sources are limited to 64 MiB each, 128 MiB combined, 4,096 paths and 100,000 rows.
+
+For a pinned read, concatenate the returned `read_argv` with **one** selector
+array. A file supplies `selector_argv.file`. A ledger table supplies up to
+three `selector_argv.entries`, in sample order. An entry supplies
+`selector_argv.sources[path]` for each cited file. Reuse the base for each
+follow-up. It carries both hashes and all declared interpretation options.
+Exit 8 on a pin mismatch requires checking the original sources or registry.
+
+Intake accepts UTF-8 and BOM-marked UTF-16 text. A leading Excel `sep=`
+declaration must agree with the header and counts as a physical line for
+citations. Retain those source bytes. For native import of a converted table
+provide a separately reviewed UTF-8 CSV.
 
 For an eligible CSV, `files[].group_argv` begins a separate read of eight
 complete entries at a time. Follow that result's `next_argv` until null.
@@ -61,11 +90,18 @@ Pass one `--document` per selected, eligible ledger CSV. Exact bytes must match
 one source in the inventory. Other files stay outside the proposal. Review the
 reported exclusions. An empty or unrelated set of matches cannot fill a gap.
 
+When the inventory offers `rehearsal`, start with `rehearsal.argv_prefix`.
+Append `["--book", book, "--token", token_file, "--document", oid]` using
+your own authority. This carries the source path, interpretation options and
+both digests. Pass the arguments directly to the subprocess. For example,
+with the default interpretations the two steps are
+
 ```bash
 python3 -B scripts/forensic_book.py "$SOURCES" --book "$BOOK" --token "$TOKEN" \
-  --document "$OID" --expect-manifest "$MANIFEST"
+  --document "$OID" --expect-manifest "$MANIFEST" --expect-units "$UNITS_SHA256"
 python3 -B scripts/forensic_book.py "$SOURCES" --book "$BOOK" --token "$TOKEN" \
-  --document "$OID" --expect-manifest "$MANIFEST" --draft "$DRAFT" --expect-proposal "$PROPOSAL"
+  --document "$OID" --expect-manifest "$MANIFEST" --expect-units "$UNITS_SHA256" \
+  --draft "$DRAFT" --expect-proposal "$PROPOSAL"
 fa --book "$BOOK" --token "$TOKEN" tb --period "$PERIOD" --branch "draft:$DRAFT" --json
 ```
 
@@ -121,22 +157,34 @@ def read(args):
 for path in sorted(Path("crates/fa-oracles/data").glob("blmis_*/rows.csv")):
     source = read([sys.executable, "-B", "scripts/forensic_intake.py", str(path)])
     scan = source["files"][0]["scan_argv"]
-    result = read(scan)
+    result = read(scan + ["--compact", "--limit", "512"])
     print(result["case"], result["account_scope"], result["change_count"])
     if "row" in result["selector_argv"]:
         print(read(scan + result["selector_argv"]["row"])["row"])
+    while True:
+        changes = [dict(zip(result["columns"], row, strict=True)) for row in result["changes"]]
+        print([(c["row_id"], c["difference_cents"]) for c in changes])
+        if result["next_offset"] is None:
+            break
+        result = read(scan + result["selector_argv"]["next_page"])
 ```
 
-For all changes append `selector_argv.account` to the original scan. At each
+Compact scans return up to 64 changes by default. Set `--limit` from 1 to
+512. A change is a transition in the gap between computed and printed
+principal. A flat gap may still be nonzero. Preserve `accounts` for the
+whole population and keep `previous_difference_cents` across page boundaries.
+Amounts are USD cents. The compact verified view also carries recording
+sequence numbers for journaled movements. For full account detail, append
+`selector_argv.account` to the original scan. At each
 step append `next_page` or `next_changed_account` to the original command,
 replacing prior selectors. Stop when neither is present. Keep the CSV digest.
-Glantz covers only 1ZA192. These [retained observations](audit/scorecard_pass_2.md)
+Glantz covers only 1ZA192. These [retained observations](audit/scorecard_pass_3.md)
 support arithmetic checks. For the original and signed results use the separate
 workflow below.
 
 ```bash
-python3 -B scripts/forensic_case_run.py scan --pdf "$PDF"
-python3 -B scripts/forensic_case_run.py scan --pdf "$PDF" --account "$ACCOUNT"
+python3 -B scripts/forensic_case_run.py scan --pdf "$PDF" --pdf-sha256 "$PDF_SHA256" --compact
+python3 -B scripts/forensic_case_run.py scan --pdf "$PDF" --pdf-sha256 "$PDF_SHA256" --account "$ACCOUNT"
 python3 -B scripts/forensic_case_run.py run --pdf "$PDF" --out "$NEW_PRIVATE_DIR" \
   --fa "$FA_BIN" --fa-verify "$VERIFY_BIN"
 python3 -B scripts/forensic_case_run.py metrics --out "$NEW_PRIVATE_DIR"
@@ -144,7 +192,9 @@ python3 -B scripts/forensic_case_run.py verify --pdf "$PDF" --package "$ADS" \
   --fa-verify "$VERIFY_BIN" --key "$TRUSTED_KEY" --expect-checkpoint "$CHECKPOINT" --row "$ROW_ID"
 ```
 
-Use a pinned original and Poppler. The first call checks source arithmetic. The
+Use a pinned original and Poppler. The intake file's `scan_argv` contains
+the source digest. Keep it even if the replacement is another recognized
+exhibit. The first call checks source arithmetic. The
 run builds a fresh book with fixture principals. Its local pins test consistency.
 For Magnify the primary renderer can differ on pages 121–138. Set
 `FA_BLMIS_MAGNIFY_ALT_PDFTOTEXT` to the absolute path of Poppler 24.02.0's
