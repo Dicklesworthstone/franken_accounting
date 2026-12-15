@@ -80,6 +80,43 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(list((self.root / "books").iterdir()), [self.root / "books/GL.CSV"])
         self.assertEqual((self.root / "books/GL.CSV").read_text(), LEDGER)
 
+    def test_bom_and_excel_separator_keep_original_rows_and_never_promote_converted_bytes(self):
+        text = ("sep=;\r\n" + LEDGER.replace(",", ";")).replace("P1", "Québec 東京")
+        original = b"\xff\xfe" + text.encode("utf-16-le")
+        path = self.add("ledger.csv", original)
+        self.add("money.tsv", b"\xfe\xff" + BANK.replace("P1", "Québec 東京").encode("utf-16-be"))
+        opts = ["--cash-account", "1000", "--bank-positive", "credit"]
+        summary = self.run_cli(*opts)
+        ledger, bank = summary["files"]
+        self.assertEqual((ledger["encoding"], bank["encoding"]), ("UTF-16LE", "UTF-16BE"))
+        self.assertEqual((ledger["delimiter_source"], bank["delimiter_source"]), ("sep=", "header"))
+        self.assertEqual((ledger["delimiter"], bank["delimiter"]), (";", "\t"))
+        self.assertEqual(ledger["sha256"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(summary["counts"]["import_candidates"], 0)
+        self.assertEqual(summary["counts"]["issues"], {"requires_export": 1})
+        self.assertNotIn("group_argv", ledger)
+        event = self.run_cli(*opts, "--entry=J1")
+        legs = event["groups"][0]["legs"]
+        self.assertEqual([(r["row"], r["signed_minor"], r["party"]) for r in legs],
+                         [(3, "1946", "Québec 東京"), (5, "-1946", "Québec 東京")])
+        self.assertEqual(event["match_candidates"][0]["bank"]["row"], 2)
+        self.assertEqual(path.read_bytes(), original)
+
+    def test_declared_formats_are_checked_and_unmarked_input_is_not_guessed(self):
+        self.add("mismatch.csv", "sep=;\n" + LEDGER)
+        self.add("unmarked.txt", LEDGER.encode("utf-16-le"))
+        self.add("truncated.tsv", b"\xff\xfe" + BANK.encode("utf-16-le")[:-1])
+        self.add("legacy.csv", LEDGER.replace("sale", "café").encode("cp1252"))
+        self.add("declared.csv", "SEP=,\r\n" + LEDGER)
+        result = self.run_cli("--detail")
+        files = {f["path"]: f for f in result["files"]}
+        self.assertEqual(result["counts"]["issues"], {"unreadable_table": 4, "requires_export": 1})
+        self.assertIn("conflicts", files["mismatch.csv"]["issues"][0]["detail"])
+        table, = files["declared.csv"]["tables"]
+        self.assertFalse(table["import_candidate"])
+        self.assertNotIn("import_fields", table)
+        self.assertEqual([r["row"] for r in table["rows"]], [3, 5])
+
     def test_retained_exhibit_csv_to_cited_change_without_book_or_pdf(self):
         cases = {"glantz_1za192": (75, 1, 0), "square_one": (1050, 1, 75), "magnify": (2364, 6, 335)}
         for case in cases:

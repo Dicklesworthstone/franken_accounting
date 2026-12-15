@@ -6,6 +6,8 @@ options, --expect-manifest and --expect-units. Use --entry ID for one cited
 transaction or --file PATH for one complete source. Follow next_argv for
 more inventory pages. --detail returns all interpreted rows and CSV mappings.
 After a ranged rehearsal, use group_argv to read those exact source entries.
+Delimited inputs accept UTF-8, BOM-marked UTF-16 and a leading Excel sep= line.
+Only ordinary UTF-8 ledger CSVs can be proposed for native import.
 Dates, amounts, identities and matches are interpretations of the cited bytes.
 No source is executed, edited, uploaded, discarded as a duplicate or posted.
 """
@@ -158,13 +160,23 @@ def normalized(label):
 def delimited(data):
     if len(data) > MAX_TABLE:
         raise ValueError("text exceeds 16 MiB, separate into complete reviewable batches")
-    text = data.decode("utf-8-sig")
+    # Only a byte-order mark establishes UTF-16. Never repair undecodable
+    # identifiers or infer a legacy code page from a sample.
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "UTF-16LE" if data.startswith(b"\xff\xfe") else "UTF-16BE"
+        text = data.decode("utf-16")
+    else:
+        encoding = "UTF-8"
+        text = data.decode("utf-8-sig")
     if "\x00" in text:
         raise ValueError("binary content in text input")
+    declaration = re.match(r"(?i:sep)=([,;\t|])(?:\r\n|\r|\n)", text)
     choices = []
     for delimiter in (",", "\t", ";", "|"):
         reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
         try:
+            if declaration:
+                next(reader, None)  # count this physical line in every citation
             for header in reader:
                 if header and not header[0].lstrip().startswith("#"):
                     if len(header) > 1:
@@ -173,11 +185,13 @@ def delimited(data):
         except csv.Error:
             continue
     if not choices:
-        raise ValueError("expected a UTF-8 header with comma, semicolon, tab or pipe separators")
+        raise ValueError("expected a header with comma, semicolon, tab or pipe separators")
     choices.sort(key=lambda item: item[0], reverse=True)
     if len(choices) > 1 and choices[0][0] == choices[1][0]:
         raise ValueError("multiple plausible delimiters, supply one unambiguous table")
     _, delimiter, header, reader = choices[0]
+    if declaration and declaration[1] != delimiter:
+        raise ValueError("sep= declaration conflicts with the table header, confirm the original delimiter")
     if len(header) > MAX_COLUMNS:
         raise ValueError(f"header exceeds {MAX_COLUMNS} columns")
     records = []
@@ -190,7 +204,7 @@ def delimited(data):
             records.append((number, values))
             if len(records) > MAX_ROWS or len(values) > MAX_COLUMNS:
                 raise ValueError("split large tables into batches of at most 100000 rows and 128 columns")
-    return delimiter, header, records
+    return delimiter, header, records, encoding, declaration is not None
 
 
 def excel_date(value, base_1904):
@@ -511,7 +525,7 @@ def inspect_file(path, data, scales, options):
     try:
         if report["sha256"] in EXHIBITS:
             case, _ = EXHIBITS[report["sha256"]]
-            _, _, records = delimited(data)
+            _, _, records, _, _ = delimited(data)
             report.update(kind="exhibit_csv", public_case=case, observations=len(records))
         elif data.startswith(b"%PDF-"):
             report["kind"] = "pdf"
@@ -529,8 +543,10 @@ def inspect_file(path, data, scales, options):
             if not report["tables"]:
                 raise ValueError("no data rows, supply a populated workbook")
         elif suffix in (".csv", ".tsv", ".txt", ".psv") or not suffix:
-            delimiter, header, records = delimited(data)
-            report.update(kind="csv" if delimiter == "," else "delimited", delimiter=delimiter)
+            delimiter, header, records, encoding, declared = delimited(data)
+            native_csv = delimiter == "," and encoding == "UTF-8" and not declared
+            report.update(kind="csv" if native_csv else "delimited", delimiter=delimiter, encoding=encoding,
+                          delimiter_source="sep=" if declared else "header")
             report["tables"].append(analyze(report["kind"], header, records, scales, **options))
     except (ValueError, csv.Error, zipfile.BadZipFile, ET.ParseError, NotImplementedError, zlib.error) as error:
         issue(report, "unreadable_table", "provide an unambiguous values-only UTF-8 CSV", detail=str(error))
