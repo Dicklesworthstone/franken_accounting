@@ -42,6 +42,19 @@ const SHARED_COMMANDS: [&str; 4] = ["inclusion", "prefix", "balance", "consisten
 /// Commands only this binary's own parser verifies.
 const RAW_ONLY_COMMANDS: [&str; 3] = ["document", "redacted-view", "evidence"];
 
+/// Keep discovery and recovery tied to the same names as dispatch.
+pub(super) fn commands() -> impl Iterator<Item = &'static str> {
+    LIBRARY_COMMANDS
+        .into_iter()
+        .chain(SHARED_COMMANDS)
+        .chain(RAW_ONLY_COMMANDS)
+}
+
+/// Only called for validated witness help paths ending in `--help`.
+pub(super) fn witness_help(args: &[OsString]) -> String {
+    witness::run(args).stdout
+}
+
 /// Whether `args` are the library grammar's: a bare invocation, any library
 /// anchor flag, a library-only command, a shared command named positionally,
 /// or an unknown command that names no `--proof` (the library suggests the

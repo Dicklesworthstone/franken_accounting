@@ -797,9 +797,14 @@ fn distance(a: &str, b: &str) -> usize {
     d[a.len()][b.len()]
 }
 
-fn closest<'a>(word: &str, candidates: &[&'a str]) -> Option<&'a str> {
+/// A spelling hint for the CLI, including the executable's extra commands.
+/// The caller must never execute the suggestion in place of the original.
+#[must_use]
+pub fn closest<'a>(word: &str, candidates: &[&'a str]) -> Option<&'a str> {
+    let len = word.chars().count();
     candidates
         .iter()
+        .filter(|c| len.abs_diff(c.chars().count()) <= 2)
         .map(|c| (distance(word, c), *c))
         .filter(|(d, _)| *d <= 2)
         .min()
@@ -2415,8 +2420,8 @@ fn run_command(args: &Args, read: Read<'_>) -> Result<Vec<Check>, Usage> {
 
 fn unreachable_command(cmd: &str) -> Result<Vec<Check>, Usage> {
     let hint = closest(cmd, &COMMANDS).map_or_else(
-        || "run `fa-verify --help`".to_string(),
-        |c| format!("did you mean `{c}`?"),
+        || "run `fa-verify help --json`".to_string(),
+        |c| format!("did you mean `{c}`? run `fa-verify help {c} --json`"),
     );
     Err(usage(format!("unknown command `{cmd}`"), hint))
 }

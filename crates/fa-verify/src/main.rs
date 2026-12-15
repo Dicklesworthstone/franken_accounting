@@ -33,6 +33,7 @@ const MAX_PROOF_BYTES: usize = fa_verify::migration_balance::MAX_BALANCE_PROOF_B
 const HELP: &str = "fa-verify — independent verification of raw accounting proofs
 
 Usage:
+  fa-verify help [COMMAND [SUBCOMMAND ...]] --json
   fa-verify inclusion --proof FILE --checkpoint TRUSTED_FILE [--json]
   fa-verify prefix --proof FILE --checkpoint TRUSTED_FILE [--json]
   fa-verify balance --proof FILE --checkpoint TRUSTED_FILE [--json]
@@ -144,7 +145,11 @@ impl Failure {
     }
 
     fn json(&self) -> String {
-        object([
+        self.json_with_fix(None)
+    }
+
+    fn json_with_fix(&self, fix: Option<&str>) -> String {
+        let fields = [
             ("class", quote(self.class)),
             ("event", quote("error")),
             ("exit", self.exit.to_string()),
@@ -152,7 +157,8 @@ impl Failure {
             ("refusal_id", "null".into()),
             ("v", "1".into()),
             ("verified", "false".into()),
-        ])
+        ];
+        object(fields.into_iter().chain(fix.map(|s| ("fix", quote(s)))))
     }
 }
 
@@ -201,8 +207,9 @@ fn parse(args: &[OsString]) -> Result<Request, Failure> {
             Some("--next-checkpoint") => ("--next-checkpoint", &mut next_checkpoint),
             _ => {
                 return Err(Failure::usage(format!(
-                    "unknown argument {:?}; run fa-verify --help",
-                    argument
+                    "unknown argument {:?}; run fa-verify help {} --json",
+                    argument,
+                    kind.name()
                 )));
             }
         };
@@ -925,38 +932,199 @@ fn version_output(json: bool) -> String {
     }
 }
 
+const SUBCOMMANDS: [&str; 6] = [
+    "evidence allocation",
+    "evidence production",
+    "evidence production documents",
+    "witness bundle",
+    "witness index",
+    "witness rotate",
+];
+
+/// Extract the command's existing synopsis and indented continuations,
+/// including the anchor choices for proofs that admit both grammars.
+fn proof_help(command: &str) -> Result<String, Failure> {
+    let usage = fa_verify::cli::USAGE;
+    let mut lines = usage.lines().skip_while(|line| {
+        !line.starts_with("  ") || line.split_whitespace().next() != Some(command)
+    });
+    let Some(first) = lines.next() else {
+        return Err(Failure::usage("unknown help topic"));
+    };
+    let mut text = format!("fa-verify {}", first.trim());
+    for line in lines.take_while(|line| line.starts_with("    ")) {
+        text.push('\n');
+        text.push_str(line.trim());
+    }
+    text.push_str("\n--json for a machine report, --hex for hexadecimal inputs.");
+    if let Some(raw) = HELP.lines().find(|line| {
+        line.starts_with("  fa-verify ") && line.split_whitespace().nth(1) == Some(command)
+    }) {
+        if let Some(anchor) = usage.split("\n\n").find(|s| s.starts_with("ANCHOR ")) {
+            text.push('\n');
+            text.push_str(anchor);
+        }
+        text.push_str("\nUnsigned raw proof with an independently trusted 80-byte checkpoint:\n");
+        text.push_str(raw.trim());
+        if command == "balance" {
+            text.push_str("\nRequire balance_complete. To bind your own scope use --expect-account HEX32 --expect-unit U32 --expect-through DAY|none [--expect-debits I128 --expect-credits I128].");
+        }
+    }
+    Ok(text)
+}
+
+/// Dispatch only a validated help path. No user-specified option or input
+/// ever reaches a verifier through discovery.
+fn topic_help(path: &[&str]) -> Result<String, Failure> {
+    let Some(&command) = path.first() else {
+        return Ok("fa-verify help <command> [subcommand ...] --json".into());
+    };
+    let known = if path.len() == 1 {
+        library_cli::commands().any(|name| command == name)
+    } else {
+        SUBCOMMANDS
+            .iter()
+            .any(|s| s.split(' ').eq(path.iter().copied()))
+    };
+    if !known {
+        return Err(Failure::usage(
+            "unknown help topic or extra arguments; run fa-verify help --json",
+        ));
+    }
+    let mut args: Vec<OsString> = path.iter().map(OsString::from).collect();
+    args.push("--help".into());
+    match command {
+        "document" => document_args::run(&args, false),
+        "redacted-view" => redacted_view_cli::run(&args[1..], false),
+        "evidence" => evidence_args::run(&args, false),
+        "witness" => Ok(library_cli::witness_help(&args)),
+        _ => proof_help(command),
+    }
+}
+
+fn discovery(args: &[OsString], json: bool) -> Result<String, Failure> {
+    let words: Vec<_> = args
+        .iter()
+        .filter(|a| *a != "--json")
+        .map(|a| a.to_str().unwrap_or_default())
+        .collect();
+    if args.len() - words.len() > 1 {
+        return Err(Failure::usage("--json may be supplied only once"));
+    }
+    let path = match words.as_slice() {
+        ["--version" | "-V"] => return Ok(version_output(json)),
+        ["help" | "--help" | "-h", path @ ..] | [path @ .., "--help" | "-h"] => path,
+        _ => {
+            return Err(Failure::usage(
+                "run fa-verify help [COMMAND] --json or fa-verify --version --json",
+            ));
+        }
+    };
+    if !json && path.is_empty() {
+        return Ok(format!("{HELP}\n\n{}", library_cli::usage()));
+    }
+    let usage = topic_help(path)?;
+    if !json {
+        return Ok(usage.trim_end().into());
+    }
+    let topic = path.join(" ");
+    let mut fields = vec![
+        ("event", quote("help")),
+        ("tool", quote("fa-verify")),
+        ("v", "1".into()),
+        ("usage", quote(usage.trim_end())),
+        (
+            "trust",
+            quote(
+                "Obtain expected values, keys and trusted checkpoints independently of the proof.",
+            ),
+        ),
+        (
+            "exit_codes",
+            object([
+                ("0", quote("verified or informational")),
+                ("2", quote("usage")),
+                ("5", quote("input/output")),
+                ("8", quote("verification failed")),
+            ]),
+        ),
+    ];
+    if path.is_empty() {
+        fields.push(("commands", array(library_cli::commands().map(quote))));
+        fields.push(("subcommands", array(SUBCOMMANDS.into_iter().map(quote))));
+    } else {
+        fields.push(("command", quote(&topic)));
+    }
+    Ok(object(fields))
+}
+
+/// Suggest only commands from our grammar. Never copy paths or flags into
+/// a command an agent may execute verbatim.
+fn usage_fix(args: &[OsString]) -> String {
+    let mut words = args
+        .iter()
+        .filter_map(|arg| arg.to_str())
+        .filter(|word| !matches!(*word, "--json" | "--help" | "-h" | "help"));
+    let Some(first) = words.next() else {
+        return "fa-verify help --json".into();
+    };
+    let names = library_cli::commands().collect::<Vec<_>>();
+    let Some(mut topic) = fa_verify::cli::closest(first, &names) else {
+        return "fa-verify help --json".into();
+    };
+    for word in words {
+        let Some(next) = SUBCOMMANDS.iter().find(|s| {
+            s.strip_prefix(topic)
+                .and_then(|tail| tail.strip_prefix(' '))
+                == Some(word)
+        }) else {
+            break;
+        };
+        topic = next;
+    }
+    format!("fa-verify help {topic} --json")
+}
+
+/// The proof parsers expect the entire command path first. Move only a
+/// leading switch past that path, never over a filename, flag value or `--`.
+/// Keep any duplicate in place for the parser's normal refusal.
+fn place_leading_json(args: &mut [OsString]) {
+    let [flag, action, ..] = args else { return };
+    if flag != "--json" || !library_cli::commands().any(|name| action == name) {
+        return;
+    }
+    let width = SUBCOMMANDS
+        .iter()
+        .filter_map(|topic| {
+            let words = topic.split(' ');
+            let count = words.clone().count();
+            words
+                .eq(args[1..]
+                    .iter()
+                    .take(count)
+                    .map(|a| a.to_str().unwrap_or_default()))
+                .then_some(count)
+        })
+        .max()
+        .unwrap_or(1);
+    args[..=width].rotate_left(1);
+}
+
 fn main() -> ExitCode {
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    // Signed checkpoints, scopes, states, documents' public commitments and
-    // evidence bundles are the library grammar's (see library_cli).
-    if library_cli::handles(&args) {
-        return library_cli::run(args);
-    }
-    if (args.len() == 1 && matches!(args[0].to_str(), Some("--version" | "-V")))
-        || (args.len() == 2
-            && matches!(args[0].to_str(), Some("--version" | "-V"))
-            && args[1].to_str() == Some("--json"))
-    {
-        let json = args.len() == 2;
-        return match output(&version_output(json)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                diagnostic(&error.to_string());
-                ExitCode::from(5)
-            }
-        };
-    }
-    if args.len() == 1 && matches!(args[0].to_str(), Some("--help" | "-h" | "help")) {
-        return match output(&format!("{HELP}\n\n{}", library_cli::usage())) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                diagnostic(&error.to_string());
-                ExitCode::from(5)
-            }
-        };
-    }
+    let mut args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    place_leading_json(&mut args);
     let json = args.iter().any(|argument| argument == "--json");
-    let result = if args.first().and_then(|arg| arg.to_str()) == Some("redacted-view") {
+    let first = args
+        .iter()
+        .find(|arg| *arg != "--json")
+        .and_then(|arg| arg.to_str());
+    let result = if matches!(first, Some("help" | "--version" | "-V"))
+        || args.iter().any(|arg| arg == "--help" || arg == "-h")
+    {
+        discovery(&args, json)
+    } else if library_cli::handles(&args) {
+        return library_cli::run(args);
+    } else if args.first().and_then(|arg| arg.to_str()) == Some("redacted-view") {
         redacted_view_cli::run(&args[1..], json)
     } else if args.first().and_then(|arg| arg.to_str()) == Some("document") {
         document_args::run(&args, json)
@@ -976,11 +1144,15 @@ fn main() -> ExitCode {
             }
         },
         Err(failure) => {
-            if json && let Err(error) = output(&failure.json()) {
+            let fix = (failure.exit == 2).then(|| usage_fix(&args));
+            if json && let Err(error) = output(&failure.json_with_fix(fix.as_deref())) {
                 diagnostic(&format!("{}; output: {error}", failure.message));
                 return ExitCode::from(5);
             }
             diagnostic(&failure.message);
+            if !json && let Some(fix) = fix {
+                diagnostic(&format!("fix: {fix}"));
+            }
             ExitCode::from(failure.exit)
         }
     }

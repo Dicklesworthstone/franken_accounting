@@ -104,6 +104,129 @@ fn failure(output: &Output, code: i32, class: &str) -> String {
     stdout
 }
 
+fn information(args: &[&str], event: &str) -> String {
+    let output = run(args);
+    assert_eq!(output.status.code(), Some(0), "{args:?}: {output:?}");
+    assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    let text = String::from_utf8(output.stdout).expect("UTF-8 information");
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains(&format!("\"event\":\"{event}\"")), "{text}");
+    assert!(text.contains("\"v\":1"), "{text}");
+    assert!(!text.contains("\"verified\":true"), "{text}");
+    text
+}
+
+#[test]
+fn machine_discovery_is_compact_deterministic_and_distinct_from_verification() {
+    let index = information(&["help", "--json"], "help");
+    assert_eq!(index, information(&["--json", "--help"], "help"));
+    assert_eq!(index, information(&["-h", "--json"], "help"));
+    assert!(index.len() < 1024, "{index}");
+    assert!(index.contains("\"8\":\"verification failed\""), "{index}");
+    assert!(index.contains("fa-verify help <command>"), "{index}");
+    assert_eq!(
+        information(&["--json", "--version"], "version"),
+        information(&["--version", "--json"], "version")
+    );
+    for (topic, expected) in [
+        ("access-log", "--after-seq"),
+        ("state", "<state>"),
+        ("checkpoint", "--quorum"),
+        ("scope", "--account"),
+        ("doc-commit", "--kind"),
+        ("bundle", "--expect-checkpoint"),
+        ("report", "--pin-installment"),
+        ("scenario", "--scenario-request"),
+        ("ads", "--require-entry-ids"),
+        ("saft", "--expect-turnover"),
+        ("multi-book", "--require-sources"),
+        ("solvency", "--pin-credit"),
+        ("inclusion", "--unsigned-checkpoint"),
+        ("consistency", "--next-checkpoint"),
+        ("balance", "--expect-through"),
+        ("prefix", "--proof FILE"),
+        ("document", "--chunks"),
+        ("redacted-view", "--expect-chunks"),
+        ("evidence", "--expect-entry"),
+        ("evidence allocation", "--proof"),
+        ("evidence production", "--expect-known-at"),
+        ("evidence production documents", "--expect-known-at"),
+        ("witness", "--quorum"),
+        ("witness bundle", "--expect-scope"),
+        ("witness index", "--baseline-prefix"),
+        ("witness rotate", "--next-quorum"),
+    ] {
+        assert!(index.contains(&format!("\"{topic}\"")), "{index}");
+        let words = topic.split(' ');
+        let mut prefix = vec!["--json", "help"];
+        prefix.extend(words.clone());
+        let scoped = information(&prefix, "help");
+        let mut suffix = words.collect::<Vec<_>>();
+        suffix.extend(["--help", "--json"]);
+        assert_eq!(scoped, information(&suffix, "help"));
+        assert!(
+            scoped.contains(&format!("\"command\":\"{topic}\"")),
+            "{scoped}"
+        );
+        assert!(scoped.contains(expected), "{topic} {expected}: {scoped}");
+        assert!(!scoped.contains("commands:"), "{scoped}");
+    }
+}
+
+#[test]
+fn typo_and_mixed_help_refuse_before_io_and_suggest_an_executable_safe_retry() {
+    for (args, retry) in [
+        (vec!["help", "madeup", "--json"], "fa-verify help --json"),
+        (
+            vec!["balnace", "--proof", "absent", "--json"],
+            "fa-verify help balance --json",
+        ),
+        (
+            vec!["--json", "help", "bundel"],
+            "fa-verify help bundle --json",
+        ),
+        (
+            vec!["state", "absent", "--help", "--json"],
+            "fa-verify help state --json",
+        ),
+        (
+            vec!["--json", "witness", "index", "absent", "--help"],
+            "fa-verify help witness index --json",
+        ),
+        (
+            vec!["evidence", "production", "typo", "--help", "--json"],
+            "fa-verify help evidence production --json",
+        ),
+        (vec!["help", "--json", "--json"], "fa-verify help --json"),
+    ] {
+        let text = failure(&run(&args), 2, "usage");
+        assert!(text.contains(&format!("\"fix\":\"{retry}\"")), "{text}");
+        assert!(!text.contains("absent"), "{text}");
+        let follow = retry.split_whitespace().skip(1).collect::<Vec<_>>();
+        information(&follow, "help");
+    }
+}
+
+#[test]
+fn unavailable_stdout_is_an_io_failure_for_discovery_and_usage() {
+    for args in [
+        ["help", "--json"],
+        ["--version", "--json"],
+        ["--typo", "--json"],
+    ] {
+        let (reader, writer) = std::io::pipe().expect("create pipe");
+        drop(reader); // Deterministic broken pipe before the child starts.
+        let out = Command::new(env!("CARGO_BIN_EXE_fa-verify"))
+            .args(args)
+            .stdout(writer)
+            .output()
+            .expect("run with unavailable stdout");
+        assert_eq!(out.status.code(), Some(5), "{args:?}: {out:?}");
+        assert!(!out.stderr.is_empty());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
+    }
+}
+
 fn checkpoints(dir: &Path) -> (PathBuf, PathBuf) {
     // These pre-existing frozen states are the test operator's independently
     // pinned anchors. No producer crate or generated accounting fixture is
@@ -114,6 +237,55 @@ fn checkpoints(dir: &Path) -> (PathBuf, PathBuf) {
         write(dir, "old.checkpoint", &old.encode()),
         write(dir, "current.checkpoint", &current.encode()),
     )
+}
+
+#[test]
+fn leading_json_preserves_proof_reports_and_nested_usage_errors() {
+    let dir = directory("global-json");
+    let state = write(&dir, "state", &vector("state"));
+    let proof = write(&dir, "inclusion", &vector("inclusion"));
+    let (_, anchor) = checkpoints(&dir);
+    let state = state.to_str().unwrap();
+    let proof = proof.to_str().unwrap();
+    let anchor = anchor.to_str().unwrap();
+    for (args, code) in [
+        (vec!["state", state], 0),
+        (
+            vec!["inclusion", "--proof", proof, "--checkpoint", anchor],
+            0,
+        ),
+        (
+            vec![
+                "inclusion",
+                proof,
+                "--checkpoint",
+                anchor,
+                "--unsigned-checkpoint",
+            ],
+            0,
+        ),
+        (vec!["evidence", "allocation"], 2),
+        (vec!["evidence", "production", "documents"], 2),
+        (vec!["witness", "bundle"], 2),
+        (vec!["witness", "index"], 2),
+        (vec!["witness", "rotate"], 2),
+        (vec!["inclusion", "--proof", "--checkpoint", anchor], 2),
+        (vec!["state", "--", state], 2),
+    ] {
+        let mut leading = vec!["--json"];
+        leading.extend(&args);
+        let mut trailing = args.clone();
+        trailing.push("--json");
+        let actual = run(&leading);
+        let expected = run(&trailing);
+        assert_eq!(actual.status.code(), Some(code), "{args:?}: {actual:?}");
+        assert_eq!(actual, expected, "{args:?}");
+        assert!(actual.stdout.starts_with(b"{"), "{args:?}");
+        leading.push("--json");
+        let duplicate = run(&leading);
+        assert_eq!(duplicate.status.code(), Some(2), "{leading:?}");
+        assert!(duplicate.stdout.starts_with(b"{"), "{leading:?}");
+    }
 }
 
 #[test]
