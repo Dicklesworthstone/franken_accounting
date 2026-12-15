@@ -1,0 +1,14 @@
+tier0 v1
+verdict=pass
+commit=9f0b83e96704572cdaae459e1b04f12d8d5bffb6
+tree=e2568fc78835443449e97fd9aaa9dfd35b3bd944
+lane=remote
+host=mac-studio:Darwin-arm64
+worker=ovh-a
+toolchain=rustc 1.100.0-nightly (908501772 2026-08-30)
+fmt_status=PASS
+fmt_seconds=7
+check_status=PASS
+check_seconds=33
+log_dir=/Users/jemanuel/.local/state/franken_accounting/suite.nKxpXBMp/settled
+recorded_utc=2026-12-15T09:24:55Z
