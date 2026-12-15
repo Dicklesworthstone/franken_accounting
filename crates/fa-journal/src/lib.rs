@@ -83,6 +83,7 @@ pub mod sweep;
 pub mod temporal;
 pub mod upload;
 pub mod usage;
+pub mod witness_policy;
 
 pub use account_role::{
     AccountRoleControl, AccountRoleRecorded, AccountRoleSpec, AccountRoles, account_roles_at,
@@ -305,6 +306,14 @@ pub use upload::{
     PreparedUpload, UploadPreparation, UploadRequest, prepare_upload, upload_document,
 };
 pub use usage::{UsageCell, UsageDebit, UsageKey, UsageVerification, verify_usage};
+pub use witness_policy::{
+    ActiveWitnessPolicy, MAX_WITNESS_KEYS, MAX_WITNESS_POLICY_GENERATIONS,
+    SCHEMA_CHANGE_WITNESS_POLICY, WITNESS_POLICY_DOMAIN, WITNESS_POLICY_VERSION, WitnessAnchor,
+    WitnessPolicyActivated, WitnessPolicyActivationRequest, WitnessPolicyRecord,
+    activate_witness_policy, witness_authorized_for_checkpoint, witness_policy, witness_policy_at,
+    witness_policy_chain_at, witness_policy_proposal, witness_policy_slot_vid,
+    witness_signer_key_id,
+};
 
 pub use projections::{ProjectionVerification, verify_projections};
 

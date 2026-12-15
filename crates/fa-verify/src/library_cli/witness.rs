@@ -11,9 +11,9 @@ use std::path::PathBuf;
 
 use fa_verify::checkpoint::signer_key_id;
 use fa_verify::checkpoint::witness::{
-    AdvanceStatus, MAX_WITNESS_CONSISTENCY_BYTES, MAX_WITNESSED_CHECKPOINT_BYTES,
-    RecipientWitnessPolicy, WitnessedCheckpoint, verify_checkpoint_advance,
-    verify_witnessed_checkpoint,
+    AdvanceStatus, MAX_WITNESS_CONSISTENCY_BYTES, MAX_WITNESS_POLICY_BYTES,
+    MAX_WITNESSED_CHECKPOINT_BYTES, RecipientWitnessPolicy, WitnessedCheckpoint,
+    verify_checkpoint_advance, verify_witnessed_checkpoint,
 };
 use fa_verify::cli::Output;
 
@@ -23,6 +23,9 @@ pub(super) const HELP: &str = "Recipient-owned checkpoint witness quorum:
   fa-verify witness --checkpoint SIGNED_FILE --expect-book HEX32 \\
     --expect-branch HEX32 --expect-policy HEX64 --publisher-key HEX64 \\
     --witness-key HEX64 [--witness-key HEX64 ...] --quorum N [--json]
+  fa-verify witness --checkpoint SIGNED_FILE --expect-book HEX32 \\
+    --expect-branch HEX32 --publisher-key HEX64 --policy-file POLICY_FILE \\
+    [--expect-policy HEX64] [--json]
 
 To bind a production to this trust decision: fa-verify witness bundle --help
 To verify an index from a retained baseline and suffix: fa-verify witness index --help
@@ -146,8 +149,8 @@ fn quorum(value: &OsString) -> Result<usize, Failure> {
 }
 
 fn parse(args: &[OsString]) -> Result<Request, Failure> {
-    let (mut path, mut book, mut branch, mut policy, mut publisher, mut threshold) =
-        (None, None, None, None, None, None);
+    let (mut path, mut book, mut branch, mut policy, mut policy_file, mut publisher, mut threshold) =
+        (None, None, None, None, None, None, None);
     let (mut previous, mut previous_body, mut consistency) = (None, None, None);
     let mut recorded_prefix = None;
     let mut witnesses = Vec::new();
@@ -171,6 +174,7 @@ fn parse(args: &[OsString]) -> Result<Request, Failure> {
                 | "--expect-book"
                 | "--expect-branch"
                 | "--expect-policy"
+                | "--policy-file"
                 | "--publisher-key"
                 | "--witness-key"
                 | "--quorum"
@@ -202,6 +206,7 @@ fn parse(args: &[OsString]) -> Result<Request, Failure> {
                 "--expect-book" => &mut book,
                 "--expect-branch" => &mut branch,
                 "--expect-policy" => &mut policy,
+                "--policy-file" => &mut policy_file,
                 "--publisher-key" => &mut publisher,
                 "--previous" => &mut previous,
                 "--expect-previous-body" => &mut previous_body,
@@ -232,17 +237,39 @@ fn parse(args: &[OsString]) -> Result<Request, Failure> {
     let path = PathBuf::from(required(path, "--checkpoint")?);
     let book = fixed::<16>(required(book, "--expect-book")?, "--expect-book")?;
     let branch = fixed::<16>(required(branch, "--expect-branch")?, "--expect-branch")?;
-    let policy_id = fixed::<32>(required(policy, "--expect-policy")?, "--expect-policy")?;
     let publisher = fixed::<32>(required(publisher, "--publisher-key")?, "--publisher-key")?;
-    let threshold = quorum(required(threshold, "--quorum")?)?;
-    let policy =
-        RecipientWitnessPolicy::new(book, branch, policy_id, publisher, &witnesses, threshold)
-            .map_err(|error| Failure::usage(error.to_string()))?;
+    let (policy, witness_count) = if let Some(policy_path) = policy_file {
+        if !witnesses.is_empty() || threshold.is_some() {
+            return Err(Failure::usage(
+                "--policy-file cannot be combined with --witness-key or --quorum",
+            ));
+        }
+        let expected_oid = policy
+            .map(|value| fixed::<32>(value, "--expect-policy"))
+            .transpose()?;
+        let policy_bytes = read_bounded(&PathBuf::from(policy_path), MAX_WITNESS_POLICY_BYTES)?;
+        let (policy, decoded) = RecipientWitnessPolicy::from_policy_record(
+            &policy_bytes,
+            book,
+            branch,
+            publisher,
+            expected_oid,
+        )
+        .map_err(|error| Failure::usage(error.to_string()))?;
+        (policy, decoded.anchors.len())
+    } else {
+        let policy_id = fixed::<32>(required(policy, "--expect-policy")?, "--expect-policy")?;
+        let threshold = quorum(required(threshold, "--quorum")?)?;
+        let policy =
+            RecipientWitnessPolicy::new(book, branch, policy_id, publisher, &witnesses, threshold)
+                .map_err(|error| Failure::usage(error.to_string()))?;
+        (policy, witnesses.len())
+    };
     Ok(Request {
         path,
         policy,
         publisher_id: signer_key_id(&publisher),
-        witness_count: witnesses.len(),
+        witness_count,
         advance,
     })
 }

@@ -371,6 +371,7 @@ struct PrefixSummary {
     kinds: LeafKinds,
     scope_root: Digest,
     latest_time: Option<Oid>,
+    latest_witness_policy: Option<Oid>,
 }
 
 impl PrefixSummary {
@@ -383,18 +384,28 @@ impl PrefixSummary {
         let suffix = &journal.leaves[previous.map_or(0, |p| p.leaves)..];
         let mut kinds = previous.map_or_else(LeafKinds::default, |p| p.kinds);
         let mut latest_time = previous.and_then(|p| p.latest_time);
+        let mut latest_witness_policy = previous.and_then(|p| p.latest_witness_policy);
         let mut new_scope_tuples = false;
         for leaf in suffix {
             kinds.observe(&leaf.envelope);
             new_scope_tuples |=
                 leaf.envelope.effective_day.is_some() && !leaf.envelope.account_vids.is_empty();
-            // Inspect every new entry: a TimeTick under the wrong class must
-            // not be skipped, and a later valid tick cannot mask a bad one.
+            // Inspect every new entry: a TimeTick or WitnessPolicy under the wrong
+            // class must not be skipped, and a later valid control cannot mask a bad one.
             if bind_time && leaf.envelope.is_entry() {
                 work.publication_time_entries = work.publication_time_entries.saturating_add(1);
-                if let Some(oid) = leaf_time_evidence(journal, leaf)? {
+                let (time_oid, policy_oid) = inspect_entry_leaf(journal, leaf)?;
+                if let Some(oid) = time_oid {
                     latest_time = Some(oid);
                 }
+                if let Some(oid) = policy_oid {
+                    latest_witness_policy = Some(oid);
+                }
+            } else if leaf.envelope.is_entry()
+                && leaf.envelope.class == EntryClass::POLICY_CONTROL
+                && let Some(oid) = leaf_witness_policy(journal, leaf)?
+            {
+                latest_witness_policy = Some(oid);
             }
         }
         let scope_root = match previous {
@@ -409,6 +420,7 @@ impl PrefixSummary {
             kinds,
             scope_root,
             latest_time,
+            latest_witness_policy,
         })
     }
 
@@ -427,7 +439,7 @@ impl PrefixSummary {
                 state_oid: *state_oid,
                 scope_index_root: self.scope_root,
                 substrate_chain_commitment: chain_commitment(db, ctx, book, journal.through_seq)?,
-                witness_policy_oid: None,
+                witness_policy_oid: self.latest_witness_policy,
                 time_evidence_oid: self.latest_time,
             },
             signer,
@@ -435,12 +447,89 @@ impl PrefixSummary {
     }
 }
 
-fn leaf_time_evidence(journal: &Journal, leaf: &Leaf) -> Result<Option<Oid>, KernelError> {
+fn inspect_entry_leaf(
+    journal: &Journal,
+    leaf: &Leaf,
+) -> Result<(Option<Oid>, Option<Oid>), KernelError> {
     let Some(Record::Entry(entry)) = leaf.authenticated_record()? else {
         return Err(KernelError::Corrupt(
-            "checkpoint TimeEvidence is not its authenticated journal leaf".into(),
+            "checkpoint entry leaf is not its authenticated journal record".into(),
         ));
     };
+    let time_oid = leaf_time_evidence_from_entry(journal, leaf, &entry)?;
+    let policy_oid = leaf_witness_policy_from_entry(journal, leaf, &entry)?;
+    Ok((time_oid, policy_oid))
+}
+
+fn leaf_witness_policy(journal: &Journal, leaf: &Leaf) -> Result<Option<Oid>, KernelError> {
+    let Some(Record::Entry(entry)) = leaf.authenticated_record()? else {
+        return Err(KernelError::Corrupt(
+            "checkpoint WitnessPolicy is not its authenticated journal leaf".into(),
+        ));
+    };
+    leaf_witness_policy_from_entry(journal, leaf, &entry)
+}
+
+fn leaf_witness_policy_from_entry(
+    journal: &Journal,
+    leaf: &Leaf,
+    entry: &fa_model::Entry,
+) -> Result<Option<Oid>, KernelError> {
+    let proposal = &entry.proposal;
+    let is_witness_policy = matches!(
+        proposal.control,
+        Some(ControlPayload::SchemaChange {
+            kind: fa_journal::SCHEMA_CHANGE_WITNESS_POLICY,
+            ..
+        })
+    );
+    if !is_witness_policy {
+        return Ok(None);
+    }
+    if proposal.class != EntryClass::POLICY_CONTROL {
+        return Err(KernelError::Corrupt(
+            "checkpoint WitnessPolicy class differs from its PolicyControl payload".into(),
+        ));
+    }
+    let Some(ControlPayload::SchemaChange {
+        kind: fa_journal::SCHEMA_CHANGE_WITNESS_POLICY,
+        canonical_bytes,
+    }) = &proposal.control
+    else {
+        return Ok(None);
+    };
+    let record = fa_journal::WitnessPolicyRecord::decode(canonical_bytes).map_err(|_| {
+        KernelError::Corrupt("checkpoint WitnessPolicy payload failed canonical decode".into())
+    })?;
+    let digest = record.policy_digest()?;
+    let expected_vid = fa_journal::witness_policy_slot_vid(journal.book_id, record.generation);
+    if proposal.book_id != journal.book_id
+        || proposal.branch_id != journal.branch_id
+        || record.book_id != journal.book_id
+        || record.branch_id != journal.branch_id
+        || leaf.envelope.commit_seq > journal.through_seq
+        || leaf.vid != expected_vid
+        || !matches!(
+            proposal.origin,
+            EntryOrigin::Control {
+                control_kind: ControlKind::POLICY_ACTIVATION,
+                spec_body_digest,
+            } if spec_body_digest == digest
+        )
+    {
+        return Err(KernelError::Corrupt(
+            "checkpoint WitnessPolicy identity, coordinate or origin differs from its policy"
+                .into(),
+        ));
+    }
+    Ok(Some(Oid(digest)))
+}
+
+fn leaf_time_evidence_from_entry(
+    journal: &Journal,
+    leaf: &Leaf,
+    entry: &fa_model::Entry,
+) -> Result<Option<Oid>, KernelError> {
     let proposal = &entry.proposal;
     let is_tick = matches!(proposal.control, Some(ControlPayload::TimeTick { .. }));
     if proposal.class != EntryClass::TIME_CONTROL && !is_tick {
@@ -1485,16 +1574,25 @@ fn shared_predecessor_check<V: asupersync::fs::Vfs + Clone>(
         return Ok(false);
     };
     let mut latest_time = None;
-    if stored_cp.checkpoint.body.time_evidence_oid.is_some() {
-        for leaf in &journal.leaves[..count] {
-            ctx.query()
-                .checkpoint()
-                .map_err(WriteTxnError::Interrupted)?;
-            if leaf.envelope.is_entry()
-                && let Some(oid) = leaf_time_evidence(journal, leaf)?
-            {
+    let mut latest_witness_policy = None;
+    let check_time = stored_cp.checkpoint.body.time_evidence_oid.is_some();
+    for leaf in &journal.leaves[..count] {
+        ctx.query()
+            .checkpoint()
+            .map_err(WriteTxnError::Interrupted)?;
+        if check_time && leaf.envelope.is_entry() {
+            let (time_oid, policy_oid) = inspect_entry_leaf(journal, leaf)?;
+            if let Some(oid) = time_oid {
                 latest_time = Some(oid);
             }
+            if let Some(oid) = policy_oid {
+                latest_witness_policy = Some(oid);
+            }
+        } else if leaf.envelope.is_entry()
+            && leaf.envelope.class == EntryClass::POLICY_CONTROL
+            && let Some(oid) = leaf_witness_policy(journal, leaf)?
+        {
+            latest_witness_policy = Some(oid);
         }
     }
     let body = CheckpointBody {
@@ -1506,7 +1604,7 @@ fn shared_predecessor_check<V: asupersync::fs::Vfs + Clone>(
             &journal.leaves[..count],
         ),
         substrate_chain_commitment: chain_commitment(db, ctx, book, prev.through_seq)?,
-        witness_policy_oid: None,
+        witness_policy_oid: latest_witness_policy,
         time_evidence_oid: stored_cp.checkpoint.body.time_evidence_oid.and(latest_time),
     };
     Ok(sign_checkpoint(body, signer)? == stored_cp.checkpoint)
@@ -1896,6 +1994,7 @@ fn shared_state_checks<V: asupersync::fs::Vfs + Clone>(
     let mut cursor = 0;
     let mut kinds = LeafKinds::default();
     let mut latest_time = None;
+    let mut latest_witness_policy = None;
     // Coverage upgrades activate evidence only after their predecessor's
     // prefix, so a valid chain's old populations are exact borrowed prefixes
     // of this newest journal. The MMR already stores their roots and peaks.
@@ -1932,10 +2031,14 @@ fn shared_state_checks<V: asupersync::fs::Vfs + Clone>(
                 .checkpoint()
                 .map_err(WriteTxnError::Interrupted)?;
             kinds.observe(&leaf.envelope);
-            if leaf.envelope.is_entry()
-                && let Some(oid) = leaf_time_evidence(&journal, leaf)?
-            {
-                latest_time = Some(oid);
+            if leaf.envelope.is_entry() {
+                let (time_oid, policy_oid) = inspect_entry_leaf(&journal, leaf)?;
+                if let Some(oid) = time_oid {
+                    latest_time = Some(oid);
+                }
+                if let Some(oid) = policy_oid {
+                    latest_witness_policy = Some(oid);
+                }
             }
         }
         cursor = count;
@@ -1952,7 +2055,7 @@ fn shared_state_checks<V: asupersync::fs::Vfs + Clone>(
                 &journal.leaves[..count],
             ),
             substrate_chain_commitment: chain_commitment(db, ctx, book, state.through_seq)?,
-            witness_policy_oid: None,
+            witness_policy_oid: latest_witness_policy,
             time_evidence_oid: stored_cp.checkpoint.body.time_evidence_oid.and(latest_time),
         };
         if sign_checkpoint(body, signer)? != stored_cp.checkpoint {

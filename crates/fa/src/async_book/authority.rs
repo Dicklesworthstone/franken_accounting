@@ -1129,4 +1129,151 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             )?))
         })
     }
+
+    /// Build the canonical `PolicyControl` proposal to activate or rotate a
+    /// book-level [`fa_journal::WitnessPolicyRecord`] (`fa-qtfd`). Two
+    /// independent Human approvers bind its `proposal_digest()` before
+    /// [`Self::activate_witness_policy`] commits it.
+    pub fn prepare_witness_policy(
+        &self,
+        preparer: VId,
+        record: &fa_journal::WitnessPolicyRecord,
+        effective_date: fa_time::DateDay,
+        idempotency_key: &[u8],
+        description: fa_model::Erasable<String>,
+    ) -> Result<fa_model::EntryPayload, BookError> {
+        Ok(fa_journal::witness_policy_proposal(
+            &self.context,
+            preparer,
+            record,
+            effective_date,
+            idempotency_key,
+            description,
+        )?)
+    }
+
+    /// Activate or rotate the book's journaled `WitnessPolicy` under dual Human
+    /// control (`policy-activate` SoD), validating every Ed25519 trust anchor
+    /// key and rejecting publisher-key reuse before commit (`fa-qtfd`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn activate_witness_policy(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        record: fa_journal::WitnessPolicyRecord,
+        proposal: fa_model::EntryPayload,
+        approvals: Vec<fa_model::ApprovalRef>,
+    ) -> Outcome<fa_journal::WitnessPolicyActivated> {
+        cx.commit().checkpoint().map_err(BookError::Context)?;
+        let publisher_public_key = self.checkpoint_public_key();
+        let req = fa_journal::WitnessPolicyActivationRequest {
+            record,
+            proposal,
+            capability,
+            approvals,
+            publisher_public_key,
+        };
+        Ok(
+            fa_journal::activate_witness_policy(&mut self.db, cx, &self.context, req, |pk| {
+                fa_notary::sign::ed25519::check_public_key(pk).map_err(|e| e.to_string())
+            })
+            .await?,
+        )
+    }
+
+    /// Doctrine-8 capability-admitted read of the active `WitnessPolicy` at the
+    /// current frontier (`None` before first activation).
+    pub fn current_witness_policy_for(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Option<fa_journal::ActiveWitnessPolicy>> {
+        let reach = fa_policy::Reach::whole_book(true);
+        if let Err(denial) =
+            fa_policy::admit_read(capability, capability.holder(), self.context.book_id)
+                .and_then(|()| fa_policy::reach(capability, &reach, None))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        self.query(cx, |db, context| {
+            if let Err(refusal) = fa_journal::policy::current_at(db, context, capability)? {
+                return Ok(Err(refusal));
+            }
+            Ok(Ok(fa_journal::witness_policy(db, context)?))
+        })
+    }
+
+    /// Doctrine-8 capability-admitted read of the active `WitnessPolicy` as
+    /// known at recorded sequence `at`.
+    pub fn witness_policy_at_for(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
+        at: CommitSeq,
+    ) -> Outcome<Option<fa_journal::ActiveWitnessPolicy>> {
+        let mut reach = fa_policy::Reach::whole_book(true);
+        reach.observes = fa_policy::Observes::At(at);
+        if let Err(denial) =
+            fa_policy::admit_read(capability, capability.holder(), self.context.book_id)
+                .and_then(|()| fa_policy::reach(capability, &reach, None))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        self.query(cx, |db, context| {
+            let head = match fa_journal::policy::current_at(db, context, capability)? {
+                Ok(current) => current.at(),
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if at > head {
+                return Ok(Err(Refusal::new(
+                    fa_journal::refusal::code::COORDINATE,
+                    fa_journal::exit::REFUSAL,
+                    format!(
+                        "recorded sequence {} is beyond the book's current head {}",
+                        at.0, head.0
+                    ),
+                    "plan §7.1 (known-at cannot exceed the book's committed frontier)",
+                    format!("select --as-known-at <= {}", head.0),
+                )));
+            }
+            Ok(Ok(fa_journal::witness_policy_at(db, context, at)?))
+        })
+    }
+
+    /// Doctrine-8 capability-admitted read of the complete `WitnessPolicy`
+    /// generation chain as known at recorded sequence `at`.
+    pub fn witness_policy_history_at_for(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
+        at: CommitSeq,
+    ) -> Outcome<Vec<fa_journal::ActiveWitnessPolicy>> {
+        let mut reach = fa_policy::Reach::whole_book(true);
+        reach.observes = fa_policy::Observes::At(at);
+        if let Err(denial) =
+            fa_policy::admit_read(capability, capability.holder(), self.context.book_id)
+                .and_then(|()| fa_policy::reach(capability, &reach, None))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        self.query(cx, |db, context| {
+            let head = match fa_journal::policy::current_at(db, context, capability)? {
+                Ok(current) => current.at(),
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if at > head {
+                return Ok(Err(Refusal::new(
+                    fa_journal::refusal::code::COORDINATE,
+                    fa_journal::exit::REFUSAL,
+                    format!(
+                        "recorded sequence {} is beyond the book's current head {}",
+                        at.0, head.0
+                    ),
+                    "plan §7.1 (known-at cannot exceed the book's committed frontier)",
+                    format!("select --as-known-at <= {}", head.0),
+                )));
+            }
+            Ok(Ok(fa_journal::witness_policy_chain_at(db, context, at)?))
+        })
+    }
 }

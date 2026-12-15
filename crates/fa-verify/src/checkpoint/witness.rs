@@ -38,9 +38,184 @@ use std::collections::BTreeSet;
 use std::fmt;
 
 use super::{CheckpointError, SignedCheckpoint, signer_key_id, verify_checkpoint};
+use crate::blake3::hash_parts;
+use crate::codec::Reader;
 use crate::ed25519;
 use crate::proof::{Checkpoint, VerifyError};
 use crate::tree::Digest;
+
+/// Domain string for canonical `fa:witness-policy:v1` policy commitments.
+pub const WITNESS_POLICY_DOMAIN: &[u8] = b"fa:witness-policy:v1";
+
+/// Maximum encoded size of a canonical `fa:witness-policy:v1` policy document
+/// (63 anchors × (32 + 4 + 128) + header + 512-byte justification < 16 KiB).
+pub const MAX_WITNESS_POLICY_BYTES: usize = 16 * 1024;
+
+/// One decoded trust anchor from a canonical `fa:witness-policy:v1` record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedWitnessAnchor {
+    pub public_key: [u8; 32],
+    pub key_id: Digest,
+    pub label: String,
+}
+
+/// Decoded canonical `fa:witness-policy:v1` witness policy record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedWitnessPolicy {
+    pub book_id: [u8; 16],
+    pub branch_id: [u8; 16],
+    pub generation: u32,
+    pub previous_policy_oid: Option<Digest>,
+    pub quorum: usize,
+    pub anchors: Vec<DecodedWitnessAnchor>,
+    pub overlap_through_seq: Option<u64>,
+    pub justification: String,
+    pub policy_oid: Digest,
+}
+
+/// Decode and structurally validate a canonical `fa:witness-policy:v1` byte
+/// payload, verifying every anchor's Ed25519 curve point and strict ascending
+/// key-id ordering.
+pub fn decode_witness_policy_record(bytes: &[u8]) -> Result<DecodedWitnessPolicy, WitnessError> {
+    if bytes.len() > MAX_WITNESS_POLICY_BYTES {
+        return Err(WitnessError::InputLimit("witness policy"));
+    }
+    let mut r = Reader::new(bytes);
+    let version = r
+        .u16("witness_policy.version")
+        .map_err(VerifyError::Decode)?;
+    if version != 1 {
+        return Err(WitnessError::Policy("unsupported witness policy version"));
+    }
+    let book_id = r
+        .fixed::<16>("witness_policy.book_id")
+        .map_err(VerifyError::Decode)?;
+    let branch_id = r
+        .fixed::<16>("witness_policy.branch_id")
+        .map_err(VerifyError::Decode)?;
+    if branch_id != [0; 16] {
+        return Err(WitnessError::Policy("witness policy must target trunk"));
+    }
+    let generation = r
+        .u32("witness_policy.generation")
+        .map_err(VerifyError::Decode)?;
+    if generation >= 64 {
+        return Err(WitnessError::Policy("witness policy generation exceeds 63"));
+    }
+    let previous_policy_oid = if r
+        .present("witness_policy.previous_policy_oid")
+        .map_err(VerifyError::Decode)?
+    {
+        Some(
+            r.fixed::<32>("witness_policy.previous_policy_oid")
+                .map_err(VerifyError::Decode)?,
+        )
+    } else {
+        None
+    };
+    let quorum = usize::from(
+        r.u16("witness_policy.quorum")
+            .map_err(VerifyError::Decode)?,
+    );
+    let anchor_count = r
+        .count(63, 36, "witness_policy.anchors")
+        .map_err(VerifyError::Decode)?;
+    if anchor_count == 0 || quorum == 0 || quorum > anchor_count {
+        return Err(WitnessError::Policy(
+            "witness policy requires 1..=63 anchors and 1 <= quorum <= anchors",
+        ));
+    }
+    let mut anchors = Vec::with_capacity(anchor_count);
+    let mut prev_id: Option<Digest> = None;
+    for _ in 0..anchor_count {
+        let public_key = r
+            .fixed::<32>("witness_anchor.public_key")
+            .map_err(VerifyError::Decode)?;
+        let label_bytes = r
+            .bytes(128, "witness_anchor.label")
+            .map_err(VerifyError::Decode)?;
+        let label = std::str::from_utf8(label_bytes)
+            .map_err(|_| WitnessError::Policy("witness anchor label is not valid UTF-8"))?
+            .to_string();
+        if label.is_empty() || label.trim() != label || label.chars().any(char::is_control) {
+            return Err(WitnessError::Policy(
+                "witness anchor label must be trimmed non-empty non-control UTF-8",
+            ));
+        }
+        let key_id = signer_key_id(&public_key);
+        ed25519::check_public_key(&public_key).map_err(|reason| {
+            WitnessError::Verification(VerifyError::Checkpoint(CheckpointError::TrustedKey {
+                signer_key_id: key_id,
+                reason,
+            }))
+        })?;
+        if let Some(prev) = prev_id
+            && key_id <= prev
+        {
+            return Err(WitnessError::Policy(
+                "witness anchors must be strictly ascending by signer_key_id without duplicates",
+            ));
+        }
+        prev_id = Some(key_id);
+        anchors.push(DecodedWitnessAnchor {
+            public_key,
+            key_id,
+            label,
+        });
+    }
+    let overlap_through_seq = if r
+        .present("witness_policy.overlap_through_seq")
+        .map_err(VerifyError::Decode)?
+    {
+        Some(
+            r.u64("witness_policy.overlap_through_seq")
+                .map_err(VerifyError::Decode)?,
+        )
+    } else {
+        None
+    };
+    if generation == 0 {
+        if previous_policy_oid.is_some() || overlap_through_seq.is_some() {
+            return Err(WitnessError::Policy(
+                "generation 0 witness policy cannot cite a predecessor or overlap window",
+            ));
+        }
+    } else if previous_policy_oid.is_none() {
+        return Err(WitnessError::Policy(
+            "rotated witness policy must cite previous_policy_oid",
+        ));
+    }
+    let justification_bytes = r
+        .bytes(512, "witness_policy.justification")
+        .map_err(VerifyError::Decode)?;
+    let justification = std::str::from_utf8(justification_bytes)
+        .map_err(|_| WitnessError::Policy("witness policy justification is not valid UTF-8"))?
+        .to_string();
+    if justification.is_empty()
+        || justification.trim() != justification
+        || justification.chars().any(char::is_control)
+    {
+        return Err(WitnessError::Policy(
+            "witness policy justification must be trimmed non-empty non-control UTF-8",
+        ));
+    }
+    r.finish("witness_policy").map_err(VerifyError::Decode)?;
+    let body_len = u32::try_from(bytes.len())
+        .map_err(|_| WitnessError::InputLimit("witness policy"))?
+        .to_le_bytes();
+    let policy_oid = hash_parts(WITNESS_POLICY_DOMAIN, &[&body_len, bytes]);
+    Ok(DecodedWitnessPolicy {
+        book_id,
+        branch_id,
+        generation,
+        previous_policy_oid,
+        quorum,
+        anchors,
+        overlap_through_seq,
+        justification,
+        policy_oid,
+    })
+}
 
 /// The canonical v1 decoder's maximum frame, including unknown signatures.
 /// Enforce it before any key or signature work on an incoming checkpoint.
@@ -116,6 +291,40 @@ impl RecipientWitnessPolicy {
             trusted_keys,
             quorum,
         })
+    }
+
+    /// Build a [`RecipientWitnessPolicy`] directly from a canonical
+    /// `fa:witness-policy:v1` policy document supplied by the recipient.
+    ///
+    /// Enforces exact `expected_book`, `expected_branch`, optional pinned
+    /// `expected_policy_oid`, publisher/witness disjointness, valid Ed25519
+    /// curve points, and quorum bounds before any checkpoint is inspected.
+    pub fn from_policy_record(
+        policy_bytes: &[u8],
+        expected_book: [u8; 16],
+        expected_branch: [u8; 16],
+        publisher_key: [u8; 32],
+        expected_policy_oid: Option<Digest>,
+    ) -> Result<(Self, DecodedWitnessPolicy), WitnessError> {
+        let decoded = decode_witness_policy_record(policy_bytes)?;
+        if decoded.book_id != expected_book || decoded.branch_id != expected_branch {
+            return Err(WitnessError::Coordinate);
+        }
+        if let Some(expected_oid) = expected_policy_oid
+            && decoded.policy_oid != expected_oid
+        {
+            return Err(WitnessError::PolicyIdentity);
+        }
+        let witness_keys: Vec<[u8; 32]> = decoded.anchors.iter().map(|a| a.public_key).collect();
+        let policy = Self::new(
+            decoded.book_id,
+            decoded.branch_id,
+            decoded.policy_oid,
+            publisher_key,
+            &witness_keys,
+            decoded.quorum,
+        )?;
+        Ok((policy, decoded))
     }
 
     #[must_use]

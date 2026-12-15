@@ -339,3 +339,102 @@ fn non_utf8_paths_work_but_scalar_expectations_are_not_lossy() {
         result(run(&invalid), 2);
     }
 }
+
+#[test]
+fn policy_file_flag_decodes_canonical_witness_policy_and_rejects_conflicts() {
+    let dir = directory();
+    let cp_path = dir.join("candidate");
+    std::fs::write(&cp_path, fixture("initial")).unwrap();
+
+    // Build a valid canonical fa:witness-policy:v1 policy document whose anchors
+    // match witness_a, witness_b, witness_c with quorum = 2.
+    let mut anchors = vec![
+        (key("witness_a"), "witness-a"),
+        (key("witness_b"), "witness-b"),
+        (key("witness_c"), "witness-c"),
+    ];
+    anchors.sort_by_key(|(pk, _)| signer_key_id(pk));
+    let mut policy_bytes = Vec::new();
+    policy_bytes.extend_from_slice(&1u16.to_le_bytes()); // version
+    policy_bytes.extend_from_slice(&[0x11; 16]); // book_id
+    policy_bytes.extend_from_slice(&[0x00; 16]); // branch_id
+    policy_bytes.extend_from_slice(&0u32.to_le_bytes()); // generation
+    policy_bytes.push(0); // previous_policy_oid = None
+    policy_bytes.extend_from_slice(&2u16.to_le_bytes()); // quorum
+    policy_bytes.extend_from_slice(&(anchors.len() as u32).to_le_bytes());
+    for (pk, label) in &anchors {
+        policy_bytes.extend_from_slice(pk);
+        policy_bytes.extend_from_slice(&(label.len() as u32).to_le_bytes());
+        policy_bytes.extend_from_slice(label.as_bytes());
+    }
+    policy_bytes.push(0); // overlap_through_seq = None
+    let just = b"CLI policy file test";
+    policy_bytes.extend_from_slice(&(just.len() as u32).to_le_bytes());
+    policy_bytes.extend_from_slice(just);
+    let policy_path = dir.join("witness.policy");
+    std::fs::write(&policy_path, &policy_bytes).unwrap();
+    let decoded = fa_verify::checkpoint::witness::decode_witness_policy_record(&policy_bytes)
+        .expect("canonical policy decodes");
+
+    // 1. Mixing --policy-file with --quorum or --witness-key is refused exit 2.
+    let mixed: Vec<OsString> = vec![
+        "witness".into(),
+        "--checkpoint".into(),
+        cp_path.clone().into_os_string(),
+        "--expect-book".into(),
+        "11".repeat(16).into(),
+        "--expect-branch".into(),
+        "00".repeat(16).into(),
+        "--publisher-key".into(),
+        hex(&key("publisher")).into(),
+        "--policy-file".into(),
+        policy_path.clone().into_os_string(),
+        "--quorum".into(),
+        "2".into(),
+        "--json".into(),
+    ];
+    result(run(&mixed), 2);
+
+    // 2. Wrong --expect-policy pin refuses exit 2 before checkpoint verification.
+    let bad_pin: Vec<OsString> = vec![
+        "witness".into(),
+        "--checkpoint".into(),
+        cp_path.clone().into_os_string(),
+        "--expect-book".into(),
+        "11".repeat(16).into(),
+        "--expect-branch".into(),
+        "00".repeat(16).into(),
+        "--publisher-key".into(),
+        hex(&key("publisher")).into(),
+        "--policy-file".into(),
+        policy_path.clone().into_os_string(),
+        "--expect-policy".into(),
+        "55".repeat(32).into(),
+        "--json".into(),
+    ];
+    result(run(&bad_pin), 2);
+
+    // 3. Valid --policy-file with matching --expect-policy pin decodes policy cleanly and
+    //    rejects the fixed vector (which binds synthetic 55..55, not this policy_oid) exit 8!
+    let mismatched_cp: Vec<OsString> = vec![
+        "witness".into(),
+        "--checkpoint".into(),
+        cp_path.into_os_string(),
+        "--expect-book".into(),
+        "11".repeat(16).into(),
+        "--expect-branch".into(),
+        "00".repeat(16).into(),
+        "--publisher-key".into(),
+        hex(&key("publisher")).into(),
+        "--policy-file".into(),
+        policy_path.into_os_string(),
+        "--expect-policy".into(),
+        hex(&decoded.policy_oid).into(),
+        "--json".into(),
+    ];
+    let text = result(run(&mismatched_cp), 8);
+    assert!(
+        text.contains("witness policy ID"),
+        "expected PolicyIdentity verification failure: {text}"
+    );
+}

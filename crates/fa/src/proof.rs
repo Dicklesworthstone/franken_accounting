@@ -742,6 +742,39 @@ pub(crate) fn witness<V: Vfs + Clone>(
     };
     let decoded = fa_notary::TransparencyCheckpoint::decode(&signed)
         .map_err(|e| KernelError::Corrupt(format!("stored checkpoint: {e:?}")))?;
+    if let Some(bound_policy_oid) = decoded.body.witness_policy_oid {
+        let chain = fa_journal::witness_policy_chain_at(db, book, checkpoint.state.through_seq)?;
+        let Some(active) = chain.last() else {
+            return Err(KernelError::Corrupt(
+                "checkpoint binds witness_policy_oid without a journaled WitnessPolicy".into(),
+            )
+            .into());
+        };
+        if fa_model::Oid(active.policy_digest) != bound_policy_oid {
+            return Err(KernelError::Corrupt(
+                "checkpoint witness_policy_oid disagrees with the journaled WitnessPolicy at through_seq".into(),
+            )
+            .into());
+        }
+        if !fa_journal::witness_authorized_for_checkpoint(
+            &chain,
+            checkpoint.state.through_seq,
+            &witness_key_id,
+        ) {
+            return Ok(Err(Refusal::new(
+                fa_journal::refusal::code::CAPABILITY,
+                exit::SAFETY,
+                format!(
+                    "witness key {} is not authorized by active witness policy generation {} ({})",
+                    hex(&witness_key_id),
+                    active.record.generation,
+                    hex(&bound_policy_oid.0),
+                ),
+                "plan §13.5 (FA-INV-14.witnessed: only trust anchors in the active WitnessPolicy or its active rotation overlap window may cosign)",
+                "cosign with an authorized witness key named by the active WitnessPolicy, or rotate the WitnessPolicy under dual Human control first",
+            )));
+        }
+    }
     let base = match onto {
         None => decoded,
         // The book's own signatures come from the book, never from the

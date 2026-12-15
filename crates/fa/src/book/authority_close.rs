@@ -980,4 +980,66 @@ impl Book {
             with_store!(&self.store, core => core.statement_issuances(&scope.purposes, period))?,
         ))
     }
+
+    /// Build the canonical `PolicyControl` proposal to activate or rotate a
+    /// journaled [`fa_journal::WitnessPolicyRecord`] (`fa-qtfd`).
+    pub fn prepare_witness_policy(
+        &self,
+        preparer: VId,
+        record: &fa_journal::WitnessPolicyRecord,
+        effective_date: fa_time::DateDay,
+        idempotency_key: &[u8],
+        description: fa_model::Erasable<String>,
+    ) -> Result<fa_model::EntryPayload, BookError> {
+        with_store!(&self.store, core => core.prepare_witness_policy(
+            preparer, record, effective_date, idempotency_key, description,
+        ))
+    }
+
+    /// Activate or rotate the book's journaled `WitnessPolicy` under dual Human
+    /// control (`fa-qtfd`).
+    pub fn activate_witness_policy(
+        &mut self,
+        capability: fa_journal::Capability,
+        record: fa_journal::WitnessPolicyRecord,
+        proposal: fa_model::EntryPayload,
+        approvals: Vec<fa_model::ApprovalRef>,
+    ) -> Outcome<fa_journal::WitnessPolicyActivated> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.activate_witness_policy(
+            &purposes, capability, record, proposal, approvals,
+        )))
+    }
+
+    /// Doctrine-8 capability-admitted read of the active `WitnessPolicy` at the
+    /// current frontier (`None` before first activation).
+    pub fn current_witness_policy(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Option<fa_journal::ActiveWitnessPolicy>> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.current_witness_policy_for(&purposes, capability))
+    }
+
+    /// Doctrine-8 capability-admitted read of the active `WitnessPolicy` as
+    /// known at recorded sequence `at`.
+    pub fn witness_policy_at(
+        &self,
+        capability: &fa_policy::Capability,
+        at: CommitSeq,
+    ) -> Outcome<Option<fa_journal::ActiveWitnessPolicy>> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.witness_policy_at_for(&purposes, capability, at))
+    }
+
+    /// Doctrine-8 capability-admitted read of the complete `WitnessPolicy`
+    /// generation chain as known at recorded sequence `at`.
+    pub fn witness_policy_history_at(
+        &self,
+        capability: &fa_policy::Capability,
+        at: CommitSeq,
+    ) -> Outcome<Vec<fa_journal::ActiveWitnessPolicy>> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.witness_policy_history_at_for(&purposes, capability, at))
+    }
 }

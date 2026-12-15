@@ -160,3 +160,7 @@ path = "tests/small_importer_year.rs"
 [[test]]
 name = "statements"
 path = "tests/statements.rs"
+
+[[test]]
+name = "witness_policy"
+path = "tests/witness_policy.rs"

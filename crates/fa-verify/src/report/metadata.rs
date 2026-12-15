@@ -204,6 +204,7 @@ fn entry_info_with_shape<'a>(
     let mut schema = None;
     let mut principal_key_control = None;
     let mut external_evidence_policy_raw: Option<&'a [u8]> = None;
+    let mut witness_policy_raw: Option<&'a [u8]> = None;
     let mut time_tick = None;
     let mut cash_policy_control = false;
     let has_control = r.present("entry.control")?;
@@ -222,6 +223,10 @@ fn entry_info_with_shape<'a>(
                 // ExternalEvidencePolicy (30) is parsed and cross-checked against v16 downgrades.
                 None if envelope.class == 18 && kind == 30 => {
                     external_evidence_policy_raw = Some(body);
+                }
+                // WitnessPolicy (31) is authenticated against its canonical fa:witness-policy:v1 body.
+                None if envelope.class == 18 && kind == 31 => {
+                    witness_policy_raw = Some(body);
                 }
                 None if envelope.class == 17 => schema = Some((kind, body)),
                 _ => {
@@ -450,6 +455,37 @@ fn entry_info_with_shape<'a>(
     } else {
         None
     };
+    if let Some(body) = witness_policy_raw {
+        if envelope.branch_id != [0; 16]
+            || period.is_some()
+            || !envelope.account_vids.is_empty()
+            || !envelope.unit_ids.is_empty()
+            || n != 0
+            || has_base_totals
+        {
+            return Err(failed(
+                "schema_history",
+                "witness policy control must be a nonmonetary trunk control without a period",
+            ));
+        }
+        let decoded =
+            crate::checkpoint::witness::decode_witness_policy_record(body).map_err(|err| {
+                failed(
+                    "schema_history",
+                    format!("malformed witness policy control: {err}"),
+                )
+            })?;
+        if decoded.book_id != envelope.book_id
+            || origin != 3
+            || probe.u16("origin.control_kind")? != 3
+            || probe.fixed::<32>("origin.spec_body_digest")? != decoded.policy_oid
+        {
+            return Err(failed(
+                "schema_history",
+                "witness policy control has an unrelated book or control origin",
+            ));
+        }
+    }
     skip_origin(&mut r)?;
     let principal = r.u128("entry.principal")?;
     if let Some(expected_principal) = principal_key_checked
