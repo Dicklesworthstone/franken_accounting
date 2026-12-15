@@ -1,0 +1,31 @@
+{
+  "scope": "Python unittest selections in scripts/check.sh. Rust, shell and Bun are reported separately in docs/TEST_SUITE.md.",
+  "default_command": "python3 -B scripts/python_tests.py",
+  "optional_tier": {
+    "command": "python3 -B scripts/python_tests.py with the input settings in docs/TEST_SUITE.md",
+    "runs_when": "The same gate runs input-dependent cases when an operator supplies authentic inputs. No tests have been demoted.",
+    "review_by": "2027-01-15"
+  },
+  "entries": [
+    {
+      "match": "scripts/tests/test_public_ledger.py::*::test_unbound_preparation_never_adds_the_binding_switch",
+      "action": "keep",
+      "reason": "The mock captures arguments passed by the real prepare_import implementation. No replacement proves the switch is absent."
+    },
+    {
+      "match": "scripts/tests/test_forensic_intake.py::*",
+      "action": "keep",
+      "reason": "The older intake checks cover format refusals and ambiguities beyond the published schedules."
+    },
+    {
+      "match": "scripts/tests/test_blmis*.py::*",
+      "action": "keep",
+      "reason": "The migration comparators cover independent arithmetic, original-source requirements and negative controls."
+    },
+    {
+      "match": "*",
+      "action": "keep",
+      "reason": "Preserve every pre-existing default test. No detector has a substantiated removal or demotion case."
+    }
+  ]
+}

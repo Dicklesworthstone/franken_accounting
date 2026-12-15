@@ -1,0 +1,318 @@
+{
+  "purpose": "Agents turn heterogeneous financial records into exact, evidence-backed accounting books, investigate discrepancies and reproduce findings independently.",
+  "sources": [
+    "README.md",
+    "COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENACCOUNTING.md §§16,19 and Appendix D",
+    "agent_ergonomics_audit/audit/scorecard_pass_3.md",
+    "Agent-first owner priorities and CLI inspection, 2026-12-15. Purpose map unconfirmed.",
+    "The initial twelve workflows were expanded to separate normalization after finding Oklahoma omitted. Scores use the same thirteen workflows for both selections."
+  ],
+  "flows": [
+    {
+      "id": "intake",
+      "name": "Recognize retained evidence in a directory without posting",
+      "priority": "critical",
+      "door": "scripts/forensic_intake.py DIRECTORY",
+      "real_inputs": "Three published BLMIS schedules, with unrelated names and different account scopes",
+      "effects": "Read the manifest, source digests, observation counts and scan actions. Refuse changed inputs.",
+      "tests": [
+        {
+          "id": "scripts/tests/test_forensic_public_case.py::PublicCase::test_intake_pins_renamed_exhibits_and_rejects_directory_drift",
+          "read_on": "2026-12-15",
+          "proof": {
+            "breaks": [
+              "ignore-name",
+              "drop-final-row"
+            ],
+            "caught": [
+              "ignore-name",
+              "drop-final-row"
+            ],
+            "report": "evidence/python_workflows.json",
+            "name": "test_intake_pins_renamed_exhibits_and_rejects_directory_drift"
+          }
+        },
+        {
+          "id": "scripts/tests/test_forensic_intake.py::IntakeTests::test_retained_exhibit_csv_to_cited_change_without_book_or_pdf",
+          "read_on": "2026-12-15"
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "normalize",
+      "name": "Reconstruct a balanced public accounting export without losing source identities",
+      "priority": "critical",
+      "door": "tools/public-data/oklahoma_gl.py prepare",
+      "real_inputs": "312 published monthly activity records for Oklahoma agency 90000 and their parent-file positions",
+      "effects": "Read the signed amounts, leg citations, 104 entry totals and manifest back from disk. Refuse a second write to the same output.",
+      "tests": [
+        {
+          "id": "scripts/tests/test_forensic_public_case.py::PublicCase::test_prepare_oklahoma_and_trace_every_leg_to_the_source_record",
+          "read_on": "2026-12-15",
+          "proof": {
+            "breaks": [
+              "reverse-amount",
+              "shift-citation"
+            ],
+            "caught": [
+              "reverse-amount",
+              "shift-citation"
+            ],
+            "report": "evidence/python_workflows.json",
+            "name": "test_prepare_oklahoma_and_trace_every_leg_to_the_source_record"
+          }
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "reconcile",
+      "name": "Propose bank matches without silently resolving ambiguity",
+      "priority": "critical",
+      "door": "scripts/forensic_intake.py --cash-account ... --bank-positive ... --detail",
+      "real_inputs": "Bank exports and independent ledger entries with duplicated amounts",
+      "effects": "Inspect the exact signed movements and citations, and withhold competing matches.",
+      "tests": [
+        {
+          "id": "scripts/tests/test_forensic_intake.py::IntakeTests::test_duplicate_and_bank_match",
+          "not_real": [
+            "Two synthetic rows exercise ambiguous matching only."
+          ]
+        }
+      ],
+      "gap": "No paired independent bank statement and ledger were available for a real ambiguous match.",
+      "related_tests": [
+        "crates/fa-cli/tests/bank.rs",
+        "crates/fa-mcp/tests/parity.rs"
+      ]
+    },
+    {
+      "id": "drill",
+      "name": "Trace a discrepancy across accounts and resume from a compact page",
+      "priority": "critical",
+      "door": "scripts/forensic_case_run.py scan --compact, then the returned row selectors",
+      "real_inputs": "Magnify schedule with an inter-account transfer and inconsistent printed running balances",
+      "effects": "Recompute every signed gap change from the CSV, including previous gaps across pages. Check both transfer legs and the continuing discrepancy.",
+      "tests": [
+        {
+          "id": "scripts/tests/test_forensic_public_case.py::PublicCase::test_follow_all_changes_and_both_sides_of_the_magnify_transfer",
+          "read_on": "2026-12-15",
+          "proof": {
+            "breaks": [
+              "reset-prior",
+              "lose-sign"
+            ],
+            "caught": [
+              "reset-prior",
+              "lose-sign"
+            ],
+            "report": "evidence/python_workflows.json",
+            "name": "test_follow_all_changes_and_both_sides_of_the_magnify_transfer"
+          }
+        },
+        {
+          "id": "scripts/tests/test_forensic_case_run.py::CaseRunTests::test_compact_matches_all_retained_account_pages_and_supporting_rows",
+          "not_real": [
+            "The expected compact projection comes from the product fold."
+          ]
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "draft",
+      "name": "Rehearse an import and write only an authorized draft",
+      "priority": "critical",
+      "door": "scripts/forensic_book.py and fa",
+      "real_inputs": "Balanced multi-entry export, reviewed account map and conflicting source",
+      "effects": "Reopen the draft and verify both proposed legs, refusal on drift and unchanged trunk.",
+      "tests": [
+        {
+          "id": "scripts/tests/test_forensic_book.py::ForensicBook::test_agent_rehearses_then_appends_without_touching_trunk",
+          "not_real": [
+            "Requires a separately built native CLI and uses a small constructed journal."
+          ]
+        }
+      ],
+      "gap": "The native test uses a constructed journal. A real signed import and two detected faults are missing.",
+      "related_tests": [
+        "scripts/tests/test_forensic_book.py"
+      ]
+    },
+    {
+      "id": "posting",
+      "name": "Admit an authorized balanced posting and refuse a closed-period write",
+      "priority": "critical",
+      "door": "fa plan and commit, then reopen the book",
+      "real_inputs": "A chart, period and exact journal entries with approvals",
+      "effects": "Read back balances and the immutable journal. Check no append on refusal.",
+      "tests": [],
+      "gap": "Native execution and independent fault checks for this exact revision are outstanding.",
+      "related_tests": [
+        "crates/fa-cli/tests/operator_tokens/post_review_approval.rs",
+        "crates/fa-cli/tests/cli_cases_time.rs"
+      ]
+    },
+    {
+      "id": "history",
+      "name": "Recover the earlier balance after a correction",
+      "priority": "critical",
+      "door": "fa explain and fa diff at two known-at coordinates",
+      "real_inputs": "Original posting, reversal, replacement and supporting evidence",
+      "effects": "Check old and new amounts, lineage and the exact journal legs.",
+      "tests": [],
+      "gap": "Need an end-to-end correction with both coordinates and two observed failures.",
+      "related_tests": [
+        "crates/fa-cli/tests/cli_events_contract.rs",
+        "crates/fa-journal/tests/entry_history.rs"
+      ]
+    },
+    {
+      "id": "custody",
+      "name": "Bind a public record to its original source before analysis",
+      "priority": "critical",
+      "door": "scripts/forensic_case_run.py scan --exhibit-csv with --csv-sha256",
+      "real_inputs": "Published schedule and a changed copy under the same name",
+      "effects": "Check the selected source digest and population, then reject a different known schedule and unrecognized bytes.",
+      "tests": [
+        {
+          "id": "scripts/tests/test_forensic_public_case.py::PublicCase::test_scan_refuses_substitution_even_when_both_exhibits_are_known",
+          "read_on": "2026-12-15",
+          "proof": {
+            "breaks": [
+              "ignore-selection",
+              "unknown-as-known"
+            ],
+            "caught": [
+              "ignore-selection",
+              "unknown-as-known"
+            ],
+            "report": "evidence/python_workflows.json",
+            "name": "test_scan_refuses_substitution_even_when_both_exhibits_are_known"
+          }
+        },
+        {
+          "id": "scripts/tests/test_forensic_case_run.py::CaseRunTests::test_csv_scan_refuses_changed_selection_or_unpinned_rows",
+          "not_real": [
+            "Calls main in process with captured output."
+          ]
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "recipient",
+      "name": "Independently verify a transferred book against trusted pins",
+      "priority": "critical",
+      "door": "scripts/forensic_case_run.py verify and fa-verify",
+      "real_inputs": "Signed export, separately selected issuer key and checkpoint, altered package",
+      "effects": "Verify offline, inspect a cited finding and reject a wrong issuer, checkpoint or altered content.",
+      "tests": [
+        {
+          "id": "scripts/tests/test_forensic_public_case.py::PublicCase::test_recipient_checks_the_original_transfer_and_rejects_crossed_trust_and_tampering",
+          "read_on": "2026-12-15",
+          "proof": {
+            "breaks": [
+              "misbind-sequence",
+              "misbind-entry"
+            ],
+            "caught": [
+              "misbind-sequence",
+              "misbind-entry"
+            ],
+            "report": "evidence/python_workflows.json",
+            "name": "test_recipient_checks_the_original_transfer_and_rejects_crossed_trust_and_tampering"
+          }
+        },
+        {
+          "id": "scripts/tests/test_forensic_case_run.py::CaseRunTests::test_verify_requires_external_trust_before_opening_files",
+          "not_real": [
+            "Only exercises missing trust inputs."
+          ]
+        }
+      ],
+      "gap": "Requires a pinned original, a signed package, a native verifier and separately selected public trust inputs."
+    },
+    {
+      "id": "parity",
+      "name": "Repeat an authorized investigation across robot CLI and MCP",
+      "priority": "critical",
+      "door": "fa --robot and fad MCP",
+      "real_inputs": "The same persisted book, identity, queries and insufficient authority",
+      "effects": "Compare structured responses and denial semantics across transports.",
+      "tests": [],
+      "gap": "Native CLI and MCP transport parity needs a current run and two fault checks.",
+      "related_tests": [
+        "crates/fa-mcp/tests/e2e_stdio.rs"
+      ]
+    },
+    {
+      "id": "replay",
+      "name": "Reproduce an engagement from original records",
+      "priority": "critical",
+      "door": "scripts/forensic_case_run.py run, verify and costs",
+      "real_inputs": "Original public PDFs, reviewer-selected trust and corresponding reports",
+      "effects": "Compare extracted rows, posted entries, timings and findings with independent controls and an engagement baseline.",
+      "tests": [
+        {
+          "id": "scripts/tests/test_forensic_case_run.py::CaseRunTests::test_transcript_separates_retries_replays_and_refusals",
+          "not_real": [
+            "Counts constructed transcript records."
+          ]
+        }
+      ],
+      "gap": "Public schedules establish arithmetic controls. No original engagement workpapers, timing baseline or independent reviewer were supplied.",
+      "related_tests": [
+        "crates/fa-cli/tests/cases.rs",
+        "agent_ergonomics_audit/audit/regression_tests/R-017__originals.test.py"
+      ]
+    },
+    {
+      "id": "discovery",
+      "name": "Discover the next safe command and recover from a typo",
+      "priority": "important",
+      "door": "Agent JSON help and structured error output",
+      "real_inputs": "Commands with misspelled actions and private file arguments",
+      "effects": "Inspect the action, exit code and recovery arguments without leaking private data.",
+      "tests": [
+        {
+          "id": "scripts/tests/test_forensic_public_case.py::PublicCase::test_recover_a_misspelled_selector_without_echoing_the_path",
+          "read_on": "2026-12-15",
+          "proof": {
+            "breaks": [
+              "lose-action",
+              "echo-typo"
+            ],
+            "caught": [
+              "lose-action",
+              "echo-typo"
+            ],
+            "report": "evidence/python_workflows.json",
+            "name": "test_recover_a_misspelled_selector_without_echoing_the_path"
+          }
+        },
+        {
+          "id": "scripts/tests/test_forensic_case_run.py::CaseRunTests::test_typo_routes_to_help_without_running_or_echoing_other_arguments",
+          "not_real": [
+            "Calls main in process."
+          ]
+        }
+      ],
+      "gap": ""
+    },
+    {
+      "id": "portable",
+      "name": "Verify the same evidence on native and browser recipients",
+      "priority": "important",
+      "door": "web verifier and fa-verify",
+      "real_inputs": "Real exported proofs and their damaged counterparts",
+      "effects": "Both consumers agree on acceptance and first failing check.",
+      "tests": [],
+      "gap": "Four web checks ran separately. No paired fault proof for the complete workflow.",
+      "related_tests": [
+        "web/src/verifier_parity.test.ts"
+      ]
+    }
+  ]
+}
