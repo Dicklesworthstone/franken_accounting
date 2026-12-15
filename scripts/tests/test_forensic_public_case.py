@@ -1,0 +1,237 @@
+"""Offline agent workflows. Derive controls from published cells, outside the product."""
+
+from collections import Counter, defaultdict
+import csv
+from decimal import Decimal
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+DATA = ROOT / "crates/fa-oracles/data"
+MAGNIFY = DATA / "blmis_magnify/rows.csv"
+CASE = [sys.executable, "-B", str(ROOT / "scripts/forensic_case_run.py")]
+INTAKE = [sys.executable, "-B", str(ROOT / "scripts/forensic_intake.py")]
+
+
+def principal(cell):
+    # The schedule gives whole dollars. A marked withdrawal carries no
+    # principal movement. Reported credits are a separate column.
+    if cell in {"-", "*", "* [4]"}:
+        return 0
+    return int(cell.strip("()").replace(",", "")) * (-100 if cell.startswith("(") else 100)
+
+
+class PublicCase(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+
+    def event(self, argv, expected=0, *, timeout=15):
+        result = subprocess.run(argv, cwd=self.root, capture_output=True, timeout=timeout, check=False)
+        self.assertEqual(result.returncode, expected, (argv[:4], result.stdout[:400], result.stderr[:400]))
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual(len(result.stdout.splitlines()), 1)
+        return json.loads(result.stdout)
+
+    def test_intake_pins_renamed_exhibits_and_rejects_directory_drift(self):
+        names = {"cover sheet.txt": "glantz_1za192", "Schedule B.CSV": "square_one", "03": "magnify"}
+        pins = {}
+        for name, case in names.items():
+            raw = (DATA / f"blmis_{case}/rows.csv").read_bytes()
+            (self.root / name).write_bytes(raw)
+            pins[name] = hashlib.sha256(raw).hexdigest()
+        report = self.event([*INTAKE, self.root])
+        self.assertEqual(report["counts"]["rows"], 3489)
+        self.assertEqual(report["counts"]["import_candidates"], 0)
+        self.assertEqual({f["path"]: f["sha256"] for f in report["files"]}, pins)
+        manifest = json.dumps(sorted(pins.items()), separators=(",", ":")).encode()
+        self.assertEqual(report["manifest_sha256"], hashlib.sha256(manifest).hexdigest())
+        for item in report["files"]:
+            name = item["path"]
+            self.assertEqual(item["kind"], "exhibit_csv")
+            self.assertEqual(item["scan_argv"], [*CASE, "scan", "--exhibit-csv",
+                                                 str(self.root / name), "--csv-sha256", pins[name]])
+        self.assertEqual(self.event(report["read_argv"])["manifest_sha256"], report["manifest_sha256"])
+        (self.root / "late arrival.csv").write_bytes(MAGNIFY.read_bytes())
+        self.assertEqual(self.event(report["read_argv"], 8)["code"], "manifest_mismatch")
+
+    def test_scan_refuses_substitution_even_when_both_exhibits_are_known(self):
+        path = self.root / "selected.csv"
+        path.write_bytes(MAGNIFY.read_bytes())
+        command = self.event([*INTAKE, path])["files"][0]["scan_argv"]
+        accepted = self.event(command)
+        self.assertEqual(accepted["csv_sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(accepted["source_observations"], 2364)
+        # A valid but different exhibit passes the allowlist. Only the caller's pin distinguishes it.
+        path.write_bytes((DATA / "blmis_square_one/rows.csv").read_bytes())
+        self.assertEqual(self.event([*CASE, "scan", "--exhibit-csv", path])["source_observations"], 1050)
+        refused = self.event(command, 8)
+        self.assertIn("changed since intake", refused["message"])
+        self.assertNotIn("accounts", refused)
+        path.write_bytes(MAGNIFY.read_bytes() + b"\n")
+        altered = [*command[:-1], hashlib.sha256(path.read_bytes()).hexdigest()]
+        self.assertIn("must match", self.event(altered, 8)["message"])
+
+    def test_recover_a_misspelled_selector_without_echoing_the_path(self):
+        path = self.root / "review packet.csv"
+        path.write_bytes(MAGNIFY.read_bytes())
+        error = self.event([*CASE, "scan", "--exhibit-cvs", path], 2)
+        self.assertNotIn(path.name, json.dumps(error))
+        self.assertEqual(error["code"], "unknown_option")
+        self.assertEqual(error["help_argv"], [*CASE, "--json", "scan", "--help"])
+        help_event = self.event(error["help_argv"])
+        self.assertEqual(help_event["command"], "scan")
+        self.assertTrue(help_event["flags"][error["suggestion"]]["value"])
+        recovered = self.event([*CASE, "scan", error["suggestion"], path])
+        self.assertEqual(recovered["change_count"], 335)
+
+    def test_follow_all_changes_and_both_sides_of_the_magnify_transfer(self):
+        balances, gaps = Counter(), Counter()
+        changes = defaultdict(list)
+        with MAGNIFY.open(newline="", encoding="utf-8") as stream:
+            rows = list(csv.DictReader(stream))
+        for row in rows:
+            account = row["account"]
+            balances[account] += sum(principal(row[key + "_literal"]) for key in
+                                     ("deposits", "withdrawals", "transfers_in", "transfers_out"))
+            printed = principal(row["printed_balance_literal"])
+            gap = balances[account] - printed
+            if gap != gaps[account]:
+                changes[account].append([account, row["row_id"], gaps[account], gap, balances[account],
+                                         printed, int(row["pdf_page"]), int(row["source_line"])])
+                gaps[account] = gap
+        expected = [item for account in sorted(changes) for item in changes[account]]
+        self.assertEqual((len(rows), len(expected)), (2364, 335))
+        base = [*CASE, "scan", "--exhibit-csv", MAGNIFY, "--csv-sha256",
+                hashlib.sha256(MAGNIFY.read_bytes()).hexdigest()]
+        selector = ["--compact", "--limit", "128"]
+        for offset in range(0, len(expected), 128):
+            page = self.event([*base, *selector])
+            self.assertEqual(page["offset"], offset)
+            self.assertEqual(page["columns"], ["account", "row_id", "previous_difference_cents",
+                             "difference_cents", "source_principal_cents", "printed_principal_cents",
+                             "pdf_page", "source_line"])
+            self.assertEqual(page["changes"], expected[offset:offset + 128], f"page at {offset}")
+            selector = page["selector_argv"].get("next_page")
+        self.assertIsNone(selector)
+
+        # The gap persists across the transfer. A changes-only view cannot identify its cause.
+        for handle, before, transfer, printed in (
+            ("SRC-BLM-006:1FN024:p116:l43", 281662700, -281666100, 0),
+            ("SRC-BLM-006:1FN037:p122:l18", 0, 281666100, 281666100),
+        ):
+            source, = [row for row in rows if row["row_id"] == handle]
+            detail = self.event([*base, "--row", handle])["row"]
+            self.assertEqual(detail["row_id"], handle)
+            self.assertEqual(detail["raw_line_sha256"], source["raw_line_sha256"])
+            self.assertEqual(detail["transfer_movement_cents"], transfer)
+            self.assertEqual(detail["before_cents"], before)
+            self.assertEqual(detail["after_cents"], before + transfer)
+            self.assertEqual(detail["difference_cents"], before + transfer - printed)
+            self.assertNotIn("journal", detail)
+        self.assertEqual(self.event([*base, "--row", handle + "0"], 2)["code"], "unknown_row")
+
+    def test_prepare_oklahoma_and_trace_every_leg_to_the_source_record(self):
+        source = DATA / "oklahoma/source.csv"
+        original = source.read_bytes()
+        output = self.root / "package"
+        prepare = [sys.executable, "-B", str(ROOT / "tools/public-data/oklahoma_gl.py"), "prepare",
+                   "--source", source, "--source-kind", "fixture", "--output", output]
+        self.assertEqual(self.event(prepare), {"status": "prepared", "rows": 312, "legs": 306, "entries": 104})
+        self.assertEqual((output / "source.csv").read_bytes(), original)
+        with source.open(encoding="cp1252", newline="") as stream, source.with_name("source_rows.csv").open() as idx:
+            records = {position["source_record"]: row for row, position in
+                       zip(csv.DictReader(stream), csv.DictReader(idx), strict=True)}
+        expected = {key: row for key, row in records.items() if Decimal(row["SUM(L.POSTED_TOTAL_AMT)"])}
+        totals = Counter()
+        with (output / "legacy.csv").open(encoding="utf-8", newline="") as stream:
+            for leg in csv.DictReader(stream):
+                row = expected.pop(leg["source_record"])
+                self.assertEqual(leg["account"], row["ACCOUNT"])
+                self.assertEqual(leg["currency"], "USD")
+                amount = Decimal(leg["amount"])
+                self.assertEqual(amount, Decimal(row["SUM(L.POSTED_TOTAL_AMT)"]))
+                totals[leg["entry_id"]] += amount
+        self.assertFalse(expected)
+        self.assertEqual((len(totals), set(totals.values())), (104, {Decimal(0)}))
+        manifest = json.loads((output / "manifest.json").read_bytes())
+        self.assertEqual(manifest["zero_rows_retained"], 6)
+        self.assertEqual(manifest["selection_sha256"], hashlib.sha256(original).hexdigest())
+        for filename in ("legacy.csv", "chart.json", "column_map.toml", "source.csv"):
+            digest = hashlib.sha256((output / filename).read_bytes()).hexdigest()
+            self.assertEqual(manifest["outputs"][filename]["sha256"], digest)
+        refusal = subprocess.run(prepare, cwd=self.root, capture_output=True, timeout=15, check=False)
+        self.assertEqual(refusal.returncode, 2)
+        self.assertIn(b"already exists", refusal.stderr)
+        self.assertEqual(json.loads((output / "manifest.json").read_bytes()), manifest)
+
+    @unittest.skipUnless(os.environ.get("FA_BLMIS_MAGNIFY_ADS"), "supply a signed Magnify ADS export and external pins")
+    def test_recipient_checks_the_original_transfer_and_rejects_crossed_trust_and_tampering(self):
+        # The package being challenged must never supply its own trust anchors.
+        submitted = Path(os.environ["FA_BLMIS_MAGNIFY_ADS"]).resolve(strict=True)
+        package = self.root / "received"
+        package.mkdir()
+        filenames = {"ADS_Coordinate_Certificate.toml", "ADS_Proof.fab", "ADS_Proof.receipt",
+                     "Chart_of_Accounts.txt", "Trial_Balance.txt", "GL_Detail.txt"}
+        self.assertEqual({file.name for file in submitted.iterdir()}, filenames)
+        for name in filenames:
+            self.assertFalse((submitted / name).is_symlink())
+            shutil.copyfile(submitted / name, package / name)
+        original = self.root / "original.pdf"
+        shutil.copyfile(os.environ["FA_BLMIS_MAGNIFY_PDF"], original)
+        verifier = (ROOT / "target/debug/fa-verify").resolve(strict=True)
+        def pin(name):
+            value = os.environ[name]
+            self.assertRegex(value, r"\A[0-9a-fA-F]{64}\Z", name)
+            return value.lower()
+
+        key = pin("FA_BLMIS_MAGNIFY_KEY")
+        checkpoint = pin("FA_BLMIS_MAGNIFY_CHECKPOINT")
+
+        def verify(directory, issuer, oid, expected):
+            command = [*CASE, "verify", "--pdf", original, "--package", directory, "--fa-verify", verifier,
+                       "--key", issuer, "--expect-checkpoint", oid, "--row", "SRC-BLM-006:1FN024:p116:l43"]
+            answer = self.event(command, expected, timeout=120)
+            if expected:
+                self.assertEqual((answer["event"], answer["exit"]), ("error", expected))
+                self.assertNotIn("row", answer)
+            return answer
+
+        report = verify(package, key, checkpoint, 0)
+        self.assertEqual(report["event"], "recipient_verified")
+        self.assertEqual(report["source_sha256"], hashlib.sha256(original.read_bytes()).hexdigest())
+        self.assertEqual(report["recipient_selection"]["checkpoint_oid"], checkpoint)
+        self.assertEqual(report["verifier_sha256"], hashlib.sha256(verifier.read_bytes()).hexdigest())
+        detail = package / "GL_Detail.txt"
+        with detail.open(encoding="utf-8", newline="") as stream:
+            leg, = [line for line in csv.DictReader(stream, delimiter="|")
+                    if line["GL_Account_Number"] == "BLMIS-1FN024" and
+                    line["Line_Description"].endswith("Exhibit B PDF p116 line 43")]
+        self.assertEqual((leg["Amount"], leg["Debit_Credit_Indicator"]), ("2816661.00", "D"))
+        self.assertEqual(report["row"]["difference_cents"], -3400)
+        self.assertEqual(report["row"]["journal"],
+                         {"entry": "E:" + leg["Journal_ID"], "recorded_seq": int(leg["Recorded_Seq"])})
+
+        def flip(pin):
+            return ("1" if pin[0] == "0" else "0") + pin[1:]
+
+        verify(package, key, flip(checkpoint), 8)
+        verify(package, flip(key), checkpoint, 8)
+        altered = self.root / "changed"
+        altered.mkdir()
+        for name in filenames - {detail.name}:
+            shutil.copyfile(package / name, altered / name)
+        raw = detail.read_bytes()
+        changed = raw.replace(b"|2816661.00|", b"|2816661.01|")
+        self.assertNotEqual(raw, changed)
+        (altered / detail.name).write_bytes(changed)
+        verify(altered, key, checkpoint, 8)
+        self.assertEqual(detail.read_bytes(), raw)

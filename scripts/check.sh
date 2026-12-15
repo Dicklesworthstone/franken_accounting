@@ -14,8 +14,8 @@
 #
 # STEPS (37 in full mode):
 # CANONICAL_STEPS: bench-smoke, fmt, public-ledger-unit, check, clippy, test-list, test, gate-evidence, invariants, invariants-negative, robot-schema, fuzz-smoke, conformance-mutation, deny, installer-integration, ubs, shellcheck, gate-evidence-negative, local-proof-selftest, tier0-selftest, check-classify, merge-train-selftest, owner-watch-selftest, close-bead-selftest, gate-health-selftest, docs-sync, registries, registry-check, reachability, forbidden-deps, foundations, foundations-negative, doctrine, doctrine-negative, reference-boundary, topology, topology-negative
-#   fmt, public-ledger-unit (Python publisher, protocol, forensic replay driver,
-#   source oracle and custody tests; not native replay or cryptographic verification),
+#   fmt, public-ledger-unit (Python suites under scripts/tests and tools, with
+#   per-test JUnit outcomes. Skipped inputs confer no replay or verifier evidence.),
 #   check, clippy (-D warnings),
 #   test-list + test (one rch command per
 #   package or test target, each under the worker cap, fa-0hs4.2), gate-evidence
@@ -895,45 +895,7 @@ run_invariant_gates() {
 }
 
 public_ledger_unit() {
-  local rc
-  python3 -B -m unittest discover -v \
-    -s "$ROOT/scripts/tests" -p 'test_foundation_closure.py'
-  rc=$?
-  [ "$rc" -eq 0 ] || return "$rc"
-  python3 -B -m unittest discover \
-    -s "$ROOT/scripts/tests" -p 'test_g1_release_check.py'
-  rc=$?
-  [ "$rc" -eq 0 ] || return "$rc"
-  python3 -B -m unittest discover \
-    -s "$ROOT/scripts/tests" -p 'test_public_ledger*.py'
-  rc=$?
-  [ "$rc" -eq 0 ] || return "$rc"
-  python3 -B -m unittest discover \
-    -s "$ROOT/scripts/tests" -p 'test_blmis*.py'
-  rc=$?
-  [ "$rc" -eq 0 ] || return "$rc"
-  python3 -B -m unittest discover \
-    -s "$ROOT/scripts/tests" -p 'test_forensic*.py'
-  rc=$?
-  [ "$rc" -eq 0 ] || return "$rc"
-  python3 -B -m unittest discover \
-    -s "$ROOT/scripts/tests" -p 'test_native_document_readback.py'
-  rc=$?
-  [ "$rc" -eq 0 ] || return "$rc"
-  python3 -B -m unittest discover \
-    -s "$ROOT/tools/public-data/tests" -p 'test_house_disbursements.py'
-  rc=$?
-  [ "$rc" -eq 0 ] || return "$rc"
-  python3 -B -m unittest discover \
-    -s "$ROOT/scripts/tests" -p 'test_house_disbursements_replay.py'
-  rc=$?
-  [ "$rc" -eq 0 ] || return "$rc"
-  (
-    cd "$ROOT/scripts/tests" || exit 1
-    python3 -B -m unittest -v test_plaintext_oracle.ExactControlsTests test_xbrl_fasb_oracle
-  )
-  rc=$?
-  return "$rc"
+  python3 -B "$ROOT/scripts/python_tests.py" --junit "$LOG_DIR/public-ledger-unit.xml"
 }
 
 # ---- Rust -------------------------------------------------------------------

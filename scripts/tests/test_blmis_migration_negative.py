@@ -163,12 +163,12 @@ class ComparatorUnits(unittest.TestCase):
         self.assertEqual(list(output.iterdir()), [marker])
 
 
+@unittest.skipUnless(os.environ.get("FA_BLMIS_GLANTZ_PDF") and os.environ.get("FA_BLMIS_MAGNIFY_PDF"),
+                     "both pinned originals are required for the independent full-population oracle")
 class OriginalSourceOracle(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        glantz, magnify = os.environ.get("FA_BLMIS_GLANTZ_PDF"), os.environ.get("FA_BLMIS_MAGNIFY_PDF")
-        if not glantz or not magnify:
-            raise unittest.SkipTest("both pinned originals are required for the independent full-population oracle")
+        glantz, magnify = os.environ["FA_BLMIS_GLANTZ_PDF"], os.environ["FA_BLMIS_MAGNIFY_PDF"]
         cls.output = Path(tempfile.mkdtemp(prefix="blmis-monetary-originals-")) / "prepared"
         cls.rows, cls.manifest = twin.migration.prepare(cls.output, Path(glantz), include_magnify=True, magnify_pdf=Path(magnify))
 

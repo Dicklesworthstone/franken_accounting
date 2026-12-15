@@ -1035,12 +1035,12 @@ def six_account_analysis_input(originals, *, include_transfers):
             "finding_count": len(findings), "findings": findings}}
 
 
+@unittest.skipUnless(os.environ.get("FA_BLMIS_GLANTZ_PDF"),
+                     "six-account source comparisons require FA_BLMIS_GLANTZ_PDF pointing to the pinned original; not native execution")
 class GlantzSixAccountReplayTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        pdf = os.environ.get("FA_BLMIS_GLANTZ_PDF")
-        if not pdf:
-            raise unittest.SkipTest("six-account source comparisons require FA_BLMIS_GLANTZ_PDF pointing to the pinned original; not native execution")
+        pdf = os.environ["FA_BLMIS_GLANTZ_PDF"]
         cls.directory = tempfile.TemporaryDirectory(prefix="fa-glantz-six-comparator-")
         cls.addClassCleanup(cls.directory.cleanup)
         cls.package = Path(cls.directory.name) / "package"

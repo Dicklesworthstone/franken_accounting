@@ -3,13 +3,15 @@
 import json
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.insert(0, str(ROOT))
 
-import test_shard_plan as tsp  # noqa: E402
+# Discovery has already registered this test file as "test_shard_plan".
+from scripts import test_shard_plan as tsp  # noqa: E402
 
 
 def write_shard_dir(
@@ -62,6 +64,29 @@ def write_shard_dir(
 
 
 class TestShardPlanTest(unittest.TestCase):
+    def test_explicit_cargo_targets_reach_every_integration_test_source(self):
+        # A dropped mod declaration disappears from both Cargo's --list and
+        # its execution report. Check the source side of that blind spot.
+        workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())
+        checked = set()
+        for member in workspace["workspace"]["members"]:
+            crate = ROOT / member
+            manifest = tomllib.loads((crate / "Cargo.toml").read_text())
+            if manifest["package"].get("autotests", True):
+                continue
+            checked.add(member)
+            with self.subTest(member=member):
+                reached = set()
+                for target in manifest.get("test", []):
+                    if target.get("test", True) and target.get("harness", True):
+                        source = crate / target.get("path", f"tests/{target['name']}.rs")
+                        self.assertTrue(source.is_file(), source)
+                        tsp.count_test_attrs_in_file(source, reached)
+                missing = sorted(str(path.relative_to(ROOT)) for path in (crate / "tests").rglob("*.rs")
+                                 if path.resolve() not in reached and tsp.TEST_ATTR_RE.search(path.read_text()))
+                self.assertEqual(missing, [], "register these tests or include their modules in an existing target")
+        self.assertTrue(checked, "no explicit integration test targets were checked")
+
     def test_lpt_determinism_tie_breaking_and_graham_bound_on_skewed_workload(self) -> None:
         # Adversarial skewed distribution: 1 heavy + 20 medium + 100 small binaries.
         targets = [tsp.TestTarget("fa-journal", "lib", "fa_journal", 300, 120.0)]
@@ -186,6 +211,7 @@ class TestShardPlanTest(unittest.TestCase):
                     str(s0),
                     str(s1),
                 ],
+                timeout=30,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -202,6 +228,7 @@ class TestShardPlanTest(unittest.TestCase):
                     str(s0),
                     str(s1_missing),
                 ],
+                timeout=30,
                 capture_output=True,
                 text=True,
                 check=False,
@@ -274,6 +301,7 @@ class TestShardPlanTest(unittest.TestCase):
         proc = subprocess.run(
             ["bash", str(ROOT / "scripts" / "check.sh"), "--quick"],
             env=env,
+            timeout=30,
             capture_output=True,
             text=True,
             check=False,
