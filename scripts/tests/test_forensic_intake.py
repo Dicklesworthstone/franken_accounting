@@ -245,6 +245,16 @@ class IntakeTests(unittest.TestCase):
         expected = summary["manifest_sha256"]
         self.assertEqual(summary["files"][1]["tables"][0]["sample_entry_ids"], ["J1", "J2"])
         event = self.run_cli(*options, "--expect-manifest", expected, "--entry", "J1")
+        entry_selector = summary["files"][1]["tables"][0]["selector_argv"]["entries"][0]
+        self.assertEqual(event, json.loads(subprocess.check_output(
+            [*summary["read_argv"], *entry_selector], cwd=self.root, timeout=15)))
+        self.assertEqual(event["read_argv"], summary["read_argv"])
+        self.assertEqual(set(event["selector_argv"]["sources"]), {"download.tsv", "ledger.csv"})
+        for path, selector in event["selector_argv"]["sources"].items():
+            source = json.loads(subprocess.check_output([*event["read_argv"], *selector], cwd=self.root, timeout=15))
+            self.assertEqual(source["files"][0]["path"], path)
+            self.assertEqual(source["match_candidates"], event["match_candidates"])
+            self.assertEqual(source["options"], event["options"])
         self.assertEqual(event["event"], "forensic_entry")
         self.assertEqual(event["sources"], {f["path"]: f["sha256"] for f in summary["files"][:2]})
         self.assertEqual([row["row"] for row in event["groups"][0]["legs"]], [2, 4])
@@ -255,6 +265,45 @@ class IntakeTests(unittest.TestCase):
         self.assertIn("unknown entry", self.run_cli("--entry", "J404", exit_code=2)["message"])
         self.add("another.bin", b"new")
         self.run_cli(*options, "--expect-manifest", expected, "--entry", "J1", exit_code=8)
+
+    def test_pinned_actions_keep_untrusted_ids_separate_from_controls(self):
+        entry = "--detail=with spaces"
+        path = self.add("--cursor=ledger one.csv", LEDGER.replace("J1", entry))
+        summary = self.run_cli("--unit=USD", "--date-order=MDY", "--source-system=Export_1")
+        item, = summary["files"]
+        self.assertEqual(item["selector_argv"]["file"], ["--file=" + path.name])
+        base = summary["read_argv"]
+        self.assertIn("--expect-units", base)
+        self.assertIn(summary["units_sha256"], base)
+        selected = json.loads(subprocess.check_output([*base, *item["selector_argv"]["file"]], timeout=15))
+        suffix, = selected["files"][0]["tables"][0]["selector_argv"]["entries"]
+        self.assertEqual(suffix, ["--entry=" + entry])
+        argv = [*selected["read_argv"], *suffix]
+        event = json.loads(subprocess.check_output(argv, cwd=self.root, timeout=15))
+        self.assertEqual(event["event"], "forensic_entry")
+        self.assertEqual(event["entry_id"], entry)
+        self.assertEqual(event["options"], summary["options"])
+        self.add("duplicate.csv", LEDGER.replace("J1", entry))
+        stale = subprocess.run(argv, capture_output=True, timeout=15, check=False)
+        self.assertEqual(stale.returncode, 8)
+        self.assertEqual(json.loads(stale.stdout)["code"], "manifest_mismatch")
+        ambiguous = self.run_cli(*suffix)
+        self.assertEqual(len(ambiguous["groups"]), 2)
+        self.assertEqual(len(ambiguous["selector_argv"]["sources"]), 2)
+
+    def test_unit_pin_precedes_interpretation_and_errors_omit_private_paths(self):
+        self.add("ledger.csv", LEDGER)
+        error = self.run_cli("--expect-units", "not-a-digest", exit_code=2)
+        self.assertIn("units_sha256", error["fix"])
+        error = self.run_cli("--expect-units", "0" * 64, "--unit", "unknown", exit_code=8)
+        self.assertEqual(error["code"], "units_mismatch")
+        self.assertNotIn("files", error)
+        private = "private-name-123"
+        missing = subprocess.run([sys.executable, "-B", intake.__file__, str(self.root / private)],
+                                 capture_output=True, timeout=15, check=False)
+        self.assertEqual(missing.returncode, 2)
+        self.assertEqual(json.loads(missing.stdout)["code"], "unreadable_input")
+        self.assertNotIn(private.encode(), missing.stdout + missing.stderr)
 
     def test_reused_entry_and_repeated_lines(self):
         self.add("first.csv", LEDGER)
@@ -330,6 +379,7 @@ class IntakeTests(unittest.TestCase):
         selected = self.run_cli("--entry", "J1")
         self.assertEqual(selected["invoice_candidates"], [link])
         self.assertEqual(set(selected["sources"]), {"billing.csv", "book.csv"})
+        self.assertEqual(selected["selector_argv"]["sources"]["billing.csv"], ["--file=billing.csv"])
         for target in selected["sources"]:
             self.assertEqual(self.run_cli("--file", target)["invoice_candidates"], [link])
 

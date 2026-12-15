@@ -1,8 +1,9 @@
 """Read-only source inventory, candidate GL mappings and cash reconciliation.
 
-Run python3 -B scripts/forensic_intake.py DIR first. Re-run with the original
-options and --expect-manifest SHA256. Use --entry ID for one cited transaction
-or --file PATH for one complete source. Follow next_argv without a shell for
+Run python3 -B scripts/forensic_intake.py DIR first. Append a single file or
+entry selector_argv to read_argv without a shell. This keeps the original
+options, --expect-manifest and --expect-units. Use --entry ID for one cited
+transaction or --file PATH for one complete source. Follow next_argv for
 more inventory pages. --detail returns all interpreted rows and CSV mappings.
 After a ranged rehearsal, use group_argv to read those exact source entries.
 Dates, amounts, identities and matches are interpretations of the cited bytes.
@@ -633,9 +634,14 @@ def reconcile(files, cash_account):
 
 
 def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
-         source_system="legacy-csv", bank_positive=None, detail=False):
+         source_system="legacy-csv", bank_positive=None, detail=False, expect_units=None):
     """Return advisory evidence. Callers must verify originals and book scope."""
     registry = UNIT_REGISTRY.read_bytes()
+    units_sha256 = hashlib.sha256(registry).hexdigest()
+    if expect_units is not None and expect_units != units_sha256:
+        return dict(v=1, event="error", exit=8, code="units_mismatch",
+                    message="unit registry changed before interpretation",
+                    fix="Use the original unit registry or restart intake and review currency scales.")
     scales = {u["code"]: u["scale"] for u in tomllib.loads(registry.decode())["unit"]
               if u["kind"] == "currency"}
     if unit is not None and unit not in scales:
@@ -700,7 +706,7 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
                         table[key] = table[key][:3]
     return {
         "v": 1, "event": "forensic_intake", "manifest_sha256": digest,
-        "units_sha256": hashlib.sha256(registry).hexdigest(),
+        "units_sha256": units_sha256,
         "options": dict(options, cash_account=cash_account, source_system=source_system),
         "scope": "Proposals only. Positive ledger amounts are debits. Positive bank movements are inflows. "
                  "Account and party codes need independent book checks. No uploads or postings.",
@@ -776,7 +782,15 @@ def read_argv(result, directory):
                for key in ("unit", "date_order", "bank_positive", "cash_account", "source_system")
                if result["options"][key] is not None]
     return [sys.executable, "-B", str(Path(__file__).resolve()), str(directory.absolute()),
-            *options, "--expect-manifest", result["manifest_sha256"]]
+            *options, "--expect-manifest", result["manifest_sha256"], "--expect-units", result["units_sha256"]]
+
+
+def source_selectors(item):
+    # Keep data and switches in the same argv element even for leading dashes.
+    item["selector_argv"] = {"file": ["--file=" + item["path"]]}
+    for table in item["tables"]:
+        if entries := table.get("sample_entry_ids"):
+            table["selector_argv"] = {"entries": [["--entry=" + entry] for entry in entries]}
 
 
 def group_marker(result, path, offset, limit):
@@ -837,17 +851,19 @@ def inventory_page(result, directory, cursor):
     end = start + page_size
     more = end < len(result["files"])
     result.update(files=result["files"][start:end], offset=start, next_cursor=marker(end) if more else None,
+                  read_argv=read_argv(result, directory),
                   counts_scope="whole inventory, including sources outside this page")
     for item in result["files"]:
+        source_selectors(item)
         if (item["kind"] == "csv" and len(item["tables"]) == 1
                 and item["tables"][0]["import_candidate"] and item["tables"][0]["entry_count"]):
             # This is a read of complete entries, not a proposed posting batch.
             item["group_argv"] = group_actions(result, directory, item["path"], 0, 8, None)["group_argv"]
     if more:
-        result["next_argv"] = [*read_argv(result, directory), "--cursor", marker(end)]
-    result["next"] = ("Follow next_argv until next_cursor is null. Run files[].group_argv without a shell to "
-                      "read eight complete ledger entries at a time. Use --file=PATH for one source or --entry=ID "
-                      "for one journal entry. Keep the same options and --expect-manifest " + result["manifest_sha256"])
+        result["next_argv"] = [*result["read_argv"], "--cursor", marker(end)]
+    result["next"] = ("Follow next_argv until next_cursor is null. Append files[].selector_argv.file or one "
+                      "files[].tables[].selector_argv.entries[] to read_argv. Run group_argv for eight complete "
+                      "entries or scan_argv for a public exhibit. Pass arrays without a shell.")
     return result
 
 
@@ -909,12 +925,14 @@ def main(argv=None):
     mode.add_argument("--cursor", help="resume the next 12 sources using next_cursor and the same options")
     parser.add_argument("--group", help="read complete entries via files[].group_argv or a ranged rehearsal's group_argv")
     parser.add_argument("--expect-manifest", help="refuse a changed relative path or file digest (exit 8)")
+    parser.add_argument("--expect-units", help="refuse a changed unit registry before interpreting amounts (exit 8)")
     parser.add_argument("--json", action="store_true", help="one JSON event on stdout (default)")
     try:
         args = vars(parser.parse_args(argv))
         args.pop("json")
         expected = args.pop("expect_manifest")
         check_digest("--expect-manifest", expected, "forensic_intake.py manifest_sha256")
+        check_digest("--expect-units", args["expect_units"], "forensic_intake.py units_sha256")
         entry = args.pop("entry")
         target = args.pop("file")
         cursor = args.pop("cursor")
@@ -925,6 +943,9 @@ def main(argv=None):
         if entry is not None or target is not None:
             args["detail"] = True
         result = scan(**args)
+        if result["event"] == "error":
+            print(encoded(result))
+            return result["exit"]
         if expected is not None and result["manifest_sha256"] != expected:
             print(encoded({"v": 1, "event": "error", "exit": 8, "code": "manifest_mismatch",
                            "message": "source inventory changed",
@@ -932,16 +953,26 @@ def main(argv=None):
             return 8
         if entry is not None:
             result = explain(result, entry)
+            result["read_argv"] = read_argv(result, args["directory"])
+            result["selector_argv"] = {"sources": {path: ["--file=" + path] for path in result["sources"]}}
         elif group is not None:
             result = entry_group(result, args["directory"], target, group)
         elif target is not None:
             result = single_source(result, target)
+            result["read_argv"] = read_argv(result, args["directory"])
+            source_selectors(result["files"][0])
         elif not args["detail"]:
             result = inventory_page(result, args["directory"], cursor)
-    except (ValueError, OSError) as error:
+    except OSError:
+        print(encoded(dict(v=1, event="error", exit=2, code="unreadable_input",
+                           message="unable to read the inventory or unit registry",
+                           fix="Check the input path and read access to the sources and unit registry. "
+                               "Supply regular files without links or devices.")))
+        return 2
+    except ValueError as error:
         print(encoded({"v": 1, "event": "error", "exit": 2, "message": str(error),
-                       "fix": getattr(error, "fix", str(error) if isinstance(error, ValueError) else
-                                      "Pass one readable file or directory without links or special files.")}))
+                       "fix": getattr(error, "fix", "Check the named constraint and retry the same evidence "
+                                      "with forensic_intake.py INPUT --json. Use --help for supported options.")}))
         return 2
     print(encoded(result))
     return result.get("exit", 0)
