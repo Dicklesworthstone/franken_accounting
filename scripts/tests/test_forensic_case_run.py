@@ -34,6 +34,20 @@ class CaseRunTests(unittest.TestCase):
     def invoke_error(self, *argv, code=2):
         return self.error_event(*argv, code=code)["message"]
 
+    def scan_event(self, module, *selectors):
+        argv = ["scan", "--exhibit-csv", str(module.FIXTURE_DIR / "rows.csv"),
+                "--csv-sha256", module.ROWS_SHA256, *selectors]
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            self.assertEqual(case.main(argv), 0)
+        self.assertEqual(err.getvalue(), "")
+        event = json.loads(out.getvalue())
+        self.assertEqual((event["v"], event["event"]), (1, "exhibit_csv_scanned"))
+        self.assertEqual(event["csv_sha256"], module.ROWS_SHA256)
+        self.assertEqual(event["metadata_sha256"], module.METADATA_SHA256)
+        self.assertIn("No original PDF, book or ADS verification", event["scope"])
+        return event
+
     def test_missing_file_is_an_environment_failure(self):
         missing = str(Path(__file__) / "missing.pdf")
         self.assertIn("existing regular file", self.invoke_error("scan", "--pdf", missing, code=4))
@@ -86,6 +100,7 @@ class CaseRunTests(unittest.TestCase):
             "--pdf": ["scan", "verify", "run"],
             "--exhibit-csv": ["scan"], "--csv-sha256": ["scan"],
             "--account": ["scan", "verify"], "--row": ["scan", "verify"], "--offset": ["scan", "verify"],
+            "--compact": ["scan", "verify"], "--limit": ["scan", "verify"],
             "--fa": ["run"], "--fa-verify": ["verify", "run"], "--out": ["metrics", "run"],
             "--package": ["verify"], "--key": ["verify"], "--expect-checkpoint": ["verify"],
         }
@@ -126,6 +141,127 @@ class CaseRunTests(unittest.TestCase):
             event = self.error_event("scan", *argv, code=code)
             if code != 2:
                 self.assertIn("scan_argv", event["fix"])
+
+    def test_compact_matches_all_retained_account_pages_and_supporting_rows(self):
+        for module, accounts, changed, count in [(case.replay.source, 1, 0, 0), (case.square.source, 1, 1, 75),
+                                                  (case.magnify.source, 6, 3, 335)]:
+            with self.subTest(source=module.SOURCE_ID):
+                rows, _ = module.load_fixture()
+                summary = self.scan_event(module)
+                self.assertNotIn("changes", summary)
+                if count:
+                    self.assertEqual(summary["selector_argv"]["compact"], ["--compact", "--limit", "512"])
+                event = self.scan_event(module, "--compact", "--limit", "512")
+                for field in ("accounts", "account_scope", "case", "source_observations", "monetary_rows"):
+                    self.assertEqual(event[field], summary[field])
+                self.assertEqual(len(event["accounts"]), accounts)
+                self.assertEqual(event["changed_account_count"], changed)
+                self.assertEqual((event["change_count"], len(event["changes"])), (count, count))
+                self.assertEqual(event["unit"], "USD cents")
+                self.assertIsNone(event["next_offset"])
+                self.assertNotIn("next_page", event["selector_argv"])
+                self.assertEqual("row" in event["selector_argv"], bool(count))
+                expected = []
+                for account, coverage in sorted(event["accounts"].items()):
+                    previous = 0
+                    suffix = ["--account", account]
+                    while suffix:
+                        full = case.scan_findings(rows, case.parse_args(["scan", "--pdf", "unused", *suffix]))
+                        for change in full["detail"]["difference_changes"]:
+                            expected.append({"account": account, "previous_difference_cents": previous, **change})
+                            previous = change["difference_cents"]
+                        suffix = full["selector_argv"].get("next_page")
+                    self.assertEqual(previous, coverage["closing_gap_cents"])
+                    if first := coverage["first_change"]:
+                        row = self.scan_event(module, "--row", first)["row"]
+                        original = next(r for r in rows if r["row_id"] == first)
+                        self.assertEqual(row["raw_line_sha256"], original["raw_line_sha256"])
+                        self.assertEqual(row["account"], account)
+                        self.assertNotIn("journal", row)
+                actual = [dict(zip(event["columns"], row, strict=True)) for row in event["changes"]]
+                self.assertEqual(actual, expected)
+                self.assertEqual(len({item["row_id"] for item in actual}), count)
+
+    def test_compact_pages_cross_account_boundaries_and_respect_narrow_selections(self):
+        module = case.magnify.source
+        whole = self.scan_event(module, "--compact", "--limit=512")
+        for account, count in [(None, 335), ("1FN037", 278)]:
+            suffix = ["--compact"] + (["--account", account] if account else [])
+            observed = []
+            while suffix:
+                page = self.scan_event(module, *suffix)
+                self.assertEqual(page["offset"], len(observed))
+                self.assertEqual(page["limit"], 64)
+                self.assertEqual(page["change_count"], count)
+                self.assertEqual(page["account_scope"], whole["account_scope"])
+                self.assertEqual(page.get("account"), account)
+                self.assertEqual(list(page["accounts"]), [account] if account else whole["account_scope"])
+                self.assertEqual(len(page["changes"]), min(64, count - len(observed)))
+                observed.extend(page["changes"])
+                selectors = page["selector_argv"]
+                self.assertEqual(selectors["row"], ["--row", page["changes"][0][1]])
+                suffix = selectors.get("next_page")
+                self.assertEqual(page["next_offset"], len(observed) if suffix else None)
+            self.assertEqual(observed, [item for item in whole["changes"] if not account or item[0] == account])
+
+    def test_compact_verify_selectors_keep_independent_trust_and_recording_identity(self):
+        # Exercise the projection with artificial sequence numbers, never a signed proof.
+        movements = {row["row_id"]: (case.replay.source.CASH_ACCOUNT if row["cash_movement_cents"]
+                                   else case.replay.source.TRANSFER_ACCOUNT, row["principal_movement_cents"], index)
+                     for index, row in enumerate(self.rows, 1) if row["principal_movement_cents"]}
+        folded = case.replay.reconcile_exhibit_principal(self.rows, movements)
+        base = ["verify", "--pdf", "original.pdf", "--package", "ads", "--key", "a" * 64,
+                "--expect-checkpoint", "b" * 64, "--fa-verify", "/trusted/verifier"]
+        suffix = ["--compact", "--limit", "17"]
+        observed = []
+        while suffix:
+            args = case.parse_args(base + suffix)
+            self.assertEqual((args.key, args.expect_checkpoint), ("a" * 64, "b" * 64))
+            self.assertEqual((args.pdf, args.package, args.fa_verify),
+                             (Path("original.pdf"), Path("ads"), Path("/trusted/verifier")))
+            page = case.findings(folded, args.account, args.offset, compact=args.compact, limit=args.limit, verified=True)
+            self.assertEqual(page["limit"], 17)
+            self.assertNotIn("--key", json.dumps(page))
+            for record in page["changes"]:
+                item = dict(zip(page["columns"], record, strict=True))
+                self.assertEqual(item.pop("account"), "1FR048")
+                item.pop("previous_difference_cents")
+                self.assertEqual(item["recorded_seq"], movements.get(item["row_id"], (None, None, None))[2])
+                observed.append(item)
+            selected = case.parse_args(base + page["selector_argv"]["row"])
+            self.assertFalse(selected.compact)
+            self.assertEqual((selected.row, selected.key, selected.expect_checkpoint),
+                             (page["changes"][0][1], "a" * 64, "b" * 64))
+            suffix = page["selector_argv"].get("next_page")
+        self.assertEqual(observed, folded["1FR048"]["difference_changes"])
+        self.assertEqual(len(observed), 75)
+
+    def test_compact_rejects_bad_controls_before_projecting_any_data(self):
+        path = str(case.square.source.FIXTURE_DIR / "rows.csv")
+        base = ["scan", "--exhibit-csv", path, "--compact"]
+        for suffix, code in [(["--limit"], "invalid_limit"), (["--limit", "0"], "invalid_limit"),
+                             (["--limit", "513"], "invalid_limit"),
+                             (["--limit=do-not-log"], "invalid_limit"), (["--offset", "-1"], "invalid_offset"),
+                             (["--offset", "75"], "invalid_offset"), (["--row", "do-not-log"], "invalid_selector"),
+                             (["--account", "do-not-log"], "unknown_account")]:
+            event = self.error_event(*base, *suffix)
+            self.assertEqual(event["code"], code)
+            self.assertIn("--", event["fix"])
+            self.assertNotIn("do-not-log", json.dumps(event))
+        self.assertIn("--compact", self.error_event(*base[:-1], "--limit", "1")["fix"])
+        for flags in (["--account", "1FR048"], ["--limit", "1"], ["--offset", "0"]):
+            conflict = self.error_event(*base[:-1], "--row", "do-not-log", *flags)
+            self.assertEqual(conflict["code"], "invalid_selector")
+            self.assertIn(flags[0], conflict["fix"])
+            self.assertNotIn("do-not-log", json.dumps(conflict))
+        self.assertEqual(self.error_event(*base[:-1], "--row", "missing")["code"], "unknown_row")
+        self.assertIn("only once", self.invoke_error(*base, "--limit", "1", "--limit=2"))
+        self.assertIn("only once", self.invoke_error(*base, "--compact"))
+        self.assertEqual(self.error_event("--compact", "scan")["suggestion"], "scan")
+        self.assertEqual(self.error_event("scan", "--compcat")["suggestion"], "--compact")
+        self.assertIn("changed since intake", self.invoke_error(*base, "--csv-sha256",
+                                                               case.magnify.source.ROWS_SHA256, code=8))
+        self.assertIn("--key", self.invoke_error("verify", "--pdf", path, "--package", "ads", "--compact"))
 
     def test_verified_findings_preserve_intermediate_and_zero_gaps(self):
         # Real retained rows test the shared projection. No signed verifier is inferred.

@@ -40,6 +40,8 @@ EXHIBITS = {
     module.ROWS_SHA256: (CASES[module.SOURCE_SHA256][0], module)
     for module in (replay.source, square.source, magnify.source)
 }
+DEFAULT_LIMIT = 64
+MAX_LIMIT = 512
 
 
 class UsageError(ValueError):
@@ -60,10 +62,13 @@ class PDFPathError(OSError):
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         # argparse diagnostics can include trailing values or an explicit switch payload.
+        if message.startswith("argument --limit:"):
+            raise UsageError("--limit needs a page size", code="invalid_limit",
+                             fix=f"Use --compact --limit {DEFAULT_LIMIT} or omit --limit.")
         if message.startswith("unrecognized arguments:"):
             message = "unexpected arguments, check the options for this command"
         elif "ignored explicit argument" in message:
-            message = "the --json and --help switches do not take values"
+            message = "the --compact, --json and --help switches do not take values"
         raise UsageError(message)
 
 
@@ -71,7 +76,19 @@ def change_index(value):
     try:
         return int(value)
     except ValueError:
-        raise argparse.ArgumentTypeError("use a nonnegative integer from the previous next_offset") from None
+        raise UsageError("invalid --offset", code="invalid_offset",
+                         fix="Use the previous next_offset or omit --offset to restart.") from None
+
+
+def page_limit(value):
+    try:
+        limit = int(value)
+    except ValueError:
+        limit = 0
+    if 1 <= limit <= MAX_LIMIT:
+        return limit
+    raise UsageError("invalid --limit", code="invalid_limit",
+                     fix=f"Use --compact --limit with an integer from 1 to {MAX_LIMIT}.")
 
 
 def action_name(argv):
@@ -112,6 +129,7 @@ def parse_args(argv):
         epilog="""Example from the repository root (new paths only)
   python3 -B scripts/blmis_source.py fetch --output glantz.pdf
   python3 -B scripts/forensic_case_run.py scan --pdf glantz.pdf
+  python3 -B scripts/forensic_case_run.py scan --pdf glantz.pdf --compact --limit 512
   python3 -B scripts/forensic_case_run.py scan --pdf glantz.pdf --account 1ZR010
   python3 -B scripts/forensic_case_run.py run --pdf glantz.pdf --out new-case
   python3 -B scripts/forensic_case_run.py metrics --out new-case
@@ -138,13 +156,20 @@ trust from an incoming package. Exit 2 indicates usage, 4 environment and
     for command in (run, verify):
         command.add_argument("--pdf", required=True, type=Path, help="original pinned trustee PDF")
     for command in (scan, verify):
-        command.epilog = ("Use selector_argv.account, then next_page or next_changed_account until neither remains. "
-                          "Use row for the first change on a page. Replace --account, --row and --offset with "
-                          "one listed argument array. Keep the original command, PDF and verification inputs.")
+        command.epilog = ("For all changes use --compact --limit 512. Pair columns with each array in changes. "
+                          "Follow selector_argv.next_page until absent. For full detail use selector_argv.account, "
+                          "then next_page or next_changed_account. Use --row ROW_ID to inspect any change. "
+                          "Replace all selectors (--account, --row, --offset, --compact, --limit) with one argument "
+                          "array. Keep the original command, source and trust inputs.")
         select = command.add_mutually_exclusive_group()
-        select.add_argument("--account", help="expand this source account, eight discrepancy changes at a time")
+        select.add_argument("--account", help="select one source account (eight changes per page unless compact)")
         select.add_argument("--row", help="explain one exact source row ID, including zero-movement rows")
-        command.add_argument("--offset", type=change_index, default=0, help="start at this change index with --account")
+        command.add_argument("--compact", action="store_true",
+                             help="page changes ordered by account then exhibit row, in USD cents")
+        command.add_argument("--limit", default=DEFAULT_LIMIT,
+                             help=f"changes per --compact page (1 to {MAX_LIMIT}, default {DEFAULT_LIMIT})")
+        command.add_argument("--offset", default=0,
+                             help="zero-based change index with --account or --compact")
     for command in (run, verify):
         command.add_argument("--fa-verify", type=Path, default=replay.ROOT / "target/debug/fa-verify")
     run.add_argument("--fa", type=Path, default=replay.ROOT / "target/debug/fa")
@@ -165,7 +190,7 @@ trust from an incoming package. Exit 2 indicates usage, 4 environment and
             if word in sub.choices:
                 intended = word
                 break
-            if word.startswith("--") and word != "--json" and "=" not in word:
+            if word.startswith("--") and word not in ("--json", "--compact") and "=" not in word:
                 next(words, None)
         raise UsageError("command options precede the action", code="action_required_first",
                          suggestion=intended, fix=f"Put {intended or 'the action'} before command options. "
@@ -191,13 +216,25 @@ trust from an incoming package. Exit 2 indicates usage, 4 environment and
             and not {"--help", "-h"}.intersection(argv)):
         raise UsageError("--pdf requires the original trustee exhibit", code="pdf_required",
                          fix="Pass --pdf with the path to a pinned Glantz, Square One or Magnify PDF.")
+    if "--row" in seen and seen.intersection(("--account", "--compact", "--limit", "--offset")):
+        raise UsageError("--row selects one full row", code="invalid_selector",
+                         fix="Keep --row and remove --account, --compact, --limit and --offset.")
     args = parser.parse_args(argv)
     if args.action == "scan" and args.csv_sha256 is not None:
         if args.exhibit_csv is None or not re.fullmatch("[0-9a-f]{64}", args.csv_sha256):
             raise UsageError("--csv-sha256 needs --exhibit-csv and 64 lowercase hex digits",
                              fix="Use the complete scan_argv from the intake file.")
-    if "--offset" in seen and (args.account is None or args.offset < 0):
-        raise UsageError("--offset requires --account and a nonnegative change index")
+    # Parse values here so argparse never includes caller data in numeric diagnostics.
+    if "--limit" in seen:
+        if not args.compact:
+            raise UsageError("--limit requires --compact", code="invalid_limit",
+                             fix="Add --compact for change pages or remove --limit for full detail.")
+        args.limit = page_limit(args.limit)
+    if "--offset" in seen:
+        args.offset = change_index(args.offset)
+        if (args.account is None and not args.compact) or args.offset < 0:
+            raise UsageError("--offset requires --account or --compact and a nonnegative change index",
+                             code="invalid_offset", fix="Use selector_argv.next_page or omit --offset to restart.")
     if args.action == "verify":
         for name, value in (("--key", args.key), ("--expect-checkpoint", args.expect_checkpoint)):
             if not re.fullmatch("[a-fA-F0-9]{64}", value):
@@ -224,14 +261,51 @@ def source_fold(rows: list[dict]) -> dict:
     return replay.reconcile_exhibit_principal(rows, movements)
 
 
-def findings(accounts: dict, account: str | None = None, offset: int = 0) -> dict:
+def check_offset(offset, count):
+    if offset and offset >= count:
+        raise UsageError(f"only {count} changes, omit --offset to start at the beginning", code="invalid_offset",
+                         fix="Remove --offset and follow selector_argv.next_page for the same selection.")
+
+
+def compact_page(accounts, offset, limit, *, verified):
+    """Project the existing fold. A change's prior gap belongs to its account, even across pages."""
+    columns = ["account", "row_id", "previous_difference_cents", "difference_cents",
+               "signed_principal_cents" if verified else "source_principal_cents",
+               "printed_principal_cents", "pdf_page", "source_line"]
+    if verified:
+        columns.append("recorded_seq")
+    page = []
+    for code in sorted(accounts):
+        changes = accounts[code]["difference_changes"]
+        if offset >= len(changes):
+            offset -= len(changes)
+            continue
+        for index in range(offset, min(len(changes), offset + limit - len(page))):
+            item = changes[index]
+            previous = changes[index - 1]["difference_cents"] if index else 0
+            row = [code, item["row_id"], previous, item["difference_cents"], item["signed_principal_cents"],
+                   item["printed_principal_cents"], item["pdf_page"], item["source_line"]]
+            if verified:
+                row.append(item["recorded_seq"])
+            page.append(row)
+        if len(page) == limit:
+            break
+        offset = 0
+    return columns, page
+
+
+def findings(accounts: dict, account: str | None = None, offset: int = 0, *,
+             compact=False, limit=DEFAULT_LIMIT, verified=False) -> dict:
+    if account is not None and account not in accounts:
+        choices = ", ".join(sorted(accounts))
+        raise UsageError(f"unknown account, choose one of {choices}", code="unknown_account",
+                         fix=f"Use --account with one of {choices} or remove it for all accounts.")
+    if compact and account is not None:
+        accounts = {account: accounts[account]}
     changed = sorted(code for code, item in accounts.items() if item["difference_changes"])
-    if account is not None:
-        if account not in accounts:
-            raise UsageError(f"unknown account, choose one of {', '.join(sorted(accounts))}")
+    if account is not None and not compact:
         changes = accounts[account]["difference_changes"]
-        if offset and offset >= len(changes):
-            raise UsageError(f"only {len(changes)} changes, omit --offset to start at the beginning")
+        check_offset(offset, len(changes))
         page = changes[offset:offset + 8]
         next_offset = offset + len(page) if offset + len(page) < len(changes) else None
         selectors = {"row": ["--row", page[0]["row_id"]]} if page else {}
@@ -256,11 +330,29 @@ def findings(accounts: dict, account: str | None = None, offset: int = 0) -> dic
     first = changed[0] if changed else next(iter(result), None)
     if first is not None:
         selectors["account"] = ["--account", first]
-        if result[first]["first_change"]:
+        if result[first]["first_change"] and not compact:
             selectors["row"] = ["--row", result[first]["first_change"]]
-    return {"accounts": result, "changed_account_count": len(changed),
-            "change_count": sum(item["change_count"] for item in result.values()),
-            "expand": ["--account ACCOUNT", "--row ROW_ID"], "selector_argv": selectors}
+            selectors["compact"] = ["--compact", "--limit", str(MAX_LIMIT)]
+    count = sum(item["change_count"] for item in result.values())
+    summary = {"accounts": result, "changed_account_count": len(changed), "change_count": count,
+               "expand": ["--account ACCOUNT", "--row ROW_ID"], "selector_argv": selectors}
+    if compact:
+        check_offset(offset, count)
+        columns, page = compact_page(accounts, offset, limit, verified=verified)
+        next_offset = offset + len(page) if offset + len(page) < count else None
+        if page:
+            selectors["account"] = ["--account", page[0][0]]
+            selectors["row"] = ["--row", page[0][1]]
+        if next_offset is not None:
+            suffix = ["--compact", "--limit", str(limit), "--offset", str(next_offset)]
+            if account is not None:
+                suffix.extend(["--account", account])
+            selectors["next_page"] = suffix
+        summary.update(columns=columns, changes=page, unit="USD cents", offset=offset, limit=limit,
+                       next_offset=next_offset)
+        if account is not None:
+            summary["account"] = account
+    return summary
 
 
 def explain_row(rows: list[dict], target: str, legs: list[dict] | None = None) -> dict:
@@ -288,7 +380,8 @@ def explain_row(rows: list[dict], target: str, legs: list[dict] | None = None) -
                 result["journal"] = ({"entry": "E:" + leg["entry_id"], "recorded_seq": int(leg["recorded_seq"])}
                                      if leg else None)
             return {"row": result, "selector_argv": {"account": ["--account", row["account"]]}}
-    raise UsageError("unknown row ID, select a first_change or a row_id from --account")
+    raise UsageError("unknown row ID, select a first_change or a row_id from --account", code="unknown_row",
+                     fix="Replace --row and its value with --compact. Retry --row with a returned row_id.")
 
 
 def transcript(stream: io.BufferedIOBase) -> dict:
@@ -333,7 +426,7 @@ def transcript(stream: io.BufferedIOBase) -> dict:
 
 
 def verify(pdf: Path, case: str, selection: str, verifier: Path, package: Path,
-           key: str, checkpoint: str, account=None, row=None, offset=0) -> dict:
+           key: str, checkpoint: str, account=None, row=None, offset=0, *, compact=False, limit=DEFAULT_LIMIT) -> dict:
     proof = replay.verify_recipient_audit(verifier, package, pdf, account=selection, public_key=key,
                                           checkpoint=checkpoint, format_name="ads", check_principal=True)
     ledger.require(proof["status"] == "PASS" and proof["source_account_selection"] == selection
@@ -346,7 +439,7 @@ def verify(pdf: Path, case: str, selection: str, verifier: Path, package: Path,
             detail = explain_row(read_rows(pdf, case), row, list(ledger.exported_rows(
                 snapshot.directory / "GL_Detail.txt", "ads")))
     else:
-        detail = findings(proof["principal_by_account"], account, offset)
+        detail = findings(proof["principal_by_account"], account, offset, compact=compact, limit=limit, verified=True)
     keys = ("source_observations", "entries", "monetary_and_dimension_legs", "verified_turnover",
             "original_pdf_citations", "native_verifier_checks", "recipient_selection", "ads_bundle_sha256",
             "verifier_sha256")
@@ -355,9 +448,10 @@ def verify(pdf: Path, case: str, selection: str, verifier: Path, package: Path,
 
 def scan_findings(rows, args):
     """Project observations without claiming any journal identity or verification."""
-    result = explain_row(rows, args.row) if args.row is not None else findings(source_fold(rows), args.account, args.offset)
+    result = explain_row(rows, args.row) if args.row is not None else findings(
+        source_fold(rows), args.account, args.offset, compact=args.compact, limit=args.limit)
     result.update(source_observations=len(rows), monetary_rows=sum(bool(r["principal_movement_cents"]) for r in rows))
-    if args.account is not None:
+    if args.account is not None and not args.compact:
         detail = result["detail"]
         detail["monetary_rows"] = detail.pop("journal_entries")
         for change in detail["difference_changes"]:
@@ -409,7 +503,8 @@ def execute(args) -> dict:
         result.update(event="source_scanned", **scan_findings(read_rows(pdf.path, case), args))
     elif args.action == "verify":
         result.update(event="recipient_verified", **verify(pdf.path, case, selection, args.fa_verify,
-                      args.package, args.key, args.expect_checkpoint, args.account, args.row, args.offset))
+                      args.package, args.key, args.expect_checkpoint, args.account, args.row, args.offset,
+                      compact=args.compact, limit=args.limit))
     else:
         if args.out.exists() or args.out.is_symlink():
             raise UsageError("--out already exists, use a fresh directory or inspect it with metrics --out")
