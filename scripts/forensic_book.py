@@ -4,6 +4,9 @@ Scan with forensic_intake.py first. Pass the same directory and options, the
 pinned manifest and the OID of each reviewed CSV held by the book. By default
 rehearse only. To append, repeat with --expect-proposal HEX --draft NAME.
 This tool never issues tokens, attests, creates accounts or promotes a draft.
+For one CSV, --entry-limit N selects a review group by first appearance of
+each journal ID. Use --entry-offset K to start at a later complete entry.
+Only use ranges when groups can be reviewed and appended independently.
 """
 
 from __future__ import annotations
@@ -56,21 +59,38 @@ def amount(minor, scale, unit):
     return (f"{whole}.{fraction:0{scale}d}" if scale else str(whole)) + f" {unit}"
 
 
-def proposal(scan, selection):
+def proposal(scan, selection, *, offset=0, limit=None):
     """Project cited ledger rows, never inferred bank matches, into native intents."""
     registry = intake.UNIT_REGISTRY.read_bytes()
     if hashlib.sha256(registry).hexdigest() != scan["units_sha256"]:
         raise Refused("units changed after scan", "rescan with the current unit registry")
     scales = {r["code"]: r["scale"] for r in tomllib.loads(registry.decode())["unit"]}
     intents, sources, totals = [], [], {}
+    if offset < 0 or (limit is not None and limit < 1) or (offset and limit is None):
+        raise ValueError("use a positive --entry-limit and a nonnegative --entry-offset")
+    if limit is not None and len(selection) != 1:
+        raise ValueError("entry ranges require exactly one selected --document")
     for item, oid in sorted(selection, key=lambda pair: pair[0]["path"]):
         table, = item["tables"]
         if not table["rows"] or len(table["rows"]) != table["row_count"]:
             raise Refused("incomplete selected ledger", "recover all source rows")
-        sources.append(dict(path=item["path"], sha256=item["sha256"], oid=oid,
-                            rows=table["row_count"], entries=table["entry_count"]))
+        rows = table["rows"]
+        ids = list(dict.fromkeys(row["entry_id"] for row in rows))
+        if len(ids) != table["entry_count"] or offset >= len(ids):
+            raise ValueError(f"expected an entry offset below {len(ids)}")
+        end = len(ids) if limit is None else min(offset + limit, len(ids))
+        selected = set(ids[offset:end])
+        # Legs can be interleaved. Slicing raw rows would cut a journal entry.
+        chosen = [row for row in rows if row["entry_id"] in selected]
+        source = dict(path=item["path"], sha256=item["sha256"], oid=oid,
+                      rows=len(chosen), entries=len(selected))
+        if limit is not None:
+            source.update(entry_offset=offset, entry_limit=limit, source_entries=len(ids), source_rows=len(rows),
+                          first_entry=ids[offset], last_entry=ids[end-1],
+                          next_offset=end if end < len(ids) else None)
+        sources.append(source)
         group = {}
-        for row in table["rows"]:
+        for row in chosen:
             key = row["entry_id"]
             if key not in group:
                 group[key] = dict(
@@ -97,14 +117,15 @@ def proposal(scan, selection):
         "idempotency_key": digest(["fa:analysis-batch:v1", [i["idempotency_key"] for i in intents]]),
         "intents": intents}
     if len(intents) > 8190 or len(intake.encoded(payload).encode()) > 4 * 1024 * 1024:
-        raise Refused("batch exceeds the analysis limit", "select fewer complete sources", 2)
+        raise Refused("batch exceeds the analysis limit",
+                      "select fewer sources or an independently reviewable --entry-limit group from one CSV", 2)
     return payload, sources, {u: amount(v["debit"], scales[u], u) for u, v in totals.items()}
 
 
 def invoke(args, *argv, payload=None):
     """Always supply a token. Propagate refusals without copying credentials into diagnostics."""
     command = [str(args.fa), "--book", str(args.book), "--token", str(args.token), "--json", *argv]
-    result = subprocess.run(command, capture_output=True, timeout=300, check=False,
+    result = subprocess.run(command, capture_output=True, timeout=600, check=False,
                             input=b"" if payload is None else intake.encoded(payload).encode(),
                             env={k: v for k, v in os.environ.items() if k not in ("FA_TOKEN", "FA_BOOK")})
     try:
@@ -115,8 +136,10 @@ def invoke(args, *argv, payload=None):
         raise Refused("unexpected native response", "check fa version and draft state", 5)
     if result.returncode:
         error = rows[-1].get("data", {}) if rows else {}
-        raise Refused(error.get("message") or "native call failed", error.get("fix") or
-                      "check the issued token and inspect draft status before retrying",
+        fix = error.get("fix") or "check the issued token and inspect draft status before retrying"
+        if any(text in str(error.get("message")) for text in ("max_extension_bytes", "does not fit native storage")):
+            fix += ". Rehearse one CSV with --entry-limit N --entry-offset K and inspect the new proposal."
+        raise Refused(error.get("message") or "native call failed", fix,
                       result.returncode if result.returncode in range(2, 9) else 5)
     if not rows or any(r.get("v") != 1 or not r.get("book") or r.get("authority", {}).get("profile") != "agent"
                        or r["authority"].get("posture") != "issued-token" for r in rows):
@@ -127,6 +150,11 @@ def invoke(args, *argv, payload=None):
 def run(args):
     if bool(args.draft) != bool(args.expect_proposal) or args.draft == "" or args.expect_proposal == "":
         raise ValueError("supply both --draft NAME and --expect-proposal HEX or neither")
+    if args.entry_offset is not None and args.entry_limit is None:
+        raise ValueError("--entry-offset requires --entry-limit")
+    if args.entry_limit is not None and (args.entry_limit < 1 or len(args.document) != 1
+                                         or (args.entry_offset or 0) < 0):
+        raise ValueError("entry ranges require one CSV, positive --entry-limit and nonnegative --entry-offset")
     inventory = intake.scan(args.directory, unit=args.unit, date_order=args.date_order, detail=True,
                             bank_positive=args.bank_positive, cash_account=args.cash_account,
                             source_system=args.source_system)
@@ -143,7 +171,7 @@ def run(args):
             raise Refused("book identity changed", "use the same book and token throughout")
         book = doc["book"]
         selection.append((checked_source(inventory, doc, oid), oid))
-    payload, sources, gross = proposal(inventory, selection)
+    payload, sources, gross = proposal(inventory, selection, offset=args.entry_offset or 0, limit=args.entry_limit)
     bind = dict(book=book, sources=sources, manifest_sha256=args.expect_manifest,
                 units_sha256=inventory["units_sha256"], options=inventory["options"])
     commitment = digest(["fa:analysis-proposal:v1", bind, payload])
@@ -168,7 +196,9 @@ def run(args):
                 native={k: receipt[k] for k in ("plan_digest", "snapshot_seq", "draft", "control_entry",
                                                 "recorded_at", "already_recorded") if k in receipt},
                 next=("Read fa tb --period PERIOD --branch draft:NAME --json with the same token. No promotion."
-                      if args.draft else "Review selection. Repeat with --draft NAME --expect-proposal HEX to append to an existing agent draft."))
+                      if args.draft else "Planning does not check draft storage size. For independent groups use "
+                      "--entry-limit N --entry-offset K before approval. Repeat the exact selection with "
+                      "--draft NAME --expect-proposal HEX to append to an existing agent draft."))
 
 
 def main(argv=None):
@@ -178,6 +208,8 @@ def main(argv=None):
     parser.add_argument("--book", type=Path, required=True)
     parser.add_argument("--token", type=Path, required=True)
     parser.add_argument("--document", action="append", required=True, help="retained CSV OID, repeat to select several")
+    parser.add_argument("--entry-offset", type=int, help="zero-based index in order of first journal ID appearance")
+    parser.add_argument("--entry-limit", type=int, help="select up to N complete entries from one eligible CSV")
     parser.add_argument("--expect-manifest", required=True)
     parser.add_argument("--source-system", default="legacy-csv")
     parser.add_argument("--unit")

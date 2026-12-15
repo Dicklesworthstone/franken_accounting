@@ -62,6 +62,28 @@ class ForensicBook(unittest.TestCase):
             with self.assertRaises(book.Refused):
                 book.checked_source(self.scan, doc, oid)
 
+    def test_entry_ranges_keep_interleaved_legs_and_rows(self):
+        lines = CSV.splitlines(keepends=True)
+        file = self.root / "interleaved.csv"
+        file.write_bytes(b"".join(lines[i] for i in (0, 1, 3, 2, 4)))
+        scan = book.intake.scan(file, detail=True)
+        item, = scan["files"]
+        selected = [(item, "b" * 64)]
+        first, info, gross = book.proposal(scan, selected, offset=0, limit=1)
+        self.assertEqual([leg["memo"] for leg in first["legs"]], ["source row 2", "source row 4"])
+        self.assertEqual(info[0]["next_offset"], 1)
+        self.assertEqual(gross, {"USD": "1.02 USD"})
+        second, info, gross = book.proposal(scan, selected, offset=1, limit=3)
+        self.assertEqual([leg["memo"] for leg in second["legs"]], ["source row 3", "source row 5"])
+        self.assertIsNone(info[0]["next_offset"])
+        self.assertEqual(gross, {"USD": "0.03 USD"})
+        self.assertNotEqual(first["idempotency_key"], second["idempotency_key"])
+        for offset, limit in [(2, 1), (0, 0), (-1, 1), (1, None)]:
+            with self.assertRaises(ValueError):
+                book.proposal(scan, selected, offset=offset, limit=limit)
+        with self.assertRaises(ValueError):
+            book.proposal(scan, selected * 2, limit=1)
+
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_agent_rehearses_then_appends_without_touching_trunk(self):
         # Exercise this workspace's build even with an RCH-specific target directory.
@@ -104,6 +126,8 @@ class ForensicBook(unittest.TestCase):
         self.assertEqual(receipt["event"], "analysis_rehearsal")
         self.assertEqual(receipt["gross_each_side"], {"USD": "1.05 USD"})
         append = [*args, "--draft", "case1", "--expect-proposal"]
+        crossed = run([*append, receipt["proposal_sha256"], "--entry-limit", "1"], 8)
+        self.assertEqual(crossed["message"], "analysis proposal changed")
         self.assertEqual(run([*append, "0" * 64], 8)["event"], "error")
         accepted = run([*append, receipt["proposal_sha256"]])
         self.assertEqual(accepted["event"], "analysis_draft")
