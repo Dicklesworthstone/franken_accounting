@@ -1884,7 +1884,7 @@ fn dispatch_with(
     let Some(word) = args.positional.first() else {
         check_flags(reg, None, args)?;
         if args.switch("--help") {
-            return emit_help(out, reg, None, None);
+            return emit_help(out, reg, None, None, None);
         }
         let here = here(args, ctx.files.cwd.as_deref(), reg);
         let text = format!("{}{}", here.text(), triage_text());
@@ -1906,7 +1906,7 @@ fn dispatch_with(
         return Ok(());
     };
     let Some(verb) = reg.verb(word) else {
-        if let Some(fix) = help_docs::workflow_hint(word) {
+        if let Some(fix) = help_docs::discovery_hint(reg, word) {
             return Err(usage(format!("unknown command `{word}`"), fix));
         }
         let mut known: Vec<&str> = reg.verbs.iter().map(|v| v.name.as_str()).collect();
@@ -1947,6 +1947,7 @@ fn dispatch_with(
             reg,
             Some(verb),
             args.positional.get(1).map(String::as_str),
+            args.positional.get(2).map(String::as_str),
         );
     }
     if verb.name == "query" {

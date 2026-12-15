@@ -162,7 +162,7 @@ fn help_text(reg: &Registry, verb: Option<&Verb>, exhaustive: bool) -> String {
 }
 
 /// Only narrow the output if the registry provides a matching synopsis.
-fn scoped_help(verb: &Verb, sub: &str) -> Result<Option<String>, Fail> {
+fn scoped_help(verb: &Verb, sub: &str, child: Option<&str>) -> Result<Option<String>, Fail> {
     if verb.subcommands.is_empty() {
         return Ok(None);
     }
@@ -176,21 +176,41 @@ fn scoped_help(verb: &Verb, sub: &str) -> Result<Option<String>, Fail> {
         return Err(usage(format!("no subcommand `{sub}` for `fa {name}`"), fix));
     }
     let mut lines = Vec::new();
+    let mut nested = Vec::new();
+    let mut takes_operand = false;
     for line in &verb.usage {
         let mut words = line.split_whitespace();
         if words.next() == Some(verb.name.as_str())
             && words.next().is_some_and(|s| s.split('|').any(|v| v == sub))
         {
+            if let Some(third) = words.next() {
+                takes_operand |= third.starts_with('<');
+                if child.is_some_and(|action| third.split('|').any(|v| v == action)) {
+                    nested.push(format!("fa {line}"));
+                }
+            }
             lines.push(format!("fa {line}"));
         }
+    }
+    // Formats with a shared parameterized synopsis retain their parent.
+    if !nested.is_empty() {
+        lines = nested;
+    } else if let Some(action) = child
+        && !takes_operand
+        && !verb.has_nested_subcommand(sub, action)
+        && verb
+            .nested_subcommands
+            .iter()
+            .any(|s| s.split_whitespace().next() == Some(sub))
+    {
+        return Err(usage(
+            "unknown nested help topic",
+            format!("fa help {} {sub} --json", verb.name),
+        ));
     }
     if lines.is_empty() {
         return Ok(None);
     }
-    lines.push(format!(
-        "Full constraints, flags and events: fa help {} --json",
-        verb.name
-    ));
     Ok(Some(lines.join("\n")))
 }
 
@@ -199,9 +219,15 @@ pub(super) fn emit_help(
     reg: &Registry,
     verb: Option<&Verb>,
     sub: Option<&str>,
+    child: Option<&str>,
 ) -> Result<(), Fail> {
     let scoped = match (verb, sub) {
-        (Some(v), Some(selector)) => scoped_help(v, selector)?,
+        (Some(v), Some(selector)) => scoped_help(v, selector, child)?.map(|text| {
+            format!(
+                "{text}\nFull constraints, flags and events: fa help {} --json",
+                v.name
+            )
+        }),
         _ => None,
     };
     let text = scoped.unwrap_or_else(|| help_text(reg, verb, false));
@@ -229,6 +255,35 @@ pub(super) fn help_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Ok(())
         }
         Some(word) => {
+            if let Some(route) = reg.tool_routes.iter().find(|r| r.wire == *word)
+                && let Some(v) = reg.verb(&route.verb)
+            {
+                if args.positional.len() != 2 {
+                    return Err(usage(
+                        "help takes a single MCP tool name",
+                        format!("fa help {word} --json"),
+                    ));
+                }
+                let mut forms = Vec::new();
+                for sub in &route.subcommands {
+                    if let Some(text) = scoped_help(v, sub, None)? {
+                        forms.push(text);
+                    }
+                }
+                if forms.is_empty() {
+                    forms.push(help_text(reg, Some(v), false));
+                }
+                let selector = route.selector.as_ref().map_or_else(String::new, |key| {
+                    format!(" ({key}: {})", route.subcommands.join("|"))
+                });
+                let text = format!(
+                    "{word} maps to fa {}{selector}\n{}\nTool mapping: fa robot-docs commands {word} --json",
+                    v.name,
+                    forms.join("\n")
+                );
+                help_event(out, Some(v), &text);
+                return Ok(());
+            }
             let words = reg.expand_alias(args.positional.get(1..).unwrap_or_default());
             let name = words.first().unwrap_or(word);
             match reg.verb(name) {
@@ -254,20 +309,22 @@ pub(super) fn help_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                             fix,
                         ));
                     }
-                    emit_help(out, reg, Some(v), sub)
+                    emit_help(out, reg, Some(v), sub, words.get(2).map(String::as_str))
                 }
                 None => Err(usage(
                     format!("no command `{word}`"),
-                    match nearest(
-                        word,
-                        &reg.verbs
-                            .iter()
-                            .map(|v| v.name.as_str())
-                            .collect::<Vec<_>>(),
-                    ) {
-                        Some(n) => format!("fa help {n}"),
-                        None => "fa help".to_string(),
-                    },
+                    discovery_hint(reg, word).unwrap_or_else(|| {
+                        match nearest(
+                            word,
+                            &reg.verbs
+                                .iter()
+                                .map(|v| v.name.as_str())
+                                .collect::<Vec<_>>(),
+                        ) {
+                            Some(n) => format!("fa help {n}"),
+                            None => "fa help".to_string(),
+                        }
+                    }),
                 )),
             }
         }
@@ -558,7 +615,16 @@ fn capability_model(
 }
 
 /// Suggestions point only to discovery, never directly to an inferred write.
-pub(super) fn workflow_hint(word: &str) -> Option<&'static str> {
+pub(super) fn discovery_hint(reg: &Registry, word: &str) -> Option<String> {
+    if reg.tool_routes.iter().any(|r| r.wire == word) {
+        return Some(format!("fa robot-docs commands {word} --json"));
+    }
+    if reg.event(word).is_some() || reg.shape(word).is_some() {
+        return Some(format!("fa robot-docs schema {word} --json"));
+    }
+    if word.starts_with("fa_") {
+        return Some(command_suggestion(reg, word));
+    }
     match word {
         "investigate" | "forensics" => Some("fa robot-docs investigate --json"),
         "ingest" | "intake" => Some("fa robot-docs investigate intake --json"),
@@ -567,8 +633,10 @@ pub(super) fn workflow_hint(word: &str) -> Option<&'static str> {
         "history" => Some("fa robot-docs investigate history --json"),
         "resume" => Some("fa robot-docs investigate resume --json"),
         "commands" | "docs" => Some("fa robot-docs commands --json"),
+        "schema" => Some("fa robot-docs schema --json"),
         _ => None,
     }
+    .map(str::to_owned)
 }
 
 type Actions = Vec<(String, String)>;
@@ -749,7 +817,7 @@ const WORKFLOWS: &[(&str, &str, &str, &[&str])] = &[
     (
         "intake",
         "Inventory source files and review ambiguities",
-        "From the source checkout run python3 -B scripts/forensic_intake.py DIR. Pin manifest_sha256 with --expect-manifest HEX --entry ID or --detail. Resolve dates, signs and identities. Use scripts/forensic_book.py --help to rehearse reviewed CSVs with an Agent token. Use bank import for statements, migrate import for historical ledger detail and document import for evidence. MCP cannot scan host directories.",
+        "From the source checkout run python3 -B scripts/forensic_intake.py DIR. Follow next_argv for more files. Append one selector_argv to read_argv for a pinned file or entry. Run files[].group_argv for complete CSV entries or files[].scan_argv for retained exhibits. Pass argv arrays without a shell. For --entry ID or --detail keep the original options, --expect-manifest HEX and --expect-units HEX. Resolve dates, signs and identities. Use scripts/forensic_book.py --help to rehearse reviewed CSVs with an Agent token. Use bank import for statements, migrate import for historical ledger detail and document import for evidence. MCP cannot scan host directories.",
         &["migrate", "bank", "document"],
     ),
     (
@@ -779,13 +847,13 @@ const WORKFLOWS: &[(&str, &str, &str, &[&str])] = &[
     (
         "verify",
         "Challenge an independent report",
-        "Use fa-verify report --help outside the book. Obtain the key, checkpoint and expected selection independently. Compare each disputed installment with --pin-installment ENTRY:ORDINAL:DAY:UNIT:ENTITY:UNPAID from separate records. Exit 8 means verification failed. Successful replay alone cannot establish source completeness.",
+        "Use fa-verify help report --json outside the book. Obtain the key, checkpoint and expected selection independently. Compare each disputed installment with --pin-installment ENTRY:ORDINAL:DAY:UNIT:ENTITY:UNPAID from separate records. Exit 8 means verification failed. Successful replay alone cannot establish source completeness.",
         &["bundle", "verify"],
     ),
     (
         "case",
         "Inspect discrepancies in published trustee exhibits",
-        "From the source checkout run python3 -B scripts/forensic_case_run.py scan --pdf ORIGINAL. Narrow by --account or --row. Use run for native analysis and verify with an independently retained key and checkpoint. Distinguish a printed discrepancy from a finding of misconduct.",
+        "From the source checkout run python3 -B scripts/forensic_case_run.py scan --pdf ORIGINAL. For a retained CSV use intake's scan_argv with --exhibit-csv and --csv-sha256. Append --compact --limit 512 for changes, use columns to decode each row and follow selector_argv.next_page until next_offset is null. Narrow by --account or --row. CSV checks cover retained rows only. Use run for native analysis and verify with an independently retained key and checkpoint. Distinguish a printed discrepancy from a finding of misconduct.",
         &["procedure", "finding"],
     ),
 ];

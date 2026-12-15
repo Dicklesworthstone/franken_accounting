@@ -148,6 +148,79 @@ fn agent_discovery_is_scoped_and_recoverable() {
 }
 
 #[test]
+fn help_resolves_registered_tools_without_invoking_them() {
+    let reg = registry().unwrap();
+    for route in &reg.tool_routes {
+        let argv = ["help".to_string(), route.wire.clone(), "--json".to_string()];
+        let (code, response) = fa_cli::entry::fa(&argv, true);
+        assert_eq!(code, 0, "{argv:?} {response:?}");
+        assert_eq!(reg.check_line(response.stdout.trim()), Ok("help"));
+        let help = doc(&response.stdout);
+        assert_eq!(text(&help, "verb"), route.verb);
+        assert!(text(&help, "text").contains(&route.wire));
+    }
+    let (code, reply, _) = fa(None, &["help", "fa_read_explain_balance", "--json"]);
+    assert_eq!(code, 0);
+    assert!(reply.contains("explain balance") && !reply.contains("explain entry"));
+    let (code, reply, _) = fa(None, &["help", "fa_orient_explain", "--json"]);
+    assert_eq!(code, 0);
+    assert!(reply.contains("subject") && reply.contains("explain entry"));
+    let (code, reply, _) = fa(None, &["help", "document", "hold", "release", "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(
+        reply,
+        fa(None, &["document", "hold", "release", "--help", "--json"]).1
+    );
+    assert!(reply.contains("hold release") && !reply.contains("hold place"));
+    // A file operand and a registered action with shared usage remain valid.
+    assert_eq!(
+        fa(None, &["bank", "import", "file.csv", "--help", "--json"]).0,
+        0
+    );
+    assert_eq!(
+        fa(None, &["migrate", "import", "csv", "--help", "--json"]).0,
+        0
+    );
+    for args in [
+        ["migrate", "import", "csz", "--help", "--json"],
+        ["help", "migrate", "import", "csz", "--json"],
+    ] {
+        let (code, reply, _) = fa(None, &args);
+        assert_eq!(code, 2);
+        assert_eq!(text(&doc(&reply), "fix"), "fa help migrate import --json");
+    }
+    for (argv, fix) in [
+        (
+            &["fa_read_explain_balance", "--json"][..],
+            "fa robot-docs commands fa_read_explain_balance --json",
+        ),
+        (
+            &["help", "fa_read_explain_balnace", "--json"],
+            "fa robot-docs commands fa_read_explain_balance --json",
+        ),
+        (
+            &["help", "fa_read_explain_balance", "extra", "--json"],
+            "fa help fa_read_explain_balance --json",
+        ),
+        (
+            &["help", "balance_explained", "--json"],
+            "fa robot-docs schema balance_explained --json",
+        ),
+        (&["help", "schema", "--json"], "fa robot-docs schema --json"),
+        (
+            &["help", "intake", "--json"],
+            "fa robot-docs investigate intake --json",
+        ),
+    ] {
+        let (code, reply, _) = fa(None, argv);
+        assert_eq!(code, 2, "{argv:?} {reply}");
+        assert_eq!(text(&doc(&reply), "fix"), fix);
+        let retry = fix.split_whitespace().skip(1).collect::<Vec<_>>();
+        assert_eq!(fa(None, &retry).0, 0, "{fix}");
+    }
+}
+
+#[test]
 fn agent_forensic_routes_are_discoverable() {
     for (term, needle) in [
         ("trial-balance", "fa help tb"),
@@ -178,6 +251,22 @@ fn agent_forensic_routes_are_discoverable() {
         let (code, out, err) = fa(None, &args);
         assert_eq!(code, 0, "{command} {err}");
         assert!(out.len() < 2500 && !text(&doc(&out), "text").is_empty());
+        if args.contains(&"intake") {
+            assert!(out.contains("--expect-units"));
+            assert!(
+                out.contains("group_argv")
+                    && out.contains("read_argv")
+                    && out.contains("scan_argv")
+            );
+        }
+        if args.contains(&"verify") {
+            assert!(out.contains("fa-verify help report --json"));
+        }
+        if args.contains(&"case") {
+            assert!(
+                out.contains("--compact --limit 512") && out.contains("selector_argv.next_page")
+            );
+        }
         let line = robot_line(&out);
         assert!(!arr(&line, "next_actions").is_empty());
         for link in arr(&line, "next_actions") {
