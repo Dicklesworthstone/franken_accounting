@@ -4,6 +4,7 @@ Run python3 -B scripts/forensic_intake.py DIR first. Re-run with the original
 options and --expect-manifest SHA256. Use --entry ID for one cited transaction
 or --file PATH for one complete source. Follow next_argv without a shell for
 more inventory pages. --detail returns all interpreted rows and CSV mappings.
+After a ranged rehearsal, use group_argv to read those exact source entries.
 Dates, amounts, identities and matches are interpretations of the cited bytes.
 No source is executed, edited, uploaded, discarded as a duplicate or posted.
 """
@@ -70,6 +71,19 @@ DATES = {
 
 def encoded(value):
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+class Usage(ValueError):
+    """An input error with an action the next agent can take without guessing."""
+
+    def __init__(self, message, fix):
+        super().__init__(message)
+        self.fix = fix
+
+
+def check_digest(flag, value, field):
+    if value is not None and not re.fullmatch("[0-9a-f]{64}", value):
+        raise Usage(f"invalid {flag}", f"Use the 64 lowercase hex digits of the original {field}.")
 
 
 def issue(target, code, fix, **where):
@@ -488,12 +502,17 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive):
 
 
 def inspect_file(path, data, scales, options):
+    from forensic_case_run import CASES, EXHIBITS
+
     report = {"path": path, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
               "kind": "document", "issues": [], "tables": []}
     suffix = Path(path).suffix.casefold()
     try:
-        if data.startswith(b"%PDF-"):
-            from forensic_case_run import CASES
+        if report["sha256"] in EXHIBITS:
+            case, _ = EXHIBITS[report["sha256"]]
+            _, _, records = delimited(data)
+            report.update(kind="exhibit_csv", public_case=case, observations=len(records))
+        elif data.startswith(b"%PDF-"):
             report["kind"] = "pdf"
             case = CASES.get(report["sha256"])
             if case:
@@ -516,7 +535,7 @@ def inspect_file(path, data, scales, options):
         issue(report, "unreadable_table", "provide an unambiguous values-only UTF-8 CSV", detail=str(error))
     if not report["tables"] and not report["issues"]:
         if "public_case" in report:
-            issue(report, "case_source", "resolve --pdf relative to the intake directory and run scan_argv from the repo")
+            issue(report, "case_source", "Run scan_argv to inspect the exhibit separately from the journal.")
         elif "bank_format" in report:
             issue(report, "bank_source", "review the statement identity with fa bank import --help --json",
                   bank_format=report["bank_format"])
@@ -620,7 +639,9 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
     scales = {u["code"]: u["scale"] for u in tomllib.loads(registry.decode())["unit"]
               if u["kind"] == "currency"}
     if unit is not None and unit not in scales:
-        raise ValueError("select a registered currency for --unit (fa unit list --json)")
+        raise Usage("unknown currency for --unit",
+                    "Check the source currency. Use --unit CODE from " + ", ".join(sorted(scales))
+                    + " only for missing currency values.")
     if cash_account is not None and (not cash_account or cash_account.strip() != cash_account):
         raise ValueError("supply one unpadded --cash-account ledger code")
     if date_order not in (None, "MDY", "DMY") or bank_positive not in (None, "credit", "debit"):
@@ -632,7 +653,7 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
     row_count = 0
     for path, data in sources(directory):
         item = inspect_file(path, data, scales, options)
-        row_count += sum(t["row_count"] for t in item["tables"])
+        row_count += item.get("observations", 0) + sum(t["row_count"] for t in item["tables"])
         if row_count > MAX_ROWS:
             raise ValueError("split the source population into batches of at most 100000 rows")
         files.append(item)
@@ -644,8 +665,11 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
         root = root.parent
     for item in files:
         if item.get("public_case"):
+            source = str(root / item["path"])
+            selection = (["--exhibit-csv", source, "--csv-sha256", item["sha256"]]
+                         if item["kind"] == "exhibit_csv" else ["--pdf", source])
             item["scan_argv"] = [sys.executable, "-B", str(Path(__file__).resolve().with_name("forensic_case_run.py")),
-                                 "scan", "--pdf", str(root / item["path"])]
+                                 "scan", *selection]
     manifest = [[f["path"], f["sha256"]] for f in files]
     digest = hashlib.sha256(encoded(manifest).encode()).hexdigest()
     conflicts(files)
@@ -702,7 +726,9 @@ def explain(result, entry):
                     groups.append({"path": item["path"], "table": table["name"], "legs": rows,
                                    "source_issues": dict(Counter(i["code"] for i in item["issues"] + table["issues"]))})
     if not groups:
-        raise ValueError("unknown entry, verify the original options and select an exact ledger sample_entry_ids value")
+        raise Usage("unknown entry in this inventory",
+                    "Keep the same source and options. Copy --entry=ID from files[].tables[].sample_entry_ids "
+                    "or use --file=PATH to inspect all rows in that source.")
     links = [link for link in result["invoice_candidates"] if link["entry_id"] == entry]
     matches = [match for match in result["match_candidates"] if match["entry_id"] == entry]
     paths = {g["path"] for g in groups} | {link["invoice"]["path"] for link in links}
@@ -718,7 +744,8 @@ def single_source(result, target):
     """Select after cross-file reconciliation. Never treat a filtered source as the population."""
     matches = [item for item in result["files"] if item["path"] == target]
     if not matches:
-        raise ValueError("unknown --file, copy the exact relative path from files[].path")
+        raise Usage("unknown --file in this inventory",
+                    "Copy --file=PATH from files[].path, relative to the original input. Follow next_argv for more files.")
     result.update(event="forensic_source", files=matches)
     result["match_candidates"] = [link for link in result["match_candidates"]
                                   if target in (link["ledger"]["path"], link["bank"]["path"])]
@@ -727,6 +754,67 @@ def single_source(result, target):
                                     or any(target == ref["path"] for ref in link["ledger"])]
     result["counts_scope"] = "whole inventory, including sources outside this selection"
     return result
+
+
+def entry_range(table, offset, limit):
+    """Select complete journal entries in first-seen order, even for interleaved CSV rows."""
+    ids = list(dict.fromkeys(row["entry_id"] for row in table["rows"]))
+    if len(ids) != table["entry_count"] or len(table["rows"]) != table["row_count"]:
+        raise Usage("incomplete entry population", "Rescan the complete source before selecting a group.")
+    if not 0 <= offset < len(ids) or (limit is not None and limit < 1):
+        raise Usage("entry range outside the selected CSV",
+                    f"Use --entry-offset 0..{len(ids) - 1} with a positive --entry-limit.")
+    end = len(ids) if limit is None else min(offset + limit, len(ids))
+    selected = set(ids[offset:end])
+    return ids, end, [row for row in table["rows"] if row["entry_id"] in selected]
+
+
+def read_argv(result, directory):
+    # Reconstruct only declared interpretation inputs, never native credentials
+    # or executable, append, draft, or authority options from the caller.
+    options = ["--" + key.replace("_", "-") + "=" + result["options"][key]
+               for key in ("unit", "date_order", "bank_positive", "cash_account", "source_system")
+               if result["options"][key] is not None]
+    return [sys.executable, "-B", str(Path(__file__).resolve()), str(directory.absolute()),
+            *options, "--expect-manifest", result["manifest_sha256"]]
+
+
+def group_marker(result, path, offset, limit):
+    # Continuity check for a local read, not a credential or approval.
+    binding = ["fa:intake-group:v1", result["manifest_sha256"], result["units_sha256"],
+               result["options"], path, offset, limit]
+    return f"{offset}.{limit}." + hashlib.sha256(encoded(binding).encode()).hexdigest()
+
+
+def group_actions(result, directory, path, offset, limit, next_offset):
+    base = [*read_argv(result, directory), "--file=" + path, "--group"]
+    return {"group_argv": [*base, group_marker(result, path, offset, limit)],
+            "next_argv": [*base, group_marker(result, path, next_offset, limit)] if next_offset is not None else None}
+
+
+def entry_group(result, directory, path, marker):
+    match = re.fullmatch(r"(0|[1-9][0-9]*)\.([1-9][0-9]*)\.[0-9a-f]{64}", marker)
+    if not match:
+        raise Usage("invalid --group", "Use group_argv from the inventory file or ranged rehearsal.")
+    offset, limit = int(match[1]), int(match[2])
+    if marker != group_marker(result, path, offset, limit):
+        return dict(v=1, event="error", exit=8, code="group_mismatch",
+                    message="source selection, interpretation or group changed",
+                    fix="Use the original group_argv unchanged. Rehearse again if the source or options changed.")
+    selected = single_source(result, path)
+    item, = selected["files"]
+    if item["kind"] != "csv" or len(item["tables"]) != 1 or not item["tables"][0]["import_candidate"]:
+        raise Usage("ineligible entry group", "Review the selected --file without --group for all intake issues.")
+    table, = item["tables"]
+    ids, end, rows = entry_range(table, offset, limit)
+    entry_ids = set(ids[offset:end])
+    actions = group_actions(result, directory, path, offset, limit, end if end < len(ids) else None)
+    return {"v": 1, "event": "forensic_entry_group", "path": path, "sha256": item["sha256"],
+            "manifest_sha256": result["manifest_sha256"], "units_sha256": result["units_sha256"],
+            "options": result["options"], "scope": result["scope"], "source_entries": len(ids),
+            "entry_offset": offset, "entry_limit": limit, "entry_ids": ids[offset:end], "rows": rows,
+            **{key: [link for link in result[key] if link["entry_id"] in entry_ids]
+               for key in ("match_candidates", "invoice_candidates")}, **actions}
 
 
 def inventory_page(result, directory, cursor):
@@ -740,7 +828,7 @@ def inventory_page(result, directory, cursor):
     start = 0
     if cursor is not None:
         if not re.fullmatch(r"[1-9][0-9]{0,3}\.[0-9a-f]{64}", cursor):
-            raise ValueError("invalid --cursor, copy next_cursor from the previous page")
+            raise Usage("invalid --cursor", "Use the previous page's next_argv unchanged, or omit --cursor to restart.")
         start = int(cursor.partition(".")[0])
         if start % page_size or start >= len(result["files"]) or marker(start) != cursor:
             return dict(v=1, event="error", exit=8, code="cursor_mismatch",
@@ -750,17 +838,22 @@ def inventory_page(result, directory, cursor):
     more = end < len(result["files"])
     result.update(files=result["files"][start:end], offset=start, next_cursor=marker(end) if more else None,
                   counts_scope="whole inventory, including sources outside this page")
+    for item in result["files"]:
+        if (item["kind"] == "csv" and len(item["tables"]) == 1
+                and item["tables"][0]["import_candidate"] and item["tables"][0]["entry_count"]):
+            # This is a read of complete entries, not a proposed posting batch.
+            item["group_argv"] = group_actions(result, directory, item["path"], 0, 8, None)["group_argv"]
     if more:
-        options = ["--" + key.replace("_", "-") + "=" + val for key, val in result["options"].items()
-                   if val is not None]
-        result["next_argv"] = [sys.executable, "-B", str(Path(__file__).resolve()), str(directory.absolute()),
-                               *options, "--expect-manifest", result["manifest_sha256"], "--cursor", marker(end)]
-    result["next"] = ("Follow next_argv until next_cursor is null. Use --file PATH for one source or --entry ID "
+        result["next_argv"] = [*read_argv(result, directory), "--cursor", marker(end)]
+    result["next"] = ("Follow next_argv until next_cursor is null. Run files[].group_argv without a shell to "
+                      "read eight complete ledger entries at a time. Use --file=PATH for one source or --entry=ID "
                       "for one journal entry. Keep the same options and --expect-manifest " + result["manifest_sha256"])
     return result
 
 
 class Arguments(argparse.ArgumentParser):
+    """Reject ambiguous controls before I/O. Never quote argument values in errors."""
+
     def parse_args(self, args=None, namespace=None, *, repeatable=()):
         seen = set()
         for arg in sys.argv[1:] if args is None else args:
@@ -768,22 +861,39 @@ class Arguments(argparse.ArgumentParser):
                 break
             if arg.startswith("--"):
                 name = arg.partition("=")[0]
+                if name not in self._option_string_actions:
+                    # argparse otherwise reports missing required options first,
+                    # and echoes unknown options with potentially sensitive values.
+                    near = difflib.get_close_matches(name, self._option_string_actions, n=1, cutoff=0.7)
+                    if near:
+                        raise Usage(f"unknown option, did you mean {near[0]}?",
+                                    f"Check the option name and use the exact spelling {near[0]}. "
+                                    "No correction was applied.")
+                    raise Usage("unknown option", "Use one of " + ", ".join(sorted(self._option_string_actions)))
                 if name in seen and name not in repeatable:
-                    self.error(f"declare {name} only once to avoid competing interpretations")
+                    raise Usage(f"declare {name} only once to avoid competing interpretations",
+                                f"Keep one verified {name} value and remove any repeated occurrences.")
                 seen.add(name)
         return super().parse_args(args, namespace)
 
     def error(self, message):
-        if "unrecognized arguments:" in message:
-            option = message.split(":", 1)[1].strip().partition(" ")[0].partition("=")[0]
-            near = difflib.get_close_matches(option, self._option_string_actions, n=1, cutoff=0.7)
-            if near:
-                message += f" (did you mean {near[0]}?)"
-        raise ValueError(message)
+        # Values can themselves contain fragments of argparse diagnostics.
+        selector = r"--(?:entry|file|cursor|detail)"
+        if re.fullmatch(rf"argument {selector}: not allowed with argument {selector}", message):
+            raise Usage(message, "Choose one view per call: --entry=ID, --file=PATH, --cursor=MARKER or --detail.")
+        if match := re.match(r"argument (--[a-z-]+):", message):
+            flag = match[1]
+            action = self._option_string_actions[flag]
+            choices = "|".join(action.choices) if action.choices else action.metavar or action.dest.upper()
+            syntax = flag if action.nargs == 0 else f"{flag} {choices}"
+            raise Usage(f"missing or invalid value for {flag}", f"Use {syntax}. {action.help or ''}".strip())
+        if message.startswith("the following arguments are required: "):
+            raise Usage(message, self.format_usage().strip())
+        raise Usage("unexpected arguments", "Pass one source path. Use --option=value if a value starts with '-'.")
 
 
 def main(argv=None):
-    parser = Arguments(description=__doc__, allow_abbrev=False)
+    parser = Arguments(description=__doc__, allow_abbrev=False, usage="%(prog)s INPUT [options] [--json]")
     parser.add_argument("directory", type=Path, help="evidence directory or a single original file, never modified")
     parser.add_argument("--unit", help="declared fallback for missing currencies, e.g. USD")
     parser.add_argument("--date-order", choices=("MDY", "DMY"), type=str.upper,
@@ -797,15 +907,21 @@ def main(argv=None):
     mode.add_argument("--entry", help="explain an exact ledger entry ID across all sources and proposed matches")
     mode.add_argument("--file", help="expand a relative files[].path with cross-file issues and proposals")
     mode.add_argument("--cursor", help="resume the next 12 sources using next_cursor and the same options")
+    parser.add_argument("--group", help="read complete entries via files[].group_argv or a ranged rehearsal's group_argv")
     parser.add_argument("--expect-manifest", help="refuse a changed relative path or file digest (exit 8)")
     parser.add_argument("--json", action="store_true", help="one JSON event on stdout (default)")
     try:
         args = vars(parser.parse_args(argv))
         args.pop("json")
         expected = args.pop("expect_manifest")
+        check_digest("--expect-manifest", expected, "forensic_intake.py manifest_sha256")
         entry = args.pop("entry")
         target = args.pop("file")
         cursor = args.pop("cursor")
+        group = args.pop("group")
+        if group is not None and (target is None or expected is None):
+            raise Usage("--group needs --file and --expect-manifest",
+                        "Run files[].group_argv or the ranged rehearsal's group_argv without a shell.")
         if entry is not None or target is not None:
             args["detail"] = True
         result = scan(**args)
@@ -816,13 +932,16 @@ def main(argv=None):
             return 8
         if entry is not None:
             result = explain(result, entry)
+        elif group is not None:
+            result = entry_group(result, args["directory"], target, group)
         elif target is not None:
             result = single_source(result, target)
         elif not args["detail"]:
             result = inventory_page(result, args["directory"], cursor)
     except (ValueError, OSError) as error:
         print(encoded({"v": 1, "event": "error", "exit": 2, "message": str(error),
-                       "fix": "verify input and run python3 -B scripts/forensic_intake.py --help"}))
+                       "fix": getattr(error, "fix", str(error) if isinstance(error, ValueError) else
+                                      "Pass one readable file or directory without links or special files.")}))
         return 2
     print(encoded(result))
     return result.get("exit", 0)

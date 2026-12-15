@@ -80,6 +80,38 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(list((self.root / "books").iterdir()), [self.root / "books/GL.CSV"])
         self.assertEqual((self.root / "books/GL.CSV").read_text(), LEDGER)
 
+    def test_retained_exhibit_csv_to_cited_change_without_book_or_pdf(self):
+        cases = {"glantz_1za192": (75, 1, 0), "square_one": (1050, 1, 75), "magnify": (2364, 6, 335)}
+        for case in cases:
+            original = blmis_source.FIXTURE_DIR.parent / ("blmis_" + case) / "rows.csv"
+            self.add(case + ".txt", original.read_bytes())
+        report = self.run_cli()
+        self.assertEqual(report["counts"]["rows"], 3489)
+        self.assertEqual(report["counts"]["import_candidates"], 0)
+        self.assertEqual(report["counts"]["issues"], {"case_source": 3})
+        for item in report["files"]:
+            count, accounts, changes = cases[Path(item["path"]).stem]
+            self.assertEqual(item["kind"], "exhibit_csv")
+            argv = item["scan_argv"]
+            self.assertEqual(argv[-2:], ["--csv-sha256", item["sha256"]])
+            event = json.loads(subprocess.check_output(argv, cwd=self.root, timeout=15))
+            self.assertEqual(event["event"], "exhibit_csv_scanned")
+            self.assertEqual(event["source_observations"], count)
+            self.assertEqual(event["csv_sha256"], item["sha256"])
+            self.assertEqual(len(event["account_scope"]), accounts)
+            self.assertEqual(sum(row["change_count"] for row in event["accounts"].values()), changes)
+            self.assertEqual(event["change_count"], changes)
+            self.assertEqual(event["changed_account_count"], {0: 0, 75: 1, 335: 3}[changes])
+            if changes:
+                row_arg = event["selector_argv"]["row"]
+                detail = json.loads(subprocess.check_output([*argv, *row_arg], cwd=self.root, timeout=15))
+                self.assertEqual(detail["row"]["row_id"], row_arg[1])
+                self.assertNotIn("journal", detail["row"])
+                self.assertEqual(len(detail["row"]["raw_line_sha256"]), 64)
+            else:
+                self.assertEqual(event["account_scope"], ["1ZA192"])
+                self.assertNotIn("row", event["selector_argv"])
+
     def test_glantz_real_normalized_rows(self):
         # Use every monetary row of the authenticated B-2 exhibit. The
         # source profile and units are external declarations, not inferred.
@@ -180,6 +212,30 @@ class IntakeTests(unittest.TestCase):
         self.add("extra.bin", "changed")
         self.assertEqual(self.run_cli(*opts, "--cursor", cursor, exit_code=8)["code"], "cursor_mismatch")
 
+    def test_inventory_pages_complete_entries_without_a_book(self):
+        path = self.add("--small ledger.csv", HEADER + "".join(
+            LEDGER[len(HEADER):].replace("J1", f"J{i}").replace("19.46", f"{i}.46") for i in range(1, 10)))
+        self.add("bank.tsv", BANK)
+        summary = self.run_cli("--bank-positive", "credit")
+        ledger, bank = summary["files"]
+        self.assertNotIn("group_argv", bank)
+        argv = ledger["group_argv"]
+        self.assertIn("--file=" + path.name, argv)
+        self.assertNotIn("--token", argv)
+        first = json.loads(subprocess.check_output(argv, cwd=self.root, timeout=15))
+        self.assertEqual(first["entry_ids"], [f"J{i}" for i in range(1, 9)])
+        self.assertEqual(first["options"], summary["options"])
+        self.assertEqual(len(first["rows"]), 16)
+        last = json.loads(subprocess.check_output(first["next_argv"], cwd=self.root, timeout=15))
+        self.assertEqual(last["entry_ids"], ["J9"])
+        self.assertEqual(len(last["rows"]), 2)
+        self.assertIsNone(last["next_argv"])
+        self.add("duplicate.csv", path.read_bytes())
+        self.assertFalse(any("group_argv" in item for item in self.run_cli()["files"]))
+        drift = subprocess.run(argv, capture_output=True, timeout=15, check=False)
+        self.assertEqual(drift.returncode, 8)
+        self.assertEqual(json.loads(drift.stdout)["code"], "manifest_mismatch")
+
     def test_source_pinned_entry_drill_down(self):
         self.add("ledger.csv", LEDGER + LEDGER[len(HEADER):].replace("J1", "J2").replace("19.46", "2.04"))
         self.add("download.tsv", BANK)
@@ -220,6 +276,42 @@ class IntakeTests(unittest.TestCase):
         self.assertIn("declare --unit only once", error["message"])
         error = self.run_cli("--detial", exit_code=2)
         self.assertIn("--detail", error["message"])
+
+    def test_selector_recovery_without_guessing_bank_direction(self):
+        self.add("book.csv", LEDGER)
+        for args, expected in [
+            (["--detial"], "--detail"),
+            (["--entry", "J1", "--detail"], "--entry=ID"),
+            (["--cursor", "bad"], "next_argv"),
+            (["--date-order", "DM"], "MDY|DMY"),
+            (["--entry", "missing"], "sample_entry_ids"),
+            (["--file", "missing"], "files[].path"),
+            (["--group", "bad"], "group_argv"),
+            (["--unit", "usd"], "--unit CODE"),
+        ]:
+            with self.subTest(args=args):
+                error = self.run_cli(*args, exit_code=2)
+                self.assertIn(expected, error["fix"])
+        # argparse's fuzzy suggestion of debit for "deposit" would reverse cash.
+        error = self.run_cli("--bank-positive", "deposit", exit_code=2)
+        self.assertNotIn("meant", error["message"])
+        self.assertIn("credit|debit", error["fix"])
+        self.assertIn("credit = inflow", error["fix"])
+
+    def test_manifest_syntax_is_usage_before_io_and_drift_is_verification(self):
+        # A missing file must not obscure a malformed expectation.
+        for invalid in ("abc", "A" * 64, "0" * 63 + "g", ""):
+            with self.subTest(invalid=invalid):
+                result = subprocess.run([sys.executable, "-B", intake.__file__, str(self.root / "missing"),
+                                         "--expect-manifest", invalid], capture_output=True, timeout=15, check=False)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual(result.stderr, b"")
+                error = json.loads(result.stdout)
+                self.assertEqual(error["message"], "invalid --expect-manifest")
+                self.assertIn("manifest_sha256", error["fix"])
+        self.add("book.csv", LEDGER)
+        error = self.run_cli("--expect-manifest", "0" * 64, exit_code=8)
+        self.assertEqual(error["code"], "manifest_mismatch")
 
     def test_invoice_reference_is_evidence_not_cash(self):
         ledger = ("Entry ID,Date,Account,Amount,Currency,Party,Invoice Number\n"

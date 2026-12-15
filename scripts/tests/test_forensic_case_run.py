@@ -18,7 +18,7 @@ class CaseRunTests(unittest.TestCase):
         cls.rows, _ = case.square.source.load_fixture()
         cls.folded = case.source_fold(cls.rows)
 
-    def invoke_error(self, *argv, code=2):
+    def error_event(self, *argv, code=2):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
             self.assertEqual(case.main(list(argv)), code)
@@ -29,11 +29,103 @@ class CaseRunTests(unittest.TestCase):
             self.fail(f"expected one JSON error, got {out.getvalue()!r}: {error}")
         self.assertEqual((event["v"], event["event"], event["exit"]), (1, "error", code))
         self.assertTrue(event["fix"])
-        return event["message"]
+        return event
+
+    def invoke_error(self, *argv, code=2):
+        return self.error_event(*argv, code=code)["message"]
 
     def test_missing_file_is_an_environment_failure(self):
         missing = str(Path(__file__) / "missing.pdf")
         self.assertIn("existing regular file", self.invoke_error("scan", "--pdf", missing, code=4))
+
+    def test_pdf_failures_separate_usage_from_local_path_repair(self):
+        for args in (["scan"], ["scan", "--pdf"], ["scan", "--pdf", "--json"], ["scan", "--pdf="]):
+            required = self.error_event(*args)
+            self.assertEqual(required["code"], "pdf_required")
+            self.assertIn("--pdf", required["fix"])
+        missing = self.error_event("scan", "--pdf", str(Path(__file__) / "missing.pdf"), code=4)
+        self.assertEqual(missing["code"], "pdf_unavailable")
+        self.assertIn("missing.pdf", missing["message"])
+        self.assertIn("absolute path", missing["fix"])
+        self.assertNotIn("Poppler", missing["fix"])
+        self.assertEqual(missing["help_argv"][-2:], ["scan", "--help"])
+
+    def test_typo_routes_to_help_without_running_or_echoing_other_arguments(self):
+        for argv, target, action in [
+            (["--json", "verfy"], "verify", "verify"),
+            (["scan", "--pfd", "unused.pdf"], "--pdf", "scan"),
+            (["scan", "--pdf", "unused.pdf", "--acount", "missing"], "--account", "scan"),
+            (["verify", "--pdf", "unused.pdf", "--package", "unused", "--kee", "do-not-log",
+              "--expect-checkpoint", "a" * 64], "--key", "verify"),
+        ]:
+            with self.subTest(target=target):
+                event = self.error_event(*argv)
+                self.assertEqual(event["suggestion"], target)
+                self.assertIn(target, event["fix"])
+                self.assertEqual(event["help_argv"][-2:], [action, "--help"])
+                self.assertNotIn("do-not-log", json.dumps(event))
+        unknown = self.error_event("scan", "--pdf", "unused.pdf", "--unknown=do-not-log")
+        self.assertNotIn("do-not-log", json.dumps(unknown))
+        self.assertNotIn("suggestion", unknown)
+        for arg in ("--offset", "--json=do-not-log"):
+            event = self.error_event("scan", "--pdf", "unused.pdf", arg, "do-not-log")
+            self.assertNotIn("do-not-log", json.dumps(event))
+
+    def test_misplaced_flags_preserve_the_action_and_skip_values(self):
+        for args in (["--pdf", "missing.pdf", "verify"], ["--json", "--pdf=missing.pdf", "verify"],
+                     ["--pdf", "scan", "--key", "do-not-log", "verify"]):
+            event = self.error_event(*args)
+            self.assertEqual(event["code"], "action_required_first")
+            self.assertEqual(event["help_argv"][-2:], ["verify", "--help"])
+            self.assertIn("Put verify before", event["fix"])
+            self.assertNotIn("do-not-log", json.dumps(event))
+        self.assertNotIn("suggestion", self.error_event("--pdf", "run"))
+
+    def test_wrong_action_never_substitutes_an_unrelated_local_flag(self):
+        options = {
+            "--pdf": ["scan", "verify", "run"],
+            "--exhibit-csv": ["scan"], "--csv-sha256": ["scan"],
+            "--account": ["scan", "verify"], "--row": ["scan", "verify"], "--offset": ["scan", "verify"],
+            "--fa": ["run"], "--fa-verify": ["verify", "run"], "--out": ["metrics", "run"],
+            "--package": ["verify"], "--key": ["verify"], "--expect-checkpoint": ["verify"],
+        }
+        for option, owners in options.items():
+            for action in ("run", "metrics", "scan", "verify"):
+                if action in owners:
+                    continue
+                with self.subTest(action=action, option=option):
+                    event = self.error_event(action, option + "=do-not-log")
+                    self.assertEqual(event["code"], "option_for_other_action")
+                    self.assertEqual(event["valid_actions"], owners)
+                    self.assertEqual(event["help_argv"][-2:], [owners[0], "--help"])
+                    self.assertIn(option, event["fix"])
+                    self.assertNotIn("suggestion", event)
+                    self.assertNotIn("do-not-log", json.dumps(event))
+        for action, typo, option in [("run", "--acount", "--account"), ("run", "--ac", "--account"),
+                                     ("scan", "--ouut", "--out"),
+                                     ("metrics", "--kee", "--key")]:
+            with self.subTest(action=action, typo=typo):
+                event = self.error_event("--json", action, typo, "do-not-log")
+                self.assertEqual(event["suggestion"], option)
+                self.assertEqual(event["valid_actions"], options[option])
+                self.assertEqual(event["help_argv"][-2:], [options[option][0], "--help"])
+                self.assertNotIn("do-not-log", json.dumps(event))
+        for option in ("--o", "--f", "--zz"):
+            self.assertNotIn("suggestion", self.error_event("run", option))
+
+    def test_csv_scan_refuses_changed_selection_or_unpinned_rows(self):
+        path = str(case.square.source.FIXTURE_DIR / "rows.csv")
+        for argv, code in [
+            (["--exhibit-csv", path, "--csv-sha256", case.magnify.source.ROWS_SHA256], 8),
+            (["--exhibit-csv", __file__], 8),
+            (["--exhibit-csv", path, "--csv-sha256", "bad"], 2),
+            (["--exhibit-csv", path, "--pdf", "absent"], 2),
+            (["--pdf", "absent", "--csv-sha256", case.square.source.ROWS_SHA256], 2),
+            (["--exhibit-csv", "missing.csv"], 4),
+        ]:
+            event = self.error_event("scan", *argv, code=code)
+            if code != 2:
+                self.assertIn("scan_argv", event["fix"])
 
     def test_verified_findings_preserve_intermediate_and_zero_gaps(self):
         # Real retained rows test the shared projection. No signed verifier is inferred.
@@ -63,6 +155,58 @@ class CaseRunTests(unittest.TestCase):
         with self.assertRaisesRegex(case.UsageError, "unknown row"):
             case.explain_row(self.rows, "missing")
         self.assertIn("--offset", self.invoke_error("scan", "--pdf", "absent", "--offset", "3"))
+
+    def test_selector_argv_replays_every_page_with_the_original_trust_context(self):
+        summary = case.findings(self.folded)
+        for base in (["scan", "--pdf", "original.pdf"],
+                     ["verify", "--pdf", "original.pdf", "--package", "ads", "--key", "a" * 64,
+                      "--expect-checkpoint", "b" * 64]):
+            with self.subTest(action=base[0]):
+                selectors = summary["selector_argv"]
+                self.assertEqual(selectors["account"], ["--account", "1FR048"])
+                self.assertEqual(selectors["row"], ["--row", "SRC-BLM-005:1FR048:p60:l17"])
+                pages = []
+                suffix = selectors["account"]
+                while suffix:
+                    args = case.parse_args(base + suffix)
+                    self.assertEqual(args.action, base[0])
+                    if args.action == "verify":
+                        self.assertEqual((args.key, args.expect_checkpoint), ("a" * 64, "b" * 64))
+                    page = case.findings(self.folded, args.account, args.offset)
+                    changes = page["detail"]["difference_changes"]
+                    selected = case.parse_args(base + page["selector_argv"]["row"])
+                    self.assertEqual(selected.row, changes[0]["row_id"])
+                    row = case.explain_row(self.rows, selected.row)
+                    self.assertEqual(row["selector_argv"]["account"], selectors["account"])
+                    pages.extend(changes)
+                    suffix = page["selector_argv"].get("next_page")
+                    self.assertLessEqual(len(pages), 75)
+                self.assertEqual(pages, self.folded["1FR048"]["difference_changes"])
+
+    def test_no_invented_row_or_cursor_on_a_flat_account(self):
+        account = self.rows[0]["account"]
+        rows = self.rows[:1]
+        folded = case.source_fold(rows)
+        self.assertEqual(folded[account]["difference_changes"], [])
+        self.assertEqual(case.findings(folded)["selector_argv"], {"account": ["--account", account]})
+        self.assertEqual(case.findings(folded, account)["selector_argv"], {})
+
+    def test_magnify_reaches_all_changed_accounts_without_repeating_flat_ones(self):
+        rows, _ = case.magnify.source.load_fixture()
+        folded = case.source_fold(rows)
+        self.assertEqual(len(folded), 6)
+        suffix = case.findings(folded)["selector_argv"]["account"]
+        for account, count in [("1FN024", 56), ("1FN037", 278), ("1FN073", 1)]:
+            for offset in range(0, count, 8):
+                self.assertIsNotNone(suffix)
+                args = case.parse_args(["scan", "--pdf", "original.pdf", *suffix])
+                self.assertEqual((args.account, args.offset), (account, offset))
+                page = case.findings(folded, args.account, args.offset)
+                self.assertEqual(len(page["detail"]["difference_changes"]), min(count - offset, 8))
+                links = page["selector_argv"]
+                self.assertFalse("next_page" in links and "next_changed_account" in links)
+                suffix = links.get("next_page") or links.get("next_changed_account")
+        self.assertIsNone(suffix)
 
     def test_robot_switch_is_accepted_before_and_after_action(self):
         for position in (0, 3):

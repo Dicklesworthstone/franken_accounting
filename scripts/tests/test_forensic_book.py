@@ -38,6 +38,63 @@ class ForensicBook(unittest.TestCase):
             self.assertIn(option + " only once", error["message"])
             self.assertNotIn("first", output.getvalue())
 
+    def test_native_envelope_and_recovery_never_mangle_the_token_flag(self):
+        for value in (None, [], 1, "agent", {"profile": "agent"}):
+            row = dict(v=1, data={}, book="B", authority=value)
+            with self.assertRaises(book.Refused) as error:
+                book.native_response(subprocess.CompletedProcess([], 0, json.dumps(row).encode()), Path("token"))
+            self.assertIn("draft", error.exception.fix)
+        for name in ("token", "a", "file", "/private/credentials", "max_extension_bytes"):
+            data = {"message": f"--token {name}: cannot read the token file",
+                    "fix": "fa --token <file> --book <dir> <command>"}
+            result = subprocess.CompletedProcess([], 2, json.dumps({"data": data}).encode())
+            with self.assertRaises(book.Refused) as error:
+                book.native_response(result, Path(name))
+            self.assertEqual(str(error.exception), "--token <token file>: cannot read the token file")
+            self.assertEqual(error.exception.fix, data["fix"])
+        data = {"message": "max_extension_bytes exceeded", "fix": "retry"}
+        with self.assertRaises(book.Refused) as error:
+            book.native_response(subprocess.CompletedProcess([], 3, json.dumps({"data": data}).encode()),
+                                 Path("max_extension_bytes"))
+        self.assertIn("--entry-limit", error.exception.fix)
+
+    def test_precise_input_recovery_never_echoes_sensitive_values(self):
+        args = ["absent", "--token", "private-token-file", "--book", "B", "--document", "a" * 64,
+                "--expect-manifest", "b" * 64]
+        for argv, expect in [
+            (["absent", "--tokne=private-token-file"], "--token"),
+            (["absent", "--tokne", "private-token-file"], "--token"),
+            ([*args, "--entry-offest=4"], "--entry-offset"),
+            ([*args, "--entry-offset", "1"], "--entry-limit"),
+            ([*args, "--entry-limit", "private-token-file"], "--entry-limit"),
+            ([*args, "--entry-limit", "not allowed with argument private-token-file"], "--entry-limit"),
+            ([*args, "arguments are required private-token-file"], "one source path"),
+            ([*args, "--entry-limit", "0"], "--entry-offset 0"),
+            ([*args, "--draft", "pending"], "proposal_sha256"),
+            ([*args, "--draft", "pending", "--expect-proposal", "bad"], "64 lowercase"),
+            ([*args[:-1], "bad"], "manifest_sha256"),
+            ([*args, "--document", "D:" + "a" * 64], "fa document list"),
+            ([*args, "private-token-file"], "one source path"),
+            ([*args, "--bank-positive", "deposit"], "credit|debit"),
+        ]:
+            with self.subTest(expect=expect):
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    self.assertEqual(book.main(argv), 2)
+                error = json.loads(output.getvalue())
+                self.assertIn(expect, error["fix"])
+                self.assertNotIn("private-token-file", output.getvalue())
+
+    def test_missing_source_and_executable_have_distinct_repairs(self):
+        args = ["--token", "private-token-file", "--fa", str(self.root / "absent"),
+                "--book", "B", "--document", "a" * 64, "--expect-manifest", self.scan["manifest_sha256"]]
+        for path, expect in [(self.root / "missing.csv", "forensic_intake.py"), (self.source, "--fa PATH")]:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(book.main([str(path), *args]), 4)
+            self.assertIn(expect, json.loads(output.getvalue())["fix"])
+            self.assertNotIn("private-token-file", output.getvalue())
+
     def test_proposal_retains_exact_rows_and_units(self):
         original, = self.scan["files"]
         oid = "b" * 64
@@ -84,6 +141,38 @@ class ForensicBook(unittest.TestCase):
         with self.assertRaises(ValueError):
             book.proposal(scan, selected * 2, limit=1)
 
+    def test_group_replay_retains_interleaved_rows_and_refuses_drift(self):
+        lines = CSV.splitlines(keepends=True)
+        path = self.root / "--token=not-an-option.csv"
+        path.write_bytes(b"".join(lines[i] for i in (0, 1, 3, 2, 4)))
+        scan = book.intake.scan(path, unit="USD", detail=True)
+        options = book.intake.group_actions(scan, path, path.name, 0, 1, 1)
+
+        def read(argv, expected=0):
+            process = subprocess.run(argv, cwd=self.root, capture_output=True, timeout=15, check=False)
+            self.assertEqual(process.returncode, expected, process)
+            self.assertEqual(process.stderr, b"")
+            return json.loads(process.stdout)
+
+        first = read(options["group_argv"])
+        self.assertEqual(first["entry_ids"], ["one"])
+        self.assertEqual([r["row"] for r in first["rows"]], [2, 4])
+        self.assertEqual(first["next_argv"], options["next_argv"])
+        second = read(first["next_argv"])
+        self.assertEqual(second["entry_ids"], ["two"])
+        self.assertEqual([r["row"] for r in second["rows"]], [3, 5])
+        self.assertIsNone(second["next_argv"])
+        self.assertEqual(second["group_argv"], first["next_argv"])
+        for old, new in [("--unit=USD", "--unit=EUR"), ("--file=" + path.name, "--file=other.csv")]:
+            altered = [new if word == old else word for word in first["next_argv"]]
+            self.assertEqual(read(altered, 8)["code"], "group_mismatch")
+        changed = first["next_argv"].copy()
+        changed[-1] = "0" + changed[-1][1:]
+        self.assertEqual(read(changed, 8)["code"], "group_mismatch")
+        with path.open("ab") as more:
+            more.write(b"\n")
+        self.assertEqual(read(first["next_argv"], 8)["code"], "manifest_mismatch")
+
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_agent_rehearses_then_appends_without_touching_trunk(self):
         # Exercise this workspace's build even with an RCH-specific target directory.
@@ -125,6 +214,15 @@ class ForensicBook(unittest.TestCase):
         receipt = run(args)
         self.assertEqual(receipt["event"], "analysis_rehearsal")
         self.assertEqual(receipt["gross_each_side"], {"USD": "1.05 USD"})
+        self.assertNotIn("next_argv", receipt)
+        group = run([*args, "--entry-limit", "1"])
+        self.assertNotIn(str(token), json.dumps(group))
+        for key, entry_id in [("group_argv", "one"), ("next_argv", "two")]:
+            self.assertFalse(set(group[key]) & {"--fa", "--token", "--book", "--draft", "--expect-proposal"})
+            result = run(group[key])
+            self.assertEqual(result["event"], "forensic_entry_group")
+            self.assertEqual(result["entry_ids"], [entry_id])
+            self.assertEqual(result["sha256"], group["sources"][0]["sha256"])
         append = [*args, "--draft", "case1", "--expect-proposal"]
         crossed = run([*append, receipt["proposal_sha256"], "--entry-limit", "1"], 8)
         self.assertEqual(crossed["message"], "analysis proposal changed")

@@ -7,6 +7,8 @@ This tool never issues tokens, attests, creates accounts or promotes a draft.
 For one CSV, --entry-limit N selects a review group by first appearance of
 each journal ID. Use --entry-offset K to start at a later complete entry.
 Only use ranges when groups can be reviewed and appended independently.
+Run group_argv or next_argv directly without a shell to read the current or
+next group from the original input. Neither command needs a token or book.
 """
 
 from __future__ import annotations
@@ -67,23 +69,18 @@ def proposal(scan, selection, *, offset=0, limit=None):
     scales = {r["code"]: r["scale"] for r in tomllib.loads(registry.decode())["unit"]}
     intents, sources, totals = [], [], {}
     if offset < 0 or (limit is not None and limit < 1) or (offset and limit is None):
-        raise ValueError("use a positive --entry-limit and a nonnegative --entry-offset")
+        raise intake.Usage("invalid entry range", "Start with --entry-offset 0 --entry-limit 1 to select one entry.")
     if limit is not None and len(selection) != 1:
-        raise ValueError("entry ranges require exactly one selected --document")
+        raise intake.Usage("entry ranges require exactly one selected --document",
+                           "Select one CSV for a range or omit both --entry-limit and --entry-offset.")
     for item, oid in sorted(selection, key=lambda pair: pair[0]["path"]):
         table, = item["tables"]
         if not table["rows"] or len(table["rows"]) != table["row_count"]:
             raise Refused("incomplete selected ledger", "recover all source rows")
         rows = table["rows"]
-        ids = list(dict.fromkeys(row["entry_id"] for row in rows))
-        if len(ids) != table["entry_count"] or offset >= len(ids):
-            raise ValueError(f"expected an entry offset below {len(ids)}")
-        end = len(ids) if limit is None else min(offset + limit, len(ids))
-        selected = set(ids[offset:end])
-        # Legs can be interleaved. Slicing raw rows would cut a journal entry.
-        chosen = [row for row in rows if row["entry_id"] in selected]
+        ids, end, chosen = intake.entry_range(table, offset, limit)
         source = dict(path=item["path"], sha256=item["sha256"], oid=oid,
-                      rows=len(chosen), entries=len(selected))
+                      rows=len(chosen), entries=end - offset)
         if limit is not None:
             source.update(entry_offset=offset, entry_limit=limit, source_entries=len(ids), source_rows=len(rows),
                           first_entry=ids[offset], last_entry=ids[end-1],
@@ -125,9 +122,17 @@ def proposal(scan, selection, *, offset=0, limit=None):
 def invoke(args, *argv, payload=None):
     """Always supply a token. Propagate refusals without copying credentials into diagnostics."""
     command = [str(args.fa), "--book", str(args.book), "--token", str(args.token), "--json", *argv]
-    result = subprocess.run(command, capture_output=True, timeout=600, check=False,
-                            input=b"" if payload is None else intake.encoded(payload).encode(),
-                            env={k: v for k, v in os.environ.items() if k not in ("FA_TOKEN", "FA_BOOK")})
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=600, check=False,
+                                input=b"" if payload is None else intake.encoded(payload).encode(),
+                                env={k: v for k, v in os.environ.items() if k not in ("FA_TOKEN", "FA_BOOK")})
+    except (FileNotFoundError, PermissionError) as error:
+        raise Refused("cannot launch fa", "Set --fa PATH to the executable used for this analysis book.", 4) from error
+    return native_response(result, args.token)
+
+
+def native_response(result, token):
+    """Check every native envelope before returning any draft result."""
     try:
         rows = [json.loads(line) for line in result.stdout.splitlines()]
     except (UnicodeError, json.JSONDecodeError) as error:
@@ -136,33 +141,59 @@ def invoke(args, *argv, payload=None):
         raise Refused("unexpected native response", "check fa version and draft state", 5)
     if result.returncode:
         error = rows[-1].get("data", {}) if rows else {}
-        fix = error.get("fix") or "check the issued token and inspect draft status before retrying"
-        if any(text in str(error.get("message")) for text in ("max_extension_bytes", "does not fit native storage")):
+        message = str(error.get("message") or "native call failed")
+        fix = str(error.get("fix") or "check the issued token and inspect draft status before retrying")
+        diagnostic = message.removeprefix(f"--token {token}:")
+        size_limit = any(text in diagnostic for text in ("max_extension_bytes", "does not fit native storage"))
+
+        def redact(text):
+            # A token file can itself be called "token". Retain the flag and its usage example.
+            prefix = f"--token {token}:"
+            if text.startswith(prefix):
+                return "--token <token file>:" + text[len(prefix):]
+            # Avoid replacing letters inside commands when a relative path is one letter long.
+            return re.sub(r"(?<![\w<-])" + re.escape(str(token)) + r"(?![\w>])", "<token file>", text)
+
+        fix = redact(fix)
+        if size_limit:
             fix += ". Rehearse one CSV with --entry-limit N --entry-offset K and inspect the new proposal."
-        raise Refused(error.get("message") or "native call failed", fix,
-                      result.returncode if result.returncode in range(2, 9) else 5)
-    if not rows or any(r.get("v") != 1 or not r.get("book") or r.get("authority", {}).get("profile") != "agent"
+        raise Refused(redact(message), fix, result.returncode if result.returncode in range(2, 9) else 5)
+    if not rows or any(r.get("v") != 1 or not r.get("book") or not isinstance(r.get("authority"), dict)
+                       or r["authority"].get("profile") != "agent"
                        or r["authority"].get("posture") != "issued-token" for r in rows):
-        raise Refused("unexpected native envelope", "use fa with an issued Agent token and a named book")
+        raise Refused("unexpected native envelope", "Inspect the draft before retrying. Use fa with an issued "
+                      "Agent token and a named book.")
     return rows
 
 
 def run(args):
     if bool(args.draft) != bool(args.expect_proposal) or args.draft == "" or args.expect_proposal == "":
-        raise ValueError("supply both --draft NAME and --expect-proposal HEX or neither")
+        raise intake.Usage("incomplete draft selection",
+                           "Omit both --draft and --expect-proposal for rehearsal. To append, pair --draft NAME "
+                           "with --expect-proposal from that exact rehearsal's proposal_sha256.")
     if args.entry_offset is not None and args.entry_limit is None:
-        raise ValueError("--entry-offset requires --entry-limit")
+        raise intake.Usage("--entry-offset requires --entry-limit",
+                           "Add --entry-limit 1 to inspect one complete entry or omit --entry-offset.")
     if args.entry_limit is not None and (args.entry_limit < 1 or len(args.document) != 1
                                          or (args.entry_offset or 0) < 0):
-        raise ValueError("entry ranges require one CSV, positive --entry-limit and nonnegative --entry-offset")
-    inventory = intake.scan(args.directory, unit=args.unit, date_order=args.date_order, detail=True,
-                            bank_positive=args.bank_positive, cash_account=args.cash_account,
-                            source_system=args.source_system)
-    if inventory["manifest_sha256"] != args.expect_manifest:
-        raise Refused("source inventory changed", "rerun forensic_intake.py and review the new manifest")
+        raise intake.Usage("invalid entry range", "Use one --document OID, a positive --entry-limit and a "
+                           "nonnegative --entry-offset. Start with --entry-limit 1 --entry-offset 0.")
+    intake.check_digest("--expect-manifest", args.expect_manifest, "forensic_intake.py manifest_sha256")
+    intake.check_digest("--expect-proposal", args.expect_proposal, "rehearsal proposal_sha256")
     oids = [oid.removeprefix("D:") for oid in args.document]
     if len(oids) != len(set(oids)) or any(not re.fullmatch("[0-9a-f]{64}", oid) for oid in oids):
-        raise ValueError("supply each retained --document OID exactly once, in 64 lowercase hex digits")
+        raise intake.Usage("malformed or duplicate --document",
+                           "Supply each retained --document D:OID once. OID is 64 lowercase hex digits from "
+                           "fa document list --json, independent of the file SHA-256.")
+    try:
+        inventory = intake.scan(args.directory, unit=args.unit, date_order=args.date_order, detail=True,
+                                bank_positive=args.bank_positive, cash_account=args.cash_account,
+                                source_system=args.source_system)
+    except OSError as error:
+        raise Refused("cannot read the source inventory or unit registry",
+                      "Rerun forensic_intake.py with the same readable input and options before using --book.", 4) from error
+    if inventory["manifest_sha256"] != args.expect_manifest:
+        raise Refused("source inventory changed", "rerun forensic_intake.py and review the new manifest")
     selection = []
     book = None
     for oid in oids:
@@ -190,7 +221,12 @@ def run(args):
     if args.draft and any(r["data"]["control_entry"] != receipt["control_entry"]
                           or r["data"]["name"] != args.draft for r in result):
         raise Refused("inconsistent draft control", "inspect draft history")
-    return dict(v=1, event="analysis_draft" if args.draft else "analysis_rehearsal", **bind,
+    followups = {}
+    if args.entry_limit is not None:
+        source, = sources
+        followups = intake.group_actions(inventory, args.directory, source["path"], source["entry_offset"],
+                                         args.entry_limit, source["next_offset"])
+    return dict(v=1, event="analysis_draft" if args.draft else "analysis_rehearsal", **bind, **followups,
                 proposal_sha256=commitment, entries=count, gross_each_side=gross,
                 excluded_files=len(inventory["files"]) - len(sources), issues=inventory["counts"]["issues"],
                 native={k: receipt[k] for k in ("plan_digest", "snapshot_seq", "draft", "control_entry",
@@ -202,30 +238,34 @@ def run(args):
 
 
 def main(argv=None):
-    parser = intake.Arguments(description=__doc__, allow_abbrev=False)
+    parser = intake.Arguments(description=__doc__, allow_abbrev=False,
+                              usage="%(prog)s INPUT --book BOOK --token FILE --document OID --expect-manifest SHA256 [options]")
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--fa", type=Path, default=Path("fa"))
-    parser.add_argument("--book", type=Path, required=True)
-    parser.add_argument("--token", type=Path, required=True)
+    parser.add_argument("--fa", type=Path, default=Path("fa"), help="path to the fa executable")
+    parser.add_argument("--book", type=Path, required=True, help="existing analysis book")
+    parser.add_argument("--token", type=Path, required=True, help="path to an issued Agent token file")
     parser.add_argument("--document", action="append", required=True, help="retained CSV OID, repeat to select several")
-    parser.add_argument("--entry-offset", type=int, help="zero-based index in order of first journal ID appearance")
-    parser.add_argument("--entry-limit", type=int, help="select up to N complete entries from one eligible CSV")
-    parser.add_argument("--expect-manifest", required=True)
+    parser.add_argument("--entry-offset", type=int, metavar="K", help="zero-based index in order of first journal ID appearance")
+    parser.add_argument("--entry-limit", type=int, metavar="N", help="positive count of complete entries from one eligible CSV")
+    parser.add_argument("--expect-manifest", required=True, help="manifest_sha256 from forensic_intake.py")
     parser.add_argument("--source-system", default="legacy-csv")
     parser.add_argument("--unit")
     parser.add_argument("--cash-account")
-    parser.add_argument("--bank-positive", choices=("credit", "debit"))
-    parser.add_argument("--date-order", choices=("MDY", "DMY"), type=str.upper)
+    parser.add_argument("--bank-positive", choices=("credit", "debit"), help="credit means cash inflow, debit outflow")
+    parser.add_argument("--date-order", choices=("MDY", "DMY"), type=str.upper, help="order for year-last slash dates")
     parser.add_argument("--draft")
     parser.add_argument("--expect-proposal")
     parser.add_argument("--json", action="store_true", help="one JSON object (default)")
     try:
         result = run(parser.parse_args(argv, repeatable=("--document",)))
+    except intake.Usage as exc:
+        result = dict(v=1, event="error", exit=2, message=str(exc), fix=exc.fix)
     except Refused as exc:
         result = dict(v=1, event="error", exit=exc.code, message=str(exc), fix=exc.fix)
     except (ValueError, OSError, subprocess.TimeoutExpired, KeyError, TypeError) as exc:
         if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError):
-            result = dict(v=1, event="error", exit=2, message=str(exc), fix="see forensic_book.py --help")
+            result = dict(v=1, event="error", exit=2, message=str(exc),
+                          fix="Check the original intake with forensic_intake.py and identical options. " + str(exc))
         else:
             result = dict(v=1, event="error", exit=5, message=type(exc).__name__,
                           fix="check inputs and fa version. Inspect the draft before retrying any interrupted append.")
