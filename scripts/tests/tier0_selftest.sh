@@ -81,6 +81,10 @@ if [ "${1:-}" = "exec" ] && [ "${2:-}" = "--" ]; then
   shift 2
 fi
 if [ "${FAKE_RCH_MODE:-remote}" = "check-color-forwarding" ]; then
+  if [[ "${RUST_LOG:-}" != "warn,fa=error,rch::hook::transfer_orchestration=info" ]]; then
+    printf 'missing completion logging or lost caller filters\n' >&2
+    exit 97
+  fi
   case " ${RCH_ENV_ALLOWLIST//,/ } " in
     *" FA_TIER0_SELFTEST_SENTINEL "*) ;;
     *) printf 'caller environment allowlist was replaced\n' >&2; exit 97 ;;
@@ -225,7 +229,7 @@ forced_color_preserves_completion_and_forwarded_inputs() {
   local rc=0
   (
     cd "$dev" || exit 1
-    CARGO_TERM_COLOR=always RCH_ENV_ALLOWLIST=FA_TIER0_SELFTEST_SENTINEL \
+    CARGO_TERM_COLOR=always RCH_ENV_ALLOWLIST=FA_TIER0_SELFTEST_SENTINEL RUST_LOG=warn,fa=error \
       FAKE_RCH_MODE=check-color-forwarding \
       bash scripts/tier0.sh --no-note --require-clean
   ) >"$base/forced-color.out" 2>"$base/forced-color.err"

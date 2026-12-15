@@ -333,6 +333,9 @@ CHECK_TEST_WORKERS="${CHECK_TEST_WORKERS:-}"
 # panic's Location is compiled in; only backtrace frames lose theirs. Set
 # CHECK_TEST_CONFIG="" to use the developer profile throughout unchanged.
 read -r -a CHECK_TEST_CONFIG_ARGS <<<"${CHECK_TEST_CONFIG---config profile.dev.debug=false --config profile.test.debug=false}"
+# RCH emits the required remote exit receipt at INFO. Keep quiet caller
+# filters for other targets and scope the override to the offloader.
+CHECK_RCH_LOG="${RUST_LOG:-info},rch::hook::transfer_orchestration=info"
 cargo_build() {
   local label="$1" sub="$2"; shift 2
   local log="$LOG_DIR/${label//[^A-Za-z0-9_.-]/_}.log"
@@ -348,7 +351,7 @@ cargo_build() {
     gate_unrun "$label — rch is not installed; compiling steps go through rch (AGENTS.md); log: $log"
     return
   fi
-  RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
+  RUST_LOG="$CHECK_RCH_LOG" RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
     rch exec -- cargo "$sub" -j "$CHECK_JOBS" "${CHECK_TEST_CONFIG_ARGS[@]}" "$@" >"$log" 2>&1
   local rc=$?
   finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -664,7 +667,7 @@ for t in targets:
     attempt=0
     while :; do
       attempt=$((attempt + 1))
-      env "${budget[@]}" RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
+      env "${budget[@]}" RUST_LOG="$CHECK_RCH_LOG" RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
         rch exec "${source_args[@]}" -- cargo test -j "$CHECK_JOBS" --no-fail-fast "${CHECK_TEST_CONFIG_ARGS[@]}" "${argv[@]}" </dev/null >"$job_log" 2>&1
       rc=$?
       if rch_completion_unsettled "$job_log"; then
@@ -768,7 +771,7 @@ cargo_test_lists() {
     attempt=0
     while :; do
       attempt=$((attempt + 1))
-      RCH_WORKER="$worker" RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
+      RCH_WORKER="$worker" RUST_LOG="$CHECK_RCH_LOG" RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
         rch exec -- cargo test -j "$CHECK_JOBS" "${CHECK_TEST_CONFIG_ARGS[@]}" -p "$package" -- --list </dev/null >"$part" 2>&1
       rc=$?
       if rch_completion_unsettled "$part"; then

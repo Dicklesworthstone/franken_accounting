@@ -251,7 +251,9 @@ else
     remote_refused=1
     remote_reason="TIER0_FORCE_LOCAL=1"
   elif command -v "$RCH_BIN" >/dev/null 2>&1; then
-    RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
+    # RCH's remote exit receipt is an INFO event even for successful checks.
+    RUST_LOG="${RUST_LOG:-info},rch::hook::transfer_orchestration=info" \
+      RCH_REQUIRE_REMOTE=1 RCH_QUEUE_WHEN_BUSY=1 \
       "$RCH_BIN" exec -- "$CARGO_BIN" check -j "$TIER0_JOBS" --workspace --all-targets >"$check_log" 2>&1
     check_rc=$?
     check_worker="$(extract_worker "$check_log")"

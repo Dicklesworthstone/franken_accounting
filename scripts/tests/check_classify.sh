@@ -1016,13 +1016,17 @@ if [ "$BENCH_TEST_EXIT" = 2 ]; then
   echo '[RCH] refusing local fallback'
   exit 103
 fi
+if [[ "$RUST_LOG" != "warn,fa=error,rch::hook::transfer_orchestration=info" ]]; then
+  echo 'missing completion logging or lost caller filters' >&2
+  exit 1
+fi
 echo "Remote command finished: exit=$BENCH_TEST_EXIT"
 exit "$BENCH_TEST_EXIT"
 SH
   chmod +x "$dir/bin/rch"
   for expected in 0 1 2; do
     case "$expected" in 0) status=PASS ;; 1) status=FAIL ;; 2) status=UNRUN ;; esac
-    PATH="$dir/bin:$PATH" BENCH_TEST_EXIT="$expected" CHECK_TEST_ATTEMPTS=1 \
+    PATH="$dir/bin:$PATH" BENCH_TEST_EXIT="$expected" CHECK_TEST_ATTEMPTS=1 RUST_LOG=warn,fa=error \
       CHECK_LOG_DIR="$dir/$expected" CHECK_STEP_MANIFEST="$dir/$expected/steps.jsonl" \
       bash "$SOURCE_ROOT/scripts/check.sh" --bench >"$dir/$expected.log" 2>&1
     rc=$?
