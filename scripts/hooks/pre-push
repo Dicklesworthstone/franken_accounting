@@ -46,6 +46,63 @@ has_tier0_pass_for_tree() {
   return 1
 }
 
+has_tier0_g0_pass_for_tree() {
+  local sha="$1" expected_tree="$2" note note_blob _obj
+  note="$(git notes --ref=fa-tier0 show "$sha" 2>/dev/null || true)"
+  if [ -n "$note" ] \
+    && grep -Eqx 'verdict=(pass|PASS|GREEN)' <<< "$note" \
+    && grep -Fxq "tree=$expected_tree" <<< "$note" \
+    && grep -Fxq 'g0_status=PASS' <<< "$note"; then
+    return 0
+  fi
+  while read -r note_blob _obj; do
+    [ -n "${note_blob:-}" ] || continue
+    note="$(git cat-file -p "$note_blob" 2>/dev/null || true)"
+    [ -n "$note" ] || continue
+    if grep -Eqx 'verdict=(pass|PASS|GREEN)' <<< "$note" \
+      && grep -Fxq "tree=$expected_tree" <<< "$note" \
+      && grep -Fxq 'g0_status=PASS' <<< "$note"; then
+      return 0
+    fi
+  done < <(git notes --ref=fa-tier0 list 2>/dev/null || true)
+  return 1
+}
+
+push_range_touches_g0_paths() {
+  local local_sha="$1" remote_sha="$2" path
+  local files=""
+  if [[ "$remote_sha" =~ ^0+$ ]] || ! git cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+    if git rev-parse --verify "${local_sha}~1" >/dev/null 2>&1; then
+      files="$(git diff --name-only "${local_sha}~1..${local_sha}" 2>/dev/null || true)"
+    else
+      files="$(git ls-tree -r --name-only "$local_sha" 2>/dev/null || true)"
+    fi
+  else
+    files="$(git diff --name-only "${remote_sha}..${local_sha}" 2>/dev/null || true)"
+  fi
+  while IFS= read -r path; do
+    [ -n "$path" ] || continue
+    case "$path" in
+      README.md|AGENTS.md|COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENACCOUNTING.md|docs/*|registries/*)
+        return 0
+        ;;
+    esac
+  done <<< "$files"
+  return 1
+}
+
+repo_has_g0_preflight_surface() {
+  local top
+  top="$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)"
+  if [ -d "$top/registries" ] && { [ -d "$top/tools/registry-check" ] || [ -n "${FA_REGISTRY_CHECK_BIN:-}" ]; }; then
+    return 0
+  fi
+  if [ -f "$top/scripts/docs_sync_check.sh" ] && { [ -f "$top/README.md" ] || [ -f "$top/AGENTS.md" ]; }; then
+    return 0
+  fi
+  return 1
+}
+
 has_green_verdict_for_tree() {
   local sha="$1" expected_tree="$2" ref note
   for ref in verdicts fa-verdict merge-train owner-watch; do
@@ -78,6 +135,16 @@ while read -r local_ref local_sha remote_ref _remote_sha; do
   Retry the canonical main/master push after PASS. Follow AGENTS.md's Branch Policy."
         printf 'REFUSED %s\n' "$msg" >&2
         exit 1
+      fi
+      if repo_has_g0_preflight_surface && push_range_touches_g0_paths "$local_sha" "$_remote_sha"; then
+        if ! has_tier0_g0_pass_for_tree "$local_sha" "$tree_sha"; then
+          msg="pre-push: tip ${local_sha:0:12} (tree ${tree_sha:0:12}) modifies docs/registries on $remote_ref without a passing g0-docs-registry pre-flight (g0_status=PASS) in refs/notes/fa-tier0 for its exact tree.
+  In the permanent gate checkout, run:
+    bash scripts/tier0.sh --full --publish-note
+  Retry the canonical main/master push after PASS."
+          printf 'REFUSED %s\n' "$msg" >&2
+          exit 1
+        fi
       fi
       if ! has_green_verdict_for_tree "$local_sha" "$tree_sha"; then
         msg="pre-push: tip ${local_sha:0:12} (tree ${tree_sha:0:12}) pushed to $remote_ref has no green verdict note for its exact tree.

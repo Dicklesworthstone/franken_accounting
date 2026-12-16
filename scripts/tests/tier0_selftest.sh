@@ -13,6 +13,7 @@
 #   - scripts/tests/tier0_selftest.sh::forced_color_preserves_completion_and_forwarded_inputs
 #   - scripts/tests/tier0_selftest.sh::unconfirmed_remote_completion_never_replays_locally
 #   - scripts/tests/tier0_selftest.sh::landing_lease_binds_live_holder
+#   - scripts/tests/tier0_selftest.sh::tier0_fast_g0_preflight_catches_unbacked_proof_prose
 # =============================================================================
 
 set -uo pipefail
@@ -937,6 +938,197 @@ landing_lease_binds_live_holder() {
   fi
 }
 
+tier0_fast_g0_preflight_catches_unbacked_proof_prose() {
+  local g0_remote="$base/g0-remote.git"
+  local g0_repo="$base/g0-repo"
+  local reg_bin="$base/bin/fake-registry-check"
+  local rc=0 head_sha head_tree note
+
+  cat > "$reg_bin" <<'REG_CHECK'
+#!/usr/bin/env python3
+import re, sys
+from pathlib import Path
+
+root = Path.cwd()
+args = sys.argv[1:]
+for i, a in enumerate(args):
+    if a == "--root" and i + 1 < len(args):
+        root = Path(args[i + 1])
+
+inv_file = root / "registries" / "invariants.toml"
+registered = set(re.findall(r'FA-INV-[0-9]{2}', inv_file.read_text())) if inv_file.is_file() else set()
+readme = root / "README.md"
+text = readme.read_text() if readme.is_file() else ""
+
+for marker in sorted(set(re.findall(r'FA-INV-[0-9]{2}', text))):
+    if marker not in registered:
+        sys.stderr.write(f"FAIL registry-check — README.md cites unknown marker {marker}\n")
+        sys.exit(1)
+
+triggers = ("external oracle", "measured", "calibrated", "constant-time", "agreement across", "proof")
+for idx, para in enumerate(text.split("\n\n"), start=1):
+    trimmed = para.strip()
+    if not trimmed:
+        continue
+    low = trimmed.lower()
+    for trig in triggers:
+        if re.search(r'(?<![a-z0-9_])' + re.escape(trig) + r'(?![a-z0-9_])', low):
+            cited = [m for m in re.findall(r'FA-INV-[0-9]{2}', trimmed) if m in registered]
+            if not cited:
+                sys.stderr.write(
+                    f"FAIL registry-check — claims_lint.toml: README.md (paragraph {idx}): "
+                    f"prose asserts `{trig}` without a live `FA-ART-*` or `FA-INV-*` citation in the same paragraph\n"
+                )
+                sys.exit(1)
+
+print("registry-check: ok (1 TOML files, 1/1 live invariant clauses)")
+sys.exit(0)
+REG_CHECK
+  chmod +x "$reg_bin"
+
+  git init -q --bare -b main "$g0_remote"
+  git clone -q "$g0_remote" "$g0_repo" 2>/dev/null
+  (
+    set -e
+    cd "$g0_repo"
+    git config user.name "Tier0 G0"
+    git config user.email "g0@example.invalid"
+    mkdir -p scripts/lib scripts/hooks registries tools/registry-check crates/fa/src
+    cp "$SOURCE_ROOT/scripts/tier0.sh" scripts/tier0.sh
+    cp "$SOURCE_ROOT/scripts/install-hooks.sh" scripts/install-hooks.sh
+    cp "$SOURCE_ROOT/scripts/hooks/pre-push" scripts/hooks/pre-push
+    cp "$SOURCE_ROOT/scripts/lib/gate_verdict.sh" scripts/lib/gate_verdict.sh
+    chmod +x scripts/*.sh scripts/hooks/pre-push
+    printf 'id = "FA-INV-01"\n' > registries/invariants.toml
+    cat > Cargo.toml <<'TOML'
+[workspace]
+resolver = "2"
+members = ["crates/fa"]
+TOML
+    cat > crates/fa/Cargo.toml <<'TOML'
+[package]
+name = "fa"
+version = "0.1.0"
+edition = "2024"
+TOML
+    cat > crates/fa/src/lib.rs <<'RS'
+#![forbid(unsafe_code)]
+
+pub const fn ok() -> u32 {
+    1
+}
+RS
+    cat > README.md <<'MD'
+# Fixture Book
+
+This paragraph documents our proof discipline under FA-INV-01.
+MD
+    git add -A
+    git commit -q -m "fixture: clean G0 docs with live FA-INV-01 citation"
+  ) || {
+    gate_fail "tier0_fast_g0_preflight_catches_unbacked_proof_prose — fixture setup failed"
+    return 1
+  }
+  bash "$SOURCE_ROOT/scripts/install-hooks.sh" --repository "$g0_repo" >/dev/null
+
+  # 1. Positive control: clean README with live FA-INV-01 citation passes g0-docs-registry and allows push
+  rc=0
+  (
+    cd "$g0_repo" || exit 1
+    FA_CARGO_BIN="$REAL_CARGO_FOR_FIXTURE" FA_REGISTRY_CHECK_BIN="$reg_bin" \
+      bash scripts/tier0.sh --publish-note --log-dir "$base/g0-pass-logs"
+  ) > "$base/g0-pass.out" 2> "$base/g0-pass.err" || rc=$?
+  head_sha="$(git -C "$g0_repo" rev-parse HEAD)"
+  note="$(git -C "$g0_repo" notes --ref=fa-tier0 show "$head_sha" 2>/dev/null || true)"
+  if [ "$rc" -ne 0 ] \
+    || ! grep -Eq '^PASS g0-docs-registry tier0 PASS step=g0-docs-registry .* duration_ms=[0-9]+' "$base/g0-pass.out" \
+    || ! grep -Fxq 'g0_status=PASS' <<< "$note" \
+    || ! grep -Fq '"step":"g0-docs-registry"' "$base/g0-pass-logs/step-verdicts.jsonl"; then
+    gate_fail "tier0_fast_g0_preflight_catches_unbacked_proof_prose — positive control failed (rc=$rc: $(cat "$base/g0-pass.out" "$base/g0-pass.err"))"
+    return 1
+  fi
+  if ! FA_REGISTRY_CHECK_BIN="$reg_bin" git -C "$g0_repo" push -q origin main 2>"$base/g0-push-ok.err"; then
+    gate_fail "tier0_fast_g0_preflight_catches_unbacked_proof_prose — pre-push refused clean G0 commit ($(cat "$base/g0-push-ok.err"))"
+    return 1
+  fi
+
+  # 2. Planted negative control 1: unbacked `proof` prose in paragraph 2 fails g0-docs-registry (exit 1)
+  cat > "$g0_repo/README.md" <<'MD'
+# Fixture Book
+
+From a clean checkout, retain a full gate proof without naming any invariant.
+MD
+  git -C "$g0_repo" add README.md
+  git -C "$g0_repo" commit -q -m "fixture: planted unbacked proof prose"
+  rc=0
+  (
+    cd "$g0_repo" || exit 1
+    FA_CARGO_BIN="$REAL_CARGO_FOR_FIXTURE" FA_REGISTRY_CHECK_BIN="$reg_bin" \
+      bash scripts/tier0.sh --publish-note --log-dir "$base/g0-unbacked-logs"
+  ) > "$base/g0-unbacked.out" 2> "$base/g0-unbacked.err" || rc=$?
+  head_sha="$(git -C "$g0_repo" rev-parse HEAD)"
+  head_tree="$(git -C "$g0_repo" rev-parse 'HEAD^{tree}')"
+  note="$(git -C "$g0_repo" notes --ref=fa-tier0 show "$head_sha" 2>/dev/null || true)"
+  if [ "$rc" -ne 1 ] \
+    || ! grep -Eq '^FAIL g0-docs-registry tier0 FAIL step=g0-docs-registry doc_file=README\.md paragraph=2 trigger=proof exit_code=1 duration_ms=[0-9]+' "$base/g0-unbacked.out" \
+    || grep -Fxq 'verdict=pass' <<< "$note"; then
+    gate_fail "tier0_fast_g0_preflight_catches_unbacked_proof_prose — unbacked proof control failed (rc=$rc: $(cat "$base/g0-unbacked.out" "$base/g0-unbacked.err"))"
+    return 1
+  fi
+
+  # 3. Planted negative control 3: pre-push refuses a tier0 PASS note lacking g0_status=PASS when README.md changed
+  git -C "$g0_repo" notes --ref=fa-tier0 add -f \
+    -m "$(printf 'tier0 v1\nverdict=pass\ncommit=%s\ntree=%s\ng0_status=SKIP\n' "$head_sha" "$head_tree")" \
+    "$head_sha"
+  if FA_REGISTRY_CHECK_BIN="$reg_bin" git -C "$g0_repo" push -q origin main 2>"$base/g0-push-nog0.err"; then
+    gate_fail "tier0_fast_g0_preflight_catches_unbacked_proof_prose — pre-push allowed doc-changing push without g0_status=PASS"
+    return 1
+  fi
+  if ! grep -Fq 'g0-docs-registry' "$base/g0-push-nog0.err"; then
+    gate_fail "tier0_fast_g0_preflight_catches_unbacked_proof_prose — pre-push refusal omitted g0-docs-registry ($(cat "$base/g0-push-nog0.err"))"
+    return 1
+  fi
+
+  # 4. Planted negative control 2: unregistered FA-INV-99 fails g0-docs-registry (exit 1)
+  cat > "$g0_repo/README.md" <<'MD'
+# Fixture Book
+
+This paragraph cites unregistered marker FA-INV-99 as proof.
+MD
+  git -C "$g0_repo" add README.md
+  git -C "$g0_repo" commit -q -m "fixture: planted unregistered FA-INV-99"
+  rc=0
+  (
+    cd "$g0_repo" || exit 1
+    FA_CARGO_BIN="$REAL_CARGO_FOR_FIXTURE" FA_REGISTRY_CHECK_BIN="$reg_bin" \
+      bash scripts/tier0.sh --publish-note --log-dir "$base/g0-unknown-logs"
+  ) > "$base/g0-unknown.out" 2> "$base/g0-unknown.err" || rc=$?
+  if [ "$rc" -ne 1 ] || ! grep -Eq '^FAIL g0-docs-registry tier0 FAIL step=g0-docs-registry ' "$base/g0-unknown.out"; then
+    gate_fail "tier0_fast_g0_preflight_catches_unbacked_proof_prose — unregistered FA-INV-99 was not refused (rc=$rc: $(cat "$base/g0-unknown.out" "$base/g0-unknown.err"))"
+    return 1
+  fi
+
+  # 5. Planted negative control 4: RCH_REQUIRE_REMOTE=1 refusal during registry-check compilation reports UNRUN (exit 2), never FAIL or PASS
+  rc=0
+  (
+    cd "$g0_repo" || exit 1
+    unset FA_REGISTRY_CHECK_BIN
+    FAKE_RCH_MODE=refuse RCH_REQUIRE_REMOTE=1 FA_CARGO_BIN="$REAL_CARGO_FOR_FIXTURE" \
+      bash scripts/tier0.sh --full --publish-note --log-dir "$base/g0-unrun-logs"
+  ) > "$base/g0-unrun.out" 2> "$base/g0-unrun.err" || rc=$?
+  if [ "$rc" -ne 2 ] \
+    || ! grep -Eq '^UNRUN g0-docs-registry tier0 UNRUN step=g0-docs-registry ' "$base/g0-unrun.out" \
+    || grep -Eq '^FAIL g0-docs-registry tier0 FAIL ' "$base/g0-unrun.out" \
+    || ! grep -Fxq 'g0_status=UNRUN' "$base/g0-unrun-logs/tier0-summary.txt" \
+    || ! grep -Fxq 'verdict=unrun' "$base/g0-unrun-logs/tier0-summary.txt"; then
+    gate_fail "tier0_fast_g0_preflight_catches_unbacked_proof_prose — RCH refusal under RCH_REQUIRE_REMOTE was not UNRUN (rc=$rc: $(cat "$base/g0-unrun.out" "$base/g0-unrun.err"))"
+    return 1
+  fi
+
+  gate_pass "scripts::tests::tier0_fast_g0_preflight_catches_unbacked_proof_prose (positive G0 PASS + pre-push, unbacked proof paragraph=2 FAIL, unregistered FA-INV-99 FAIL, missing g0_status=PASS pre-push refusal, RCH refusal UNRUN)"
+  return 0
+}
+
 if [ "$#" -ne 1 ] || [ "$1" != landing_lease_binds_live_holder ]; then
   setup_fixture_repo
 fi
@@ -957,6 +1149,7 @@ if [ "$#" -gt 0 ]; then
       publishes_note_after_the_remote_notes_ref_moved|\
       rch_shim_bypass_refusal_under_require_remote_is_unrun_not_red|\
       landing_lease_binds_live_holder|\
+      tier0_fast_g0_preflight_catches_unbacked_proof_prose|\
       local_fallback_resolves_real_cargo_only_when_permitted)
         "$fn"
         ;;
@@ -980,6 +1173,7 @@ else
   rch_shim_bypass_refusal_under_require_remote_is_unrun_not_red
   local_fallback_resolves_real_cargo_only_when_permitted
   landing_lease_binds_live_holder
+  tier0_fast_g0_preflight_catches_unbacked_proof_prose
 fi
 
 gate_verdict
