@@ -365,11 +365,6 @@ pub struct ScenarioPackageRequest {
     pub fork_at: u64,
     pub from: Option<i32>,
     pub periods: Vec<String>,
-    /// `(period_code, start_day_inclusive, end_day_exclusive)` aligned 1-to-1
-    /// with `periods` so the offline verifier can recompute both stock
-    /// (`!activity`, effective_date < max end_day) and activity (`activity`,
-    /// period in `periods`) without shipping a private whole-book prefix.
-    pub period_windows: Vec<(String, i32, i32)>,
     pub activity: bool,
     pub trunk_certificate_digest: [u8; 32],
     pub scenario_certificate_digest: [u8; 32],
@@ -428,9 +423,6 @@ impl ScenarioPackageRequest {
             })
             .list(&self.periods, |w, p| {
                 w.str(p);
-            })
-            .list(&self.period_windows, |w, (code, start, end)| {
-                w.str(code).i32(*start).i32(*end);
             })
             .bool(self.activity)
             .fixed(&self.trunk_certificate_digest)
