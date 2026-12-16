@@ -25,7 +25,8 @@ CSV = (b"Journal ID,Posting Date,Account Code,Debit,Credit,Currency\n"
        b"two,2026-03-02,4000,0.03,,USD\ntwo,2026-03-02,1000,,0.03,USD\n")
 
 
-def ledger_workbook(*, state="visible", second_target="worksheets/sheet2.xml", formula=False, statement=False):
+def ledger_workbook(*, state="visible", second_target="worksheets/sheet2.xml", formula=False, statement=False,
+                    other_amount="72.03"):
     """Two sparse worksheets, with tab order deliberately different from part order."""
     stream = io.BytesIO()
     rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -38,7 +39,7 @@ def ledger_workbook(*, state="visible", second_target="worksheets/sheet2.xml", f
                          '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
                          f'<Relationship Id="a" Target="/xl/worksheets/sheet1.xml" Type="{rel}/worksheet"/>'
                          f'<Relationship Id="b" Target="{second_target}" Type="{rel}/worksheet"/></Relationships>')
-        for number, journal, amount in ((1, "R", "19.46"), (2, "S", "72.03")):
+        for number, journal, amount in ((1, "R", "19.46"), (2, "S", other_amount)):
             records = [(2, ["Journal ID", "Date", "Account", "Amount", "Currency"]),
                        (4, [journal, "2026-03-15", "1000", amount, "USD"]),
                        (9, [journal, "2026-03-15", "4000", "-" + amount, "USD"])]
@@ -293,6 +294,33 @@ class ForensicBook(unittest.TestCase):
                                                          size=len(content)))
             with self.assertRaises(book.Refused):
                 book.checked_source(self.scan, doc, oid)
+
+    def test_issue_cells_cite_sparse_visible_sheet_without_rounding_or_draft_eligibility(self):
+        amount = "83533.03999999999"
+        for state in ("visible", "hidden"):
+            path = self.root / (state + ".xlsx")
+            path.write_bytes(ledger_workbook(state=state, other_amount=amount))
+            action = [sys.executable, "-B", book.intake.__file__, str(path)]
+            original = subprocess.run(action, capture_output=True, check=True, timeout=15)
+            self.assertNotIn(amount.encode(), original.stdout)
+            scan = json.loads(original.stdout)
+            other = scan["files"][0]["tables"][1]
+            self.assertFalse(other["draft_candidate"])
+            self.assertNotIn("group_argv", other)
+            self.assertEqual(scan["read_argv"][:4], action)
+            result = subprocess.run([*action, *scan["read_argv"][4:], "--issues=invalid_amount"],
+                                    capture_output=True, check=True, timeout=15)
+            issues = json.loads(result.stdout)["issues"]
+            self.assertEqual([i["row"] for i in issues], [4, 9])
+            if state == "hidden":
+                self.assertNotIn(amount.encode(), result.stdout)
+                self.assertTrue(all("cells" not in issue for issue in issues))
+                continue
+            for issue, ref, value in zip(issues, ["D4", "D9"], [amount, "-" + amount], strict=True):
+                self.assertEqual(issue["worksheet"], "Other")
+                self.assertEqual(issue["table"], "xl/worksheets/sheet2.xml")
+                self.assertEqual((issue["unit"], issue["scale"]), ("USD", 2))
+                self.assertEqual(issue["cells"], {"amount": {"column": 4, "a1": ref, "untrusted_content": value}})
 
     def test_worksheet_identity_and_range_survive_rehearsal_without_trusting_the_tab_order(self):
         original = self.root / "--token=not-a-token.xlsx"

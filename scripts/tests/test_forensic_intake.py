@@ -993,6 +993,23 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(result["counts"]["issues"]["statement_discontinuity"], 2)
         self.assertEqual(result["counts"]["issues"]["balance_gap"], 1)
 
+    def test_issue_cells_limit_untrusted_values_and_never_include_unrelated_columns(self):
+        long_date = "9" * 500
+        self.add("dates.csv", HEADER + f"J,{long_date},1000,19.46,,USD,P1,private memo\n")
+        self.add("money.csv", HEADER + 'J,2025-03-01,1000,19.46,=1+1,USD,P1,private memo\n')
+        self.add("balance.tsv", BANK.replace("200.12", "200.123"))
+        result = self.run_cli("--issues=all", "--bank-positive=credit")
+        self.assertNotIn("private memo", json.dumps(result))
+        self.assertNotIn(long_date, json.dumps(result))
+        problems = {p["path"]: p for p in result["issues"] if "cells" in p}
+        self.assertEqual(problems["dates.csv"]["cells"], {"date": {
+            "column": 2, "characters": 500, "sha256": hashlib.sha256(long_date.encode()).hexdigest()}})
+        self.assertEqual(problems["money.csv"]["cells"], {
+            "debit": {"column": 4, "untrusted_content": "19.46"},
+            "credit": {"column": 5, "untrusted_content": "=1+1"}})
+        self.assertEqual(problems["balance.tsv"]["cells"]["balance"],
+                         {"column": 5, "untrusted_content": "200.123"})
+
     def test_workbook_and_document_evidence(self):
         self.add("sheet.xlsx", sheet(
             '<worksheet xmlns="urn:test"><sheetData><row r="1">'
