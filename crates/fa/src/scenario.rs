@@ -28,11 +28,22 @@ use fa_journal::scenario::{Coordinates, MaterializeRefusal};
 use crate::{Book, BookError, Outcome};
 
 mod certificate;
+pub(crate) mod package;
 pub(crate) mod portable;
 
 pub use fa_notary::scenario::{
     NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD, NATIVE_ORIGINAL_ADDITIVE_METHOD,
     SCENARIO_DIMENSION_HISTORY_FORMAT, SCENARIO_MATH_BUNDLE_FORMAT,
+};
+pub use fa_notary::scenario_package::{
+    CLAIM_CONDITIONAL_ARITHMETIC as SCENARIO_CLAIM_CONDITIONAL_ARITHMETIC,
+    PrivilegeManifest as ScenarioPrivilegeManifest, SCENARIO_PACKAGE_FORMAT,
+    SCENARIO_PACKAGE_REQUEST_FORMAT, SCENARIO_PRIVILEGE_MANIFEST_FORMAT, ScenarioPackageRequest,
+    WithheldFieldPin,
+};
+pub use package::{
+    ProducedScenarioPackage, ScenarioPackageSpec, disclosure_policy_digest,
+    validate_scenario_package_spec,
 };
 pub use portable::{scenario_math_request, scenario_math_request_for_method};
 

@@ -1,0 +1,63 @@
+# disclosure_policies.toml — registered privilege-safe scenario disclosure
+# policies (plan §9.6, §13.2–§13.3, §15.2; bead fa-aqt6).
+#
+# Each policy defines a versioned, deterministic boundary for producing a
+# privilege-safe scenario package without shipping a private whole-book trunk
+# prefix. A policy names the exact scenario mathematical methods and claim
+# strengths it permits, and the exact fields it withholds.
+#
+# No policy may relabel a conditional arithmetic result as native admission,
+# full-prefix replay, or economic truth. Unsupported policy/method or
+# policy/claim pairings are refused before protected bytes are read.
+#
+# Consumer: fa-registry (`disclosure_policies`), fa-notary (`scenario_package`),
+# fa (`scenario::package`), fa-cli (`bundle produce --scope scenario:<name>`),
+# fa-verify (`scenario-package` independent verifier mirrors the same law).
+# Gate: ids >= 1 and unique; names unique; version >= 1; supported_methods
+# closed over registered scenario methods; allowed_claims closed over
+# registered claim strengths; redacting policies never allow full-prefix or
+# native replay claims.
+#
+# Additive-only: a policy id/name/version contract never changes silently once
+# published; introduce a new versioned policy name instead.
+
+schema_version = 1
+
+[[policy]]
+id = 1
+name = "privileged-v1"
+version = 1
+supported_methods = ["native-original-additive:v1"]
+allowed_claims = ["conditional_arithmetic"]
+withhold_trunk_prefix = true
+withhold_entry_descriptions = true
+withhold_planner_metadata = true
+default_withhold_chunk_zero = true
+withhold_all_document_bytes = false
+meaning = "Privilege-safe conditional-arithmetic disclosure policy v1: withholds the private whole-book trunk prefix, entry descriptions, planner metadata, and leading privileged document chunks (chunk 0 plus any redaction_contracts.toml ranges); supports dimensionless native-original-additive:v1 only."
+
+[[policy]]
+id = 2
+name = "privileged-v2"
+version = 2
+supported_methods = ["native-original-additive:v1", "native-original-additive-dimensioned:v1"]
+allowed_claims = ["conditional_arithmetic"]
+withhold_trunk_prefix = true
+withhold_entry_descriptions = true
+withhold_planner_metadata = true
+default_withhold_chunk_zero = true
+withhold_all_document_bytes = false
+meaning = "Privilege-safe conditional-arithmetic disclosure policy v2: withholds the private whole-book trunk prefix, entry descriptions, planner metadata, and leading privileged document chunks (chunk 0 plus any redaction_contracts.toml ranges) while preserving exact amounts, citations, redaction lineage, and dimensional coordinates."
+
+[[policy]]
+id = 3
+name = "privileged-commit-only-v2"
+version = 2
+supported_methods = ["native-original-additive:v1", "native-original-additive-dimensioned:v1"]
+allowed_claims = ["conditional_arithmetic"]
+withhold_trunk_prefix = true
+withhold_entry_descriptions = true
+withhold_planner_metadata = true
+default_withhold_chunk_zero = true
+withhold_all_document_bytes = true
+meaning = "Strict commitment-only privilege-safe disclosure policy v2: withholds all document bytes alongside the private whole-book trunk prefix, entry descriptions, and planner metadata while preserving exact amounts, citations, and cryptographic commitments."

@@ -13,5 +13,7 @@ mod scenario_batch;
 mod scenario_fx;
 #[path = "cli/scenario_math.rs"]
 mod scenario_math;
+#[path = "cli/scenario_production.rs"]
+mod scenario_production;
 #[path = "cli/service_recognition.rs"]
 mod service_recognition;

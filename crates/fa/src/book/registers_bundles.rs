@@ -451,6 +451,30 @@ impl Book {
         ))
     }
 
+    pub(crate) fn scenario_package_basis(
+        &self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        state: Option<fa_model::Oid>,
+    ) -> Outcome<Option<(fa_notary::Journal, fa_notary::StoredCheckpoint)>> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.scenario_package_basis(
+            &purposes, principal, capability, state,
+        ))
+    }
+
+    pub(crate) fn finish_scenario_package(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        prepared: crate::scenario::package::PreparedScenarioPackage,
+    ) -> Outcome<ProducedBundle> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => core.finish_scenario_package(
+            &purposes, principal, capability, prepared,
+        ))
+    }
+
     /// Export a summary trial balance for independent offline replay. The
     /// complete signed prefix and original registry closure authenticate its
     /// historical chart, leaf drilldown, selected roots and uncovered coverage.

@@ -1,5 +1,7 @@
 //! Export existing Notary formats for the independent `fa-verify` executable.
 
+mod scenario_package;
+
 use std::io::Write;
 
 use fa::{Book, ProofKind, ProofRequest};
@@ -917,6 +919,9 @@ pub(crate) fn bundle_request(
 pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.positional.get(1).map(String::as_str) != Some("produce") || args.positional.len() != 2 {
         return Err(usage("bundle has one subcommand: produce", BUNDLE_EXAMPLE));
+    }
+    if scenario_package::wants_scenario_package(args) {
+        return scenario_package::produce(ctx, args);
     }
     for flag in ["--out", "--receipt-out", "--certificate", "--expect"] {
         if args.flag_all(flag).len() > 1 {

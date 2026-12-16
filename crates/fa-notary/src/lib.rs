@@ -50,6 +50,7 @@ pub mod prefix;
 pub mod production;
 pub mod report;
 pub mod scenario;
+pub mod scenario_package;
 pub mod scope;
 pub mod sign;
 pub mod state;

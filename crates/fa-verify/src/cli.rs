@@ -150,8 +150,8 @@ commands:
                                                 an evidence bundle (.fab), every predicate graded
                                                 optional account and days require an exact match
                                                 against the checkpoint's signed scope index
-  scenario     <bundle> --key K... --scenario-request Q [--receipt R] [--expect H]
-                                                conditional additive scenario mathematics;
+  scenario     <bundle> --key K... (--scenario-request Q | --package-request Q [--expect-request H]) [--receipt R] [--expect H]
+                                                conditional additive scenario mathematics or privilege-safe scenario package;
                                                 historical admission and native markers unjudged
   report       <bundle> --key K... [--checkpoint C] [--receipt R] [--expect H] [--expect-utc-ns N]
                [--pin-maturity OID:DAY ...]        require selected unpaid cash-flow installments
@@ -277,6 +277,11 @@ options:
   --base-unit N  required only for lot schedules: your expected numeric cost unit ID.
                  This premise does not prove Book genesis or disposal-law admission.
                  It cannot be combined with --units or used for another report family.
+  --package-request Q  scenario: independently retained canonical privilege-safe scenario
+                 package request (fa:scenario-package-request:v1). Pins recipient, scope, policy,
+                 method, claim (conditional_arithmetic), commitments, assumptions, expected
+                 schedule output digest, and every withheld field. Never derived from the bundle.
+  --expect-request H  scenario: optional 64-hex pin over the canonical --package-request digest.
   --scenario-request Q  scenario: independently retained canonical scenario question.
                  Fixes book, scenario, fork, exact Plan prefix, start date, periods, activity,
                  assumptions and method (native-original-additive:v1 or
@@ -336,7 +341,7 @@ const COMMANDS: [&str; 16] = [
 ];
 
 /// Flags that take a value, and the switches.
-pub const VALUE_FLAGS: [&str; 47] = [
+pub const VALUE_FLAGS: [&str; 49] = [
     "--state",
     "--book",
     "--branch",
@@ -368,6 +373,8 @@ pub const VALUE_FLAGS: [&str; 47] = [
     "--base-unit",
     "--equity-diff-request",
     "--scenario-request",
+    "--package-request",
+    "--expect-request",
     "--view",
     "--subledger",
     "--external-feed",
@@ -491,6 +498,8 @@ fn admitted(command: &str) -> &'static [&'static str] {
             "--checkpoint",
             "--expect",
             "--scenario-request",
+            "--package-request",
+            "--expect-request",
         ],
         "multi-book" => &[
             "--require-plan",

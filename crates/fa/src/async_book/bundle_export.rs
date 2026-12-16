@@ -364,6 +364,86 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         )?))
     }
 
+    pub(crate) fn scenario_package_basis(
+        &self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        state: Option<fa_model::Oid>,
+    ) -> Outcome<Option<(fa_notary::Journal, fa_notary::StoredCheckpoint)>> {
+        cx.query().checkpoint().map_err(BookError::Context)?;
+        let reach = fa_policy::Reach::whole_book(true);
+        if let Err(denial) = fa_policy::admit_read(capability, principal, self.context.book_id)
+            .and_then(|()| {
+                fa_policy::require(
+                    capability,
+                    fa_policy::Op::Produce,
+                    "producing a privilege-safe scenario package",
+                )
+            })
+            .and_then(|()| fa_policy::reach(capability, &reach, None))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        let at = self.head(cx)?;
+        if let Err(denial) = fa_policy::current(capability, at) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(refusal) = self.query(cx, |db, book| {
+            Ok(fa_journal::policy::capability_admitted(
+                db, book, capability,
+            )?)
+        })? {
+            return Ok(Err(refusal));
+        }
+        let pin = capability.known_at_pin();
+        let basis = self.query(cx, |db, book| {
+            Ok(bundle_basis_at(db, cx, book, &self.signer, state, pin)?)
+        })?;
+        match basis {
+            None => Ok(Ok(None)),
+            Some(Err(refusal)) => Ok(Err(refusal)),
+            Some(Ok(pair)) => Ok(Ok(Some(pair))),
+        }
+    }
+
+    pub(crate) fn finish_scenario_package(
+        &self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        prepared: crate::scenario::package::PreparedScenarioPackage,
+    ) -> Outcome<ProducedBundle> {
+        cx.query().checkpoint().map_err(BookError::Context)?;
+        if let Err(denial) = fa_policy::admit_read(capability, principal, self.context.book_id)
+            .and_then(|()| {
+                fa_policy::require(
+                    capability,
+                    fa_policy::Op::Produce,
+                    "producing a privilege-safe scenario package",
+                )
+            })
+            .and_then(|()| fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        let at = match self.query(cx, |db, book| {
+            Ok(fa_journal::policy::current_at(db, book, capability)?.map(|current| current.at()))
+        })? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let commitment = capability
+            .commitment()
+            .map_err(|error| KernelError::Corrupt(format!("capability commitment: {error}")))?;
+        Ok(Ok(prepared.sign(
+            principal,
+            at,
+            commitment,
+            &self.signer,
+        )?))
+    }
+
     /// Produce an evidence bundle against the journaled state `state`
     /// (default: the latest) and its detached production receipt
     /// ([`crate::Book::produce_bundle`] states the contract). `produce`

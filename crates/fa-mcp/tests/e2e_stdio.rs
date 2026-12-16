@@ -8008,3 +8008,237 @@ fn fa_evidence_external_policy_exposes_bitemporal_posture_and_enforces_token_pin
     assert_eq!(head_refusal["refusal_id"], json!("FA-REF-011"));
     assert_eq!(pinned.finish(), 0);
 }
+
+#[test]
+fn fa_notary_bundle_produces_privilege_safe_scenario_package_and_refuses_overstrong_claim() {
+    let dir = tmp("mcp-scenario-package");
+    let book = dir.join("book");
+    let b = book.display().to_string();
+
+    cli_data(&[
+        "book",
+        "create",
+        "--name",
+        "MCP Scenario Pkg",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let chart = dir.join("chart.json");
+    std::fs::write(
+        &chart,
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},{"code":"5900","name":"Private Executive Bonus","type":"Expense","unit":"USD"}]}"#,
+    )
+    .unwrap();
+    cli_data(&[
+        "chart",
+        "import",
+        &chart.display().to_string(),
+        "--book",
+        &b,
+        "--json",
+    ]);
+    cli_data(&[
+        "period",
+        "create",
+        "--fiscal-year",
+        "2026",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    cli_data(&["period", "open", "FY2026-P03", "--book", &b, "--json"]);
+
+    let mut assump_bytes = b"MCP-PRIVILEGED-CHUNK0-SENTINEL".to_vec();
+    assump_bytes.resize(4096, b'A');
+    assump_bytes.extend_from_slice(b"MCP-DISCLOSED-CHUNK1");
+    let assump_path = dir.join("assump.txt");
+    std::fs::write(&assump_path, &assump_bytes).unwrap();
+    let assump_doc: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+        "document",
+        "add",
+        &assump_path.display().to_string(),
+        "--kind",
+        "Memo",
+        "--grade",
+        "HumanUpload",
+        "--book",
+        &b,
+        "--json",
+    ]))
+    .unwrap();
+    let assump_oid = assump_doc["oid"].as_str().unwrap().to_string();
+
+    let priv_intent = dir.join("priv.json");
+    std::fs::write(
+        &priv_intent,
+        format!(
+            r#"{{"effective_date":"2026-03-01","idempotency_key":"mcp-priv-1","description":"MCP-ADJACENT-SECRET","evidence":["{assump_oid}"],"legs":[{{"side":"debit","account":"5900","amount":"8888.00 USD"}},{{"side":"credit","account":"1000","amount":"8888.00 USD"}}]}}"#
+        ),
+    )
+    .unwrap();
+    cli_data(&[
+        "post",
+        "--intent",
+        &priv_intent.display().to_string(),
+        "--book",
+        &b,
+        "--json",
+    ]);
+
+    cli_data(&[
+        "scenario",
+        "fork",
+        "but-for-breach",
+        "--from",
+        "2026-03-10",
+        "--evidence",
+        &assump_oid,
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let scen_intent = dir.join("scen.json");
+    std::fs::write(
+        &scen_intent,
+        format!(
+            r#"{{"effective_date":"2026-03-15","idempotency_key":"mcp-scen-1","description":"MCP-PLAN-SECRET","evidence":["{assump_oid}"],"legs":[{{"side":"debit","account":"1000","amount":"250.00 USD"}},{{"side":"credit","account":"4000","amount":"250.00 USD"}}]}}"#
+        ),
+    )
+    .unwrap();
+    cli_data(&[
+        "scenario",
+        "run",
+        "but-for-breach",
+        "--intent",
+        &scen_intent.display().to_string(),
+        "--book",
+        &b,
+        "--json",
+    ]);
+    cli_data(&[
+        "checkpoint",
+        "create",
+        "--grant",
+        "witness",
+        "--book",
+        &b,
+        "--json",
+    ]);
+
+    let mut mcp = Mcp::start_with(
+        &book,
+        &[
+            "--cluster",
+            "fa.notary",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--op",
+            "produce",
+        ],
+    );
+    mcp.discover();
+
+    // 1. Over-strong claim is refused over MCP stdio (FA-REF-126, exit 3).
+    let (is_error, refused_text, _) = call_tool(
+        &mut mcp,
+        "fa_notary_bundle",
+        json!({
+            "scope": "scenario:but-for-breach",
+            "redaction": "privileged-v2",
+            "period": ["FY2026-P03"],
+            "claim": "native-replay",
+            "recipient": "mcp-recipient-1"
+        }),
+    );
+    assert!(
+        is_error,
+        "native-replay under privileged-v2 must refuse: {refused_text}"
+    );
+    let refusal = structured_error(&refused_text);
+    assert_eq!(refusal["exit"], json!(3));
+    assert_eq!(refusal["refusal_id"], json!("FA-REF-126"));
+
+    // 2. Host output paths are rejected by MCP.
+    let (is_error, host_out_err, _) = call_tool(
+        &mut mcp,
+        "fa_notary_bundle",
+        json!({
+            "scope": "scenario:but-for-breach",
+            "redaction": "privileged-v2",
+            "period": ["FY2026-P03"],
+            "claim": "conditional-arithmetic",
+            "request_out": "/tmp/forbidden.req"
+        }),
+    );
+    assert!(
+        is_error,
+        "host file output must be rejected over MCP: {host_out_err}"
+    );
+
+    // 3. Explicit conditional-arithmetic succeeds inline over MCP, contains zero
+    //    concealed sentinels, and verifies independently with fa-verify.
+    let (is_error, ok_text, _) = call_tool(
+        &mut mcp,
+        "fa_notary_bundle",
+        json!({
+            "scope": "scenario:but-for-breach",
+            "redaction": "privileged-v2",
+            "period": ["FY2026-P03"],
+            "claim": "conditional-arithmetic",
+            "recipient": "mcp-recipient-1"
+        }),
+    );
+    assert!(
+        !is_error,
+        "conditional-arithmetic MCP bundle failed: {ok_text}"
+    );
+    assert!(!ok_text.contains("MCP-PRIVILEGED-CHUNK0-SENTINEL"));
+    assert!(!ok_text.contains("MCP-ADJACENT-SECRET"));
+    assert!(!ok_text.contains("MCP-PLAN-SECRET"));
+    assert!(!ok_text.contains("Private Executive Bonus"));
+
+    let produced: JsonValue = fastmcp_rust::serde_json::from_str(&ok_text).unwrap();
+    assert_eq!(produced["scope"], json!("scenario:but-for-breach"));
+    assert_eq!(produced["policy_name"], json!("privileged-v2"));
+    assert_eq!(produced["claim"], json!("conditional_arithmetic"));
+    assert_eq!(produced["recipient"], json!("mcp-recipient-1"));
+
+    let unhex = |s: &str| -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let pkg_bytes = unhex(produced["bytes"].as_str().unwrap());
+    let rec_bytes = unhex(produced["receipt"].as_str().unwrap());
+    let req_bytes = unhex(produced["request_bytes"].as_str().unwrap());
+    let key: [u8; 32] = unhex(produced["checkpoint_public_key"].as_str().unwrap())
+        .try_into()
+        .unwrap();
+    let req = fa_verify::scenario_package::ScenarioPackageRequest::decode(&req_bytes).unwrap();
+    let verified = fa_verify::scenario_package::verify_scenario_package_expected(
+        &pkg_bytes,
+        &[key],
+        None,
+        Some(&rec_bytes),
+        &req,
+        None,
+        None,
+    )
+    .expect("MCP inline scenario package must verify offline");
+    assert_eq!(verified.claim, "conditional_arithmetic");
+    assert_eq!(verified.recipient_id, "mcp-recipient-1");
+    assert_eq!(
+        verified
+            .rows
+            .iter()
+            .find(|r| r.code == "1000")
+            .unwrap()
+            .delta,
+        25_000
+    );
+    assert_eq!(mcp.finish(), 0);
+}

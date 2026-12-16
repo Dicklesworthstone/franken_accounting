@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode as ProcessExitCode;
 
 use fa_registry::account_roles::AccountRoles;
+use fa_registry::disclosure_policies::DisclosurePolicies;
 use fa_registry::document_stores::DocumentStores;
 use fa_registry::evidence_artifacts::{
     ArtifactVerificationLog, EvidenceArtifacts, verify_claim_artifact_cross_refs,
@@ -118,6 +119,7 @@ const EXPECTED_REGISTRIES: &[&str] = &[
     "commodity_laws.toml",
     "constitution.toml",
     "conversion_laws.toml",
+    "disclosure_policies.toml",
     "document_stores.toml",
     "entry_classes.toml",
     "evidence.toml",
@@ -224,6 +226,7 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
     let _control_kinds = ControlKinds::embedded(&classes).map_err(|e| e.to_string())?;
     let _rounding = rounding_laws_embedded().map_err(|e| e.to_string())?;
     let _symbols = Symbols::embedded().map_err(|e| e.to_string())?;
+    let _disclosure_policies = DisclosurePolicies::embedded().map_err(|e| e.to_string())?;
     let _stores = DocumentStores::embedded().map_err(|e| e.to_string())?;
     let _evidence = EvidencePolicy::embedded().map_err(|e| e.to_string())?;
     let _intake = IntakeSources::embedded().map_err(|e| e.to_string())?;
@@ -238,6 +241,9 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
         let p = reg_dir.join(name);
         fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))
     };
+    let _disk_disclosure_policies =
+        DisclosurePolicies::from_text(&read("disclosure_policies.toml")?)
+            .map_err(|e| e.to_string())?;
     let cap_caveats =
         CapabilityCaveats::parse(&read("capability_caveats.toml")?).map_err(|e| e.to_string())?;
     let cap_ops: Vec<&str> = cap_caveats.ops.iter().map(|o| o.name.as_str()).collect();

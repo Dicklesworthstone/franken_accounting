@@ -11,6 +11,7 @@
 pub mod account_roles;
 pub mod admissibility_plan;
 pub mod capability_caveats;
+pub mod disclosure_policies;
 pub mod document_stores;
 pub mod evidence_artifacts;
 pub mod evidence_policy;
