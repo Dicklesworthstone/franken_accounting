@@ -150,15 +150,26 @@ def invoke(args, *argv, payload=None):
                                 env={k: v for k, v in os.environ.items() if k not in ("FA_TOKEN", "FA_BOOK")})
     except (FileNotFoundError, PermissionError) as error:
         raise Refused("cannot launch fa", "Set --fa PATH to the executable used for this analysis book.", 4) from error
-    return native_response(result, args.token)
+    return native_response(result, args.token, argv)
 
 
-def native_response(result, token):
+def native_response(result, token, argv=()):
     """Check every native envelope before returning any draft result."""
     try:
         rows = [json.loads(line) for line in result.stdout.splitlines()]
     except (UnicodeError, json.JSONDecodeError) as error:
         raise Refused("invalid native JSON", "inspect the draft before retrying an interrupted append", 5) from error
+    # Argument parsing can fail before a book is opened, with a top-level
+    # robot error instead of the book's data envelope. Never retry unpinned.
+    if result.returncode == 2 and argv[:2] == ("bank", "match") and len(rows) == 1:
+        row = rows[0]
+        if isinstance(row, dict) and row.get("event") == "error":
+            error = row.get("data", row)
+            for flag in ("--instrument", "--layout", "--as-known-at", "--expect-manifest"):
+                if flag in argv and isinstance(error, dict) and error.get("message") == f"unknown flag {flag}":
+                    raise Refused(f"fa bank match rejected {flag}",
+                                  f"Set --fa PATH to a current fa supporting bank match {flag}. "
+                                  "Retry the same preview with all instrument and replay controls intact.", 2)
     if any(not isinstance(r, dict) or not isinstance(r.get("data"), dict) for r in rows):
         raise Refused("unexpected native response", "check fa version and draft state", 5)
     if result.returncode:

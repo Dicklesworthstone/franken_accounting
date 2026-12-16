@@ -668,8 +668,14 @@ def direction_check(records, mapping, scales, unit, order, decimal):
     descending = date_of(records[0][1]) > date_of(records[-1][1])
     stream = reversed(records) if descending else iter(records)
     if decimal is None:
-        decimal = "comma" if any("," in row[mapping[k]] for _, row in records
-                                 for k in ("amount", "balance")) else "dot"
+        # Whole numbers alone cannot distinguish the two decimal conventions.
+        for _, row in records:
+            if any("," in row[mapping[k]] for k in ("amount", "balance")):
+                decimal = "comma"
+                break
+            if any("." in row[mapping[k]] for k in ("amount", "balance")):
+                decimal = "dot"
+                break
     separator = "," if decimal == "comma" else "."
     previous = witness = None
     for number, row in stream:
@@ -693,10 +699,12 @@ def direction_check(records, mapping, scales, unit, order, decimal):
             if witness and witness["bank_positive"] != positive:
                 return None
             if not witness:
-                witness = dict(bank_positive=positive, bank_decimal=decimal, unit=code,
+                witness = dict(bank_positive=positive, unit=code,
                                order="newest_first" if descending else "oldest_first",
                                transitions=len(records) - 1, previous_row=prior_row, row=number,
                                amount_minor=str(amount), balance_change_minor=str(delta))
+                if decimal:
+                    witness["bank_decimal"] = decimal
         previous = number, current, code, balance
     return witness
 
@@ -1809,6 +1817,11 @@ def source_selectors(result, directory, item):
                 local["unit"] = None
         if "ambiguous_dates" in codes:
             local["date_order"] = None
+        if table["role"] == "bank_candidate" and item["kind"] in ("csv", "delimited"):
+            if "balance_gap" in codes and "amount" in table["columns"]:
+                local.setdefault("bank_positive", None)
+            if "invalid_amount" in codes:
+                local.setdefault("bank_decimal", None)
         if "unknown_unit" in codes and "unit" not in table["columns"]:
             local["unit"] = None
         if (item["kind"] in ("csv", "delimited", "workbook") and "activity" not in item

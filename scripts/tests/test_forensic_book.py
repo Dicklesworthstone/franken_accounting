@@ -78,6 +78,11 @@ class ForensicBook(unittest.TestCase):
                        table="xl/worksheets/sheet2.xml", fields={"account": "Account"})
         rejected = book.intake.scan(path, columns=[json.dumps(binding)])
         self.assertEqual((rejected["exit"], rejected["code"]), (8, "columns_mismatch"))
+        local = dict(binding, fields={}, options=dict(unit="CAD"))
+        self.assertEqual(book.intake.scan(path, columns=[json.dumps(local)])["code"], "columns_mismatch")
+        local["table"] = "xl/worksheets/sheet1.xml"
+        scoped = book.intake.scan(path, unit="EUR", columns=[json.dumps(local)])
+        self.assertEqual([t["default_unit"] for t in scoped["files"][0]["tables"]], ["CAD", "EUR"])
         binding["table"] = "xl/worksheets/sheet1.xml"
         visible = book.intake.scan(path, columns=[json.dumps(binding)])
         first, other = visible["files"][0]["tables"]
@@ -143,6 +148,19 @@ class ForensicBook(unittest.TestCase):
             book.native_response(subprocess.CompletedProcess([], 3, json.dumps({"data": data}).encode()),
                                  Path("max_extension_bytes"))
         self.assertIn("--entry-limit", error.exception.fix)
+
+    def test_bank_preview_can_identify_an_old_fa_before_the_book_opens(self):
+        for flag in ("--instrument", "--layout", "--as-known-at", "--expect-manifest"):
+            row = dict(event="error", exit=2, v=1, fix="run fa --help", message=f"unknown flag {flag}")
+            result = subprocess.CompletedProcess([], 2, json.dumps(row).encode())
+            with self.assertRaises(book.Refused) as error:
+                book.native_response(result, Path("token"), ("bank", "match", "-", flag, "value"))
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("--fa PATH", error.exception.fix)
+            self.assertIn(f"bank match {flag}", error.exception.fix)
+            for args in (("bank", "match", "-"), ("draft", "new", flag)):
+                with self.assertRaisesRegex(book.Refused, "unexpected native response"):
+                    book.native_response(result, Path("token"), args)
 
     def test_precise_input_recovery_never_echoes_sensitive_values(self):
         args = ["absent", "--token", "private-token-file", "--book", "B", "--document", "a" * 64,
@@ -275,6 +293,40 @@ class ForensicBook(unittest.TestCase):
             run(3, json.dumps({**control, **extra}))
         shifted = dict(control, opening_balance="3,00", closing_balance="-0,25")
         self.assertIn("running balances", run(3, json.dumps(shifted)))
+
+    def test_reviewed_downloads_require_independent_controls_for_each_layout(self):
+        (self.root / "us.csv").write_text("Date,Amount,Balance\n03/07/2026,18.10,118.10\n03/08/2026,-5.24,112.86\n")
+        (self.root / "eu.csv").write_text("Date;Amount;Balance\n08/03/2026;-12,34;66,90\n07/03/2026;1,20;54,56\n")
+        def inventory(choices):
+            scan = book.intake.scan(self.root, columns=choices)
+            return book.intake.inventory_page(scan, self.root, None)["files"]
+
+        choices = []
+        for item in inventory([]):
+            if item["path"] == self.source.name:
+                continue
+            template = item["tables"][0]["columns_template"]
+            template["options"] = (dict(unit="USD", date_order="MDY") if item["path"] == "us.csv"
+                                   else dict(unit="EUR", date_order="DMY"))
+            choices.append(json.dumps(template))
+        confirmed = [json.dumps(item["tables"][0]["columns_template"]) for item in inventory(choices)
+                     if item["path"] != self.source.name]
+        reviewed = book.intake.scan(self.root, columns=confirmed, detail=True)
+        files = {item["path"]: item for item in reviewed["files"]}
+        for name, code, opening, closing, shifted in (
+                ("eu.csv", "EUR", "55,76", "66,90", ("55,77", "66,91")),
+                ("us.csv", "USD", "100.00", "112.86", ("100.01", "112.87"))):
+            item = files[name]
+            control = dict(currency=code, instrument_id=name, sequence_number=1, statement_date="2026-03-31",
+                           opening_balance=opening, closing_balance=closing)
+            args = SimpleNamespace(expect_layout=item["bank_layout"]["layout_sha256"], statement=json.dumps(control))
+            self.assertEqual(book.statement_layout(args, reviewed, item)["statement"], control)
+            args.statement = json.dumps(dict(control, opening_balance=shifted[0], closing_balance=shifted[1]))
+            with self.assertRaisesRegex(book.Refused, "running balances"):
+                book.statement_layout(args, reviewed, item)
+        args.expect_layout = files["eu.csv"]["bank_layout"]["layout_sha256"]
+        with self.assertRaisesRegex(book.Refused, "layout changed"):
+            book.statement_layout(args, reviewed, files["us.csv"])
 
     def test_download_sign_cannot_change_even_when_totals_and_bytes_match(self):
         path = self.root / "zero.csv"

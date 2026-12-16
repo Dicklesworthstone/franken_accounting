@@ -779,24 +779,60 @@ mod bank_draft {
         let layout = input.get("bank_layout").unwrap();
         let controls = r#"{"instrument_id":"CHECKING","sequence_number":1,"currency":"USD","statement_date":"2026-03-31","opening_balance":"0,00","closing_balance":"120,00"}"#;
         let before = head(&f.book);
-        let review = preview_source(
-            download,
-            layout,
-            &[
-                "--draft",
-                "march",
-                "--instrument",
-                "OPERATING",
-                "--statement",
-                controls,
-            ],
-            0,
-        );
+        let select_download = [
+            "--draft",
+            "march",
+            "--instrument",
+            "OPERATING",
+            "--statement",
+            controls,
+        ];
+        let review = preview_source(download, layout, &select_download, 0);
         assert_eq!(integer(review.get("native").unwrap(), "proposed_count"), 2);
         assert_eq!(
             text(review.get("source").unwrap(), "sha256"),
             text(input, "sha256")
         );
+        // The agent knows the booking date convention. The balance transition
+        // across the multiline payee can suggest a sign but cannot authorize it.
+        let scan = |choice: &str, defaults: &[&str]| {
+            invoke(
+                Command::new("python3")
+                    .arg("-B")
+                    .arg(scripts.join("forensic_intake.py"))
+                    .arg(download)
+                    .args(["--cash-account=1000", "--columns", choice])
+                    .args(defaults),
+                0,
+            )
+        };
+        let dates = format!(
+            r#"{{"sha256":"{}","table":"delimited","fields":{{}},"options":{{"date_order":"DMY"}}}}"#,
+            text(input, "sha256")
+        );
+        let partial = scan(&dates, &[]);
+        let bank = &rows(&partial, "files")[0];
+        assert!(bank.get("bank_layout").is_none());
+        let table = &rows(bank, "tables")[0];
+        let check = table.get("direction_check").unwrap();
+        assert_eq!(integer(check, "previous_row"), 2);
+        assert_eq!(integer(check, "row"), 4);
+        assert_eq!(text(check, "bank_positive"), "credit");
+        assert_eq!(text(check, "bank_decimal"), "comma");
+        let confirmed = scan(
+            &table.get("columns_template").unwrap().render(),
+            &[
+                "--date-order=MDY",
+                "--bank-positive=debit",
+                "--bank-decimal=dot",
+            ],
+        );
+        let scoped = rows(&confirmed, "files")[0].get("bank_layout").unwrap();
+        let repeated = preview_source(download, scoped, &select_download, 0);
+        assert_eq!(repeated.get("source"), review.get("source"));
+        assert_eq!(repeated.get("native"), review.get("native"));
+        assert_ne!(repeated.get("review_sha256"), review.get("review_sha256"));
+        assert_eq!(head(&f.book), before);
         let replay = review.get("replay").unwrap();
         assert!(!replay.render().contains("CHECKING"));
         let page = preview_source(

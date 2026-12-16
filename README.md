@@ -3055,6 +3055,20 @@ Continue from the accepted batch's `next_argv` so no group is counted twice.
 
 For cash review, supply `--cash-account CODE` and declare the sign of signed
 statement amounts with `--bank-positive credit` (inflow) or `debit` (outflow).
+When conventions differ across files, use one `--columns` declaration per
+file digest and table. Keep the returned `columns_template` and set its
+`options`, for example `{"unit":"EUR","date_order":"DMY","bank_positive":"debit","bank_decimal":"comma"}`.
+Use `"fields":{}` to retain automatic headers. Local choices override global
+defaults. An explicit source currency always wins. Fill or omit each null
+option. Replace an earlier declaration for that table when replaying `read_argv`.
+
+To investigate an unknown sign, omit `bank_positive` and `--bank-positive`.
+After dates and units are clear, `direction_check` can propose a sign from
+running balances in a delimited download. It cites the first chronological
+transition by physical row and requires agreement across all transitions.
+Verify the proposal against the original statement before resubmitting the
+template. No matches from that table are proposed until you confirm the sign.
+
 `reconciliation` counts movements on each side, lists excluded inputs and
 reports the bank minus ledger difference per currency in minor units.
 Run `reconcile_argv` to inspect exceptions first, or append `--reconcile all`

@@ -1515,12 +1515,16 @@ class IntakeTests(unittest.TestCase):
                 self.assertNotIn("direction_check", table)
                 self.assertIsNone(table["columns_template"]["options"]["bank_positive"])
         path.write_text(header + one + two)
-        choice = self.run_cli()["files"][0]["tables"][0]["columns_template"]
+        table = self.run_cli()["files"][0]["tables"][0]
+        self.assertNotIn("bank_decimal", table["direction_check"])
+        choice = table["columns_template"]
         self.assertEqual(choice["options"], {"bank_positive": "credit"})
         choice["options"]["bank_positive"] = "debit"
         contrary = self.run_cli("--columns", json.dumps(choice))
         self.assertEqual(contrary["counts"]["issues"], {"balance_gap": 1})
         self.assertNotIn("bank_layout", contrary["files"][0])
+        wrong_default = self.run_cli("--bank-positive=debit")["files"][0]["tables"][0]
+        self.assertEqual(wrong_default["columns_template"]["options"], dict(bank_positive=None))
         self.add("duplicate.csv", header + one + two)
         self.assertEqual(self.run_cli("--columns", json.dumps(choice), exit_code=8)["code"], "columns_mismatch")
 
