@@ -199,8 +199,8 @@ class IntakeTests(unittest.TestCase):
         dmy = self.run_cli("--date-order=DMY", "--source-system=xero-csv")["files"][0]
         self.assertNotIn("native_fields_argv", dmy)
         mapping = self.follow_intake(dmy["import_fields_argv"])["import_fields"]
-        self.assertEqual((mapping["format"], tomllib.loads(mapping["column_map"])["parsing"]["date_order"]),
-                         ("csv", "DMY"))
+        self.assertEqual(mapping["format"], "csv", "the named reader would reverse day and month")
+        self.assertEqual(tomllib.loads(mapping["column_map"])["parsing"]["date_order"], "DMY")
         path.write_text(source.replace("10,-10", "10,-11"))
         bad = self.run_cli()
         self.assertEqual(bad["counts"]["issues"]["invalid_amount"], 1)
@@ -256,6 +256,9 @@ class IntakeTests(unittest.TestCase):
             path.write_text(raw.replace("1.001,cr", text))
             self.assertEqual(self.run_cli(*args, exit_code=8)["code"], "columns_mismatch")
             rebound = dict(choice, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+            rejected = self.run_cli("--columns", json.dumps(rebound))
+            self.assertEqual(rejected["counts"]["issues"].get("invalid_amount"), 1, text)
+            self.assertNotIn("import_fields_argv", rejected["files"][0], text)
             bad = self.run_cli("--columns", json.dumps(rebound), "--issues=invalid_amount")
             problem, = bad["issues"]
             self.assertEqual(problem["row"], 3)

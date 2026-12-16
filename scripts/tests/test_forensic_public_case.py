@@ -217,8 +217,9 @@ class PublicCase(unittest.TestCase):
         table, = full["files"][0]["tables"]
         self.assertEqual(fields["import_fields"], table["import_fields"])
         self.assertEqual([r["row"] for r in table["rows"]], list(range(2, 150)))
-        self.assertEqual([(r["entry_id"], r["date"], r["account"], int(r["signed_minor"]))
-                          for r in table["rows"]], expected)
+        for row, leg in zip(table["rows"], expected, strict=True):
+            self.assertEqual((row["entry_id"], row["date"], row["account"], int(row["signed_minor"])),
+                             leg, f"Glantz CSV row {row['row']} for {leg[0]}")
 
     def test_omes_account_movements_reproduce_each_original_month_and_cited_leg(self):
         source = DATA / "oklahoma/source.csv"
