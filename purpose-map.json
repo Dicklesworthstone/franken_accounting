@@ -124,10 +124,17 @@
       "id": "draft",
       "name": "Rehearse an import and write only an authorized draft",
       "priority": "critical",
-      "door": "scripts/forensic_book.py and fa",
-      "real_inputs": "Balanced multi-entry export, reviewed account map and conflicting source",
-      "effects": "Reopen the draft and verify both proposed legs, refusal on drift and unchanged trunk.",
+      "door": "scripts/forensic_intake.py, the returned group and rehearsal commands, scripts/forensic_book.py and fa with an issued Agent token",
+      "real_inputs": "312 published Oklahoma monthly activity records, 104 reconstructed entries and 306 legs. Cross the raw and derived manifests and use a different group's proposal.",
+      "effects": "Read the empty draft after rehearsal. Verify both refusals preserve the first eight members. Retry the first group after all 104 entries and compare the entire history. Check each monthly debit and credit against the original CSV and confirm zero trunk activity.",
       "tests": [
+        {
+          "id": "scripts/tests/test_forensic_book.py::ForensicBook::test_omes_group_handoffs_reproduce_all_period_account_cells_on_a_draft",
+          "not_real": [
+            "Build runs the workspace debug CLI with FA_FORENSIC_NATIVE=1. The installed release remains unverified."
+          ],
+          "diagnostic": "On 2026-12-16 the monthly totals check caught reversed draft sides and an April-to-May shift three times each. Both faults preserved balance. Three clean baselines and both restored checks passed with local test principals."
+        },
         {
           "id": "scripts/tests/test_forensic_book.py::ForensicBook::test_agent_rehearses_then_appends_without_touching_trunk",
           "not_real": [
@@ -135,7 +142,7 @@
           ]
         }
       ],
-      "gap": "The native test uses a constructed journal. A real signed import and two detected faults are missing.",
+      "gap": "The default run skips the native draft test without a built CLI and explicit opt-in. Verify the installed release with independently approved inputs before claiming a signed client import.",
       "related_tests": [
         "scripts/tests/test_forensic_book.py"
       ]

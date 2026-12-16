@@ -945,6 +945,7 @@ class ForensicBook(unittest.TestCase):
         cursor = ledger["files"][0]["group_argv"]
         groups = set()
         controls = []
+        first_append = None
         while cursor:
             group = run(cursor)
             self.assertTrue(groups.isdisjoint(group["entry_ids"]))
@@ -952,7 +953,25 @@ class ForensicBook(unittest.TestCase):
             rehearsal = run([*group["rehearsal"]["argv_prefix"], *access, "--document", oid])
             self.assertEqual(rehearsal["group_argv"], cursor)
             self.assertEqual(rehearsal["next_argv"], group["next_argv"])
-            receipt = run([*rehearsal["append"]["argv_prefix"], *access, "--draft", "case1"])
+            append = [*rehearsal["append"]["argv_prefix"], *access, "--draft", "case1"]
+            if not controls:
+                self.assertEqual(native("--token", token, "draft", "show", "case1")["intents"], [])
+                first_append = append
+            elif len(controls) == 1:
+                # Try two individually valid pins from the wrong stage or group.
+                # Neither refusal may add a member or disturb the accepted prefix.
+                before = native("--token", token, "draft", "show", "case1")["intents"]
+                self.assertEqual([i["record"] for i in before], [controls[0]] * 8)
+                for flag, other, reason in (
+                    ("--expect-manifest", raw["manifest_sha256"], "source inventory changed"),
+                    ("--expect-proposal", first_append[first_append.index("--expect-proposal") + 1],
+                     "analysis proposal changed"),
+                ):
+                    crossed = append.copy()
+                    crossed[crossed.index(flag) + 1] = other
+                    self.assertEqual(run(crossed, 8)["message"], reason)
+                    self.assertEqual(native("--token", token, "draft", "show", "case1")["intents"], before)
+            receipt = run(append)
             self.assertEqual(receipt["event"], "analysis_draft")
             self.assertEqual(receipt["entries"], len(group["entry_ids"]))
             self.assertEqual(receipt["readback"]["members"], len(group["entry_ids"]))
@@ -962,6 +981,11 @@ class ForensicBook(unittest.TestCase):
         history = native("--token", token, *receipt["readback"]["inspect_argv"][:-1])
         self.assertEqual(len(history["intents"]), 104)
         self.assertEqual(list(dict.fromkeys(i["record"] for i in history["intents"])), controls)
+        retry = run(first_append)
+        self.assertTrue(retry["native"]["already_recorded"])
+        self.assertEqual(retry["native"]["control_entry"], controls[0])
+        self.assertEqual(native("--token", token, *retry["readback"]["inspect_argv"][:-1])["intents"],
+                         history["intents"])
         observed = Counter()
         for month in (4, 5, 6):
             args = ["--token", token, "tb", "--period", f"FY2024-P{month:02}", "--activity"]
