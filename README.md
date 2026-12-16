@@ -3071,8 +3071,8 @@ option. Replace an earlier declaration for that table when replaying `read_argv`
 To investigate an unknown sign, omit `bank_positive` and `--bank-positive`.
 After dates and units are clear, `direction_check` can propose a sign from
 running balances in a delimited download. It cites the first chronological
-transition by physical row and requires agreement across all transitions.
-Verify the proposal against the original statement before resubmitting the
+transition by physical row and requires every chronological transition to match
+that sign. Verify the proposal against the original statement before resubmitting the
 template. No matches from that table are proposed until you confirm the sign.
 
 `reconciliation` counts movements on each side, lists excluded inputs and
