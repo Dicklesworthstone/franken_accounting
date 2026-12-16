@@ -788,6 +788,9 @@ mod bank_draft {
             controls,
         ];
         let review = preview_source(download, layout, &select_download, 0);
+        let between = head(&f.book);
+        assert_eq!(between - before, 1);
+        assert_eq!(access_events_since(&f.book, before), 1);
         assert_eq!(integer(review.get("native").unwrap(), "proposed_count"), 2);
         assert_eq!(
             text(review.get("source").unwrap(), "sha256"),
@@ -847,9 +850,40 @@ mod bank_draft {
         assert_eq!(text(checked, pin), text(scoped, pin));
         assert_eq!(text(original, pin), text(layout, pin));
         assert_ne!(text(checked, pin), text(original, pin));
-        assert_eq!(repeated.get("native"), review.get("native"));
+        // Each bound preview records an AccessEvent. Check both coordinates
+        // and replay the second digest at its own prefix before comparing
+        // the remaining statement, account and reconciliation fields.
+        let a = review.get("native").unwrap();
+        let b = repeated.get("native").unwrap();
+        assert_eq!(head(&f.book) - between, 1);
+        assert_eq!(access_events_since(&f.book, between), 1);
+        assert_eq!(integer(b, "known_at"), integer(a, "known_at") + 1);
+        assert_eq!(integer(a, "rehearsal_known_at"), integer(a, "known_at"));
+        assert_eq!(integer(b, "rehearsal_known_at"), integer(b, "known_at"));
+        assert_ne!(text(a, "source_digest"), text(b, "source_digest"));
+        let pinned = preview_source(
+            download,
+            repeated.get("replay").unwrap(),
+            &["--statement", controls],
+            0,
+        );
+        assert_eq!(pinned.get("native"), Some(b));
+        assert_eq!(pinned.get("review_sha256"), repeated.get("review_sha256"));
+        let facts = |native: &Json| {
+            let Json::Obj(mut fields) = native.clone() else {
+                panic!("expected a native review object");
+            };
+            fields.retain(|(key, _)| {
+                !matches!(
+                    key.as_str(),
+                    "known_at" | "rehearsal_known_at" | "source_digest"
+                )
+            });
+            fields
+        };
+        assert_eq!(facts(a), facts(b));
         assert_ne!(repeated.get("review_sha256"), review.get("review_sha256"));
-        assert_eq!(head(&f.book), before);
+        assert_eq!(head(&f.book) - before, access_events_since(&f.book, before));
         let replay = review.get("replay").unwrap();
         assert!(!replay.render().contains("CHECKING"));
         let page = preview_source(
