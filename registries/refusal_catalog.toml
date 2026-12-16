@@ -978,7 +978,7 @@ name = "REDACTED_VIEW_ABSENT"
 owners = ["fa-journal"]
 exit = "refusal"
 cite = "plan §9.6 (a reader without the revealing op sees a governed document only through its redacted view); registries/redaction_contracts.toml"
-fix = "have a principal holding privileged derive the document's redacted view first; the bytes themselves are never served to this capability"
+fix = "Have a principal holding privileged run `fa document redact {oid} --json` on this book, then retry. This capability cannot read the original bytes."
 
 [[refusal]]
 code = "FA-REF-143"

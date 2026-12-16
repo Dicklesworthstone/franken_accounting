@@ -913,7 +913,10 @@ where
                 contract.name
             ),
             "plan §9.6 (a reader without the revealing op sees a governed document only through its redacted view); registries/redaction_contracts.toml",
-            "have a principal holding privileged derive the document's redacted view first; the bytes themselves are never served to this capability",
+            format!(
+                "Have a principal holding privileged run `fa document redact {} --json` on this book, then retry. This capability cannot read the original bytes.",
+                hex(&oid.0)
+            ),
         )));
     };
     Ok(

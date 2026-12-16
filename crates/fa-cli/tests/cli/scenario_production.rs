@@ -154,6 +154,27 @@ fn build_book(
     )
     .to_string();
 
+    // Derive the governed view before the checkpoint. Package production
+    // must still work without the capability to read the original bytes.
+    let (status, out, err) = fa(Some(&book), &["document", "read", &bank_oid, "--json"]);
+    assert_eq!(status, 3);
+    assert!(!out.contains(&s_bank) && !err.contains(&s_bank));
+    let refusal = doc(&out);
+    assert_eq!(text(&refusal, "refusal_id"), "FA-REF-142");
+    let catalog = fa_registry::refusal_catalog::RefusalCatalog::embedded().unwrap();
+    let template = &catalog.by_code("FA-REF-142").unwrap().fix;
+    assert_eq!(text(&refusal, "fix"), template.replace("{oid}", &bank_oid));
+    assert!(text(&refusal, "fix").contains(&format!("fa document redact {bank_oid} --json")));
+    let view = doc(&run(&[
+        "document",
+        "redact",
+        &bank_oid,
+        "--grant",
+        "privileged",
+    ]));
+    assert_eq!(text(&view, "oid"), bank_oid);
+    assert_eq!(int(&view, "contract"), Some(1));
+
     // 4. Unrelated private trunk posting on account 5900 (MUST NOT leak into package!).
     let adj_intent = write(
         &dir,
@@ -229,7 +250,7 @@ fn build_book(
 }
 
 fn run_fa_verify_bin(workdir: &Path, args: &[&str]) -> (i32, String, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_fa-verify"))
+    let output = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
         .current_dir(workdir)
         .args(args)
         .output()
@@ -1129,28 +1150,37 @@ fn swapped_profile_assumption_or_claim_cannot_verify() -> std::io::Result<()> {
     );
     assert_eq!(text(&doc(&prod_swap_out), "refusal_id"), "FA-REF-126");
 
-    // 11. Untrusted checkpoint key fails with exit 8!
-    let mut bad_key = key_bytes;
-    bad_key[0] ^= 0xff;
-    let (bad_key_exit, bad_key_out, _) = run_fa_verify_bin(
-        &recipient_dir,
-        &[
-            "scenario",
-            "pkg.fab",
-            "--key",
-            &encode_hex(&bad_key),
-            "--receipt",
-            "pkg.receipt",
-            "--package-request",
-            "pkg.req",
-            "--json",
-        ],
-    );
+    // 11. Mutating arbitrary key bytes can fail parsing before verification.
+    // Use the independent Ed25519 test key also used by fa-verify's CLI tests.
+    let verify_key = |key: &str| {
+        run_fa_verify_bin(
+            &recipient_dir,
+            &[
+                "scenario",
+                "pkg.fab",
+                "--key",
+                key,
+                "--receipt",
+                "pkg.receipt",
+                "--package-request",
+                "pkg.req",
+                "--json",
+            ],
+        )
+    };
+    let other_key = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+    assert_ne!(pubkey, other_key);
+    let (bad_key_exit, bad_key_out, bad_key_err) = verify_key(other_key);
     assert_eq!(
         bad_key_exit, 8,
         "untrusted checkpoint key must exit 8: {bad_key_out}"
     );
     assert_no_sentinels("bad_key_stdout", bad_key_out.as_bytes(), &fixture.sentinels);
+    assert_no_sentinels("bad_key_stderr", bad_key_err.as_bytes(), &fixture.sentinels);
+    let (invalid_exit, out, err) = verify_key(&"ff".repeat(32));
+    assert_eq!(invalid_exit, 2, "noncanonical checkpoint key: {out}");
+    assert_no_sentinels("invalid_key_stdout", out.as_bytes(), &fixture.sentinels);
+    assert_no_sentinels("invalid_key_stderr", err.as_bytes(), &fixture.sentinels);
 
     // 12. Valid commitment-only policy (`privileged-commit-only-v2`) produces
     //     zero document bytes (even chunk 1 is absent) and still verifies offline!
