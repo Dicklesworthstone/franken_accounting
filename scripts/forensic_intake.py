@@ -1817,7 +1817,9 @@ def source_selectors(result, directory, item):
                 local["unit"] = None
         if "ambiguous_dates" in codes:
             local["date_order"] = None
-        if table["role"] == "bank_candidate" and item["kind"] in ("csv", "delimited"):
+        # The fixed twelve-column statement also arrives as a CSV. Its
+        # explicit side and independent balances cannot be reinterpreted.
+        if table["role"] == "bank_candidate" and table["name"] in ("csv", "delimited"):
             if "balance_gap" in codes and "amount" in table["columns"]:
                 local.setdefault("bank_positive", None)
             if "invalid_amount" in codes:

@@ -1637,6 +1637,12 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(result["counts"]["issues"]["duplicate_file"], 2)
         self.assertEqual(result["counts"]["issues"]["statement_discontinuity"], 2)
         self.assertEqual(result["counts"]["issues"]["balance_gap"], 1)
+        gap = next(item for item in result["files"] if item["path"] == "gap.csv")
+        table, = gap["tables"]
+        self.assertEqual(table["issues"][0]["difference_minor"], "1")
+        self.assertNotIn("columns_template", table)
+        override = dict(sha256=gap["sha256"], table=table["name"], fields={}, options=dict(bank_positive="debit"))
+        self.assertEqual(self.run_cli("--columns", json.dumps(override), exit_code=8)["code"], "columns_mismatch")
 
     def test_issue_cells_limit_untrusted_values_and_never_include_unrelated_columns(self):
         long_date = "9" * 500
