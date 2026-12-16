@@ -1256,6 +1256,21 @@ class IntakeTests(unittest.TestCase):
         drift = self.follow_intake(selected["next_argv"], 8)
         self.assertEqual(drift["code"], "manifest_mismatch")
 
+    def test_issue_gross_amounts_stay_inside_one_entity_and_unit(self):
+        self.add("cross.csv", "Journal ID,Posting Date,Entity,Account,Amount,Currency\n"
+                 "A,2025-01-01,X,cash,90071992547409.93,USD\n"
+                 "A,2025-01-01,Y,cash,-0.01,USD\n"
+                 "A,2025-01-01,X,sales,-90071992547409.92,USD\n"
+                 "A,2025-01-01,X,cash,-0.001,KWD\n")
+        result = self.run_cli("--issues=unbalanced_entry")
+        self.assertEqual(result["total"], 3)
+        self.assertEqual({(i["legal_entity"], i["unit"], i["scale"]):
+                          (i["debit_minor"], i["credit_minor"], i["difference_minor"], i["rows"])
+                          for i in result["issues"]}, {
+                              ("X", "USD", 2): ("9007199254740993", "9007199254740992", "1", [2, 4]),
+                              ("Y", "USD", 2): ("0", "1", "-1", [3]),
+                              ("X", "KWD", 3): ("0", "1", "-1", [5])})
+
     def test_issue_sources_and_large_entry_citations_remain_navigable(self):
         content = HEADER + "".join(f"J1,2025-03-01,1000,{i}.00,,USD,P1,line\n" for i in range(1, 101))
         self.add("a.csv", content)
@@ -1267,6 +1282,12 @@ class IntakeTests(unittest.TestCase):
         result = self.run_cli("--issues=unbalanced_entry")
         issue = result["issues"][0]
         self.assertEqual((issue["rows"], issue["row_count"]), ([2, 3, 4], 100))
+        self.assertEqual((issue["unit"], issue["scale"], issue["debit_minor"], issue["credit_minor"],
+                          issue["difference_minor"]), ("USD", 2, "505000", "0", "505000"))
+        for flag, rows in (([], [2, 3, 4]), (["--detail"], list(range(2, 102)))):
+            table = self.run_cli(*flag)["files"][0]["tables"][0]
+            problem, = [i for i in table["issues"] if i["code"] == "unbalanced_entry"]
+            self.assertEqual(problem["rows"], rows)
         entry = self.follow_intake(result["read_argv"] + issue["selector_argv"])
         self.assertEqual([len(g["legs"]) for g in entry["groups"]], [100, 100])
 

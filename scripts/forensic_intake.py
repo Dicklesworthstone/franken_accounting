@@ -170,6 +170,22 @@ def issue(target, code, fix, **where):
     target["issues"].append({"code": code, "fix": fix, **where})
 
 
+def issue_summary(problem):
+    """Keep the same source-row sample in the inventory and paged issues."""
+    if "rows" not in problem:
+        return dict(problem)
+    return dict(problem, row_count=len(problem["rows"]), rows=problem["rows"][:3])
+
+
+def gross_amounts(legs):
+    debits = credits = 0
+    for leg in legs:
+        value = int(leg["signed_minor"])
+        debits += max(value, 0)
+        credits += max(-value, 0)
+    return debits, credits
+
+
 def sources(directory):
     """Walk through directory descriptors, refusing links and special files."""
     budget = MAX_TOTAL
@@ -745,17 +761,16 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
             if len(distinct) > 1:
                 issue(table, "conflicting_entry", "resolve incompatible header values for this journal ID",
                       entry_id=entry, field=key, rows=[r["row"] for r, _ in legs])
-        totals = Counter()
-        locations = defaultdict(list)
+        scopes = defaultdict(list)
         for leg, _ in legs:
-            scope = (leg.get("legal_entity"), leg["unit"])
-            totals[scope] += int(leg["signed_minor"])
-            locations[scope].append(leg["row"])
-        for (entity, code), net in totals.items():
-            if net:
+            scopes[leg.get("legal_entity"), leg["unit"]].append(leg)
+        for (entity, code), group in scopes.items():
+            debits, credits = gross_amounts(group)
+            if debits != credits:
                 issue(table, "unbalanced_entry", "locate missing legs or correct the mapping without adding a plug",
-                      entry_id=entry, legal_entity=entity, unit=code, difference_minor=str(net),
-                      rows=locations[entity, code])
+                      entry_id=entry, legal_entity=entity, unit=code, scale=scales[code],
+                      debit_minor=str(debits), credit_minor=str(credits), difference_minor=str(debits - credits),
+                      rows=[leg["row"] for leg in group])
     return table
 
 
@@ -844,10 +859,14 @@ def monthly_activity(table, names, records, scales, declaration):
         table["rows"].append(leg)
         entries[entry].append(leg)
     for entry, legs in entries.items():
-        net = sum(int(leg["signed_minor"]) for leg in legs)
-        if net:
+        debits, credits = gross_amounts(legs)
+        if debits != credits:
+            first = legs[0]
             issue(table, "unbalanced_activity", "check the selected dimensions and missing source rows",
-                  entry_id=entry, unit=legs[0]["unit"], difference_minor=str(net), rows=[r["row"] for r in legs])
+                  entry_id=entry, unit=first["unit"], scale=scales[first["unit"]],
+                  fiscal_year=first["fiscal_year"], period=first["period"], period_end=first["date"],
+                  dimensions=first["dimensions"], debit_minor=str(debits), credit_minor=str(credits),
+                  difference_minor=str(debits - credits), rows=[r["row"] for r in legs])
     table["activity"]["zero_rows_retained"] = len(table["zero_rows"])
     table.update(row_count=len(table["rows"]), entry_count=len(entries), sample_entry_ids=list(entries)[:3])
     return table
@@ -1469,6 +1488,7 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
                     if key in table and len(table[key]) > 3:
                         table[key + "_total"] = len(table[key])
                         table[key] = table[key][:3]
+                table["issues"] = [issue_summary(problem) for problem in table["issues"]]
     samples = []
     if not detail:
         for link in links[:3]:
@@ -1765,11 +1785,7 @@ def movement_cells(files):
 def movement_summary(result, index, group):
     item, table, rows = group
     first = rows[0]
-    debits = credits = 0
-    for row in rows:
-        value = int(row["signed_minor"])
-        debits += max(value, 0)
-        credits += max(-value, 0)
+    debits, credits = gross_amounts(rows)
     cell = dict(path=item["path"], kind=item["kind"], table=table["name"], account=first["account"],
                 legal_entity=first.get("legal_entity"), unit=first["unit"], scale=result["unit_scales"][first["unit"]],
                 first_date=min(r["date"] for r in rows), last_date=max(r["date"] for r in rows),
@@ -2011,10 +2027,7 @@ def issue_page(result, directory, code, cursor):
 
     issues, paths = [], set()
     for item, origin, problem in islice(findings(), start, end):
-        full = dict(problem)
-        if "rows" in full:
-            full["row_count"] = len(full["rows"])
-            full["rows"] = full["rows"][:3]
+        full = issue_summary(problem)
         if origin is not item:
             full.update(table_context(item, origin))
         full["path"] = item["path"]

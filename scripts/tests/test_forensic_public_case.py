@@ -290,6 +290,57 @@ class PublicCase(unittest.TestCase):
             self.assertEqual(detail["files"][0]["tables"][0]["zero_rows"], list(remaining))
             self.assertEqual(path.read_bytes(), original)
 
+    def test_monthly_issues_locate_offsetting_classes_before_expanding_the_ledger(self):
+        path = ROOT / "crates/fa-oracles/fixtures/public_ledger/omes-fy2024-q4-80700.csv"
+        control = json.loads(path.with_suffix(".json").read_bytes())
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), control["subset_sha256"])
+        with path.open(encoding=control["encoding"], newline="") as stream:
+            records = dict(enumerate(csv.DictReader(stream), 2))
+        self.assertEqual(len(records), 1440)
+        signed = {n: Decimal(r["SUM(L.POSTED_TOTAL_AMT)"]) * 100 for n, r in records.items()}
+        scan = self.event([*INTAKE, path])
+        binding = scan["files"][0]["tables"][0]["monthly_template"]
+        binding["monthly"]["year_end_month"] = 6
+        args = [*scan["read_argv"], "--unit=USD", "--columns"]
+        review = self.event([*args, json.dumps(binding)])
+        self.assertEqual(review["counts"]["issues"], {"unbalanced_activity": 2})
+        self.assertNotIn("accounts_argv", review)
+        page = self.event(review["issues_argv"])
+        self.assertEqual(list(page["sources"].values()), [control["subset_sha256"]])
+        inventory = review["files"][0]["tables"][0]["issues"]
+        self.assertEqual(len(inventory), 2)
+        gaps = {}
+        for sample, problem in zip(inventory, page["issues"], strict=True):
+            self.assertEqual(sample, {k: problem[k] for k in sample})
+            self.assertEqual((sample["unit"], sample["scale"], sample["period_end"]), ("USD", 2, "2024-04-30"))
+            self.assertEqual((sample["fiscal_year"], sample["period"]), ("2024", "10"))
+            dims = sample["dimensions"]
+            scope = dims["CLASS_FLD"]
+            self.assertEqual(dims, dict(BUSINESS_UNIT="80700", LEDGER="ACTUALS", FUND_CODE="1000", CLASS_FLD=scope))
+            expected = {n: signed[n] for n, r in records.items() if signed[n] and r["ACCOUNTING_PERIOD"] == "10"
+                        and all(r[k] == v for k, v in dims.items())}
+            debits = sum(v for v in expected.values() if v > 0)
+            credits = -sum(v for v in expected.values() if v < 0)
+            self.assertEqual((sample["rows"], sample["row_count"]), (list(expected)[:3], len(expected)))
+            self.assertEqual((sample["debit_minor"], sample["credit_minor"]), (str(int(debits)), str(int(credits))))
+            self.assertEqual(int(sample["difference_minor"]), debits - credits)
+            gaps[scope] = (len(expected), debits - credits)
+            entry = self.event([*page["read_argv"], *problem["selector_argv"]])
+            group, = entry["groups"]
+            self.assertEqual([(r["row"], int(r["signed_minor"])) for r in group["legs"]], list(expected.items()))
+        self.assertEqual(gaps, {"20000": (379, -47986), "99400": (1, 47986)})
+
+        # The agency balances at month end. Regrouping must preserve the source observations.
+        binding["monthly"]["group_by"] = ["BUSINESS_UNIT", "LEDGER"]
+        agency = self.event([*args, json.dumps(binding), "--detail"])
+        self.assertEqual(agency["counts"]["issues"], {})
+        self.assertEqual(agency["counts"]["import_candidates"], 0)
+        table = agency["files"][0]["tables"][0]
+        self.assertEqual(table["entry_count"], 3)
+        self.assertEqual([(r["row"], int(r["signed_minor"])) for r in table["rows"]],
+                         [(n, v) for n, v in signed.items() if v])
+        self.assertEqual(table["zero_rows"], [n for n, v in signed.items() if not v])
+
     def test_monthly_groups_keep_disagreements_visible_across_units_and_funds(self):
         path = self.root / "another.csv"
         header = "FY,Fiscal Period,Fund,Account,Net Activity,Currency\n"

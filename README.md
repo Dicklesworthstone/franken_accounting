@@ -2975,6 +2975,15 @@ FY2024 ending in June maps to July 31, 2023. Pass the completed template
 to `--columns` and supply `--unit USD` only if independent records support
 that currency for missing values. Follow `group_argv` and `accounts_argv`
 to inspect the reconstruction. Zero rows remain visible in `--file`.
+If a group is out of balance, follow `issues_argv` to see the period,
+grouping values and signed difference. Debit and credit totals sum the
+positive and negative activity rows separately. Monthly net activity
+cannot establish gross transaction volume. Amounts are strings in minor
+units at the supplied scale. Each issue shows up to
+three source rows and the total row count. Append its `selector_argv` to
+the issue page's `read_argv` for the complete entry. Equal and opposite
+differences can cancel when regrouped. Check both groups before concluding
+that a source row is missing.
 These groups are provisional. They cannot be posted, used to infer cash
 matches or substituted for a pinned public source.
 
