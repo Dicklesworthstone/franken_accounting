@@ -547,6 +547,69 @@ def bank_preview(args, inventory, found):
     return bank_result(args, inventory, item, rows[0], layout)
 
 
+def verify_plan(payload, plan):
+    """A balanced plan of the right size could still post to the wrong accounts."""
+    refused = Refused("native plan differs from the selected journal",
+                      "Recheck the original rows, units and fa version before appending.")
+    batch = "intents" in payload
+    expected = payload["intents"] if batch else [payload]
+    members = plan.get("members") if batch else [plan]
+    if (plan.get("idempotency_key") != payload["idempotency_key"].encode().hex()
+            or not isinstance(members, list) or len(members) != len(expected)):
+        raise refused
+    for index, (intent, member) in enumerate(zip(expected, members, strict=True)):
+        if (not isinstance(member, dict)
+                or (batch and (type(member.get("index")) is not int or member["index"] != index))
+                or member.get("idempotency_key") != intent["idempotency_key"].encode().hex()
+                or member.get("effective_date") != intent["effective_date"]
+                or not isinstance(member.get("legs"), list) or len(member["legs"]) != len(intent["legs"])):
+            raise refused
+        for ordinal, (leg, planned) in enumerate(zip(intent["legs"], member["legs"], strict=True)):
+            if (not isinstance(planned, dict) or type(planned.get("ordinal")) is not int
+                    or planned["ordinal"] != ordinal
+                    or any(planned.get(field) != leg[field] for field in ("account", "side", "amount"))):
+                raise refused
+
+
+def verify_control(name, payload, receipts, detail):
+    """Join the exact recorded control, even if a later append has changed the draft tail."""
+    refused = Refused("draft readback differs from the acknowledged journal",
+                      "The append may already be recorded. Inspect fa draft show NAME --json with the same "
+                      "book and token before retrying.")
+    expected = payload.get("intents", [payload])
+    draft, rows = detail.get("draft"), detail.get("intents")
+    if (not isinstance(draft, dict) or draft.get("name") != name or len(receipts) != len(expected)
+            or not isinstance(rows, list) or type(draft.get("intents")) is not int or draft["intents"] != len(rows)
+            or not all(isinstance(row, dict) for row in rows)):
+        raise refused
+    first = receipts[0]
+    control = first.get("control_entry")
+    for vid in (control, draft.get("draft"), draft.get("owner")):
+        if not isinstance(vid, str) or not re.fullmatch("[0-9a-f]{32}", vid):
+            raise refused
+    stored = [row for row in rows if row.get("record") == control]
+    if len(stored) != len(expected):
+        raise refused
+    seen = set()
+    for intent, receipt, row in zip(expected, receipts, stored, strict=True):
+        entry = receipt.get("entry")
+        if (receipt.get("name") != name or receipt.get("draft") != draft["draft"]
+                or receipt.get("control_entry") != control
+                or type(receipt.get("already_recorded")) is not bool
+                or receipt["already_recorded"] != first["already_recorded"]
+                or type(receipt.get("recorded_at")) is not int or receipt["recorded_at"] != first["recorded_at"]
+                or type(row.get("recorded_at")) is not int or row["recorded_at"] != receipt["recorded_at"]
+                or not isinstance(entry, str) or not re.fullmatch("[0-9a-f]{32}", entry) or entry in seen
+                or row.get("entry") != entry or row.get("principal") != draft["owner"]
+                or row.get("idempotency_key") != intent["idempotency_key"].encode().hex()
+                or row.get("effective_date") != intent["effective_date"]
+                or type(row.get("legs")) is not int or row["legs"] != len(intent["legs"])):
+            raise refused
+        seen.add(entry)
+    return dict(members=len(stored), members_sha256=digest(["fa:draft-members:v1", draft["draft"], stored]),
+                inspect_argv=["draft", "show", name, "--json"])
+
+
 def run(args):
     bank_selection(args)
     if not args.bank_preview and (bool(args.draft) != bool(args.expect_proposal)
@@ -605,11 +668,12 @@ def run(args):
             intake.draft_table(found[0], args.table)
     selection = []
     book = None
+    authority = None
     for oid in oids:
         doc, = invoke(args, "document", "read", oid)
-        if book is not None and book != doc["book"]:
-            raise Refused("book identity changed", "use the same book and token throughout")
-        book = doc["book"]
+        if book is not None and (book != doc["book"] or authority != doc["authority"]):
+            raise Refused("book or authority changed", "use the same book and token throughout")
+        book, authority = doc["book"], doc["authority"]
         item = checked_source(inventory, doc, oid, args.table, args.expect_source)
         selection.append((item, oid))
     payload, sources, gross = proposal(inventory, selection, offset=args.entry_offset or 0, limit=args.entry_limit)
@@ -624,19 +688,27 @@ def run(args):
     expected = "draft_planned" if args.draft else ("batch_plan" if batch else "plan")
     count = sum(s["entries"] for s in sources)
     if (len(result) != (count if args.draft else 1)
-            or any(r["book"] != book or r["event"] != expected for r in result)
-            or (batch and not args.draft and len(result[0]["data"]["members"]) != count)):
+            or any(r["book"] != book or r["authority"] != authority or r["event"] != expected for r in result)):
         raise Refused("native receipt does not cover the selected journal", "inspect draft state before retrying")
     receipt = result[0]["data"]
-    if args.draft and any(r["data"]["control_entry"] != receipt["control_entry"]
-                          or r["data"]["name"] != args.draft for r in result):
-        raise Refused("inconsistent draft control", "inspect draft history")
     followups = {}
     if args.entry_limit is not None:
         source, = sources
         followups = intake.group_actions(inventory, args.directory, source["path"], source["entry_offset"],
                                          args.entry_limit, source["next_offset"], args.table)
-    if not args.draft:
+    if args.draft:
+        try:
+            history = invoke(args, "draft", "show", args.draft)
+        except (Refused, OSError, subprocess.TimeoutExpired) as exc:
+            raise Refused("append acknowledged but draft readback failed",
+                          "Inspect fa draft show NAME --json with the same book and token before retrying.",
+                          exc.code if isinstance(exc, Refused) else 5) from exc
+        if (len(history) != 1 or history[0]["event"] != "draft_detail"
+                or history[0]["book"] != book or history[0]["authority"] != authority):
+            raise Refused("draft readback changed book or authority", "inspect draft state before retrying")
+        followups["readback"] = verify_control(args.draft, payload, [r["data"] for r in result], history[0]["data"])
+    else:
+        verify_plan(payload, receipt)
         prefix = intake.book_argv(inventory, args.directory, source=args.expect_source,
                                   offset=args.entry_offset or 0, limit=args.entry_limit,
                                   table=args.table, marker=args.expect_group)

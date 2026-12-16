@@ -288,11 +288,23 @@ python3 -B scripts/forensic_book.py "$SOURCES" --book "$BOOK" --token "$TOKEN" \
 fa --book "$BOOK" --token "$TOKEN" tb --period "$PERIOD" --branch "draft:$DRAFT" --json
 ```
 
-The first call performs native planning. Compare `gross_each_side`, source digests,
+The first call checks each planned journal key and date and every leg's
+position, account, side and amount against the selected rows.
+Compare `gross_each_side`, source digests,
 row counts and `issues` before using its `proposal_sha256` on the second call.
 The hash binds the proposal, source commitments, options and book. The destination
 draft is a separate explicit choice. The native kernel checks current authority
-and accounting law. After a timeout inspect the draft control before retrying.
+and accounting law. After an append, the driver reads the named draft with
+the same authority. It checks the acknowledged control's ordered entry IDs,
+keys, owner, recording sequence, effective dates and leg counts. This extra
+read can record access. `readback.members_sha256` covers that control's
+member summaries. It stays stable when another group is appended.
+
+Pass `readback.inspect_argv` to `fa` with the same book and token to inspect
+the full draft. Find rows where `record` equals `native.control_entry`.
+Use the draft trial balance to check amounts. A timeout or failed readback
+can occur after the append succeeded. Inspect `fa draft show NAME --json`
+before retrying.
 This driver has no operations for issuing authority, attesting evidence or promoting.
 
 Native planning can succeed for a group that exceeds the draft's 65,536-byte
