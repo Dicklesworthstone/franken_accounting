@@ -829,7 +829,24 @@ mod bank_draft {
         );
         let scoped = rows(&confirmed, "files")[0].get("bank_layout").unwrap();
         let repeated = preview_source(download, scoped, &select_download, 0);
-        assert_eq!(repeated.get("source"), review.get("source"));
+        // The layout pin includes the interpretation, including how it was
+        // supplied. The effective parser and every source fact must agree.
+        assert_eq!(scoped.get("layout"), layout.get("layout"));
+        let original = review.get("source").unwrap();
+        let checked = repeated.get("source").unwrap();
+        for key in [
+            "bank_format",
+            "path",
+            "sha256",
+            "rows_sha256",
+            "statement_sha256",
+        ] {
+            assert_eq!(text(checked, key), text(original, key), "{key}");
+        }
+        let pin = "layout_sha256";
+        assert_eq!(text(checked, pin), text(scoped, pin));
+        assert_eq!(text(original, pin), text(layout, pin));
+        assert_ne!(text(checked, pin), text(original, pin));
         assert_eq!(repeated.get("native"), review.get("native"));
         assert_ne!(repeated.get("review_sha256"), review.get("review_sha256"));
         assert_eq!(head(&f.book), before);
