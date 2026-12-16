@@ -115,7 +115,8 @@ class IntakeTests(unittest.TestCase):
                 self.assertIn("--entry", event["mutually_exclusive"][0]["flags"])
                 self.assertEqual(set(event["mutually_exclusive"][1]["flags"]),
                                  {"--accounts", "--account", "--cell", "--reconcile", "--cash-group", "--issues",
-                                  "--invoices", "--invoice", "--invoice-group", "--pdf-text", "--import-fields"})
+                                  "--invoices", "--invoice", "--invoice-group", "--pdf-text", "--import-fields",
+                                  "--triage"})
                 self.assertTrue(event["flags"]["--columns"]["repeatable"])
                 self.assertIn("--expect-text", event["flags"])
                 self.assertEqual(event["flags"]["--invoices"]["choices"], ["unresolved", "all"])
@@ -951,6 +952,40 @@ class IntakeTests(unittest.TestCase):
         self.add("extra.bin", "changed")
         self.assertEqual(self.run_cli(*opts, "--cursor", cursor, exit_code=8)["code"], "cursor_mismatch")
 
+    def test_triage_keeps_pins_issues_and_followable_actions_across_pages(self):
+        path = self.add("--small ledger.csv", LEDGER)
+        self.add("credit.tsv", BANK)
+        for i in range(11):
+            self.add(f"note{i}.txt", f"unknown evidence {i}")
+        full = self.run_cli("--cash-account=1000")
+        page = self.run_cli("--triage", "--cash-account=1000")
+        self.assertEqual(page["event"], "forensic_triage")
+        for key in ("scope", "read_argv", "manifest_sha256", "units_sha256", "counts", "reconciliation"):
+            self.assertEqual(page[key], full[key], key)
+        self.assertLess(len(json.dumps(page)), len(json.dumps(full)))
+        self.assertNotIn("rehearsal", page)
+        self.assertEqual(page["files"][1]["tables"][0]["issue_sample"], ["unknown_direction"])
+        self.assertEqual(page["files"][2]["file_issues"], {"unreadable_table": 1})
+        base = page["read_argv"]
+        for action in ("accounts", "issues", "reconcile"):
+            expanded = base + page["selector_argv"][action]
+            self.assertEqual(expanded, full[action + "_argv"])
+            self.assertEqual(self.follow_intake(expanded)["manifest_sha256"], full["manifest_sha256"])
+        item = page["files"][0]
+        chosen = self.follow_intake(base + item["selector_argv"]["file"])
+        self.assertEqual(chosen["files"][0]["sha256"], item["sha256"])
+        self.assertEqual(chosen["files"][0]["group_argv"], full["files"][0]["group_argv"])
+        last = self.follow_intake(page["next_argv"])
+        self.assertEqual(last["event"], "forensic_triage")
+        self.assertIsNone(last["next_cursor"])
+        self.assertEqual(len({f["path"] for f in page["files"] + last["files"]}), 13)
+        for crossed in (base + ["--cursor", page["next_cursor"]], full["next_argv"] + ["--triage"]):
+            self.assertEqual(self.follow_intake(crossed, 8)["code"], "cursor_mismatch")
+        self.run_cli("--triage", "--file=" + path.name, exit_code=2)
+        self.run_cli("--triage", "--issues=all", exit_code=2)
+        path.write_text(LEDGER.replace("19.46", "19.47"))
+        self.assertEqual(self.follow_intake(page["next_argv"], 8)["code"], "manifest_mismatch")
+
     def test_inventory_pages_complete_entries_without_a_book(self):
         path = self.add("--small ledger.csv", HEADER + "".join(
             LEDGER[len(HEADER):].replace("J1", f"J{i}").replace("19.46", f"{i}.46") for i in range(1, 10)))
@@ -1460,13 +1495,16 @@ class IntakeTests(unittest.TestCase):
         scan = self.follow_intake(cold["read_argv"] + declarations)
         self.assertEqual(scan["counts"]["issues"], {"unknown_direction": 2})
         self.assertEqual(scan["counts"]["match_candidates"], 0)
+        compact = self.follow_intake(scan["read_argv"] + ["--triage"])
         reviewed = []
-        for item in scan["files"]:
+        for item, short in zip(scan["files"], compact["files"], strict=True):
             if item["path"] == "ledger.csv":
                 continue
             self.assertNotIn("bank_layout", item)
             table, = item["tables"]
             check = table["direction_check"]
+            self.assertEqual(short["tables"][0]["direction_check"], check)
+            self.assertEqual(short["tables"][0]["columns_template"], table["columns_template"])
             self.assertEqual(check["transitions"], 2)
             self.assertEqual((check["order"], check["previous_row"], check["row"],
                               check["amount_minor"], check["balance_change_minor"]),

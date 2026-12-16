@@ -2950,12 +2950,18 @@ for one action.
 
 ```bash
 python3 -B scripts/forensic_intake.py "$SOURCES" --json
+python3 -B scripts/forensic_intake.py "$SOURCES" --triage --cash-account="$ACCOUNT"
 python3 -B scripts/forensic_intake.py "$SOURCES" --account="$ACCOUNT"
 python3 -B scripts/forensic_intake.py "$SOURCES" --invoices unresolved
 python3 -B scripts/forensic_intake.py "$SOURCES" --invoice="$INVOICE_NUMBER"
 python3 -B scripts/forensic_intake.py "$SOURCES" --expect-manifest "$MANIFEST" --expect-units "$UNITS_SHA256" --entry="$ENTRY_ID"
 fa --book "$BOOK" --token "$TOKEN" explain balance "$ACCOUNT" --period "$PERIOD" --summary --json
 ```
+
+For a compact first pass use `--triage`. Append one array from `selector_argv`
+to `read_argv` for a focused read, or use `files[].selector_argv.file` to
+expand one source and its actions. Follow `next_argv` for more files.
+Issue counts cover all files. Each table shows at most three sample codes.
 
 For unfamiliar headers, follow the file selector and inspect `columns`,
 `unmapped` and the issues. Copy the table's `columns_template`, fill in

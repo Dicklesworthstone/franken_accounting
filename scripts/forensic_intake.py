@@ -5,6 +5,8 @@ entry selector_argv to read_argv without a shell. This keeps the original
 options, --expect-manifest and --expect-units. Use --entry ID for one cited
 transaction or --file PATH for one complete source. Follow next_argv for
 more inventory pages. --detail returns all interpreted rows and CSV mappings.
+Use --triage for a compact first pass. Append one selector_argv action
+to read_argv to expand a source, review issues or inspect movements.
 Use --accounts or --account CODE for exact source movements. Append a cell's
 selector_argv to read_argv for the contributing legs, then a leg's selector_argv
 to read_argv for the full entry and any proposed matches.
@@ -2389,9 +2391,44 @@ def pdf_text_page(result, directory, path, query, page, expected_text, cursor):
                 next_argv=[*base, *selection, "--cursor", marker] if marker else None)
 
 
-def inventory_page(result, directory, cursor):
+def triage_page(result):
+    """Project the same reviewed population. Share the pinned command prefix once."""
+    actions = {"triage": ["--triage"]}
+    for key in ("issues", "accounts", "invoices", "reconcile"):
+        if argv := result.get(key + "_argv"):
+            actions[key] = argv[len(result["read_argv"]):]
+    page = {k: result[k] for k in ("v", "scope", "counts", "counts_scope", "manifest_sha256", "units_sha256",
+                                   "offset", "next_cursor", "next_argv", "read_argv", "reconciliation",
+                                   "invoice_review") if k in result}
+    page.update(event="forensic_triage", files=[], selector_argv=actions,
+                next="Append one selector_argv array to read_argv. Use files[].selector_argv.file for full "
+                     "source actions. Follow next_argv until next_cursor is null. Confirm templates before use.")
+    for item in result["files"]:
+        brief = {k: item[k] for k in ("path", "kind", "sha256", "selector_argv")}
+        if item["issues"]:
+            brief["file_issues"] = dict(Counter(i["code"] for i in item["issues"]))
+        if "preview_format" in item:
+            brief["preview"] = "bank_layout" if "bank_layout" in item else "bank_preview"
+        brief["tables"] = []
+        for table in item["tables"]:
+            summary = {k: table[k] for k in ("name", "worksheet", "role", "row_count", "entry_count",
+                                              "sample_entry_ids", "columns_template", "monthly_template",
+                                              "direction_check", "ledger_profile") if k in table}
+            for key in ("import_candidate", "draft_candidate", "movement_candidate"):
+                if table.get(key):
+                    summary[key] = True
+            if table["issues"]:
+                summary["issue_sample"] = [i["code"] for i in table["issues"]]
+                summary["issues_total"] = table.get("issues_total", len(table["issues"]))
+            brief["tables"].append(summary)
+        page["files"].append(brief)
+    return page
+
+
+def inventory_page(result, directory, cursor, *, triage=False):
     """Bound the file list, always report global counts, detect drift between reads."""
-    bounds = page_bounds(result, cursor, "fa:inventory-page:v1", len(result["files"]))
+    domain = "fa:triage-page:v1" if triage else "fa:inventory-page:v1"
+    bounds = page_bounds(result, cursor, domain, len(result["files"]))
     if bounds is None:
         return cursor_mismatch()
     start, end, marker = bounds
@@ -2404,6 +2441,8 @@ def inventory_page(result, directory, cursor):
         source_selectors(result, directory, item)
     if marker:
         result["next_argv"] = [*result["read_argv"], "--cursor", marker]
+        if triage:
+            result["next_argv"].append("--triage")
     if "reconciliation" in result:
         view = "unresolved" if result["reconciliation"]["unresolved"] else "all"
         result["reconcile_argv"] = [*result["read_argv"], "--reconcile", view]
@@ -2412,6 +2451,8 @@ def inventory_page(result, directory, cursor):
         result["invoices_argv"] = [*result["read_argv"], "--invoices", view]
     if result["counts"]["issues"]:
         result["issues_argv"] = [*result["read_argv"], "--issues=all"]
+    if triage:
+        return triage_page(result)
     if result["counts"]["import_candidates"]:
         # The agent provides book authority and retained OIDs independently.
         # No draft, approval or native executable is inferred from the source.
@@ -2534,6 +2575,7 @@ def main(argv=None):
     mode.add_argument("--file", help="expand a relative files[].path with cross-file issues and proposals")
     mode.add_argument("--cursor", help="resume pages of 12 sources, issues, invoices, movements or legs via next_argv")
     pages = parser.add_mutually_exclusive_group()
+    pages.add_argument("--triage", action="store_true", help="compact source decisions and pinned drill-down selectors")
     pages.add_argument("--reconcile", choices=("unresolved", "all"),
                        help="page both sides of --cash-account, with citations and per-unit differences")
     pages.add_argument("--cash-group", help="inspect all tied bank lines and ledger legs via group_selector_argv")
@@ -2572,6 +2614,9 @@ def main(argv=None):
         reference = args.pop("invoice")
         billing = invoices is not None or invoice_group is not None or reference is not None
         issues = args.pop("issues")
+        triage = args.pop("triage")
+        if triage and (target is not None or entry is not None or args["detail"] or args["group"] is not None):
+            raise Usage("competing source views", "Use --triage with scan options, then follow one selector.")
         migration = args.pop("import_fields")
         if migration is not None:
             if (not migration or not expected or not args["expect_units"] or entry is not None or target is not None
@@ -2655,7 +2700,7 @@ def main(argv=None):
             result["read_argv"] = read_argv(result, args["directory"])
             source_selectors(result, args["directory"], result["files"][0])
         elif not args["detail"]:
-            result = inventory_page(result, args["directory"], cursor)
+            result = inventory_page(result, args["directory"], cursor, triage=triage)
     except OSError:
         result = dict(v=1, event="error", exit=2, code="unreadable_input",
                       message="unable to read the inventory or unit registry",
