@@ -732,7 +732,7 @@ fn check_investigator(
     }
     if !obs
         .access_trail_principals
-        .contains(&(exp.expected_investigator.clone(), "fa document hold".into()))
+        .contains(&(exp.expected_investigator.clone(), "document hold".into()))
     {
         return Err(format!(
             "missing durable investigator AccessEvent for `{}`",
