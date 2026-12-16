@@ -98,7 +98,7 @@ HOST_TRIPLE="$(printf '%s\n' "$RUSTC_VV" | awk '/^host:/ {print $2}')"
 TARGET_TRIPLE="${FA_VERIFY_TARGET:-$HOST_TRIPLE}"
 BUILDER_ID="${FA_BUILDER_ID:-$(hostname -f 2>/dev/null || hostname 2>/dev/null || printf 'unknown-host')}"
 SOURCE_COMMIT="$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || printf 'unknown')"
-SOURCE_TREE="$(git -C "$ROOT" rev-parse HEAD^{tree} 2>/dev/null || printf 'unknown')"
+SOURCE_TREE="$(git -C "$ROOT" rev-parse 'HEAD^{tree}' 2>/dev/null || printf 'unknown')"
 PKG_VERSION="$(python3 -B - "$MANIFEST" <<'PY'
 import pathlib, sys, tomllib
 doc = tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
