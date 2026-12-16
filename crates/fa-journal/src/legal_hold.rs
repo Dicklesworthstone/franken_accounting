@@ -66,6 +66,15 @@ use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{book_root, edge_id, prop, scalar_bytes};
 use crate::sweep::decode_entry;
 
+pub mod party_scope;
+pub use party_scope::{
+    ClosurePath, ClosureStep, HoldCoverage, MAX_PARTY_HOLD_CODE_BYTES,
+    MAX_PARTY_HOLD_PURPOSE_BYTES, PARTY_CLOSURE_DIGEST_DOMAIN, PARTY_HOLD_RULE_NAME,
+    PARTY_HOLD_RULE_VERSION, PARTY_SCOPE, PartyBankLineCitation, PartyClosure, PartyHoldScope,
+    PartyHoldSpec, PartyHoldSummary, party_hold_cell_vid, resolve_party_closure_at,
+    resolve_party_selector,
+};
+
 /// Domain of a hold's `scope_digest`.
 pub const SCOPE_DOMAIN: &[u8] = b"fa:legal-hold-scope:v1";
 /// `HoldEvent.kind` of a placement (plan Appendix A: `Place | Release`).
@@ -104,10 +113,15 @@ pub enum Scope {
     /// A book-scope Place: every entry, document and party recorded at or
     /// before this sequence (`>= 1`).
     Book(CommitSeq),
+    /// A party-scoped Place (`3u8 || PartyHoldScope`): binds one Party, its
+    /// deterministic closure, coverage mode (`Snapshot` | `Continuing`),
+    /// authorized purpose, and source coordinate (bead fa-newk).
+    Party(PartyHoldScope),
 }
 
 impl Scope {
-    /// `0u8 ‖ list(u128 subject)`, `1u8 ‖ u128 hold` or `2u8 ‖ u64 through`.
+    /// `0u8 ‖ list(u128 subject)`, `1u8 ‖ u128 hold`, `2u8 ‖ u64 through`, or
+    /// `3u8 ‖ PartyHoldScope`.
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, KernelError> {
         let mut w = Writer::new();
         match self {
@@ -122,13 +136,16 @@ impl Scope {
             Self::Book(through) => {
                 w.u8(BOOK_THROUGH).u64(through.0);
             }
+            Self::Party(party) => {
+                party.encode_into(&mut w);
+            }
         }
         w.finish().map_err(|e| KernelError::Model(e.into()))
     }
 
     /// Decode a scope; refuses an unknown kind, an empty or unsorted
     /// subject list, one past `max_legal_hold_subjects`, a book scope
-    /// through sequence 0, and trailing bytes.
+    /// through sequence 0, an invalid party scope, and trailing bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut r = Reader::new(bytes);
         let scope = match r.u8("legal_hold.kind")? {
@@ -149,6 +166,7 @@ impl Scope {
                 0 => return Err(r.invalid("legal_hold.through")),
                 through => Self::Book(CommitSeq(through)),
             },
+            PARTY_SCOPE => Self::Party(PartyHoldScope::decode_from(&mut r)?),
             t => return Err(r.bad_tag("legal_hold.kind", t)),
         };
         r.finish()?;
@@ -162,7 +180,7 @@ impl Scope {
 
     fn kind(&self) -> u8 {
         match self {
-            Self::Place(_) | Self::Book(_) => PLACE,
+            Self::Place(_) | Self::Book(_) | Self::Party(_) => PLACE,
             Self::Release(_) => RELEASE,
         }
     }
@@ -241,6 +259,9 @@ pub enum HoldReach {
     /// As `Through` at the head when the hold is placed (after authority is
     /// admitted): the same request again is the recorded hold.
     ThroughHead,
+    /// A party-scoped hold resolved deterministically from cited evidence and
+    /// transaction relationships under `party-evidence-closure:v1` (bead fa-newk).
+    Party(PartyHoldSpec),
 }
 
 /// Place a legal hold.
@@ -265,11 +286,18 @@ pub struct LegalHoldRequest {
 pub struct LegalHoldPlaced {
     /// The Place entry: the hold's identity.
     pub hold: VId,
-    /// Its subjects, ascending (empty for a book-scope hold).
+    /// Its subjects, ascending (empty for a book-scope hold, or for a party
+    /// hold placed by a preserve-only capability without `read` disclosure).
     pub subjects: Vec<VId>,
     /// A book-scope hold's sequence: it pins everything recorded at or
     /// before it.
     pub through: Option<CommitSeq>,
+    /// Non-disclosing party-scope metadata when placed via `HoldReach::Party`.
+    pub party: Option<PartyHoldSummary>,
+    /// Whether the caller's authority permitted disclosing the resolved
+    /// subject closure in this response (always true for explicit `--subject`
+    /// and book holds; requires `read` for party holds).
+    pub disclosed: bool,
     pub recorded_at: CommitSeq,
     /// The same placement was already recorded; nothing was written.
     pub already_recorded: bool,
@@ -280,10 +308,13 @@ pub struct LegalHoldPlaced {
 pub struct LegalHold {
     pub hold: VId,
     pub authority: Oid,
-    /// The named subjects, ascending (empty for a book-scope hold).
+    /// The named or initially resolved subjects, ascending (empty for a
+    /// book-scope hold).
     pub subjects: Vec<VId>,
     /// A book-scope hold's sequence.
     pub through: Option<CommitSeq>,
+    /// Full party-hold scope metadata when placed via `HoldReach::Party`.
+    pub party: Option<PartyHoldScope>,
     pub issued_by: VId,
     pub placed_at: CommitSeq,
     /// The release entry and the sequence that recorded it.
@@ -445,7 +476,7 @@ pub(crate) fn is_hold_control(entry: &Entry, vid: VId) -> bool {
         return false;
     }
     match scope {
-        Scope::Place(_) | Scope::Book(_) => {
+        Scope::Place(_) | Scope::Book(_) | Scope::Party(_) => {
             entry.approvals.is_empty()
                 && vid
                     == entry_vid(
@@ -468,9 +499,13 @@ fn placed_of<V: asupersync::fs::Vfs + Clone>(
         return Ok(None);
     }
     let entry = crate::entry_storage::decode_at(db, row, at)?;
-    let (subjects, through, authority) = match hold_event(&entry)? {
-        Some((Scope::Place(subjects), authority)) => (subjects, None, authority),
-        Some((Scope::Book(through), authority)) => (Vec::new(), Some(through), authority),
+    let (subjects, through, party, authority) = match hold_event(&entry)? {
+        Some((Scope::Place(subjects), authority)) => (subjects, None, None, authority),
+        Some((Scope::Book(through), authority)) => (Vec::new(), Some(through), None, authority),
+        Some((Scope::Party(party_scope), authority)) => {
+            let subjects = party_scope.subjects.clone();
+            (subjects, None, Some(party_scope), authority)
+        }
         _ => return Ok(None),
     };
     Ok(Some(LegalHold {
@@ -478,6 +513,7 @@ fn placed_of<V: asupersync::fs::Vfs + Clone>(
         authority,
         subjects,
         through,
+        party,
         issued_by: entry.proposal.principal_ref,
         placed_at: row.created_at,
         released: None,
@@ -503,46 +539,115 @@ pub fn read_legal_hold<V: asupersync::fs::Vfs + Clone>(
     Ok(Some(placed))
 }
 
-/// The holds active on `subject`, ascending (empty when none ever was):
-/// those that name it and the book-scope holds that cover it (it is an
-/// entry, document or party recorded at or before their sequence).
+/// The holds active on `subject` at `HEAD`, ascending (empty when none ever
+/// was): those that name it, the book-scope holds that cover it, and the
+/// active `Continuing` party holds whose deterministic closure at `HEAD`
+/// includes it.
 pub fn active_legal_holds<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: Id128,
     subject: VId,
 ) -> Result<Vec<VId>, KernelError> {
-    let mut holds = match db.vertex(legal_hold_cell_vid(book, subject))? {
+    let head = db.frontier()?;
+    active_legal_holds_at(db, book, subject, head)
+}
+
+/// The holds active on `subject` as known at `at`, ascending.
+pub fn active_legal_holds_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: Id128,
+    subject: VId,
+    at: CommitSeq,
+) -> Result<Vec<VId>, KernelError> {
+    let mut holds = match db.vertex_at(legal_hold_cell_vid(book, subject), at)? {
         Some(row) => holds_of(&row)?,
         None => Vec::new(),
     };
-    holds.extend(book_holds_covering(db, book, subject)?);
+    holds.extend(book_holds_covering_at(db, book, subject, at)?);
+    holds.extend(continuing_party_holds_covering_at(db, book, subject, at)?);
     holds.sort_by_key(|h| h.0);
     holds.dedup();
     Ok(holds)
 }
 
-/// The active book-scope holds whose sequence `subject` was recorded at or
-/// before; none when `subject` is not an entry, document or party.
-fn book_holds_covering<V: asupersync::fs::Vfs + Clone>(
+/// Active `Continuing` party-scoped holds whose deterministic closure at `at`
+/// includes `subject` (covering later arrivals recorded through `at`).
+fn continuing_party_holds_covering_at<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: Id128,
     subject: VId,
+    known_at: CommitSeq,
 ) -> Result<Vec<VId>, KernelError> {
-    let Some(cell) = db.vertex(book_hold_cell_vid(book))? else {
+    let Some(cell) = db.vertex_at(party_hold_cell_vid(book), known_at)? else {
         return Ok(Vec::new());
     };
     let active = holds_of(&cell)?;
     if active.is_empty() {
         return Ok(Vec::new());
     }
-    let Some(row) = db.vertex(subject)? else {
+    let Some(row) = db.vertex_at(subject, known_at)? else {
         return Ok(Vec::new());
     };
     if !holdable(&row) {
         return Ok(Vec::new());
     }
     let mut covering = Vec::new();
-    let known_at = db.frontier()?;
+    for hold in active {
+        let party = match db
+            .vertex_at(hold, known_at)?
+            .as_ref()
+            .map(|row| placed_of(db, row, known_at))
+            .transpose()?
+        {
+            Some(Some(LegalHold {
+                party: Some(party), ..
+            })) if party.coverage == HoldCoverage::Continuing => party,
+            _ => {
+                return Err(KernelError::Corrupt(format!(
+                    "the party hold cell names {:032x}, which is not a continuing party-scope placement",
+                    hold.0
+                )));
+            }
+        };
+        match resolve_party_closure_at(db, book, party.party_vid, &party.party_code, known_at)? {
+            Ok(closure) => {
+                if closure.subjects.binary_search(&subject).is_ok() {
+                    covering.push(hold);
+                }
+            }
+            Err(_) => {
+                // Fail-closed: if a continuing hold's closure exceeds the
+                // subject limit, never allow destructive operations to bypass it.
+                covering.push(hold);
+            }
+        }
+    }
+    Ok(covering)
+}
+
+/// The active book-scope holds whose sequence `subject` was recorded at or
+/// before, as known at `known_at`; none when `subject` is not an entry,
+/// document or party.
+fn book_holds_covering_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: Id128,
+    subject: VId,
+    known_at: CommitSeq,
+) -> Result<Vec<VId>, KernelError> {
+    let Some(cell) = db.vertex_at(book_hold_cell_vid(book), known_at)? else {
+        return Ok(Vec::new());
+    };
+    let active = holds_of(&cell)?;
+    if active.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(row) = db.vertex_at(subject, known_at)? else {
+        return Ok(Vec::new());
+    };
+    if !holdable(&row) {
+        return Ok(Vec::new());
+    }
+    let mut covering = Vec::new();
     for hold in active {
         let through = match db
             .vertex_at(hold, known_at)?
@@ -696,6 +801,7 @@ fn placed_or_conflict<V: asupersync::fs::Vfs + Clone>(
     row: &VertexRow,
     proposal: &EntryPayload,
     digest: &[u8; 32],
+    can_disclose: bool,
 ) -> Outcome<LegalHoldPlaced> {
     let conflict = || {
         Refusal::new(
@@ -748,6 +854,8 @@ fn placed_or_conflict<V: asupersync::fs::Vfs + Clone>(
             hold: row.vid,
             subjects,
             through: None,
+            party: None,
+            disclosed: true,
             recorded_at: row.created_at,
             already_recorded: true,
         })),
@@ -755,6 +863,21 @@ fn placed_or_conflict<V: asupersync::fs::Vfs + Clone>(
             hold: row.vid,
             subjects: Vec::new(),
             through: Some(through),
+            party: None,
+            disclosed: true,
+            recorded_at: row.created_at,
+            already_recorded: true,
+        })),
+        (true, Some((Scope::Party(party), _))) => Ok(Ok(LegalHoldPlaced {
+            hold: row.vid,
+            subjects: if can_disclose {
+                party.subjects.clone()
+            } else {
+                Vec::new()
+            },
+            through: None,
+            party: Some(PartyHoldSummary::from(&party)),
+            disclosed: can_disclose,
             recorded_at: row.created_at,
             already_recorded: true,
         })),
@@ -764,12 +887,10 @@ fn placed_or_conflict<V: asupersync::fs::Vfs + Clone>(
 
 /// Place a legal hold (plan §8.5): refused before any read on structure or
 /// authority (the `legal-hold-place` row's preparer op, a current
-/// capability that is the principal's own). Then, in one transaction: the
-/// capability not revoked; the hold's identity (the same hold again is its
-/// recorded outcome); the SoD rule over the witnessed policy epoch; the
-/// authority document held, verified and its custody complete; each subject
-/// an entry, document or party the book holds; each subject's cell moved by
-/// compare-and-set to include the hold, a `HOLDS` edge to it, and the Place.
+/// capability that is the principal's own). For party-scoped holds, whole-book
+/// reach is also verified before any lookup so under-scoped actors never learn
+/// party existence, closure size, or hidden IDs; disclosure of the resolved
+/// subject list separately requires `read` authority.
 pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
     ctx: &PurposeContexts,
@@ -778,8 +899,14 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
     req: LegalHoldRequest,
 ) -> Outcome<LegalHoldPlaced> {
     // Structure before authority, and authority before any read: a subject
-    // list's shape and a book scope's sequence are judged without the book.
-    let named = match &req.reach {
+    // list's shape, a book scope's sequence, and a party spec are judged
+    // without touching the book.
+    enum PreparedReach {
+        Fixed(Scope),
+        ThroughHead,
+        Party(PartyHoldSpec),
+    }
+    let prepared = match &req.reach {
         HoldReach::Subjects(named) => {
             let mut subjects = named.clone();
             if subjects.is_empty() || subjects.len() > MAX_LEGAL_HOLD_SUBJECTS {
@@ -798,7 +925,7 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
                     "remove the repeated subject",
                 )));
             }
-            Some(Scope::Place(subjects))
+            PreparedReach::Fixed(Scope::Place(subjects))
         }
         HoldReach::Through(CommitSeq(0)) => {
             return Ok(Err(structure(
@@ -806,12 +933,30 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
                 "hold through HEAD or a recorded sequence: fa document hold place --authority <oid> --through HEAD",
             )));
         }
-        HoldReach::Through(through) => Some(Scope::Book(*through)),
-        HoldReach::ThroughHead => None,
+        HoldReach::Through(through) => PreparedReach::Fixed(Scope::Book(*through)),
+        HoldReach::ThroughHead => PreparedReach::ThroughHead,
+        HoldReach::Party(spec) => {
+            if let Err(r) = party_scope::validate_party_spec(spec) {
+                return Ok(Err(r));
+            }
+            PreparedReach::Party(spec.clone())
+        }
     };
     if let Err(r) = admit(db, book, capability, req.principal, "Place")? {
         return Ok(Err(r));
     }
+    // Party-scoped hold resolution observes the book's transaction and evidence
+    // graph to compute the full preservation closure: require safe whole-book
+    // reach BEFORE any storage observation so narrowed capabilities never learn
+    // existence, size, or partial membership (Doctrine 8, fa-newk).
+    let is_party_reach = matches!(prepared, PreparedReach::Party(_));
+    if is_party_reach
+        && let Err(denial) = fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None)
+    {
+        return Ok(Err(refusal(&denial)));
+    }
+    let can_disclose = !is_party_reach
+        || fa_policy::admit_read(capability, req.principal, book.book_id).is_ok();
     let hold = entry_vid(
         book.book_id,
         &req.principal.0.to_le_bytes(),
@@ -838,11 +983,11 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(r));
     }
     let existing = txn.vertex(db, hold)?;
-    let scope = match named {
-        Some(scope) => scope,
+    let scope = match prepared {
+        PreparedReach::Fixed(scope) => scope,
         // The head when the hold was first placed: the same request again is
         // the recorded hold, however far the head has moved since.
-        None => match existing
+        PreparedReach::ThroughHead => match existing
             .as_ref()
             .map(|row| placed_of(db, row, row.created_at))
             .transpose()?
@@ -854,6 +999,71 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
             }) => Scope::Book(through),
             _ => Scope::Book(txn.basis()),
         },
+        PreparedReach::Party(spec) => {
+            let head = txn.basis();
+            let source_known_at = match spec.source_known_at {
+                Some(seq) => seq,
+                None => match existing
+                    .as_ref()
+                    .map(|row| placed_of(db, row, row.created_at))
+                    .transpose()?
+                    .flatten()
+                {
+                    Some(LegalHold {
+                        party: Some(prev), ..
+                    }) => prev.source_known_at,
+                    _ => head,
+                },
+            };
+            if source_known_at > head {
+                txn.abort();
+                return Ok(Err(Refusal::new(
+                    code::LEGAL_HOLD_SUBJECT,
+                    exit::REFUSAL,
+                    format!(
+                        "sequence {} is not recorded in this book; its head is {}",
+                        source_known_at.0, head.0
+                    ),
+                    "plan §8.5 (a party hold resolves at a recorded coordinate in this book)",
+                    format!(
+                        "resolve at HEAD or a sequence at or before {}",
+                        head.0
+                    ),
+                )));
+            }
+            let (party_vid, party_code) =
+                match resolve_party_selector(db, book, &spec.selector, source_known_at)? {
+                    Ok(found) => found,
+                    Err(r) => {
+                        txn.abort();
+                        return Ok(Err(r));
+                    }
+                };
+            let closure = match resolve_party_closure_at(
+                db,
+                book.book_id,
+                party_vid,
+                &party_code,
+                source_known_at,
+            )? {
+                Ok(c) => c,
+                Err(r) => {
+                    txn.abort();
+                    return Ok(Err(r));
+                }
+            };
+            Scope::Party(PartyHoldScope {
+                rule_version: PARTY_HOLD_RULE_VERSION,
+                party_vid,
+                party_code,
+                branch_id: spec.branch_id,
+                coverage: spec.coverage,
+                source_known_at,
+                purpose: spec.purpose.trim().to_string(),
+                closure_digest: closure.closure_digest,
+                subjects: closure.subjects,
+            })
+        }
     };
     if let Scope::Book(through) = &scope {
         let head = txn.basis();
@@ -894,7 +1104,7 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
     let digest = proposal.proposal_digest()?;
     if let Some(row) = existing {
         txn.abort();
-        return placed_or_conflict(db, book, &row, &proposal, &digest);
+        return placed_or_conflict(db, book, &row, &proposal, &digest, can_disclose);
     }
     if let Err(r) = crate::outcome::require_unused_legacy_key(
         &txn,
@@ -941,7 +1151,7 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
     // its HOLDS edge points at): a named subject's own cell, or the book's
     // cell with the edge to the book root.
     let mut targets = Vec::new();
-    let (subjects, through) = match &scope {
+    let (subjects, through, party_summary) = match &scope {
         Scope::Place(subjects) => {
             for subject in subjects {
                 let Some(row) = txn.vertex(db, *subject)? else {
@@ -957,11 +1167,36 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
                 }
                 targets.push((legal_hold_cell_vid(book.book_id, *subject), *subject));
             }
-            (subjects.clone(), None)
+            (subjects.clone(), None, None)
         }
         Scope::Book(through) => {
             targets.push((book_hold_cell_vid(book.book_id), book_root()));
-            (Vec::new(), Some(*through))
+            (Vec::new(), Some(*through), None)
+        }
+        Scope::Party(party) => {
+            for subject in &party.subjects {
+                let Some(row) = txn.vertex(db, *subject)? else {
+                    txn.abort();
+                    return Ok(Err(unholdable(*subject, "is not in this book")));
+                };
+                if !holdable(&row) {
+                    txn.abort();
+                    return Ok(Err(unholdable(
+                        *subject,
+                        "is not an entry, a document or a party",
+                    )));
+                }
+                targets.push((legal_hold_cell_vid(book.book_id, *subject), *subject));
+            }
+            if party.coverage == HoldCoverage::Continuing {
+                targets.push((party_hold_cell_vid(book.book_id), book_root()));
+            }
+            let disclosed_subjects = if can_disclose {
+                party.subjects.clone()
+            } else {
+                Vec::new()
+            };
+            (disclosed_subjects, None, Some(PartyHoldSummary::from(party)))
         }
         Scope::Release(_) => {
             txn.abort();
@@ -1032,6 +1267,8 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
             hold,
             subjects,
             through,
+            party: party_summary,
+            disclosed: can_disclose,
             recorded_at: seq,
             already_recorded: false,
         })),
@@ -1042,7 +1279,7 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
         Err(WriteTxnError::Write(
             fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
         )) => match db.vertex(hold)? {
-            Some(row) => placed_or_conflict(db, book, &row, &proposal, &digest),
+            Some(row) => placed_or_conflict(db, book, &row, &proposal, &digest, can_disclose),
             // A first hold on one of the subjects raced this one.
             None => {
                 if db
@@ -1216,15 +1453,28 @@ pub async fn release_legal_hold<V: asupersync::fs::Vfs + Clone>(
     batch.create_vertex(release, vec![label::ENTRY], entry_mirrors(&entry)?);
     crate::outcome::stage_hold_control(&mut batch, &entry, release)?;
     // The cells that list the hold: the book's for a book-scope hold, each
-    // named subject's otherwise.
-    let cells: Vec<VId> = match placed.through {
-        Some(_) => vec![book_hold_cell_vid(book.book_id)],
-        None => placed
+    // named subject's (plus the continuing party cell when continuing) otherwise.
+    let mut cells: Vec<VId> = match (&placed.through, &placed.party) {
+        (Some(_), _) => vec![book_hold_cell_vid(book.book_id)],
+        (None, Some(party)) => {
+            let mut list: Vec<VId> = party
+                .subjects
+                .iter()
+                .map(|s| legal_hold_cell_vid(book.book_id, *s))
+                .collect();
+            if party.coverage == HoldCoverage::Continuing {
+                list.push(party_hold_cell_vid(book.book_id));
+            }
+            list
+        }
+        (None, None) => placed
             .subjects
             .iter()
             .map(|s| legal_hold_cell_vid(book.book_id, *s))
             .collect(),
     };
+    cells.sort_by_key(|c| c.0);
+    cells.dedup();
     for cell in cells {
         let missing = || {
             KernelError::Corrupt(format!(

@@ -9,6 +9,9 @@
 #[path = "document/attachment_groups.rs"]
 mod attachment_groups;
 
+#[path = "document/party_hold.rs"]
+mod party_hold;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -1318,6 +1318,8 @@ fn claim_free_legacy_hold_controls_remain_original_retry_anchors_after_reopen() 
             hold,
             subjects,
             through,
+            party: None,
+            disclosed: true,
             recorded_at: h.db.frontier().unwrap(),
             already_recorded: true,
         };

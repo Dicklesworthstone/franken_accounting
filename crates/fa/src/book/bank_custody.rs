@@ -514,6 +514,21 @@ impl Book {
         ))
     }
 
+    /// Build the replayable investigator workpaper for a party-scoped legal
+    /// hold under whole-book read authority (checked before observation,
+    /// Doctrine 8; bead fa-newk).
+    pub fn party_hold_workpaper(
+        &self,
+        capability: &fa_policy::Capability,
+        spec: &crate::PartyHoldWorkpaperSpec,
+    ) -> Outcome<crate::PartyHoldWorkpaper> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.store, core => core.party_hold_workpaper(&scope.purposes, spec))
+    }
+
     /// Build the sealed `PolicyControl` proposal that activates `policy`
     /// without committing; two independent Human approvers bind its
     /// `proposal_digest()` before [`Book::activate_retention_policy`].

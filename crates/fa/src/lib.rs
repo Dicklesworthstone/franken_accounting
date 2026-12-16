@@ -112,6 +112,12 @@ mod rehearsal_status;
 pub mod report_artifact;
 pub mod roll_forward;
 pub mod rule;
+pub mod party_hold_workpaper;
+pub use party_hold_workpaper::{
+    MAX_INTERPRETATION_BYTES, ObservedAccessTrailEntry, ObservedHeldSubject,
+    PARTY_HOLD_WORKPAPER_DIGEST_DOMAIN, PartyHoldInterpretation, PartyHoldObservedFacts,
+    PartyHoldReachRule, PartyHoldWorkpaper, PartyHoldWorkpaperSpec,
+};
 pub mod scenario;
 pub mod scoped_activity;
 pub use scoped_activity::{

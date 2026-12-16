@@ -200,9 +200,12 @@ pub use issuance::{
     first_issued_to, issuances, issue_statements, list_issuances, plan_issuance,
 };
 pub use legal_hold::{
-    HoldReach, LegalHold, LegalHoldPlaced, LegalHoldReleased, LegalHoldRequest, Pinned,
-    ReleasePlan, active_legal_holds, place_legal_hold, plan_release, read_legal_hold,
-    release_legal_hold,
+    ClosurePath, ClosureStep, HoldCoverage, HoldReach, LegalHold, LegalHoldPlaced,
+    LegalHoldReleased, LegalHoldRequest, PARTY_HOLD_RULE_NAME, PARTY_HOLD_RULE_VERSION,
+    PartyBankLineCitation, PartyClosure, PartyHoldScope, PartyHoldSpec, PartyHoldSummary, Pinned,
+    ReleasePlan, active_legal_holds, active_legal_holds_at, party_hold_cell_vid, place_legal_hold,
+    plan_release, read_legal_hold, release_legal_hold, resolve_party_closure_at,
+    resolve_party_selector,
 };
 pub use limit::{
     BalanceLimit, Balanced, LimitCell, LimitScope, balancing_proposal, cell_account,

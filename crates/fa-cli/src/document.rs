@@ -1559,21 +1559,30 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let authority_text = args.require("--authority", "<authority_document_oid>")?;
             let authority = Oid(hex32(authority_text, "--authority")?);
             let subject_flags = args.flag_all("--subject");
-            let reach = match (subject_flags.is_empty(), hold_through(args)?) {
+            let reach = match (subject_flags.is_empty(), hold_through_or_party(args)?) {
                 (true, None) => {
                     return Err(usage(
-                        "`fa hold place` needs at least one --subject <vid|oid>, or --through HEAD|<seq> to hold everything the book recorded through a sequence",
-                        "fa hold place --subject <vid> --authority <document_oid> --book <dir> --json",
+                        "`fa hold place` needs --subject <vid|oid>, --through HEAD|<seq>, or --scope party:<code|vid> --purpose <text>",
+                        "fa hold place --scope party:P-412 --purpose \"SEC inquiry\" --authority <document_oid> --book <dir> --json",
                     ));
                 }
                 (false, Some(_)) => {
                     return Err(usage(
-                        "a hold names its subjects (--subject) or the recorded book through a sequence (--through), not both",
-                        "fa hold place --through HEAD --authority <document_oid> --book <dir> --json",
+                        "a hold names explicit subjects (--subject), the recorded book (--through / --scope book), or one party (--scope party:<code|vid>), not a combination",
+                        "fa hold place --scope party:P-412 --purpose \"SEC inquiry\" --authority <document_oid> --book <dir> --json",
                     ));
                 }
                 (true, Some(reach)) => reach,
                 (false, None) => {
+                    if args.flag("--coverage").is_some()
+                        || args.flag("--purpose").is_some()
+                        || args.flag("--as-known-at").is_some()
+                    {
+                        return Err(usage(
+                            "--coverage, --purpose and --as-known-at apply only to --scope party:<code|vid>",
+                            "fa hold place --scope party:P-412 --purpose \"SEC inquiry\" --coverage continuing --authority <document_oid> --book <dir> --json",
+                        ));
+                    }
                     let mut subjects = Vec::with_capacity(subject_flags.len());
                     for s_flag in subject_flags {
                         subjects.push(parse_subject_vid(s_flag, "--subject")?);
@@ -1581,7 +1590,7 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     fa_journal::HoldReach::Subjects(subjects)
                 }
             };
-            let book_scope = !matches!(reach, fa_journal::HoldReach::Subjects(_));
+            let is_party_reach = matches!(reach, fa_journal::HoldReach::Party(_));
             let date = match args.flag("--effective").or_else(|| args.flag("--date")) {
                 Some(d) => DateDay::parse(d).map_err(|e| {
                     usage(
@@ -1597,10 +1606,34 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .map(|k| k.as_bytes().to_vec())
                 .unwrap_or_else(|| {
                     let auth_hex = hex(&authority.0);
-                    let kind = if book_scope { "place-book" } else { "place" };
+                    let kind = match &reach {
+                        fa_journal::HoldReach::Subjects(_) => "place",
+                        fa_journal::HoldReach::Through(_) | fa_journal::HoldReach::ThroughHead => {
+                            "place-book"
+                        }
+                        fa_journal::HoldReach::Party(spec) => {
+                            return format!(
+                                "hold:place-party:{}:{}:{}",
+                                spec.selector.trim(),
+                                spec.coverage.name(),
+                                &auth_hex[..24]
+                            )
+                            .into_bytes();
+                        }
+                    };
                     format!("hold:{kind}:{}", &auth_hex[..32]).into_bytes()
                 });
-            let capability = ctx.capability(args, &["hold"])?;
+            // On the embedded-owner route (no bound token), a party hold
+            // defaults to hold+read unless the caller explicitly narrowed ops
+            // via --grant; on any bound/token/MCP session ctx.capability
+            // returns the bound capability verbatim so preserve-only tokens
+            // without `read` commit the hold without disclosing subject IDs.
+            let implied: &[&str] = if is_party_reach && args.flag_all("--grant").is_empty() {
+                &["hold", "read"]
+            } else {
+                &["hold"]
+            };
+            let capability = ctx.capability(args, implied)?;
             let mut book = ctx.books.open_admitted(args, |book| {
                 fa_policy::admit_class(
                     &capability,
@@ -1614,6 +1647,10 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     fa_model::EntryClass::HOLD_CONTROL,
                 )
                 .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                if is_party_reach {
+                    fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
+                        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+                }
                 book.admit_current(&capability)??;
                 Ok(())
             })?;
@@ -1626,9 +1663,29 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .iter()
                 .map(|v| s(format!("{:032x}", v.0)))
                 .collect();
-            let scope = match placed.through {
-                Some(through) => format!("everything recorded through sequence {}", through.0),
-                None => format!("{} subject(s)", placed.subjects.len()),
+            let party_json = placed
+                .party
+                .as_ref()
+                .map(party_hold_summary_json)
+                .unwrap_or(Json::Null);
+            let scope = match (&placed.through, &placed.party) {
+                (Some(through), _) => {
+                    format!("everything recorded through sequence {}", through.0)
+                }
+                (None, Some(p)) if placed.disclosed => format!(
+                    "party {} ({}, {} subject(s), closure {})",
+                    p.party_code,
+                    p.coverage.name(),
+                    placed.subjects.len(),
+                    hex(&p.closure_digest),
+                ),
+                (None, Some(p)) => format!(
+                    "party {} ({}, undisclosed preservation commitment {})",
+                    p.party_code,
+                    p.coverage.name(),
+                    hex(&p.closure_digest),
+                ),
+                (None, None) => format!("{} subject(s)", placed.subjects.len()),
             };
             ctx.out.event(
                 "legal_hold_placed",
@@ -1636,6 +1693,8 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     ("hold_vid", s(&hold_hex)),
                     ("subjects", Json::Arr(subj_json)),
                     ("through", seq_or_null(placed.through)),
+                    ("party", party_json),
+                    ("disclosed", Json::Bool(placed.disclosed)),
                     ("authority", s(hex(&authority.0))),
                     ("recorded_at", Json::Int(i128::from(placed.recorded_at.0))),
                     ("already_recorded", Json::Bool(placed.already_recorded)),
@@ -1818,6 +1877,11 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Some((vid, seq)) => (s(format!("{:032x}", vid.0)), Json::Int(i128::from(seq.0))),
                 None => (Json::Null, Json::Null),
             };
+            let party_json = hold
+                .party
+                .as_ref()
+                .map(party_hold_scope_json)
+                .unwrap_or(Json::Null);
             ctx.out.event(
                 "legal_hold",
                 vec![
@@ -1825,6 +1889,7 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     ("authority", s(hex(&hold.authority.0))),
                     ("subjects", Json::Arr(subj_json)),
                     ("through", seq_or_null(hold.through)),
+                    ("party", party_json),
                     ("issued_by", s(format!("{:032x}", hold.issued_by.0))),
                     ("placed_at", Json::Int(i128::from(hold.placed_at.0))),
                     ("active", Json::Bool(hold.released.is_none())),
@@ -1838,12 +1903,68 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     } else {
                         "released"
                     },
-                    match hold.through {
-                        Some(through) =>
-                            format!("everything recorded through sequence {}", through.0),
-                        None => format!("{} subject(s)", hold.subjects.len()),
+                    match (&hold.through, &hold.party) {
+                        (Some(through), _) => {
+                            format!("everything recorded through sequence {}", through.0)
+                        }
+                        (None, Some(p)) => format!(
+                            "party {} ({}, {} initial subject(s))",
+                            p.party_code,
+                            p.coverage.name(),
+                            hold.subjects.len()
+                        ),
+                        (None, None) => format!("{} subject(s)", hold.subjects.len()),
                     },
                     hold.placed_at.0
+                ),
+            );
+            Ok(())
+        }
+        Some("workpaper") => {
+            const FIX: &str = "fa document hold workpaper <hold_vid> [--as-known-at HEAD|<seq>] [--interpretation <text>] --book <dir> --json";
+            let hold_text = args
+                .positional
+                .get(3)
+                .map(String::as_str)
+                .or_else(|| args.flag("--hold"))
+                .ok_or_else(|| usage("`fa document hold workpaper` needs a hold vid", FIX))?;
+            let hold_vid = parse_vid_arg(hold_text, "hold vid")?;
+            let as_known_at = parse_hold_known_at(args, FIX)?;
+            let interpretation = args.flag("--interpretation").map(str::to_string);
+            let who = ctx.principal(args);
+            let cap = ctx.capability(args, &["read"])?;
+            let book = ctx
+                .books
+                .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
+            let workpaper = book.party_hold_workpaper(
+                &cap,
+                &fa::PartyHoldWorkpaperSpec {
+                    hold_vid,
+                    as_known_at,
+                    interpretation,
+                },
+            )??;
+            ctx.out.at_book(&book)?;
+            let hold_hex = format!("{:032x}", workpaper.reach_rule.hold_vid.0);
+            let digest_hex = hex(&workpaper.workpaper_digest);
+            let (reach_rule_json, observed_facts_json, interpretation_json) =
+                party_hold_workpaper_sections_json(&workpaper);
+            ctx.out.event(
+                "party_hold_workpaper",
+                vec![
+                    ("hold_vid", s(&hold_hex)),
+                    ("workpaper_digest", s(&digest_hex)),
+                    ("reach_rule", reach_rule_json),
+                    ("observed_facts", observed_facts_json),
+                    ("interpretation", interpretation_json),
+                ],
+                &format!(
+                    "party hold workpaper {hold_hex} (party {}, {}, {} subject(s), {} bank line(s), {} access event(s), digest {digest_hex})",
+                    workpaper.reach_rule.party_code,
+                    workpaper.reach_rule.coverage.name(),
+                    workpaper.observed_facts.subjects.len(),
+                    workpaper.observed_facts.bank_lines.len(),
+                    workpaper.observed_facts.access_trail.len(),
                 ),
             );
             Ok(())
@@ -1899,10 +2020,10 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         other => Err(usage(
             format!(
-                "`fa hold` needs `place`, `release`, `show` or `list`{}",
+                "`fa hold` needs `place`, `release`, `show`, `list` or `workpaper`{}",
                 other.map_or_else(String::new, |o| format!(" (got `{o}`)"))
             ),
-            "fa hold place|release|show|list ...",
+            "fa hold place|release|show|list|workpaper ...",
         )),
     }
 }
@@ -1911,22 +2032,117 @@ fn seq_or_null(seq: Option<CommitSeq>) -> Json {
     seq.map_or(Json::Null, |s| Json::Int(i128::from(s.0)))
 }
 
-/// `--through HEAD|<seq>` (or the plan's spelling `--scope book`, the head):
-/// a book-scope hold over everything recorded through that sequence.
-fn hold_through(args: &Args) -> Result<Option<fa_journal::HoldReach>, Fail> {
-    const FIX: &str =
+fn parse_hold_known_at(args: &Args, fix: &str) -> Result<Option<CommitSeq>, Fail> {
+    match args.flag_all("--as-known-at").as_slice() {
+        [] => Ok(None),
+        ["HEAD"] => Ok(None),
+        [raw] => match raw.parse::<u64>() {
+            Ok(0) => Err(usage(
+                "--as-known-at sequence must be at least 1",
+                fix,
+            )),
+            Ok(seq) => Ok(Some(CommitSeq(seq))),
+            Err(_) => Err(usage(
+                format!("--as-known-at `{raw}` must be HEAD or a positive commit sequence"),
+                fix,
+            )),
+        },
+        _ => Err(usage("--as-known-at is given at most once", fix)),
+    }
+}
+
+/// `--through HEAD|<seq>`, `--scope book`, or `--scope party:<code|vid>`.
+fn hold_through_or_party(args: &Args) -> Result<Option<fa_journal::HoldReach>, Fail> {
+    const BOOK_FIX: &str =
         "fa hold place --through HEAD|<seq> --authority <document_oid> --book <dir> --json";
+    const PARTY_FIX: &str = "fa hold place --scope party:<code|vid> --purpose \"<authorized purpose>\" [--coverage snapshot|continuing] --authority <document_oid> --book <dir> --json";
     match args.flag_all("--scope").as_slice() {
         [] => {}
         ["book"] if args.flag("--through").is_none() => {
+            if args.flag("--coverage").is_some()
+                || args.flag("--purpose").is_some()
+                || args.flag("--as-known-at").is_some()
+            {
+                return Err(usage(
+                    "--coverage, --purpose and --as-known-at apply only to --scope party:<code|vid>",
+                    PARTY_FIX,
+                ));
+            }
             return Ok(Some(fa_journal::HoldReach::ThroughHead));
         }
         ["book"] => {}
-        _ => {
+        [raw] if raw.starts_with("party:") => {
+            if !args.flag_all("--through").is_empty() {
+                return Err(usage(
+                    "cannot combine --scope party:<code|vid> with --through",
+                    PARTY_FIX,
+                ));
+            }
+            let selector = raw.trim_start_matches("party:").trim();
+            if selector.is_empty() {
+                return Err(usage(
+                    "--scope party:<code|vid> requires a non-empty Party code or 32-hex Party VId",
+                    PARTY_FIX,
+                ));
+            }
+            let coverage = match args.flag_all("--coverage").as_slice() {
+                [] => fa_journal::HoldCoverage::Snapshot,
+                [one] => fa_journal::HoldCoverage::parse(one).ok_or_else(|| {
+                    usage(
+                        format!(
+                            "unsupported --coverage `{one}`; expected `snapshot` or `continuing`"
+                        ),
+                        PARTY_FIX,
+                    )
+                })?,
+                _ => return Err(usage("--coverage is given at most once", PARTY_FIX)),
+            };
+            let purpose = args
+                .flag("--purpose")
+                .or_else(|| args.flag("--description").filter(|d| !d.trim().is_empty()))
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| {
+                    usage(
+                        "--scope party:<code|vid> requires an explicit authorized --purpose <text>",
+                        PARTY_FIX,
+                    )
+                })?
+                .to_string();
+            if let Some(branch) = args.flag("--branch")
+                && branch != "trunk"
+            {
+                return Err(Fail::Refusal(fa_journal::refusal::Refusal::new(
+                    fa_journal::refusal::code::LEGAL_HOLD_SUBJECT,
+                    fa_journal::refusal::exit::REFUSAL,
+                    format!(
+                        "party holds are supported only on trunk, not branch `{branch}`"
+                    ),
+                    "plan §8.5 (legal holds govern committed trunk records in one book and branch)",
+                    "omit --branch or pass --branch trunk when placing a legal hold",
+                )));
+            }
+            let source_known_at = parse_hold_known_at(args, PARTY_FIX)?;
+            return Ok(Some(fa_journal::HoldReach::Party(
+                fa_journal::PartyHoldSpec {
+                    selector: selector.to_string(),
+                    coverage,
+                    purpose,
+                    source_known_at,
+                    branch_id: fa_model::Id128::TRUNK,
+                },
+            )));
+        }
+        [other] => {
             return Err(usage(
-                "--scope takes `book` once: everything the book recorded through HEAD (or name the sequence with --through)",
-                FIX,
+                format!(
+                    "unsupported legal-hold --scope `{other}`; expected `book` or `party:<code|vid>` (never silently widened)"
+                ),
+                PARTY_FIX,
             ));
+        }
+        _ => {
+            return Err(usage("--scope is given at most once", PARTY_FIX));
         }
     }
     match args.flag_all("--through").as_slice() {
@@ -1938,11 +2154,197 @@ fn hold_through(args: &Args) -> Result<Option<fa_journal::HoldReach>, Fail> {
             .map_err(|_| {
                 usage(
                     format!("--through `{seq}` is neither HEAD nor a commit sequence"),
-                    FIX,
+                    BOOK_FIX,
                 )
             }),
-        _ => Err(usage("a hold takes one --through", FIX)),
+        _ => Err(usage("a hold takes one --through", BOOK_FIX)),
     }
+}
+
+fn party_hold_summary_json(p: &fa_journal::PartyHoldSummary) -> Json {
+    obj(vec![
+        ("rule_version", Json::Int(i128::from(p.rule_version))),
+        ("rule_name", s(fa_journal::PARTY_HOLD_RULE_NAME)),
+        ("party_vid", s(format!("{:032x}", p.party_vid.0))),
+        ("party_code", s(&p.party_code)),
+        (
+            "branch",
+            if p.branch_id == fa_model::Id128::TRUNK {
+                s("trunk")
+            } else {
+                s(hex(&p.branch_id.0))
+            },
+        ),
+        ("coverage", s(p.coverage.name())),
+        ("source_known_at", Json::Int(i128::from(p.source_known_at.0))),
+        ("purpose", s(&p.purpose)),
+        ("closure_digest", s(hex(&p.closure_digest))),
+    ])
+}
+
+fn party_hold_scope_json(p: &fa_journal::PartyHoldScope) -> Json {
+    party_hold_summary_json(&fa_journal::PartyHoldSummary::from(p))
+}
+
+fn party_hold_workpaper_sections_json(wp: &fa::PartyHoldWorkpaper) -> (Json, Json, Json) {
+    let rr = &wp.reach_rule;
+    let paths_json = Json::Arr(
+        rr.paths
+            .iter()
+            .map(|p| {
+                obj(vec![
+                    ("subject_vid", s(format!("{:032x}", p.subject_vid.0))),
+                    ("subject_kind", s(&p.subject_kind)),
+                    (
+                        "steps",
+                        Json::Arr(
+                            p.steps
+                                .iter()
+                                .map(|st| {
+                                    obj(vec![
+                                        ("relation", s(&st.relation)),
+                                        ("from_vid", s(format!("{:032x}", st.from_vid.0))),
+                                        ("to_vid", s(format!("{:032x}", st.to_vid.0))),
+                                        ("detail", s(&st.detail)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ])
+            })
+            .collect(),
+    );
+    let reach_rule = obj(vec![
+        ("hold_vid", s(format!("{:032x}", rr.hold_vid.0))),
+        ("rule_version", Json::Int(i128::from(rr.rule_version))),
+        ("rule_name", s(&rr.rule_name)),
+        ("authority", s(hex(&rr.authority_oid.0))),
+        ("authorized_purpose", s(&rr.authorized_purpose)),
+        ("party_vid", s(format!("{:032x}", rr.party_vid.0))),
+        ("party_code", s(&rr.party_code)),
+        (
+            "branch",
+            if rr.branch_id == fa_model::Id128::TRUNK {
+                s("trunk")
+            } else {
+                s(hex(&rr.branch_id.0))
+            },
+        ),
+        ("coverage", s(rr.coverage.name())),
+        ("placed_at", Json::Int(i128::from(rr.placed_at.0))),
+        ("source_known_at", Json::Int(i128::from(rr.source_known_at.0))),
+        (
+            "closure_evaluated_at",
+            Json::Int(i128::from(rr.closure_evaluated_at.0)),
+        ),
+        ("evaluated_at", Json::Int(i128::from(rr.evaluated_at.0))),
+        ("active", Json::Bool(rr.active)),
+        (
+            "release_vid",
+            rr.release_vid
+                .map_or(Json::Null, |v| s(format!("{:032x}", v.0))),
+        ),
+        ("released_at", seq_or_null(rr.released_at)),
+        ("closure_digest", s(hex(&rr.closure_digest))),
+        ("paths", paths_json),
+    ]);
+
+    let of = &wp.observed_facts;
+    let subjects_json = Json::Arr(
+        of.subjects
+            .iter()
+            .map(|sub| {
+                obj(vec![
+                    ("vid", s(format!("{:032x}", sub.vid.0))),
+                    ("kind", s(&sub.kind)),
+                    ("recorded_at", Json::Int(i128::from(sub.recorded_at.0))),
+                    ("digest", s(hex(&sub.digest))),
+                    (
+                        "document_oid",
+                        sub.document_oid.map_or(Json::Null, |o| s(hex(&o.0))),
+                    ),
+                    (
+                        "document_kind",
+                        sub.document_kind.as_deref().map_or(Json::Null, s),
+                    ),
+                    ("governed_redaction", Json::Bool(sub.governed_redaction)),
+                    (
+                        "active_holds",
+                        Json::Arr(
+                            sub.active_holds
+                                .iter()
+                                .map(|h| s(format!("{:032x}", h.0)))
+                                .collect(),
+                        ),
+                    ),
+                ])
+            })
+            .collect(),
+    );
+    let legs_json = Json::Arr(
+        of.legs
+            .iter()
+            .map(|l| s(format!("{:032x}", l.0)))
+            .collect(),
+    );
+    let bank_lines_json = Json::Arr(
+        of.bank_lines
+            .iter()
+            .map(|bl| {
+                obj(vec![
+                    ("match_vid", s(format!("{:032x}", bl.match_vid.0))),
+                    ("statement_oid", s(hex(&bl.statement_oid.0))),
+                    ("statement_vid", s(format!("{:032x}", bl.statement_vid.0))),
+                    ("line_document_oid", s(hex(&bl.line_document_oid.0))),
+                    ("bank_line_oid", s(hex(&bl.bank_line_oid.0))),
+                    ("line_ordinal", Json::Int(i128::from(bl.line_ordinal))),
+                    ("entry_vid", s(format!("{:032x}", bl.entry_vid.0))),
+                    ("leg_vid", s(format!("{:032x}", bl.leg_vid.0))),
+                    ("leg_ordinal", Json::Int(i128::from(bl.leg_ordinal))),
+                ])
+            })
+            .collect(),
+    );
+    let access_trail_json = Json::Arr(
+        of.access_trail
+            .iter()
+            .map(|ev| {
+                obj(vec![
+                    ("event_vid", s(format!("{:032x}", ev.event_vid.0))),
+                    ("event_digest", s(hex(&ev.event_digest))),
+                    ("principal", s(format!("{:032x}", ev.principal.0))),
+                    ("principal_name", s(&ev.principal_name)),
+                    ("ops", Json::Arr(ev.ops.iter().map(s).collect())),
+                    ("command", s(&ev.command)),
+                    ("request_digest", s(hex(&ev.request_digest))),
+                    ("observed_at", Json::Int(i128::from(ev.observed_at.0))),
+                    ("recorded_at", Json::Int(i128::from(ev.recorded_at.0))),
+                ])
+            })
+            .collect(),
+    );
+    let observed_facts = obj(vec![
+        ("subject_count", Json::Int(of.subjects.len() as i128)),
+        ("subjects", subjects_json),
+        ("legs", legs_json),
+        ("bank_lines", bank_lines_json),
+        ("access_trail", access_trail_json),
+    ]);
+
+    let interp = &wp.interpretation;
+    let interpretation = obj(vec![
+        (
+            "investigator_note",
+            interp.investigator_note.as_deref().map_or(Json::Null, s),
+        ),
+        ("claim", s(&interp.claim)),
+        (
+            "not_judged",
+            Json::Arr(interp.not_judged.iter().map(s).collect()),
+        ),
+    ]);
+    (reach_rule, observed_facts, interpretation)
 }
 
 fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {

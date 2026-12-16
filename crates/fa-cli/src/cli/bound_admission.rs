@@ -328,6 +328,9 @@ fn bound_payload_class(verb: &str, args: &Args) -> Option<EntryClass> {
         }
         ("statement", Some("issue")) => Some(EntryClass::ISSUANCE_CONTROL),
         ("hold", Some("place" | "release")) => Some(EntryClass::HOLD_CONTROL),
+        ("document", Some("hold")) if matches!(sub2, Some("place" | "release")) => {
+            Some(EntryClass::HOLD_CONTROL)
+        }
         (
             "case",
             Some("open" | "determine" | "rehearse" | "approve" | "post" | "disclose" | "close"),

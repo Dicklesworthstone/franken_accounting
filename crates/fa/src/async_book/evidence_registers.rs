@@ -225,6 +225,19 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// Build the replayable investigator workpaper for a party-scoped legal
+    /// hold, separating reach rule, observed opaque facts + durable `AccessEvent`
+    /// trail, and optional investigator interpretation (bead fa-newk).
+    pub fn party_hold_workpaper(
+        &self,
+        cx: &PurposeContexts,
+        spec: &crate::PartyHoldWorkpaperSpec,
+    ) -> Outcome<crate::PartyHoldWorkpaper> {
+        self.query(cx, |db, book| {
+            crate::party_hold_workpaper::build_party_hold_workpaper(db, book, spec)
+        })
+    }
+
     pub fn legal_holds_on(
         &self,
         cx: &PurposeContexts,

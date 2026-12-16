@@ -4157,6 +4157,40 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         .to_string();
     run2(&["hold", "show", &hold_vid]);
     run2(&["hold", "list", "--subject", &bank_oid]);
+    // Party-scoped legal hold + investigator workpaper (fa-newk).
+    let party_evt = write(
+        &dir,
+        "party-evt-hold.json",
+        r#"{"code":"EVT-P1","kind":"Vendor","name":"Event Hold Party"}"#,
+    );
+    assert_eq!(run2(&["party", "add", &party_evt]).0, 0);
+    let (ph_code, placed_party_hold) = run2(&[
+        "hold",
+        "place",
+        "--authority",
+        &order_oid,
+        "--scope",
+        "party:EVT-P1",
+        "--coverage",
+        "continuing",
+        "--purpose",
+        "Event schema contract check",
+        "--effective",
+        "2026-03-16",
+    ]);
+    assert_eq!(ph_code, 0, "{placed_party_hold}");
+    let party_hold_vid = field(&placed_party_hold, "hold_vid")
+        .unwrap_or_default()
+        .to_string();
+    let (wp_code, party_wp) = run2(&[
+        "hold",
+        "workpaper",
+        &party_hold_vid,
+        "--interpretation",
+        "Schema contract smoke note",
+    ]);
+    assert_eq!(wp_code, 0, "{party_wp}");
+    assert_eq!(field(&party_wp, "event"), Some("party_hold_workpaper"));
     // fa-k07b: the receiver's fork on the order (a book-scope hold and the
     // receivership branch).
     run2(&["book", "fork", "receivership", "--authority", &order_oid]);
