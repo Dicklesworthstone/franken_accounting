@@ -517,6 +517,71 @@ class ForensicBook(unittest.TestCase):
             with self.assertRaises(book.Refused):
                 book.checked_source(self.scan, doc, oid)
 
+    def test_rehearsal_checks_each_ordered_leg_even_when_totals_agree(self):
+        payload, _, _ = book.proposal(self.scan, [(self.scan["files"][0], "b" * 64)])
+        first, second = payload["intents"]
+        plan = dict(idempotency_key=payload["idempotency_key"].encode().hex(), members=[])
+        for index, intent in enumerate((first, second)):
+            plan["members"].append(dict(index=index, idempotency_key=intent["idempotency_key"].encode().hex(),
+                                        effective_date=intent["effective_date"], legs=[
+                                            dict(leg, ordinal=i) for i, leg in enumerate(intent["legs"])]))
+        book.verify_plan(payload, plan)
+        a, b = plan["members"]
+        book.verify_plan(first, a)
+        debit, credit = a["legs"]
+        for replacement in (dict(a, index=True), dict(a, effective_date=b["effective_date"]),
+                            dict(a, idempotency_key=b["idempotency_key"]), dict(a, legs=[credit, debit]),
+                            dict(a, legs=[debit]), dict(a, legs=[dict(debit, ordinal=False), credit]),
+                            dict(a, legs=[dict(debit, account="4000"), dict(credit, account="1000")]),
+                            dict(a, legs=[dict(debit, side="credit"), dict(credit, side="debit")]),
+                            dict(a, legs=[dict(debit, amount="1.03 USD"), dict(credit, amount="1.03 USD")])):
+            with self.subTest(member=replacement), self.assertRaises(book.Refused):
+                book.verify_plan(payload, dict(plan, members=[replacement, b]))
+        for members in ([a], [b, a], [a, a], [a, b, b]):
+            with self.assertRaises(book.Refused):
+                book.verify_plan(payload, dict(plan, members=members))
+        with self.assertRaises(book.Refused):
+            book.verify_plan(second, a)
+
+    def test_draft_control_covers_original_members_in_order_even_on_retry(self):
+        payload, _, _ = book.proposal(self.scan, [(self.scan["files"][0], "b" * 64)])
+        control, draft, owner = "c" * 32, "d" * 32, "e" * 32
+        receipts, rows = [], []
+        for i, intent in enumerate(payload["intents"]):
+            vid = f"{i+1:032x}"
+            receipts.append(dict(name="case1", draft=draft, entry=vid, control_entry=control,
+                                 recorded_at=4, already_recorded=True, plan_digest=None))
+            rows.append(dict(record=control, recorded_at=4, entry=vid, principal=owner,
+                             idempotency_key=intent["idempotency_key"].encode().hex(),
+                             effective_date=intent["effective_date"], legs=2))
+        first, last = rows
+        other = dict(first, record="9" * 32, recorded_at=6, entry="3" * 32, idempotency_key="ab")
+        header = dict(name="case1", draft=draft, owner=owner, intents=3)
+
+        def check(members, replies=receipts, info=header):
+            return book.verify_control("case1", payload, replies, dict(draft=info, intents=members))
+
+        confirmed = check([first, last, other])
+        self.assertEqual(confirmed["members"], 2)
+        self.assertEqual(confirmed["inspect_argv"], ["draft", "show", "case1", "--json"])
+        for changed in (dict(last, entry=first["entry"]), dict(last, recorded_at=6), dict(last, legs=3),
+                        dict(last, principal="f"*32), dict(last, effective_date=first["effective_date"]),
+                        dict(last, idempotency_key=first["idempotency_key"]), other):
+            with self.subTest(row=changed), self.assertRaises(book.Refused):
+                check([first, changed, other])
+        for replies in (receipts[::-1], receipts[:1], receipts[:1] * 2,
+                        [receipts[0], dict(receipts[1], recorded_at=5)],
+                        [receipts[0], dict(receipts[1], draft="5" * 32)],
+                        [receipts[0], dict(receipts[1], already_recorded=False)]):
+            with self.assertRaises(book.Refused):
+                check([first, last, other], replies)
+        with self.assertRaises(book.Refused):
+            check([last, first, other], receipts[::-1])
+        with self.assertRaises(book.Refused):
+            check([first, last, other], info=dict(header, name="case2"))
+        with self.assertRaises(book.Refused):
+            check([first, last, first])
+
     def test_issue_cells_cite_sparse_visible_sheet_without_rounding_or_draft_eligibility(self):
         amount = "83533.03999999999"
         for state in ("visible", "hidden"):
@@ -781,6 +846,7 @@ class ForensicBook(unittest.TestCase):
             refused = run([*group["rehearsal"]["argv_prefix"], *access, "--document", doc, "--draft", "case1",
                            "--expect-proposal", approved["proposal_sha256"]], 8)
             self.assertEqual(refused["message"], "analysis proposal changed")
+        original_readback = None
         for group, receipt in ((first, reviewed), (one, rehearse(one, other_oid)), (two, rehearse(two, other_oid))):
             self.assertEqual(receipt["group_argv"], group["group_argv"])
             self.assertNotIn(str(token), json.dumps(receipt))
@@ -790,6 +856,13 @@ class ForensicBook(unittest.TestCase):
             self.assertEqual(accepted["event"], "analysis_draft")
             self.assertEqual(accepted["sources"], [source])
             self.assertEqual(accepted["next_argv"], group["next_argv"])
+            self.assertEqual(accepted["readback"]["members"], len(group["entry_ids"]))
+            if group is first:
+                original_readback = accepted["readback"]
+        # A retry of the first control must not select the most recent draft entries.
+        retry = run([*reviewed["append"]["argv_prefix"], *access, "--draft", "case1"])
+        self.assertTrue(retry["native"]["already_recorded"])
+        self.assertEqual(retry["readback"], original_readback)
         args = ["--token", token, "tb", "--period", "FY2026-P03", "--activity"]
         trunk = native(*args)
         self.assertTrue(all(Decimal(row[k].split()[0]) == 0 for row in trunk["rows"] for k in ("debits", "credits")))
@@ -871,6 +944,7 @@ class ForensicBook(unittest.TestCase):
         access = ["--fa", fa, "--book", path, "--token", token]
         cursor = ledger["files"][0]["group_argv"]
         groups = set()
+        controls = []
         while cursor:
             group = run(cursor)
             self.assertTrue(groups.isdisjoint(group["entry_ids"]))
@@ -881,8 +955,13 @@ class ForensicBook(unittest.TestCase):
             receipt = run([*rehearsal["append"]["argv_prefix"], *access, "--draft", "case1"])
             self.assertEqual(receipt["event"], "analysis_draft")
             self.assertEqual(receipt["entries"], len(group["entry_ids"]))
+            self.assertEqual(receipt["readback"]["members"], len(group["entry_ids"]))
+            controls.append(receipt["native"]["control_entry"])
             cursor = receipt["next_argv"]
         self.assertEqual(len(groups), 104)
+        history = native("--token", token, *receipt["readback"]["inspect_argv"][:-1])
+        self.assertEqual(len(history["intents"]), 104)
+        self.assertEqual(list(dict.fromkeys(i["record"] for i in history["intents"])), controls)
         observed = Counter()
         for month in (4, 5, 6):
             args = ["--token", token, "tb", "--period", f"FY2024-P{month:02}", "--activity"]
@@ -963,6 +1042,12 @@ class ForensicBook(unittest.TestCase):
         self.assertEqual(accepted["event"], "analysis_draft")
         self.assertNotIn("append", accepted)
         self.assertEqual(accepted["entries"], 2)
+        self.assertEqual(accepted["readback"]["members"], 2)
+        self.assertNotIn(str(token), json.dumps(accepted))
+        retry = run([*action["argv_prefix"], "--book", path, "--token", token, "--fa", fa, "--draft", "case1"])
+        self.assertTrue(retry["native"]["already_recorded"])
+        self.assertEqual(retry["readback"], accepted["readback"])
+        self.assertEqual(retry["native"]["control_entry"], accepted["native"]["control_entry"])
         live = native("--token", token, "tb", "--period", period)
         preview = native("--token", token, "tb", "--period", period, "--branch", "draft:case1")
         self.assertTrue(preview["balanced"])
