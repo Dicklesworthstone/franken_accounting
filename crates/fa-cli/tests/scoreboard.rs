@@ -191,6 +191,87 @@ fn closure_debt_probe(root: &Path) -> ProbeOutcome {
     ProbeOutcome::from_check(check(), "registry_ok")
 }
 
+const TIER0_COVERAGE_WINDOW: usize = 50;
+
+/// GOV-03 (`fa-0hs4.3`): inspect `refs/notes/fa-tier0` over the last `window`
+/// first-parent commits in `root`, requiring every commit in the window to
+/// carry its own `verdict=pass` note whose recorded `tree=` equals the
+/// commit's exact tree hash. A non-git directory or malformed report returns
+/// `UNRUN`, never a vacuous PASS or expected absence.
+fn tier0_coverage_probe(root: &Path, window: usize) -> ProbeOutcome {
+    let check = || -> Result<(), String> {
+        let audit = std::process::Command::new("bash")
+            .arg(workspace_root().join("scripts/trunk_audit.sh"))
+            .args([
+                "--repository",
+                &root.display().to_string(),
+                "--last",
+                &window.to_string(),
+                "--tier0",
+                "--json",
+            ])
+            .output()
+            .map_err(|e| format!("UNRUN tier0 audit: {e}"))?;
+        let stdout = String::from_utf8_lossy(&audit.stdout);
+        let stderr = String::from_utf8_lossy(&audit.stderr);
+        let report = json::parse(stdout.trim()).map_err(|e| {
+            format!(
+                "UNRUN invalid tier0 audit report (exit {:?}): {e}: {}",
+                audit.status.code(),
+                stderr.trim()
+            )
+        })?;
+        if report.get("event").and_then(Json::as_str) != Some("trunk_audit")
+            || report.get("mode").and_then(Json::as_str) != Some("tier0")
+        {
+            return Err("UNRUN unexpected tier0 audit envelope".into());
+        }
+        let int_field = |k: &str| -> Result<i128, String> {
+            match report.get(k) {
+                Some(Json::Int(v)) => Ok(*v),
+                _ => Err(format!("UNRUN tier0 audit missing integer `{k}`")),
+            }
+        };
+        let checked = int_field("checked")?;
+        let covered = int_field("covered")?;
+        let missing = int_field("missing")?;
+        let status = report
+            .get("status")
+            .and_then(Json::as_str)
+            .ok_or_else(|| "UNRUN tier0 audit missing status".to_string())?;
+        if checked <= 0 || covered < 0 || missing < 0 || covered + missing != checked {
+            return Err(format!(
+                "UNRUN invalid tier0 audit counts: checked={checked} covered={covered} missing={missing}"
+            ));
+        }
+        if audit.status.success() && status == "PASS" && missing == 0 {
+            return Ok(());
+        }
+        let sample = report
+            .get("unverified")
+            .and_then(Json::as_arr)
+            .and_then(|rows| rows.first())
+            .map(|row| {
+                let get = |k: &str| row.get(k).and_then(Json::as_str).unwrap_or("unknown");
+                format!(
+                    "first_uncovered sha={} tree={} note_tree={} verdict={} lane={} host={} reason={}",
+                    get("sha"),
+                    get("tree"),
+                    get("note_tree"),
+                    get("verdict"),
+                    get("lane"),
+                    get("host"),
+                    get("reason"),
+                )
+            })
+            .unwrap_or_else(|| "first_uncovered=unknown".into());
+        Err(format!(
+            "tier0_coverage={covered}/{checked} (missing={missing} over last {window} first-parent commits; {sample})"
+        ))
+    };
+    ProbeOutcome::from_check(check(), "registry_ok")
+}
+
 fn run_registry_probe(probe_name: &str) -> ProbeOutcome {
     let root = workspace_root();
     match probe_name {
@@ -406,16 +487,23 @@ fn run_registry_probe(probe_name: &str) -> ProbeOutcome {
             }
         }
         "closure_debt_zero" => closure_debt_probe(&root),
-        // GOV-02 and GOV-03 are claims about git notes and per-checkout hooks,
-        // which no test can observe. These probes once passed on a README
-        // marker and script files alone (fa-ygj2, fa-0hs4.3). They stay unmet
-        // until a committed, machine-produced artifact can be read here.
+        // GOV-02 is a claim about refs/notes/fa-verdict that stays unmet until
+        // a committed full-scope verdict artifact can be read here (fa-ygj2).
         "verdict_freshness" => ProbeOutcome::err(
             "no committed full-scope verdict artifact: refs/notes/fa-verdict is not visible to a test, and its notes are selftest-only (fa-ygj2)",
         ),
-        "tier0_coverage" => ProbeOutcome::err(
-            "no committed Tier-0 coverage artifact: hooks are per checkout and refs/notes/fa-tier0 is not visible to a test (fa-0hs4.3)",
-        ),
+        // GOV-03 (`fa-0hs4.3`): read refs/notes/fa-tier0 directly over the last
+        // 50 first-parent commits whenever `.git` is present; synced remote
+        // build trees without `.git` stay honestly `absent` (`error`), never `works`.
+        "tier0_coverage" => {
+            if root.join(".git").exists() {
+                tier0_coverage_probe(&root, TIER0_COVERAGE_WINDOW)
+            } else {
+                ProbeOutcome::err(
+                    "tier0_coverage requires .git to inspect refs/notes/fa-tier0 over the last 50 first-parent commits (fa-0hs4.3)",
+                )
+            }
+        }
         other => ProbeOutcome::err(format!("unmet registry criterion probe `{other}`")),
     }
 }
@@ -1677,6 +1765,128 @@ fn closure_debt_row_counts_unbacked_closures() {
         "expected closure_debt count in stderr, got: {}",
         outcome.raw_stderr
     );
+}
+
+#[test]
+fn tier0_coverage_reads_notes_for_recent_first_parent_commits() {
+    let sb = Scoreboard::embedded().expect("scoreboard.toml is valid");
+    let gov = sb
+        .governance_rows
+        .iter()
+        .find(|r| r.metric == "tier0_coverage")
+        .expect("tier0_coverage governance row");
+    assert_eq!(gov.id, "GOV-03");
+    assert_eq!(
+        gov.expected,
+        StepExpectation::Absent {
+            bead: "fa-0hs4.3".into()
+        }
+    );
+
+    // Non-git directory returns UNRUN, never vacuous PASS or expected absence.
+    let non_git = tmp_dir("tier0-non-git");
+    let unrun = tier0_coverage_probe(&non_git, 5);
+    assert_eq!(unrun.event, "unrun", "{}", unrun.raw_stderr);
+    assert!(check_expectation("GOV-03", &gov.expected, 2, "unrun", &unrun).is_err());
+
+    let repo = tmp_dir("tier0-coverage");
+    let git = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let add_note = |sha: &str, verdict: &str, tree: &str, lane: &str, host: &str| {
+        let body = format!(
+            "tier0 v1\nverdict={verdict}\ncommit={sha}\ntree={tree}\nlane={lane}\nhost={host}\n"
+        );
+        git(&["notes", "--ref=fa-tier0", "add", "-f", "-m", &body, sha]);
+    };
+    let commit_file = |name: &str, content: &str, msg: &str| -> (String, String) {
+        std::fs::write(repo.join(name), content.as_bytes()).expect("write fixture file");
+        git(&["add", name]);
+        git(&["commit", "-q", "-m", msg]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        let tree = git(&["rev-parse", &format!("{sha}^{{tree}}")]);
+        (sha, tree)
+    };
+
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "user.name", "Scoreboard Tier0"]);
+    git(&["config", "user.email", "tier0@example.invalid"]);
+
+    // Commit 1 left uncovered initially; commits 2 and 3 carry valid exact-tree PASS notes.
+    let (c1, t1) = commit_file("f1.txt", "one\n", "c1");
+    let (c2, t2) = commit_file("f2.txt", "two\n", "c2");
+    add_note(&c2, "pass", &t2, "remote", "worker-2");
+    let (c3, t3) = commit_file("f3.txt", "three\n", "c3");
+    add_note(&c3, "pass", &t3, "remote", "worker-3");
+
+    // Positive control on the last 2 commits: both covered -> PASS (registry_ok).
+    let last2 = tier0_coverage_probe(&repo, 2);
+    assert_eq!(last2.exit, 0, "{}", last2.raw_stderr);
+    assert_eq!(last2.event, "registry_ok");
+
+    // Planted negative 1: commit without a Tier-0 note in window -> error naming c1.
+    let missing_note = tier0_coverage_probe(&repo, 3);
+    assert_eq!(missing_note.exit, 2);
+    assert_eq!(missing_note.event, "error");
+    assert!(
+        missing_note.raw_stderr.contains("tier0_coverage=2/3")
+            && missing_note.raw_stderr.contains(&c1)
+            && missing_note
+                .raw_stderr
+                .contains("reason=missing_tier0_note"),
+        "expected missing_tier0_note diagnostic for {c1}, got: {}",
+        missing_note.raw_stderr
+    );
+
+    // Cover c1 so the entire 3-commit history is green.
+    add_note(&c1, "pass", &t1, "local", "worker-1");
+    let all3 = tier0_coverage_probe(&repo, TIER0_COVERAGE_WINDOW);
+    assert_eq!(all3.exit, 0, "{}", all3.raw_stderr);
+    assert_eq!(all3.event, "registry_ok");
+
+    // Planted negative 2: note whose tree differs from its commit's tree -> error.
+    add_note(&c3, "pass", &t2, "remote", "worker-3");
+    let mismatched = tier0_coverage_probe(&repo, TIER0_COVERAGE_WINDOW);
+    assert_eq!(mismatched.exit, 2);
+    assert_eq!(mismatched.event, "error");
+    assert!(
+        mismatched.raw_stderr.contains(&c3)
+            && mismatched.raw_stderr.contains(&format!("tree={t3}"))
+            && mismatched.raw_stderr.contains(&format!("note_tree={t2}"))
+            && mismatched.raw_stderr.contains("reason=note_tree_mismatch"),
+        "expected note_tree_mismatch diagnostic for {c3}, got: {}",
+        mismatched.raw_stderr
+    );
+
+    // Planted negative 3: FAIL note even with matching tree -> error.
+    add_note(&c3, "fail", &t3, "remote", "worker-fail");
+    let failed = tier0_coverage_probe(&repo, TIER0_COVERAGE_WINDOW);
+    assert_eq!(failed.exit, 2);
+    assert_eq!(failed.event, "error");
+    assert!(
+        failed.raw_stderr.contains(&c3)
+            && failed.raw_stderr.contains("verdict=fail")
+            && failed.raw_stderr.contains("host=worker-fail")
+            && failed.raw_stderr.contains("reason=non_pass_verdict"),
+        "expected non_pass_verdict diagnostic for {c3}, got: {}",
+        failed.raw_stderr
+    );
+
+    // Live workspace probe reports absent (exit 2, event error) honestly on current history.
+    let live = run_registry_probe("tier0_coverage");
+    assert_eq!(live.exit, 2, "expected honest absent on live history");
+    assert_eq!(live.event, "error", "{}", live.raw_stderr);
 }
 
 #[test]

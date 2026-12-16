@@ -20,7 +20,8 @@
 #
 # Usage:
 #   bash scripts/owner_watch.sh [--once] [--remote NAME|URL] [--ref REF]
-#                               [--worktree DIR] [--log-file FILE] [--no-push] [--force]
+#                               [--worktree DIR] [--log-file FILE]
+#                               [--tier0-tracker-bead ID] [--no-push] [--force]
 #   bash scripts/owner_watch.sh --loop [--interval-secs 300] ...
 #   bash scripts/owner_watch.sh --status [--remote NAME|URL] [--ref REF]
 #   bash scripts/owner_watch.sh --self-test
@@ -39,7 +40,8 @@ usage() {
   cat <<'USAGE'
 Usage:
   bash scripts/owner_watch.sh [--once] [--remote NAME|URL] [--ref REF]
-                              [--worktree DIR] [--log-file FILE] [--no-push] [--force]
+                              [--worktree DIR] [--log-file FILE]
+                              [--tier0-tracker-bead ID] [--no-push] [--force]
   bash scripts/owner_watch.sh --loop [--interval-secs N]
   bash scripts/owner_watch.sh --status [--remote NAME|URL] [--ref REF]
   bash scripts/owner_watch.sh --self-test
@@ -65,6 +67,7 @@ log_file="${FA_WATCH_LOG:-${TMPDIR:-/tmp}/fa-owner-watch.log}"
 interval_secs=300
 push_notes=1
 force_eval=0
+tier0_tracker_bead="${FA_TIER0_TRACKER_BEAD:-}"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -77,6 +80,7 @@ while [ "$#" -gt 0 ]; do
     --worktree) [ "$#" -ge 2 ] || die "--worktree needs a value"; worktree="$2"; shift 2 ;;
     --log-file) [ "$#" -ge 2 ] || die "--log-file needs a value"; log_file="$2"; shift 2 ;;
     --interval-secs) [ "$#" -ge 2 ] || die "--interval-secs needs a value"; interval_secs="$2"; shift 2 ;;
+    --tier0-tracker-bead) [ "$#" -ge 2 ] || die "--tier0-tracker-bead needs a value"; tier0_tracker_bead="$2"; shift 2 ;;
     --no-push) push_notes=0; shift ;;
     --force) force_eval=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -261,6 +265,8 @@ evaluate_once() {
     "+refs/notes/$NOTES_REF:refs/notes/$NOTES_REF" 2>/dev/null \
     || git -C "$worktree" fetch --quiet "$remote_url" "+$watched_ref:refs/remotes/watch/target" \
     || die "cannot fetch $watched_ref into $worktree"
+  git -C "$worktree" fetch --quiet "$remote_url" \
+    "+refs/notes/fa-tier0:refs/notes/fa-tier0" 2>/dev/null || true
 
   local state_dir
   state_dir="$(git -C "$worktree" rev-parse --absolute-git-dir)" || die "cannot locate RCH recovery state for $worktree"
@@ -357,6 +363,31 @@ evaluate_once() {
       | sed -n 's/^GATE_HEALTH_SUMMARY=//p' | tail -n 1 || true)"
   fi
 
+  # Exact-tree Tier-0 coverage audit on the new tip (fa-0hs4.3)
+  local tier0_audit_status="" tier0_audit_reason="" tier0_note_tree="none"
+  local tier0_verdict="missing" tier0_lane="none" tier0_host="none"
+  if [ -r "$root/scripts/trunk_audit.sh" ]; then
+    local tier0_audit_json=""
+    tier0_audit_json="$(bash "$root/scripts/trunk_audit.sh" --repository "$worktree" --head "$tip" --tier0 --json 2>/dev/null || true)"
+    if [ -n "$tier0_audit_json" ]; then
+      IFS=$'\t' read -r tier0_audit_status tier0_audit_reason tier0_note_tree tier0_verdict tier0_lane tier0_host < <(
+        FA_AUDIT_JSON="$tier0_audit_json" python3 - <<'PY' 2>/dev/null || printf 'UNRUN\tparse_error\tnone\tmissing\tnone\tnone\n'
+import json, os
+d = json.loads(os.environ["FA_AUDIT_JSON"])
+c = (d.get("commits") or [{}])[0]
+print("\t".join([
+    str(d.get("status", "UNRUN")),
+    str(c.get("reason", "unknown")),
+    str(c.get("note_tree", "none")),
+    str(c.get("verdict", "missing")),
+    str(c.get("lane", "none")),
+    str(c.get("host", "none")),
+]))
+PY
+      )
+    fi
+  fi
+
   local recorded_utc
   recorded_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   local note_text
@@ -369,6 +400,8 @@ evaluate_once() {
     printf 'worker=%s\n' "$test_worker"
     printf 'steps=clippy:%s,test:%s\n' "$clippy_verdict" "$test_verdict"
     printf 'test_totals=passed:%s,failed:%s\n' "$test_passed" "$test_failed"
+    [ -n "$tier0_audit_status" ] && printf 'tier0_audit=%s\n' "$tier0_audit_status"
+    [ -n "$tier0_audit_reason" ] && printf 'tier0_reason=%s\n' "$tier0_audit_reason"
     [ -n "$gate_health_summary" ] && printf 'gate_health=%s\n' "$gate_health_summary"
     [ -n "$first_error" ] && printf 'first_error=%s\n' "$first_error"
     [ -n "$no_bead_commits" ] && printf 'tracker_drift_no_bead=%s\n' "$no_bead_commits"
@@ -380,6 +413,13 @@ evaluate_once() {
   note_id="$(git -C "$worktree" notes --ref="$NOTES_REF" list "$tip" 2>/dev/null | awk '{print $1}' || echo none)"
   if [ "$push_notes" -eq 1 ]; then
     git -C "$worktree" push --quiet "$remote_url" "refs/notes/$NOTES_REF:refs/notes/$NOTES_REF" 2>/dev/null || true
+  fi
+
+  if [ "$tier0_audit_status" = "FAIL" ] && [ -n "$tier0_tracker_bead" ] && command -v "$BR_BIN" >/dev/null 2>&1; then
+    local tier0_comment
+    tier0_comment="$(printf 'owner_watch ungated landing at %s (%s): sha=%s tree=%s note_tree=%s verdict=%s lane=%s host=%s reason=%s' \
+      "$recorded_utc" "$watched_ref" "$tip" "$tree_sha" "$tier0_note_tree" "$tier0_verdict" "$tier0_lane" "$tier0_host" "$tier0_audit_reason")"
+    "$BR_BIN" comments add "$tier0_tracker_bead" "$tier0_comment" >/dev/null 2>&1 || true
   fi
 
   if [ "$overall_verdict" = "RED" ]; then

@@ -290,10 +290,52 @@ owner_watch_recovers_the_original_wrapper() {
   gate_pass "owner_watch_recovers_the_original_wrapper (held Clippy, held test, lost acknowledgement, confirmed failure and lost disk monitor)"
 }
 
+ungated_tip_records_tier0_audit_and_tracker_comment() {
+  local sha tree beads_before beads_after note covered_sha covered_tree
+  printf '// ungated tier0 landing\n' >> lib.rs
+  git commit -q -am "feat: ungated landing (fa-0hs4.3)"
+  git push -q origin main
+  sha="$(git rev-parse HEAD)"
+  tree="$(git rev-parse "${sha}^{tree}")"
+  beads_before="$(grep -c '^BR_CALLED ' "$beads_log")"
+  STUB_RCH_MODE=green run_watch --tier0-tracker-bead fa-0hs4.3 >/dev/null \
+    || fail "5a: expected GREEN verdict on ungated commit"
+  note="$(git --git-dir="$remote" notes --ref=owner-watch show "$sha")"
+  grep -Fxq 'tier0_audit=FAIL' <<< "$note" || fail "5a: expected tier0_audit=FAIL in note"
+  grep -Fxq 'tier0_reason=missing_tier0_note' <<< "$note" \
+    || fail "5a: expected tier0_reason=missing_tier0_note in note"
+  beads_after="$(grep -c '^BR_CALLED ' "$beads_log")"
+  [ "$beads_after" -eq "$((beads_before + 1))" ] \
+    || fail "5a: expected exactly 1 tracker comment call, got $((beads_after - beads_before))"
+  tail -n 1 "$beads_log" | grep -Fq "BR_CALLED comments add fa-0hs4.3 owner_watch ungated landing" \
+    || fail "5a: expected comments add on running bead (not create)"
+  tail -n 1 "$beads_log" | grep -Fq "tree=$tree note_tree=none verdict=missing lane=none host=none reason=missing_tier0_note" \
+    || fail "5a: missing per-commit audit fields in tracker comment"
+
+  # Positive control: exact-tree refs/notes/fa-tier0 PASS note pushed to remote -> PASS, 0 comments.
+  printf '// gated tier0 landing\n' >> lib.rs
+  git commit -q -am "feat: gated landing (fa-0hs4.3)"
+  covered_sha="$(git rev-parse HEAD)"
+  covered_tree="$(git rev-parse "${covered_sha}^{tree}")"
+  git notes --ref=fa-tier0 add -f -m "$(printf 'tier0 v1\nverdict=pass\ncommit=%s\ntree=%s\nlane=local\nhost=selftest-host\n' "$covered_sha" "$covered_tree")" "$covered_sha"
+  git push -q origin main refs/notes/fa-tier0:refs/notes/fa-tier0
+  beads_before="$beads_after"
+  STUB_RCH_MODE=green run_watch --tier0-tracker-bead fa-0hs4.3 >/dev/null \
+    || fail "5b: expected GREEN verdict on gated commit"
+  note="$(git --git-dir="$remote" notes --ref=owner-watch show "$covered_sha")"
+  grep -Fxq 'tier0_audit=PASS' <<< "$note" || fail "5b: expected tier0_audit=PASS in note"
+  grep -Fxq 'tier0_reason=ok' <<< "$note" || fail "5b: expected tier0_reason=ok in note"
+  beads_after="$(grep -c '^BR_CALLED ' "$beads_log")"
+  [ "$beads_after" -eq "$beads_before" ] \
+    || fail "5b: gated commit must not file any tracker comment"
+  gate_pass "ungated_tip_records_tier0_audit_and_tracker_comment (records tier0_audit in note, comments once on running bead when ungated, zero comments when gated)"
+}
+
 green_tip_records_green_note
 red_tip_files_p0
 unrun_tip_files_no_bead
 owner_watch_recovers_the_original_wrapper
+ungated_tip_records_tier0_audit_and_tracker_comment
 
 cd "$source_root" || fail "cannot cd back to $source_root"
 gate_verdict
