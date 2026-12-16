@@ -17,12 +17,15 @@ For a statement use files[].bank_preview.argv_prefix with --book, --token,
 For files[].bank_layout use its pinned prefix and add --statement JSON from
 independent controls. Repeat --statement for replay. No balances are inferred.
 Follow replay.argv_prefix with the same authority for the same decision pages.
+Append a posted row's entry_selector_argv to replay.argv_prefix to verify
+the cash leg and inspect the complete entry at the original journal prefix.
 The book can record access. No import, confirmation or draft change is requested.
 """
 
 from __future__ import annotations
 
 from collections import Counter
+from datetime import date
 import hashlib
 import hmac
 import json
@@ -186,14 +189,14 @@ def native_response(result, token):
     return rows
 
 
-BANK_PAGES = ("proposals", "outstanding", "date_suggestions", "draft_entries",
-              "unchanged_exact_lines", "added_exact_lines", "lost_exact_lines")
+CASH_PAGES = ("proposals", "outstanding", "date_suggestions")
+BANK_PAGES = CASH_PAGES + ("draft_entries", "unchanged_exact_lines", "added_exact_lines", "lost_exact_lines")
 
 
 def bank_selection(args):
     if not args.bank_preview:
         if any(v is not None for v in (args.instrument, args.bank_replay, args.bank_page, args.cursor,
-                                       args.statement, args.expect_layout)):
+                                       args.bank_entry, args.statement, args.expect_layout)):
             raise intake.Usage("bank options require --bank-preview",
                                "Start with files[].bank_preview or files[].bank_layout.")
         return
@@ -212,6 +215,17 @@ def bank_selection(args):
         raise intake.Usage("invalid --bank-replay", "Use replay.argv_prefix unchanged.")
     if (args.bank_page and not args.bank_replay) or (args.cursor is not None and not args.bank_page):
         raise intake.Usage("unbound statement page", "Append one pages[].selector_argv to replay.argv_prefix.")
+    if args.bank_entry is not None and (
+            not args.bank_replay or args.bank_page or args.cursor is not None
+            or not re.fullmatch(r"[a-z_]+\.(?:0|[1-9][0-9]{0,9})\.[0-9a-f]{64}", args.bank_entry)
+            or args.bank_entry.split(".", 1)[0] not in CASH_PAGES):
+        raise intake.Usage("invalid or unbound --bank-entry",
+                           "Append only a posted row's entry_selector_argv to replay.argv_prefix.")
+    if args.bank_entry is not None:
+        section, offset, _ = args.bank_entry.split(".")
+        if args.bank_entry != entry_selector(args.bank_replay.split(".")[2], section, int(offset)):
+            raise Refused("entry selection belongs to a different review or row",
+                          "Use entry_selector_argv from the same review and section.")
 
 
 def statement_layout(args, inventory, item):
@@ -308,15 +322,99 @@ def verify_bank_rows(data, table, scales, layout):
                           "Check the original row, column mapping, dates, signed amounts and fa build.")
 
 
+def bank_targets(data, invalid):
+    """A scratch VID must never become a request for a trunk entry, even on a digest conflict."""
+    def identity(ref):
+        if (not isinstance(ref, dict) or not isinstance(ref.get("vid"), str)
+                or not re.fullmatch("[0-9a-f]{32}", ref["vid"])
+                or not isinstance(ref.get("entry_digest"), str)
+                or not re.fullmatch("[0-9a-f]{64}", ref["entry_digest"])):
+            raise invalid
+        return ref["vid"], ref["entry_digest"]
+
+    identities = dict(identity(ref) for ref in data["draft_entries"])
+    drafts = set(identities)
+    if len(drafts) != len(data["draft_entries"]):
+        raise invalid
+    for section in CASH_PAGES:
+        for row in data[section]:
+            ref, leg = row["entry_ref"], row["leg_ordinal"]
+            if section == "proposals" and row["status"] in ("unmatched", "occupied"):
+                if ref is not None or leg is not None:
+                    raise invalid
+                continue
+            vid, commitment = identity(ref)
+            if (type(leg) is not int or not 0 <= leg < 2**16
+                    or identities.setdefault(vid, commitment) != commitment
+                    or (row.get("status") == "confirmed" and vid in drafts)):
+                raise invalid
+    return drafts
+
+
+def entry_selector(review, section, index):
+    check = digest(["fa:bank-entry:v1", review, section, index])
+    return f"{section}.{index}.{check}"
+
+
+def posted_leg(native, section, row, response):
+    """Verify the actual posted leg, including its direction from the book's perspective."""
+    data = native["data"]
+    ref, ordinal = row["entry_ref"], row["leg_ordinal"]
+    refused = Refused("journal entry disagrees with the reviewed cash leg",
+                      "Verify the book, issued authority, reviewed sequence and entry digest before continuing.")
+    if len(response) != 1:
+        raise refused
+    receipt, = response
+    at = receipt.get("coordinate")
+    entry = receipt["data"]
+    legs = entry.get("legs")
+    if (receipt["event"] != "entry_explained" or receipt["book"] != native["book"]
+            or receipt["authority"] != native["authority"]
+            or not isinstance(at, dict) or at.get("branch") != "trunk"
+            or type(at.get("known_at")) is not int or at["known_at"] != data["known_at"]
+            or entry.get("vid") != ref["vid"] or entry.get("entry_digest") != ref["entry_digest"]
+            or type(entry.get("recorded_at")) is not int or not 0 <= entry["recorded_at"] <= data["known_at"]
+            or not isinstance(legs, list) or len(legs) < 2 or ordinal >= len(legs)
+            or any(not isinstance(leg, dict) or type(leg.get("ordinal")) is not int or leg["ordinal"] != i
+                   for i, leg in enumerate(legs))
+            or not all(isinstance(entry.get(k), list) for k in ("evidence", "supersedes", "superseded_by"))):
+        raise refused
+    leg = legs[ordinal]
+    if section == "outstanding":
+        line = row
+        side = {"Debit": "debit", "Credit": "credit"}.get(row["side"])
+        if entry["effective_date"] != row["effective_date"]:
+            raise refused
+    else:
+        line = next((r for r in data["proposals"] if r["line_ordinal"] == row["line_ordinal"]), None)
+        if line is None or (section == "date_suggestions" and not line["ambiguous"]):
+            raise refused
+        side = {"inflow": "debit", "outflow": "credit"}.get(line["direction"])
+        try:
+            days = abs((date.fromisoformat(line["booking_date"]) - date.fromisoformat(entry["effective_date"])).days)
+        except (ValueError, TypeError) as exc:
+            raise refused from exc
+        if (section == "date_suggestions" and days != row["date_delta_days"]
+                or line["status"] != "confirmed" and days > data["date_window"]):
+            raise refused
+    if (not side or leg["side"] != side or leg["amount"] != line["amount"]
+            or leg["account_vid"] != data["account_ref"] or leg["account"] != data["account"]):
+        raise refused
+    return entry, line
+
+
 def bank_result(args, inventory, item, native, layout=None):
     """Pin the native review, including unabridged decisions, before projecting any page."""
     data = native["data"]
     invalid = Refused("incomplete or inconsistent native statement preview",
                       "Use a matching fa build with supplied draft bank match support and retry.", 5)
+    coordinate = native.get("coordinate")
     if (native["event"] != "bank_draft_matches_proposed" or data["continuity"] != "unretained_preview"
             or data["confirmed"] is not False or data["draft_source"] is not None
             or data["instrument"] != args.instrument or data["name"] != args.draft
             or type(data["known_at"]) is not int or data["known_at"] < 0
+            or not isinstance(coordinate, dict) or coordinate.get("branch") != "trunk"
+            or type(coordinate.get("known_at")) is not int or coordinate["known_at"] != data["known_at"]
             or not re.fullmatch("[0-9a-f]{64}", data["manifest_oid"])
             or not all(isinstance(data[k], list) for k in BANK_PAGES)):
         raise invalid
@@ -333,6 +431,7 @@ def bank_result(args, inventory, item, native, layout=None):
     if args.cash_account is not None and args.cash_account != data["account"]:
         raise Refused("instrument does not mirror the selected cash account",
                       "Check the book's instrument mapping and restart intake with the correct --cash-account.", 3)
+    drafts = bank_targets(data, invalid)
     source = dict(path=item["path"], sha256=item["sha256"], bank_format=item["preview_format"])
     if item["preview_format"] == "csv":
         table, = item["tables"]
@@ -354,6 +453,32 @@ def bank_result(args, inventory, item, native, layout=None):
     if layout:
         prefix.extend(["--expect-layout", source["layout_sha256"]])
         required.append("--statement")
+    if args.bank_entry:
+        section, offset, _ = args.bank_entry.split(".")
+        index = int(offset)
+        if (index >= len(data[section]) or args.bank_entry != entry_selector(review_hash, section, index)
+                or not (ref := data[section][index]["entry_ref"]) or ref["vid"] in drafts):
+            raise Refused("no posted entry at this selection",
+                          "Use entry_selector_argv from the same review. Draft entries exist only in rehearsal.")
+        row = data[section][index]
+        target, at = "E:" + ref["vid"], str(data["known_at"])
+        response = invoke(args, "explain", "entry", target, "--as-known-at", at)
+        entry, line = posted_leg(native, section, row, response)
+        selection = dict(section=section, index=index, leg_ordinal=row["leg_ordinal"])
+        if section != "outstanding":
+            selection.update(line_ordinal=line["line_ordinal"], line_document_oid=line["line_document_oid"],
+                             status="date_suggestion" if section == "date_suggestions" else line["status"],
+                             ambiguous=line["ambiguous"])
+            if item["preview_format"] == "csv":
+                local = table["rows"][line["line_ordinal"] - 1]
+                selection["source_row"] = local["row"]
+                if "cash_review" in local:
+                    selection["local_status"] = local["cash_review"]["status"]
+        return dict(v=1, event="analysis_bank_entry", **binding, review_sha256=review_hash,
+                    selection=selection, coordinate=response[0]["coordinate"], entry=entry,
+                    lineage_argv=["explain", "lineage", target, "--as-known-at", at, "--json"],
+                    next="Read entry.legs[selection.leg_ordinal]. Pass lineage_argv to fa with the same --book "
+                         "and --token for corrections at this prefix. This read confirms no match.")
     result = dict(v=1, event="analysis_bank_preview", **binding,
                   native={k: v for k, v in data.items() if k not in BANK_PAGES},
                   review_sha256=review_hash, replay=dict(argv_prefix=prefix, required=required),
@@ -377,12 +502,24 @@ def bank_result(args, inventory, item, native, layout=None):
             for line, row in zip(rows[start:end], table["rows"][start:end], strict=True):
                 projected = dict(line, source_row=row["row"])
                 if "cash_review" in row:
-                    projected["local_cash_review"] = row["cash_review"]
+                    projected["local_cash_review"] = intake.cash_links(inventory, row)["cash_review"]
                 cited.append(projected)
             if args.cash_account:
                 result["read_argv"] = intake.read_argv(inventory, args.directory)
                 result["next"] += (" Local cash comparisons use inventory files only. Append a "
-                                   "local_cash_review.selector_argv when present to read_argv for the ledger entry.")
+                                   "local_cash_review.selector_argv to read_argv for the ledger entry or "
+                                   "group_selector_argv for all tied records, when present.")
+        if args.bank_page in CASH_PAGES:
+            projected = result["page"]["rows"]
+            for i, row in enumerate(projected):
+                if ref := row["entry_ref"]:
+                    if ref["vid"] in drafts:
+                        projected[i] = dict(row, entry_scope="draft")
+                    else:
+                        selector = entry_selector(review_hash, args.bank_page, start + i)
+                        projected[i] = dict(row, entry_scope="posted", entry_selector_argv=["--bank-entry", selector])
+            result["next"] += (" Append a posted row's entry_selector_argv to replay.argv_prefix for original "
+                               "journal evidence. Draft entries have no trunk lookup.")
     return result
 
 
@@ -533,6 +670,7 @@ def main(argv=None):
     parser.add_argument("--statement", metavar="JSON", help="independent statement controls for files[].bank_layout")
     parser.add_argument("--bank-replay", help="pinned native comparison from replay.argv_prefix")
     parser.add_argument("--bank-page", choices=BANK_PAGES, help="section of a pinned statement comparison")
+    parser.add_argument("--bank-entry", help="verify and explain the posted cash leg via entry_selector_argv")
     parser.add_argument("--cursor", help="continue via page.next_selector_argv from the previous statement page")
     parser.add_argument("--entry-offset", type=int, metavar="K", help="zero-based index in order of first journal ID appearance")
     parser.add_argument("--entry-limit", type=int, metavar="N", help="positive count of complete entries from one ledger")

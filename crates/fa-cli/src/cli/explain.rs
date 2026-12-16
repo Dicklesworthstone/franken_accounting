@@ -183,7 +183,7 @@ fn open_entry_prefix<'a>(
 /// Only typed identities enter these commands. Never interpolate labels,
 /// third-party text or a branch name. Branch replays cannot be pinned with
 /// --as-known-at, so never suggest a trunk command for a branch result.
-fn entry_action(subject: &str, vid: VId, at: CommitSeq, why: &str) -> (String, String) {
+pub(crate) fn entry_action(subject: &str, vid: VId, at: CommitSeq, why: &str) -> (String, String) {
     (
         format!(
             "fa explain {subject} E:{:032x} --as-known-at {} --json",

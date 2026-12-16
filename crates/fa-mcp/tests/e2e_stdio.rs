@@ -3612,9 +3612,8 @@ fn bank_instrument_book(label: &str) -> (PathBuf, PathBuf, String) {
 
 const OPERATING_CSV: &str = "sequence_number,instrument_id,currency,statement_date,opening_balance,closing_balance,booking_date,value_date,side,amount,counterparty,reference\n1,EXT-1,USD,2026-03-31,0.00,50.00,2026-03-15,2026-03-15,CRDT,50.00,Payer,SALE-1\n";
 
-#[test]
-fn bank_preview_over_stdio_matches_a_draft_and_writes_only_an_access_receipt() {
-    let (dir, book, b) = bank_instrument_book("bank-preview");
+fn bank_preview_book(label: &str) -> (PathBuf, PathBuf, String, String) {
+    let (dir, book, b) = bank_instrument_book(label);
     cli_data(&[
         "period",
         "create",
@@ -3629,6 +3628,93 @@ fn bank_preview_over_stdio_matches_a_draft_and_writes_only_an_access_receipt() {
     cli_data(&[
         "draft", "new", "march", "--as", "preparer", "--book", &b, "--json",
     ]);
+    (dir, book, b, evidence)
+}
+
+#[test]
+fn bank_preview_follows_the_advertised_posted_leg_at_the_reviewed_prefix() {
+    let (dir, book, b, evidence) = bank_preview_book("bank-follow");
+    let intent = dir.join("posted.json");
+    std::fs::write(
+        &intent,
+        r#"{"effective_date":"2026-03-15","idempotency_key":"sale","legs":[{"side":"credit","account":"4000","amount":"50.00 USD"},{"side":"debit","account":"1000","amount":"50.00 USD","memo":"SALE-1"}]}"#,
+    )
+    .unwrap();
+    cli_data(&[
+        "post",
+        "--intent",
+        intent.to_str().unwrap(),
+        "--evidence",
+        &evidence,
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let before = head(&b);
+    let mut agent = Mcp::start_with(
+        &book,
+        &[
+            "--cluster",
+            "fa.bank",
+            "--cluster",
+            "fa.orient",
+            "--grant",
+            "read",
+            "--grant",
+            "reconcile",
+        ],
+    );
+    agent.discover();
+    let envelope = |result: &JsonValue| {
+        fastmcp_rust::serde_json::from_str::<JsonValue>(
+            result["content"][1]["text"].as_str().unwrap(),
+        )
+        .unwrap()
+    };
+    let (error, out, result) = call_tool(
+        &mut agent,
+        "fa_bank_match",
+        json!({"text":OPERATING_CSV,"instrument":"OPERATING","bank_format":"csv","draft":"march"}),
+    );
+    assert!(!error, "{out}");
+    let review: JsonValue = fastmcp_rust::serde_json::from_str(&out).unwrap();
+    let proposal = &review["proposals"][0];
+    assert_eq!(proposal["leg_ordinal"], 1);
+    let meta = envelope(&result);
+    let actions = meta["next_actions"].as_array().unwrap();
+    assert_eq!(actions.len(), 1);
+    let call = &actions[0]["call"];
+    assert_eq!(call["tool"], "fa_orient_explain");
+    assert_eq!(
+        call["arguments"],
+        json!({"subject":"entry","target":format!("E:{}",proposal["entry_ref"]["vid"].as_str().unwrap()),
+               "as_known_at":review["known_at"].to_string()})
+    );
+    let (error, out, result) = call_tool(
+        &mut agent,
+        call["tool"].as_str().unwrap(),
+        call["arguments"].clone(),
+    );
+    assert!(!error, "{out}");
+    let entry: JsonValue = fastmcp_rust::serde_json::from_str(&out).unwrap();
+    let read = envelope(&result);
+    assert_eq!(read["book"], meta["book"]);
+    assert_eq!(read["coordinate"]["known_at"], review["known_at"]);
+    assert_eq!(entry["entry_digest"], proposal["entry_ref"]["entry_digest"]);
+    assert_eq!(entry["legs"][1]["account_vid"], review["account_ref"]);
+    assert_eq!(entry["legs"][1]["amount"], proposal["amount"]);
+    assert_eq!(entry["legs"][0]["account"], "4000");
+    assert_eq!(entry["evidence"][0]["document_oid"], evidence);
+    assert_eq!(agent.finish(), 0);
+    assert_eq!(
+        access_receipts_since(&b, before, "mcp-agent"),
+        ["bank match", "explain entry"]
+    );
+}
+
+#[test]
+fn bank_preview_over_stdio_matches_a_draft_and_writes_only_an_access_receipt() {
+    let (dir, book, b, evidence) = bank_preview_book("bank-preview");
     let intent = dir.join("cash.json");
     std::fs::write(&intent,r#"{"class":"Original","effective_date":"2026-03-15","idempotency_key":"draft-sale","legs":[{"side":"debit","account":"1000","amount":"50.00 USD","memo":"SALE-1"},{"side":"credit","account":"4000","amount":"50.00 USD"}]}"#).unwrap();
     let plan = cli_data(&[
@@ -3659,12 +3745,15 @@ fn bank_preview_over_stdio_matches_a_draft_and_writes_only_an_access_receipt() {
         ],
     );
     mcp.discover();
-    let (error, out, _) = call_tool(
+    let (error, out, result) = call_tool(
         &mut mcp,
         "fa_bank_match",
         json!({"text":OPERATING_CSV,"instrument":"OPERATING","bank_format":"csv","draft":"march"}),
     );
     assert!(!error, "{out}");
+    let meta: JsonValue =
+        fastmcp_rust::serde_json::from_str(result["content"][1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta["next_actions"], json!([]), "draft VID on trunk");
     let review: JsonValue = fastmcp_rust::serde_json::from_str(&out).unwrap();
     assert_eq!(review["continuity"], json!("unretained_preview"));
     assert_eq!(review["trunk_closing_difference"], json!("50.00 USD"));

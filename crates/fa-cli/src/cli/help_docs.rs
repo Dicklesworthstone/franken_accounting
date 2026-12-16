@@ -823,7 +823,7 @@ const WORKFLOWS: &[(&str, &str, &str, &[&str])] = &[
     (
         "reconcile",
         "Check cash and outstanding items",
-        "Compare source rows with fa bank status and fa bank history. Inspect proposals with fa bank match under the required authority. For CSV previews from intake with --cash-account, open the proposals page. Check source_row and append local_cash_review.selector_argv when present to read_argv for the corresponding ledger entry. Local files can disagree with book proposals. Separate unmatched rows, duplicate candidates and split settlements. Compare fa gl aging --reconcile and fa open-items with the same account and cutoff. A candidate never authorizes confirmation.",
+        "Compare source rows with fa bank status and fa bank history. Inspect proposals with fa bank match under the required authority. Follow next_actions for posted examples at known_at. For intake previews append a row's entry_selector_argv to replay.argv_prefix with the same inputs for the verified journal entry, legs and original evidence. Draft-only rows have no trunk lookup. For CSV with --cash-account, open proposals and check source_row. Append local_cash_review.selector_argv to read_argv for a local entry or local_cash_review.group_selector_argv for all competing records. Local files can disagree with book proposals. Separate unmatched rows, duplicate candidates and split settlements. Compare fa gl aging --reconcile and fa open-items with the same account and cutoff. A candidate never authorizes confirmation.",
         &["bank", "open-items", "gl"],
     ),
     (

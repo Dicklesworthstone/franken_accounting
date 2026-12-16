@@ -111,7 +111,9 @@ mod events_search;
 pub(crate) use events_search::find_event;
 use events_search::{event_cmd, search_cmd, verify_retention, verify_search};
 mod explain;
-pub(crate) use explain::{explain_cmd, render_balance_explanation, untrusted_text_json};
+pub(crate) use explain::{
+    entry_action, explain_cmd, render_balance_explanation, untrusted_text_json,
+};
 mod gl;
 pub(crate) use gl::render_due_date_aging;
 use gl::{gl_cmd, plain_gl_prefix_read};

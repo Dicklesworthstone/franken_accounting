@@ -10,6 +10,8 @@ selector_argv to read_argv for the contributing legs, then a leg's selector_argv
 to read_argv for the full entry and any proposed matches.
 Declare --cash-account to compare both sides. Use --reconcile unresolved
 for exceptions or --reconcile all for every cited movement.
+For an ambiguous movement append cash_review.group_selector_argv to
+read_argv for all competing records, then follow next_argv until null.
 Use files[].bank_preview to compare a supplied statement with an authorized
 draft through the native bank parser, without importing the statement.
 For ordinary downloads inspect files[].bank_layout, then supply independent
@@ -1036,6 +1038,10 @@ def review_cash(sides, cash_account):
               "Missing counterparts apply only to this inventory. Equal totals do not prove a match.")
 
 
+def cash_key(row):
+    return row["date"], row["unit"], row["signed_minor"]
+
+
 def reconcile(files, cash_account):
     """Compare clean sources only, without changing the import eligibility of a cash leg."""
     sides = {"ledger": defaultdict(list), "bank_candidate": defaultdict(list)}
@@ -1068,8 +1074,7 @@ def reconcile(files, cash_account):
                         by_reference[row["reference"]].append((row, citation))
                     if row["account"] != cash_account:
                         continue
-                key = (row["date"], row["unit"], row["signed_minor"])
-                sides[table["role"]][key].append((table, row, citation))
+                sides[table["role"]][cash_key(row)].append((table, row, citation))
     matches, review = review_cash(sides, cash_account)
     review["excluded"] = dict(excluded)
     # The same invoice reference often occurs on both sides of one entry.
@@ -1230,7 +1235,7 @@ def explain(result, entry, directory):
     for item in result["files"]:
         for table in item["tables"]:
             if table["role"] in ("ledger", "period_activity"):
-                rows = [r for r in table["rows"] if r["entry_id"] == entry]
+                rows = [cash_links(result, r) for r in table["rows"] if r["entry_id"] == entry]
                 if rows:
                     group = {"path": item["path"], "legs": rows, **table_context(item, table),
                              **source_context(item),
@@ -1549,44 +1554,94 @@ def account_page(result, directory, account, marker, cursor):
         start, end, more = bounds
         page.update(event="forensic_account_legs", cell=cell, sha256=item["sha256"],
                     **table_context(item, table), **source_context(item),
-                    legs=[dict(r, selector_argv=["--entry=" + r["entry_id"]]) for r in rows[start:end]],
+                    legs=[dict(cash_links(result, r), selector_argv=["--entry=" + r["entry_id"]])
+                          for r in rows[start:end]],
                     next="Append one legs[].selector_argv to read_argv for the complete entry and proposed matches.")
     page.update(offset=start, next_cursor=more, next_argv=[*base, view, "--cursor", more] if more else None)
     return page
 
 
-def reconciliation_page(result, directory, view, cursor):
+def cash_group_id(result, row):
+    decision = row["cash_review"]
+    binding = ["fa:cash-group:v1", result["manifest_sha256"], result["units_sha256"], result["options"],
+               cash_key(row), decision["bank_lines"], decision["cash_legs"]]
+    return hashlib.sha256(encoded(binding).encode()).hexdigest()
+
+
+def cash_links(result, row):
+    """Project navigation only after computing the original row and review digests."""
+    decision = row.get("cash_review")
+    if not decision or decision["status"] != "ambiguous":
+        return row
+    selector = ["--cash-group=" + cash_group_id(result, row)]
+    return dict(row, cash_review=dict(decision, group_selector_argv=selector))
+
+
+def cash_movements(result):
+    for item in result["files"]:
+        for table in item["tables"]:
+            for row in table["rows"]:
+                if "cash_review" in row:
+                    yield item, table, row
+
+
+def reconciliation_page(result, directory, view, cursor, group=None):
     review = result["reconciliation"]
-    total = review["movements" if view == "all" else "unresolved"]
-    bounds = page_bounds(result, cursor, "fa:cash-page:v1:" + view, total)
+    rows = cash_movements(result)
+    if group is None:
+        total = review["movements" if view == "all" else "unresolved"]
+        domain = "fa:cash-page:v1:" + view
+        selector = ["--reconcile", view]
+        if view == "unresolved":
+            rows = (r for r in rows if r[2]["cash_review"]["status"] != "candidate")
+    else:
+        # Always compare across the entire inventory. No tie-breaker or
+        # reference normalization is applied when exposing the alternatives.
+        members = [(item, table, row) for item, table, row in rows
+                   if row["cash_review"]["status"] == "ambiguous" and cash_group_id(result, row) == group]
+        if not members:
+            return dict(v=1, event="error", exit=8, code="cash_group_mismatch",
+                        message="cash group or interpretation changed",
+                        fix="Use the original read_argv and group_selector_argv or repeat --reconcile unresolved.")
+        total = len(members)
+        rows = iter(members)
+        domain = ["fa:cash-group-page:v1", group]
+        selector = ["--cash-group=" + group]
+    bounds = page_bounds(result, cursor, domain, total)
     if bounds is None:
         return cursor_mismatch()
     start, end, marker = bounds
     movements = []
     sources = set()
-    offset = 0
-    for item in result["files"]:
-        for table in item["tables"]:
-            for row in table["rows"]:
-                decision = row.get("cash_review")
-                if not decision or (view == "unresolved" and decision["status"] == "candidate"):
-                    continue
-                if start <= offset < end:
-                    side = "ledger" if table["role"] == "ledger" else "bank"
-                    movements.append(dict(row, side=side, path=item["path"], table=table["name"]))
-                    sources.add(item["path"])
-                    if "counterpart" in decision:
-                        sources.add(decision["counterpart"]["path"])
-                offset += 1
+    for item, table, row in islice(rows, start, end):
+        side = "ledger" if table["role"] == "ledger" else "bank"
+        movement = dict(cash_links(result, row), side=side, path=item["path"], table=table["name"])
+        if side == "ledger":
+            movement["selector_argv"] = ["--entry=" + row["entry_id"]]
+        movements.append(movement)
+        sources.add(item["path"])
+        if "counterpart" in row["cash_review"]:
+            sources.add(row["cash_review"]["counterpart"]["path"])
     base = read_argv(result, directory)
-    return dict(v=1, event="forensic_reconciliation", view=view, movements=movements, offset=start,
+    page = dict(v=1, event="forensic_reconciliation", view=view, movements=movements, offset=start,
                 reconciliation=review, options=result["options"], manifest_sha256=result["manifest_sha256"],
                 units_sha256=result["units_sha256"], read_argv=base, next_cursor=marker,
-                next_argv=[*base, "--reconcile", view, "--cursor", marker] if marker else None,
+                next_argv=[*base, *selector, "--cursor", marker] if marker else None,
                 sources={f["path"]: f["sha256"] for f in result["files"] if f["path"] in sources},
                 selector_argv={"sources": {p: ["--file=" + p] for p in sources},
                                "entries": [["--entry=" + eid] for eid in dict.fromkeys(
                                    r["entry_id"] for r in movements if r["side"] == "ledger")]})
+    if group is not None:
+        first = members[0][2]
+        decision = first["cash_review"]
+        page.update(event="forensic_cash_group", view="ambiguous",
+                    group=dict(id=group, cash_account=review["cash_account"], date=first["date"],
+                               unit=first["unit"], signed_minor=first["signed_minor"], movements=total,
+                               bank_lines=decision["bank_lines"], cash_legs=decision["cash_legs"]),
+                    scope="All competing movements on this date for one account, currency and signed amount. "
+                          "No counterpart selected. Reconciliation totals cover the entire inventory.",
+                    next="Follow next_argv until null. Append a ledger movement's selector_argv to read_argv.")
+    return page
 
 
 def issue_page(result, directory, code, cursor):
@@ -1623,6 +1678,9 @@ def issue_page(result, directory, code, cursor):
             paths.add(full["ledger"]["path"])
         if "entry_id" in full:
             full["selector_argv"] = ["--entry=" + full["entry_id"]]
+        if full["code"] == "ambiguous_match":
+            row = next(r for r in origin["rows"] if r["row"] == full["row"])
+            full["group_selector_argv"] = ["--cash-group=" + cash_group_id(result, row)]
         issues.append(full)
     sources = {f["path"]: f["sha256"] for f in result["files"] if f["path"] in paths}
     return dict(v=1, event="forensic_issues", code=code, issues=issues, total=total, counts=result["counts"],
@@ -1778,6 +1836,7 @@ def main(argv=None):
     pages = parser.add_mutually_exclusive_group()
     pages.add_argument("--reconcile", choices=("unresolved", "all"),
                        help="page both sides of --cash-account, with citations and per-unit differences")
+    pages.add_argument("--cash-group", help="inspect all tied bank lines and ledger legs via group_selector_argv")
     pages.add_argument("--accounts", action="store_true", help="page debits, credits and net by source and account")
     pages.add_argument("--account", help="same as --accounts for one exact account code, across entities and units")
     pages.add_argument("--cell", help="read a source movement's legs via read_argv + cells[].selector_argv")
@@ -1798,6 +1857,7 @@ def main(argv=None):
         target = args.pop("file")
         cursor = args.pop("cursor")
         review = args.pop("reconcile")
+        cash_group = args.pop("cash_group")
         issues = args.pop("issues")
         account = args.pop("account")
         cell = args.pop("cell")
@@ -1814,13 +1874,16 @@ def main(argv=None):
             raise Usage("invalid --cell", "Append one cells[].selector_argv from --accounts to read_argv.")
         if table is not None and group is None:
             raise Usage("--table requires --group", "Run files[].tables[].group_argv unchanged.")
-        if review and (not args["cash_account"] or target is not None or entry is not None or args["detail"]):
+        if cash_group is not None:
+            check_digest("--cash-group", cash_group, "group_selector_argv")
+        if (review or cash_group) and (not args["cash_account"] or target is not None or entry is not None
+                                      or args["detail"]):
             raise Usage("--reconcile needs a cash account and a separate view",
                         "Use --cash-account CODE --reconcile unresolved or all. Follow next_argv for more movements.")
         if group is not None and (target is None or expected is None):
             raise Usage("--group needs --file and --expect-manifest",
                         "Run files[].group_argv or the ranged rehearsal's group_argv without a shell.")
-        if entry is not None or target is not None or review or movements or issues is not None:
+        if entry is not None or target is not None or review or cash_group or movements or issues is not None:
             args["detail"] = True
         result = scan(**args, issue_cells=issues is not None)
         if result["event"] == "error":
@@ -1835,8 +1898,8 @@ def main(argv=None):
             result = issue_page(result, args["directory"], issues, cursor)
         elif movements:
             result = account_page(result, args["directory"], account, cell, cursor)
-        elif review:
-            result = reconciliation_page(result, args["directory"], review, cursor)
+        elif review or cash_group:
+            result = reconciliation_page(result, args["directory"], review, cursor, cash_group)
         elif entry is not None:
             result = explain(result, entry, args["directory"])
             result["read_argv"] = read_argv(result, args["directory"])

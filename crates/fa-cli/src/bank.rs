@@ -883,6 +883,28 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
     };
     let source_at = review.map_or(report.known_at, |r| r.trunk.known_at);
+    // One posted example per section keeps the envelope bounded even for
+    // long statements. A rehearsal VID is never a trunk lookup target.
+    let mut excluded: BTreeSet<_> = review
+        .into_iter()
+        .flat_map(|r| r.draft_entries.iter().map(|entry| entry.vid))
+        .collect();
+    let mut actions = Vec::new();
+    let mut linked = BTreeSet::new();
+    let mut link = |section: &'static str, index: usize, entry: &fa_model::EntryRef, leg: u16| {
+        if !matches!(&book, crate::cli::BookRef::Replay { .. })
+            && !linked.contains(section)
+            && excluded.insert(entry.vid)
+        {
+            linked.insert(section);
+            actions.push(crate::cli::entry_action(
+                "entry",
+                entry.vid,
+                source_at,
+                &format!("Inspect {section}[{index}] cash leg {leg} and its original evidence. This read confirms no match."),
+            ));
+        }
+    };
     // Only native active claims can remove resources from eligibility. Greedy
     // proposals must not manufacture uniqueness for another statement line.
     let consumed_cash_legs: BTreeSet<_> = report.consumed_cash_legs.iter().copied().collect();
@@ -963,6 +985,9 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let candidate_ordinal = recorded
             .map(|recorded| recorded.confirmation.candidate_ordinal)
             .or_else(|| selected.map(|candidate| candidate.candidate.entry_ordinal));
+        if let (Some(entry), Some(leg)) = (&entry_ref, leg_ordinal) {
+            link("proposals", rows.len(), entry, leg);
+        }
         let confirmation_command = if review.is_none() && selected.is_some() && eligible.is_unique()
         {
             s(format!(
@@ -1066,6 +1091,12 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         {
             continue;
         }
+        link(
+            "outstanding",
+            outstanding.len(),
+            &candidate.candidate.entry_ref,
+            candidate.leg_ordinal,
+        );
         outstanding.push(obj(vec![
             (
                 "entry_ref",
@@ -1202,6 +1233,12 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let unit = report.manifest.unit;
         let mut suggestions = Vec::new();
         for advice in review.date_suggestions()? {
+            link(
+                "date_suggestions",
+                suggestions.len(),
+                &advice.entry_ref,
+                advice.leg_ordinal,
+            );
             let card = advice
                 .decision_card
                 .canonical_bytes()
@@ -1342,7 +1379,7 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         } else {
             "After authorized promotion run bank match again without --draft.".to_owned()
         };
-        ctx.out.event("bank_draft_matches_proposed", fields, &format!(
+        ctx.out.event_with_actions("bank_draft_matches_proposed", fields, &format!(
             "draft {} at {} for {} with {} planned entries. Closing difference changes from {} to {}. Unique exact proposals include {} unchanged and {} added. {} lost uniqueness. {matched} proposed, {ambiguous_count} ambiguous, {unmatched_count} unmatched, {confirmed_count} previously confirmed, {occupied_count} occupied. {suggestion_count} date suggestions for ambiguous lines. Review only. {next}",
             review.source.body().name, source_at.0, report.account_code, review.draft_entries.len(),
             render_amount(review.trunk.closing_difference, report.manifest.unit, &book)?,
@@ -1350,13 +1387,13 @@ fn match_statement(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             review.comparison.unchanged_exact_lines.len(),
             review.comparison.added_exact_lines.len(),
             review.comparison.lost_exact_lines.len(),
-        ));
+        ), &actions);
         return Ok(());
     }
-    ctx.out.event("bank_matches_proposed", fields, &format!(
+    ctx.out.event_with_actions("bank_matches_proposed", fields, &format!(
         "bank statement for {} at {}: {matched} exact proposals, {confirmed_count} active confirmations, {occupied_count} lines claimed under another retained interpretation, {ambiguous_count} ambiguous bank lines requiring review, {unmatched_count} unmatched bank lines, {outstanding_count} unmatched book candidates; candidate search: {candidate_window}; outstanding inventory completeness is unestablished",
         report.account_code, report.known_at.0,
-    ));
+    ), &actions);
     Ok(())
 }
 

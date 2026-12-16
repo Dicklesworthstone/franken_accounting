@@ -149,6 +149,14 @@ options on subsequent calls. Review unresolved rows and exact duplicate, invoice
 and statement references before selecting a source. The manifest commits to the
 relative paths and original bytes. Preserve the options and unit digest separately.
 
+For an ambiguous payment, append `cash_review.group_selector_argv` on the
+reconciliation movement to `read_argv`. A finding from `--issues=ambiguous_match`
+also carries `group_selector_argv`. Follow `next_argv` to inspect every
+eligible bank line and cash leg with the same date, currency and signed
+amount. Check `group.bank_lines` and `group.cash_legs` against the pages.
+Use a ledger movement's `selector_argv` to open its complete journal entry.
+Excluded tables stay outside this comparison.
+
 For running balances, `balance_checks` reports direction and the number
 of adjacent balances checked per currency. Descending dates imply a
 newest-first export. Equal dates alone preserve source order. Inspect
@@ -213,9 +221,39 @@ With `--cash-account`, inspect `local_cash_review` separately from native
 `status`. A native proposal can disagree with the local ledger. Append
 `local_cash_review.selector_argv` when present to that response's
 `read_argv` to inspect the entire candidate or conflicting ledger entry.
-Ambiguous groups have no selected counterpart. Replay requires the same
+For ties, append `local_cash_review.group_selector_argv` to `read_argv`
+to inspect all alternatives. No counterpart is selected. Replay requires the same
 independent controls for a custom layout. The replay prefix omits those
 controls and the token path.
+
+For any statement format, follow a posted cash leg without reconstructing
+a command from the bank's text. Use the same `prefix` as for the page.
+
+```python
+section = next(s for s in review["pages"] if s["name"] == "proposals")
+page = read(prefix + section["selector_argv"])["page"]
+for row in page["rows"]:
+    if "entry_selector_argv" in row:
+        trace = read(prefix + row["entry_selector_argv"])
+        selected = trace["selection"]
+        entry = trace["entry"]
+        cash = entry["legs"][selected["leg_ordinal"]]
+        inspect_entry(cash, entry["legs"], entry["evidence"], entry["superseded_by"])
+```
+
+The selector checks the full comparison, section and row before calling
+`fa explain entry` at `native.known_at`. The driver verifies the posted
+identity, account, leg, direction and amount. A proposed or ambiguous
+match remains a candidate. A date suggestion identifies an alternative.
+An outstanding leg need not have a corresponding statement line.
+`entry_scope=draft` identifies a rehearsal with no posted lookup.
+For corrections at the same prefix, pass `trace["lineage_argv"]` to
+`fa` with the same book and token. Current evidence reviews can be later.
+
+Direct `fa bank match` results also include bounded `next_actions` for
+posted examples. With the bank and orientation tools enabled, an MCP
+agent can use the second response block's `next_actions[].call` when
+present. Check the returned entry digest and indexed leg against the row.
 
 Keep `manifest_sha256` for the input inventory, `native.manifest_oid` for
 the native statement interpretation, and `review_sha256` for the complete

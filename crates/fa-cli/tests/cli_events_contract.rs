@@ -275,6 +275,9 @@ fn agent_forensic_routes_are_discoverable() {
         }
         if args.contains(&"reconcile") {
             assert!(out.contains("source_row") && out.contains("local_cash_review.selector_argv"));
+            assert!(out.contains("local_cash_review.group_selector_argv"));
+            assert!(out.contains("entry_selector_argv") && out.contains("replay.argv_prefix"));
+            assert!(out.contains("next_actions") && out.contains("known_at"));
         }
         if args.contains(&"verify") {
             assert!(out.contains("fa-verify help report --json"));

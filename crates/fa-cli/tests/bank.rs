@@ -576,9 +576,16 @@ mod bank_draft {
 
     #[test]
     fn forensic_intake_replays_the_original_statement_on_an_issued_agent_draft() {
+        fn argv<'a>(object: &'a Json, key: &str) -> Vec<&'a str> {
+            rows(object, key)
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect()
+        }
         let f = close_run::portfolio_fixture();
         let instrument = close_run::register_bank(&f, "OPERATING", "1000");
-        f.post("wire", "2026-03-05", "debit", "125.00", "WIRE-125");
+        let wire = f.post("wire", "2026-03-05", "debit", "125.00", "WIRE-125");
+        let wire_id = text(data(&wire), "vid");
         let token = f.dir.join("reviewer.token");
         let token = token.to_str().unwrap();
         let mut issue = vec![
@@ -671,7 +678,8 @@ mod bank_draft {
         assert_eq!(integer(native, "proposed_count"), 1);
         assert_eq!(text(native, "closing_difference"), "0.00 USD");
         assert_eq!(head(&f.book) - before, access_events_since(&f.book, before));
-        f.post("later", "2026-03-07", "credit", "5.00", "OTHER");
+        let later = f.post("later", "2026-03-07", "credit", "5.00", "OTHER");
+        let later_id = text(data(&later), "vid");
         let replay = first.get("replay").unwrap();
         let page = preview(replay, &["--bank-page", "proposals"], 0);
         assert_eq!(page.get("native"), Some(native));
@@ -684,8 +692,42 @@ mod bank_draft {
             text(line.get("reference").unwrap(), "untrusted_content"),
             "WIRE-125"
         );
+        assert_eq!(text(line, "entry_scope"), "posted");
+        let selector = argv(line, "entry_selector_argv");
+        let traced = preview(replay, &selector, 0);
+        assert_eq!(text(&traced, "event"), "analysis_bank_entry");
+        assert_eq!(traced.get("review_sha256"), first.get("review_sha256"));
+        let at = integer(native, "known_at");
+        assert_eq!(integer(traced.get("coordinate").unwrap(), "known_at"), at);
+        let posted = traced.get("entry").unwrap();
+        assert_eq!(text(posted, "vid"), wire_id);
+        assert_eq!(
+            posted.get("entry_digest"),
+            line.get("entry_ref").unwrap().get("entry_digest")
+        );
+        assert_eq!(integer(traced.get("selection").unwrap(), "leg_ordinal"), 0);
+        let legs = rows(posted, "legs");
+        assert_eq!(legs.len(), 2);
+        assert_eq!(text(&legs[0], "side"), "debit");
+        assert_eq!(text(&legs[0], "amount"), "125.00 USD");
+        assert_eq!(text(&legs[1], "account"), "4000");
+        assert_eq!(
+            text(&rows(posted, "evidence")[0], "document_oid"),
+            f.evidence
+        );
+        assert!(!traced.render().contains(later_id));
         let current = preview(action, &select, 0);
         assert_ne!(current.get("review_sha256"), first.get("review_sha256"));
+        let latest = current.get("replay").unwrap();
+        assert_eq!(text(&preview(latest, &selector, 8), "event"), "error");
+        let outstanding = preview(latest, &["--bank-page", "outstanding"], 0);
+        let extra = &rows(outstanding.get("page").unwrap(), "rows")[0];
+        let credit = preview(latest, &argv(extra, "entry_selector_argv"), 0);
+        assert_eq!(text(credit.get("entry").unwrap(), "vid"), later_id);
+        assert_eq!(
+            text(credit.get("selection").unwrap(), "section"),
+            "outstanding"
+        );
         let (rc, missing) = run_privileged(
             &f.book,
             &["bank", "match", "--import", text(native, "manifest_oid")],
@@ -714,6 +756,8 @@ mod bank_draft {
                 "Journal ID,Date,Account,Amount,Currency,Reference\n",
                 "SALE,2026-03-05,1000,125.00,USD,WIRE-125\n",
                 "SALE,2026-03-05,4000,-125.00,USD,WIRE-125\n",
+                "SECOND,2026-03-05,1000,125.00,USD,WIRE-125\n",
+                "SECOND,2026-03-05,4000,-125.00,USD,WIRE-125\n",
                 "FEE,2026-03-07,1000,-5.00,USD,DIFFERENT\n",
                 "FEE,2026-03-07,5000,5.00,USD,DIFFERENT\n"
             ),
@@ -769,6 +813,18 @@ mod bank_draft {
         assert_eq!(text(&proposals[1], "direction"), "outflow");
         assert_eq!(text(&proposals[1], "amount"), "5.00 USD");
         assert_eq!(text(&proposals[1], "status"), "proposed");
+        let mut follow = vec!["--statement", controls];
+        follow.extend(argv(&proposals[1], "entry_selector_argv"));
+        let traced = preview_source(download, replay, &follow, 0);
+        let selected = traced.get("selection").unwrap();
+        assert_eq!(integer(selected, "source_row"), 4);
+        assert_eq!(integer(selected, "line_ordinal"), 2);
+        assert_eq!(text(selected, "status"), "proposed");
+        assert_eq!(text(selected, "local_status"), "conflict");
+        let fee = traced.get("entry").unwrap();
+        assert_eq!(text(fee, "vid"), later_id);
+        assert_eq!(text(&rows(fee, "legs")[0], "side"), "credit");
+        assert_eq!(text(&rows(fee, "legs")[1], "account"), "6000");
         let local = proposals[1].get("local_cash_review").unwrap();
         assert_eq!(text(local, "status"), "conflict");
         let prefix = rows(&page, "read_argv");
@@ -777,24 +833,52 @@ mod bank_draft {
             scripts.join("forensic_intake.py").to_str()
         );
         assert_eq!(prefix[3].as_str(), Some(download));
-        let entry = invoke(
-            Command::new("python3")
-                .arg("-B")
-                .arg(scripts.join("forensic_intake.py"))
-                .arg(download)
-                .args(prefix[4..].iter().map(|v| v.as_str().unwrap()))
-                .args(
-                    rows(local, "selector_argv")
-                        .iter()
-                        .map(|v| v.as_str().unwrap()),
-                ),
-            0,
-        );
+        let read = |decision: &Json, key: &str| {
+            invoke(
+                Command::new("python3")
+                    .arg("-B")
+                    .arg(scripts.join("forensic_intake.py"))
+                    .arg(download)
+                    .args(prefix[4..].iter().map(|v| v.as_str().unwrap()))
+                    .args(argv(decision, key)),
+                0,
+            )
+        };
+        let competing = proposals[0].get("local_cash_review").unwrap();
+        assert_eq!(text(competing, "status"), "ambiguous");
+        assert!(competing.get("selector_argv").is_none());
+        let group = read(competing, "group_selector_argv");
+        assert_eq!(text(&group, "event"), "forensic_cash_group");
+        let peers = rows(&group, "movements");
+        assert_eq!(peers.len(), 3);
+        assert_eq!(text(&peers[1], "entry_id"), "SALE");
+        assert_eq!(text(&peers[2], "entry_id"), "SECOND");
+        let entry = read(local, "selector_argv");
         assert_eq!(text(&entry, "entry_id"), "FEE");
         assert_eq!(rows(&rows(&entry, "groups")[0], "legs").len(), 2);
         assert_eq!(
             text(entry.get("sources").unwrap(), "bank.csv"),
             text(input, "sha256")
+        );
+        assert_eq!(head(&f.book) - before, access_events_since(&f.book, before));
+
+        // A later correction must not appear in either historical read.
+        ok(&f.book, &["reverse", later_id, "--reason", "WrongAmount"]);
+        let current = ok(&f.book, &["explain", "entry", later_id]);
+        assert_eq!(rows(data(&current), "superseded_by").len(), 1);
+        let before = head(&f.book);
+        assert_eq!(preview_source(download, replay, &follow, 0), traced);
+        assert!(rows(fee, "superseded_by").is_empty());
+        let mut lineage = vec!["--token", token];
+        lineage.extend(argv(&traced, "lineage_argv"));
+        assert_eq!(lineage.pop(), Some("--json"));
+        let history = ok(&f.book, &lineage);
+        assert_eq!(text(&history, "event"), "lineage_explained");
+        assert_eq!(text(data(&history), "query_entry"), later_id);
+        assert_eq!(rows(data(&history), "steps").len(), 1);
+        assert_eq!(
+            integer(data(&history), "known_at"),
+            integer(review.get("native").unwrap(), "known_at")
         );
         assert_eq!(head(&f.book) - before, access_events_since(&f.book, before));
     }
@@ -1299,6 +1383,17 @@ mod bank_draft {
         assert_eq!(integer(data(&ordinary), "unmatched_count"), 2);
         let first = review("march-a");
         let a = data(&first);
+        for result in [&ordinary, &first] {
+            let actions = rows(result, "next_actions");
+            assert_eq!(actions.len(), 1, "one posted example for 18 posted sales");
+            assert_eq!(
+                text(&actions[0], "command"),
+                format!(
+                    "fa explain entry E:{} --as-known-at {at} --json",
+                    expected[0]
+                )
+            );
+        }
         let supplied = preview(
             &f,
             &[

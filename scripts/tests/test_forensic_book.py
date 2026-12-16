@@ -189,6 +189,16 @@ class ForensicBook(unittest.TestCase):
 
         self.assertIn("--fa PATH", run([*prefix, *select], 4))
         self.assertIn("--instrument", run(prefix, 2))
+        pin = "41." + "a" * 64 + "." + "b" * 64
+        selector = book.entry_selector("b" * 64, "proposals", 12)
+        for extra in ([], ["--bank-replay", pin, "--bank-page", "proposals"],
+                      ["--bank-replay", pin, "--cursor", "other"]):
+            run([*prefix, *select, *extra, "--bank-entry", selector], 2)
+        for change in ("draft_entries.12.", "proposals.012.", "proposals.-1.", "proposals.99999999999."):
+            run([*prefix, *select, "--bank-replay", pin, "--bank-entry", change + "f" * 64], 2)
+        for change in (selector.replace("12.", "11."), selector.replace("proposals", "outstanding"),
+                       book.entry_selector("c" * 64, "proposals", 12)):
+            run([*prefix, *select, "--bank-replay", pin, "--bank-entry", change], 8)
         for option in (["--document", "d" * 64], ["--expect-proposal", "a" * 64], ["--entry-offset", "0"],
                        ["--entry-limit", "1"], ["--table", "csv"], ["--expect-group", "bad"],
                        ["--bank-page", "proposals"], ["--bank-replay", "HEAD"], ["--cursor", "invalid"]):
@@ -316,9 +326,10 @@ class ForensicBook(unittest.TestCase):
         # The bank integration target exercises the actual parser and issued token.
         item = dict(path="original.ofx", preview_format="ofx", sha256="1" * 64)
         args = SimpleNamespace(draft="march", instrument="BANK", directory=self.root, cash_account="1000",
-                               bank_page=None, bank_replay=None, cursor=None)
+                               bank_page=None, bank_replay=None, bank_entry=None, cursor=None)
         decisions = [dict(line_ordinal=i, decision_card=f"{i:02x}", ambiguous=i == 13,
-                          confirmation_command=None, status="unmatched") for i in range(1, 26)]
+                          confirmation_command=None, status="unmatched", entry_ref=None, leg_ordinal=None)
+                     for i in range(1, 26)]
         data = dict(continuity="unretained_preview", draft_source=None, confirmed=False, manifest_oid="2" * 64,
                     name="march", instrument="BANK", account="1000", known_at=41,
                     line_count=25, proposed_count=0, unmatched_count=25, occupied_count=0, confirmed_count=0,
@@ -328,7 +339,8 @@ class ForensicBook(unittest.TestCase):
 
         def project():
             return book.bank_result(args, self.scan, item, dict(
-                book="review", event="bank_draft_matches_proposed", data=data))
+                book="review", event="bank_draft_matches_proposed", data=data,
+                coordinate=dict(branch="trunk", known_at=41)))
 
         summary = project()
         self.assertNotIn("proposals", summary["native"])
@@ -374,6 +386,112 @@ class ForensicBook(unittest.TestCase):
         decisions[0]["confirmation_command"] = "forbidden"
         with self.assertRaisesRegex(book.Refused, "inconsistent"):
             project()
+
+    def test_posted_selectors_use_absolute_rows_and_never_resolve_scratch_entries(self):
+        item = dict(path="march.ofx", preview_format="ofx", sha256="1" * 64)
+        args = SimpleNamespace(draft="march", instrument="BANK", directory=self.root, cash_account=None,
+                               bank_page=None, bank_replay=None, bank_entry=None, cursor=None)
+        refs = [dict(vid=f"{i:032x}", entry_digest=f"{i:064x}") for i in range(1, 15)]
+        decisions = [dict(line_ordinal=i, entry_ref=ref, leg_ordinal=1, status="proposed",
+                          ambiguous=i == 13, confirmation_command=None) for i, ref in enumerate(refs, 1)]
+        data = dict(continuity="unretained_preview", draft_source=None, confirmed=False, manifest_oid="2" * 64,
+                    name="march", instrument="BANK", account="1000", known_at=41, rehearsal_known_at=55,
+                    line_count=14, proposed_count=14, unmatched_count=0, occupied_count=0, confirmed_count=0,
+                    outstanding_count=0, ambiguous_count=1, proposals=decisions, outstanding=[],
+                    date_suggestions=[], draft_entries=[refs[-1]], unchanged_exact_lines=[],
+                    added_exact_lines=[14], lost_exact_lines=[])
+        native = dict(book="review", event="bank_draft_matches_proposed", data=data,
+                      coordinate=dict(branch="trunk", known_at=41))
+
+        def project():
+            return book.bank_result(args, self.scan, item, native)
+
+        initial = book.digest(native)
+        review = project()
+        args.bank_replay = review["replay"]["argv_prefix"][-1]
+        args.bank_page = "proposals"
+        args.cursor = project()["page"]["next_selector_argv"][-1]
+        real, scratch = project()["page"]["rows"]
+        self.assertEqual(real["entry_scope"], "posted")
+        self.assertTrue(real["ambiguous"])
+        flag, selector = real["entry_selector_argv"]
+        self.assertEqual(flag, "--bank-entry")
+        self.assertTrue(selector.startswith("proposals.12."))
+        self.assertEqual(scratch["entry_scope"], "draft")
+        self.assertNotIn("entry_selector_argv", scratch)
+        self.assertEqual(initial, book.digest(native))
+        args.bank_page, args.cursor = None, None
+        for index in (13, 14, 900):
+            args.bank_entry = book.entry_selector(review["review_sha256"], "proposals", index)
+            with self.assertRaisesRegex(book.Refused, "no posted entry"):
+                project()
+        args.bank_entry = None
+        for field, value in (("known_at", 55), ("branch", "draft:march")):
+            with self.assertRaisesRegex(book.Refused, "inconsistent"):
+                book.bank_result(args, self.scan, item, dict(native, coordinate=dict(native["coordinate"], **{field: value})))
+
+    def test_bank_targets_reject_inconsistent_refs_even_across_sections(self):
+        posted = dict(vid="b" * 32, entry_digest="a" * 64)
+        scratch = dict(vid="c" * 32, entry_digest="d" * 64)
+        row = dict(entry_ref=posted, leg_ordinal=1, status="proposed")
+        raw = dict(proposals=[row], outstanding=[], date_suggestions=[], draft_entries=[scratch])
+        invalid = book.Refused("invalid target", "check preview")
+        self.assertEqual(book.bank_targets(raw, invalid), {scratch["vid"]})
+        for change in (dict(leg_ordinal=True), dict(leg_ordinal=-1), dict(leg_ordinal=65536),
+                       dict(entry_ref=None), dict(entry_ref=dict(posted, vid="E:abc")),
+                       dict(entry_ref=dict(posted, entry_digest="a" * 63)), dict(status="occupied"),
+                       dict(entry_ref=scratch, status="confirmed")):
+            with self.subTest(change=change), self.assertRaises(book.Refused):
+                book.bank_targets(dict(raw, proposals=[dict(row, **change)]), invalid)
+        for change in (dict(draft_entries=[scratch, scratch]),
+                       dict(outstanding=[dict(row, entry_ref=dict(scratch, entry_digest="f" * 64))]),
+                       dict(date_suggestions=[dict(row, entry_ref=dict(posted, entry_digest="e" * 64))])):
+            with self.assertRaises(book.Refused):
+                book.bank_targets(dict(raw, **change), invalid)
+
+    def test_posted_leg_binds_authority_prefix_original_entry_and_exact_leg(self):
+        ref = dict(vid="b" * 32, entry_digest="a" * 64)
+        line = dict(line_ordinal=9, booking_date="2026-03-05", amount="5.00 USD", direction="outflow",
+                    ambiguous=True, status="proposed", entry_ref=ref, leg_ordinal=1)
+        native = dict(book="A", authority=dict(principal="reviewer"),
+                      data=dict(known_at=41, account="1000", account_ref="c" * 32,
+                                date_window=3, proposals=[line]))
+        cash = dict(ordinal=1, account="1000", account_vid="c" * 32, amount="5.00 USD", side="credit")
+        other = dict(ordinal=0, account="6000", account_vid="d" * 32, amount="5.00 USD", side="debit")
+        entry = dict(**ref, legs=[other, cash], recorded_at=39, effective_date="2026-03-04",
+                     evidence=[dict(document_oid="e" * 64)], supersedes=[], superseded_by=[])
+        receipt = dict(event="entry_explained", book="A", authority=native["authority"],
+                       coordinate=dict(branch="trunk", known_at=41), data=entry)
+
+        def check(rows):
+            return book.posted_leg(native, "proposals", line, rows)
+
+        self.assertEqual(check([receipt]), (entry, line))
+        for response in ([], [receipt, receipt], [dict(receipt, event="entry_read")], [dict(receipt, book="B")],
+                         [dict(receipt, authority=dict(principal="other"))],
+                         [dict(receipt, coordinate=dict(branch="draft:march", known_at=41))],
+                         [dict(receipt, coordinate=dict(branch="trunk", known_at=42))]):
+            with self.assertRaises(book.Refused):
+                check(response)
+        for change in (dict(vid="e" * 32), dict(entry_digest="f" * 64), dict(recorded_at=42),
+                       dict(recorded_at=True), dict(legs=[cash, other]), dict(effective_date="2026-03-01"),
+                       dict(evidence=None), dict(superseded_by=None)):
+            with self.subTest(change=change), self.assertRaises(book.Refused):
+                check([dict(receipt, data=dict(entry, **change))])
+        for change in (dict(account="1001"), dict(account_vid="f" * 32), dict(ordinal=True), dict(ordinal=0),
+                       dict(side="debit"), dict(amount="5.01 USD"), dict(amount="5.00 EUR")):
+            with self.subTest(change=change), self.assertRaises(book.Refused):
+                check([dict(receipt, data=dict(entry, legs=[other, dict(cash, **change)]))])
+        advice = dict(line_ordinal=9, entry_ref=ref, leg_ordinal=1, date_delta_days=1)
+        self.assertEqual(book.posted_leg(native, "date_suggestions", advice, [receipt]), (entry, line))
+        for change in (dict(line_ordinal=10), dict(date_delta_days=0)):
+            with self.assertRaises(book.Refused):
+                book.posted_leg(native, "date_suggestions", dict(advice, **change), [receipt])
+        extra = dict(entry_ref=ref, leg_ordinal=1, amount="5.00 USD", effective_date="2026-03-04", side="Credit")
+        self.assertEqual(book.posted_leg(native, "outstanding", extra, [receipt]), (entry, extra))
+        for change in (dict(side="Debit"), dict(effective_date="2026-03-05")):
+            with self.assertRaises(book.Refused):
+                book.posted_leg(native, "outstanding", dict(extra, **change), [receipt])
 
     def test_proposal_retains_exact_rows_and_units(self):
         original, = self.scan["files"]

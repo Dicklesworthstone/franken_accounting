@@ -114,10 +114,11 @@ class IntakeTests(unittest.TestCase):
                 self.assertEqual(event["flags"]["--date-order"]["choices"], ["MDY", "DMY"])
                 self.assertIn("--entry", event["mutually_exclusive"][0]["flags"])
                 self.assertEqual(set(event["mutually_exclusive"][1]["flags"]),
-                                 {"--accounts", "--account", "--cell", "--reconcile", "--issues"})
+                                 {"--accounts", "--account", "--cell", "--reconcile", "--cash-group", "--issues"})
             elif name == "forensic_book.py":
                 self.assertTrue(event["flags"]["--document"]["repeatable"])
                 self.assertTrue(event["flags"]["--token"]["required"])
+                self.assertIn("--bank-entry", event["flags"])
                 self.assertIn("--expect-proposal", event["flags"]["--draft"]["help"])
                 self.assertIn({"flags": ["--document", "--bank-preview"], "required": True},
                               event["mutually_exclusive"])
@@ -644,6 +645,80 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(report["reconciliation"]["by_side"], {"bank": {"ambiguous": 2}, "ledger": {"ambiguous": 2}})
         self.assertEqual(len(report["movements"]), 4)
         self.assertTrue(all("counterpart" not in r["cash_review"] for r in report["movements"]))
+        selectors = [r["cash_review"]["group_selector_argv"] for r in report["movements"]]
+        self.assertEqual(selectors, [selectors[0]] * 4)
+        expanded = self.follow_intake(report["read_argv"] + selectors[0])
+        self.assertEqual(expanded["group"]["movements"], 4)
+        self.assertIsNone(expanded["next_argv"])
+        self.assertEqual(expanded["movements"], report["movements"])
+
+    def test_cash_group_pages_include_all_and_only_the_tied_movements(self):
+        opts = ["--cash-account=1000", "--bank-positive=credit"]
+        lines = (["01,19.46,USD"] * 13 + ["01,-19.46,USD"] * 2
+                 + ["01,19.46,EUR"] * 2 + ["02,19.46,USD"] * 2)
+        self.add("bank.csv", "Date,Amount,Currency,Reference,Memo\n" + "".join(
+            f"2025-03-{line},REUSED,receipt {i}\n" for i, line in enumerate(lines)))
+        # Identical physical rows are a separate intake issue. Their table stays excluded.
+        self.add("repeated.csv", "Date,Amount,Currency,Reference\n" + "2025-03-01,19.46,USD,REUSED\n" * 2)
+        self.add("extra.csv", "Date,Amount,Currency,Reference\n2025-03-01,19.46,USD,OTHER\n")
+        ledger = "Journal ID,Date,Account,Amount,Currency,Reference\n"
+        for index, (day, unit, amt, acct) in enumerate(
+                [("01", "USD", "19.46", "1000")] * 11 + [
+                    ("01", "USD", "-19.46", "1000"), ("01", "EUR", "19.46", "1000"),
+                    ("02", "USD", "19.46", "1000"), ("01", "USD", "19.46", "1001")]):
+            opposite = amt[1:] if amt.startswith("-") else "-" + amt
+            ledger += (f"--e={index},2025-03-{day},{acct},{amt},{unit},REUSED\n"
+                       f"--e={index},2025-03-{day},4000,{opposite},{unit},REUSED\n")
+        self.add("ledger.csv", ledger)
+        issues = self.run_cli(*opts, "--issues=ambiguous_match")
+        marker = issues["issues"][0]["group_selector_argv"]
+        self.assertEqual(issues["total"], 20)
+        self.assertEqual(len(marker), 1)
+        self.assertRegex(marker[0], r"^--cash-group=[0-9a-f]{64}$")
+        page = self.follow_intake(issues["read_argv"] + marker)
+        group = page["group"]
+        self.assertEqual(page["event"], "forensic_cash_group")
+        self.assertEqual(group, dict(id=marker[0].split("=")[1], cash_account="1000", date="2025-03-01",
+                                     signed_minor="1946", unit="USD", bank_lines=14, cash_legs=11, movements=25))
+        self.assertEqual(page["reconciliation"]["movements"], 34)
+        self.assertEqual(page["reconciliation"]["excluded"], {"bank_candidate_tables": 1})
+        first_cursor = page["next_cursor"]
+        selected = []
+        for offset, count in ((0, 12), (12, 12), (24, 1)):
+            self.assertEqual(page["group"], group)
+            self.assertEqual(page["offset"], offset)
+            self.assertEqual(len(page["movements"]), count)
+            for row in page["movements"]:
+                self.assertEqual(row["cash_review"]["group_selector_argv"], marker)
+                self.assertNotIn("counterpart", row["cash_review"])
+                self.assertNotIn("selector_argv", row["cash_review"])
+                path = row["path"]
+                self.assertEqual(page["sources"][path], hashlib.sha256((self.root / path).read_bytes()).hexdigest())
+                selected.append((path, row["row"]))
+            if page["next_argv"]:
+                page = self.follow_intake(page["next_argv"])
+        self.assertIsNone(page["next_argv"])
+        self.assertEqual(selected, [("bank.csv", i) for i in range(2, 15)] + [("extra.csv", 2)]
+                         + [("ledger.csv", i) for i in range(2, 24, 2)])
+        last, = page["movements"]
+        entry = self.follow_intake(page["read_argv"] + last["selector_argv"])
+        self.assertEqual(entry["entry_id"], "--e=10")
+        cash, revenue = entry["groups"][0]["legs"]
+        self.assertEqual(cash["cash_review"]["group_selector_argv"], marker)
+        self.assertNotIn("cash_review", revenue)
+        self.assertFalse(entry["match_candidates"])
+        other = self.run_cli(*opts, "--entry=--e=11")["groups"][0]["legs"][0]["cash_review"]["group_selector_argv"]
+        self.assertNotEqual(marker, other)
+        for selection in (other, ["--reconcile=unresolved"]):
+            self.assertEqual(self.run_cli(*opts, *selection, "--cursor", first_cursor, exit_code=8)["code"],
+                             "cursor_mismatch")
+        for changed in (["--source-system=elsewhere", *opts], [opts[0], "--bank-positive=debit"]):
+            self.assertEqual(self.run_cli(*changed, *marker, exit_code=8)["code"], "cash_group_mismatch")
+        for flags in ([], [*opts, "--detail"], [*opts, "--reconcile=all"], [*opts, "--entry=--e=10"]):
+            self.run_cli(*flags, *marker, exit_code=2)
+        self.add("unrelated.txt", "new evidence")
+        self.assertEqual(self.follow_intake(issues["read_argv"] + marker, 8)["code"], "manifest_mismatch")
+        self.assertEqual(self.run_cli(*opts, *marker, exit_code=8)["code"], "cash_group_mismatch")
 
     def test_traverse_all_files_without_losing_conflicts_off_page(self):
         self.add("a.csv", LEDGER)
