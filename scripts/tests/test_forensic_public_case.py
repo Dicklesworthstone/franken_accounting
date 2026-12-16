@@ -63,6 +63,47 @@ class PublicCase(unittest.TestCase):
         (self.root / "late arrival.csv").write_bytes(MAGNIFY.read_bytes())
         self.assertEqual(self.event(report["read_argv"], 8)["code"], "manifest_mismatch")
 
+    @unittest.skipUnless(os.getenv("FA_BLMIS_GLANTZ_PDF"), "requires public Glantz original and pdftotext")
+    def test_unknown_pdf_retains_searchable_layout_without_inheriting_trust(self):
+        original = Path(os.environ["FA_BLMIS_GLANTZ_PDF"]).read_bytes()
+        source = self.root / "-unrecognized.pdf"
+        source.write_bytes(original + b"\n")
+        self.event([*CASE, "scan", "--pdf", source], 8)
+        scan = self.event([*INTAKE, self.root])
+        pdf, = scan["files"]
+        self.assertNotIn("public_case", pdf)
+        self.assertNotIn("scan_argv", pdf)
+        self.assertEqual(pdf["sha256"], hashlib.sha256(original + b"\n").hexdigest())
+        layout = subprocess.check_output(["pdftotext", "-layout", "-", "-"], input=original, timeout=20)
+        query = self.event([*pdf["text_argv"], "--find=1,093,511", "--page=38"])
+        self.assertEqual(query["sha256"], pdf["sha256"])
+        self.assertEqual(query["text_sha256"], hashlib.sha256(layout).hexdigest())
+        self.assertEqual(query["lines"][0], dict(page=38, line=23,
+                                                text=layout.decode().split("\f")[37].split("\n")[22]))
+        self.assertNotIn("public_case", query)
+        base = query["text_argv"]
+        self.assertEqual(self.event([*base, "--find=1,093,511", "--page=38"]), query)
+        matches = self.event([*base, "--find=CHECK"])
+        self.assertGreater(matches["total"], 12)
+        self.assertEqual(len(matches["lines"]), 12)
+        next_page = self.event(matches["next_argv"])
+        self.assertEqual(next_page["offset"], 12)
+        expected = [dict(page=p, line=n, text=line) for p, page in enumerate(layout.decode().split("\f"), 1)
+                    for n, line in enumerate(page.split("\n"), 1) if "CHECK" in line]
+        self.assertEqual(matches["total"], len(expected))
+        self.assertEqual(matches["lines"] + next_page["lines"], expected[:24])
+        altered = ["--find=WIRE" if word == "--find=CHECK" else word for word in matches["next_argv"]]
+        self.assertEqual(self.event(altered, 8)["code"], "cursor_mismatch")
+        self.assertEqual(self.event([*pdf["text_argv"], "--expect-text", "0" * 64], 8)["code"], "pdf_text_mismatch")
+        self.assertEqual(self.event([*base, "--find=1,093,511", "--page=1"])["total"], 0)
+        self.event([*base, "--page=0"], 2)
+        bad = self.root / "broken.pdf"
+        bad.write_bytes(b"%PDF-1.7\n")
+        self.assertEqual(self.event(base, 8)["code"], "manifest_mismatch")
+        invalid = self.event([*INTAKE, bad])["files"][0]
+        self.assertEqual(self.event(invalid["text_argv"], 8)["code"], "pdf_text_unavailable")
+        self.assertEqual(source.read_bytes(), original + b"\n")
+
     def test_scan_refuses_substitution_even_when_both_exhibits_are_known(self):
         path = self.root / "selected.csv"
         path.write_bytes(MAGNIFY.read_bytes())
@@ -179,6 +220,109 @@ class PublicCase(unittest.TestCase):
                 argv = detail["next_argv"]
             self.assertFalse(rows)
         self.assertFalse(expected)
+
+    def test_reexported_months_match_every_published_cell_without_original_authority(self):
+        source = DATA / "oklahoma/source.csv"
+        with source.open(encoding="cp1252", newline="") as stream:
+            header, *records = csv.reader(stream)
+        amount = header.index("SUM(L.POSTED_TOTAL_AMT)")
+        account = header.index("ACCOUNT")
+        period = header.index("ACCOUNTING_PERIOD")
+        dates = {"10": "2024-04-30", "11": "2024-05-31", "12": "2024-06-30"}
+        periods = self.event([*INTAKE, source, "--accounts"])
+
+        def cells(view):
+            return {(c["period_end"], c["account"]): (c["postings"], c["debit_minor"], c["credit_minor"])
+                    for c in view["cells"]}
+
+        for separator, encoding in ((",", "utf-8"), ("\t", "utf-16")):
+            path = self.root / (encoding + ".csv")
+            with path.open("w", encoding=encoding, newline="") as out:
+                if separator == "\t":
+                    out.write("sep=\t\r\n")
+                writer = csv.writer(out, delimiter=separator, quoting=csv.QUOTE_ALL)
+                writer.writerow(header)
+                writer.writerows(records)
+            original = path.read_bytes()
+            with path.open(encoding=encoding, newline="") as stream:
+                if separator == "\t":
+                    next(stream)
+                self.assertEqual(list(csv.reader(stream, delimiter=separator)), [header, *records])
+            first = self.event([*INTAKE, path, "--cash-account", "101000"])
+            self.assertEqual(first["counts"]["issues"], {"monthly_controls": 1})
+            item, = first["files"]
+            self.assertNotIn("prepare", item)
+            binding = item["tables"][0]["monthly_template"]
+            self.assertEqual(binding["monthly"]["group_by"], ["BUSINESS_UNIT", "LEDGER", "FUND_CODE", "CLASS_FLD"])
+            self.assertIsNone(binding["monthly"]["year_end_month"])
+            self.event([*first["read_argv"], "--columns", json.dumps(binding)], 2)
+            binding["monthly"]["year_end_month"] = 6
+            review = self.event([*first["read_argv"], "--columns", json.dumps(binding), "--unit=USD"])
+            self.assertEqual(review["counts"], dict(files=1, rows=312, match_candidates=0, invoice_candidates=0,
+                                                     import_candidates=0, issues={}))
+            self.assertNotIn("rehearsal", review)
+            item, = review["files"]
+            self.assertEqual(item["kind"], "monthly_comparison")
+            self.assertNotIn("prepare", item)
+            self.assertNotIn("source_sha256", item["activity"])
+            self.assertNotIn("selection_sha256", item["activity"])
+            self.assertEqual(item["sha256"], hashlib.sha256(original).hexdigest())
+            self.assertEqual(item["activity"]["zero_rows_retained"], 6)
+            self.assertEqual(cells(self.event(review["accounts_argv"])), cells(periods))
+            remaining = dict(enumerate(records, start=2 + (separator == "\t")))
+            groups = Counter()
+            cursor = item["group_argv"]
+            while cursor:
+                page = self.event(cursor)
+                self.assertNotIn("rehearsal", page)
+                for leg in page["rows"]:
+                    record = remaining.pop(leg["row"])
+                    self.assertEqual(leg["account"], record[account])
+                    self.assertEqual(leg["date"], dates[record[period]])
+                    self.assertEqual(int(leg["signed_minor"]), Decimal(record[amount]) * 100)
+                    self.assertNotIn("source", leg)
+                    self.assertEqual(leg["dimensions"], {h: record[header.index(h)] for h in binding["monthly"]["group_by"]})
+                    groups[leg["entry_id"]] += int(leg["signed_minor"])
+                cursor = page["next_argv"]
+            self.assertEqual((len(remaining), len(groups), set(groups.values())), (6, 104, {0}))
+            self.assertTrue(all(Decimal(r[amount]) == 0 for r in remaining.values()))
+            detail = self.event([*review["read_argv"], "--detail"])
+            self.assertEqual(detail["files"][0]["tables"][0]["zero_rows"], list(remaining))
+            self.assertEqual(path.read_bytes(), original)
+
+    def test_monthly_groups_keep_disagreements_visible_across_units_and_funds(self):
+        path = self.root / "another.csv"
+        header = "FY,Fiscal Period,Fund,Account,Net Activity,Currency\n"
+
+        def review(records):
+            with path.open("a" if path.exists() else "x") as out:
+                out.write(records)
+            scan = self.event([*INTAKE, path])
+            binding = scan["files"][0]["tables"][0]["monthly_template"]
+            binding["monthly"]["year_end_month"] = 6
+            return self.event([*scan["read_argv"], "--columns", json.dumps(binding)])
+
+        valid = review(header + "2024,8,A,010,10,USD\n2024,8,A,020,-10,USD\n"
+                       "2024,1,A,010,3,USD\n2024,1,A,020,-3,USD\n")
+        before = valid["files"][0]["group_argv"]
+        page = self.event(before)
+        self.assertEqual([r["date"] for r in page["rows"]], ["2024-02-29"] * 2 + ["2023-07-31"] * 2)
+        self.assertEqual(page["rows"][0]["account"], "010")
+        bad = review("2024,8,B,010,1,USD\n2024,8,C,020,-1,USD\n"
+                     "2024,8,A,010,2,EUR\n2024,8,A,020,-2,USD\n")
+        self.assertEqual(bad["counts"]["issues"], {"unbalanced_activity": 4})
+        self.assertNotIn("accounts_argv", bad)
+        self.assertNotIn("group_argv", bad["files"][0])
+        issues = self.event(bad["issues_argv"])
+        self.assertCountEqual([i["difference_minor"] for i in issues["issues"]], ["-200", "100", "-100", "200"])
+        for row in issues["issues"]:
+            entry = self.event([*issues["read_argv"], *row["selector_argv"]])
+            self.assertEqual(sum(int(r["signed_minor"]) for r in entry["groups"][0]["legs"]),
+                             int(row["difference_minor"]))
+        self.assertEqual(self.event(before, 8)["code"], "columns_mismatch")
+        invalid = review("2024,13,A,010,1,USD\n2024,8,A,010,1.001,USD\n2024,8,A,010,10,USD\n")
+        for code in ("invalid_period", "invalid_amount", "repeated_row"):
+            self.assertIn(code, invalid["counts"]["issues"])
 
     def test_omes_inventory_to_cited_groups_and_pinned_ledger(self):
         source = self.root / "--renamed extract.dat"

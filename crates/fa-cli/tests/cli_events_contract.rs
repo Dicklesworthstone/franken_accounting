@@ -257,6 +257,11 @@ fn agent_forensic_routes_are_discoverable() {
             for step in [
                 "issues_argv",
                 "--issues=CODE",
+                "columns_template",
+                "--columns JSON",
+                "monthly_template",
+                "files[].text_argv",
+                "--find=TEXT",
                 "invoices_argv",
                 "--invoice=NUMBER",
                 "invoice_review.group_selector_argv",

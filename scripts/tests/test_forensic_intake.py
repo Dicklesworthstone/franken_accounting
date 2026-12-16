@@ -115,7 +115,9 @@ class IntakeTests(unittest.TestCase):
                 self.assertIn("--entry", event["mutually_exclusive"][0]["flags"])
                 self.assertEqual(set(event["mutually_exclusive"][1]["flags"]),
                                  {"--accounts", "--account", "--cell", "--reconcile", "--cash-group", "--issues",
-                                  "--invoices", "--invoice", "--invoice-group"})
+                                  "--invoices", "--invoice", "--invoice-group", "--pdf-text"})
+                self.assertTrue(event["flags"]["--columns"]["repeatable"])
+                self.assertIn("--expect-text", event["flags"])
                 self.assertEqual(event["flags"]["--invoices"]["choices"], ["unresolved", "all"])
             elif name == "forensic_book.py":
                 self.assertTrue(event["flags"]["--document"]["repeatable"])
@@ -164,6 +166,70 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(result, self.run_cli("--detail"))
         self.assertEqual(list((self.root / "books").iterdir()), [self.root / "books/GL.CSV"])
         self.assertEqual((self.root / "books/GL.CSV").read_text(), LEDGER)
+
+    def test_scoped_columns_trace_unfamiliar_ledgers_and_downloads_without_rewriting(self):
+        original = LEDGER.replace(HEADER, "Vchr,Date,Posting Date,Nominal,Plus,Minus,Currency,Party,Memo\n")
+        original = original.replace("J1,", "J1,2024-12-31,")
+        path = self.add("general.csv", original)
+        bank = self.add("other.tsv", BANK.replace("Amount", "Local movement").replace(
+            "Booking Date", "Posting Date").replace("Running Balance", "After"))
+        scan = self.run_cli("--cash-account", "1000", "--bank-positive", "credit")
+        self.assertEqual(scan["counts"]["import_candidates"], 0)
+        self.assertIn("ambiguous_column", scan["counts"]["issues"])
+        ledger_map, bank_map = [item["tables"][0]["columns_template"].copy() for item in scan["files"]]
+        ledger_map["fields"] = dict(entry_id="Vchr", date="Posting Date", account="Nominal",
+                                    debit="Plus", credit="Minus")
+        bank_map["fields"] = dict(amount="Local movement", balance="After")
+
+        def follow(argv, status=0):
+            return self.run_cli(*argv[4:], exit_code=status)
+
+        review = follow([*scan["read_argv"], "--columns", json.dumps(bank_map),
+                         "--columns", json.dumps(ledger_map)])
+        self.assertEqual(review["counts"]["match_candidates"], 1)
+        self.assertEqual(review["counts"]["import_candidates"], 1)
+        self.assertEqual(review["manifest_sha256"], scan["manifest_sha256"])
+        self.assertEqual(follow(review["read_argv"]), review)
+        ledger, download = review["files"]
+        self.assertEqual(download["bank_layout"]["layout"]["amount"],
+                         {"column": "Local movement", "positive": "credit"})
+        self.assertEqual(download["bank_layout"]["layout"]["headers"], bank.read_text().splitlines()[0].split("\t"))
+        detail = follow([*review["read_argv"], "--detail"])
+        table = detail["files"][0]["tables"][0]
+        mapping = tomllib.loads(table["import_fields"]["column_map"])["columns"]
+        self.assertEqual(mapping["effective_date_column"], "Posting Date")
+        self.assertEqual(mapping["debit_column"], "Plus")
+        self.assertEqual(table["unmapped"], ["Date"])
+        page = follow(ledger["group_argv"])
+        self.assertEqual([(r["date"], r["row"], r["signed_minor"]) for r in page["rows"]],
+                         [("2025-03-01", 2, "1946"), ("2025-03-01", 4, "-1946")])
+        self.assertEqual(len([s for s in page["rehearsal"]["argv_prefix"] if s.startswith("--columns=")]), 2)
+        revised = [a.replace("Posting Date", "Date") for a in ledger["group_argv"]]
+        self.assertEqual(follow(revised, 8)["code"], "group_mismatch")
+        self.assertEqual(self.run_cli("--cash-account", "1000", "--bank-positive", "credit"), scan)
+        self.assertEqual(path.read_bytes(), original.encode())
+        self.add("duplicate.csv", original)
+        self.assertEqual(follow(review["read_argv"], 8)["code"], "columns_mismatch")
+
+    def test_columns_refuse_unbound_roles_controls_and_competing_declarations(self):
+        path = self.add("unmapped.csv", "Key,Date,Acct,Amount,Currency,Side,Other\n"
+                        "X,2026-03-01,1000,5,USD,C,5\nX,2026-03-01,4000,-5,USD,D,-5\n")
+        pin = hashlib.sha256(path.read_bytes()).hexdigest()
+        mapping = dict(sha256=pin, table="csv", fields={"entry_id": "Key"})
+        raw = json.dumps(mapping)
+        result = self.run_cli("--columns", raw)
+        self.assertIn("unknown_side", result["counts"]["issues"])
+        self.assertNotIn("rehearsal", result)
+        for fields in ({"invalid": "Key"}, {"memo": "Side"}, {"amount": "Other"},
+                       {"memo": "Currency"}, {"account": "Key"}, {"entry_id": "Missing"},
+                       {"entry_id": "Key", "memo": "Key"}, {"entry_id": 0}):
+            self.run_cli("--columns", json.dumps(dict(mapping, fields=fields)), exit_code=2)
+        for malformed in (raw.replace('"Key"', '"private-value", "entry_id":"Key"'),
+                          '{"fields":', '[]', 'null'):
+            self.assertNotIn("private-value", json.dumps(self.run_cli("--columns", malformed, exit_code=2)))
+        self.run_cli("--columns", raw, "--columns", raw, exit_code=2)
+        for wrong in (dict(mapping, sha256="0" * 64), dict(mapping, table="delimited")):
+            self.assertEqual(self.run_cli("--columns", json.dumps(wrong), exit_code=8)["code"], "columns_mismatch")
 
     def test_bom_and_excel_separator_keep_original_rows_and_never_promote_converted_bytes(self):
         text = ("sep=;\r\n" + LEDGER.replace(",", ";")).replace("P1", "Québec 東京")
@@ -1375,6 +1441,27 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(files["feed.dat"]["bank_format"], "ofx")
         self.assertEqual(files["bank.xml"]["bank_format"], "camt053")
         self.assertEqual(result["counts"]["issues"], {"bank_source": 2, "unparsed_document": 1})
+
+    def test_pdf_selection_requires_original_inventory_and_explicit_local_extraction(self):
+        self.add("invoice.pdf", b"%PDF-1.7\n")
+        self.add("bills.csv", "Invoice Number,Date,Amount,Currency\n--literal,2025-03-01,9.00,USD\n")
+        scan = self.run_cli()
+        self.assertEqual(scan["counts"]["issues"]["unparsed_document"], 1)
+        pdf = next(item for item in scan["files"] if item["kind"] == "pdf")
+        self.assertNotIn("scan_argv", pdf)
+        self.run_cli("--pdf-text=invoice.pdf", exit_code=2)
+        self.run_cli("--page=1", exit_code=2)
+        self.run_cli(*pdf["text_argv"][4:], "--detail", exit_code=2)
+        self.run_cli(*pdf["text_argv"][4:], "--find=", exit_code=2)
+        self.run_cli(*scan["read_argv"][4:], "--pdf-text=bills.csv", exit_code=2)
+        invoice = self.run_cli(*scan["read_argv"][4:], "--invoice=--literal")
+        self.assertEqual(invoice["pdf_search"]["selectors"], [["--pdf-text=invoice.pdf", "--find=--literal"]])
+        missing = subprocess.run([*invoice["read_argv"], *invoice["pdf_search"]["selectors"][0]],
+                                 env={"PATH": str(self.root)}, capture_output=True, timeout=10)
+        self.assertEqual(missing.returncode, 4)
+        self.assertEqual(json.loads(missing.stdout)["code"], "pdf_extractor_unavailable")
+        self.add("additional.pdf", b"%PDF-1.4\n")
+        self.assertEqual(self.run_cli(*pdf["text_argv"][4:], exit_code=8)["code"], "manifest_mismatch")
 
     def test_hostile_or_invalid_sources_are_not_evaluated(self):
         self.add("formulas.xlsx", sheet('<worksheet><sheetData><row r="1"><c r="A1">'

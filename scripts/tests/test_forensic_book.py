@@ -70,6 +70,20 @@ class ForensicBook(unittest.TestCase):
         self.source.write_bytes(CSV)
         self.scan = book.intake.scan(self.source, detail=True)
 
+    def test_columns_cannot_select_hidden_or_unrelated_sheets(self):
+        path = self.root / "two.xlsx"
+        path.write_bytes(ledger_workbook(state="hidden"))
+        binding = dict(sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                       table="xl/worksheets/sheet2.xml", fields={"account": "Account"})
+        rejected = book.intake.scan(path, columns=[json.dumps(binding)])
+        self.assertEqual((rejected["exit"], rejected["code"]), (8, "columns_mismatch"))
+        binding["table"] = "xl/worksheets/sheet1.xml"
+        visible = book.intake.scan(path, columns=[json.dumps(binding)])
+        first, other = visible["files"][0]["tables"]
+        self.assertEqual(first["declared_columns"], binding["fields"])
+        self.assertNotIn("declared_columns", other)
+        self.assertFalse(other["draft_candidate"])
+
     def test_refuse_competing_selectors_before_access(self):
         for option in ("--token", "--expect-manifest", "--expect-units", "--book", "--draft", "--expect-proposal"):
             output = io.StringIO()
@@ -999,6 +1013,47 @@ class ForensicBook(unittest.TestCase):
                     self.assertEqual(unit, "USD")
                     observed[month, row["code"], side] += Decimal(amount)
         self.assertEqual(observed, expected)
+
+    @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
+    def test_columns_survive_native_rehearsal_and_changed_choice_cannot_append(self):
+        run, native, fa, path, token = self.native_session()
+        chart = self.root / "chart.json"
+        chart.write_text(json.dumps({"accounts": [
+            dict(code="1000", name="Cash", type="Asset", unit="USD"),
+            dict(code="4000", name="Sales", type="Revenue", unit="USD")]}))
+        native("chart", "import", chart)
+        native("period", "create", "--fiscal-year", "2026")
+        native("period", "open", "FY2026-P03")
+        source = self.root / "legacy.csv"
+        raw = (b"Voucher Key,Posting Date,First,Second,Debit,Credit,Currency\n"
+               b"one,2026-03-01,1000,4000,1.02,,USD\none,2026-03-01,4000,1000,,1.02,USD\n"
+               b"two,2026-03-02,4000,1000,0.03,,USD\ntwo,2026-03-02,1000,4000,,0.03,USD\n")
+        source.write_bytes(raw)
+        oid = self.retain_and_issue(native, source, token)
+        access = ["--fa", fa, "--book", path, "--token", token]
+        draft = ["--token", token, "draft", "show", "case1"]
+        before = native(*draft)
+        scan = run([sys.executable, "-B", book.intake.__file__, source])
+        self.assertNotIn("rehearsal", scan)
+        mapping = scan["files"][0]["tables"][0]["columns_template"]
+        mapping["fields"] = {"entry_id": "Voucher Key", "account": "First"}
+        reviewed = run([*scan["read_argv"], "--columns", json.dumps(mapping)])
+        page = run(reviewed["files"][0]["group_argv"])
+        plan = run([*page["rehearsal"]["argv_prefix"], *access, "--document", oid])
+        self.assertEqual(plan["gross_each_side"], {"USD": "1.05 USD"})
+        self.assertEqual(plan["options"]["columns"], [mapping])
+        append = [*plan["append"]["argv_prefix"], *access, "--draft", "case1"]
+        # The alternate chart also balances. Only the reviewed proposal can authorize this append.
+        crossed = [arg.replace("First", "Second") if str(arg).startswith("--columns=") else arg for arg in append]
+        self.assertEqual(run(crossed, 8)["message"], "analysis proposal changed")
+        self.assertEqual(native(*draft), before)
+        accepted = run(append)
+        self.assertEqual(accepted["readback"]["members"], 2)
+        self.assertEqual(run(append)["readback"], accepted["readback"])
+        tb = ["--token", token, "tb", "--period", "FY2026-P03"]
+        self.assertIn("0.99 USD", json.dumps(native(*tb, "--branch", "draft:case1")["rows"]))
+        self.assertNotIn("0.99 USD", json.dumps(native(*tb)["rows"]))
+        self.assertEqual(source.read_bytes(), raw)
 
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_agent_rehearses_then_appends_without_touching_trunk(self):

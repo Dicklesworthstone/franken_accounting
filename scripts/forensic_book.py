@@ -644,7 +644,7 @@ def run(args):
     try:
         inventory = intake.scan(args.directory, unit=args.unit, date_order=args.date_order, detail=True,
                                 bank_positive=args.bank_positive, bank_decimal=args.bank_decimal,
-                                cash_account=args.cash_account,
+                                cash_account=args.cash_account, columns=args.columns,
                                 source_system=args.source_system, expect_units=args.expect_units)
     except OSError as error:
         raise Refused("cannot read the source inventory or unit registry",
@@ -753,6 +753,7 @@ def main(argv=None):
     parser.add_argument("--expect-units", help="units_sha256 from forensic_intake.py, checked before book access")
     parser.add_argument("--source-system", default="legacy-csv")
     parser.add_argument("--unit")
+    parser.add_argument("--columns", action="append", metavar="JSON", help=intake.COLUMNS_HELP)
     parser.add_argument("--cash-account")
     parser.add_argument("--bank-positive", choices=("credit", "debit"), help="credit means cash inflow, debit outflow")
     parser.add_argument("--bank-decimal", choices=("dot", "comma"), help="ordinary bank download decimal mark")
@@ -761,8 +762,9 @@ def main(argv=None):
     parser.add_argument("--expect-proposal", help="proposal_sha256 from rehearsal of this exact selection")
     parser.add_argument("--json", action="store_true", help="one JSON object (default)")
     try:
-        intake.robot_help(parser, argv, tool=Path(__file__).name, repeatable=("--document",))
-        result = run(parser.parse_args(argv, repeatable=("--document",)))
+        repeatable = ("--document", "--columns")
+        intake.robot_help(parser, argv, tool=Path(__file__).name, repeatable=repeatable)
+        result = run(parser.parse_args(argv, repeatable=repeatable))
     except intake.Usage as exc:
         result = dict(v=1, event="error", exit=2, message=str(exc), fix=exc.fix,
                       help_argv=[sys.executable, "-B", str(Path(__file__).resolve()), "--json", "--help"])

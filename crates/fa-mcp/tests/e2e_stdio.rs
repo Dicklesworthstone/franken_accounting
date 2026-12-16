@@ -1365,6 +1365,9 @@ fn the_server_over_stdio_matches_the_cli_byte_for_byte_on_data() {
     assert!(instructions.ends_with(cli_guide["text"].as_str().unwrap()));
     assert!(instructions.contains("--invoice=NUMBER"));
     assert!(instructions.contains("invoice_review.group_selector_argv"));
+    assert!(instructions.contains("--columns JSON"));
+    assert!(instructions.contains("monthly_template"));
+    assert!(instructions.contains("files[].text_argv --find=TEXT"));
     assert!(instructions.contains("MCP cannot scan host directories"));
 
     // fa.read: the trial balance of the open period — equals the CLI's data.

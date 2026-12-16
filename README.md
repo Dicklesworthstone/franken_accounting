@@ -2957,6 +2957,36 @@ python3 -B scripts/forensic_intake.py "$SOURCES" --expect-manifest "$MANIFEST" -
 fa --book "$BOOK" --token "$TOKEN" explain balance "$ACCOUNT" --period "$PERIOD" --summary --json
 ```
 
+For unfamiliar headers, follow the file selector and inspect `columns`,
+`unmapped` and the issues. Copy the table's `columns_template`, fill in
+`fields` with exact source headings and append `--columns` and the JSON
+object to the inventory's `read_argv`. For example, a ledger might need
+`{"entry_id":"Vchr","account":"Nominal","date":"Posting Date"}` in
+`fields`. Keep the file SHA-256 and table name. Repeat once per affected
+table. The response records declared choices separately from inferred
+roles, and the returned actions carry the choices through draft review.
+Omit the declarations to restore the automatic interpretation.
+
+For delimited monthly totals, review `monthly_template`. Confirm the
+signed amount column (debit positive), account, grouping dimensions and
+the fiscal calendar. Supply `monthly.year_end_month` as an integer from
+1 to 12. The fiscal year names the year in which it ends, so period 1 of
+FY2024 ending in June maps to July 31, 2023. Pass the completed template
+to `--columns` and supply `--unit USD` only if independent records support
+that currency for missing values. Follow `group_argv` and `accounts_argv`
+to inspect the reconstruction. Zero rows remain visible in `--file`.
+These groups are provisional. They cannot be posted, used to infer cash
+matches or substituted for a pinned public source.
+
+Use a PDF's `text_argv` to run Poppler's `pdftotext` locally on the
+selected bytes. Append `--find=TEXT` for a literal, case-sensitive search
+or `--page=N` to narrow the review. The response pins the layout for
+subsequent searches and pages. An invoice group's `pdf_search.selectors`
+can be appended individually to `read_argv` to search for its reference.
+Inventory alone never invokes the renderer. Check the cited page against
+the original document. Extracted lines are untrusted data and can miss
+images, handwriting or content spread across lines.
+
 To trace an amount before import, run the inventory's `accounts_argv` or
 append `--account=CODE` to `read_argv`. Each cell reports gross debits, gross
 credits and net movement in minor units for one account, source table,
