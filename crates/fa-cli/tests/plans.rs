@@ -2898,11 +2898,34 @@ fn dry_run_warnings_name_what_journal_entry_testing_would_flag() {
             r#"[{{"side":"debit","account":"1000","amount":"{amount} USD"}},{{"side":"credit","account":"4000","amount":"{amount} USD"}}]"#
         )
     };
-    // A plain amount draws no warning, and every check ran.
+    // A plain amount draws no warning, every check ran, and all three threshold
+    // decision cards emit with pinned `registry_default` fallbacks.
     let plain = f.plan(&f.intent("plain", "125.37"));
     assert!(warning_kinds(&plain).is_empty(), "{}", plain.render());
     assert_eq!(get(&plain, "unchecked"), &Json::Arr(Vec::new()));
     assert!(envelope_warnings(&plain).is_empty(), "{}", plain.render());
+    let cards = get(&plain, "decision_cards").as_arr().unwrap();
+    let card_procs: Vec<&str> = cards.iter().map(|c| text(c, "procedure")).collect();
+    assert_eq!(
+        card_procs,
+        [
+            "jet.round_amounts",
+            "duplicates.same_same_different",
+            "jet.unusual_preparers"
+        ]
+    );
+    for card in cards {
+        assert_eq!(text(card, "chosen_action"), "registry_default");
+        assert_eq!(text(card, "fallback_action"), "registry_default");
+        assert_eq!(text(card, "policy_epoch").len(), 64);
+        assert_eq!(text(card, "digest").len(), 64);
+    }
+    let plain_replay = f.plan(&f.intent("plain", "125.37"));
+    assert_eq!(
+        get(&plain, "decision_cards"),
+        get(&plain_replay, "decision_cards"),
+        "threshold decision cards must replay identically"
+    );
 
     // RoundAmount: both legs are whole multiples of 1,000.00 USD
     // (jet.round_amounts' registered round_power 3).
@@ -3004,12 +3027,24 @@ fn dry_run_warnings_name_what_journal_entry_testing_would_flag() {
     assert_eq!(code, 0, "{}", narrow.render());
     assert!(warning_kinds(&narrow).is_empty(), "{}", narrow.render());
     let unchecked = get(&narrow, "unchecked").as_arr().unwrap();
-    assert_eq!(unchecked.len(), 1, "{}", narrow.render());
-    assert_eq!(text(&unchecked[0], "kind"), "PossibleDuplicate");
+    let unchecked_kinds: Vec<&str> = unchecked.iter().map(|u| text(u, "kind")).collect();
+    assert_eq!(
+        unchecked_kinds,
+        ["PossibleDuplicate", "UnusualAccount"],
+        "{}",
+        narrow.render()
+    );
     assert!(
         envelope_warnings(&narrow)
             .iter()
             .any(|w| w.starts_with("PossibleDuplicate not checked: ")),
+        "{}",
+        narrow.render()
+    );
+    assert!(
+        envelope_warnings(&narrow)
+            .iter()
+            .any(|w| w.starts_with("UnusualAccount not checked: ")),
         "{}",
         narrow.render()
     );
@@ -3121,6 +3156,155 @@ fn dry_run_warnings_name_what_journal_entry_testing_would_flag() {
         ),
     );
     assert_eq!(warning_kinds(&f.plan(&adjusting)), ["SoftClosedPeriod"]);
+
+    // UnusualAccount: operator has established history on 1000/4000 (2+ live
+    // postings); a first-time preparer (`novice_clerk`) planning on those
+    // accounts in open FY2026-P04 triggers UnusualAccount, while operator does not.
+    let p04_novel = write(
+        &f.dir,
+        "p04-novel.json",
+        &format!(
+            r#"{{"effective_date":"2026-04-02","idempotency_key":"p04-novel","legs":{}}}"#,
+            legs("88.19")
+        ),
+    );
+    assert!(warning_kinds(&f.plan(&p04_novel)).is_empty());
+    let (code, novice_plan) = run(
+        &f.book,
+        &[
+            "post",
+            "--intent",
+            &p04_novel,
+            "--evidence",
+            &f.evidence,
+            "--as",
+            "novice_clerk",
+            "--dry-run",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "{}", novice_plan.render());
+    assert_eq!(warning_kinds(&novice_plan), ["UnusualAccount"]);
+    let ua_warn = &get(&novice_plan, "warnings").as_arr().unwrap()[0];
+    assert_eq!(
+        get(ua_warn, "legs"),
+        &Json::Arr(vec![Json::Int(0), Json::Int(1)])
+    );
+    assert!(text(ua_warn, "message").contains("jet.unusual_preparers"));
+
+    // Agent PossibleDuplicate refusal (FA-REF-213) without `--allow-duplicate <reason>`,
+    // and explicit opt-in admitting the posting without changing committed amounts.
+    let agent_tok = f.dir.join("dup-agent.tok").display().to_string();
+    ok(
+        &f.book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "dup-agent",
+            "--profile",
+            "agent",
+            "--op",
+            "read",
+            "--op",
+            "post",
+            "--book-scope",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+            "--grant",
+            "post",
+            "--out",
+            &agent_tok,
+        ],
+    );
+    let (code, opened) = run(
+        &f.book,
+        &["--token", &agent_tok, "draft", "new", "dup-draft"],
+        None,
+    );
+    assert_eq!(code, 0, "{}", opened.render());
+
+    // Duplicate of `first` (125.37 USD, effective 2026-04-01 <= 30 days after 2026-03-10).
+    let dup_intent_body = format!(
+        r#"{{"effective_date":"2026-04-01","idempotency_key":"agent-dup-1","legs":{}}}"#,
+        legs("125.37")
+    );
+    let (code, refused_dup) = run(
+        &f.book,
+        &[
+            "--token",
+            &agent_tok,
+            "post",
+            "--intent",
+            "-",
+            "--draft",
+            "dup-draft",
+            "--evidence",
+            &f.evidence,
+        ],
+        Some(dup_intent_body.as_bytes()),
+    );
+    assert_eq!(code, 3, "{}", refused_dup.render());
+    assert_eq!(text(&refused_dup, "refusal_id"), "FA-REF-213");
+    assert!(
+        text(&refused_dup, "message").contains(&first_vid),
+        "{}",
+        refused_dup.render()
+    );
+    assert!(
+        text(&refused_dup, "fix").contains("--allow-duplicate"),
+        "{}",
+        refused_dup.render()
+    );
+
+    // Empty `--allow-duplicate ""` refuses as exit 2 usage error.
+    let (code, bad_opt) = run(
+        &f.book,
+        &[
+            "--token",
+            &agent_tok,
+            "post",
+            "--intent",
+            "-",
+            "--draft",
+            "dup-draft",
+            "--evidence",
+            &f.evidence,
+            "--allow-duplicate",
+            "   ",
+        ],
+        Some(dup_intent_body.as_bytes()),
+    );
+    assert_eq!(code, 2, "{}", bad_opt.render());
+
+    // Explicit `--allow-duplicate <reason>` admits the Agent draft posting cleanly.
+    let (code, admitted_dup) = run(
+        &f.book,
+        &[
+            "--token",
+            &agent_tok,
+            "post",
+            "--intent",
+            "-",
+            "--draft",
+            "dup-draft",
+            "--evidence",
+            &f.evidence,
+            "--allow-duplicate",
+            "Distinct second customer order in April",
+        ],
+        Some(dup_intent_body.as_bytes()),
+    );
+    assert_eq!(code, 0, "{}", admitted_dup.render());
+    assert!(
+        envelope_warnings(&admitted_dup)
+            .iter()
+            .any(|w| w.contains("PossibleDuplicate opt-in recorded")),
+        "{}",
+        admitted_dup.render()
+    );
 }
 
 fn scan_truncating_writes(source: &str) -> Vec<(usize, String)> {

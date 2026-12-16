@@ -512,6 +512,10 @@ pub mod code {
     /// `ByReferenceOnly` external evidence policy (plan §9.2;
     /// FA-INV-05.external-retained / FA-INV-05.by-reference-downgrade).
     pub const BY_REFERENCE_POLICY_REQUIRED: &str = "FA-REF-212";
+    /// An Agent-authored posting matches a live recorded entry with the same
+    /// legs and dimensions within the registered duplicate window and lacks an
+    /// explicit `--allow-duplicate <reason>` opt-in (plan §10.4; bead fa-d5un).
+    pub const POSSIBLE_DUPLICATE: &str = "FA-REF-213";
     /// A Canon rule source the checker refuses (a parse, unit, law, name or
     /// balance-proof failure), or an evaluation that cannot be computed
     /// exactly over the event it was given (plan §10.3).

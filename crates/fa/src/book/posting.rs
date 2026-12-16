@@ -120,13 +120,33 @@ impl Book {
 
     /// The dry-run warnings about `plan` (plan §5.1; see
     /// [`crate::plan_warnings`]), read at its snapshot. `capability` is the
-    /// one that planned it; the duplicate check needs it to read the book.
+    /// one that planned it; the duplicate and unusual-account checks need it
+    /// to read the book.
     pub fn plan_warnings(
         &self,
         plan: &fa_intents::PostPlan,
         capability: &fa_journal::Capability,
     ) -> Result<crate::PlanWarnings, BookError> {
         with_store!(&self.store, core => core.plan_warnings(&self.purposes(), plan, capability))
+    }
+
+    /// Check whether `proposal` matches a live entry (or staged draft peer)
+    /// under `duplicates.same_same_different`, gated on current whole-book
+    /// read authority (Doctrine 8; bead fa-d5un).
+    pub fn possible_duplicate_warning(
+        &self,
+        proposal: &fa_model::EntryPayload,
+        capability: &fa_journal::Capability,
+        at: Option<CommitSeq>,
+        extra_peers: &[(VId, &fa_model::EntryPayload)],
+    ) -> Result<Option<crate::PlanWarning>, BookError> {
+        with_store!(&self.store, core => core.possible_duplicate_warning(
+            &self.purposes(),
+            proposal,
+            capability,
+            at,
+            extra_peers,
+        ))
     }
 
     /// Commit the exact rehearsed intent under the caller's current authority.

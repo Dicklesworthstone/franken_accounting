@@ -485,6 +485,36 @@ pub(super) fn plan_document_into_draft(
         Some(name),
     )?;
     let req = prepare_balancing_request(args, req)?;
+    // Check PossibleDuplicate for Agent-profile/Agent-operator draft staging
+    // (plan §10.4; fa-d5un), including earlier entries already staged in this
+    // draft, unless `--allow-duplicate <reason>` explicitly opts in.
+    let staged_entries: Vec<fa_model::Entry> = if args.flag("--allow-duplicate").is_none()
+        && (out.is_bound_agent()
+            || req.capability.profile() == fa_policy::Profile::Agent
+            || req.capability.operator_kind() == fa_policy::OperatorKind::Agent)
+    {
+        match book.draft_entries(&req.capability, name) {
+            Ok(Ok(entries)) => entries,
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    let mut staged_peers: Vec<(VId, &fa_model::EntryPayload)> =
+        Vec::with_capacity(staged_entries.len());
+    for entry in &staged_entries {
+        if let Ok(vid) = batch_plan::proposal_vid(&entry.proposal) {
+            staged_peers.push((vid, &entry.proposal));
+        }
+    }
+    super::posting::enforce_agent_duplicate_opt_in(
+        out,
+        &book,
+        args,
+        &req.proposal,
+        &req.capability,
+        &staged_peers,
+    )?;
     let intent = PostIntent::new(req.proposal, req.approvals).map_err(|e| {
         usage(
             format!("cannot plan this entry: {e}"),

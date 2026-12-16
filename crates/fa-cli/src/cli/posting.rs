@@ -2329,6 +2329,73 @@ fn apply_valuation_adjustments(
     Ok(proposal)
 }
 
+const MAX_ALLOW_DUPLICATE_REASON_BYTES: usize = 512;
+
+/// Validate optional `--allow-duplicate <reason>` opt-in (plan §10.4; fa-d5un).
+pub(super) fn parse_allow_duplicate(args: &Args) -> Result<Option<String>, Fail> {
+    let values = args.flag_all("--allow-duplicate");
+    if values.len() > 1 {
+        return Err(usage(
+            "pass --allow-duplicate at most once",
+            "fa post --intent entry.json --allow-duplicate \"<reason>\"",
+        ));
+    }
+    let Some(raw) = values.first() else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(usage(
+            "--allow-duplicate requires a non-empty reason explaining why this posting is distinct",
+            "fa post --intent entry.json --allow-duplicate \"<reason>\"",
+        ));
+    }
+    if trimmed.len() > MAX_ALLOW_DUPLICATE_REASON_BYTES {
+        return Err(usage(
+            format!("--allow-duplicate reason exceeds {MAX_ALLOW_DUPLICATE_REASON_BYTES} bytes"),
+            "provide a concise reason under 512 bytes",
+        ));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(usage(
+            "--allow-duplicate reason must not contain control characters",
+            "pass a single-line plain-text reason",
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Enforce the `PossibleDuplicate` opt-in gate for Agent-profile / Agent-operator
+/// postings (plan §10.4; bead fa-d5un).
+pub(super) fn enforce_agent_duplicate_opt_in(
+    out: &Out,
+    book: &Book,
+    args: &Args,
+    proposal: &EntryPayload,
+    capability: &Capability,
+    extra_peers: &[(VId, &EntryPayload)],
+) -> Result<(), Fail> {
+    let allow_dup = parse_allow_duplicate(args)?;
+    let is_agent = out.is_bound_agent()
+        || capability.profile() == fa_policy::Profile::Agent
+        || capability.operator_kind() == fa_policy::OperatorKind::Agent;
+    if let Some(reason) = allow_dup {
+        out.warn(format!(
+            "PossibleDuplicate opt-in recorded (--allow-duplicate): {reason}"
+        ));
+        return Ok(());
+    }
+    if !is_agent {
+        return Ok(());
+    }
+    if let Some(warning) =
+        book.possible_duplicate_warning(proposal, capability, None, extra_peers)?
+    {
+        return Err(Fail::Refusal(fa::possible_duplicate_refusal(&warning)));
+    }
+    Ok(())
+}
+
 pub(crate) fn post_document(
     ctx: &mut Ctx<'_>,
     args: &Args,
@@ -2394,6 +2461,7 @@ pub(crate) fn post_document(
         return emit_post_review(out, &book, &ctx.files, args, &intent, &class_name);
     }
     if args.switch("--dry-run") {
+        let _ = parse_allow_duplicate(args)?;
         let req = prepare_balancing_request(args, req)?;
         let intent = PostIntent::new(req.proposal, req.approvals).map_err(|e| {
             usage(
@@ -2404,6 +2472,7 @@ pub(crate) fn post_document(
         let plan = book.plan(intent, &req.capability)??;
         return emit_post_plan(out, &book, &ctx.files, args, &plan, &req.capability);
     }
+    enforce_agent_duplicate_opt_in(out, &book, args, &req.proposal, &req.capability, &[])?;
     // `--balancing <leg>` (post and reserve): the leg moves at most what its
     // account's limit admits, decided inside the posting transaction; the
     // event names what was asked and what moved.

@@ -462,6 +462,21 @@ pub(crate) fn emit_post_plan(
             .map(|(kind, reason)| obj(vec![("kind", s(kind.name())), ("reason", s(reason))]))
             .collect(),
     );
+    let decision_cards = Json::Arr(
+        warned
+            .decision_cards
+            .iter()
+            .map(|dc| {
+                obj(vec![
+                    ("procedure", s(&dc.procedure)),
+                    ("policy_epoch", s(hex(&dc.policy_epoch))),
+                    ("chosen_action", s(&dc.card.chosen.action)),
+                    ("fallback_action", s(&dc.card.fallback.action)),
+                    ("digest", s(hex(&dc.digest))),
+                ])
+            })
+            .collect(),
+    );
     let reasons =
         ReasonCodes::embedded().map_err(|e| Fail::Internal(format!("reason_codes.toml: {e}")))?;
     let resolves = proposal
@@ -792,6 +807,7 @@ pub(crate) fn emit_post_plan(
             ("approvals", Json::Int(plan.approvals().len() as i128)),
             ("warnings", warnings),
             ("unchecked", unchecked),
+            ("decision_cards", decision_cards),
             ("bytes", s(encoded)),
             ("file", args.flag("--plan-out").map_or(Json::Null, s)),
             ("scope", s("same-snapshot-post")),

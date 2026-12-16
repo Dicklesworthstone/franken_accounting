@@ -393,7 +393,9 @@ pub use lots_certificate::{
     lots_output_bytes,
 };
 pub use outcome_recovery::{OutcomeRebuild, OutcomeRebuildPreview, PreparedOutcomeRebuild};
-pub use plan_warnings::{PlanWarning, PlanWarningKind, PlanWarnings};
+pub use plan_warnings::{
+    PlanDecisionCard, PlanWarning, PlanWarningKind, PlanWarnings, possible_duplicate_refusal,
+};
 pub use procedure_certificate::{
     BANK_PROCEDURE_CERTIFICATE_FORMAT, CERTIFIABLE_PROCEDURES, CertifiedProcedure,
     KITING_PROCEDURE_CERTIFICATE_FORMAT, MAX_PROCEDURE_CERTIFICATE_BYTES,
