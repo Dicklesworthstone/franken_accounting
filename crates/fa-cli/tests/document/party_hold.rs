@@ -96,28 +96,34 @@ fn hex32(h: &str) -> [u8; 32] {
 fn init_party_book(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
     let dir = tmp(name).expect("temp dir");
     let book = dir.join("book");
-    ok(&book, &["book", "init", "--name", name]);
+    ok(&book, &["book", "create", "--name", name]);
     let chart = write_file(
         &dir,
         "chart.json",
         r#"{
   "accounts": [
-    {"code": "1000", "name": "Cash", "type": "Asset", "normal": "debit"},
-    {"code": "1200", "name": "Accounts Receivable", "type": "Asset", "normal": "debit"},
-    {"code": "4000", "name": "Revenue", "type": "Income", "normal": "credit"},
-    {"code": "5000", "name": "Operating Expense", "type": "Expense", "normal": "debit"}
+    {"code": "1000", "name": "Cash", "type": "Asset", "unit": "USD"},
+    {"code": "1200", "name": "Accounts Receivable", "type": "Asset", "unit": "USD"},
+    {"code": "4000", "name": "Revenue", "type": "Revenue", "unit": "USD"},
+    {"code": "5000", "name": "Operating Expense", "type": "Expense", "unit": "USD"}
   ]
 }"#,
     );
-    ok(&book, &["chart", "install", &chart]);
+    ok(&book, &["chart", "import", &chart]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
     ok(&book, &["period", "open", "FY2026-P03"]);
     (dir, book)
 }
 
-fn add_party(book: &Path, dir: &Path, code: &str, name: &str, ext_ids: &[&str]) -> String {
+fn head_seq(book: &Path) -> i128 {
+    let info = ok(book, &["book", "info"]);
+    int(info.get("coordinate").expect("book info coordinate"), "known_at")
+}
+
+fn add_party(book: &Path, dir: &Path, code: &str, name: &str, ext_ids: &[(&str, &str)]) -> String {
     let ext_json: Vec<String> = ext_ids
         .iter()
-        .map(|id| format!(r#"{{"system":"CRM","id":"{id}"}}"#))
+        .map(|(sys, id)| format!(r#"{{"system":"{sys}","id":"{id}"}}"#))
         .collect();
     let body = format!(
         r#"{{"code":"{code}","kind":"Vendor","name":"{name}","external_ids":[{}]}}"#,
@@ -125,13 +131,13 @@ fn add_party(book: &Path, dir: &Path, code: &str, name: &str, ext_ids: &[&str]) 
     );
     let file = write_file(dir, &format!("party_{code}.json"), &body);
     let out = ok(book, &["party", "add", &file]);
-    text(data(&out), "vid").to_string()
+    text(data(&out), "target").to_string()
 }
 
 fn post_entry(book: &Path, dir: &Path, name: &str, intent_json: &str) -> String {
     let file = write_file(dir, name, intent_json);
     let out = ok(book, &["post", "--intent", &file]);
-    text(data(&out), "entry_vid").to_string()
+    text(data(&out), "vid").to_string()
 }
 
 fn subject_set(v: &Json) -> BTreeSet<String> {
@@ -145,8 +151,20 @@ fn subject_set(v: &Json) -> BTreeSet<String> {
 fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
     let (dir, book) = init_party_book("party-hold-closure");
 
-    let p412_vid = add_party(&book, &dir, "P-412", "Target Vendor LLC", &["SHARED-ALIAS", "EXT-412"]);
-    let p999_vid = add_party(&book, &dir, "P-999", "Unrelated Party Corp", &["SHARED-ALIAS"]);
+    let p412_vid = add_party(
+        &book,
+        &dir,
+        "P-412",
+        "Target Vendor LLC",
+        &[("CRM", "SHARED-ALIAS"), ("CRM", "EXT-412")],
+    );
+    let p999_vid = add_party(
+        &book,
+        &dir,
+        "P-999",
+        "Unrelated Party Corp",
+        &[("ERP", "SHARED-ALIAS")],
+    );
 
     let (auth_oid, _auth_vid) = add_doc(&book, &dir, "order1.txt", "Memo", "Preservation order #1");
     let (auth2_oid, _) = add_doc(&book, &dir, "order2.txt", "Memo", "Preservation order #2");
@@ -161,7 +179,7 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
         &dir,
         "e1.json",
         &format!(
-            r#"{{"effective_date":"2026-03-05","idempotency_key":"p412-e1","description":"Target bill 1","evidence":["{shared_oid}","{p412_doc_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"100.00 USD","dimensions":{{"party":"P-412"}}}},{{"side":"credit","account":"1000","amount":"100.00 USD"}}]}}"#
+            r#"{{"effective_date":"2026-03-05","idempotency_key":"p412-e1","description":"Target bill 1","evidence":["{shared_oid}","{p412_doc_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"100.00 USD","party":"P-412"}},{{"side":"credit","account":"1000","amount":"100.00 USD"}}]}}"#
         ),
     );
     // E2 (P-412) also cites D_p412_only (duplicate/diamond path to D_p412_only).
@@ -170,7 +188,7 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
         &dir,
         "e2.json",
         &format!(
-            r#"{{"effective_date":"2026-03-06","idempotency_key":"p412-e2","description":"Target bill 2","evidence":["{p412_doc_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"50.00 USD","dimensions":{{"party":"P-412"}}}},{{"side":"credit","account":"1000","amount":"50.00 USD"}}]}}"#
+            r#"{{"effective_date":"2026-03-06","idempotency_key":"p412-e2","description":"Target bill 2","evidence":["{p412_doc_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"50.00 USD","party":"P-412"}},{{"side":"credit","account":"1000","amount":"50.00 USD"}}]}}"#
         ),
     );
     // Supersession chain over E1: E_rev reverses E1, then E_rerev reverses E_rev.
@@ -187,7 +205,7 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
             "rev-e1",
         ],
     );
-    let e_rev = text(data(&e_rev_out), "entry_vid").to_string();
+    let e_rev = text(data(&e_rev_out), "vid").to_string();
     let e_rerev_out = ok(
         &book,
         &[
@@ -201,7 +219,7 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
             "rerev-e1",
         ],
     );
-    let e_rerev = text(data(&e_rerev_out), "entry_vid").to_string();
+    let e_rerev = text(data(&e_rerev_out), "vid").to_string();
 
     // Supplemental evidence attached after commit onto E1.
     ok(
@@ -215,7 +233,7 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
         &dir,
         "e_joint.json",
         &format!(
-            r#"{{"effective_date":"2026-03-09","idempotency_key":"joint-1","description":"Joint allocation","evidence":["{shared_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"30.00 USD","dimensions":{{"party":"P-412"}}}},{{"side":"debit","account":"5000","amount":"70.00 USD","dimensions":{{"party":"P-999"}}}},{{"side":"credit","account":"1000","amount":"100.00 USD"}}]}}"#
+            r#"{{"effective_date":"2026-03-09","idempotency_key":"joint-1","description":"Joint allocation","evidence":["{shared_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"30.00 USD","party":"P-412"}},{{"side":"debit","account":"5000","amount":"70.00 USD","party":"P-999"}},{{"side":"credit","account":"1000","amount":"100.00 USD"}}]}}"#
         ),
     );
 
@@ -225,7 +243,7 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
         &dir,
         "e_other.json",
         &format!(
-            r#"{{"effective_date":"2026-03-10","idempotency_key":"p999-e1","description":"Unrelated expense","evidence":["{shared_oid}","{other_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"200.00 USD","dimensions":{{"party":"P-999"}}}},{{"side":"credit","account":"1000","amount":"200.00 USD"}}]}}"#
+            r#"{{"effective_date":"2026-03-10","idempotency_key":"p999-e1","description":"Unrelated expense","evidence":["{shared_oid}","{other_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"200.00 USD","party":"P-999"}},{{"side":"credit","account":"1000","amount":"200.00 USD"}}]}}"#
         ),
     );
 
@@ -311,7 +329,7 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
     assert_eq!(text(data(&parse(&out_branch)), "refusal_id"), "FA-REF-141");
 
     // Place snapshot hold by code, then another by exact 32-hex Party VId at the same coordinate.
-    let head_before = int(data(&ok(&book, &["book", "info"])), "known_at").to_string();
+    let head_before = head_seq(&book).to_string();
     let h_code = ok(
         &book,
         &[
@@ -465,7 +483,7 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
         &dir,
         "e_late.json",
         &format!(
-            r#"{{"effective_date":"2026-03-20","idempotency_key":"p412-late","description":"Late posting","evidence":["{late_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"40.00 USD","dimensions":{{"party":"P-412"}}}},{{"side":"credit","account":"1000","amount":"40.00 USD"}}]}}"#
+            r#"{{"effective_date":"2026-03-20","idempotency_key":"p412-late","description":"Late posting","evidence":["{late_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"40.00 USD","party":"P-412"}},{{"side":"credit","account":"1000","amount":"40.00 USD"}}]}}"#
         ),
     );
 
@@ -509,7 +527,7 @@ fn concurrent_release_cannot_erase_a_still_held_document() {
         &dir,
         "e_alpha.json",
         &format!(
-            r#"{{"effective_date":"2026-03-05","idempotency_key":"alpha-1","description":"Alpha entry","evidence":["{shared_oid}","{only1_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"120.00 USD","dimensions":{{"party":"P-412"}}}},{{"side":"credit","account":"1000","amount":"120.00 USD"}}]}}"#
+            r#"{{"effective_date":"2026-03-05","idempotency_key":"alpha-1","description":"Alpha entry","evidence":["{shared_oid}","{only1_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"120.00 USD","party":"P-412"}},{{"side":"credit","account":"1000","amount":"120.00 USD"}}]}}"#
         ),
     );
     post_entry(
@@ -517,11 +535,11 @@ fn concurrent_release_cannot_erase_a_still_held_document() {
         &dir,
         "e_beta.json",
         &format!(
-            r#"{{"effective_date":"2026-03-06","idempotency_key":"beta-1","description":"Beta entry","evidence":["{shared_oid}","{only2_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"80.00 USD","dimensions":{{"party":"P-999"}}}},{{"side":"credit","account":"1000","amount":"80.00 USD"}}]}}"#
+            r#"{{"effective_date":"2026-03-06","idempotency_key":"beta-1","description":"Beta entry","evidence":["{shared_oid}","{only2_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"80.00 USD","party":"P-999"}},{{"side":"credit","account":"1000","amount":"80.00 USD"}}]}}"#
         ),
     );
 
-    let tb_before = ok(&book, &["tb", "--for", "FY2026-P03"]);
+    let tb_before = ok(&book, &["tb", "--period", "FY2026-P03"]);
 
     // Place two overlapping continuing holds covering D_shared.
     let h1 = text(
@@ -657,7 +675,7 @@ fn concurrent_release_cannot_erase_a_still_held_document() {
     assert_eq!(rem_ids, vec![h2.as_str()], "D_shared must remain pinned by H2");
 
     // Competing retention cut AND erasure attempt on D_shared MUST refuse FA-REF-117 naming H2.
-    let head = int(data(&ok(&book, &["book", "info"])), "known_at").to_string();
+    let head = head_seq(&book).to_string();
     let (rc_ret, out_ret, _) = fa(
         &book,
         &[
@@ -720,7 +738,7 @@ fn concurrent_release_cannot_erase_a_still_held_document() {
     assert_eq!(text(data(&parse(&out_dup_rel)), "refusal_id"), "FA-REF-118");
 
     // Committed amounts and balances must be completely preserved.
-    let tb_after = ok(&book, &["tb", "--for", "FY2026-P03"]);
+    let tb_after = ok(&book, &["tb", "--period", "FY2026-P03"]);
     assert_eq!(
         data(&tb_before).get("rows"),
         data(&tb_after).get("rows"),
@@ -748,7 +766,7 @@ fn workpaper_cites_only_authorized_replayable_paths() {
         &dir,
         "e_p412.json",
         &format!(
-            r#"{{"effective_date":"2026-03-10","idempotency_key":"p412-cash-1","description":"Receipt from target","evidence":["{inv_oid}"],"legs":[{{"side":"debit","account":"1000","amount":"250.00 USD"}},{{"side":"credit","account":"1200","amount":"250.00 USD","dimensions":{{"party":"P-412"}}}}]}}"#
+            r#"{{"effective_date":"2026-03-10","idempotency_key":"p412-cash-1","description":"Receipt from target","evidence":["{inv_oid}"],"legs":[{{"side":"debit","account":"1000","amount":"250.00 USD","memo":"WIRE-412"}},{{"side":"credit","account":"1200","amount":"250.00 USD","party":"P-412"}}]}}"#
         ),
     );
     // Unrelated P-999 entry (MUST NEVER appear in P-412's workpaper).
@@ -757,7 +775,7 @@ fn workpaper_cites_only_authorized_replayable_paths() {
         &dir,
         "e_p999.json",
         &format!(
-            r#"{{"effective_date":"2026-03-11","idempotency_key":"p999-cash-1","description":"{s_other_memo}","evidence":["{other_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"999.00 USD","dimensions":{{"party":"P-999"}}}},{{"side":"credit","account":"1000","amount":"999.00 USD"}}]}}"#
+            r#"{{"effective_date":"2026-03-11","idempotency_key":"p999-cash-1","description":"{s_other_memo}","evidence":["{other_oid}"],"legs":[{{"side":"debit","account":"5000","amount":"999.00 USD","party":"P-999"}},{{"side":"credit","account":"1000","amount":"999.00 USD"}}]}}"#
         ),
     );
 
@@ -781,6 +799,11 @@ fn workpaper_cites_only_authorized_replayable_paths() {
         ],
     );
     let manifest_oid = text(data(&imported), "manifest_oid").to_string();
+    let statement_oid = text(data(&imported), "statement_oid").to_string();
+    let statement_vid = format!(
+        "{:032x}",
+        fa_journal::evidence::document_vid(&fa_model::Oid(hex32(&statement_oid))).0
+    );
     let matched = ok(
         &book,
         &[
@@ -788,6 +811,8 @@ fn workpaper_cites_only_authorized_replayable_paths() {
             "match",
             "--import",
             &manifest_oid,
+            "--as",
+            "bank-preparer",
             "--grant",
             "read",
             "--grant",
@@ -802,7 +827,7 @@ fn workpaper_cites_only_authorized_replayable_paths() {
     let line_ord = int(proposal, "line_ordinal").to_string();
     let prop_digest = text(proposal, "proposal_digest").to_string();
     let proposer = text(proposal, "proposer").to_string();
-    let confirmed = ok(
+    let _confirmed = ok(
         &book,
         &[
             "bank",
@@ -827,11 +852,6 @@ fn workpaper_cites_only_authorized_replayable_paths() {
             "privileged",
         ],
     );
-    let statement_oid = text(data(&confirmed), "statement_oid").to_string();
-    let statement_vid = format!(
-        "{:032x}",
-        fa_journal::evidence::document_vid(&fa_model::Oid(hex32(&statement_oid))).0
-    );
 
     // Issue 3 real capability tokens:
     // 1. Narrowed token (scoped to account 1000 only — cannot resolve party closure safely).
@@ -843,6 +863,8 @@ fn workpaper_cites_only_authorized_replayable_paths() {
             "issue",
             "--holder",
             "narrow_actor",
+            "--profile",
+            "human",
             "--op",
             "hold",
             "--op",
@@ -868,6 +890,8 @@ fn workpaper_cites_only_authorized_replayable_paths() {
             "issue",
             "--holder",
             "preservation_clerk",
+            "--profile",
+            "human",
             "--op",
             "hold",
             "--grant",
@@ -878,7 +902,7 @@ fn workpaper_cites_only_authorized_replayable_paths() {
             &preserve_tok,
         ],
     );
-    // 3. Investigator token (whole-book `read` — records durable AccessEvent before disclosure).
+    // 3. Investigator token (external-profile whole-book `read` — records durable AccessEvent before disclosure).
     let inv_tok = dir.join("investigator.tok").display().to_string();
     let issued_inv = ok(
         &book,
@@ -887,6 +911,10 @@ fn workpaper_cites_only_authorized_replayable_paths() {
             "issue",
             "--holder",
             "investigator",
+            "--profile",
+            "investigator",
+            "--expires-at",
+            "99999",
             "--op",
             "read",
             "--grant",
@@ -1027,13 +1055,13 @@ fn workpaper_cites_only_authorized_replayable_paths() {
     assert_eq!(bank_lines.len(), 1, "expected 1 confirmed bank line citation: {bank_lines:?}");
     assert_eq!(text(&bank_lines[0], "statement_oid"), statement_oid);
     assert_eq!(text(&bank_lines[0], "entry_vid"), e_p412);
-    assert_eq!(int(&bank_lines[0], "line_ordinal"), 0);
+    assert_eq!(int(&bank_lines[0], "line_ordinal"), 1);
 
     let trail = arr(facts, "access_trail");
     assert!(
         trail
             .iter()
-            .any(|ev| text(ev, "principal_name") == "investigator" && text(ev, "command") == "document hold"),
+            .any(|ev| text(ev, "principal_name") == "investigator" && text(ev, "command") == "fa document hold"),
         "workpaper access_trail must include the investigator's durable AccessEvent: {trail:?}"
     );
 
@@ -1079,7 +1107,7 @@ fn workpaper_cites_only_authorized_replayable_paths() {
     );
 
     // Revoking investigator token stops later workpaper reads without changing committed amounts.
-    let tb_before = ok(&book, &["tb", "--for", "FY2026-P03"]);
+    let tb_before = ok(&book, &["tb", "--period", "FY2026-P03"]);
     ok(
         &book,
         &[
@@ -1104,7 +1132,7 @@ fn workpaper_cites_only_authorized_replayable_paths() {
         ],
     );
     assert_eq!(rc_revoked, 7, "revoked investigator token must refuse exit 7: {out_revoked}");
-    let tb_after = ok(&book, &["tb", "--for", "FY2026-P03"]);
+    let tb_after = ok(&book, &["tb", "--period", "FY2026-P03"]);
     assert_eq!(
         data(&tb_before).get("rows"),
         data(&tb_after).get("rows"),

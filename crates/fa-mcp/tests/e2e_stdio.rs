@@ -3656,8 +3656,6 @@ fn bank_preview_follows_the_advertised_posted_leg_at_the_reviewed_prefix() {
         &[
             "--cluster",
             "fa.bank",
-            "--cluster",
-            "fa.orient",
             "--grant",
             "read",
             "--grant",
@@ -8205,7 +8203,7 @@ fn fa_notary_bundle_produces_privilege_safe_scenario_package_and_refuses_overstr
         &b,
         "--json",
     ]);
-    cli_data(&[
+    let checkpoint: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
         "checkpoint",
         "create",
         "--grant",
@@ -8213,18 +8211,17 @@ fn fa_notary_bundle_produces_privilege_safe_scenario_package_and_refuses_overstr
         "--book",
         &b,
         "--json",
-    ]);
+    ]))
+    .unwrap();
 
     let mut mcp = Mcp::start_with(
         &book,
         &[
             "--cluster",
             "fa.notary",
-            "--profile",
-            "human",
-            "--op",
+            "--grant",
             "read",
-            "--op",
+            "--grant",
             "produce",
         ],
     );
@@ -8304,7 +8301,21 @@ fn fa_notary_bundle_produces_privilege_safe_scenario_package_and_refuses_overstr
     let pkg_bytes = unhex(produced["bytes"].as_str().unwrap());
     let rec_bytes = unhex(produced["receipt"].as_str().unwrap());
     let req_bytes = unhex(produced["request_bytes"].as_str().unwrap());
-    let key: [u8; 32] = unhex(produced["checkpoint_public_key"].as_str().unwrap())
+    // The inline artifacts are hex strings. Check the actual disclosure bytes.
+    for bytes in [&pkg_bytes, &rec_bytes, &req_bytes] {
+        for hidden in [
+            "MCP-PRIVILEGED-CHUNK0-SENTINEL",
+            "MCP-ADJACENT-SECRET",
+            "MCP-PLAN-SECRET",
+            "Private Executive Bonus",
+        ] {
+            assert!(!bytes.windows(hidden.len()).any(|w| w == hidden.as_bytes()));
+        }
+    }
+    let disclosed = b"MCP-DISCLOSED-CHUNK1";
+    assert!(pkg_bytes.windows(disclosed.len()).any(|w| w == disclosed));
+    assert_eq!(produced["checkpoint_public_key"], checkpoint["public_key"]);
+    let key: [u8; 32] = unhex(checkpoint["public_key"].as_str().unwrap())
         .try_into()
         .unwrap();
     let req = fa_verify::scenario_package::ScenarioPackageRequest::decode(&req_bytes).unwrap();

@@ -147,6 +147,15 @@ pub struct PartyHoldWorkpaper {
     pub workpaper_digest: [u8; 32],
 }
 
+struct SubjectMeta {
+    kind: String,
+    recorded_at: CommitSeq,
+    digest: [u8; 32],
+    document_oid: Option<Oid>,
+    document_kind: Option<String>,
+    governed_redaction: bool,
+}
+
 fn subject_digest_and_meta<V: Vfs + Clone>(
     db: &Database<V>,
     book_id: Id128,
@@ -154,7 +163,7 @@ fn subject_digest_and_meta<V: Vfs + Clone>(
     at: CommitSeq,
     evidence_policy: &EvidencePolicy,
     redaction_contracts: &RedactionContracts,
-) -> Result<(String, CommitSeq, [u8; 32], Option<Oid>, Option<String>, bool), BookError> {
+) -> Result<SubjectMeta, BookError> {
     let row = db
         .vertex_at(vid, at)
         .map_err(KernelError::from)?
@@ -178,14 +187,14 @@ fn subject_digest_and_meta<V: Vfs + Clone>(
             .map(|k| k.name.clone())
             .unwrap_or_else(|| format!("kind:{}", rec.kind));
         let governed = redaction_contracts.for_kind(rec.kind).is_some();
-        return Ok((
-            "Document".to_string(),
-            row.created_at,
-            rec.doc_commit,
-            Some(oid),
-            Some(kind_name),
-            governed,
-        ));
+        return Ok(SubjectMeta {
+            kind: "Document".to_string(),
+            recorded_at: row.created_at,
+            digest: rec.doc_commit,
+            document_oid: Some(oid),
+            document_kind: Some(kind_name),
+            governed_redaction: governed,
+        });
     }
     if row.labels.contains(&label::ENTRY) {
         let digest = match prop(&row, property::FA_DIGEST) {
@@ -196,7 +205,14 @@ fn subject_digest_and_meta<V: Vfs + Clone>(
             }
             _ => domain_digest(b"fa:entry-vid:v1", &[&book_id.0, &vid.0.to_le_bytes()]),
         };
-        return Ok(("Entry".to_string(), row.created_at, digest, None, None, false));
+        return Ok(SubjectMeta {
+            kind: "Entry".to_string(),
+            recorded_at: row.created_at,
+            digest,
+            document_oid: None,
+            document_kind: None,
+            governed_redaction: false,
+        });
     }
     if row.labels.contains(&label::PARTY) {
         let digest = match prop(&row, property::FA_DIGEST) {
@@ -207,7 +223,14 @@ fn subject_digest_and_meta<V: Vfs + Clone>(
             }
             _ => domain_digest(b"fa:party-vid:v1", &[&book_id.0, &vid.0.to_le_bytes()]),
         };
-        return Ok(("Party".to_string(), row.created_at, digest, None, None, false));
+        return Ok(SubjectMeta {
+            kind: "Party".to_string(),
+            recorded_at: row.created_at,
+            digest,
+            document_oid: None,
+            document_kind: None,
+            governed_redaction: false,
+        });
     }
     Err(BookError::Kernel(KernelError::Corrupt(format!(
         "held subject {:032x} has unexpected labels",
@@ -315,24 +338,23 @@ pub(crate) fn build_party_hold_workpaper<V: Vfs + Clone>(
 
     let mut subjects = Vec::with_capacity(closure.subjects.len());
     for &svid in &closure.subjects {
-        let (kind, recorded_at, digest, document_oid, document_kind, governed_redaction) =
-            subject_digest_and_meta(
-                db,
-                book.book_id,
-                svid,
-                closure_evaluated_at,
-                &evidence_policy,
-                &redaction_contracts,
-            )?;
+        let meta = subject_digest_and_meta(
+            db,
+            book.book_id,
+            svid,
+            closure_evaluated_at,
+            &evidence_policy,
+            &redaction_contracts,
+        )?;
         let active_holds = active_legal_holds_at(db, book.book_id, svid, evaluated_at)?;
         subjects.push(ObservedHeldSubject {
             vid: svid,
-            kind,
-            recorded_at,
-            digest,
-            document_oid,
-            document_kind,
-            governed_redaction,
+            kind: meta.kind,
+            recorded_at: meta.recorded_at,
+            digest: meta.digest,
+            document_oid: meta.document_oid,
+            document_kind: meta.document_kind,
+            governed_redaction: meta.governed_redaction,
             active_holds,
         });
     }
@@ -440,7 +462,7 @@ fn compute_workpaper_digest(
                 .opt(s.document_oid.as_ref(), |w, o| {
                     w.fixed(&o.0);
                 })
-                .opt(s.document_kind.as_deref(), |w, k| {
+                .opt(s.document_kind.as_ref(), |w, k| {
                     w.str(k);
                 })
                 .bool(s.governed_redaction)
@@ -475,7 +497,7 @@ fn compute_workpaper_digest(
                 .u64(a.observed_at.0)
                 .u64(a.recorded_at.0);
         })
-        .opt(interpretation.investigator_note.as_deref(), |w, n| {
+        .opt(interpretation.investigator_note.as_ref(), |w, n| {
             w.str(n);
         })
         .str(&interpretation.claim)

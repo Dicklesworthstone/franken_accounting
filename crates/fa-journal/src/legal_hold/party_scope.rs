@@ -393,18 +393,18 @@ fn resolve_party_in_snapshot<V: asupersync::fs::Vfs + Clone>(
         if let Some(party) = rea.parties.get(&vid) {
             return Ok(Ok((party.vid, party.code.clone())));
         }
-        if let Some(row) = db.vertex_at(vid, at)? {
-            if !row.labels.contains(&label::PARTY) {
-                return Ok(Err(Refusal::new(
-                    code::LEGAL_HOLD_SUBJECT,
-                    exit::REFUSAL,
-                    format!(
-                        "party selector `{selector}` names a recorded vertex that is not a Party"
-                    ),
-                    "plan §8.5 (a party hold resolves only a recorded Party identity)",
-                    "pass a recorded Party code or Party VId; use --subject for individual entries or documents",
-                )));
-            }
+        if let Some(row) = db.vertex_at(vid, at)?
+            && !row.labels.contains(&label::PARTY)
+        {
+            return Ok(Err(Refusal::new(
+                code::LEGAL_HOLD_SUBJECT,
+                exit::REFUSAL,
+                format!(
+                    "party selector `{selector}` names a recorded vertex that is not a Party"
+                ),
+                "plan §8.5 (a party hold resolves only a recorded Party identity)",
+                "pass a recorded Party code or Party VId; use --subject for individual entries or documents",
+            )));
         }
     }
 
