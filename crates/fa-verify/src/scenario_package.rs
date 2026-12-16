@@ -635,6 +635,36 @@ struct ParsedCitation {
     role: u8,
 }
 
+fn read_plan_citations(r: &mut Reader<'_>) -> Result<Vec<ParsedCitation>, ReportError> {
+    let count = r.count(256, 65, "plan.citations")?;
+    let mut citations = Vec::with_capacity(count);
+    for _ in 0..count {
+        citations.push(ParsedCitation {
+            document_oid: r.fixed("cite.oid")?,
+            doc_commit: r.fixed("cite.commit")?,
+            role: r.u8("cite.role")?,
+        });
+    }
+    // One document can serve several roles. Check the producer's canonical
+    // order before the document closure collapses those roles to one OID.
+    if citations.windows(2).any(|w| {
+        (w[0].document_oid, w[0].role, w[0].doc_commit)
+            >= (w[1].document_oid, w[1].role, w[1].doc_commit)
+    }) {
+        return Err(failed(
+            "scenario_documents",
+            "plan evidence citations are not distinct and strictly ascending",
+        ));
+    }
+    if citations.iter().any(|cite| cite.role == 0) {
+        return Err(failed(
+            "scenario_documents",
+            "plan evidence citation carries an invalid zero role",
+        ));
+    }
+    Ok(citations)
+}
+
 struct ParsedPlan {
     plan_record: u128,
     recorded_at: u64,
@@ -957,15 +987,7 @@ pub fn verify_scenario_package_expected(
                 dimensions,
             });
         }
-        let n_cites = r.count(256, 65, "plan.citations")?;
-        let mut evidence_citations = Vec::with_capacity(n_cites);
-        for _ in 0..n_cites {
-            evidence_citations.push(ParsedCitation {
-                document_oid: r.fixed("cite.oid")?,
-                doc_commit: r.fixed("cite.commit")?,
-                role: r.u8("cite.role")?,
-            });
-        }
+        let evidence_citations = read_plan_citations(&mut r)?;
         plans.push(ParsedPlan {
             plan_record,
             recorded_at,
@@ -1535,4 +1557,55 @@ pub fn verify_scenario_package_expected(
         native_marker_membership: "not_judged",
         economic_truth: "not_judged",
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn citation_bytes(rows: &[(u8, u8)]) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.count(rows.len());
+        for &(document, role) in rows {
+            w.fixed(&[document; 32]).fixed(&[42; 32]).u8(role);
+        }
+        w.buf
+    }
+
+    #[test]
+    fn scenario_plan_citations_preserve_distinct_roles_per_document() {
+        let bytes = citation_bytes(&[(1, 1), (1, 2), (2, 1)]);
+        let mut reader = Reader::new(&bytes);
+        let citations = read_plan_citations(&mut reader).expect("canonical citations");
+        reader
+            .finish("citations")
+            .expect("all citation bytes consumed");
+        assert_eq!(citations.len(), 3);
+        assert_eq!(citations[0].document_oid, [1; 32]);
+        assert_eq!(citations[1].doc_commit, [42; 32]);
+        assert_eq!((citations[0].role, citations[1].role), (1, 2));
+        assert_eq!(citations[2].document_oid, [2; 32]);
+    }
+
+    #[test]
+    fn scenario_plan_citations_reject_repeats_and_reversed_roles_or_documents() {
+        for rows in [
+            [(1, 1), (1, 1)],
+            [(1, 2), (1, 1)],
+            [(2, 1), (1, 2)],
+            [(1, 1), (2, 0)],
+        ] {
+            let bytes = citation_bytes(&rows);
+            assert!(
+                matches!(
+                    read_plan_citations(&mut Reader::new(&bytes)),
+                    Err(ReportError {
+                        predicate: "scenario_documents",
+                        ..
+                    })
+                ),
+                "accepted noncanonical citations {rows:?} or returned the wrong predicate"
+            );
+        }
+    }
 }
