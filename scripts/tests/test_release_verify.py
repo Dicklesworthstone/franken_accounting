@@ -113,7 +113,13 @@ class ReleaseVerifyAcceptanceTests(unittest.TestCase):
         self.assertTrue((self._repro_work / "build-b" / "out" / "fa-verify").is_file())
         self.assertTrue((self._repro_work / "build-perturbed" / "out" / "fa-verify").is_file())
         self.assertTrue((self._repro_work / "receipt.json").is_file())
-        self.assertNotIn("rm -rf", (ROOT / "scripts" / "check_reproducible_verify.sh").read_text(encoding="utf-8"))
+        script_code = "\n".join(
+            ln
+            for ln in (ROOT / "scripts" / "check_reproducible_verify.sh").read_text(encoding="utf-8").splitlines()
+            if not ln.lstrip().startswith("#")
+        )
+        self.assertNotIn("rm -rf", script_code)
+        self.assertNotIn("trap cleanup", script_code)
 
         # 2. Same-host build-a == build-b AND controlled perturbation != build-a.
         sha_a = rv.sha256_file(self._repro_work / "build-a" / "out" / "fa-verify")
