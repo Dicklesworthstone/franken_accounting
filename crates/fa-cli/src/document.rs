@@ -1601,28 +1601,27 @@ fn hold_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 None => DateDay(0),
             };
             let description = args.flag("--description").unwrap_or("");
-            let key = args
-                .flag("--key")
-                .map(|k| k.as_bytes().to_vec())
-                .unwrap_or_else(|| {
-                    let auth_hex = hex(&authority.0);
-                    let kind = match &reach {
-                        fa_journal::HoldReach::Subjects(_) => "place",
-                        fa_journal::HoldReach::Through(_) | fa_journal::HoldReach::ThroughHead => {
-                            "place-book"
-                        }
-                        fa_journal::HoldReach::Party(spec) => {
-                            return format!(
-                                "hold:place-party:{}:{}:{}",
-                                spec.selector.trim(),
-                                spec.coverage.name(),
-                                &auth_hex[..24]
-                            )
-                            .into_bytes();
-                        }
-                    };
-                    format!("hold:{kind}:{}", &auth_hex[..32]).into_bytes()
-                });
+            let key =
+                args.flag("--key")
+                    .map(|k| k.as_bytes().to_vec())
+                    .unwrap_or_else(|| {
+                        let auth_hex = hex(&authority.0);
+                        let kind = match &reach {
+                            fa_journal::HoldReach::Subjects(_) => "place",
+                            fa_journal::HoldReach::Through(_)
+                            | fa_journal::HoldReach::ThroughHead => "place-book",
+                            fa_journal::HoldReach::Party(spec) => {
+                                return format!(
+                                    "hold:place-party:{}:{}:{}",
+                                    spec.selector.trim(),
+                                    spec.coverage.name(),
+                                    &auth_hex[..24]
+                                )
+                                .into_bytes();
+                            }
+                        };
+                        format!("hold:{kind}:{}", &auth_hex[..32]).into_bytes()
+                    });
             // On the embedded-owner route (no bound token), a party hold
             // defaults to hold+read unless the caller explicitly narrowed ops
             // via --grant; on any bound/token/MCP session ctx.capability
@@ -2037,10 +2036,7 @@ fn parse_hold_known_at(args: &Args, fix: &str) -> Result<Option<CommitSeq>, Fail
         [] => Ok(None),
         ["HEAD"] => Ok(None),
         [raw] => match raw.parse::<u64>() {
-            Ok(0) => Err(usage(
-                "--as-known-at sequence must be at least 1",
-                fix,
-            )),
+            Ok(0) => Err(usage("--as-known-at sequence must be at least 1", fix)),
             Ok(seq) => Ok(Some(CommitSeq(seq))),
             Err(_) => Err(usage(
                 format!("--as-known-at `{raw}` must be HEAD or a positive commit sequence"),
@@ -2115,9 +2111,7 @@ fn hold_through_or_party(args: &Args) -> Result<Option<fa_journal::HoldReach>, F
                 return Err(Fail::Refusal(fa_journal::refusal::Refusal::new(
                     fa_journal::refusal::code::LEGAL_HOLD_SUBJECT,
                     fa_journal::refusal::exit::REFUSAL,
-                    format!(
-                        "party holds are supported only on trunk, not branch `{branch}`"
-                    ),
+                    format!("party holds are supported only on trunk, not branch `{branch}`"),
                     "plan §8.5 (legal holds govern committed trunk records in one book and branch)",
                     "omit --branch or pass --branch trunk when placing a legal hold",
                 )));
@@ -2176,7 +2170,10 @@ fn party_hold_summary_json(p: &fa_journal::PartyHoldSummary) -> Json {
             },
         ),
         ("coverage", s(p.coverage.name())),
-        ("source_known_at", Json::Int(i128::from(p.source_known_at.0))),
+        (
+            "source_known_at",
+            Json::Int(i128::from(p.source_known_at.0)),
+        ),
         ("purpose", s(&p.purpose)),
         ("closure_digest", s(hex(&p.closure_digest))),
     ])
@@ -2233,7 +2230,10 @@ fn party_hold_workpaper_sections_json(wp: &fa::PartyHoldWorkpaper) -> (Json, Jso
         ),
         ("coverage", s(rr.coverage.name())),
         ("placed_at", Json::Int(i128::from(rr.placed_at.0))),
-        ("source_known_at", Json::Int(i128::from(rr.source_known_at.0))),
+        (
+            "source_known_at",
+            Json::Int(i128::from(rr.source_known_at.0)),
+        ),
         (
             "closure_evaluated_at",
             Json::Int(i128::from(rr.closure_evaluated_at.0)),
@@ -2282,12 +2282,7 @@ fn party_hold_workpaper_sections_json(wp: &fa::PartyHoldWorkpaper) -> (Json, Jso
             })
             .collect(),
     );
-    let legs_json = Json::Arr(
-        of.legs
-            .iter()
-            .map(|l| s(format!("{:032x}", l.0)))
-            .collect(),
-    );
+    let legs_json = Json::Arr(of.legs.iter().map(|l| s(format!("{:032x}", l.0))).collect());
     let bank_lines_json = Json::Arr(
         of.bank_lines
             .iter()

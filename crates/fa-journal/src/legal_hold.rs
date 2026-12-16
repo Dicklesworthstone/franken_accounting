@@ -955,8 +955,8 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
     {
         return Ok(Err(refusal(&denial)));
     }
-    let can_disclose = !is_party_reach
-        || fa_policy::admit_read(capability, req.principal, book.book_id).is_ok();
+    let can_disclose =
+        !is_party_reach || fa_policy::admit_read(capability, req.principal, book.book_id).is_ok();
     let hold = entry_vid(
         book.book_id,
         &req.principal.0.to_le_bytes(),
@@ -1025,10 +1025,7 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
                         source_known_at.0, head.0
                     ),
                     "plan §8.5 (a party hold resolves at a recorded coordinate in this book)",
-                    format!(
-                        "resolve at HEAD or a sequence at or before {}",
-                        head.0
-                    ),
+                    format!("resolve at HEAD or a sequence at or before {}", head.0),
                 )));
             }
             let (party_vid, party_code) =
@@ -1196,7 +1193,11 @@ pub async fn place_legal_hold<V: asupersync::fs::Vfs + Clone>(
             } else {
                 Vec::new()
             };
-            (disclosed_subjects, None, Some(PartyHoldSummary::from(party)))
+            (
+                disclosed_subjects,
+                None,
+                Some(PartyHoldSummary::from(party)),
+            )
         }
         Scope::Release(_) => {
             txn.abort();

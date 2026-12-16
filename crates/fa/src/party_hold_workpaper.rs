@@ -409,12 +409,8 @@ pub(crate) fn build_party_hold_workpaper<V: Vfs + Clone>(
         ],
     };
 
-    let workpaper_digest = compute_workpaper_digest(
-        book.book_id,
-        &reach_rule,
-        &observed_facts,
-        &interpretation,
-    )?;
+    let workpaper_digest =
+        compute_workpaper_digest(book.book_id, &reach_rule, &observed_facts, &interpretation)?;
 
     Ok(Ok(PartyHoldWorkpaper {
         reach_rule,

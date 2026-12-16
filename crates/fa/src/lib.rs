@@ -101,6 +101,7 @@ pub mod lots_certificate;
 pub mod matching;
 pub mod outcome_recovery;
 pub mod part370;
+pub mod party_hold_workpaper;
 pub mod plan_warnings;
 pub mod procedure_certificate;
 pub mod production;
@@ -112,7 +113,6 @@ mod rehearsal_status;
 pub mod report_artifact;
 pub mod roll_forward;
 pub mod rule;
-pub mod party_hold_workpaper;
 pub use party_hold_workpaper::{
     MAX_INTERPRETATION_BYTES, ObservedAccessTrailEntry, ObservedHeldSubject,
     PARTY_HOLD_WORKPAPER_DIGEST_DOMAIN, PartyHoldInterpretation, PartyHoldObservedFacts,
