@@ -678,3 +678,70 @@ mod balance_dispatch_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Offline approval signature verification (fa-z46b): pinned 1.1 bundles
+    /// verify the approver's registered key chain and Ed25519 approval
+    /// signature using the checkpoint public key alone, and a single flipped
+    /// byte in the signature fails verification.
+    #[test]
+    fn bundle_approval_signatures_verify() {
+        const FIXTURE: &str = include_str!("../tests/fixtures/bundle_approvals_v1_1.txt");
+        let unhex = |name: &str| -> Vec<u8> {
+            let line = FIXTURE
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+                .expect("pinned approval bundle vector");
+            assert!(line.len().is_multiple_of(2));
+            (0..line.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&line[i..i + 2], 16).unwrap())
+                .collect()
+        };
+
+        let key: [u8; 32] = unhex("public_key").try_into().unwrap();
+        let approval_record = unhex("approval_record");
+        for name in ["bundle_prefix", "bundle_entries"] {
+            let bundle = unhex(name);
+            let report = verify_bundle(&bundle, &[key], None).unwrap();
+            assert!(report.verified(), "{name}: {:#?}", report.checks);
+            let approvals = report.summary.approvals.as_ref().expect("1.1 approvals");
+            assert_eq!(
+                (approvals.records, approvals.signed, approvals.key_records),
+                (1, 1, 1)
+            );
+            for check_name in ["approvals", "key_record", "key_chain", "approval"] {
+                assert!(
+                    report
+                        .checks
+                        .iter()
+                        .any(|c| c.check == check_name && matches!(c.grade, Grade::Pass)),
+                    "{name}: expected {check_name} pass"
+                );
+            }
+
+            // Planted negative: flipping one byte in the embedded approval
+            // signature fails the `approval` check without weakening any gate.
+            let pos = bundle
+                .windows(approval_record.len())
+                .position(|w| w == approval_record.as_slice())
+                .expect("approval_record present in bundle");
+            let mut tampered = bundle.clone();
+            tampered[pos + approval_record.len() - 1] ^= 0x01;
+            let failed = verify_bundle(&tampered, &[key], None).unwrap();
+            assert!(!failed.verified(), "{name}: tampered signature must fail");
+            assert!(
+                failed
+                    .checks
+                    .iter()
+                    .any(|c| c.check == "approval" && matches!(c.grade, Grade::Fail(_))),
+                "{name}: expected approval check fail: {:#?}",
+                failed.checks
+            );
+        }
+    }
+}

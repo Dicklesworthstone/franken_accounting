@@ -5047,3 +5047,236 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
         assert_eq!(h.db.frontier().unwrap(), before);
     }
 }
+
+/// Cryptographic dual control (fa-z46b): dual-control period transitions require
+/// distinct verified signing keys — unsigned approvals, wrong-digest
+/// signatures, an alias sharing the preparer's key, two approver aliases
+/// sharing one key, and rotated-out generations are each refused without
+/// mutating the period state.
+#[test]
+fn dual_control_requires_two_verified_signers() {
+    use fa_journal::principal_key::read_principal_keys;
+    use fa_journal::refusal::code;
+    use fa_policy::principal_key::{SCHEME_ED25519, approval_message};
+    use fa_policy::{Approval, PrincipalSignature};
+
+    let mut h = harness();
+    h.close_march();
+
+    let preparer_key = [100u8; 32];
+    let alice_key = [101u8; 32];
+    let bob_key_v0 = [102u8; 32];
+    let bob_key_v1 = [103u8; 32];
+    class_scoped_approval::register_fixture_key(&mut h, PREPARER, preparer_key);
+    class_scoped_approval::register_fixture_key(&mut h, ALICE, alice_key);
+    class_scoped_approval::register_fixture_key(&mut h, BOB, bob_key_v0);
+    // Register CAROL with ALICE's exact same key to prove two names backed by
+    // one signing key cannot satisfy dual control.
+    class_scoped_approval::register_fixture_key(&mut h, CAROL, alice_key);
+
+    let lock_key = b"fa-z46b-lock-march";
+    let lock_proposal = h.period_proposal(PeriodState::Closed, PeriodState::Locked, lock_key);
+    let lock_digest = lock_proposal.proposal_digest().unwrap();
+    let other_digest = h
+        .period_proposal(PeriodState::Closed, PeriodState::Locked, b"other-lock-key")
+        .proposal_digest()
+        .unwrap();
+    let epoch = security_policy_epoch(&h.db).unwrap();
+
+    let sign_for =
+        |h: &Harness, principal: VId, key_bytes: [u8; 32], generation: u32, digest: [u8; 32]| {
+            let cap = human(principal, &["approve"]);
+            let body = Approval::by(&cap, Op::Approve, h.book.book_id, digest, epoch, 0)
+                .unwrap()
+                .unwrap();
+            let chain = read_principal_keys(&h.db, &h.book, principal).unwrap();
+            let key_record = chain
+                .iter()
+                .find(|g| g.key.generation == generation)
+                .expect("registered key generation");
+            let sig = PrincipalSignature {
+                scheme: SCHEME_ED25519,
+                generation,
+                key_id: key_record.key.key_id(),
+                bytes: class_scoped_approval::fixture_signature(
+                    &key_bytes,
+                    &approval_message(&body.digest().unwrap()),
+                ),
+            };
+            (cap, sig)
+        };
+
+    // 1. Unsigned approval for keyed ALICE is refused FA-REF-205.
+    let err = h.approve(ALICE, lock_digest).unwrap_err();
+    assert_eq!(
+        (err.code, err.exit),
+        (code::APPROVAL_SIGNATURE, exit::SAFETY)
+    );
+
+    // 2. Signature computed over a different proposal digest is refused FA-REF-205.
+    let (alice_cap, wrong_digest_sig) = sign_for(&h, ALICE, alice_key, 0, other_digest);
+    let ctx = h.ctx();
+    let err = h
+        .runtime
+        .block_on(fa_journal::policy::record_signed_approval_for(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            alice_cap,
+            &lock_proposal,
+            0,
+            Some(fa_journal::policy::SignedBy {
+                signature: wrong_digest_sig,
+                verifier: &class_scoped_approval::FixtureVerifier,
+            }),
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (err.code, err.exit),
+        (code::APPROVAL_SIGNATURE, exit::SAFETY)
+    );
+
+    // 3. Valid signatures by ALICE and CAROL (two aliases sharing alice_key)
+    //    record individually, but Lock refuses duplicate signing keys under
+    //    independent_signing_keys!
+    let (alice_cap, alice_sig) = sign_for(&h, ALICE, alice_key, 0, lock_digest);
+    let app_alice = h
+        .runtime
+        .block_on(fa_journal::policy::record_signed_approval_for(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            alice_cap,
+            &lock_proposal,
+            0,
+            Some(fa_journal::policy::SignedBy {
+                signature: alice_sig,
+                verifier: &class_scoped_approval::FixtureVerifier,
+            }),
+        ))
+        .unwrap()
+        .unwrap()
+        .approval();
+
+    let (carol_cap, carol_sig) = sign_for(&h, CAROL, alice_key, 0, lock_digest);
+    let app_carol = h
+        .runtime
+        .block_on(fa_journal::policy::record_signed_approval_for(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            carol_cap,
+            &lock_proposal,
+            0,
+            Some(fa_journal::policy::SignedBy {
+                signature: carol_sig,
+                verifier: &class_scoped_approval::FixtureVerifier,
+            }),
+        ))
+        .unwrap()
+        .unwrap()
+        .approval();
+
+    let before_shared = h.db.frontier().unwrap();
+    let err = h
+        .transition_with(
+            PeriodTransition::Lock,
+            lock_key,
+            &period_cap(),
+            &[app_alice, app_carol],
+        )
+        .unwrap_err();
+    assert_eq!((err.code, err.exit), ("FA-REF-008", exit::SAFETY), "{err}");
+    assert_eq!(h.db.frontier().unwrap(), before_shared);
+
+    // 4. An alias keyed with PREPARER's key cannot approve PREPARER's Lock!
+    let prep_alias = VId(24);
+    class_scoped_approval::register_fixture_key(&mut h, prep_alias, preparer_key);
+    let (alias_cap, alias_sig) = sign_for(&h, prep_alias, preparer_key, 0, lock_digest);
+    let app_alias = h
+        .runtime
+        .block_on(fa_journal::policy::record_signed_approval_for(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            alias_cap,
+            &lock_proposal,
+            0,
+            Some(fa_journal::policy::SignedBy {
+                signature: alias_sig,
+                verifier: &class_scoped_approval::FixtureVerifier,
+            }),
+        ))
+        .unwrap()
+        .unwrap()
+        .approval();
+    let before_alias = h.db.frontier().unwrap();
+    let err = h
+        .transition_with(
+            PeriodTransition::Lock,
+            lock_key,
+            &period_cap(),
+            &[app_alias],
+        )
+        .unwrap_err();
+    assert_eq!((err.code, err.exit), ("FA-REF-008", exit::SAFETY), "{err}");
+    assert_eq!(h.db.frontier().unwrap(), before_alias);
+
+    // 5. Rotate BOB to generation 1; approval signed with rotated-out gen 0 fails FA-REF-205.
+    assert_eq!(
+        class_scoped_approval::register_fixture_key(&mut h, BOB, bob_key_v1),
+        1
+    );
+    let (bob_cap_old, bob_sig_old) = sign_for(&h, BOB, bob_key_v0, 0, lock_digest);
+    let err = h
+        .runtime
+        .block_on(fa_journal::policy::record_signed_approval_for(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            bob_cap_old,
+            &lock_proposal,
+            0,
+            Some(fa_journal::policy::SignedBy {
+                signature: bob_sig_old,
+                verifier: &class_scoped_approval::FixtureVerifier,
+            }),
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (err.code, err.exit),
+        (code::APPROVAL_SIGNATURE, exit::SAFETY)
+    );
+
+    // 6. Positive: ALICE (gen 0, alice_key) + BOB (gen 1, bob_key_v1) satisfy dual control!
+    let (bob_cap_v1, bob_sig_v1) = sign_for(&h, BOB, bob_key_v1, 1, lock_digest);
+    let app_bob = h
+        .runtime
+        .block_on(fa_journal::policy::record_signed_approval_for(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            bob_cap_v1,
+            &lock_proposal,
+            0,
+            Some(fa_journal::policy::SignedBy {
+                signature: bob_sig_v1,
+                verifier: &class_scoped_approval::FixtureVerifier,
+            }),
+        ))
+        .unwrap()
+        .unwrap()
+        .approval();
+
+    let locked = h
+        .transition_with(
+            PeriodTransition::Lock,
+            lock_key,
+            &period_cap(),
+            &[app_alice, app_bob],
+        )
+        .expect("two distinct verified key holders must admit dual-control Lock");
+    assert_eq!(locked.to, PeriodState::Locked);
+}

@@ -202,8 +202,9 @@ fn registries() -> Check {
     }
 }
 
-/// The key file exists and is private to its owner.
-fn key_file(path: &Path) -> Check {
+/// The key file exists, is private to its owner, and is not directly readable
+/// by an Agent-profile process (`fa-z46b`).
+fn key_file(path: &Path, capability: &fa_policy::Capability, held: bool) -> Check {
     if std::fs::symlink_metadata(path).is_err() {
         return Check::not_ok(
             "keys",
@@ -223,6 +224,24 @@ fn key_file(path: &Path) -> Check {
             Status::Fail,
             error.to_string(),
             fix,
+        );
+    }
+    if capability.profile() == fa_policy::Profile::Agent
+        && !held
+        && std::fs::File::open(path).is_ok()
+    {
+        return Check::not_ok(
+            "keys",
+            Class::Environment,
+            Status::Warn,
+            format!(
+                "{} is directly readable by this Agent-profile process: an agent with read access to book.keys can sign checkpoints and bypass host isolation (fa-z46b)",
+                path.display()
+            ),
+            format!(
+                "run fad under a dedicated book-owner OS account with {} chmod 600 and connect the agent via --via fad --token <file> without filesystem read access to book.keys",
+                path.display()
+            ),
         );
     }
     Check::ok(
@@ -543,7 +562,11 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Class::Environment,
                 dir.display().to_string(),
             ));
-            checks.push(key_file(&keys));
+            let keys_check = key_file(&keys, &capability, held);
+            if keys_check.status == Status::Warn {
+                ctx.out.warn(format!("keys: {}", keys_check.detail));
+            }
+            checks.push(keys_check);
             checks.push(writer_lease(&dir, held));
             match ctx.books.open_admitted(args, |book| {
                 crate::cli::admit_whole_book_read(book, &capability, &[], "diagnosing the book")

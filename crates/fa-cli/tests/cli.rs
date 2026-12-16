@@ -5750,3 +5750,235 @@ fn verify_book_passes_unmaterialized_periods_and_names_only_drifting_ones() -> s
     }
     Ok(())
 }
+
+/// Cryptographic SoD and `fa doctor` book.keys agent-isolation warning (fa-z46b):
+/// 1. Same process with `--as` cannot manufacture a second approver without that
+///    principal's Ed25519 key (unsigned or wrong key fails FA-REF-205; two `--as`
+///    aliases sharing one signing key fail FA-REF-008); two distinct key files
+///    admit the dual-control Lock cleanly.
+/// 2. `fa doctor` under an Agent-profile token warns on `keys` when the invoking
+///    Agent process can directly read `book.keys`, while Human embedded-owner
+///    `fa doctor` on the same private book remains `ok`.
+#[test]
+fn as_flag_cannot_manufacture_second_approver() -> std::io::Result<()> {
+    let dir = tmp("fa-z46b-sod")?;
+    let book = dir.join("book");
+    let ok = |args: &[&str]| -> String {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "args={args:?}\n{out}\n{err}");
+        out
+    };
+
+    ok(&["book", "create", "--name", "Crypto SoD Co", "--json"]);
+    ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
+    ok(&["period", "open", "FY2026-P01", "--json"]);
+    ok(&[
+        "period",
+        "close",
+        "FY2026-P01",
+        "--reason",
+        "Scheduled",
+        "--as",
+        "controller",
+        "--yes",
+        "--json",
+    ]);
+
+    let controller_key = dir.join("controller.key").display().to_string();
+    let reviewer_key = dir.join("reviewer.key").display().to_string();
+    ok(&[
+        "principal",
+        "key",
+        "new",
+        "--out",
+        &controller_key,
+        "--json",
+    ]);
+    ok(&["principal", "key", "new", "--out", &reviewer_key, "--json"]);
+
+    // Register distinct keys for controller and reviewer, plus a second alias
+    // `shadow` backed by controller's exact same key.
+    ok(&[
+        "principal",
+        "key",
+        "add",
+        "--sign-key",
+        &controller_key,
+        "--as",
+        "controller",
+        "--json",
+    ]);
+    ok(&[
+        "principal",
+        "key",
+        "add",
+        "--sign-key",
+        &reviewer_key,
+        "--as",
+        "reviewer",
+        "--json",
+    ]);
+    ok(&[
+        "principal",
+        "key",
+        "add",
+        "--sign-key",
+        &controller_key,
+        "--as",
+        "shadow",
+        "--json",
+    ]);
+
+    // Controller prepares a Lock plan for FY2026-P01.
+    let plan = dir.join("lock.plan").display().to_string();
+    let planned = ok(&[
+        "period",
+        "lock",
+        "FY2026-P01",
+        "--reason",
+        "Scheduled",
+        "--as",
+        "controller",
+        "--plan-out",
+        &plan,
+        "--json",
+    ]);
+    let lock_digest = field(&planned, "proposal_digest").expect("lock proposal_digest");
+
+    // 1. Passing `--as reviewer` without reviewer's key cannot approve (FA-REF-205).
+    let (code, out, err) = fa(
+        Some(&book),
+        &[
+            "approve",
+            "--proposal",
+            lock_digest,
+            "--as",
+            "reviewer",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 7, "{out}{err}");
+    assert!(out.contains("FA-REF-205"), "{out}");
+
+    // 2. Passing `--as reviewer` with controller's key cannot approve (FA-REF-205).
+    let (code, out, err) = fa(
+        Some(&book),
+        &[
+            "approve",
+            "--proposal",
+            lock_digest,
+            "--as",
+            "reviewer",
+            "--sign-key",
+            &controller_key,
+            "--json",
+        ],
+    );
+    assert_eq!(code, 7, "{out}{err}");
+    assert!(out.contains("FA-REF-205"), "{out}");
+
+    // 3. Passing `--as shadow` backed by controller's same key cannot satisfy
+    //    dual control on controller's Lock (FA-REF-008: shared signing key).
+    let shadow_app = ok(&[
+        "approve",
+        "--proposal",
+        lock_digest,
+        "--as",
+        "shadow",
+        "--sign-key",
+        &controller_key,
+        "--json",
+    ]);
+    let shadow_vid = field(&shadow_app, "approval_vid").expect("shadow approval_vid");
+    let (code, out, err) = fa(
+        Some(&book),
+        &[
+            "period",
+            "lock",
+            "FY2026-P01",
+            "--as",
+            "controller",
+            "--plan",
+            &plan,
+            "--approval",
+            shadow_vid,
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 7, "{out}{err}");
+    assert!(out.contains("FA-REF-008"), "{out}");
+
+    // 4. Positive: distinct verified key holder `reviewer` with `reviewer.key`
+    //    admits controller's dual-control Lock!
+    let rev_app = ok(&[
+        "approve",
+        "--proposal",
+        lock_digest,
+        "--as",
+        "reviewer",
+        "--sign-key",
+        &reviewer_key,
+        "--json",
+    ]);
+    let rev_vid = field(&rev_app, "approval_vid").expect("reviewer approval_vid");
+    let locked = ok(&[
+        "period",
+        "lock",
+        "FY2026-P01",
+        "--as",
+        "controller",
+        "--plan",
+        &plan,
+        "--approval",
+        rev_vid,
+        "--yes",
+        "--json",
+    ]);
+    assert_eq!(field(&locked, "to"), Some("Locked"), "{locked}");
+
+    // 5. `fa doctor` warns when an Agent-profile process can directly read `book.keys`,
+    //    while Human embedded-owner `fa doctor` remains `ok` with empty warnings.
+    let human_doc = ok(&["doctor", "--json"]);
+    assert!(
+        doctor_checks(&human_doc).contains(&("keys".into(), "ok".into())),
+        "{human_doc}"
+    );
+    assert!(human_doc.contains(r#""warnings":[]"#), "{human_doc}");
+
+    let agent_tok = dir.join("agent-read.token").display().to_string();
+    ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "audit-bot",
+        "--profile",
+        "Agent",
+        "--op",
+        "read",
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--out",
+        &agent_tok,
+        "--json",
+    ]);
+    let (code, agent_doc, err) = fa(Some(&book), &["--token", &agent_tok, "doctor", "--json"]);
+    assert_eq!(code, 0, "{agent_doc}\n{err}");
+    assert_eq!(field(&agent_doc, "healthy"), Some("true"), "{agent_doc}");
+    assert!(
+        doctor_checks(&agent_doc).contains(&("keys".into(), "warn".into())),
+        "Agent process able to read book.keys must warn on keys: {agent_doc}"
+    );
+    assert!(
+        agent_doc.contains("book.keys") && agent_doc.contains("--via fad"),
+        "doctor warning must name book.keys and --via fad fix: {agent_doc}"
+    );
+    assert!(
+        !agent_doc.contains(r#""warnings":[]"#),
+        "doctor envelope warnings must include book.keys isolation warning: {agent_doc}"
+    );
+
+    Ok(())
+}
