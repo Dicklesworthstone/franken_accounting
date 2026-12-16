@@ -1429,6 +1429,116 @@ class IntakeTests(unittest.TestCase):
                                     "--source-system", "Case7")
             self.assertEqual(expanded["files"][0]["bank_preview"], action)
 
+    def test_mixed_bank_conventions_replay_one_manifest_only_after_review(self):
+        us = self.add("us.csv", "Date,Reference,Amount,Running Balance\n"
+                      "03/07/2026,U1,18.10,118.10\n03/08/2026,U2,-5.24,112.86\n03/09/2026,U3,2.00,114.86\n")
+        eu = self.add("eu.csv", "Date;Reference;Amount;Running Balance\n"
+                      "09/03/2026;E3;8,90;58,00\n08/03/2026;E2;-12,34;66,90\n07/03/2026;E1;1,20;54,56\n")
+        legs = [("U1", 1810, "USD"), ("U2", -524, "USD"), ("U3", 200, "USD"),
+                ("E1", -120, "EUR"), ("E2", 1234, "EUR"), ("E3", -890, "EUR")]
+        ledger = "Journal ID,Date,Account,Amount,Currency,Reference\n"
+        for index, (ref, amount, code) in enumerate(legs):
+            for account, value in (("1000", amount), ("4000", -amount)):
+                whole, fraction = divmod(abs(value), 100)
+                money = ("-" if value < 0 else "") + f"{whole}.{fraction:02}"
+                ledger += f"{ref},2026-03-{7 + index % 3:02},{account},{money},{code},{ref}\n"
+        self.add("ledger.csv", ledger)
+        cold = self.run_cli("--cash-account=1000")
+        self.assertEqual(cold["counts"]["issues"], {"ambiguous_dates": 2, "unknown_direction": 2})
+        self.assertEqual(cold["counts"]["match_candidates"], 0)
+        declarations = []
+        for item in cold["files"]:
+            if item["path"] == "ledger.csv":
+                continue
+            table, = item["tables"]
+            self.assertNotIn("direction_check", table)
+            template = dict(table["columns_template"])
+            self.assertEqual(template["options"], dict(unit=None, date_order=None, bank_positive=None))
+            template["options"] = (dict(unit="USD", date_order="MDY") if item["path"] == us.name
+                                   else dict(unit="EUR", date_order="DMY"))
+            declarations.append("--columns=" + json.dumps(template))
+        scan = self.follow_intake(cold["read_argv"] + declarations)
+        self.assertEqual(scan["counts"]["issues"], {"unknown_direction": 2})
+        self.assertEqual(scan["counts"]["match_candidates"], 0)
+        reviewed = []
+        for item in scan["files"]:
+            if item["path"] == "ledger.csv":
+                continue
+            self.assertNotIn("bank_layout", item)
+            table, = item["tables"]
+            check = table["direction_check"]
+            self.assertEqual(check["transitions"], 2)
+            self.assertEqual((check["order"], check["previous_row"], check["row"],
+                              check["amount_minor"], check["balance_change_minor"]),
+                             ("newest_first", 4, 3, "-1234", "1234") if item["path"] == eu.name else
+                             ("oldest_first", 2, 3, "-524", "-524"))
+            reviewed.append("--columns=" + json.dumps(table["columns_template"]))
+        result = self.follow_intake(cold["read_argv"] + reviewed)
+        self.assertEqual(result["counts"]["issues"], {})
+        self.assertEqual(result["counts"]["match_candidates"], 6)
+        self.assertEqual(result["manifest_sha256"], cold["manifest_sha256"])
+        units = result["reconciliation"]["by_unit"]
+        for code, total in (("EUR", "224"), ("USD", "1486")):
+            self.assertEqual(units[code], dict(bank_minor=total, ledger_minor=total, bank_minus_ledger_minor="0"))
+        actions = {f["path"]: f["bank_layout"] for f in result["files"] if "bank_layout" in f}
+        for path, code, order, sign, mark in ((us, "USD", "MM/DD/YYYY", "credit", "."),
+                                              (eu, "EUR", "DD/MM/YYYY", "debit", ",")):
+            action = actions[path.name]
+            layout = action["layout"]
+            self.assertEqual((action["currency"], layout["date_format"], layout["amount"]["positive"],
+                              layout["decimal_separator"]), (code, order, sign, mark))
+            self.assertEqual(sum(arg.startswith("--columns=") for arg in action["argv_prefix"]), 2)
+        page = self.follow_intake(result["read_argv"] + ["--reconcile=all"])
+        banks = [(r["row"], r["date"], r["unit"], int(r["signed_minor"]))
+                 for r in page["movements"] if r["side"] == "bank"]
+        self.assertEqual(banks, [(2, "2026-03-09", "EUR", -890), (3, "2026-03-08", "EUR", 1234),
+                                 (4, "2026-03-07", "EUR", -120), (2, "2026-03-07", "USD", 1810),
+                                 (3, "2026-03-08", "USD", -524), (4, "2026-03-09", "USD", 200)])
+        self.assertEqual(self.follow_intake(cold["read_argv"]), cold)
+        eu.write_text(eu.read_text().replace("58,00", "58,01"))
+        self.assertEqual(self.run_cli(*reviewed, exit_code=8)["code"], "columns_mismatch")
+
+    def test_direction_check_refuses_insufficient_or_contradictory_balances(self):
+        header = "Date,Amount,Currency,Balance\n"
+        one = "2026-03-01,10,USD,110\n"
+        two = "2026-03-02,-3,USD,107\n"
+        path = self.add("statement.csv", header + one)
+        for rows in (one, one + two.replace("107", "107.01"), one + two.replace("USD", "CAD"),
+                     one + two.replace("03-02", "03-01"), one + two.replace("-3", "0"),
+                     one + two.replace("-3", "bad"), one + two + "2026-03-03,1,USD,106\n",
+                     one + two + "2026-02-28,1,USD,108\n"):
+            with self.subTest(rows=rows):
+                path.write_text(header + rows)
+                item, = self.run_cli()["files"]
+                self.assertNotIn("bank_layout", item)
+                table, = item["tables"]
+                self.assertNotIn("direction_check", table)
+                self.assertIsNone(table["columns_template"]["options"]["bank_positive"])
+        path.write_text(header + one + two)
+        choice = self.run_cli()["files"][0]["tables"][0]["columns_template"]
+        self.assertEqual(choice["options"], {"bank_positive": "credit"})
+        choice["options"]["bank_positive"] = "debit"
+        contrary = self.run_cli("--columns", json.dumps(choice))
+        self.assertEqual(contrary["counts"]["issues"], {"balance_gap": 1})
+        self.assertNotIn("bank_layout", contrary["files"][0])
+        self.add("duplicate.csv", header + one + two)
+        self.assertEqual(self.run_cli("--columns", json.dumps(choice), exit_code=8)["code"], "columns_mismatch")
+
+    def test_local_options_keep_currency_evidence_and_refuse_misplaced_switches(self):
+        raw = "Journal ID,Date,Account,Amount,Currency\nA,06/07/2025,1000,2,CAD\nA,06/07/2025,4000,-2,CAD\n"
+        self.add("one.csv", raw)
+        template = self.run_cli()["files"][0]["tables"][0]["columns_template"]
+        for opts in (None, {}, {"date_order": "YMD"}, {"bank_positive": "credit"}, {"bank_decimal": "dot"},
+                     {"bank_positive": []}, {"unit": "fake"}, {"unit": None}, {"source_system": "Archive"}):
+            self.run_cli("--columns", json.dumps(dict(template, options=opts)), exit_code=2)
+        reviewed = dict(template, options=dict(unit="USD", date_order="DMY"))
+        result = self.run_cli("--date-order=MDY", "--unit=EUR", "--columns", json.dumps(reviewed))
+        table, = result["files"][0]["tables"]
+        self.assertEqual(table["declared_options"], reviewed["options"])
+        self.assertEqual(table["units"], ["CAD"])
+        legs = self.follow_intake(result["read_argv"] + ["--entry=A"])["groups"][0]["legs"]
+        self.assertEqual([(r["date"], r["unit"]) for r in legs], [("2025-07-06", "CAD")] * 2)
+
     def test_download_layout_preserves_exact_headers_and_mixed_directory_semantics(self):
         raw = ('\ufeff Booking Date ;Value Date;Payee;Reference;Amount;Currency;Running Balance\r\n'
                '01/03/2025;02/03/2025;P1;X;19,46;USD;200,12\r\n'

@@ -31,6 +31,9 @@ For unfamiliar headers use --file to see all columns. Append --columns JSON
 to read_argv for each reviewed source and table. Assign missing roles or
 select between competing headers. No input is rewritten. Omit the declarations
 to return to the automatic interpretation.
+For mixed exports, columns_template.options can override unit, date_order,
+bank_positive or bank_decimal for that file and table only. Confirm any
+direction_check against the original statement before using its proposal.
 For unsigned amounts review columns_template.side and confirm both markers.
 Use files[].import_fields_argv for a compact migration proposal. A recognized
 CSV layout may also offer native_fields_argv for a specific source system.
@@ -256,6 +259,8 @@ def normalized(label):
 
 COLUMNS_HELP = ('Reviewed header choices, repeat once per source and table. '
                 'JSON {"sha256":"<file sha256>","table":"<table name>","fields":{"entry_id":"Journal Key"}}. '
+                'For mixed sources use "fields":{} and local "options" with unit, date_order (MDY or DMY), '
+                'bank_positive (credit or debit) or bank_decimal (dot or comma). '
                 'For an unsigned ledger amount map fields.amount and add '
                 '"side":{"column":"Dr/Cr","debit":"Dr","credit":"Cr"}. '
                 'For aggregates use monthly_template after filling in monthly.year_end_month. '
@@ -308,12 +313,22 @@ def column_choices(declarations):
     for raw in declarations:
         try:
             item = json.loads(raw, object_pairs_hook=unique)
-            if not isinstance(item, dict) or set(item) - {"monthly", "side"} != {"sha256", "table", "fields"}:
+            if not isinstance(item, dict) or set(item) - {"monthly", "side", "options"} != {"sha256", "table", "fields"}:
                 raise ValueError
             sha, table, fields = item["sha256"], item["table"], item["fields"]
+            if "options" in item:
+                local = item["options"]
+                if (not isinstance(local, dict) or not local or "monthly" in item
+                        or not local.keys() <= {"date_order", "unit", "bank_positive", "bank_decimal"}
+                        or any(not isinstance(v, str) or not v for v in local.values())
+                        or local.get("date_order", "MDY") not in ("MDY", "DMY")
+                        or local.get("bank_positive", "credit") not in ("credit", "debit")
+                        or local.get("bank_decimal", "dot") not in ("dot", "comma")):
+                    raise ValueError
             if (not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha)
                     or not isinstance(table, str) or not 0 < len(table) <= 512
-                    or not isinstance(fields, dict) or not fields or not fields.keys() <= ALIASES.keys()
+                    or not isinstance(fields, dict) or not (fields or "options" in item)
+                    or not fields.keys() <= ALIASES.keys()
                     or any(not isinstance(v, str) or not v.strip() or len(v) > 256 for v in fields.values())
                     or len(set(fields.values())) != len(fields) or (sha, table) in choices):
                 raise ValueError
@@ -641,6 +656,51 @@ def check_running_balances(table):
                       previous_row=previous["row"], row=current["row"], unit=code, difference_minor=str(gap))
 
 
+def direction_check(records, mapping, scales, unit, order, decimal):
+    """Compare both signs against every adjacent pair of post-movement balances."""
+    if len(records) < 2 or "balance" not in mapping or "debit" in mapping:
+        return None
+    # Work in chronological order only if dates establish it without a tie.
+    # A single balance cannot establish the first row's opening stock.
+    def date_of(row):
+        return day(row[mapping["date"]], order)
+
+    descending = date_of(records[0][1]) > date_of(records[-1][1])
+    stream = reversed(records) if descending else iter(records)
+    if decimal is None:
+        decimal = "comma" if any("," in row[mapping[k]] for _, row in records
+                                 for k in ("amount", "balance")) else "dot"
+    separator = "," if decimal == "comma" else "."
+    previous = witness = None
+    for number, row in stream:
+        code = (row[mapping["unit"]].strip() if "unit" in mapping else "") or unit
+        if code not in scales:
+            return None
+        try:
+            amount = minor(row[mapping["amount"]], scales[code], separator)
+            balance = minor(row[mapping["balance"]], scales[code], separator)
+        except ValueError:
+            return None
+        current = date_of(row)
+        if not amount:
+            return None
+        if previous:
+            prior_row, prior_date, prior_code, prior_balance = previous
+            delta = balance - prior_balance
+            if current <= prior_date or code != prior_code or abs(delta) != abs(amount):
+                return None
+            positive = "credit" if delta == amount else "debit"
+            if witness and witness["bank_positive"] != positive:
+                return None
+            if not witness:
+                witness = dict(bank_positive=positive, bank_decimal=decimal, unit=code,
+                               order="newest_first" if descending else "oldest_first",
+                               transitions=len(records) - 1, previous_row=prior_row, row=number,
+                               amount_minor=str(amount), balance_change_minor=str(delta))
+        previous = number, current, code, balance
+    return witness
+
+
 def rejected_cell(number, column, value, workbook_cell):
     """Quote a decoded field without clipping digits or implying a rounded value."""
     cell = {"column": column}
@@ -660,6 +720,13 @@ def rejected_cell(number, column, value, workbook_cell):
 def analyze(name, header, records, scales, *, unit, date_order, bank_positive, bank_decimal=None,
             issue_cells=False, declaration=None):
     """Preserve the source ordering and all citations, including rejected rows."""
+    local = declaration.get("options", {}) if declaration else {}
+    if "unit" in local and local["unit"] not in scales:
+        raise Usage("unknown currency in --columns options", "Use a registered currency only for missing units.")
+    unit = local.get("unit", unit)
+    date_order = local.get("date_order", date_order)
+    bank_positive = local.get("bank_positive", bank_positive)
+    bank_decimal = local.get("bank_decimal", bank_decimal)
     table = {"name": name, "row_count": len(records), "issues": [], "role": "unresolved",
              "columns": {}, "rows": [], "default_unit": unit}
     if not records:
@@ -679,7 +746,7 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
     roles = {label: bindings.get(label, field(label)) for label in names}
     # An explicit choice can fill a missing role or disambiguate its aliases.
     # It cannot turn a currency, identity, amount or side control into a memo.
-    if choices:
+    if declaration:
         inferred = set(roles.values())
         for role, label in choices.items():
             if (label not in names or roles[label] not in (None, role)
@@ -691,6 +758,8 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
                             "or choose one of that role's competing headers. Keep source controls intact.")
             mapping[role] = names.index(label)
         table["declared_columns"] = choices
+        if local:
+            table["declared_options"] = local
     for idx, label in enumerate(names):
         role = roles[label]
         if role is None or (choices and role in choices):
@@ -728,6 +797,10 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
     invoice = "account" not in mapping and normalized(columns.get("reference", "")) in (
         "invoicenumber", "invoiceid", "invoice#")
     bank = "account" not in mapping and not invoice
+    if ("bank_positive" in local and (not bank or "amount" not in mapping)
+            or "bank_decimal" in local and (not bank or name not in ("csv", "delimited"))):
+        raise Usage("misplaced bank options in --columns",
+                    "Use bank_positive for signed bank amounts and bank_decimal for ordinary bank downloads.")
     if "account" in mapping and "entry_id" not in mapping:
         issue(table, "missing_entry_id", "use --columns to identify the original journal ID for grouping legs")
     if table["issues"]:
@@ -737,7 +810,8 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
     if invoice and ("amount" not in mapping or "debit" in mapping):
         issue(table, "invoice_amount", "supply one signed amount column with an invoice reference")
     if bank and "amount" in mapping and bank_positive is None:
-        issue(table, "unknown_direction", "declare --bank-positive credit for inflows or debit for outflows")
+        issue(table, "unknown_direction", "confirm credit for inflows or debit for outflows in "
+              "columns_template.options.bank_positive or --bank-positive. Check the statement independently.")
     indicators = [col for col in table["unmapped"] if normalized(col) in SIDE_LABELS]
     if indicators:
         fix = "confirm a single debit/credit indicator and its unsigned amount in the source"
@@ -784,6 +858,11 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
         issue(table, "ambiguous_dates", "confirm --date-order MDY or DMY against a source control",
               choices=sorted(candidates))
     if table["issues"]:
+        if (name in ("csv", "delimited") and len(table["issues"]) == 1
+                and table["issues"][0]["code"] == "unknown_direction"):
+            check = direction_check(records, mapping, scales, unit, next(iter(candidates)), bank_decimal)
+            if check:
+                table["direction_check"] = check
         return table
     order = table["date_order"] = candidates.pop()
     # Named parsers assume month first for year-last slash dates. Custom
@@ -1111,6 +1190,7 @@ def bank_statement(records, scales):
 
 def bank_layout(table, header, records, delimiter, options):
     """Project only the subset the native bank_csv_layout_v1 reader can replay verbatim."""
+    options = {**options, **table.get("declared_options", {})}
     formats = {"ISO": "YYYY-MM-DD", "MDY": "MM/DD/YYYY", "DMY": "DD/MM/YYYY"}
     if (table["role"] != "bank_candidate" or table["issues"] or len(table["units"]) != 1
             or delimiter not in (",", ";", "\t") or table["date_order"] not in formats
@@ -1718,12 +1798,27 @@ def source_selectors(result, directory, item):
             if table.get("native_format") and result["options"]["source_system"] == "legacy-csv":
                 item["native_fields_argv"] = [
                     *read_argv(result, directory, source_system=table["native_format"]), selector]
+        codes = {i["code"] for i in table["issues"]}
+        local = dict(table.get("declared_options", {}))
+        if "unknown_direction" in codes:
+            check = table.get("direction_check", {})
+            local["bank_positive"] = check.get("bank_positive")
+            if check.get("bank_decimal") == "comma":
+                local["bank_decimal"] = "comma"
+            if not table.get("default_unit") and "unit" not in table["columns"]:
+                local["unit"] = None
+        if "ambiguous_dates" in codes:
+            local["date_order"] = None
+        if "unknown_unit" in codes and "unit" not in table["columns"]:
+            local["unit"] = None
         if (item["kind"] in ("csv", "delimited", "workbook") and "activity" not in item
                 and "monthly_template" not in table and not table.get("statement")
                 and not any(i["code"] == "unresolved_worksheet" for i in table["issues"])
-                and (table.get("unmapped") or any(i["code"] == "ambiguous_column" for i in table["issues"]))):
+                and (local or table.get("unmapped") or "ambiguous_column" in codes)):
             template = dict(sha256=item["sha256"], table=table["name"],
                             fields=dict(table.get("declared_columns", {})))
+            if local:
+                template["options"] = local
             if markers := table.get("side_template") or table.get("side"):
                 template.update(side=markers)
                 template["fields"]["amount"] = table["columns"]["amount"]
