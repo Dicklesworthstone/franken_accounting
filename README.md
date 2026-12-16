@@ -2951,6 +2951,8 @@ for one action.
 ```bash
 python3 -B scripts/forensic_intake.py "$SOURCES" --json
 python3 -B scripts/forensic_intake.py "$SOURCES" --account="$ACCOUNT"
+python3 -B scripts/forensic_intake.py "$SOURCES" --invoices unresolved
+python3 -B scripts/forensic_intake.py "$SOURCES" --invoice="$INVOICE_NUMBER"
 python3 -B scripts/forensic_intake.py "$SOURCES" --expect-manifest "$MANIFEST" --expect-units "$UNITS_SHA256" --entry="$ENTRY_ID"
 fa --book "$BOOK" --token "$TOKEN" explain balance "$ACCOUNT" --period "$PERIOD" --summary --json
 ```
@@ -2963,6 +2965,14 @@ its contributing legs, then one `legs[].selector_argv` to `read_argv` for a
 complete entry. Follow `next_argv` for more cells or legs. Check `coverage`
 and `counts.issues` for exclusions. Exports can overlap. These movements
 alone cannot establish a book balance.
+
+For invoices, run `invoices_argv` for exceptions first or append
+`--invoice=NUMBER` to `read_argv` for an exact reference. Follow a row's
+`invoice_review.group_selector_argv` with `read_argv` to see competing
+invoices and journal legs. Use `next_argv` until null. Check
+`invoice_review.excluded` before interpreting missing rows. A matching
+leg is a lead and cannot establish payment. Complete balanced ledgers
+above the migration limit still support cash and invoice review.
 
 The manual entry call uses `manifest_sha256`, `units_sha256` and one
 `sample_entry_ids` value from the inventory. For automatic navigation, append

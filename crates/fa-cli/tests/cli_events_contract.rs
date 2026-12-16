@@ -252,10 +252,14 @@ fn agent_forensic_routes_are_discoverable() {
         assert_eq!(code, 0, "{command} {err}");
         assert!(out.len() < 2500 && !text(&doc(&out), "text").is_empty());
         if args.contains(&"intake") {
+            assert!(text(action, "why").contains("invoice"));
             assert!(out.contains("--expect-units"));
             for step in [
                 "issues_argv",
                 "--issues=CODE",
+                "invoices_argv",
+                "--invoice=NUMBER",
+                "invoice_review.group_selector_argv",
                 "files[].bank_preview.argv_prefix",
                 "files[].bank_layout.argv_prefix",
                 "--statement JSON",

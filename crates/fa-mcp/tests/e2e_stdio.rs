@@ -1324,6 +1324,49 @@ fn the_server_over_stdio_matches_the_cli_byte_for_byte_on_data() {
     );
     log("fa_orient_capabilities: same catalogue, actual launch-bound authority");
 
+    // Start without knowledge of the stage name. Follow the advertised
+    // invoice action with the launch authority still bound to this session.
+    let (is_error, text, result) = call_tool(
+        &mut mcp,
+        "fa_orient_robot_docs",
+        json!({"topic":"investigate"}),
+    );
+    assert!(!is_error, "{text}");
+    let index: JsonValue =
+        fastmcp_rust::serde_json::from_str(result["content"][1]["text"].as_str().unwrap()).unwrap();
+    let action = index["next_actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["why"].as_str().is_some_and(|why| why.contains("invoice")))
+        .expect("invoice investigation route");
+    let call = &action["call"];
+    assert_eq!(call["tool"], "fa_orient_robot_docs");
+    assert_eq!(
+        call["arguments"],
+        json!({"topic":"investigate","name":"intake"})
+    );
+    let (is_error, text, _) = call_tool(
+        &mut mcp,
+        call["tool"].as_str().unwrap(),
+        call["arguments"].clone(),
+    );
+    assert!(!is_error, "{text}");
+    let guide: JsonValue = fastmcp_rust::serde_json::from_str(&text).unwrap();
+    let cli_guide: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+        "robot-docs",
+        "investigate",
+        "intake",
+        "--json",
+    ]))
+    .unwrap();
+    let instructions = guide["text"].as_str().unwrap();
+    assert!(instructions.contains("principal `operator`"));
+    assert!(instructions.ends_with(cli_guide["text"].as_str().unwrap()));
+    assert!(instructions.contains("--invoice=NUMBER"));
+    assert!(instructions.contains("invoice_review.group_selector_argv"));
+    assert!(instructions.contains("MCP cannot scan host directories"));
+
     // fa.read: the trial balance of the open period — equals the CLI's data.
     let (is_error, text, result) = call_tool(
         &mut mcp,
