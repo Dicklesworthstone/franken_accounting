@@ -13,10 +13,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use fa_journal::evidence::{CHUNK_BYTES, chunk_root, commitment, hex as hex_bytes, leaf};
+use fa_journal::evidence::{CHUNK_BYTES, chunk_root, commitment, hex as hex_bytes};
 use fa_journal::refusal::{KernelError, Refusal, code, exit};
 use fa_journal::{DocumentRead, RedactedView, ViewChunk};
-use fa_model::{EntryClass, EntryOrigin, Id128, Oid, entry_vid};
+use fa_model::{EntryClass, EntryOrigin, Oid, entry_vid};
 use fa_money::Side;
 use fa_notary::scenario::{
     NATIVE_ORIGINAL_ADDITIVE_DIMENSIONED_METHOD, NATIVE_ORIGINAL_ADDITIVE_METHOD,
@@ -548,8 +548,11 @@ impl Book {
                         p.effective_date.render()
                     ))
                 })?;
-            let entry_identity =
-                entry_vid(book_id, Id128::TRUNK, p.principal_ref, &p.idempotency_key);
+            let entry_identity = entry_vid(
+                book_id,
+                &p.principal_ref.0.to_le_bytes(),
+                &p.idempotency_key,
+            );
             let description_commitment =
                 withheld_description_commitment(&p.description.field_digest());
             let planner_commitment = planned
@@ -736,7 +739,7 @@ impl Book {
                         if policy.default_withhold_chunk_zero
                             && let Some(ViewChunk::Disclosed(bytes)) = view.chunks.first()
                         {
-                            view.chunks[0] = ViewChunk::Withheld(leaf(0, bytes));
+                            view.chunks[0] = ViewChunk::Withheld(chunk_root(bytes));
                         }
                         view.verify().map_err(KernelError::Corrupt)?;
                         let contract_id = view.contract;

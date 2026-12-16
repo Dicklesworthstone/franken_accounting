@@ -537,8 +537,10 @@ fn recognition_rechecks_unattributed_refunds_instead_of_refreshing_posting_inten
         let before = f.head();
         let (code, out, err) = f.run(args);
         assert_eq!(code, 6, "{out} {err}");
-        let refusal = json::parse(out.trim()).unwrap();
-        assert_eq!(text(&refusal, "refusal_id"), "FA-REF-034");
+        let envelope = json::parse(out.trim()).unwrap();
+        assert_eq!(text(&envelope, "event"), "error");
+        let refusal = envelope.get("data").expect("robot refusal payload");
+        assert_eq!(text(refusal, "refusal_id"), "FA-REF-034");
         let detail = refusal.get("detail").unwrap();
         assert_eq!(detail.get("fresh_plan"), Some(&Json::Null));
         let replan = detail.get("replan_refusal").unwrap();

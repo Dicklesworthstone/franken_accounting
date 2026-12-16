@@ -1,6 +1,6 @@
 # What the accounting tests catch
 
-Measured on 2026-12-15 at `2d1c4887`. The [purpose map](../purpose-map.json)
+Recorded on 2026-12-15 at `2d1c4887`. The [purpose map](../purpose-map.json)
 covers 13 agent workflows. **Five have a demonstrated offline guard, up
 from zero** under the same two-fault standard. Four of eleven critical
 flows qualify offline. Supplying a signed case raises these counts to six

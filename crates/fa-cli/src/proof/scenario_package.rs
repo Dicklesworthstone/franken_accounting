@@ -368,8 +368,8 @@ pub(super) fn produce(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let policy_digest = hex(&produced.policy_digest);
     let manifest_digest = hex(&produced.privilege_manifest_digest);
 
-    let req_arg = request_output.map_or_else(
-        || "<independently-retained-package-request-file>".to_string(),
+    let req_arg = request_output.map_or(
+        "<independently-retained-package-request-file>",
         fa_journal::refusal::command_word,
     );
     let verify = match (output, receipt_output) {

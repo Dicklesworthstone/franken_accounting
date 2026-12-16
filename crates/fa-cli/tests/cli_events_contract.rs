@@ -1834,6 +1834,30 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         .0,
         0
     );
+    // Cover the scenario controls with a fresh checkpoint before producing
+    // the recipient package. The earlier book checkpoint predates the fork.
+    let (code, checkpoint) = run(true, &["checkpoint", "create", "--grant", "witness"]);
+    assert_eq!(code, 0, "{checkpoint}");
+    let (code, package) = run(
+        true,
+        &[
+            "bundle",
+            "produce",
+            "--scope",
+            "scenario:what-if",
+            "--period",
+            "FY2026-P03",
+            "--state",
+            text(&doc(&checkpoint), "oid"),
+            "--redaction",
+            "privileged-v2",
+            "--claim",
+            "conditional-arithmetic",
+        ],
+    );
+    assert_eq!(code, 0, "{package}");
+    assert_eq!(field(&package, "event"), Some("scenario_package_produced"));
+    assert_eq!(text(&doc(&package), "claim"), "conditional_arithmetic");
     assert_eq!(run(true, &["scenario", "discard", "what-if"]).0, 0);
     // Litigation productions (fa-6l9).
     assert_eq!(
