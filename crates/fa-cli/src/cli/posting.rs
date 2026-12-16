@@ -2391,7 +2391,16 @@ pub(super) fn enforce_agent_duplicate_opt_in(
     if let Some(warning) =
         book.possible_duplicate_warning(proposal, capability, None, extra_peers)?
     {
-        return Err(Fail::Refusal(fa::possible_duplicate_refusal(&warning)));
+        let mut refusal = fa::possible_duplicate_refusal(&warning);
+        if let Some(verb @ ("invoice" | "bill")) = args.positional.first().map(String::as_str)
+            && let Some(entry) = warning.entries.first()
+        {
+            refusal.fix = format!(
+                "inspect the cited entry with `fa entry show {:032x}`. For the same event, reuse its idempotency key. For a distinct event, retry `fa {verb}` with `--allow-duplicate <reason>` (MCP field `allow_duplicate`).",
+                entry.0
+            );
+        }
+        return Err(Fail::Refusal(refusal));
     }
     Ok(())
 }

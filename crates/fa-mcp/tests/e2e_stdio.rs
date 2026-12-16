@@ -5855,10 +5855,43 @@ fn the_billing_and_adjust_clusters_post_typed_documents_like_the_cli() {
     assert_eq!(entry["proposal_digest"], plan["proposal_digest"]);
     assert_eq!(entry["class"], json!("Original"), "{entry}");
 
+    // A different number does not by itself establish a distinct sale. Verify
+    // the cited entry and the unchanged book before explaining the second sale.
+    let after_first = head();
+    let mut second = invoice("10443");
+    let (is_error, text, _) = call_tool(&mut mcp, "fa_billing_invoice", second.clone());
+    assert!(is_error, "{text}");
+    let refusal = structured_error(&text);
+    assert_eq!(refusal["refusal_id"], "FA-REF-213");
+    assert_eq!(refusal["exit"], 3);
+    assert_eq!(
+        refusal["data"]["refusal"]["fix"]["argv"],
+        json!(["entry", "show", vid])
+    );
+    let hint = refusal["fix_hint"].as_str().unwrap();
+    assert!(hint.contains("fa invoice") && hint.contains("allow_duplicate"));
+    assert_eq!(head(), after_first);
+    second["allow_duplicate"] = json!("   ");
+    let (is_error, text, _) = call_tool(&mut mcp, "fa_billing_invoice", second.clone());
+    assert!(is_error, "{text}");
+    assert_eq!(structured_error(&text)["exit"], 2);
+    assert_eq!(head(), after_first);
+
     // A direct invoice and an accrual with its scheduled reversal post.
-    let (is_error, text, _) = call_tool(&mut mcp, "fa_billing_invoice", invoice("10443"));
+    let reason = "Separate delivery under invoice 10443 after review of 10442";
+    second["allow_duplicate"] = json!(reason);
+    let (is_error, text, result) = call_tool(&mut mcp, "fa_billing_invoice", second);
     assert!(!is_error, "{text}");
     let posted = parse(&text);
+    assert_ne!(posted["vid"], vid);
+    let envelope = parse(result["content"][1]["text"].as_str().unwrap());
+    assert!(
+        envelope["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().is_some_and(|s| s.contains(reason)))
+    );
     let (is_error, text, _) = call_tool(
         &mut mcp,
         "fa_adjust_accrue",

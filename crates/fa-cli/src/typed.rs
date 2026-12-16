@@ -903,6 +903,16 @@ fn typed(ctx: &mut Ctx<'_>, args: &Args, kind: Kind) -> Result<(), Fail> {
         ));
     }
     let doc = obj(fields);
+    // Only the ordinary post and draft paths check a single-entry duplicate.
+    // Never accept a reason on a path that would silently discard it.
+    if args.flag("--allow-duplicate").is_some()
+        && (!relief.is_empty() || args.flag("--scenario").is_some())
+    {
+        return Err(usage(
+            "--allow-duplicate applies only to single-entry invoices and bills outside scenarios",
+            "omit --allow-duplicate for inventory batches and scenario runs",
+        ));
+    }
     if relief.is_empty() {
         post_document(ctx, args, None, doc)
     } else {
