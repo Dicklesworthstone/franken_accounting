@@ -2967,6 +2967,22 @@ table. The response records declared choices separately from inferred
 roles, and the returned actions carry the choices through draft review.
 Omit the declarations to restore the automatic interpretation.
 
+For a ledger with unsigned amounts, review the proposed `columns_template.side`.
+Confirm the exact indicator column and both markers, for example
+`{"column":"Dr/Cr","debit":"Dr","credit":"Cr"}`. Set `fields.amount` to
+the magnitude column and pass the complete template to `--columns`. This
+requires positive magnitudes. Any separate debit and credit amounts must
+agree. Unconfirmed indicators block a proposal.
+
+For a clean CSV, `files[].import_fields_argv` returns the proposed migration
+fields without expanding all rows. Exact QuickBooks CSV, Xero, NetSuite,
+Sage Intacct and Sage 50 layouts can also offer `native_fields_argv`.
+That action names the corresponding source system for a separate read.
+Check it against the actual source before choosing a reader. Custom columns
+and day-first slash dates keep their explicit generic mapping. Verify the
+leaf account map and trial balances independently. Neither action opens
+a book, uploads evidence or stages entries.
+
 For delimited monthly totals, review `monthly_template`. Confirm the
 signed amount column (debit positive), account, grouping dimensions and
 the fiscal calendar. Supply `monthly.year_end_month` as an integer from

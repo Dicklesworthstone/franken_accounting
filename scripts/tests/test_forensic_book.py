@@ -781,12 +781,12 @@ class ForensicBook(unittest.TestCase):
             more.write(b"\n")
         self.assertEqual(read(first["next_argv"], 8)["code"], "manifest_mismatch")
 
-    def native_session(self, *, create=True):
+    def native_session(self, *, create=True, name="analysis"):
         # Exercise this workspace's build even with an RCH-specific target directory.
         meta = subprocess.check_output(["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"],
                                        cwd=Path(__file__).resolve().parents[2], timeout=30)
         fa = str((Path(json.loads(meta)["target_directory"]) / "debug/fa").resolve(strict=True))
-        path = self.root / "analysis"
+        path = self.root / name
         token = self.root / "test-agent.token"
         # No access to the developer's default book, credentials or configuration.
         env = {"PATH": os.defpath, "HOME": str(self.root), "LANG": "C"}
@@ -812,6 +812,85 @@ class ForensicBook(unittest.TestCase):
                "--op", "post", "--out", token, "--grant", "issue_capability", "--grant", "read", "--grant", "post")
         native("--token", token, "draft", "new", "case1")
         return oid
+
+    @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
+    def test_intake_fields_prepare_exact_native_legacy_packages_from_original_bytes(self):
+        cases = {
+            "quickbooks-csv": ("Transaction ID,Date,Account,Debit,Credit,Currency,Memo/Description,Created By",
+                               "100.01,,USD,deposit,Pat", ",100.01,USD,sale,Pat"),
+            "xero-csv": ("JournalNumber,JournalDate,AccountCode,Gross,Currency,Reference",
+                         "100.01,USD,INV-9", "-100.01,USD,INV-9"),
+            "netsuite-csv": ("Internal ID,Date,Account,Debit,Credit,Currency,Document Number",
+                             "100.01,,USD,INV-9", ",100.01,USD,INV-9"),
+            "sage-intacct-csv": ("Journal Entry,Entry Date,Account Number,Debit Amount,Credit Amount,Currency",
+                                 "100.01,,USD", ",100.01,USD"),
+            "sage-50-csv": ("Reference,Date,G/L Account,Amount,Currency,Description",
+                            "100.01,USD,deposit", "-100.01,USD,sale"),
+            "csv": ("Journal ID,Date,Account,Amount,Currency,Dr/Cr", "100.01,USD,Dr", "100.01,USD,CR"),
+        }
+        # The two test principals simulate custody only. Original bytes are
+        # parsed by fa, and the independent balances below are never computed from intake.
+        for fmt, (header, left, right) in cases.items():
+            with self.subTest(fmt=fmt):
+                run, native, fa, path, _ = self.native_session(create=False, name=fmt)
+                source = self.root / (fmt + ".csv")
+                raw = (header + "\nJ1,2026-03-22,1000," + left + "\nJ1,2026-03-22,4000," + right + "\n").encode()
+                source.write_bytes(raw)
+                scan = run([sys.executable, "-B", book.intake.__file__, source])
+                if fmt == "csv":
+                    template = scan["files"][0]["tables"][0]["columns_template"]
+                    scan = run([*scan["read_argv"], "--columns", json.dumps(template)])
+                action = "import_fields_argv" if fmt == "csv" else "native_fields_argv"
+                view = run(scan["files"][0][action])
+                fields = view["import_fields"]
+                self.assertEqual((fields["format"], view["sha256"]), (fmt, hashlib.sha256(raw).hexdigest()))
+                self.assertEqual(view["source_system"], "legacy-csv" if fmt == "csv" else fmt)
+
+                def save(name, data):
+                    target = self.root / (fmt + "-" + name + ".json")
+                    target.write_text(json.dumps(data))
+                    return target
+
+                def reviewed(target):
+                    oid = native("document", "add", target, "--kind", "Spreadsheet", "--grade", "AgentUpload",
+                                 "--as", "test-uploader")["oid"]
+                    native("document", "attest", "review", "--document", oid, "--as", "test-reviewer",
+                           "--grant", "approve")
+                    return oid
+
+                native("book", "create", "--name", "Legacy intake", "--opening-date", "2027-01-01")
+                native("chart", "import", save("chart", {"accounts": [
+                    dict(code="1000", name="Cash", type="Asset", unit="USD"),
+                    dict(code="4000", name="Sales", type="Revenue", unit="USD")]}))
+                native("period", "create", "--fiscal-year", "2026")
+                oid = reviewed(source)
+                lines = [dict(account="1000", unit="USD", net="100.01"), dict(account="4000", unit="USD", net="-100.01")]
+                # One March entry, then no further activity through the fiscal year end.
+                controls = {f"FY2026-P{month:02}": lines for month in range(3, 13)}
+                statement = reviewed(save("controls", controls))
+                body = dict(run_key="test-legacy", source_system=view["source_system"], mode="FullDetail",
+                            opening_date="2027-01-01", trial_balance=reviewed(save("opening", {"lines": []})),
+                            lines=[], detail_base=[], sole_opening_source=True,
+                            periods=[dict(period=p, lines=v, trial_balance=statement) for p, v in controls.items()])
+                vid = native("migrate", "open", "--intent", save("run", body))["run_vid"]
+                request = dict(fields, run="MR:" + vid, source="D:" + oid, entry_periods={"J1": "FY2026-P03"})
+                prepare = ["migrate", "import", "--action", "prepare", "--bind-source", "--intent"]
+                if fmt in ("csv", "xero-csv"):
+                    swapped = dict(request, account_map={"1000": "4000", "4000": "1000"})
+                    before = native("migrate", "show", vid)
+                    bad = run([fa, "--book", path, "--json", *prepare, save("reversed", swapped)], 2)
+                    self.assertIn("does not tie exactly", json.dumps(bad))
+                    self.assertEqual(native("migrate", "show", vid), before)
+                package = native(*prepare, save("proposal", request))
+                self.assertEqual((package["source_oid"], package["row_count"], package["chunk_count"]), (oid, 2, 1))
+                chunk, = package["chunks"]
+                self.assertEqual((chunk["effective_date"], chunk["effective_period"]), ("2026-03-22", "FY2026-P03"))
+                self.assertEqual([(leg["account"], leg["side"], leg["amount"]) for leg in chunk["legs"]],
+                                 [("1000", "debit", "100.01 USD"), ("4000", "credit", "100.01 USD")])
+                replay = native("migrate", "import", "--action", "show", "--package", package["package_oid"])
+                self.assertEqual(replay["chunks"], package["chunks"])
+                self.assertEqual(native("migrate", "show", vid)["chunk_count"], 0)
+                self.assertEqual(source.read_bytes(), raw)
 
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_original_worksheet_and_utf16_draft_readback_excludes_other_sheet_and_trunk(self):

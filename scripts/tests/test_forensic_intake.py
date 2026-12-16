@@ -115,7 +115,7 @@ class IntakeTests(unittest.TestCase):
                 self.assertIn("--entry", event["mutually_exclusive"][0]["flags"])
                 self.assertEqual(set(event["mutually_exclusive"][1]["flags"]),
                                  {"--accounts", "--account", "--cell", "--reconcile", "--cash-group", "--issues",
-                                  "--invoices", "--invoice", "--invoice-group", "--pdf-text"})
+                                  "--invoices", "--invoice", "--invoice-group", "--pdf-text", "--import-fields"})
                 self.assertTrue(event["flags"]["--columns"]["repeatable"])
                 self.assertIn("--expect-text", event["flags"])
                 self.assertEqual(event["flags"]["--invoices"]["choices"], ["unresolved", "all"])
@@ -166,6 +166,102 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(result, self.run_cli("--detail"))
         self.assertEqual(list((self.root / "books").iterdir()), [self.root / "books/GL.CSV"])
         self.assertEqual((self.root / "books/GL.CSV").read_text(), LEDGER)
+
+    def test_native_fields_use_joint_headers_and_never_override_source_or_date_controls(self):
+        header = "JournalNumber,JournalDate,AccountCode,Debit,Credit,Gross,Currency,Reference,CreatedBy\n"
+        source = header + ("Q1,2025-01-17,1000,10,,10,USD,hidden-memo,Pat\n"
+                           "Q1,2025-01-17,4000,,10,-10,USD,hidden-memo,Pat\n")
+        path = self.add("--xero.csv", source)
+        scan = self.run_cli()
+        item, = scan["files"]
+        self.assertEqual(item["tables"][0]["native_format"], "xero-csv")
+        generic = self.follow_intake(item["import_fields_argv"])
+        columns = tomllib.loads(generic["import_fields"]["column_map"])["columns"]
+        self.assertEqual((columns["memo_column"], columns["entered_by_column"], columns["signed_amount_column"]),
+                         ("Reference", "CreatedBy", "Gross"))
+        named = self.follow_intake(item["native_fields_argv"])
+        self.assertEqual(named["import_fields"], dict(format="xero-csv", default_unit="USD",
+                                                       account_map={"1000": "1000", "4000": "4000"}))
+        self.assertEqual((named["entries"], named["rows"], named["source_system"]), (1, 2, "xero-csv"))
+        self.assertNotIn("hidden-memo", json.dumps(named))
+        expanded = self.follow_intake(named["read_argv"] + named["selector_argv"])
+        self.assertEqual(expanded["files"][0]["tables"][0]["import_fields"], named["import_fields"])
+        alt = self.run_cli("--source-system=Archive")["files"][0]
+        self.assertNotIn("native_fields_argv", alt)
+        mapping = self.follow_intake(alt["import_fields_argv"])["import_fields"]["column_map"]
+        self.assertEqual(tomllib.loads(mapping)["columns"]["source_system"], "Archive")
+        self.run_cli("--import-fields=--xero.csv", exit_code=2)
+        for flag in ("--detail", "--issues=all", "--file=--xero.csv", "--cursor=unused"):
+            self.follow_intake([*item["native_fields_argv"], flag], 2)
+        path.write_text(source.replace("2025-01-17", "07/01/2025"))
+        self.assertEqual(self.follow_intake(item["native_fields_argv"], 8)["code"], "manifest_mismatch")
+        self.assertNotIn("import_fields_argv", self.run_cli()["files"][0])
+        dmy = self.run_cli("--date-order=DMY", "--source-system=xero-csv")["files"][0]
+        self.assertNotIn("native_fields_argv", dmy)
+        mapping = self.follow_intake(dmy["import_fields_argv"])["import_fields"]
+        self.assertEqual((mapping["format"], tomllib.loads(mapping["column_map"])["parsing"]["date_order"]),
+                         ("csv", "DMY"))
+        path.write_text(source.replace("10,-10", "10,-11"))
+        bad = self.run_cli()
+        self.assertEqual(bad["counts"]["issues"]["invalid_amount"], 1)
+        self.assertNotIn("native_fields_argv", bad["files"][0])
+        self.follow_intake([*bad["read_argv"], "--import-fields=--xero.csv"], 2)
+
+    def test_profile_metadata_and_custom_dimensions_never_disappear_into_a_named_reader(self):
+        source = ("Transaction ID,Date,Account,Debit,Credit,Currency,Memo/Description,Created By\n"
+                  "Q1,2026-02-28,Cash,3,,USD,receipt,person\nQ1,2026-02-28,Sales,,3,USD,sale,person\n")
+        path = self.add("qb.csv", source)
+        item = self.run_cli()["files"][0]
+        self.assertEqual(item["tables"][0]["columns"]["memo"], "Memo/Description")
+        self.assertEqual(item["tables"][0]["columns"]["entered_by"], "Created By")
+        self.assertEqual(self.follow_intake(item["native_fields_argv"])["import_fields"]["format"], "quickbooks-csv")
+        path.write_text(source.replace("sale,person", "sale,other"))
+        self.assertEqual(self.run_cli()["counts"]["issues"], {"conflicting_entry": 1})
+        path.write_text(source.replace("Created By\n", "Created By,Entity\n").replace(",person\n", ",person,East\n"))
+        custom = self.run_cli()["files"][0]
+        self.assertNotIn("native_fields_argv", custom)
+        mapping = self.follow_intake(custom["import_fields_argv"])["import_fields"]["column_map"]
+        self.assertEqual(tomllib.loads(mapping)["dimension_columns"], {"legal_entity": "Entity"})
+        self.add("copy.csv", path.read_bytes())
+        duplicate = self.run_cli()
+        self.assertTrue(all("import_fields_argv" not in f for f in duplicate["files"]))
+        self.follow_intake([*duplicate["read_argv"], "--import-fields=qb.csv"], 2)
+
+    def test_unsigned_side_requires_review_and_cannot_override_amount_or_currency(self):
+        raw = ("Journal ID,Date,Account,Debit,Credit,Amount,Dr/Cr,Currency,Other\n"
+               "J1,2025-02-18,A,1.001,,1.001,DR,KWD,private-memo\n"
+               "J1,2025-02-18,B,,1.001,1.001,cr,KWD,private-memo\n")
+        path = self.add("side.csv", raw)
+        first = self.run_cli()
+        self.assertEqual(first["counts"]["issues"], {"unknown_side": 1})
+        self.assertNotIn("rehearsal", first)
+        choice = first["files"][0]["tables"][0]["columns_template"]
+        self.assertEqual(choice["side"], dict(column="Dr/Cr", debit="Dr", credit="Cr"))
+        args = ["--columns", json.dumps(choice)]
+        reviewed = self.run_cli(*args)
+        self.assertEqual(reviewed["counts"]["issues"], {})
+        fields = self.follow_intake(reviewed["files"][0]["import_fields_argv"])["import_fields"]
+        cols = tomllib.loads(fields["column_map"])["columns"]
+        self.assertNotIn("signed_amount_column", cols)
+        self.assertEqual([cols[k] for k in ("side_column", "amount_column", "debit_marker", "credit_marker")],
+                         ["Dr/Cr", "Amount", "Dr", "Cr"])
+        rows = self.run_cli(*args, "--entry=J1")["groups"][0]["legs"]
+        self.assertEqual([(r["row"], r["side_marker"], r["signed_minor"]) for r in rows],
+                         [(2, "DR", "1001"), (3, "cr", "-1001")])
+        for invalid in (dict(column="Currency"), dict(column="Other", debit="cr"),
+                        dict(credit="dR"), dict(credit=""), dict(debit='D"'), dict(credit=None)):
+            changed = dict(choice, side={**choice["side"], **invalid})
+            self.run_cli("--columns", json.dumps(changed), exit_code=2)
+        for text in ("1.001,DR", "-1.001,cr", "1.002,cr", "0,cr", "1.001,unknown", "1.001,"):
+            path.write_text(raw.replace("1.001,cr", text))
+            self.assertEqual(self.run_cli(*args, exit_code=8)["code"], "columns_mismatch")
+            rebound = dict(choice, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+            bad = self.run_cli("--columns", json.dumps(rebound), "--issues=invalid_amount")
+            problem, = bad["issues"]
+            self.assertEqual(problem["row"], 3)
+            self.assertEqual(set(problem["cells"]), {"debit", "credit", "side", "amount"})
+            self.assertNotIn("private-memo", json.dumps(problem))
+            self.assertEqual(bad["counts"]["import_candidates"], 0)
 
     def test_scoped_columns_trace_unfamiliar_ledgers_and_downloads_without_rewriting(self):
         original = LEDGER.replace(HEADER, "Vchr,Date,Posting Date,Nominal,Plus,Minus,Currency,Party,Memo\n")

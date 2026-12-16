@@ -180,6 +180,46 @@ class PublicCase(unittest.TestCase):
             self.assertNotIn("journal", detail)
         self.assertEqual(self.event([*base, "--row", handle + "0"], 2)["code"], "unknown_row")
 
+    def test_unsigned_reexport_matches_every_original_glantz_principal_observation(self):
+        # This is a re-encoding of the published analysis model. Its bytes
+        # cannot inherit exhibit identity or establish a real journal.
+        source = DATA / "blmis_glantz_1za192/rows.csv"
+        expected = []
+        with source.open(encoding="utf-8", newline="") as stream:
+            for record in csv.DictReader(stream):
+                cash = principal(record["deposits_literal"]) + principal(record["withdrawals_literal"])
+                transfer = principal(record["transfers_in_literal"]) + principal(record["transfers_out_literal"])
+                self.assertFalse(cash and transfer)
+                if cash or transfer:
+                    month, day, year = map(int, record["date_literal"].split("/"))
+                    for account, value in (("BLMIS-1ZA192", -cash - transfer),
+                                           ("BLMIS-CASH" if cash else "BLMIS-TRANSFER", cash + transfer)):
+                        expected.append((record["row_id"], f"{year:04}-{month:02}-{day:02}", account, value))
+        self.assertEqual(len(expected), 148)
+        path = self.root / "ledger.csv"
+        with path.open("x", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["Journal ID", "Date", "Account", "Side", "Amount"])
+            for entry, date, account, value in expected:
+                writer.writerow([entry, date, account, "D" if value > 0 else "C", f"{abs(value) // 100}.00"])
+        scan = self.event([*INTAKE, path, "--unit=USD"])
+        template = scan["files"][0]["tables"][0]["columns_template"]
+        self.assertEqual(template["side"], dict(column="Side", debit="D", credit="C"))
+        review = self.event([*scan["read_argv"], "--columns", json.dumps(template)])
+        item, = review["files"]
+        self.assertNotIn("public_case", item)
+        self.assertNotIn("scan_argv", item)
+        self.assertNotIn("native_fields_argv", item)
+        fields = self.event(item["import_fields_argv"])
+        self.assertEqual((fields["entries"], fields["rows"]), (74, 148))
+        self.assertEqual(fields["sha256"], hashlib.sha256(path.read_bytes()).hexdigest())
+        full = self.event([*fields["read_argv"], *fields["selector_argv"]])
+        table, = full["files"][0]["tables"]
+        self.assertEqual(fields["import_fields"], table["import_fields"])
+        self.assertEqual([r["row"] for r in table["rows"]], list(range(2, 150)))
+        self.assertEqual([(r["entry_id"], r["date"], r["account"], int(r["signed_minor"]))
+                          for r in table["rows"]], expected)
+
     def test_omes_account_movements_reproduce_each_original_month_and_cited_leg(self):
         source = DATA / "oklahoma/source.csv"
         raw = source.read_bytes()

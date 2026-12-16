@@ -31,6 +31,10 @@ For unfamiliar headers use --file to see all columns. Append --columns JSON
 to read_argv for each reviewed source and table. Assign missing roles or
 select between competing headers. No input is rewritten. Omit the declarations
 to return to the automatic interpretation.
+For unsigned amounts review columns_template.side and confirm both markers.
+Use files[].import_fields_argv for a compact migration proposal. A recognized
+CSV layout may also offer native_fields_argv for a specific source system.
+Verify that system independently before adopting the named proposal.
 For delimited monthly totals review monthly_template, supply the fiscal
 year end month (1..12, year named for its end) and confirm group_by.
 Pass it to --columns with --unit for missing currencies. Positive amounts
@@ -252,9 +256,42 @@ def normalized(label):
 
 COLUMNS_HELP = ('Reviewed header choices, repeat once per source and table. '
                 'JSON {"sha256":"<file sha256>","table":"<table name>","fields":{"entry_id":"Journal Key"}}. '
+                'For an unsigned ledger amount map fields.amount and add '
+                '"side":{"column":"Dr/Cr","debit":"Dr","credit":"Cr"}. '
                 'For aggregates use monthly_template after filling in monthly.year_end_month. '
                 'Roles: ' + ", ".join(ALIASES))
 SIDE_LABELS = ("side", "dc", "drcr", "debitcredit", "debitcreditindicator")
+
+# Match the native legacy/erp_csv.rs and legacy/sage.rs column contracts as
+# groups. An isolated "Reference", "Internal ID" or "Gross" has no such meaning.
+LEDGER_PROFILES = {
+    "quickbooks-csv": dict(entry_id="Transaction ID", date="Date", account="Account",
+                           debit="Debit", credit="Credit", unit="Currency", memo="Memo/Description",
+                           recorded_at="Created At", entered_by="Created By"),
+    "xero-csv": dict(entry_id="JournalNumber", date="JournalDate", account="AccountCode",
+                     debit="Debit", credit="Credit", amount="Gross", unit="Currency",
+                     recorded_at="CreatedDateUTC", description="Description", reference="Reference",
+                     entered_by="CreatedBy"),
+    "netsuite-csv": dict(entry_id="Internal ID", date="Date", account="Account",
+                         debit="Debit", credit="Credit", unit="Currency", recorded_at="System Date",
+                         description="Memo", memo="Document Number", entered_by="Created By",
+                         approved_by="Approved By"),
+    "sage-intacct-csv": dict(entry_id="Journal Entry", date="Entry Date", account="Account Number",
+                             debit="Debit Amount", credit="Credit Amount", unit="Currency",
+                             recorded_at="Posted Date", description="Memo", memo="Document ID",
+                             entered_by="Created By", approved_by="Approved By"),
+    "sage-50-csv": dict(entry_id="Reference", date="Date", account="G/L Account",
+                        amount="Amount", unit="Currency", memo="Description"),
+}
+
+
+def ledger_profile(names):
+    for fmt, roles in LEDGER_PROFILES.items():
+        if not all(roles[key] in names for key in ("entry_id", "date", "account")):
+            continue
+        if roles.get("amount") in names or all(roles.get(k) in names for k in ("debit", "credit")):
+            return fmt, {label: key for key, label in roles.items() if label in names}
+    return None, {}
 
 
 def column_choices(declarations):
@@ -271,7 +308,7 @@ def column_choices(declarations):
     for raw in declarations:
         try:
             item = json.loads(raw, object_pairs_hook=unique)
-            if not isinstance(item, dict) or set(item) - {"monthly"} != {"sha256", "table", "fields"}:
+            if not isinstance(item, dict) or set(item) - {"monthly", "side"} != {"sha256", "table", "fields"}:
                 raise ValueError
             sha, table, fields = item["sha256"], item["table"], item["fields"]
             if (not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha)
@@ -280,6 +317,16 @@ def column_choices(declarations):
                     or any(not isinstance(v, str) or not v.strip() or len(v) > 256 for v in fields.values())
                     or len(set(fields.values())) != len(fields) or (sha, table) in choices):
                 raise ValueError
+            if "side" in item:
+                side = item["side"]
+                if ("monthly" in item or "amount" not in fields or not isinstance(side, dict)
+                        or set(side) != {"column", "debit", "credit"}
+                        or not isinstance(side["column"], str) or not side["column"].strip()
+                        or len(side["column"]) > 256 or side["column"] in fields.values()
+                        or any(not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9+-]{1,16}", v)
+                               for v in (side["debit"], side["credit"]))
+                        or side["debit"].lower() == side["credit"].lower()):
+                    raise ValueError
             if "monthly" in item:
                 monthly = item["monthly"]
                 if (not isinstance(monthly, dict) or set(monthly) != {"year", "period", "year_end_month", "group_by"}
@@ -511,13 +558,24 @@ def minor(value, scale, separator="."):
     return -value if token.startswith("-") else value
 
 
-def movement(values, scale, bank, bank_positive, separator="."):
+def movement(values, scale, bank, bank_positive, separator=".", side=None):
     amount = None
     if values.get("debit", "").strip() or values.get("credit", "").strip():
         debit, credit = (minor(values[key].strip() or "0", scale, separator) for key in ("debit", "credit"))
         if min(debit, credit) != 0 or max(debit, credit) <= 0:
             raise ValueError("supply exactly one positive debit or credit")
         amount = credit - debit if bank else debit - credit
+    if side:
+        marker = values["side"].strip()
+        if not marker.isascii() or marker.lower() not in (side["debit"].lower(), side["credit"].lower()):
+            raise ValueError("verify the debit or credit marker against --columns side")
+        magnitude = minor(values["amount"], scale)
+        if magnitude <= 0:
+            raise ValueError("a side indicator requires a strictly positive unsigned amount")
+        signed = magnitude if marker.lower() == side["debit"].lower() else -magnitude
+        if amount is not None and signed != amount:
+            raise ValueError("reconcile the side and amount with the debit/credit columns")
+        return signed
     if values.get("amount", "").strip():
         signed = minor(values["amount"], scale, separator)
         if bank and bank_positive == "debit":
@@ -531,24 +589,32 @@ def movement(values, scale, bank, bank_positive, separator="."):
 
 
 def import_fields(table, source_system):
-    """Propose the native generic CSV contract against the unchanged bytes."""
+    """Use a named reader only when the declared source and its native date rules agree."""
     columns = table["columns"]
+    units = table["units"]
+    fields = {"account_map": {account: account for account in table["accounts"]}}
+    if table["default_unit"] or len(units) == 1:
+        fields["default_unit"] = table["default_unit"] or units[0]
+    if source_system == table.get("native_format"):
+        return dict(fields, format=source_system)
     lines = ["[columns]", f"source_system = {encoded(source_system)}"]
     labels = {"date": "effective_date", "amount": "signed_amount"}
+    if markers := table.get("side"):
+        labels["amount"] = "amount"
+        lines.extend([f'side_column = {encoded(markers["column"])}',
+                      f'debit_marker = {encoded(markers["debit"])}',
+                      f'credit_marker = {encoded(markers["credit"])}'])
     for role in ("entry_id", "date", "account", "debit", "credit", "amount", "unit",
                  "description", "memo", "recorded_at", "entered_by", "approved_by"):
         if role in columns:
             lines.append(f"{labels.get(role, role)}_column = {encoded(columns[role])}")
+    if table.get("ledger_profile") == "xero-csv" and "reference" in columns and "memo" not in columns:
+        lines.append(f'memo_column = {encoded(columns["reference"])}')
     dimensions = [f"{key} = {encoded(columns[key])}" for key in ("party", "legal_entity") if key in columns]
     if dimensions:
         lines.extend(["", "[dimension_columns]", *dimensions])
     lines.extend(["", "[parsing]", f'date_order = "{table["date_order"]}"'])
-    units = table["units"]
-    fields = {"format": "csv", "column_map": "\n".join(lines) + "\n",
-              "account_map": {account: account for account in table["accounts"]}}
-    if table["default_unit"] or len(units) == 1:
-        fields["default_unit"] = table["default_unit"] or units[0]
-    return fields
+    return dict(fields, format="csv", column_map="\n".join(lines) + "\n")
 
 
 def check_running_balances(table):
@@ -606,13 +672,18 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
         return table
     mapping = {}
     choices = declaration["fields"] if declaration else {}
+    side = declaration.get("side") if declaration else None
+    profile, bindings = ledger_profile(names)
+    if profile:
+        table["ledger_profile"] = profile
+    roles = {label: bindings.get(label, field(label)) for label in names}
     # An explicit choice can fill a missing role or disambiguate its aliases.
     # It cannot turn a currency, identity, amount or side control into a memo.
     if choices:
-        inferred = {field(label) for label in names}
+        inferred = set(roles.values())
         for role, label in choices.items():
-            if (label not in names or field(label) not in (None, role)
-                    or (role in inferred and field(label) != role)
+            if (label not in names or roles[label] not in (None, role)
+                    or (role in inferred and roles[label] != role)
                     or normalized(label) in SIDE_LABELS + ("valuedate", "instrumentid", "sequencenumber",
                                                           "statementdate", "openingbalance")):
                 raise Usage(f"invalid header choice for {role}",
@@ -621,7 +692,7 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
             mapping[role] = names.index(label)
         table["declared_columns"] = choices
     for idx, label in enumerate(names):
-        role = field(label)
+        role = roles[label]
         if role is None or (choices and role in choices):
             continue
         if role in mapping:
@@ -629,6 +700,13 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
                   field=role, choices=[names[mapping[role]], label])
         else:
             mapping[role] = idx
+    if side:
+        label = side["column"]
+        if (label not in names or roles[label] is not None or not {"entry_id", "account"} <= mapping.keys()
+                or normalized(label) in ("valuedate", "instrumentid", "sequencenumber", "statementdate", "openingbalance")):
+            raise Usage("invalid ledger side column", "Choose a separate indicator in a journal with IDs and accounts.")
+        mapping["side"] = names.index(label)
+        table["side"] = side
     columns = table["columns"]
     columns.update((role, names[idx]) for role, idx in mapping.items())
     table["unmapped"] = [v for v in names if v not in columns.values()]
@@ -660,8 +738,20 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
         issue(table, "invoice_amount", "supply one signed amount column with an invoice reference")
     if bank and "amount" in mapping and bank_positive is None:
         issue(table, "unknown_direction", "declare --bank-positive credit for inflows or debit for outflows")
-    if any(normalized(col) in SIDE_LABELS for col in table["unmapped"]):
-        issue(table, "unknown_side", "map the side indicator explicitly before interpreting amounts")
+    indicators = [col for col in table["unmapped"] if normalized(col) in SIDE_LABELS]
+    if indicators:
+        fix = "confirm a single debit/credit indicator and its unsigned amount in the source"
+        if len(indicators) == 1 and not (bank or invoice or side) and "amount" in mapping:
+            label = indicators[0]
+            idx = names.index(label)
+            markers = {row[idx].strip().lower() for _, row in records if len(row) == len(names)}
+            proposal = dict(column=label, debit=None, credit=None)
+            for debit, credit in (("D", "C"), ("Dr", "Cr"), ("Debit", "Credit")):
+                if markers == {debit.lower(), credit.lower()}:
+                    proposal.update(debit=debit, credit=credit)
+            table["side_template"] = proposal
+            fix = "confirm both markers in columns_template.side, then pass the full template to --columns"
+        issue(table, "unknown_side", fix)
     if not bank and any(normalized(columns.get(k, "")) in ("moneyout", "moneyin", "deposit",
                                                            "deposits", "withdrawal", "withdrawals")
                         for k in ("debit", "credit")):
@@ -696,6 +786,10 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
     if table["issues"]:
         return table
     order = table["date_order"] = candidates.pop()
+    # Named parsers assume month first for year-last slash dates. Custom
+    # exports and DMY interpretations must retain their explicit generic map.
+    if profile and name == "csv" and order != "DMY" and len(bindings) == len(names) and not declaration:
+        table["native_format"] = profile
     seen = {}
     entries = defaultdict(list)
     for number, values in records:
@@ -723,17 +817,19 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
             issue(table, "padded_identity", "confirm exact identity codes without surrounding whitespace", row=number)
             continue
         try:
-            value = movement(source, scales[code], bank, bank_positive, separator)
+            value = movement(source, scales[code], bank, bank_positive, separator, side)
             if bank and "balance" in source:
                 balance = minor(source["balance"], scales[code], separator)
         except ValueError as error:
-            roles = ("amount", "debit", "credit") + (("balance",) if bank else ())
+            roles = ("amount", "debit", "credit", "side") + (("balance",) if bank else ())
             hint = (" Check --bank-decimal dot or comma against the export."
                     if bank and name in ("csv", "delimited") else "")
             issue(table, "invalid_amount", str(error) + hint, row=number, unit=code, scale=scales[code],
                   **evidence(number, values, roles))
             continue
         row = {"row": number, "date": day(source["date"], order), "unit": code, "signed_minor": str(value)}
+        if side:
+            row["side_marker"] = source["side"]
         if bank and "balance" in source:
             row["balance_minor"] = str(balance)
         for key in ("entry_id", "account", "party", "legal_entity", "reference", "source_record"):
@@ -1582,12 +1678,13 @@ def entry_range(table, offset, limit):
     return ids, end, [row for row in table["rows"] if row["entry_id"] in selected]
 
 
-def read_argv(result, directory):
+def read_argv(result, directory, *, source_system=None):
     # Reconstruct only declared interpretation inputs, never native credentials
     # or executable, append, draft, or authority options from the caller.
-    options = ["--" + key.replace("_", "-") + "=" + result["options"][key]
+    declared = result["options"] if source_system is None else dict(result["options"], source_system=source_system)
+    options = ["--" + key.replace("_", "-") + "=" + declared[key]
                for key in ("unit", "date_order", "bank_positive", "bank_decimal", "cash_account", "source_system")
-               if result["options"].get(key) is not None]
+               if declared.get(key) is not None]
     options.extend("--columns=" + encoded(choice) for choice in result["options"].get("columns", []))
     return [sys.executable, "-B", str(Path(__file__).resolve()), str(directory.absolute()),
             *options, "--expect-manifest", result["manifest_sha256"], "--expect-units", result["units_sha256"]]
@@ -1615,12 +1712,22 @@ def source_selectors(result, directory, item):
     if readable_group(item):
         item["group_argv"] = group_actions(result, directory, item["path"], 0, 8, None)["group_argv"]
     for table in item["tables"]:
+        if table.get("import_candidate"):
+            selector = "--import-fields=" + item["path"]
+            item["import_fields_argv"] = [*read_argv(result, directory), selector]
+            if table.get("native_format") and result["options"]["source_system"] == "legacy-csv":
+                item["native_fields_argv"] = [
+                    *read_argv(result, directory, source_system=table["native_format"]), selector]
         if (item["kind"] in ("csv", "delimited", "workbook") and "activity" not in item
                 and "monthly_template" not in table and not table.get("statement")
                 and not any(i["code"] == "unresolved_worksheet" for i in table["issues"])
                 and (table.get("unmapped") or any(i["code"] == "ambiguous_column" for i in table["issues"]))):
-            table["columns_template"] = dict(sha256=item["sha256"], table=table["name"],
-                                             fields=table.get("declared_columns", {}))
+            template = dict(sha256=item["sha256"], table=table["name"],
+                            fields=dict(table.get("declared_columns", {})))
+            if markers := table.get("side_template") or table.get("side"):
+                template.update(side=markers)
+                template["fields"]["amount"] = table["columns"]["amount"]
+            table["columns_template"] = template
         if table.get("draft_candidate"):
             table["group_argv"] = group_actions(result, directory, item["path"], 0, 8, None,
                                                 table["name"])["group_argv"]
@@ -2006,6 +2113,25 @@ def invoice_page(result, directory, view, group, reference, cursor):
     return page
 
 
+def migration_fields(result, directory, path):
+    """Project a single mapping only after the complete population passed its cross-file checks."""
+    item, = single_source(result, path)["files"]
+    eligible = [t for t in item["tables"] if t.get("import_candidate")]
+    if len(eligible) != 1 or item["issues"]:
+        raise Usage("selected source has no eligible CSV mapping",
+                    "Follow issues_argv. Use import_fields_argv only when offered for this file.")
+    table, = eligible
+    return dict(v=1, event="forensic_import_fields", path=path, sha256=item["sha256"],
+                manifest_sha256=result["manifest_sha256"], units_sha256=result["units_sha256"],
+                source_system=result["options"]["source_system"], import_fields=table["import_fields"],
+                rows=table["row_count"], entries=table["entry_count"], date_order=table["date_order"],
+                read_argv=read_argv(result, directory), selector_argv=["--file=" + path],
+                scope="Proposed fields only. Header matches do not establish the source system or account identity.",
+                next="Verify the source system, leaf account map, currency and independent trial balances. "
+                     "An authorized Human can supply run (MR:), retained source (D:) and any entry_periods "
+                     "to fa migrate import --action prepare. No document was retained or staged.")
+
+
 def issue_page(result, directory, code, cursor):
     """Select from the full cross-file review, never the inventory's three-item samples."""
     counts = result["counts"]["issues"]
@@ -2309,6 +2435,7 @@ def main(argv=None):
     pages.add_argument("--account", help="same as --accounts for one exact account code, across entities and units")
     pages.add_argument("--cell", help="read a source movement's legs via read_argv + cells[].selector_argv")
     pages.add_argument("--issues", help="page all review items with --issues=all or select a code from counts.issues")
+    pages.add_argument("--import-fields", metavar="PATH", help="inspect one proposed CSV mapping via import_fields_argv")
     pages.add_argument("--pdf-text", metavar="PATH", help="inspect a PDF from files[].text_argv locally with pdftotext")
     parser.add_argument("--find", metavar="TEXT", help="literal case-sensitive substring on one extracted PDF line")
     parser.add_argument("--page", type=int, metavar="N", help="one-based physical PDF page")
@@ -2335,6 +2462,13 @@ def main(argv=None):
         reference = args.pop("invoice")
         billing = invoices is not None or invoice_group is not None or reference is not None
         issues = args.pop("issues")
+        migration = args.pop("import_fields")
+        if migration is not None:
+            if (not migration or not expected or not args["expect_units"] or entry is not None or target is not None
+                    or args["detail"] or cursor is not None or args["group"] is not None):
+                raise Usage("CSV mapping needs a separate source and unit pinned view",
+                            "Use files[].import_fields_argv or files[].native_fields_argv from the inventory.")
+            args["detail"] = True
         pdf = args.pop("pdf_text")
         query, page, expected_text = args.pop("find"), args.pop("page"), args.pop("expect_text")
         check_digest("--expect-text", expected_text, "text_sha256")
@@ -2388,7 +2522,9 @@ def main(argv=None):
                 "message": "source inventory changed",
                 "fix": "check source paths and SHA-256 digests against an independently retained inventory",
             }), 8)
-        if pdf is not None:
+        if migration is not None:
+            result = migration_fields(result, args["directory"], migration)
+        elif pdf is not None:
             result = pdf_text_page(result, args["directory"], pdf, query, page, expected_text, cursor)
         elif issues is not None:
             result = issue_page(result, args["directory"], issues, cursor)
