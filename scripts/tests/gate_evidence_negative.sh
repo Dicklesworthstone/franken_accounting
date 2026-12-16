@@ -283,7 +283,14 @@ fi
 #    (b) stub `rch` exits 0 with `Remote command finished: exit=0` and `0 passed` -> UNRUN.
 STUB_BIN="$WORK/stub-bin"
 mkdir -p "$STUB_BIN" "$WORK/stub-logs"
-sed -n '/^cargo_build()/,/^}/p' "$ROOT/scripts/check.sh" >"$WORK/cargo_build_fn.sh"
+cat >"$WORK/cargo_build_fn.sh" <<'HDR'
+STEP_MANIFEST="${CHECK_STEP_MANIFEST:-$LOG_DIR/step-verdicts.jsonl}"
+: >"$STEP_MANIFEST"
+CHECK_TREE_HASH="0123456789abcdef0123456789abcdef01234567"
+CHECK_TOOLCHAIN="rustc 1.100.0-nightly"
+HDR
+sed -n '/^hash_file() {/,/^gate_init /{ /^gate_init /!p; }' "$ROOT/scripts/check.sh" >>"$WORK/cargo_build_fn.sh"
+sed -n '/^run_step() {/,/^run_gate() {/{ /^run_gate() {/!p; }' "$ROOT/scripts/check.sh" >>"$WORK/cargo_build_fn.sh"
 
 cat >"$STUB_BIN/rch" <<'SH'
 #!/usr/bin/env bash
@@ -296,6 +303,7 @@ bash -c '
   set -u
   . "$1/scripts/lib/gate_verdict.sh"
   LOG_DIR="$2"
+  CHECK_STEP_MANIFEST="$2/no-finish-verdicts.jsonl"
   CHECK_JOBS=1
   . "$3"
   gate_init "stub-check"
@@ -304,10 +312,13 @@ bash -c '
 ' _ "$ROOT" "$WORK/stub-logs" "$WORK/cargo_build_fn.sh" "$STUB_BIN" \
   >"$WORK/stub-rch-no-finish.out" 2>"$WORK/stub-rch-no-finish.err"
 STUB_RC=$?
-if [ "$STUB_RC" -eq 2 ] && grep -q '^UNRUN ' "$WORK/stub-rch-no-finish.out"; then
+if [ "$STUB_RC" -eq 2 ] \
+  && grep -q '^UNRUN ' "$WORK/stub-rch-no-finish.out" \
+  && grep -Fq "Remote command finished: exit=0" "$WORK/stub-rch-no-finish.out" \
+  && grep -Fq '"status":"UNRUN"' "$WORK/stub-logs/no-finish-verdicts.jsonl"; then
   gate_pass "gate-evidence-negative — check.sh cargo_build classifies stub rch without 'Remote command finished: exit=0' as UNRUN"
 else
-  gate_fail "gate-evidence-negative — check.sh cargo_build stub rch without completion marker gave exit $STUB_RC; see $WORK/stub-rch-no-finish.out"
+  gate_fail "gate-evidence-negative — check.sh cargo_build stub rch without completion marker gave exit $STUB_RC; see $WORK/stub-rch-no-finish.out and $WORK/stub-rch-no-finish.err"
 fi
 
 cat >"$STUB_BIN/rch" <<'SH'
@@ -321,6 +332,7 @@ bash -c '
   set -u
   . "$1/scripts/lib/gate_verdict.sh"
   LOG_DIR="$2"
+  CHECK_STEP_MANIFEST="$2/zero-tests-verdicts.jsonl"
   CHECK_JOBS=1
   . "$3"
   gate_init "stub-test"
@@ -329,10 +341,13 @@ bash -c '
 ' _ "$ROOT" "$WORK/stub-logs" "$WORK/cargo_build_fn.sh" "$STUB_BIN" \
   >"$WORK/stub-rch-zero-tests.out" 2>"$WORK/stub-rch-zero-tests.err"
 STUB_RC=$?
-if [ "$STUB_RC" -eq 2 ] && grep -q '^UNRUN ' "$WORK/stub-rch-zero-tests.out"; then
+if [ "$STUB_RC" -eq 2 ] \
+  && grep -q '^UNRUN ' "$WORK/stub-rch-zero-tests.out" \
+  && grep -Fq "test result: ok. N passed" "$WORK/stub-rch-zero-tests.out" \
+  && grep -Fq '"status":"UNRUN"' "$WORK/stub-logs/zero-tests-verdicts.jsonl"; then
   gate_pass "gate-evidence-negative — check.sh cargo_build classifies stub rch with zero passed tests as UNRUN"
 else
-  gate_fail "gate-evidence-negative — check.sh cargo_build stub rch with zero passed tests gave exit $STUB_RC; see $WORK/stub-rch-zero-tests.out"
+  gate_fail "gate-evidence-negative — check.sh cargo_build stub rch with zero passed tests gave exit $STUB_RC; see $WORK/stub-rch-zero-tests.out and $WORK/stub-rch-zero-tests.err"
 fi
 
 # Also verify real workspace source scan succeeds.
