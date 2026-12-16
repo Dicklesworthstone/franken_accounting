@@ -698,8 +698,93 @@ fn attach_creates_supplemental_evidence() -> std::io::Result<()> {
             .unwrap_or_default()
             .to_string()
     };
-    assert_eq!(digest("digest").len(), 64, "{explained}");
-    assert_ne!(digest("original_digest"), digest("digest"), "{explained}");
+    let orig_digest = digest("original_digest");
+    let full_digest = digest("digest");
+    assert_eq!(full_digest.len(), 64, "{explained}");
+    assert_ne!(orig_digest, full_digest, "{explained}");
+
+    // fa-ge0y: produce a format 1.3 evidence bundle carrying the entry's
+    // ProvenanceClosure (`fa:closure:v1`) and verify it offline with fa-verify,
+    // proving byte-for-byte agreement with `fa explain evidence` digests and
+    // verifying that a later supplement does not leak into the historical bundle.
+    ok(
+        &book,
+        &["checkpoint", "create", "--grant", "witness", "--json"],
+    );
+    let info = ok(&book, &["book", "info", "--json"]);
+    let key_hex = field(&info, "checkpoint_public_key").expect("checkpoint_public_key");
+    let key_bytes: [u8; 32] = (0..key_hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&key_hex[i..i + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("32-byte key");
+    let fab_path = dir.join("closure.fab");
+    let rcpt_path = dir.join("closure.receipt");
+    let produced = ok(
+        &book,
+        &[
+            "bundle",
+            "produce",
+            "--entry",
+            &entry,
+            "--with-closures",
+            "--out",
+            fab_path.to_str().unwrap(),
+            "--receipt-out",
+            rcpt_path.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(
+        field(&produced, "event"),
+        Some("bundle_produced"),
+        "{produced}"
+    );
+    let fab_bytes = std::fs::read(&fab_path).expect("bundle bytes");
+    let rcpt_bytes = std::fs::read(&rcpt_path).expect("receipt bytes");
+    let verified = fa_verify::verify_bundle(&fab_bytes, &[key_bytes], Some(&rcpt_bytes))
+        .expect("format 1.3 bundle decodes and verifies");
+    assert!(verified.verified(), "{:#?}", verified.checks);
+    assert_eq!(verified.summary.format, (1, 3));
+    let closure_sum = verified.summary.closures.expect("format 1.3 closures");
+    assert_eq!((closure_sum.entries, closure_sum.supplements), (1, 1));
+    assert!(
+        verified.checks.iter().any(|c| {
+            c.check == "provenance_closure"
+                && matches!(c.grade, fa_verify::Grade::Pass)
+                && c.subject
+                    .contains(&format!("original_digest={orig_digest}"))
+                && c.subject.contains(&format!("digest={full_digest}"))
+        }),
+        "offline provenance_closure check must bind exact fa:closure:v1 digests: {:#?}",
+        verified.checks
+    );
+    let cli_verify = fa_verify::cli::run(
+        &[
+            "bundle".into(),
+            "closure.fab".into(),
+            "--key".into(),
+            key_hex.to_string(),
+            "--receipt".into(),
+            "closure.receipt".into(),
+            "--json".into(),
+        ],
+        &|p| match p {
+            "closure.fab" => Ok(fab_bytes.clone()),
+            "closure.receipt" => Ok(rcpt_bytes.clone()),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "unexpected path",
+            )),
+        },
+    );
+    assert_eq!(cli_verify.exit, 0, "{}", cli_verify.stdout);
+    assert!(
+        cli_verify.stdout.contains("\"closure_supplements\":1"),
+        "{}",
+        cli_verify.stdout
+    );
 
     // An unknown document is the kernel's refusal; nothing is written.
     let unknown = "ab".repeat(32);

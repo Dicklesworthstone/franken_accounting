@@ -778,7 +778,7 @@ pub(crate) fn write_new(
     })
 }
 
-const BUNDLE_EXAMPLE: &str = "fa bundle produce [--certificate <C:oid|file|->] [--expect '<request JSON>'] [--state <oid|latest>] [--account <code> --from YYYY-MM-DD --to YYYY-MM-DD | --entry <vid>...] [--balance <code>:<UNIT>[:YYYY-MM-DD]]... [--inline-documents] [--out <new.fab> --receipt-out <new-file>] --json";
+const BUNDLE_EXAMPLE: &str = "fa bundle produce [--certificate <C:oid|file|->] [--expect '<request JSON>'] [--state <oid|latest>] [--account <code> --from YYYY-MM-DD --to YYYY-MM-DD | --entry <vid>...] [--balance <code>:<UNIT>[:YYYY-MM-DD]]... [--inline-documents] [--with-closures] [--out <new.fab> --receipt-out <new-file>] --json";
 
 /// A bundle's scope arguments, checked before the book is opened: `--state`
 /// (a recorded state's 64-hex oid, or `latest`), and one scope, `--account`
@@ -942,10 +942,11 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         && (["--account", "--from", "--to", "--entry", "--balance"]
             .iter()
             .any(|flag| args.flag(flag).is_some())
-            || args.switch("--inline-documents"))
+            || args.switch("--inline-documents")
+            || args.switch("--with-closures"))
     {
         return Err(usage(
-            "--certificate selects the report's complete journal prefix and cannot be combined with another scope, balances or inline documents",
+            "--certificate selects the report's complete journal prefix and cannot be combined with another scope, balances, inline documents or --with-closures",
             "fa bundle produce --certificate C:<report-certificate> [--state <oid|latest>] [--out <new.fab> --receipt-out <new-file>]",
         ));
     }
@@ -1303,6 +1304,8 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ).into());
             }
         }
+    } else if args.switch("--with-closures") {
+        book.produce_bundle_with_closures(principal, &capability, state, &request)??
     } else {
         book.produce_bundle(principal, &capability, state, &request)??
     };

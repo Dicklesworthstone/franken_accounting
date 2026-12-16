@@ -775,6 +775,9 @@ fn render(
                 ]
                 .into_iter()
                 .filter(|name| *name != "recipient_balance_claim_set" || request.balances.is_none())
+                .filter(|name| {
+                    *name != "full_provenance_closure" || report.summary.closures.is_none()
+                })
                 .map(quote),
             ),
         ),

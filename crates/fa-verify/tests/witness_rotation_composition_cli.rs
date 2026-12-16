@@ -268,6 +268,7 @@ fn bundle(anchor: &Artifact, scope: BundleScope, cells: &[BalanceScope]) -> Vec<
         inline: 0,
         balances: vec![(FOLD_DOMAIN.to_vec(), FOLD_VERSION); cells.len()],
         approvals: None,
+        closures: None,
     };
     let mut out = Wire::default();
     out.bytes(BUNDLE_FORMAT)

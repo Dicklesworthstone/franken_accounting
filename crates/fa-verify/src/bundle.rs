@@ -115,12 +115,14 @@ use crate::verify_balance;
 pub const BUNDLE_FORMAT: &[u8] = b"fa:bundle:v1";
 pub const BUNDLE_DIGEST_DOMAIN: &[u8] = b"fa:bundle:v1";
 /// The fa-verify formats this verifier implements: 1.0, 1.1 (cited
-/// approvals), and 1.2 (scoped balances' whole-prefix payload disclosure,
-/// with approval/key sections whether or not the selected entries cite any).
+/// approvals), 1.2 (scoped balances' whole-prefix payload disclosure, with
+/// approval/key sections whether or not the selected entries cite any), and
+/// 1.3 (per-entry `fa:closure:v1` provenance closures; bead `fa-ge0y`).
 pub const FORMAT_MAJOR: u16 = 1;
 pub const FORMAT_MINOR: u16 = 0;
 pub const FORMAT_MINOR_APPROVALS: u16 = 1;
 pub const FORMAT_MINOR_DISCLOSURE: u16 = 2;
+pub const FORMAT_MINOR_PROVENANCE: u16 = 3;
 pub const RECEIPT_FORMAT: &[u8] = b"fa:production-receipt:v1";
 pub const RECEIPT_DIGEST_DOMAIN: &[u8] = b"fa:production-receipt:v1";
 pub const RECEIPT_SIGNATURE_DOMAIN: &[u8] = b"fa:production-receipt-signature:v1";
@@ -220,17 +222,27 @@ pub struct Summary {
     pub inline: u64,
     /// The fold law of each balance, in body order.
     pub balances: Vec<(Vec<u8>, u16)>,
-    /// Format 1.1/1.2's approval section; `None` in 1.0.
+    /// Format 1.1/1.2/1.3's approval section; `None` in 1.0.
     pub approvals: Option<ApprovalSummary>,
+    /// Format 1.3's provenance-closure section (`fa:closure:v1`); `None` in 1.0–1.2.
+    pub closures: Option<ClosureSummary>,
 }
 
-/// What a 1.1/1.2 bundle carries for its cited approvals.
+/// What a 1.1/1.2/1.3 bundle carries for its cited approvals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ApprovalSummary {
     pub records: u64,
     /// Records in the signed (version 2) form.
     pub signed: u64,
     pub key_records: u64,
+}
+
+/// What a 1.3 bundle carries for per-entry `fa:closure:v1` provenance closures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClosureSummary {
+    pub entries: u64,
+    pub members: u64,
+    pub supplements: u64,
 }
 
 /// The civil date of a day count since 1970-01-01 (proleptic Gregorian).
@@ -288,7 +300,10 @@ pub fn manifest_md(m: &Manifest, summary: &Summary) -> String {
             a.records, a.signed, a.key_records
         )
     });
-    let disclosure = if summary.format.1 == FORMAT_MINOR_DISCLOSURE {
+    let scoped_balances = !matches!(m.scope, BundleScope::Prefix) && !summary.balances.is_empty();
+    let disclosure = if summary.format.1 == FORMAT_MINOR_DISCLOSURE
+        || (summary.format.1 == FORMAT_MINOR_PROVENANCE && scoped_balances)
+    {
         format!(
             "- Payload disclosure: whole_checkpoint_prefix; all {} distinct checkpoint journal record payloads, including records outside the entry selection, evidence and access records. Each balance proof also carries any required migration witnesses.\n",
             m.leaf_count
@@ -296,6 +311,12 @@ pub fn manifest_md(m: &Manifest, summary: &Summary) -> String {
     } else {
         String::new()
     };
+    let provenance = summary.closures.map_or_else(String::new, |c| {
+        format!(
+            "- Provenance closures: {} entries, {} members, {} supplements (fa:closure:v1)\n",
+            c.entries, c.members, c.supplements
+        )
+    });
     format!(
         "# FrankenAccounting evidence bundle\n\
          \n\
@@ -311,6 +332,7 @@ pub fn manifest_md(m: &Manifest, summary: &Summary) -> String {
          - Balances: {}{laws}\n\
          {disclosure}\
          {approvals}\
+         {provenance}\
          \n\
          Verify: fa-verify bundle <this file> --key <the book's checkpoint public key> [--receipt <its production receipt>]\n\
          \n\
@@ -363,7 +385,7 @@ impl fmt::Display for BundleError {
             Self::Format => write!(f, "not an `fa:bundle:v1` evidence bundle"),
             Self::Version { major, minor } => write!(
                 f,
-                "the bundle targets fa-verify format {major}.{minor}; this verifier implements {FORMAT_MAJOR}.{FORMAT_MINOR}, {FORMAT_MAJOR}.{FORMAT_MINOR_APPROVALS} and {FORMAT_MAJOR}.{FORMAT_MINOR_DISCLOSURE} only — use a verifier that implements {major}.{minor}"
+                "the bundle targets fa-verify format {major}.{minor}; this verifier implements {FORMAT_MAJOR}.{FORMAT_MINOR}, {FORMAT_MAJOR}.{FORMAT_MINOR_APPROVALS}, {FORMAT_MAJOR}.{FORMAT_MINOR_DISCLOSURE} and {FORMAT_MAJOR}.{FORMAT_MINOR_PROVENANCE} only — use a verifier that implements {major}.{minor}"
             ),
             Self::Decode(e) => write!(f, "{e}"),
             Self::TrustedKey {
@@ -467,10 +489,12 @@ struct Parsed<'a> {
     proof: ProofSection<'a>,
     entries: Vec<Item<'a>>,
     balances: Vec<BalanceItem<'a>>,
-    /// Format 1.1/1.2: the cited approvals' stored records, in file order.
+    /// Format 1.1/1.2/1.3: the cited approvals' stored records, in file order.
     approvals: Vec<&'a [u8]>,
-    /// Format 1.1/1.2: their signers' key generations.
+    /// Format 1.1/1.2/1.3: their signers' key generations.
     key_leaves: Vec<approvals::KeyLeaf<'a>>,
+    /// Format 1.3: per-entry provenance closures (`fa:closure:v1`).
+    closures: Vec<closures::ClosureItem>,
     manifest_md: &'a [u8],
 }
 
@@ -557,7 +581,10 @@ fn parse(bundle: &[u8]) -> Result<Parsed<'_>, BundleError> {
     if major != FORMAT_MAJOR
         || !matches!(
             minor,
-            FORMAT_MINOR | FORMAT_MINOR_APPROVALS | FORMAT_MINOR_DISCLOSURE
+            FORMAT_MINOR
+                | FORMAT_MINOR_APPROVALS
+                | FORMAT_MINOR_DISCLOSURE
+                | FORMAT_MINOR_PROVENANCE
         )
     {
         return Err(BundleError::Version { major, minor });
@@ -611,6 +638,11 @@ fn parse(bundle: &[u8]) -> Result<Parsed<'_>, BundleError> {
     } else {
         (Vec::new(), Vec::new())
     };
+    let closures = if minor == FORMAT_MINOR_PROVENANCE {
+        closures::read_closures(&mut r)?
+    } else {
+        Vec::new()
+    };
     let manifest_md = r.bytes(MAX_MANIFEST_MD_BYTES, "bundle.manifest_md")?;
     r.finish("bundle")?;
     Ok(Parsed {
@@ -622,6 +654,7 @@ fn parse(bundle: &[u8]) -> Result<Parsed<'_>, BundleError> {
         balances,
         approvals,
         key_leaves,
+        closures,
         manifest_md,
     })
 }
@@ -970,6 +1003,16 @@ pub(crate) fn verify_bundle_observing(
                 .count() as u64,
             key_records: p.key_leaves.len() as u64,
         }),
+        closures: (p.format.1 == FORMAT_MINOR_PROVENANCE).then(|| ClosureSummary {
+            entries: p.closures.len() as u64,
+            members: p.closures.iter().map(|c| c.members.len() as u64).sum(),
+            supplements: p
+                .closures
+                .iter()
+                .flat_map(|c| &c.members)
+                .filter(|m| m.kind == closures::KIND_SUPPLEMENT)
+                .count() as u64,
+        }),
     };
     let mut checks = Vec::new();
 
@@ -1039,6 +1082,7 @@ pub(crate) fn verify_bundle_observing(
     let mut citations_authenticated = matches!(&entry_set, Grade::Pass);
     let mut citing: Vec<approvals::Citing> = Vec::new();
     let mut citing_entries = 0usize;
+    let mut record_passed: BTreeMap<u64, bool> = BTreeMap::new();
     checks.push(check(
         "entries",
         scope_label,
@@ -1066,7 +1110,9 @@ pub(crate) fn verify_bundle_observing(
                 }
             },
         };
-        full_prefix_payloads &= matches!(&record, Grade::Pass);
+        let passed = matches!(&record, Grade::Pass);
+        record_passed.insert(item.leaf_index, passed);
+        full_prefix_payloads &= passed;
         // Every entry's citations are read, whatever the bundle's minor: the
         // minor is itself judged against them below.
         let cited = matches!(record, Grade::Pass)
@@ -1160,7 +1206,11 @@ pub(crate) fn verify_bundle_observing(
         checks.push(check("recomputation", "recomputation", subject, grade));
     }
 
-    if p.format.1 == FORMAT_MINOR_DISCLOSURE {
+    let scoped_balances =
+        !matches!(p.manifest.scope, BundleScope::Prefix) && !p.balances.is_empty();
+    if p.format.1 == FORMAT_MINOR_DISCLOSURE
+        || (p.format.1 == FORMAT_MINOR_PROVENANCE && scoped_balances)
+    {
         let grade = if !manifest_authenticated {
             Grade::Unrun("the disclosure manifest did not verify".to_string())
         } else if !complete_balance_payloads {
@@ -1183,10 +1233,12 @@ pub(crate) fn verify_bundle_observing(
     // citations. In particular, dropping 1.2's disclosure line and approval
     // sections while relabelling a scoped balance 1.0 cannot hide its full
     // prefix payloads; nor can 1.2 pad a bundle that needs no such disclosure.
+    // Format 1.3 carries per-entry provenance closures in addition to approvals
+    // and (when scoped_balances is true) whole-prefix payload disclosure.
     if citations_authenticated {
-        let scoped_balances =
-            !matches!(p.manifest.scope, BundleScope::Prefix) && !p.balances.is_empty();
-        let expected = if scoped_balances {
+        let expected = if p.format.1 == FORMAT_MINOR_PROVENANCE {
+            FORMAT_MINOR_PROVENANCE
+        } else if scoped_balances {
             FORMAT_MINOR_DISCLOSURE
         } else if citing_entries > 0 {
             FORMAT_MINOR_APPROVALS
@@ -1226,6 +1278,18 @@ pub(crate) fn verify_bundle_observing(
             citations_authenticated.then_some(citing.as_slice()),
             &p.approvals,
             &p.key_leaves,
+        ));
+    }
+
+    if p.format.1 == FORMAT_MINOR_PROVENANCE {
+        checks.extend(closures::closure_checks(
+            &p.manifest.book_id,
+            p.manifest.through_seq,
+            scoped.as_ref(),
+            &p.entries,
+            &record_passed,
+            &p.approvals,
+            &p.closures,
         ));
     }
 
@@ -1296,16 +1360,17 @@ mod tests {
         let e = verify_bundle(&v2, &[], None).unwrap_err();
         assert_eq!(e, BundleError::Version { major: 2, minor: 0 });
         assert!(
-            e.to_string().contains("implements 1.0, 1.1 and 1.2 only"),
+            e.to_string()
+                .contains("implements 1.0, 1.1, 1.2 and 1.3 only"),
             "{e}"
         );
-        let mut v1_3 = v2.clone();
-        v1_3.truncate(v1_3.len() - 4);
-        v1_3.extend_from_slice(&1u16.to_le_bytes());
-        v1_3.extend_from_slice(&3u16.to_le_bytes());
+        let mut v1_4 = v2.clone();
+        v1_4.truncate(v1_4.len() - 4);
+        v1_4.extend_from_slice(&1u16.to_le_bytes());
+        v1_4.extend_from_slice(&4u16.to_le_bytes());
         assert_eq!(
-            verify_bundle(&v1_3, &[], None).unwrap_err(),
-            BundleError::Version { major: 1, minor: 3 }
+            verify_bundle(&v1_4, &[], None).unwrap_err(),
+            BundleError::Version { major: 1, minor: 4 }
         );
     }
 
@@ -1321,7 +1386,8 @@ mod tests {
     }
 }
 
-mod approvals;
+pub(crate) mod approvals;
+pub(crate) mod closures;
 
 #[cfg(test)]
 mod balance_assurance;

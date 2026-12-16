@@ -347,31 +347,35 @@ pub(super) fn bundle_checks(report: &BundleReport) -> Vec<Check> {
             Json::List(leaves.iter().map(|i| n(*i)).collect()),
         )]),
     };
-    let mut checks = vec![Check::pass(
-        "bundle",
-        "format",
-        vec![
-            ("bundle_digest", h(&report.digest)),
-            (
-                "format",
-                s(format!(
-                    "{}.{}",
-                    report.summary.format.0, report.summary.format.1
-                )),
-            ),
-            ("book_id", h(&m.book_id)),
-            ("branch_id", h(&m.branch_id)),
-            ("through_seq", n(m.through_seq)),
-            ("leaf_count", n(m.leaf_count)),
-            ("checkpoint_oid", h(&m.checkpoint_oid)),
-            ("scope", scope),
-            ("completeness", s(m.completeness.label())),
-            ("entries", n(report.summary.entries)),
-            ("documents", n(report.summary.documents)),
-            ("inline", n(report.summary.inline)),
-            ("balances", n(report.summary.balances.len() as u64)),
-        ],
-    )];
+    let mut header_detail = vec![
+        ("bundle_digest", h(&report.digest)),
+        (
+            "format",
+            s(format!(
+                "{}.{}",
+                report.summary.format.0, report.summary.format.1
+            )),
+        ),
+        ("book_id", h(&m.book_id)),
+        ("branch_id", h(&m.branch_id)),
+        ("through_seq", n(m.through_seq)),
+        ("leaf_count", n(m.leaf_count)),
+        ("checkpoint_oid", h(&m.checkpoint_oid)),
+        ("scope", scope),
+        ("completeness", s(m.completeness.label())),
+        ("entries", n(report.summary.entries)),
+        ("documents", n(report.summary.documents)),
+        ("inline", n(report.summary.inline)),
+        ("balances", n(report.summary.balances.len() as u64)),
+    ];
+    if let Some(c) = report.summary.closures {
+        header_detail.extend([
+            ("closure_entries", n(c.entries)),
+            ("closure_members", n(c.members)),
+            ("closure_supplements", n(c.supplements)),
+        ]);
+    }
+    let mut checks = vec![Check::pass("bundle", "format", header_detail)];
     for c in &report.checks {
         let (verdict, reason) = match &c.grade {
             Grade::Pass => (Verdict::Pass, None),

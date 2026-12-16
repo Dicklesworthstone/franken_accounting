@@ -107,14 +107,17 @@ use crate::{code, scope};
 
 pub const BUNDLE_FORMAT: &[u8] = b"fa:bundle:v1";
 pub const BUNDLE_DIGEST_DOMAIN: &[u8] = b"fa:bundle:v1";
-/// The fa-verify format a bundle targets: 1.2 for a scoped bundle with
-/// balances, otherwise 1.1 when its in-scope entries cite an approval,
-/// and 1.0 otherwise. Format 1.2 declares the balance proofs' complete
-/// checkpoint payload disclosure and carries the approval/key lists too.
+/// The fa-verify format a bundle targets: 1.3 when carrying per-entry
+/// `ProvenanceClosure` witnesses (`fa:closure:v1`, bead `fa-ge0y`); 1.2 for a
+/// scoped bundle with balances; otherwise 1.1 when its in-scope entries cite an
+/// approval; and 1.0 otherwise. Format 1.3 carries the approval/key sections
+/// (plus scoped-balance disclosure when applicable) followed by one closure per
+/// in-scope entry.
 pub const FORMAT_MAJOR: u16 = 1;
 pub const FORMAT_MINOR: u16 = 0;
 pub const FORMAT_MINOR_APPROVALS: u16 = 1;
 pub const FORMAT_MINOR_DISCLOSURE: u16 = 2;
+pub const FORMAT_MINOR_PROVENANCE: u16 = 3;
 pub const RECEIPT_FORMAT: &[u8] = b"fa:production-receipt:v1";
 pub const RECEIPT_DIGEST_DOMAIN: &[u8] = b"fa:production-receipt:v1";
 pub const RECEIPT_SIGNATURE_DOMAIN: &[u8] = b"fa:production-receipt-signature:v1";
@@ -262,7 +265,9 @@ impl Manifest<'_> {
     }
 
     /// The text `fa-verify` regenerates and compares byte for byte.
-    /// `approvals` is version 1.1/1.2's (records, signed records, key records).
+    /// `approvals` is version 1.1/1.2/1.3's (records, signed records, key records).
+    /// `closures` is version 1.3's (entries, total members, supplements).
+    #[allow(clippy::too_many_arguments)]
     fn markdown(
         &self,
         minor: u16,
@@ -271,6 +276,7 @@ impl Manifest<'_> {
         inline: usize,
         balances: usize,
         approvals: Option<(usize, usize, usize)>,
+        closures: Option<(usize, usize, usize)>,
     ) -> String {
         let (scope, label, meaning) = match self.scope {
             Scope::Prefix => (
@@ -313,13 +319,24 @@ impl Manifest<'_> {
                 )
             }
         };
-        let disclosure = if minor == FORMAT_MINOR_DISCLOSURE {
+        let scoped_balances = !matches!(self.scope, Scope::Prefix) && balances > 0;
+        let disclosure = if minor == FORMAT_MINOR_DISCLOSURE
+            || (minor == FORMAT_MINOR_PROVENANCE && scoped_balances)
+        {
             format!(
                 "- Payload disclosure: whole_checkpoint_prefix; all {} distinct checkpoint journal record payloads, including records outside the entry selection, evidence and access records. Each balance proof also carries any required migration witnesses.\n",
                 self.leaf_count
             )
         } else {
             String::new()
+        };
+        let provenance = match closures {
+            None => String::new(),
+            Some((entry_count, members, supplements)) => {
+                format!(
+                    "- Provenance closures: {entry_count} entries, {members} members, {supplements} supplements (fa:closure:v1)\n"
+                )
+            }
         };
         format!(
             "# FrankenAccounting evidence bundle\n\
@@ -336,6 +353,7 @@ impl Manifest<'_> {
              - Balances: {balances}{laws}\n\
              {disclosure}\
              {approvals}\
+             {provenance}\
              \n\
              Verify: fa-verify bundle <this file> --key <the book's checkpoint public key> [--receipt <its production receipt>]\n\
              \n\
@@ -723,6 +741,25 @@ pub fn cited_approvals(journal: &Journal, request: &BundleRequest) -> Outcome<Ve
     Ok(Ok(out.into_iter().collect()))
 }
 
+/// The journal entry identities inside `request`'s scope, ascending by leaf
+/// order: used to read each entry's provenance closure at the checkpoint's
+/// `through_seq` (format 1.3, bead `fa-ge0y`).
+pub fn in_scope_entry_vids(journal: &Journal, request: &BundleRequest) -> Outcome<Vec<VId>> {
+    let scope = match in_scope(journal, request, false)? {
+        Ok(scope) => scope,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let mut out = Vec::with_capacity(scope.indices.len());
+    for i in &scope.indices {
+        let leaf = journal
+            .leaves
+            .get(*i)
+            .ok_or_else(|| corrupt("an in-scope leaf outside the prefix"))?;
+        out.push(leaf.vid);
+    }
+    Ok(Ok(out))
+}
+
 fn approvals_of(payload: &[u8]) -> Result<Vec<VId>, KernelError> {
     Ok(Entry::decode(payload)?
         .approvals
@@ -773,6 +810,25 @@ pub fn assemble_with_runs(
     run_bodies: &dyn crate::migration_balance::MigrationSourceInputs,
     approvals: &BTreeMap<VId, Vec<u8>>,
 ) -> Outcome<Bundle> {
+    assemble_with_closures(
+        journal, checkpoint, request, documents, run_bodies, approvals, None,
+    )
+}
+
+/// [`assemble_with_runs`], optionally embedding per-entry `ProvenanceClosure`
+/// witnesses (`fa:closure:v1`, format 1.3, plan §9.2 & §13.2, bead `fa-ge0y`).
+/// When `closures` is `None`, formats 1.0/1.1/1.2 are emitted byte-for-byte
+/// identically; when `Some`, every in-scope entry's closure (as known at
+/// `checkpoint.through_seq`) is bound in format 1.3.
+pub fn assemble_with_closures(
+    journal: &Journal,
+    checkpoint: &StoredCheckpoint,
+    request: &BundleRequest,
+    documents: &BTreeMap<Oid, DocumentRead>,
+    run_bodies: &dyn crate::migration_balance::MigrationSourceInputs,
+    approvals: &BTreeMap<VId, Vec<u8>>,
+    closures: Option<&BTreeMap<VId, fa_journal::evidence::ProvenanceClosure>>,
+) -> Outcome<Bundle> {
     let statement = journal.statement();
     if checkpoint.checkpoint.body.statement != statement {
         return Err(corrupt(
@@ -789,6 +845,7 @@ pub fn assemble_with_runs(
     };
 
     let mut entries = Vec::with_capacity(indices.len());
+    let mut entry_vids = Vec::with_capacity(indices.len());
     for i in &indices {
         let leaf = journal
             .leaves
@@ -806,6 +863,7 @@ pub fn assemble_with_runs(
             Err(refusal) => return Ok(Err(refusal)),
         };
         entries.push((*i as u64, proposal_len, &leaf.payload, stubs));
+        entry_vids.push((*i as u64, leaf.vid));
     }
     let complete = !matches!(request.scope, BundleScope::Prefix);
     let mut balances = Vec::with_capacity(request.balances.len());
@@ -818,7 +876,7 @@ pub fn assemble_with_runs(
         }
     }
 
-    // Format 1.1: the approvals the in-scope entries cite, and every key
+    // Format 1.1/1.2/1.3: the approvals the in-scope entries cite, and every key
     // generation in the prefix of each principal that signed one of them.
     let mut cited = BTreeSet::new();
     for (_, _, payload, _) in &entries {
@@ -841,7 +899,45 @@ pub fn assemble_with_runs(
         records.push(record);
     }
     let keys = key_leaves(journal, statement.book_id, &signers)?;
-    let minor = if complete && !balances.is_empty() {
+
+    // Format 1.3: per-entry provenance closures as known at checkpoint.through_seq.
+    let mut encoded_closures: Vec<(u64, VId, &fa_journal::evidence::ProvenanceClosure)> =
+        Vec::new();
+    let closure_counts = if let Some(closure_map) = closures {
+        let mut total_members = 0usize;
+        let mut total_supplements = 0usize;
+        encoded_closures.reserve(entry_vids.len());
+        for (leaf_index, vid) in &entry_vids {
+            let Some(closure) = closure_map.get(vid) else {
+                return Err(corrupt(format!(
+                    "provenance closure for entry {:032x} (leaf {leaf_index}) was not read for this bundle",
+                    vid.0
+                )));
+            };
+            for m in &closure.members {
+                if let Some(seq) = m.recorded_at
+                    && seq > statement.through_seq
+                {
+                    return Err(corrupt(format!(
+                        "provenance closure for entry {:032x} includes member recorded at seq {} past checkpoint through_seq {}",
+                        vid.0, seq.0, statement.through_seq.0
+                    )));
+                }
+                if m.kind == fa_journal::evidence::ClosureKind::Supplement {
+                    total_supplements += 1;
+                }
+            }
+            total_members += closure.members.len();
+            encoded_closures.push((*leaf_index, *vid, closure));
+        }
+        Some((encoded_closures.len(), total_members, total_supplements))
+    } else {
+        None
+    };
+
+    let minor = if closure_counts.is_some() {
+        FORMAT_MINOR_PROVENANCE
+    } else if complete && !balances.is_empty() {
         FORMAT_MINOR_DISCLOSURE
     } else if !cited.is_empty() {
         FORMAT_MINOR_APPROVALS
@@ -883,6 +979,7 @@ pub fn assemble_with_runs(
         inline,
         balances.len(),
         approval_counts,
+        closure_counts,
     );
 
     let mut w = Writer::with_capacity(
@@ -943,6 +1040,29 @@ pub fn assemble_with_runs(
                 })
                 .u32(*proposal_len)
                 .bytes(&leaf.payload);
+        });
+    }
+    if closure_counts.is_some() {
+        w.list(&encoded_closures, |w, (leaf_index, vid, closure)| {
+            w.u64(*leaf_index)
+                .u128(vid.0)
+                .fixed(&closure.original_digest)
+                .fixed(&closure.digest)
+                .list(&closure.members, |w, m| {
+                    w.u8(m.kind.tag())
+                        .opt(m.vid.as_ref(), |w, vid| {
+                            w.u128(vid.0);
+                        })
+                        .opt(m.digest.as_ref(), |w, d| {
+                            w.fixed(d);
+                        })
+                        .opt(m.role.as_ref(), |w, r| {
+                            w.u8(*r);
+                        })
+                        .opt(m.recorded_at.as_ref(), |w, seq| {
+                            w.u64(seq.0);
+                        });
+                });
         });
     }
     w.str(&markdown);

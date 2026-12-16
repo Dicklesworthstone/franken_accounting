@@ -421,6 +421,7 @@ fn empty_bundle(new: &Artifact) -> Vec<u8> {
         inline: 0,
         balances: vec![],
         approvals: None,
+        closures: None,
     };
     let mut w = Wire::default();
     w.bytes(BUNDLE_FORMAT)

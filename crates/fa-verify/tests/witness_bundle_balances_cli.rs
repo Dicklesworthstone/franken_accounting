@@ -76,6 +76,7 @@ fn bundle(cells: &[BalanceScope]) -> Vec<u8> {
         inline: 0,
         balances: vec![(FOLD_DOMAIN.to_vec(), FOLD_VERSION); cells.len()],
         approvals: None,
+        closures: None,
     };
     let mut prefix = Vec::new();
     bytes(&mut prefix, fa_verify::proof::PREFIX_FORMAT);

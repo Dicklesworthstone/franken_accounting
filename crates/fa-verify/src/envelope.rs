@@ -603,8 +603,9 @@ pub fn cited_documents(proposal: &[u8]) -> Result<Vec<[u8; 32]>, DecodeError> {
     Ok(commits)
 }
 
-/// Skip the per-unit and functional totals, reporting whether either exists.
-fn skip_totals(r: &mut Reader<'_>) -> Result<bool, DecodeError> {
+/// Skip the per-unit and functional totals, returning any FX `rate_doc_oids`
+/// cited in `base_totals` and whether any totals were present.
+fn read_totals_rate_docs(r: &mut Reader<'_>) -> Result<(bool, Vec<[u8; 32]>), DecodeError> {
     let n = r.count(MAX_ENVELOPE_LIST, 4 + 16 + 16, "entry.unit_totals")?;
     for _ in 0..n {
         r.u32("unit_total.unit_id")?;
@@ -612,21 +613,28 @@ fn skip_totals(r: &mut Reader<'_>) -> Result<bool, DecodeError> {
         r.i128("unit_total.credits")?;
     }
     let has_base_totals = r.present("entry.base_totals")?;
+    let mut rate_doc_oids = Vec::new();
     if has_base_totals {
         r.u32("base_totals.unit_id")?;
         r.i128("base_totals.debits")?;
         r.i128("base_totals.credits")?;
         oid(r, "base_totals.fx_law_oid")?;
         let n = r.count(MAX_ENVELOPE_LIST, 32, "base_totals.rate_doc_oids")?;
+        rate_doc_oids.reserve(n);
         for _ in 0..n {
-            oid(r, "base_totals.rate_doc_oid")?;
+            rate_doc_oids.push(r.fixed::<32>("base_totals.rate_doc_oid")?);
         }
         if r.present("base_totals.residual")? {
             r.u16("residual.leg_ordinal")?;
             amount(r, "residual.amount")?;
         }
     }
-    Ok(n != 0 || has_base_totals)
+    Ok((n != 0 || has_base_totals, rate_doc_oids))
+}
+
+/// Skip the per-unit and functional totals, reporting whether either exists.
+fn skip_totals(r: &mut Reader<'_>) -> Result<bool, DecodeError> {
+    Ok(read_totals_rate_docs(r)?.0)
 }
 
 /// The fields between an `fa:entry:v1` proposal's control payload and its
@@ -741,6 +749,105 @@ pub(crate) fn principal_key_lifecycle_control(
 /// The approvals an entry's envelope cites: `(approval vid, approved
 /// digest)`, in order.
 pub(crate) type CitedApprovals = Vec<(u128, [u8; 32])>;
+
+/// Provenance facts parsed directly from an authenticated `fa:entry:v1`
+/// record for independent offline closure verification (format 1.3, `fa-ge0y`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct EntryClosureFacts {
+    pub principal_ref: u128,
+    pub session_ref: Option<u128>,
+    /// `(document_oid, doc_commit, role)` citations in proposal order.
+    pub evidence: Vec<([u8; 32], [u8; 32], u8)>,
+    /// FX rate document OIDs declared in `base_totals.rate_doc_oids`.
+    pub rate_doc_oids: Vec<[u8; 32]>,
+    pub plan_certificate: Option<[u8; 32]>,
+    pub approvals: CitedApprovals,
+}
+
+/// Extract the authenticated provenance facts of an `fa:entry:v1` payload
+/// after [`check_record`] has verified it.
+pub(crate) fn entry_closure_facts(
+    payload: &[u8],
+    proposal_len: usize,
+) -> Result<EntryClosureFacts, RecordError> {
+    let n = payload.len();
+    if proposal_len > n || n - proposal_len < 64 {
+        return Err(RecordError::Split);
+    }
+    let proposal = &payload[..proposal_len];
+    let mut r = Reader::new(proposal);
+    read_proposal_prefix(&mut r).map_err(RecordError::Decode)?;
+    if r.present("entry.control").map_err(RecordError::Decode)? {
+        skip_control(&mut r).map_err(RecordError::Decode)?;
+    }
+    let (_, rate_doc_oids) = read_totals_rate_docs(&mut r).map_err(RecordError::Decode)?;
+    r.bytes(MAX_FIELD_BYTES, "entry.idempotency_key")
+        .map_err(RecordError::Decode)?;
+    skip_origin(&mut r).map_err(RecordError::Decode)?;
+    let principal_ref = r.u128("entry.principal_ref").map_err(RecordError::Decode)?;
+    let session_ref = if r
+        .present("entry.session_ref")
+        .map_err(RecordError::Decode)?
+    {
+        Some(r.u128("entry.session_ref").map_err(RecordError::Decode)?)
+    } else {
+        None
+    };
+    let ev_count = r
+        .count(MAX_ENVELOPE_LIST, 32 + 32 + 1, "entry.evidence")
+        .map_err(RecordError::Decode)?;
+    let mut evidence = Vec::with_capacity(ev_count);
+    for _ in 0..ev_count {
+        let doc_oid = r
+            .fixed::<32>("evidence.document_oid")
+            .map_err(RecordError::Decode)?;
+        let doc_commit = r
+            .fixed::<32>("evidence.doc_commit")
+            .map_err(RecordError::Decode)?;
+        let role = r.u8("evidence.role").map_err(RecordError::Decode)?;
+        evidence.push((doc_oid, doc_commit, role));
+    }
+
+    let mut env_r = Reader::new(&payload[proposal_len..n - 64]);
+    let plan_certificate = if env_r
+        .present("entry.plan_certificate")
+        .map_err(RecordError::Decode)?
+    {
+        Some(
+            env_r
+                .fixed::<32>("entry.plan_certificate")
+                .map_err(RecordError::Decode)?,
+        )
+    } else {
+        None
+    };
+    let count = env_r
+        .count(MAX_ENTRY_APPROVALS, 16 + 32, "entry.approvals")
+        .map_err(RecordError::Decode)?;
+    let mut approvals = Vec::with_capacity(count);
+    for _ in 0..count {
+        approvals.push((
+            env_r
+                .u128("entry.approval.vid")
+                .map_err(RecordError::Decode)?,
+            env_r
+                .fixed("entry.approval.approved_digest")
+                .map_err(RecordError::Decode)?,
+        ));
+    }
+    env_r
+        .finish("entry envelope")
+        .map_err(RecordError::Decode)?;
+
+    Ok(EntryClosureFacts {
+        principal_ref,
+        session_ref,
+        evidence,
+        rate_doc_oids,
+        plan_certificate,
+        approvals,
+    })
+}
 
 /// The proposal digest of an `fa:entry:v1` payload and the approvals its
 /// envelope cites. Read after [`check_record`] authenticated the payload;

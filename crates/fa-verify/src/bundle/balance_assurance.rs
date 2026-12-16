@@ -70,6 +70,7 @@ fn filtered_format(
                 .count() as u64,
             key_records: 0,
         }),
+        closures: None,
     };
     let mut w = Writer::default();
     w.bytes(BUNDLE_FORMAT)
@@ -119,6 +120,7 @@ fn prefix_with_records(p: &Parsed<'_>, indexes: &[usize], corrupt: Option<usize>
             .map(|b| (b.domain.to_vec(), b.version))
             .collect(),
         approvals: None,
+        closures: None,
     };
     let mut w = Writer::default();
     w.bytes(BUNDLE_FORMAT)

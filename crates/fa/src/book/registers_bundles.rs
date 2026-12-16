@@ -878,4 +878,19 @@ impl Book {
             &purposes, principal, capability, state, request,
         )))
     }
+
+    /// [`Book::produce_bundle`], embedding each in-scope entry's
+    /// `ProvenanceClosure` (`fa:closure:v1`, format 1.3; bead `fa-ge0y`).
+    pub fn produce_bundle_with_closures(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        state: Option<fa_model::Oid>,
+        request: &fa_notary::BundleRequest,
+    ) -> Outcome<Option<ProducedBundle>> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.produce_bundle_with_closures(
+            &purposes, principal, capability, state, request,
+        )))
+    }
 }

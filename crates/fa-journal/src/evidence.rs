@@ -2698,15 +2698,39 @@ pub struct EvidenceExplanation {
 
 /// Explain the evidence closure of `entry_vid` from verified metadata without
 /// returning raw document bytes.
+/// Metadata-only explanation of a committed entry's evidence closure (`fa explain evidence`,
+/// bead `fa-rbo0`), including all members recorded through `HEAD`.
 pub fn explain_entry_evidence<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     entry_vid: VId,
 ) -> Result<Option<EvidenceExplanation>, KernelError> {
+    explain_entry_evidence_at(db, book, entry_vid, CommitSeq(u64::MAX))
+}
+
+/// The entry's provenance closure as known at `known_at` (plan §9.2, §13.2,
+/// bead `fa-ge0y`): excludes any review, manual assertion, or supplement
+/// recorded after `known_at`, and returns `None` when the entry itself postdates
+/// `known_at`.
+pub fn provenance_closure_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    entry_vid: VId,
+    known_at: CommitSeq,
+) -> Result<Option<ProvenanceClosure>, KernelError> {
+    Ok(explain_entry_evidence_at(db, book, entry_vid, known_at)?.map(|ex| ex.closure))
+}
+
+fn explain_entry_evidence_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    entry_vid: VId,
+    known_at: CommitSeq,
+) -> Result<Option<EvidenceExplanation>, KernelError> {
     let Some((entry, recorded_at)) = crate::post::read_entry(db, entry_vid)? else {
         return Ok(None);
     };
-    if entry.proposal.book_id != book.book_id {
+    if entry.proposal.book_id != book.book_id || recorded_at > known_at {
         return Ok(None);
     }
     let policy = EvidencePolicy::embedded().map_err(|e| KernelError::Corrupt(e.to_string()))?;
@@ -2750,7 +2774,7 @@ pub fn explain_entry_evidence<V: asupersync::fs::Vfs + Clone>(
         };
         let rvid = crate::attestation::review_vid(book.book_id, &ev.document_oid);
         let review = match crate::attestation::read_attestation(db, rvid)? {
-            Some((stored, rev_seq)) => match stored.attestation.claim {
+            Some((stored, rev_seq)) if rev_seq <= known_at => match stored.attestation.claim {
                 crate::attestation::AttestationClaim::Reviewed { against } => {
                     Some(ReviewedSummary {
                         attestation_vid: rvid,
@@ -2761,7 +2785,7 @@ pub fn explain_entry_evidence<V: asupersync::fs::Vfs + Clone>(
                 }
                 _ => None,
             },
-            None => None,
+            _ => None,
         };
         let custody_events = crate::custody::custody_chain(db, &ev.document_oid)?.len();
         if seen_oids.insert(ev.document_oid) {
@@ -2798,6 +2822,9 @@ pub fn explain_entry_evidence<V: asupersync::fs::Vfs + Clone>(
 
     let mut supplements = Vec::new();
     for (sup, sup_seq) in supplements_of(db, book, entry_vid)? {
+        if sup_seq > known_at {
+            continue;
+        }
         let body_digest = sup.body_digest()?;
         let svid = supplemental_vid(book.book_id, &body_digest);
         supplements.push(SupplementSummary {
@@ -2811,7 +2838,7 @@ pub fn explain_entry_evidence<V: asupersync::fs::Vfs + Clone>(
 
     let mvid = crate::attestation::manual_assertion_vid(book.book_id, &entry.proposal_digest);
     let manual_assertion = match crate::attestation::read_attestation(db, mvid)? {
-        Some((stored, ma_seq)) => match stored.attestation.claim {
+        Some((stored, ma_seq)) if ma_seq <= known_at => match stored.attestation.claim {
             crate::attestation::AttestationClaim::ManualAssertion { reason_code, .. } => {
                 Some(ManualAssertionSummary {
                     attestation_vid: mvid,
@@ -2822,7 +2849,7 @@ pub fn explain_entry_evidence<V: asupersync::fs::Vfs + Clone>(
             }
             _ => None,
         },
-        None => None,
+        _ => None,
     };
 
     let minimum_satisfied = check_minimum(

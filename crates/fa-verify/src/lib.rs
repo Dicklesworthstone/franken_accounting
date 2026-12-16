@@ -744,4 +744,281 @@ mod tests {
             );
         }
     }
+
+    fn pinned_approval_vector(name: &str) -> Vec<u8> {
+        const FIXTURE: &str = include_str!("../tests/fixtures/bundle_approvals_v1_1.txt");
+        let line = FIXTURE
+            .lines()
+            .filter(|l| !l.starts_with('#'))
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(' '))
+            .expect("pinned approval bundle vector");
+        assert!(line.len().is_multiple_of(2));
+        (0..line.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&line[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    /// Offline provenance closure verification (plan §9.2, §13.2, bead `fa-ge0y`):
+    /// a format 1.3 bundle with cited document, signed approval, and post-entry
+    /// supplement verifies both `original_digest` (excluding the supplement) and
+    /// `digest` (including the supplement) offline under `fa:closure:v1`. A
+    /// supplement recorded past the checkpoint's `through_seq` or a tampered
+    /// closure digest fails with exit 8.
+    #[test]
+    fn bundle_closure_digest_verifies() {
+        use crate::bundle::closures::test_support::{V13Options, upgrade_v1_1_to_v1_3};
+
+        let key: [u8; 32] = pinned_approval_vector("public_key").try_into().unwrap();
+        let key_hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+
+        for name in ["bundle_prefix", "bundle_entries"] {
+            let base = pinned_approval_vector(name);
+            let base_report = verify_bundle(&base, &[key], None).unwrap();
+            let through_seq = base_report.manifest.through_seq;
+
+            // Original-only closure (no supplement): original_digest == digest.
+            let (orig_only_bytes, orig_a, full_a) = upgrade_v1_1_to_v1_3(
+                &base,
+                key,
+                V13Options {
+                    include_supplement_at: None,
+                    drop_bundle_approval: false,
+                    drop_closure_approval: false,
+                    corrupt_original_digest: false,
+                    corrupt_full_digest: false,
+                },
+            );
+            assert_eq!(
+                orig_a, full_a,
+                "{name}: without supplements, both digests match"
+            );
+
+            // With a supplement recorded at through_seq: original_digest stays
+            // identical (supplement excluded) while full digest changes.
+            let (with_sup_bytes, orig_b, full_b) = upgrade_v1_1_to_v1_3(
+                &base,
+                key,
+                V13Options {
+                    include_supplement_at: Some(through_seq),
+                    drop_bundle_approval: false,
+                    drop_closure_approval: false,
+                    corrupt_original_digest: false,
+                    corrupt_full_digest: false,
+                },
+            );
+            assert_eq!(
+                orig_b, orig_a,
+                "{name}: post-entry supplement must be excluded from original_digest"
+            );
+            assert_ne!(
+                full_b, orig_b,
+                "{name}: supplement must enter full closure digest"
+            );
+
+            let report = verify_bundle(&with_sup_bytes, &[key], None).unwrap();
+            assert!(report.verified(), "{name}: {:#?}", report.checks);
+            assert_eq!(report.summary.format, (1, 3));
+            let closure_summary = report.summary.closures.expect("1.3 closure summary");
+            assert_eq!(closure_summary.entries, report.summary.entries);
+            assert_eq!(closure_summary.supplements, 1);
+            assert!(
+                report
+                    .checks
+                    .iter()
+                    .any(|c| c.check == "provenance_closure" && matches!(c.grade, Grade::Pass)),
+                "{name}: expected provenance_closure Pass"
+            );
+
+            // Offline CLI verifies cleanly (exit 0) and reports closure facts.
+            let cli_out = crate::cli::run(
+                &[
+                    "bundle".into(),
+                    "closure.fab".into(),
+                    "--key".into(),
+                    key_hex.clone(),
+                    "--json".into(),
+                ],
+                &|path| match path {
+                    "closure.fab" => Ok(with_sup_bytes.clone()),
+                    _ => Err(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        "unexpected path",
+                    )),
+                },
+            );
+            assert_eq!(cli_out.exit, 0, "{name}: {}", cli_out.stdout);
+            assert!(
+                cli_out.stdout.contains("\"provenance_closure\""),
+                "{name}: {}",
+                cli_out.stdout
+            );
+            assert!(
+                cli_out.stdout.contains("\"closure_supplements\":1"),
+                "{name}: {}",
+                cli_out.stdout
+            );
+
+            // Planted negative: a supplement recorded AFTER checkpoint through_seq
+            // must fail provenance_closure verification (exit 8).
+            let (future_sup, _, _) = upgrade_v1_1_to_v1_3(
+                &base,
+                key,
+                V13Options {
+                    include_supplement_at: Some(through_seq + 1),
+                    drop_bundle_approval: false,
+                    drop_closure_approval: false,
+                    corrupt_original_digest: false,
+                    corrupt_full_digest: false,
+                },
+            );
+            let future_report = verify_bundle(&future_sup, &[key], None).unwrap();
+            assert!(
+                !future_report.verified(),
+                "{name}: future supplement must fail"
+            );
+            assert!(
+                future_report.checks.iter().any(|c| {
+                    c.check == "provenance_closure"
+                        && matches!(&c.grade, Grade::Fail(why) if why.contains("through_seq"))
+                }),
+                "{name}: {:#?}",
+                future_report.checks
+            );
+
+            // Planted negative: tampering either digest fails provenance_closure (exit 8).
+            for (corrupt_orig, corrupt_full) in [(true, false), (false, true)] {
+                let (tampered, _, _) = upgrade_v1_1_to_v1_3(
+                    &base,
+                    key,
+                    V13Options {
+                        include_supplement_at: Some(through_seq),
+                        drop_bundle_approval: false,
+                        drop_closure_approval: false,
+                        corrupt_original_digest: corrupt_orig,
+                        corrupt_full_digest: corrupt_full,
+                    },
+                );
+                let out = crate::cli::run(
+                    &[
+                        "bundle".into(),
+                        "tampered.fab".into(),
+                        "--key".into(),
+                        key_hex.clone(),
+                        "--json".into(),
+                    ],
+                    &|path| match path {
+                        "tampered.fab" => Ok(tampered.clone()),
+                        _ => Err(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            "unexpected path",
+                        )),
+                    },
+                );
+                assert_eq!(out.exit, 8, "{name}: tampered closure digest must exit 8");
+            }
+            assert!(
+                verify_bundle(&orig_only_bytes, &[key], None)
+                    .unwrap()
+                    .verified()
+            );
+        }
+    }
+
+    /// Planted negative (bead `fa-ge0y`): dropping an approval from the bundle's
+    /// approvals section OR omitting it from the entry's provenance closure fails
+    /// offline closure verification with exit 8.
+    #[test]
+    fn bundle_missing_approval_fails_closure() {
+        use crate::bundle::closures::test_support::{V13Options, upgrade_v1_1_to_v1_3};
+
+        let key: [u8; 32] = pinned_approval_vector("public_key").try_into().unwrap();
+        let key_hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        let base = pinned_approval_vector("bundle_entries");
+        let through_seq = verify_bundle(&base, &[key], None)
+            .unwrap()
+            .manifest
+            .through_seq;
+
+        // 1. Drop the approval record from the bundle's approvals section.
+        let (dropped_from_bundle, _, _) = upgrade_v1_1_to_v1_3(
+            &base,
+            key,
+            V13Options {
+                include_supplement_at: Some(through_seq),
+                drop_bundle_approval: true,
+                drop_closure_approval: false,
+                corrupt_original_digest: false,
+                corrupt_full_digest: false,
+            },
+        );
+        let report_a = verify_bundle(&dropped_from_bundle, &[key], None).unwrap();
+        assert!(!report_a.verified());
+        assert!(
+            report_a.checks.iter().any(|c| {
+                c.check == "provenance_closure"
+                    && matches!(&c.grade, Grade::Fail(why) if why.contains("missing from the bundle's approvals section"))
+            }),
+            "expected provenance_closure failure for missing bundle approval: {:#?}",
+            report_a.checks
+        );
+        let cli_a = crate::cli::run(
+            &[
+                "bundle".into(),
+                "missing_approval.fab".into(),
+                "--key".into(),
+                key_hex.clone(),
+                "--json".into(),
+            ],
+            &|path| match path {
+                "missing_approval.fab" => Ok(dropped_from_bundle.clone()),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "unexpected path",
+                )),
+            },
+        );
+        assert_eq!(cli_a.exit, 8, "{}", cli_a.stdout);
+
+        // 2. Keep the approval record in the bundle, but drop it from closure.members
+        //    (recomputing closure digests over the truncated member list).
+        let (dropped_from_closure, _, _) = upgrade_v1_1_to_v1_3(
+            &base,
+            key,
+            V13Options {
+                include_supplement_at: Some(through_seq),
+                drop_bundle_approval: false,
+                drop_closure_approval: true,
+                corrupt_original_digest: false,
+                corrupt_full_digest: false,
+            },
+        );
+        let report_b = verify_bundle(&dropped_from_closure, &[key], None).unwrap();
+        assert!(!report_b.verified());
+        assert!(
+            report_b.checks.iter().any(|c| {
+                c.check == "provenance_closure"
+                    && matches!(&c.grade, Grade::Fail(why) if why.contains("omits or mismatches cited approval"))
+            }),
+            "expected provenance_closure failure for omitted closure approval: {:#?}",
+            report_b.checks
+        );
+        let cli_b = crate::cli::run(
+            &[
+                "bundle".into(),
+                "omitted_closure_approval.fab".into(),
+                "--key".into(),
+                key_hex,
+                "--json".into(),
+            ],
+            &|path| match path {
+                "omitted_closure_approval.fab" => Ok(dropped_from_closure.clone()),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "unexpected path",
+                )),
+            },
+        );
+        assert_eq!(cli_b.exit, 8, "{}", cli_b.stdout);
+    }
 }

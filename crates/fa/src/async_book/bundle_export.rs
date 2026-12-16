@@ -458,6 +458,34 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         state: Option<fa_model::Oid>,
         request: &fa_notary::BundleRequest,
     ) -> Outcome<Option<ProducedBundle>> {
+        self.produce_bundle_inner(cx, principal, capability, state, request, false)
+            .await
+    }
+
+    /// [`AsyncBook::produce_bundle`], embedding each in-scope entry's
+    /// `ProvenanceClosure` as known at the checkpoint's `through_seq`
+    /// (`fa:closure:v1`, format 1.3; plan §9.2, §13.2, bead `fa-ge0y`).
+    pub async fn produce_bundle_with_closures(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        state: Option<fa_model::Oid>,
+        request: &fa_notary::BundleRequest,
+    ) -> Outcome<Option<ProducedBundle>> {
+        self.produce_bundle_inner(cx, principal, capability, state, request, true)
+            .await
+    }
+
+    async fn produce_bundle_inner(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        state: Option<fa_model::Oid>,
+        request: &fa_notary::BundleRequest,
+        include_closures: bool,
+    ) -> Outcome<Option<ProducedBundle>> {
         cx.query().checkpoint().map_err(BookError::Context)?;
         // Admission judges the operation's actual reads, not just its
         // output scope (doctrine 8). Even an account interval or an older
@@ -565,13 +593,39 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let approvals = self.query(cx, |db, _book| {
             Ok(fa_journal::policy::approval_records(db, &cited_approvals)?)
         })?;
-        let bundle = match fa_notary::bundle::assemble_with_runs(
+        let closures = if include_closures {
+            let entry_vids = match fa_notary::bundle::in_scope_entry_vids(&journal, request)? {
+                Ok(vids) => vids,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let through_seq = checkpoint.checkpoint.body.statement.through_seq;
+            let map = self.query(cx, |db, book| {
+                let mut out = BTreeMap::new();
+                for vid in &entry_vids {
+                    let closure =
+                        fa_journal::evidence::provenance_closure_at(db, book, *vid, through_seq)?
+                            .ok_or_else(|| {
+                                KernelError::Corrupt(format!(
+                                    "entry {:032x} in checkpoint prefix through {} has no provenance closure",
+                                    vid.0, through_seq.0
+                                ))
+                            })?;
+                    out.insert(*vid, closure);
+                }
+                Ok(out)
+            })?;
+            Some(map)
+        } else {
+            None
+        };
+        let bundle = match fa_notary::bundle::assemble_with_closures(
             &journal,
             &checkpoint,
             request,
             &documents,
             &run_bodies,
             &approvals,
+            closures.as_ref(),
         )? {
             Ok(bundle) => bundle,
             Err(refusal) => return Ok(Err(refusal)),
