@@ -253,6 +253,14 @@ fn agent_forensic_routes_are_discoverable() {
         assert!(out.len() < 2500 && !text(&doc(&out), "text").is_empty());
         if args.contains(&"intake") {
             assert!(out.contains("--expect-units"));
+            for step in [
+                "accounts_argv",
+                "--account=CODE",
+                "cells[].selector_argv",
+                "legs[].selector_argv",
+            ] {
+                assert!(text(&doc(&out), "text").contains(step), "{step} in {out}");
+            }
             assert!(
                 out.contains("group_argv")
                     && out.contains("read_argv")

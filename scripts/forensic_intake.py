@@ -5,6 +5,9 @@ entry selector_argv to read_argv without a shell. This keeps the original
 options, --expect-manifest and --expect-units. Use --entry ID for one cited
 transaction or --file PATH for one complete source. Follow next_argv for
 more inventory pages. --detail returns all interpreted rows and CSV mappings.
+Use --accounts or --account CODE for exact source movements. Append a cell's
+selector_argv to read_argv for the contributing legs, then a leg's selector_argv
+to read_argv for the full entry and any proposed matches.
 Declare --cash-account to compare both sides. Use --reconcile unresolved
 for exceptions or --reconcile all for every cited movement.
 After a ranged rehearsal, use group_argv to read those exact source entries.
@@ -42,6 +45,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/public-data"))
 import oklahoma_gl
 import plaintext_oracle
+import public_ledger
 
 MAX_FILE = 64 * 1024 * 1024
 MAX_TABLE = 16 * 1024 * 1024
@@ -655,18 +659,33 @@ def native_ledger(data, header, records, scales):
         if not day(day_text, "ISO"):
             raise ValueError(f"invalid effective date at row {number}")
         signed = value if side == "D" else -value
-        rows.append(dict(row=number, entry_id=entry, line_no=int(ordinal), date=day_text,
-                         recorded_seq=seq, entry_class=kind, account=account, unit=code,
-                         signed_minor=str(signed)))
-        entries[entry][code] += signed
+        row = dict(row=number, entry_id=entry, line_no=int(ordinal), date=day_text,
+                   recorded_seq=seq, entry_class=kind, account=account, unit=code, signed_minor=str(signed))
+        if len(values) == 14 and values[13]:
+            try:
+                row["dimensions"] = public_ledger.parse_dimension_set(values[13])
+            except public_ledger.ReplayError as error:
+                raise ValueError(f"invalid dimensions on row {number}: {error}") from error
+            # fa_model::LEGAL_ENTITY_DIMENSION and PARTY_DIMENSION. Book-local
+            # value IDs cannot be compared directly to statement labels or codes.
+            for tag in row["dimensions"]:
+                if tag["dimension"] == 1:
+                    row["legal_entity_vid"] = tag["value"]
+                elif tag["dimension"] == 12:
+                    row["party_vid"] = tag["value"]
+        rows.append(row)
+        entries[entry][row.get("legal_entity_vid"), code] += signed
     table = dict(name="csv_gl", role="ledger", rows=rows, row_count=len(rows), issues=[],
                  entry_count=ref.entries, sample_entry_ids=list(entries)[:3],
                  accounts=sorted(ref.accounts), units=sorted(ref.scales))
+    entities = {r.get("legal_entity_vid") for r in rows}
+    if None in entities and len(entities) > 1:
+        issue(table, "unresolved_native_entity", "verify implicit entity assignments against the original book")
     for entry, totals in entries.items():
-        for code, difference in totals.items():
+        for (entity, code), difference in totals.items():
             if difference:
                 issue(table, "unbalanced_entry", "compare all legs with the original at the declared coordinate",
-                      entry_id=entry, unit=code, difference_minor=str(difference))
+                      entry_id=entry, legal_entity_vid=entity, unit=code, difference_minor=str(difference))
     return table, dict(declared_coordinate=ref.coordinate,
                        scope="Read-only native CSV. Metadata and leg structure checked. "
                              "Certificate authenticity and book completeness require independent verification.")
@@ -728,6 +747,8 @@ def inspect_file(path, data, scales, options):
     suffix = Path(path).suffix.casefold()
     try:
         if report["sha256"] == oklahoma_gl.FIXTURE_SHA256:
+            if scales.get("USD") != 2:
+                raise ValueError("OMES monthly activity requires USD scale 2")
             period_activity(report, read_activity(io.BytesIO(data)))
         elif report["sha256"] in EXHIBITS:
             case, _ = EXHIBITS[report["sha256"]]
@@ -770,9 +791,9 @@ def inspect_file(path, data, scales, options):
             else:
                 report["tables"].append(analyze(report["kind"], header, records, scales, **options))
             if tuple(header) == oklahoma_gl.LEGACY_HEADER and data == published_ledger()[0]:
-                period_activity(report, published_ledger()[1], prepared=True)
                 if scales.get("USD") != 2:
                     raise ValueError("OMES monthly activity requires USD scale 2")
+                period_activity(report, published_ledger()[1], prepared=True)
     except (ValueError, csv.Error, zipfile.BadZipFile, ET.ParseError, NotImplementedError, zlib.error) as error:
         issue(report, "unreadable_table", "provide an unambiguous values-only UTF-8 CSV", detail=str(error))
     if not report["tables"] and not report["issues"]:
@@ -859,11 +880,16 @@ def review_cash(sides, cash_account):
         for (table, statement, bank_ref), (_, leg, ledger_ref), basis in cash_pairs(bank, ledger):
             conflicts = [k for k in ("party", "reference", "legal_entity")
                          if k in statement and k in leg and statement[k] != leg[k]]
+            unresolved = [k for k in ("party", "legal_entity") if k in statement and k + "_vid" in leg]
             decision = {"status": "conflict" if conflicts else "candidate", "basis": basis}
             if conflicts:
                 decision["fields"] = conflicts
                 issue(table, "conflicting_match", "resolve conflicting counterparty, entity or reference",
                       row=statement["row"], ledger=ledger_ref, fields=conflicts)
+            elif unresolved:
+                decision.update(status="unresolved_identity", fields=unresolved)
+                issue(table, "unresolved_identity", "check statement labels against the book's native identity map",
+                      row=statement["row"], ledger=ledger_ref, fields=unresolved)
             else:
                 matches.append({"bank": bank_ref, "ledger": ledger_ref, "entry_id": leg["entry_id"],
                                 "account": cash_account, "date": key[0], "unit": key[1],
@@ -1024,6 +1050,13 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
                     table["import_fields"] = fields
                 proposals += int(eligible)
             table["import_candidate"] = eligible
+            if table["role"] in ("ledger", "period_activity"):
+                # Batch size, request size and CSV encoding constrain writes only.
+                # Check the complete issue set before inventory samples are shortened.
+                table["movement_candidate"] = bool(
+                    table.get("entry_count") and not item["issues"]
+                    and all(i["code"] in ("native_limit", "intent_limit", "requires_export")
+                            for i in table["issues"]))
             counts.update(i["code"] for i in table["issues"])
             if not detail:
                 table.pop("rows")
@@ -1034,6 +1067,8 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
     return {
         "v": 1, "event": "forensic_intake", "manifest_sha256": digest,
         "units_sha256": units_sha256,
+        **({"unit_scales": {r["unit"]: scales[r["unit"]] for item in files
+                            for table in item["tables"] for r in table["rows"]}} if detail else {}),
         "options": dict(options, cash_account=cash_account, source_system=source_system),
         **({"reconciliation": review} if cash_account else {}),
         "scope": "Proposals only. Positive ledger amounts are debits. Positive bank movements are inflows. "
@@ -1261,6 +1296,110 @@ def cursor_mismatch():
                 fix="Use the previous next_argv unchanged or restart with the original options and compare manifests.")
 
 
+def movement_cells(files):
+    """Keep independent source populations separate, even when account labels agree."""
+    coverage = Counter()
+    cells = []
+    for item in files:
+        if not item["tables"]:
+            coverage["files_without_tables"] += 1
+        for table in item["tables"]:
+            if table["role"] not in ("ledger", "period_activity"):
+                coverage[table["role"] + "_tables"] += 1
+                continue
+            if not table["movement_candidate"]:
+                coverage["excluded_ledger_tables"] += 1
+                continue
+            coverage["included_tables"] += 1
+            coverage["included_legs"] += len(table["rows"])
+            grouped = defaultdict(list)
+            for row in table["rows"]:
+                # OMES reports month-end activity. Preserve its published period boundaries.
+                period_end = row["date"] if "activity" in item else None
+                key = (period_end, row["account"], row["unit"], row.get("legal_entity"), row.get("legal_entity_vid"))
+                grouped[key].append(row)
+            cells.extend((item, table, rows) for rows in grouped.values())
+    return cells, dict(coverage)
+
+
+def movement_summary(result, index, group):
+    item, table, rows = group
+    first = rows[0]
+    debits = credits = 0
+    for row in rows:
+        value = int(row["signed_minor"])
+        debits += max(value, 0)
+        credits += max(-value, 0)
+    cell = dict(path=item["path"], kind=item["kind"], table=table["name"], account=first["account"],
+                legal_entity=first.get("legal_entity"), unit=first["unit"], scale=result["unit_scales"][first["unit"]],
+                first_date=min(r["date"] for r in rows), last_date=max(r["date"] for r in rows),
+                entries=len({r["entry_id"] for r in rows}), postings=len(rows),
+                debit_minor=str(debits), credit_minor=str(credits), net_minor=str(debits - credits))
+    if "worksheet" in table:
+        cell["worksheet"] = table["worksheet"]
+    if "legal_entity_vid" in first:
+        cell["legal_entity_vid"] = first["legal_entity_vid"]
+    if "activity" in item:
+        cell["period_end"] = first["date"]
+    # The index is only a locator. Recheck the complete cited population, including
+    # both sides of a zero net, against the original interpretation on every read.
+    binding = ["fa:intake-cell:v1", result["manifest_sha256"], result["units_sha256"],
+               result["options"], index, cell]
+    digest = hashlib.sha256(encoded(binding).encode())
+    for row in rows:
+        digest.update(encoded(row).encode())
+    cell["selector_argv"] = [f"--cell={index}.{digest.hexdigest()}"]
+    return cell
+
+
+def account_page(result, directory, account, marker, cursor):
+    cells, coverage = movement_cells(result["files"])
+    base = read_argv(result, directory)
+    page = dict(v=1, manifest_sha256=result["manifest_sha256"], units_sha256=result["units_sha256"],
+                options=result["options"], read_argv=base, coverage=coverage, counts=result["counts"],
+                scope="Source movements only, debit minus credit in minor units. Each table stands alone. "
+                      "OMES groups are reconstructed monthly activity. Counts and coverage span the inventory. "
+                      "Review exclusions before drawing conclusions. No book balances certified.")
+    if marker is None:
+        indices = [i for i, (_, _, rows) in enumerate(cells) if account is None or rows[0]["account"] == account]
+        bounds = page_bounds(result, cursor, ["fa:accounts:v1", account], len(indices))
+        if bounds is None:
+            return cursor_mismatch()
+        start, end, more = bounds
+        selected = indices[start:end]
+        sources = {cells[i][0]["path"]: cells[i][0] for i in selected}
+        view = "--accounts" if account is None else "--account=" + account
+        page.update(event="forensic_accounts", account=account, total_cells=len(indices),
+                    cells=[movement_summary(result, i, cells[i]) for i in selected],
+                    sources={path: item["sha256"] for path, item in sources.items()},
+                    next="Append one cells[].selector_argv to read_argv for the contributing legs.")
+        coordinates = {path: item["native_export"]["declared_coordinate"]
+                       for path, item in sources.items() if "native_export" in item}
+        if coordinates:
+            page["declared_coordinates"] = coordinates
+        if not selected:
+            page["next"] = "Use --accounts for all eligible codes. Review inventory issues for excluded sources."
+    else:
+        index = int(marker.partition(".")[0])
+        cell = movement_summary(result, index, cells[index]) if index < len(cells) else None
+        view = "--cell=" + marker
+        if cell is None or cell["selector_argv"] != [view]:
+            return dict(v=1, event="error", exit=8, code="cell_mismatch",
+                        message="source movement or interpretation changed",
+                        fix="Use read_argv and cells[].selector_argv unchanged or restart with --accounts.")
+        item, table, rows = cells[index]
+        bounds = page_bounds(result, cursor, ["fa:cell-legs:v1", marker], len(rows))
+        if bounds is None:
+            return cursor_mismatch()
+        start, end, more = bounds
+        page.update(event="forensic_account_legs", cell=cell, sha256=item["sha256"],
+                    **table_context(item, table), **source_context(item),
+                    legs=[dict(r, selector_argv=["--entry=" + r["entry_id"]]) for r in rows[start:end]],
+                    next="Append one legs[].selector_argv to read_argv for the complete entry and proposed matches.")
+    page.update(offset=start, next_cursor=more, next_argv=[*base, view, "--cursor", more] if more else None)
+    return page
+
+
 def reconciliation_page(result, directory, view, cursor):
     review = result["reconciliation"]
     total = review["movements" if view == "all" else "unresolved"]
@@ -1301,6 +1440,8 @@ def inventory_page(result, directory, cursor):
     if bounds is None:
         return cursor_mismatch()
     start, end, marker = bounds
+    if any(t.get("movement_candidate") for item in result["files"] for t in item["tables"]):
+        result["accounts_argv"] = [*read_argv(result, directory), "--accounts"]
     result.update(files=result["files"][start:end], offset=start, next_cursor=marker,
                   read_argv=read_argv(result, directory),
                   counts_scope="whole inventory, including sources outside this page")
@@ -1318,7 +1459,7 @@ def inventory_page(result, directory, cursor):
     result["next"] = ("Follow next_argv until next_cursor is null. Append files[].selector_argv.file or one "
                       "files[].tables[].selector_argv.entries[] to read_argv. Run group_argv for eight complete "
                       "entries. For workbooks and delimited ledgers use tables[].group_argv. "
-                      "Use scan_argv for a public exhibit. Pass arrays without a shell.")
+                      "Use accounts_argv for source movements or scan_argv for a public exhibit. Pass arrays without a shell.")
     return result
 
 
@@ -1393,6 +1534,9 @@ class Arguments(OutputParser):
         selector = r"--(?:entry|file|cursor|detail)"
         if re.fullmatch(rf"argument {selector}: not allowed with argument {selector}", message):
             raise Usage(message, "Choose one view per call: --entry=ID, --file=PATH, --cursor=MARKER or --detail.")
+        view = r"--(?:account|accounts|cell|reconcile)"
+        if re.fullmatch(rf"argument {view}: not allowed with argument {view}", message):
+            raise Usage(message, "Choose one of --accounts, --account=CODE, --cell=MARKER or --reconcile=VIEW.")
         if match := re.match(r"argument (--[a-z-]+):", message):
             flag = match[1]
             action = self._option_string_actions[flag]
@@ -1418,9 +1562,13 @@ def main(argv=None):
     mode.add_argument("--detail", action="store_true", help="expand citations, issues, matches and native mappings")
     mode.add_argument("--entry", help="explain an exact ledger entry ID across all sources and proposed matches")
     mode.add_argument("--file", help="expand a relative files[].path with cross-file issues and proposals")
-    mode.add_argument("--cursor", help="resume the next 12 sources or cash movements using next_argv")
-    parser.add_argument("--reconcile", choices=("unresolved", "all"),
-                        help="page both sides of --cash-account, with citations and per-unit differences")
+    mode.add_argument("--cursor", help="resume 12 sources, cash movements, account cells or legs via next_argv")
+    pages = parser.add_mutually_exclusive_group()
+    pages.add_argument("--reconcile", choices=("unresolved", "all"),
+                       help="page both sides of --cash-account, with citations and per-unit differences")
+    pages.add_argument("--accounts", action="store_true", help="page debits, credits and net by source and account")
+    pages.add_argument("--account", help="same as --accounts for one exact account code, across entities and units")
+    pages.add_argument("--cell", help="read a source movement's legs via read_argv + cells[].selector_argv")
     parser.add_argument("--group", help="read complete entries via the file, table or rehearsal group_argv")
     parser.add_argument("--table", help="exact worksheet part or delimited table supplied by tables[].group_argv")
     parser.add_argument("--expect-manifest", help="refuse a changed relative path or file digest (exit 8)")
@@ -1437,8 +1585,17 @@ def main(argv=None):
         target = args.pop("file")
         cursor = args.pop("cursor")
         review = args.pop("reconcile")
+        account = args.pop("account")
+        cell = args.pop("cell")
+        movements = args.pop("accounts") or account is not None or cell is not None
         group = args.pop("group")
         table = args.pop("table")
+        if movements and (target is not None or entry is not None or args["detail"] or group is not None):
+            raise Usage("competing source views", "Use --accounts, --account=CODE or --cell alone with scan options.")
+        if account is not None and (not account.strip() or len(account) > 512):
+            raise Usage("invalid --account", "Use one exact account code from --accounts.")
+        if cell is not None and not re.fullmatch(r"(0|[1-9][0-9]{0,4})\.[0-9a-f]{64}", cell):
+            raise Usage("invalid --cell", "Append one cells[].selector_argv from --accounts to read_argv.")
         if table is not None and group is None:
             raise Usage("--table requires --group", "Run files[].tables[].group_argv unchanged.")
         if review and (not args["cash_account"] or target is not None or entry is not None or args["detail"]):
@@ -1447,7 +1604,7 @@ def main(argv=None):
         if group is not None and (target is None or expected is None):
             raise Usage("--group needs --file and --expect-manifest",
                         "Run files[].group_argv or the ranged rehearsal's group_argv without a shell.")
-        if entry is not None or target is not None or review:
+        if entry is not None or target is not None or review or movements:
             args["detail"] = True
         result = scan(**args)
         if result["event"] == "error":
@@ -1458,7 +1615,9 @@ def main(argv=None):
                 "message": "source inventory changed",
                 "fix": "check source paths and SHA-256 digests against an independently retained inventory",
             }), 8)
-        if review:
+        if movements:
+            result = account_page(result, args["directory"], account, cell, cursor)
+        elif review:
             result = reconciliation_page(result, args["directory"], review, cursor)
         elif entry is not None:
             result = explain(result, entry, args["directory"])

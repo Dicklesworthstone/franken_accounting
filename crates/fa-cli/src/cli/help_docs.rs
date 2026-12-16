@@ -817,7 +817,7 @@ const WORKFLOWS: &[(&str, &str, &str, &[&str])] = &[
     (
         "intake",
         "Inventory source files and review ambiguities",
-        "From the source checkout run python3 -B scripts/forensic_intake.py DIR. Follow next_argv for more files. Append one selector_argv to read_argv for a pinned file or entry. Run files[].group_argv for complete CSV entries or files[].scan_argv for retained exhibits. Pass argv arrays without a shell. For --entry ID or --detail keep the original options, --expect-manifest HEX and --expect-units HEX. Resolve dates, signs and identities. Use scripts/forensic_book.py --help to rehearse reviewed CSVs with an Agent token. Use bank import for statements, migrate import for historical ledger detail and document import for evidence. MCP cannot scan host directories.",
+        "From the source checkout run python3 -B scripts/forensic_intake.py DIR. Run accounts_argv or append --account=CODE to read_argv for source movements. Append one cells[].selector_argv to read_argv for legs, then one legs[].selector_argv to read_argv for the entry and matches. Follow next_argv for more. Run files[].group_argv for CSV entries, tables[].group_argv for worksheets or files[].scan_argv for exhibits. Pass arrays without a shell. Keep the original options, --expect-manifest HEX and --expect-units HEX. Resolve dates, signs and identities. Use scripts/forensic_book.py --help --json to rehearse with an Agent token. Use bank import for statements, migrate import for historical detail and document import for evidence. MCP cannot scan host directories.",
         &["migrate", "bank", "document"],
     ),
     (

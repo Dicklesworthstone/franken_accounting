@@ -139,6 +139,47 @@ class PublicCase(unittest.TestCase):
             self.assertNotIn("journal", detail)
         self.assertEqual(self.event([*base, "--row", handle + "0"], 2)["code"], "unknown_row")
 
+    def test_omes_account_movements_reproduce_each_original_month_and_cited_leg(self):
+        source = DATA / "oklahoma/source.csv"
+        raw = source.read_bytes()
+        lines = raw.splitlines(keepends=True)
+        period_ends = {"10": "2024-04-30", "11": "2024-05-31", "12": "2024-06-30"}
+        expected = defaultdict(dict)
+        with (DATA / "oklahoma/source_rows.csv").open() as stream:
+            positions = list(csv.DictReader(stream))
+        for n, record in enumerate(csv.DictReader(raw.decode("cp1252").splitlines()), 2):
+            amount = Decimal(record["SUM(L.POSTED_TOTAL_AMT)"]) * 100
+            if amount:
+                expected[period_ends[record["ACCOUNTING_PERIOD"]], record["ACCOUNT"]][n] = amount
+        self.assertEqual((len(expected), sum(map(len, expected.values()))), (12, 306))
+        inventory = self.event([*INTAKE, source])
+        index = self.event(inventory["accounts_argv"])
+        self.assertIsNone(index["next_argv"])
+        self.assertEqual(index["sources"], {source.name: hashlib.sha256(raw).hexdigest()})
+        for cell in index["cells"]:
+            rows = expected.pop((cell["period_end"], cell["account"]))
+            self.assertEqual((cell["unit"], cell["scale"], cell["postings"]), ("USD", 2, len(rows)))
+            self.assertEqual(int(cell["debit_minor"]), sum(v for v in rows.values() if v > 0))
+            self.assertEqual(int(cell["credit_minor"]), -sum(v for v in rows.values() if v < 0))
+            self.assertEqual(int(cell["net_minor"]), sum(rows.values()))
+            argv = [*index["read_argv"], *cell["selector_argv"]]
+            while argv:
+                detail = self.event(argv)
+                self.assertEqual(detail["cell"], cell)
+                self.assertNotIn("rehearsal", detail)
+                self.assertEqual(detail["activity"]["zero_rows_retained"], 6)
+                self.assertEqual(detail["offset"], cell["postings"] - len(rows))
+                self.assertTrue(1 <= len(detail["legs"]) <= 12)
+                for leg in detail["legs"]:
+                    n = leg["row"]
+                    self.assertEqual(int(leg["signed_minor"]), rows.pop(n))
+                    self.assertEqual(leg["source"]["sha256"], hashlib.sha256(lines[n - 1]).hexdigest())
+                    self.assertEqual(str(leg["source"]["source_record"]), positions[n - 2]["source_record"])
+                    self.assertEqual((leg["date"], leg["account"]), (cell["period_end"], cell["account"]))
+                argv = detail["next_argv"]
+            self.assertFalse(rows)
+        self.assertFalse(expected)
+
     def test_omes_inventory_to_cited_groups_and_pinned_ledger(self):
         source = self.root / "--renamed extract.dat"
         raw = (DATA / "oklahoma/source.csv").read_bytes()

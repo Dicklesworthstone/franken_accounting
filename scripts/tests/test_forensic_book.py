@@ -205,6 +205,12 @@ class ForensicBook(unittest.TestCase):
         self.assertNotIn("rehearsal", scan)
         first, other = scan["files"][0]["tables"]
         self.assertEqual((first["worksheet"], other["worksheet"]), ("Receipts", "Other"))
+        movements = read([*scan["read_argv"], "--account=1000"])
+        self.assertEqual([(c["worksheet"], c["table"], c["debit_minor"]) for c in movements["cells"]],
+                         [("Receipts", first["name"], "1946"), ("Other", other["name"], "7203")])
+        receipt = read([*movements["read_argv"], *movements["cells"][0]["selector_argv"]])
+        leg, = receipt["legs"]
+        self.assertEqual((receipt["worksheet"], leg["row"], leg["entry_id"]), ("Receipts", 4, "R"))
         page = read(first["group_argv"])
         self.assertEqual(page["entry_ids"], ["R"])
         detail = read([*scan["read_argv"], *scan["files"][0]["selector_argv"]["file"]])
@@ -254,6 +260,12 @@ class ForensicBook(unittest.TestCase):
                                                       timeout=15))
             item, = scan["files"]
             self.assertEqual([t["worksheet"] for t in item["tables"] if "group_argv" in t], available)
+            if available:
+                movements = json.loads(subprocess.check_output(scan["accounts_argv"], timeout=15))
+                self.assertEqual([(c["worksheet"], c["net_minor"]) for c in movements["cells"]],
+                                 [("Receipts", "1946"), ("Receipts", "-1946")])
+            else:
+                self.assertNotIn("accounts_argv", scan)
             self.assertNotIn("rehearsal", scan)
             self.assertNotIn("group_argv", item)
             self.assertFalse(any(t["import_candidate"] for t in item["tables"]))
@@ -468,6 +480,20 @@ class ForensicBook(unittest.TestCase):
                 self.assertEqual(currency, "USD")
                 expected[row["code"], currency, side] += Decimal(value) * 100
         self.assertEqual(totals, expected)
+        cursor = scan["accounts_argv"]
+        observed = {}
+        while cursor:
+            index = run(cursor)
+            for cell in index["cells"]:
+                key = cell["account"], cell["unit"]
+                self.assertNotIn(key, observed)
+                self.assertEqual(cell["scale"], 2)
+                observed[key] = (int(cell["debit_minor"]), int(cell["credit_minor"]), int(cell["net_minor"]))
+            cursor = index["next_argv"]
+        self.assertEqual(observed, {(code, unit): (expected[code, unit, "debits"], expected[code, unit, "credits"],
+                                                   expected[code, unit, "debits"] - expected[code, unit, "credits"])
+                                    for code, unit, _ in expected if expected[code, unit, "debits"]
+                                    or expected[code, unit, "credits"]})
 
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_omes_group_handoffs_reproduce_all_period_account_cells_on_a_draft(self):

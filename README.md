@@ -2950,9 +2950,19 @@ for one action.
 
 ```bash
 python3 -B scripts/forensic_intake.py "$SOURCES" --json
+python3 -B scripts/forensic_intake.py "$SOURCES" --account="$ACCOUNT"
 python3 -B scripts/forensic_intake.py "$SOURCES" --expect-manifest "$MANIFEST" --expect-units "$UNITS_SHA256" --entry="$ENTRY_ID"
 fa --book "$BOOK" --token "$TOKEN" explain balance "$ACCOUNT" --period "$PERIOD" --summary --json
 ```
+
+To trace an amount before import, run the inventory's `accounts_argv` or
+append `--account=CODE` to `read_argv`. Each cell reports gross debits, gross
+credits and net movement in minor units for one account, source table,
+entity and currency. Append one `cells[].selector_argv` to `read_argv` for
+its contributing legs, then one `legs[].selector_argv` to `read_argv` for a
+complete entry. Follow `next_argv` for more cells or legs. Check `coverage`
+and `counts.issues` for exclusions. Exports can overlap. These movements
+alone cannot establish a book balance.
 
 The manual entry call uses `manifest_sha256`, `units_sha256` and one
 `sample_entry_ids` value from the inventory. For automatic navigation, append

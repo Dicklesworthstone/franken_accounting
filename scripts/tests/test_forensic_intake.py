@@ -113,6 +113,8 @@ class IntakeTests(unittest.TestCase):
                 self.assertEqual(event["positionals"], ["directory"])
                 self.assertEqual(event["flags"]["--date-order"]["choices"], ["MDY", "DMY"])
                 self.assertIn("--entry", event["mutually_exclusive"][0]["flags"])
+                self.assertEqual(set(event["mutually_exclusive"][1]["flags"]),
+                                 {"--accounts", "--account", "--cell", "--reconcile"})
             elif name == "forensic_book.py":
                 self.assertTrue(event["flags"]["--document"]["repeatable"])
                 self.assertTrue(event["flags"]["--token"]["required"])
@@ -187,6 +189,12 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual([(r["row"], r["signed_minor"], r["party"]) for r in legs],
                          [(3, "1946", "Québec 東京"), (5, "-1946", "Québec 東京")])
         self.assertEqual(event["match_candidates"][0]["bank"]["row"], 2)
+        movements = json.loads(subprocess.check_output(summary["accounts_argv"], timeout=15))
+        credit, = [c for c in movements["cells"] if c["account"] == "4000"]
+        self.assertEqual((credit["credit_minor"], credit["net_minor"]), ("1946", "-1946"))
+        audit = json.loads(subprocess.check_output([*movements["read_argv"], *credit["selector_argv"]], timeout=15))
+        self.assertEqual((audit["sha256"], audit["encoding"], audit["legs"][0]["row"]),
+                         (ledger["sha256"], "UTF-16LE", 5))
         self.assertEqual(path.read_bytes(), original)
 
     def test_declared_formats_are_checked_and_unmarked_input_is_not_guessed(self):
@@ -214,6 +222,10 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(report["counts"]["issues"]["shared_entry_id"], 2)
         self.assertEqual(report["counts"]["issues"]["ambiguous_dates"], 1)
         self.assertEqual(report["counts"]["issues"]["unbalanced_entry"], 1)
+        self.assertNotIn("accounts_argv", report)
+        blocked = self.run_cli("--accounts")
+        self.assertEqual(blocked["coverage"]["excluded_ledger_tables"], 4)
+        self.assertEqual(blocked["cells"], [])
         for item in report["files"]:
             self.assertNotIn("group_argv", item)
             for table in item["tables"]:
@@ -346,9 +358,52 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(coordinate["certificate_digest"], "b" * 64)
         entry = self.run_cli("--entry=E1", "--cash-account=1000")
         self.assertEqual(entry["groups"][0]["native_export"], group["native_export"])
+        index = self.run_cli("--cash-account=1000", "--account=1000")
+        self.assertEqual(index["declared_coordinates"], {"renamed export": coordinate})
+        cash, = index["cells"]
+        detail = json.loads(subprocess.check_output([*index["read_argv"], *cash["selector_argv"]], timeout=15))
+        self.assertEqual(detail["native_export"], group["native_export"])
+        self.assertEqual(detail["legs"][0]["cash_review"]["counterpart"]["row"], 2)
+        self.assertEqual(cash["net_minor"], "1946")
+        self.assertNotIn("rehearsal", detail)
+        self.assertEqual(json.loads(subprocess.check_output(
+            [*detail["read_argv"], *detail["legs"][0]["selector_argv"]], timeout=15)), entry)
         missing, = self.run_cli("--reconcile=unresolved", "--cash-account=1000")["movements"]
         self.assertEqual((missing["party"], missing["signed_minor"], missing["value_date"]),
                          ("Bank, Inc.", "-500", "2025-03-03"))
+
+    def test_native_dimensions_preserve_per_entity_activity_and_unresolved_bank_identities(self):
+        a, b, party = "a" * 32, "b" * 32, "c" * 32
+        header = NATIVE.split("E1,1,")[0].replace("memo\n", "memo,dimension_set_v1\n").replace(
+            "|entries=1", "|entries=1|dimension_encoding=fa-dimension-ids-v1")
+        rows = (f"E1,1,2025-03-01,25,12,1000,D,19.46,USD,2,,,,1:{a};12:{party}\n"
+                f"E1,2,2025-03-01,25,12,4000,C,19.46,USD,2,,,,1:{a}\n"
+                f"E1,3,2025-03-01,25,12,1000,C,19.46,USD,2,,,,1:{b}\n"
+                f"E1,4,2025-03-01,25,12,4000,D,19.46,USD,2,,,,1:{b}\n")
+        self.add("multi.csv", header + rows)
+        self.add("statement.csv", STATEMENT)
+        result = self.run_cli("--account=1000", "--cash-account=1000")
+        self.assertEqual(result["counts"]["match_candidates"], 0)
+        self.assertEqual(result["counts"]["issues"]["unresolved_identity"], 1)
+        self.assertEqual([(c["legal_entity_vid"], c["net_minor"]) for c in result["cells"]],
+                         [(a, "1946"), (b, "-1946")])
+        detail = json.loads(subprocess.check_output([*result["read_argv"], *result["cells"][0]["selector_argv"]],
+                                                    timeout=15))
+        leg, = detail["legs"]
+        self.assertEqual(leg["dimensions"], [{"dimension": 1, "value": a}, {"dimension": 12, "value": party}])
+        self.assertEqual((leg["cash_review"]["status"], leg["party_vid"]), ("unresolved_identity", party))
+        self.assertNotIn("party", leg)
+        # Each damaged export still nets to zero in USD.
+        for i, (replacement, code) in enumerate(((f"1:{b}", "unbalanced_entry"),
+                                                  ("", "unresolved_native_entity"),
+                                                  (f"1:{a};1:{b}", "unreadable_table"),
+                                                  (f"12:{party};1:{a}", "unreadable_table"),
+                                                  (f"1:{a.upper()}", "unreadable_table"))):
+            path = self.add(f"changed-{i}.csv", header + rows.replace(f"1:{a}\n", replacement + "\n"))
+            reply = json.loads(subprocess.check_output([sys.executable, "-B", intake.__file__, path, "--accounts"],
+                                                       timeout=15))
+            self.assertIn(code, reply["counts"]["issues"])
+            self.assertEqual(reply["cells"], [])
 
     def test_native_coordinates_scales_sides_and_bank_controls_fail_closed(self):
         for index, (old, new) in enumerate([
@@ -437,6 +492,107 @@ class IntakeTests(unittest.TestCase):
         self.assertNotIn("reconciliation", self.run_cli())
         self.assertIn("--cash-account", self.run_cli("--reconcile", "all", exit_code=2)["fix"])
         self.run_cli(*opts, "--reconcile", "all", "--detail", exit_code=2)
+
+    def test_movement_cells_isolate_entities_units_sources_and_zero_nets(self):
+        header = "Journal ID,Posting Date,Entity,Account,Amount,Currency\n"
+        rows = ("A,2025-01-01,X,cash,90071992547409.93,USD\nA,2025-01-01,X,other,-90071992547409.93,USD\n"
+                "B,2025-01-02,X,other,90071992547409.93,USD\nB,2025-01-02,X,cash,-90071992547409.93,USD\n"
+                "C,2025-01-03,Y,cash,9.10,USD\nC,2025-01-03,Y,other,-9.10,USD\n"
+                "D,2025-01-04,X,cash,9.10,KWD\nD,2025-01-04,X,other,-9.10,KWD\n")
+        self.add("first.csv", header + rows)
+        self.add("second.csv", header + "E,2025-01-05,X,cash,9.10,USD\nE,2025-01-05,X,other,-9.10,USD\n")
+        self.add("duplicate.csv", LEDGER)
+        self.add("copy.csv", LEDGER)
+        result = self.run_cli("--account=cash")
+        self.assertEqual(result["total_cells"], 4)
+        self.assertEqual(result["coverage"], {"excluded_ledger_tables": 2, "included_tables": 2, "included_legs": 10})
+        self.assertEqual(result["counts"]["issues"]["duplicate_file"], 2)
+        self.assertEqual({(c["path"], c["legal_entity"], c["unit"], c["scale"]):
+                          (c["debit_minor"], c["credit_minor"], c["net_minor"], c["postings"])
+                          for c in result["cells"]}, {
+                              ("first.csv", "X", "USD", 2): ("9007199254740993", "9007199254740993", "0", 2),
+                              ("first.csv", "Y", "USD", 2): ("910", "0", "910", 1),
+                              ("first.csv", "X", "KWD", 3): ("9100", "0", "9100", 1),
+                              ("second.csv", "X", "USD", 2): ("910", "0", "910", 1)})
+        zero, = [c for c in result["cells"] if c["net_minor"] == "0"]
+        self.assertEqual((zero["first_date"], zero["last_date"], zero["entries"]), ("2025-01-01", "2025-01-02", 2))
+        self.assertEqual(self.run_cli("--account=CASH")["cells"], [])
+
+    def test_account_pagination_binds_scope_and_drills_interleaved_legs_to_whole_entries(self):
+        # Same two accounts appear in 13 legs each. Other codes require a second index page.
+        rows = "Journal ID,Date,Account,Amount\n"
+        for account, sign in (("--file", 1), ("other", -1)):
+            rows += "".join(f"--detail={i},2025-02-03,{account},{i * sign}\n" for i in range(1, 14))
+        for i in range(12):
+            rows += f"T{i},2025-02-03,A{i},1\nT{i},2025-02-03,B{i},-1\n"
+        path = self.add("--entry=source.csv", rows)
+        inventory = self.run_cli("--unit=JPY")
+        index = json.loads(subprocess.check_output(inventory["accounts_argv"], cwd=self.root, timeout=15))
+        self.assertEqual(index, self.run_cli("--accounts", "--unit=JPY"))
+        self.assertEqual(index["sources"], {path.name: hashlib.sha256(rows.encode()).hexdigest()})
+        self.assertEqual((index["total_cells"], len(index["cells"])), (26, 12))
+        first, second = index["cells"][:2]
+        self.assertEqual((first["net_minor"], second["net_minor"]), ("91", "-91"))
+        self.assertEqual(self.run_cli("--unit=JPY", "--account=--file")["cells"], [first])
+        codes = []
+        page = index
+        while True:
+            self.assertEqual(page["offset"], len(codes))
+            codes.extend(c["account"] for c in page["cells"])
+            if not page["next_argv"]:
+                break
+            page = json.loads(subprocess.check_output(page["next_argv"], cwd=self.root, timeout=15))
+        self.assertCountEqual(codes, ["--file", "other", *(f"{side}{i}" for i in range(12) for side in "AB")])
+        action = [*index["read_argv"], *first["selector_argv"]]
+        detail = json.loads(subprocess.check_output(action, cwd=self.root, timeout=15))
+        self.assertEqual(detail["cell"], first)
+        self.assertEqual([row["row"] for row in detail["legs"]], list(range(2, 14)))
+        last = json.loads(subprocess.check_output(detail["next_argv"], cwd=self.root, timeout=15))
+        self.assertIsNone(last["next_argv"])
+        self.assertEqual(last["offset"], 12)
+        leg, = last["legs"]
+        self.assertEqual((leg["row"], leg["signed_minor"], leg["selector_argv"]), (14, "13", ["--entry=--detail=13"]))
+        entry = json.loads(subprocess.check_output([*last["read_argv"], *leg["selector_argv"]], timeout=15))
+        group, = entry["groups"]
+        self.assertEqual([r["row"] for r in group["legs"]], [14, 27])
+        self.assertEqual(json.loads(subprocess.check_output(group["group_argv"], timeout=15))["rows"], group["legs"])
+        for args, cursor in [(["--account=--file"], index["next_cursor"]), (first["selector_argv"], index["next_cursor"]),
+                             (second["selector_argv"], detail["next_cursor"]), (["--accounts"], detail["next_cursor"])]:
+            self.assertEqual(self.run_cli("--unit=JPY", *args, "--cursor", cursor, exit_code=8)["code"], "cursor_mismatch")
+        self.assertEqual(self.run_cli("--unit=USD", *first["selector_argv"], exit_code=8)["code"], "cell_mismatch")
+        substituted = first["selector_argv"][0].replace("--cell=0.", "--cell=1.")
+        self.assertEqual(self.run_cli("--unit=JPY", substituted, exit_code=8)["code"], "cell_mismatch")
+        self.add("more.csv", LEDGER)
+        stale = subprocess.run(action, timeout=15, capture_output=True, check=False)
+        self.assertEqual((stale.returncode, json.loads(stale.stdout)["code"]), (8, "manifest_mismatch"))
+
+    def test_large_ledger_movements_remain_read_only_and_require_every_leg(self):
+        # The native batch ceiling must not truncate the last journal during a read.
+        rows = "Journal ID,Date,Account,Amount,Currency\n" + "".join(
+            f"{i},2025-03-01,cash,0.01,USD\n{i},2025-03-01,other,-0.01,USD\n" for i in range(4097))
+        source = self.add("full.csv", rows)
+        scan = self.run_cli()
+        self.assertEqual(scan["counts"]["issues"], {"native_limit": 1})
+        self.assertEqual(scan["counts"]["import_candidates"], 0)
+        self.assertNotIn("rehearsal", scan)
+        self.assertNotIn("group_argv", scan["files"][0])
+        result = json.loads(subprocess.check_output(scan["accounts_argv"], timeout=15))
+        self.assertEqual([(c["account"], c["net_minor"], c["entries"]) for c in result["cells"]],
+                         [("cash", "4097", 4097), ("other", "-4097", 4097)])
+        with source.open("a", encoding="utf-8") as out:
+            out.write("4097,2025-03-01,cash,1.00,USD\n")
+        blocked = self.run_cli("--accounts")
+        self.assertEqual(blocked["counts"]["issues"], {"native_limit": 1, "unbalanced_entry": 1})
+        self.assertEqual(blocked["cells"], [])
+
+    def test_account_view_rejects_competing_selectors_before_reading(self):
+        for args in (["--account="], ["--account=cash", "--file=private-value"], ["--accounts", "--detail"],
+                     ["--cell=private-value"], ["--account=cash", "--reconcile=all"], ["--accounts", "--account=A"]):
+            with self.subTest(args=args):
+                error = self.run_cli(*args, exit_code=2)
+                self.assertNotIn("private-value", json.dumps(error))
+                self.assertNotIn("nonempty directory", error["message"])
+                self.assertIn("--", error["fix"])
 
     def test_cash_pages_pin_scope_view_and_excluded_sources(self):
         rows = "Date,Amount,Currency,Reference\n" + "".join(

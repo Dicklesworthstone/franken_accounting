@@ -63,6 +63,43 @@ three `selector_argv.entries`, in sample order. An entry supplies
 follow-up. It carries both hashes and all declared interpretation options.
 Exit 8 on a pin mismatch requires checking the original sources or registry.
 
+For an amount with no known journal ID, run `accounts_argv` when offered or
+append `--account=CODE` to `read_argv` for an exact code. From the repository
+root this traces one Oklahoma monthly movement to a reconstructed entry.
+
+```python
+import json, subprocess, sys
+
+def read(args):
+    return json.loads(subprocess.check_output(args, timeout=30))
+
+inventory = read([sys.executable, "-B", "scripts/forensic_intake.py",
+                  "crates/fa-oracles/data/oklahoma/source.csv"])
+index = read(inventory["accounts_argv"])
+cell = index["cells"][0]
+detail = read(index["read_argv"] + cell["selector_argv"])
+entry = read(detail["read_argv"] + detail["legs"][0]["selector_argv"])
+print(cell["account"], cell["net_minor"], entry["entry_id"], entry["sources"])
+```
+
+On either page follow `next_argv` until null. A cell's totals span all of
+its leg pages. Verify `postings`, the positive and negative sides of
+`signed_minor` separately, and `net_minor` as debits minus credits. Use
+`scale` for decimal placement. Zero net cells retain their gross activity.
+Keep files, worksheet parts, entities and currencies separate. OMES cells
+also carry their derived `period_end`. Check `coverage` and `counts.issues`
+for the full inventory, including excluded tables. Empty results can mean
+the inputs require review. A ledger exceeding the native batch or request
+limit can still supply complete read-only movements. Its import restrictions
+remain in force.
+
+For native exports, check `declared_coordinates[path]` before comparing
+numbers. Preserve `legal_entity_vid`, `party_vid` and the leg's `dimensions`
+as book-local IDs. A statement label needs an independent mapping to an
+ID. A mixture of explicit and implicit entity assignments needs review
+against the book. Intake checks row structure and arithmetic. Verify the
+native certificate separately.
+
 Intake accepts UTF-8 and BOM-marked UTF-16 text. A leading Excel `sep=`
 declaration must agree with the header and counts as a physical line for
 citations. Retain those source bytes. For native import of a converted table
