@@ -158,6 +158,7 @@ fn test_fixture(as_of: DateDay) -> (Snapshot, BookContext, VId, VId, Oid) {
         supplements: BTreeMap::new(),
         bank_reconciliations: None,
         bank_transfers: None,
+        time_zone_policy: None,
         inputs_digest: [0x22; 32],
     };
     snapshot.fold_roles().unwrap();

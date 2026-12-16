@@ -1813,6 +1813,7 @@ name = "max_search_steps"
 default = 100000
 meaning = "Deterministic graph-search budget (1..10000000); exhaustion refuses instead of returning partial findings."
 
+# jet.weekend_holiday v1 registry epoch begins here; preserve the preceding raw closure.
 [[procedure]]
 id = "jet.weekend_holiday"
 version = 1

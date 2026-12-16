@@ -13,7 +13,7 @@ use fa_model::limits::{MAX_DESCRIPTION_BYTES, MAX_EXTERNAL_ID_BYTES};
 use fa_model::{ControlPayload, EntryOrigin, Oid};
 use fa_policy::PrincipalKind;
 use fa_registry::evidence_policy::EvidencePolicy;
-use fa_registry::holidays::HolidayCalendars;
+use fa_registry::holidays::{HolidayCalendarRow, HolidayCalendars};
 use fa_time::{PeriodState, Weekday};
 use fgdb_types::{CommitSeq, VId};
 
@@ -425,15 +425,16 @@ impl Procedure for WeekendHoliday {
         let calendar_id = self.params.get_u32("calendar_id")?;
         let filter_kind = Self::principal_kind_filter(self.params.get("principal_kind")?)?;
         let calendars = HolidayCalendars::embedded()?;
-        let calendar_row = calendars
-            .by_id(calendar_id)
-            .ok_or_else(|| LanternError::Parameter {
-                procedure: Self::ID.into(),
-                name: "calendar_id".into(),
-                message: format!(
-                    "calendar_id {calendar_id} is not registered in registries/holidays.toml"
-                ),
-            })?;
+        let calendar_row: &HolidayCalendarRow =
+            calendars
+                .by_id(calendar_id)
+                .ok_or_else(|| LanternError::Parameter {
+                    procedure: Self::ID.into(),
+                    name: "calendar_id".into(),
+                    message: format!(
+                        "calendar_id {calendar_id} is not registered in registries/holidays.toml"
+                    ),
+                })?;
         let business_calendar = calendar_row.to_business_calendar()?;
 
         // Fold journaled PrincipalRecord controls (latest generation per vid)

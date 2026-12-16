@@ -371,10 +371,39 @@ fn registry_digest() -> Result<[u8; 32], Refusal> {
     crate::certificate::canonical_closure(b"fa:procedure-registry:v2", PROCEDURE_REGISTRIES)
 }
 
+/// Adding `jet.weekend_holiday` does not rewrite any previously published
+/// registry epoch. The explicit suffix boundary retains the exact prior
+/// raw-text and canonical closures (including solvency v7 / intercompany v3 /
+/// graph.kiting).
+fn pre_weekend_holiday_registry_text() -> Result<&'static str, Refusal> {
+    const BOUNDARY: &str = "# jet.weekend_holiday v1 registry epoch begins here; preserve the preceding raw closure.\n";
+    let text = PROCEDURE_REGISTRIES[0].1;
+    if text.matches(BOUNDARY).count() != 1 {
+        return Err(invalid(
+            "the pre-weekend-holiday procedure registry is unavailable",
+        ));
+    }
+    text.split_once(BOUNDARY)
+        .map(|(previous, _)| previous)
+        .ok_or_else(|| invalid("the pre-weekend-holiday procedure registry is unavailable"))
+}
+
+fn pre_weekend_holiday_registry_document() -> Result<fa_registry::toml::Document, Refusal> {
+    fa_registry::toml::parse(pre_weekend_holiday_registry_text()?)
+        .map_err(|error| invalid(format!("pre-weekend-holiday procedure registry: {error}")))
+}
+
+fn pre_weekend_holiday_registry_digest() -> Result<[u8; 32], Refusal> {
+    canonical_procedure_closure(
+        &pre_weekend_holiday_registry_document()?.canonical_bytes(),
+        PROCEDURE_REGISTRIES[1].1,
+    )
+}
+
 /// The last published one-parameter cash-flow registry already included
 /// intercompany v3. Retain it for every procedure, not just solvency.
 fn pre_order_registry_document() -> Result<fa_registry::toml::Document, Refusal> {
-    let document = fa_registry::toml::parse(PROCEDURE_REGISTRIES[0].1)
+    let document = fa_registry::toml::parse(pre_weekend_holiday_registry_text()?)
         .map_err(|error| invalid(format!("procedure registry: {error}")))?;
     fa_registry::procedures::solvency_v6_document(document)
         .map_err(|error| invalid(format!("retained cash flow registry: {error}")))
@@ -383,7 +412,7 @@ fn pre_order_registry_document() -> Result<fa_registry::toml::Document, Refusal>
 fn pre_order_registry_text() -> Result<&'static str, Refusal> {
     static TEXT: std::sync::OnceLock<Result<String, Refusal>> = std::sync::OnceLock::new();
     TEXT.get_or_init(|| {
-        fa_registry::procedures::solvency_v6_registry_text(PROCEDURE_REGISTRIES[0].1)
+        fa_registry::procedures::solvency_v6_registry_text(pre_weekend_holiday_registry_text()?)
             .map_err(|error| invalid(format!("retained raw cash flow registry: {error}")))
     })
     .as_deref()
@@ -561,6 +590,11 @@ fn current_procedure_document() -> Result<Vec<u8>, Refusal> {
 
 fn declares_intercompany_v3(registry: &[u8; 32]) -> Result<bool, Refusal> {
     Ok(registry == &registry_digest()?
+        || registry == &pre_weekend_holiday_registry_digest()?
+        || published_canonical(
+            registry,
+            &pre_weekend_holiday_registry_document()?.canonical_bytes(),
+        )?
         || registry == &solvency_v6_registry_digest()?
         || published_canonical(registry, &pre_order_registry_document()?.canonical_bytes())?
         || registry
@@ -732,7 +766,13 @@ type ProcedureEpochVersions = (u16, u16, u16, u16, u16, u16, u16);
 /// Only these audited pairs of procedure and foundation documents are executable, with
 /// algorithm identities checked separately. Mixed epochs are never inferred.
 fn registry_versions(registry: &[u8; 32]) -> Result<Option<ProcedureEpochVersions>, Refusal> {
-    if registry == &registry_digest()? {
+    if registry == &registry_digest()?
+        || registry == &pre_weekend_holiday_registry_digest()?
+        || published_canonical(
+            registry,
+            &pre_weekend_holiday_registry_document()?.canonical_bytes(),
+        )?
+    {
         return Ok(Some((2, 3, 3, 4, 2, 4, 7)));
     }
     if declares_kiting(registry)? {
@@ -819,6 +859,12 @@ fn registry_versions(registry: &[u8; 32]) -> Result<Option<ProcedureEpochVersion
 fn canonical_registry_document(registry: &[u8; 32]) -> Result<Option<Vec<u8>>, Refusal> {
     if registry == &registry_digest()? {
         return current_procedure_document().map(Some);
+    }
+    let before_weekend_holiday = pre_weekend_holiday_registry_document()?.canonical_bytes();
+    if registry == &pre_weekend_holiday_registry_digest()?
+        || published_canonical(registry, &before_weekend_holiday)?
+    {
+        return Ok(Some(before_weekend_holiday));
     }
     let before_order = pre_order_registry_document()?.canonical_bytes();
     if registry == &solvency_v6_registry_digest()? || published_canonical(registry, &before_order)?

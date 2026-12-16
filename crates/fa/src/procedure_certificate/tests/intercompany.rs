@@ -136,8 +136,18 @@ fn unrelated_certificates_keep_every_published_procedure_registry_epoch() {
     let mut f = Fixture::new(0xe2);
     let (source, _) = f.post(1, "3000", "1000", 1_000, false);
     let current = f.certify(&f.request("jet.weekend", source)).certificate;
+    assert!(
+        !pre_weekend_holiday_registry_text()
+            .unwrap()
+            .contains("id = \"jet.weekend_holiday\""),
+        "the retained pre-weekend-holiday registry must exclude jet.weekend_holiday"
+    );
+    let before_weekend_holiday = pre_weekend_holiday_registry_document()
+        .unwrap()
+        .canonical_bytes();
     let before_order = pre_order_registry_document().unwrap().canonical_bytes();
     let documents = [
+        before_weekend_holiday.clone(),
         before_order.clone(),
         pre_intercompany_registry_document().unwrap(),
         pre_kiting_registry_document().unwrap().canonical_bytes(),
@@ -153,7 +163,7 @@ fn unrelated_certificates_keep_every_published_procedure_registry_epoch() {
     ];
     for (index, document) in documents.into_iter().enumerate() {
         let mut foundations = vec![published_foundations()[0]];
-        if index <= 1 {
+        if index <= 2 {
             foundations.push(PROCEDURE_REGISTRIES[1].1);
         }
         for foundation in foundations {
@@ -161,7 +171,7 @@ fn unrelated_certificates_keep_every_published_procedure_registry_epoch() {
             assert!(registry_versions(&registry).unwrap().is_some());
             assert_eq!(
                 declares_intercompany_v3(&registry).unwrap(),
-                document == before_order
+                document == before_weekend_holiday || document == before_order
             );
             assert_eq!(
                 canonical_registry_document(&registry).unwrap(),

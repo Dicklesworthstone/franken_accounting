@@ -1651,6 +1651,7 @@ mod tests {
             supplements: std::collections::BTreeMap::new(),
             bank_reconciliations: Some(Vec::new()),
             bank_transfers: Some(Vec::new()),
+            time_zone_policy: None,
             inputs_digest: [0x11; 32],
         };
         (snapshot, book)
