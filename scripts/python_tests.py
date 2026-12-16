@@ -125,8 +125,14 @@ def main():
     failed = False
     # Isolate module globals, temporary Git fixtures and loopback servers from other workers.
     with ProcessPoolExecutor(max_workers=args.jobs, mp_context=multiprocessing.get_context("spawn")) as pool:
-        jobs = {p: pool.submit(run_module, p, args.list) for p in paths}
-        for path, future in jobs.items():
+        # Let the native draft round trips overlap the long Git fixtures.
+        # Keep discovery order for the reports regardless of submission order.
+        queue = paths
+        if not args.list and os.getenv("FA_FORENSIC_NATIVE") == "1":
+            queue = sorted(paths, key=lambda path: path.name != "test_forensic_book.py")
+        jobs = {p: pool.submit(run_module, p, args.list) for p in queue}
+        for path in paths:
+            future = jobs[path]
             try:
                 report, error = future.result()
             except Exception as exc:
