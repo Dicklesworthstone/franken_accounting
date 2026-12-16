@@ -18,6 +18,7 @@ from contextlib import redirect_stdout
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import forensic_book as book
+import blmis_source
 
 
 CSV = (b"Journal ID,Posting Date,Account Code,Debit,Credit,Currency\n"
@@ -803,15 +804,57 @@ class ForensicBook(unittest.TestCase):
             native("book", "create", "--name", "Forensic draft test")
         return run, native, fa, path, token
 
-    def retain_and_issue(self, native, document, token):
+    def reviewed_document(self, native, document):
         # The two roles here are local fixture principals, never independent review.
         oid = native("document", "add", document, "--kind", "Spreadsheet",
                      "--grade", "AgentUpload", "--as", "test-uploader")["oid"]
         native("document", "attest", "review", "--document", oid, "--as", "test-reviewer", "--grant", "approve")
+        return oid
+
+    def retain_and_issue(self, native, document, token):
+        oid = self.reviewed_document(native, document)
         native("capability", "issue", "--holder", "test-agent", "--profile", "agent", "--op", "read",
                "--op", "post", "--out", token, "--grant", "issue_capability", "--grant", "read", "--grant", "post")
         native("--token", token, "draft", "new", "case1")
         return oid
+
+    def controlled_history(self, session, source, view, chart, controls, periods, *, swapped=None, altered=None):
+        """Prepare and read back a historical package. Leave the run unstaged."""
+        run, native, fa, path, _ = session
+
+        def save(name, data):
+            target = self.root / f"{path.name}-{name}.json"
+            target.write_text(json.dumps(data))
+            return target
+
+        years = sorted({int(period[2:6]) for period in controls})
+        opening = f"{years[-1] + 1}-01-01"
+        native("book", "create", "--name", "Legacy intake", "--opening-date", opening)
+        native("chart", "import", save("chart", chart))
+        for year in years:
+            native("period", "create", "--fiscal-year", str(year))
+        oid = self.reviewed_document(native, source)
+        statement = self.reviewed_document(native, save("controls", controls))
+        body = dict(run_key="test-legacy", source_system=view["source_system"], mode="FullDetail",
+                    opening_date=opening, trial_balance=self.reviewed_document(native, save("opening", {"lines": []})),
+                    lines=[], detail_base=[], sole_opening_source=True,
+                    periods=[dict(period=p, lines=v, trial_balance=statement) for p, v in controls.items()])
+        vid = native("migrate", "open", "--intent", save("run", body))["run_vid"]
+        request = dict(view["import_fields"], run="MR:" + vid, source="D:" + oid, entry_periods=periods)
+        prepare = ["migrate", "import", "--action", "prepare", "--bind-source", "--intent"]
+        if swapped is not None or altered is not None:
+            changed = (dict(request, account_map=swapped) if swapped is not None
+                       else dict(request, source="D:" + self.reviewed_document(native, altered)))
+            before = native("migrate", "show", vid)
+            bad = run([fa, "--book", path, "--json", *prepare, save("changed", changed)], 2)
+            self.assertIn("does not tie exactly", json.dumps(bad))
+            self.assertEqual(native("migrate", "show", vid), before)
+        package = native(*prepare, save("proposal", request))
+        self.assertEqual(package["source_oid"], oid)
+        replay = native("migrate", "import", "--action", "show", "--package", package["package_oid"])
+        self.assertEqual(replay["chunks"], package["chunks"])
+        self.assertEqual(native("migrate", "show", vid)["chunk_count"], 0)
+        return package
 
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_intake_fields_prepare_exact_native_legacy_packages_from_original_bytes(self):
@@ -832,7 +875,8 @@ class ForensicBook(unittest.TestCase):
         # parsed by fa, and the independent balances below are never computed from intake.
         for fmt, (header, left, right) in cases.items():
             with self.subTest(fmt=fmt):
-                run, native, fa, path, _ = self.native_session(create=False, name=fmt)
+                session = self.native_session(create=False, name=fmt)
+                run = session[0]
                 source = self.root / (fmt + ".csv")
                 raw = (header + "\nJ1,2026-03-22,1000," + left + "\nJ1,2026-03-22,4000," + right + "\n").encode()
                 source.write_bytes(raw)
@@ -846,51 +890,89 @@ class ForensicBook(unittest.TestCase):
                 self.assertEqual((fields["format"], view["sha256"]), (fmt, hashlib.sha256(raw).hexdigest()))
                 self.assertEqual(view["source_system"], "legacy-csv" if fmt == "csv" else fmt)
 
-                def save(name, data):
-                    target = self.root / (fmt + "-" + name + ".json")
-                    target.write_text(json.dumps(data))
-                    return target
-
-                def reviewed(target):
-                    oid = native("document", "add", target, "--kind", "Spreadsheet", "--grade", "AgentUpload",
-                                 "--as", "test-uploader")["oid"]
-                    native("document", "attest", "review", "--document", oid, "--as", "test-reviewer",
-                           "--grant", "approve")
-                    return oid
-
-                native("book", "create", "--name", "Legacy intake", "--opening-date", "2027-01-01")
-                native("chart", "import", save("chart", {"accounts": [
+                chart = {"accounts": [
                     dict(code="1000", name="Cash", type="Asset", unit="USD"),
-                    dict(code="4000", name="Sales", type="Revenue", unit="USD")]}))
-                native("period", "create", "--fiscal-year", "2026")
-                oid = reviewed(source)
+                    dict(code="4000", name="Sales", type="Revenue", unit="USD")]}
                 lines = [dict(account="1000", unit="USD", net="100.01"), dict(account="4000", unit="USD", net="-100.01")]
                 # One March entry, then no further activity through the fiscal year end.
                 controls = {f"FY2026-P{month:02}": lines for month in range(3, 13)}
-                statement = reviewed(save("controls", controls))
-                body = dict(run_key="test-legacy", source_system=view["source_system"], mode="FullDetail",
-                            opening_date="2027-01-01", trial_balance=reviewed(save("opening", {"lines": []})),
-                            lines=[], detail_base=[], sole_opening_source=True,
-                            periods=[dict(period=p, lines=v, trial_balance=statement) for p, v in controls.items()])
-                vid = native("migrate", "open", "--intent", save("run", body))["run_vid"]
-                request = dict(fields, run="MR:" + vid, source="D:" + oid, entry_periods={"J1": "FY2026-P03"})
-                prepare = ["migrate", "import", "--action", "prepare", "--bind-source", "--intent"]
-                if fmt in ("csv", "xero-csv"):
-                    swapped = dict(request, account_map={"1000": "4000", "4000": "1000"})
-                    before = native("migrate", "show", vid)
-                    bad = run([fa, "--book", path, "--json", *prepare, save("reversed", swapped)], 2)
-                    self.assertIn("does not tie exactly", json.dumps(bad))
-                    self.assertEqual(native("migrate", "show", vid), before)
-                package = native(*prepare, save("proposal", request))
-                self.assertEqual((package["source_oid"], package["row_count"], package["chunk_count"]), (oid, 2, 1))
+                swapped = {"1000": "4000", "4000": "1000"} if fmt in ("csv", "xero-csv") else None
+                package = self.controlled_history(session, source, view, chart, controls, {"J1": "FY2026-P03"},
+                                                  swapped=swapped)
+                self.assertEqual((package["row_count"], package["chunk_count"]), (2, 1))
                 chunk, = package["chunks"]
                 self.assertEqual((chunk["effective_date"], chunk["effective_period"]), ("2026-03-22", "FY2026-P03"))
                 self.assertEqual([(leg["account"], leg["side"], leg["amount"]) for leg in chunk["legs"]],
                                  [("1000", "debit", "100.01 USD"), ("4000", "credit", "100.01 USD")])
-                replay = native("migrate", "import", "--action", "show", "--package", package["package_oid"])
-                self.assertEqual(replay["chunks"], package["chunks"])
-                self.assertEqual(native("migrate", "show", vid)["chunk_count"], 0)
                 self.assertEqual(source.read_bytes(), raw)
+
+    @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
+    def test_glantz_side_mapping_replays_193_months_and_rejects_balanced_one_cent_change(self):
+        # Generate the re-export from the existing analysis. Derive the
+        # controls and expected legs separately from the original exhibit cells.
+        _, payload = blmis_source.package_payloads(blmis_source.FIXTURE_DIR)
+        source = self.root / "glantz.csv"
+        with source.open("x", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["Entry ID", "Effective Date", "Account Code", "Side", "Amount", "Currency", "Memo"])
+            for row in csv.DictReader(io.StringIO(payload["legacy.csv"].decode("utf-8"))):
+                value = Decimal(row["signed_amount"])
+                writer.writerow([row["entry_id"], row["effective_date"], row["account_code"],
+                                 "DR" if value > 0 else "CR", abs(value), "USD", row["memo"]])
+        raw = source.read_bytes()
+        altered = self.root / "altered.csv"
+        self.assertEqual(raw.count(b",383000.00,"), 2)
+        altered.write_bytes(raw.replace(b",383000.00,", b",383000.01,"))
+
+        def dollars(cell):
+            if cell == "-":
+                return 0
+            return int(cell.strip("()").replace(",", "")) * (-1 if cell.startswith("(") else 1)
+
+        controls, periods, expected = {}, {}, []
+        observations = list(csv.DictReader(io.StringIO(payload["rows.csv"].decode("utf-8"))))
+        self.assertEqual(len(observations), 75)
+        cash = transfer = seen = 0
+        for year in range(1992, 2009):
+            for month in range(1, 13):
+                period = f"FY{year}-P{month:02}"
+                while seen < len(observations):
+                    row = observations[seen]
+                    m, day, y = map(int, row["date_literal"].split("/"))
+                    if (y, m) != (year, month):
+                        break
+                    seen += 1
+                    c = dollars(row["deposits_literal"]) + dollars(row["withdrawals_literal"])
+                    t = dollars(row["transfers_in_literal"]) + dollars(row["transfers_out_literal"])
+                    self.assertFalse(c and t)
+                    cash += c
+                    transfer += t
+                    if c or t:
+                        periods[row["row_id"]] = period
+                        legs = [("BLMIS-1ZA192", -c - t), ("BLMIS-CASH" if c else "BLMIS-TRANSFER", c + t)]
+                        expected.append((f"{y:04}-{m:02}-{day:02}", period, legs))
+                if seen:
+                    printed = dollars(observations[seen - 1]["printed_balance_literal"])
+                    self.assertEqual(cash + transfer, printed, period)
+                    balance = {"BLMIS-1ZA192": -printed, "BLMIS-CASH": cash, "BLMIS-TRANSFER": transfer}
+                    controls[period] = [dict(account=k, unit="USD", net=f"{v}.00")
+                                        for k, v in sorted(balance.items()) if v]
+        self.assertEqual((seen, len(controls), len(periods), len(expected)), (75, 193, 74, 74))
+        session = self.native_session(create=False)
+        run = session[0]
+        first = run([sys.executable, "-B", book.intake.__file__, source, "--source-system=public-reencoding"])
+        template = first["files"][0]["tables"][0]["columns_template"]
+        scan = run([*first["read_argv"], "--columns", json.dumps(template)])
+        view = run(scan["files"][0]["import_fields_argv"])
+        self.assertEqual(view["sha256"], hashlib.sha256(raw).hexdigest())
+        package = self.controlled_history(session, source, view, json.loads(payload["chart.json"]), controls, periods,
+                                          altered=altered)
+        self.assertEqual((package["row_count"], package["chunk_count"]), (148, 74))
+        for chunk, (date, period, legs) in zip(package["chunks"], expected, strict=True):
+            self.assertEqual((chunk["effective_date"], chunk["effective_period"]), (date, period))
+            self.assertEqual([(r["account"], r["side"], r["amount"]) for r in chunk["legs"]],
+                             [(account, "debit" if n > 0 else "credit", f"{abs(n)}.00 USD") for account, n in legs])
+        self.assertEqual(source.read_bytes(), raw)
 
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_original_worksheet_and_utf16_draft_readback_excludes_other_sheet_and_trunk(self):
