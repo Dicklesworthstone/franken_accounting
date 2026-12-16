@@ -8559,24 +8559,23 @@ fn jet_weekend_holiday_respects_holiday_table_recorded_ticks_timezone_and_princi
         1,
     );
 
-    let make_control = |h: &mut Harness, vid: u128, seq: u64, control: ControlPayload| {
-        let mut e = make_snapshot_entry(
-            h,
-            VId(vid),
-            CommitSeq(seq),
-            day(2026, 1, 1),
-            "",
-            EntryClass::POLICY_CONTROL,
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            None,
-            Vec::new(),
-        );
-        e.entry.proposal.control = Some(control);
-        e
-    };
+    let make_control =
+        |h: &mut Harness, vid: u128, seq: u64, class: EntryClass, control: ControlPayload| {
+            let mut proposal = h.proposal(&Spec::simple(day(2026, 1, 1), "6000", "1000", 100));
+            proposal.class = class;
+            proposal.effective_period = None;
+            proposal.legs.clear();
+            proposal.unit_totals.clear();
+            proposal.control = Some(control);
+            let entry = proposal.seal(Vec::new(), None).expect("seal control entry");
+            fa_lantern::snapshot::SnapshotEntry {
+                vid: VId(vid),
+                entry,
+                recorded_at: CommitSeq(seq),
+                period: String::new(),
+                approvals: Vec::new(),
+            }
+        };
 
     let make_posting = |h: &mut Harness, vid: u128, seq: u64, eff: DateDay, preparer: VId| {
         let period = h.period_code(eff);
@@ -8616,6 +8615,7 @@ fn jet_weekend_holiday_respects_holiday_table_recorded_ticks_timezone_and_princi
         &mut h,
         90_001,
         1,
+        EntryClass::POLICY_CONTROL,
         ControlPayload::SchemaChange {
             kind: fa_journal::SCHEMA_CHANGE_PRINCIPAL,
             canonical_bytes: human_rec.canonical_bytes().unwrap(),
@@ -8625,6 +8625,7 @@ fn jet_weekend_holiday_respects_holiday_table_recorded_ticks_timezone_and_princi
         &mut h,
         90_002,
         2,
+        EntryClass::POLICY_CONTROL,
         ControlPayload::SchemaChange {
             kind: fa_journal::SCHEMA_CHANGE_PRINCIPAL,
             canonical_bytes: agent_rec.canonical_bytes().unwrap(),
@@ -8634,6 +8635,7 @@ fn jet_weekend_holiday_respects_holiday_table_recorded_ticks_timezone_and_princi
         &mut h,
         90_010,
         10,
+        EntryClass::TIME_CONTROL,
         ControlPayload::TimeTick {
             observed_utc_ns: utc_ns(day(2026, 7, 3), 15),
             source: 1,
@@ -8644,6 +8646,7 @@ fn jet_weekend_holiday_respects_holiday_table_recorded_ticks_timezone_and_princi
         &mut h,
         90_020,
         20,
+        EntryClass::TIME_CONTROL,
         ControlPayload::TimeTick {
             observed_utc_ns: utc_ns(day(2026, 7, 6), 2),
             source: 1,
@@ -8654,6 +8657,7 @@ fn jet_weekend_holiday_respects_holiday_table_recorded_ticks_timezone_and_princi
         &mut h,
         90_030,
         30,
+        EntryClass::TIME_CONTROL,
         ControlPayload::TimeTick {
             observed_utc_ns: utc_ns(day(2026, 7, 8), 15),
             source: 1,
@@ -8664,6 +8668,7 @@ fn jet_weekend_holiday_respects_holiday_table_recorded_ticks_timezone_and_princi
         &mut h,
         90_040,
         40,
+        EntryClass::TIME_CONTROL,
         ControlPayload::TimeTick {
             observed_utc_ns: utc_ns(day(2026, 11, 26), 15),
             source: 1,
