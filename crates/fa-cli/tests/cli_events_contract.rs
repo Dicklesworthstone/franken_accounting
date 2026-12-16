@@ -254,6 +254,9 @@ fn agent_forensic_routes_are_discoverable() {
         if args.contains(&"intake") {
             assert!(out.contains("--expect-units"));
             for step in [
+                "issues_argv",
+                "--issues=CODE",
+                "files[].bank_preview.argv_prefix",
                 "accounts_argv",
                 "--account=CODE",
                 "cells[].selector_argv",

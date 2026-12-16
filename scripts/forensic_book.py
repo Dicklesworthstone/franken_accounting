@@ -11,10 +11,16 @@ each journal ID. Use --entry-offset K to start at a later complete entry.
 Only use ranges when groups can be reviewed and appended independently.
 Run group_argv or next_argv directly without a shell to read the current or
 next group from the original input. Neither command needs a token or book.
+
+For a statement use files[].bank_preview.argv_prefix with --book, --token,
+--instrument and --draft. This calls bank match on the supplied bytes only.
+Follow replay.argv_prefix with the same authority for the same decision pages.
+The book can record access. No import, confirmation or draft change is requested.
 """
 
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
 import hmac
 import json
@@ -132,8 +138,10 @@ def invoke(args, *argv, payload=None):
     """Always supply a token. Propagate refusals without copying credentials into diagnostics."""
     command = [str(args.fa), "--book", str(args.book), "--token", str(args.token), "--json", *argv]
     try:
-        result = subprocess.run(command, capture_output=True, timeout=600, check=False,
-                                input=b"" if payload is None else intake.encoded(payload).encode(),
+        raw = b"" if payload is None else payload
+        if not isinstance(raw, bytes):
+            raw = intake.encoded(raw).encode()
+        result = subprocess.run(command, capture_output=True, timeout=600, check=False, input=raw,
                                 env={k: v for k, v in os.environ.items() if k not in ("FA_TOKEN", "FA_BOOK")})
     except (FileNotFoundError, PermissionError) as error:
         raise Refused("cannot launch fa", "Set --fa PATH to the executable used for this analysis book.", 4) from error
@@ -176,8 +184,112 @@ def native_response(result, token):
     return rows
 
 
+BANK_PAGES = ("proposals", "outstanding", "date_suggestions", "draft_entries",
+              "unchanged_exact_lines", "added_exact_lines", "lost_exact_lines")
+
+
+def bank_selection(args):
+    if not args.bank_preview:
+        if any(v is not None for v in (args.instrument, args.bank_replay, args.bank_page, args.cursor)):
+            raise intake.Usage("bank options require --bank-preview", "Start with files[].bank_preview.argv_prefix.")
+        return
+    if any(v is not None for v in (args.expect_proposal, args.entry_offset, args.entry_limit,
+                                    args.table, args.expect_group)):
+        raise intake.Usage("statement preview cannot select ledger entries or append a proposal",
+                           "Use bank_preview.argv_prefix without ledger or append options.")
+    if not (args.expect_source and args.expect_units and args.instrument and args.draft) or any(
+            v.strip() != v or v.startswith("-") for v in (args.instrument, args.draft)):
+        raise intake.Usage("incomplete statement selection",
+                           "Use bank_preview.argv_prefix with --book, --token, --instrument CODE and --draft NAME.")
+    if args.bank_replay is not None and not re.fullmatch(
+            r"(?:0|[1-9][0-9]{0,19})\.[0-9a-f]{64}\.[0-9a-f]{64}", args.bank_replay):
+        raise intake.Usage("invalid --bank-replay", "Use replay.argv_prefix unchanged.")
+    if (args.bank_page and not args.bank_replay) or (args.cursor is not None and not args.bank_page):
+        raise intake.Usage("unbound statement page", "Append one pages[].selector_argv to replay.argv_prefix.")
+
+
+def bank_result(args, inventory, item, native):
+    """Pin the native review, including unabridged decisions, before projecting any page."""
+    data = native["data"]
+    invalid = Refused("incomplete or inconsistent native statement preview",
+                      "Use a matching fa build with supplied draft bank match support and retry.", 5)
+    if (native["event"] != "bank_draft_matches_proposed" or data["continuity"] != "unretained_preview"
+            or data["confirmed"] is not False or data["draft_source"] is not None
+            or data["instrument"] != args.instrument or data["name"] != args.draft
+            or type(data["known_at"]) is not int or data["known_at"] < 0
+            or not re.fullmatch("[0-9a-f]{64}", data["manifest_oid"])
+            or not all(isinstance(data[k], list) for k in BANK_PAGES)):
+        raise invalid
+    lines = data["proposals"]
+    statuses = Counter(line["status"] for line in lines)
+    allowed = ("proposed", "confirmed", "occupied", "unmatched")
+    if (len(lines) != data["line_count"] or len(data["outstanding"]) != data["outstanding_count"]
+            or statuses.keys() - set(allowed)
+            or any(statuses[k] != data[k + "_count"] for k in allowed)
+            or any(line["confirmation_command"] is not None for line in lines)
+            or len({line["line_ordinal"] for line in lines}) != len(lines)
+            or sum(line["ambiguous"] is True for line in lines) != data["ambiguous_count"]):
+        raise invalid
+    if args.cash_account is not None and args.cash_account != data["account"]:
+        raise Refused("instrument does not mirror the selected cash account",
+                      "Check the book's instrument mapping and restart intake with the correct --cash-account.", 3)
+    source = dict(path=item["path"], sha256=item["sha256"], bank_format=item["preview_format"])
+    binding = dict(book=native["book"], source=source, manifest_sha256=inventory["manifest_sha256"],
+                   units_sha256=inventory["units_sha256"], options=inventory["options"])
+    review_hash = digest(["fa:bank-preview:v1", binding, data])
+    pin = f"{data['known_at']}.{data['manifest_oid']}.{review_hash}"
+    if args.bank_replay is not None and not hmac.compare_digest(pin, args.bank_replay):
+        raise Refused("statement preview changed", "Check source, book, owner, draft and analysis options. "
+                      "Start a new preview before relying on a changed comparison.")
+    prefix = intake.book_argv(inventory, args.directory, source=item["sha256"])
+    prefix.extend(["--bank-preview", "--draft=" + args.draft, "--instrument=" + args.instrument,
+                   "--bank-replay", pin])
+    result = dict(v=1, event="analysis_bank_preview", **binding,
+                  native={k: v for k, v in data.items() if k not in BANK_PAGES},
+                  review_sha256=review_hash, replay=dict(argv_prefix=prefix, required=["--book", "--token"]),
+                  pages=[dict(name=k, count=len(data[k]), selector_argv=["--bank-page", k])
+                         for k in BANK_PAGES if data[k]],
+                  scope="Supplied statement only. Book access may be recorded. No retention, draft edits or "
+                        "confirmation requested. Inspect unmatched lines and outstanding_scope before conclusions.",
+                  next="Append one pages[].selector_argv to replay.argv_prefix with your --book and --token.")
+    if args.bank_page:
+        rows = data[args.bank_page]
+        bounds = intake.page_bounds(inventory, args.cursor, ["fa:bank-page:v1", pin, args.bank_page], len(rows))
+        if bounds is None:
+            return intake.cursor_mismatch()
+        start, end, marker = bounds
+        follow = ["--bank-page", args.bank_page, "--cursor", marker] if marker else None
+        result["page"] = dict(name=args.bank_page, rows=rows[start:end], offset=start, total=len(rows),
+                              next_selector_argv=follow)
+        result["next"] = "Append page.next_selector_argv to replay.argv_prefix until null. Reuse the same authority."
+    return result
+
+
+def bank_preview(args, inventory, found):
+    if len(found) != 1 or "preview_format" not in found[0]:
+        raise Refused("duplicate or ineligible statement",
+                      "Resolve source issues and select a single files[].bank_preview from the inventory.", 3)
+    item, = found
+    # Use the descriptor-based reader again and send exactly the checked bytes.
+    # Neither a path from the export nor a later path reopen goes to the CLI.
+    raw = next((data for path, data in intake.sources(args.directory) if path == item["path"]), None)
+    if raw is None or hashlib.sha256(raw).hexdigest() != item["sha256"]:
+        raise Refused("statement changed during review", "Restart intake on a stable copy of the original files.")
+    command = ["bank", "match", "-", "--bank-format", item["preview_format"],
+               "--instrument", args.instrument, "--draft", args.draft]
+    if args.bank_replay:
+        at, manifest, _ = args.bank_replay.split(".")
+        command.extend(["--as-known-at", at, "--expect-manifest", manifest])
+    rows = invoke(args, *command, payload=raw)
+    if len(rows) != 1:
+        raise Refused("unexpected number of statement receipts", "Check the native bank match version.", 5)
+    return bank_result(args, inventory, item, rows[0])
+
+
 def run(args):
-    if bool(args.draft) != bool(args.expect_proposal) or args.draft == "" or args.expect_proposal == "":
+    bank_selection(args)
+    if not args.bank_preview and (bool(args.draft) != bool(args.expect_proposal)
+                                  or args.draft == "" or args.expect_proposal == ""):
         raise intake.Usage("incomplete draft selection",
                            "Omit both --draft and --expect-proposal for rehearsal. To append, pair --draft NAME "
                            "with --expect-proposal from that exact rehearsal's proposal_sha256.")
@@ -191,7 +303,7 @@ def run(args):
     intake.check_digest("--expect-manifest", args.expect_manifest, "forensic_intake.py manifest_sha256")
     intake.check_digest("--expect-units", args.expect_units, "forensic_intake.py units_sha256")
     intake.check_digest("--expect-source", args.expect_source, "intake file sha256")
-    if args.expect_source and len(args.document) != 1:
+    if args.expect_source and not args.bank_preview and len(args.document) != 1:
         raise intake.Usage("a selected source needs exactly one document",
                            "Use the retained --document OID for the selected group's source.")
     if args.table is not None or args.expect_group is not None:
@@ -200,7 +312,7 @@ def run(args):
                                "Run tables[].group_argv and use its rehearsal.argv_prefix unchanged with "
                                "--book, --token and the retained original --document.")
     intake.check_digest("--expect-proposal", args.expect_proposal, "rehearsal proposal_sha256")
-    oids = [oid.removeprefix("D:") for oid in args.document]
+    oids = [oid.removeprefix("D:") for oid in args.document or ()]
     if len(oids) != len(set(oids)) or any(not re.fullmatch("[0-9a-f]{64}", oid) for oid in oids):
         raise intake.Usage("malformed or duplicate --document",
                            "Supply each retained --document D:OID once. OID is 64 lowercase hex digits from "
@@ -219,7 +331,9 @@ def run(args):
     if args.expect_source:
         found = [f for f in inventory["files"] if f["sha256"] == args.expect_source]
         if not found:
-            raise Refused("selected source absent", "recover the original group_argv and its source before rehearsal")
+            raise Refused("selected source absent", "Recover the original intake and its bank_preview or group_argv.")
+        if args.bank_preview:
+            return bank_preview(args, inventory, found)
         if args.table:
             if len(found) != 1 or args.expect_group != intake.group_marker(
                     inventory, found[0]["path"], args.entry_offset or 0, args.entry_limit, args.table):
@@ -280,25 +394,31 @@ def run(args):
 
 def main(argv=None):
     parser = intake.Arguments(description=__doc__, allow_abbrev=False,
-                              usage="%(prog)s INPUT --book BOOK --token FILE --document OID --expect-manifest SHA256 [options]")
+                              usage="%(prog)s INPUT --book BOOK --token FILE (--document OID | --bank-preview) --expect-manifest SHA256 [options]")
     parser.add_argument("directory", type=Path)
     parser.add_argument("--fa", type=Path, default=Path("fa"), help="path to the fa executable")
     parser.add_argument("--book", type=Path, required=True, help="existing analysis book")
     parser.add_argument("--token", type=Path, required=True, help="path to an issued Agent token file")
-    parser.add_argument("--document", action="append", required=True, help="retained original OID, repeat for several CSVs")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--document", action="append", help="retained original OID, repeat for several CSVs")
+    source.add_argument("--bank-preview", action="store_true", help="compare one supplied statement with an agent draft")
+    parser.add_argument("--instrument", help="registered bank instrument for the supplied preview")
+    parser.add_argument("--bank-replay", help="pinned native comparison from replay.argv_prefix")
+    parser.add_argument("--bank-page", choices=BANK_PAGES, help="section of a pinned statement comparison")
+    parser.add_argument("--cursor", help="continue via page.next_selector_argv from the previous statement page")
     parser.add_argument("--entry-offset", type=int, metavar="K", help="zero-based index in order of first journal ID appearance")
     parser.add_argument("--entry-limit", type=int, metavar="N", help="positive count of complete entries from one ledger")
     parser.add_argument("--table", help="exact table supplied by the group's rehearsal.argv_prefix")
     parser.add_argument("--expect-group", help="pin the table and range from the group's rehearsal.argv_prefix")
     parser.add_argument("--expect-manifest", required=True, help="manifest_sha256 from forensic_intake.py")
-    parser.add_argument("--expect-source", help="require the selected retained document to match this file SHA-256")
+    parser.add_argument("--expect-source", help="require the selected document or supplied statement to match this SHA-256")
     parser.add_argument("--expect-units", help="units_sha256 from forensic_intake.py, checked before book access")
     parser.add_argument("--source-system", default="legacy-csv")
     parser.add_argument("--unit")
     parser.add_argument("--cash-account")
     parser.add_argument("--bank-positive", choices=("credit", "debit"), help="credit means cash inflow, debit outflow")
     parser.add_argument("--date-order", choices=("MDY", "DMY"), type=str.upper, help="order for year-last slash dates")
-    parser.add_argument("--draft", help="append only to this existing agent draft with --expect-proposal")
+    parser.add_argument("--draft", help="compare with this draft for --bank-preview, or append with --expect-proposal")
     parser.add_argument("--expect-proposal", help="proposal_sha256 from rehearsal of this exact selection")
     parser.add_argument("--json", action="store_true", help="one JSON object (default)")
     try:

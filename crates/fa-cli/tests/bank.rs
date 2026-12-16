@@ -5,12 +5,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use fa_cli::authority::{LaunchAuthority, LaunchProfile};
 use fa_cli::cli::{Files, Stdin};
 use fa_cli::entry::fa_with_authority;
 use fa_cli::json::{self, Json};
+
+mod cli_support;
 
 #[path = "bank/outstanding.rs"]
 mod outstanding;
@@ -32,18 +33,14 @@ fn text<'a>(value: &'a Json, key: &str) -> &'a str {
     value.get(key).and_then(Json::as_str).expect(key)
 }
 
+#[track_caller]
 fn integer(value: &Json, key: &str) -> i128 {
-    match value.get(key).expect(key) {
-        Json::Int(value) => *value,
-        other => panic!("{key} is not an integer: {other:?}"),
-    }
+    cli_support::int(value, key).expect(key)
 }
 
+#[track_caller]
 fn rows<'a>(value: &'a Json, key: &str) -> &'a [Json] {
-    match value.get(key).expect(key) {
-        Json::Arr(rows) => rows,
-        other => panic!("{key} is not an array: {other:?}"),
-    }
+    value.get(key).and_then(Json::as_arr).expect(key)
 }
 
 fn assert_progress(
@@ -103,14 +100,9 @@ fn run(book: &Path, args: &[&str]) -> (i32, Json) {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let lines: Vec<_> = stdout.lines().collect();
     assert_eq!(lines.len(), 1, "{args:?}: {stdout}\n{stderr}");
-    fa_cli::verbs::registry()
-        .unwrap()
-        .check_line(lines[0])
-        .unwrap_or_else(|error| panic!("{args:?}: {error}\n{stdout}\n{stderr}"));
-    (
-        output.status.code().unwrap(),
-        json::parse(lines[0]).unwrap(),
-    )
+    let code = output.status.code().unwrap();
+    cli_support::check_robot_output(args, code, &stdout);
+    (code, json::parse(lines[0]).unwrap())
 }
 
 fn ok(book: &Path, args: &[&str]) -> Json {
@@ -132,15 +124,10 @@ fn certified_events(book: &Path, args: &[&str]) -> Vec<Json> {
     let stdout = String::from_utf8(output.stdout).unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{args:?}: {stdout}\n{stderr}");
+    cli_support::check_robot_output(args, 0, &stdout);
     stdout
         .lines()
-        .map(|line| {
-            fa_cli::verbs::registry()
-                .unwrap()
-                .check_line(line)
-                .unwrap_or_else(|error| panic!("{args:?}: {error}\n{stdout}"));
-            json::parse(line).unwrap()
-        })
+        .map(|line| json::parse(line).unwrap())
         .collect()
 }
 
@@ -184,19 +171,7 @@ impl Fixture {
     }
 
     fn with_chart(chart_json: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = loop {
-            let dir = std::env::temp_dir().join(format!(
-                "fa-bank-cli-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match std::fs::create_dir(&dir) {
-                Ok(()) => break dir,
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => panic!("create retained fixture {}: {error}", dir.display()),
-            }
-        };
+        let dir = cli_support::tmp("bank").expect("create retained bank fixture");
         let book = dir.join("book");
         ok(&book, &["book", "create", "--name", "Bank intake"]);
         let chart = dir.join("chart.json");
@@ -305,10 +280,7 @@ mod bank_draft {
         let stdout = String::from_utf8(output.stdout).unwrap();
         assert_eq!(output.status.code(), Some(expected), "{stdout}");
         assert_eq!(stdout.lines().count(), 1);
-        fa_cli::verbs::registry()
-            .unwrap()
-            .check_line(stdout.trim())
-            .unwrap();
+        cli_support::check_robot_output(args, expected, &stdout);
         json::parse(stdout.trim()).unwrap()
     }
 
@@ -600,6 +572,125 @@ mod bank_draft {
         assert!(future.render().contains("future native prefix"));
         assert_eq!(future.get("coordinate"), Some(&Json::Null));
         assert_eq!(head(&f.book), now);
+    }
+
+    #[test]
+    fn forensic_intake_replays_the_original_statement_on_an_issued_agent_draft() {
+        let f = close_run::portfolio_fixture();
+        let instrument = close_run::register_bank(&f, "OPERATING", "1000");
+        f.post("wire", "2026-03-05", "debit", "125.00", "WIRE-125");
+        let token = f.dir.join("reviewer.token");
+        let token = token.to_str().unwrap();
+        let mut issue = vec![
+            "capability",
+            "issue",
+            "--holder",
+            "statement-reviewer",
+            "--profile",
+            "agent",
+            "--grant",
+            "issue_capability",
+            "--out",
+            token,
+        ];
+        for op in ["read", "post", "reconcile"] {
+            issue.extend(["--op", op, "--grant", op]);
+        }
+        ok(&f.book, &issue);
+        ok(&f.book, &["--token", token, "draft", "new", "march"]);
+        let statement = f.file(
+            "bank feed.qfx",
+            concat!(
+                "<OFX><TRNUID>1</TRNUID><CURDEF>USD</CURDEF><ACCTID>CHECKING</ACCTID>",
+                "<OPENBAL>0.00</OPENBAL>\r\n",
+                "<STMTTRN><DTPOSTED>2026-03-05</DTPOSTED><TRNAMT>125.00</TRNAMT>",
+                "<FITID>WIRE-125</FITID><NAME>Customer</NAME></STMTTRN>",
+                "<LEDGERBAL><BALAMT>125.00</BALAMT><DTASOF>2026-03-31</DTASOF></LEDGERBAL></OFX>"
+            ),
+        );
+        let invoke = |cmd: &mut Command, expected: i32| {
+            let output = cmd
+                .env_remove("FA_BOOK")
+                .env_remove("FA_TOKEN")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert!(!stdout.contains(token));
+            assert!(
+                output.stderr.is_empty(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(output.status.code(), Some(expected), "{stdout}");
+            json::parse(stdout.trim()).unwrap()
+        };
+        let scripts = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts")
+            .canonicalize()
+            .unwrap();
+        let inventory = invoke(
+            Command::new("python3")
+                .arg("-B")
+                .arg(scripts.join("forensic_intake.py"))
+                .arg(&statement),
+            0,
+        );
+        let input = &rows(&inventory, "files")[0];
+        let action = input.get("bank_preview").unwrap();
+        let preview = |action: &Json, selector: &[&str], expected| {
+            let prefix = rows(action, "argv_prefix");
+            assert!(Path::new(prefix[0].as_str().unwrap()).is_absolute());
+            assert_eq!(prefix[1].as_str(), Some("-B"));
+            let driver = scripts.join("forensic_book.py");
+            assert_eq!(prefix[2].as_str(), driver.to_str());
+            assert_eq!(prefix[3].as_str(), Some(statement.as_str()));
+            let mut cmd = Command::new("python3");
+            cmd.arg("-B")
+                .arg(driver)
+                .arg(&statement)
+                .args(prefix[4..].iter().map(|v| v.as_str().unwrap()))
+                .args(["--fa", env!("CARGO_BIN_EXE_fa"), "--book"])
+                .arg(&f.book)
+                .args(["--token", token])
+                .args(selector);
+            invoke(&mut cmd, expected)
+        };
+        let select = ["--draft", "march", "--instrument", "OPERATING"];
+        let before = head(&f.book);
+        let first = preview(action, &select, 0);
+        assert_eq!(text(&first, "event"), "analysis_bank_preview");
+        let source = first.get("source").unwrap();
+        assert_eq!(text(source, "sha256"), text(input, "sha256"));
+        assert_eq!(text(source, "bank_format"), "ofx");
+        let native = first.get("native").unwrap();
+        assert_eq!(text(native, "instrument_ref"), instrument);
+        assert_eq!(text(native, "continuity"), "unretained_preview");
+        assert_eq!(integer(native, "proposed_count"), 1);
+        assert_eq!(text(native, "closing_difference"), "0.00 USD");
+        assert_eq!(head(&f.book) - before, access_events_since(&f.book, before));
+        f.post("later", "2026-03-07", "credit", "5.00", "OTHER");
+        let replay = first.get("replay").unwrap();
+        let page = preview(replay, &["--bank-page", "proposals"], 0);
+        assert_eq!(page.get("native"), Some(native));
+        assert_eq!(text(&page, "review_sha256"), text(&first, "review_sha256"));
+        let line = &rows(page.get("page").unwrap(), "rows")[0];
+        assert_eq!(text(line, "amount"), "125.00 USD");
+        assert_eq!(text(line, "status"), "proposed");
+        assert_eq!(line.get("confirmation_command"), Some(&Json::Null));
+        assert_eq!(
+            text(line.get("reference").unwrap(), "untrusted_content"),
+            "WIRE-125"
+        );
+        let current = preview(action, &select, 0);
+        assert_ne!(current.get("review_sha256"), first.get("review_sha256"));
+        let (rc, missing) = run_privileged(
+            &f.book,
+            &["bank", "match", "--import", text(native, "manifest_oid")],
+        );
+        assert_eq!(rc, 3);
+        assert_eq!(text(data(&missing), "refusal_id"), "FA-REF-081");
+        f.file("bank feed.qfx", "<OFX>changed</OFX>");
+        assert_eq!(text(&preview(replay, &[], 8), "event"), "error");
     }
 
     #[test]

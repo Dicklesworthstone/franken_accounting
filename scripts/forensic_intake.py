@@ -10,6 +10,10 @@ selector_argv to read_argv for the contributing legs, then a leg's selector_argv
 to read_argv for the full entry and any proposed matches.
 Declare --cash-account to compare both sides. Use --reconcile unresolved
 for exceptions or --reconcile all for every cited movement.
+Use files[].bank_preview to compare a supplied statement with an authorized
+draft through the native bank parser, without importing the statement.
+Follow issues_argv for all review items or append --issues=CODE to read_argv
+for a single code from counts.issues. Follow next_argv for subsequent pages.
 After a ranged rehearsal, use group_argv to read those exact source entries.
 Delimited inputs accept UTF-8, BOM-marked UTF-16 and a leading Excel sep= line.
 Only ordinary UTF-8 ledger CSVs can be proposed for native import.
@@ -40,6 +44,7 @@ import zlib
 from collections import Counter, defaultdict
 from datetime import date, timedelta
 from functools import cache
+from itertools import islice
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/public-data"))
@@ -452,6 +457,30 @@ def import_fields(table, source_system):
     return fields
 
 
+def check_running_balances(table):
+    """Check post-movement balances without sorting or renumbering source rows."""
+    streams = defaultdict(list)
+    for row in table["rows"]:
+        streams[row["unit"]].append(row)
+    table["balance_checks"] = checks = {}
+    for code, rows in streams.items():
+        orders = {"newest_first" if a["date"] > b["date"] else "oldest_first"
+                  for a, b in zip(rows, rows[1:]) if a["date"] != b["date"]}
+        if len(orders) > 1:
+            issue(table, "inconsistent_balance_order",
+                  "verify the original running balance order before comparing this statement", unit=code)
+            continue
+        order = next(iter(orders), "source_order")
+        ordered = list(reversed(rows)) if order == "newest_first" else rows
+        checks[code] = dict(order=order,
+                            transitions=len(rows) - 1, first_row=ordered[0]["row"], last_row=ordered[-1]["row"])
+        for previous, current in zip(ordered, ordered[1:]):
+            gap = int(current["balance_minor"]) - int(previous["balance_minor"]) - int(current["signed_minor"])
+            if gap:
+                issue(table, "balance_gap", "check for missing lines, same-day ordering or inconsistent signs",
+                      previous_row=previous["row"], row=current["row"], unit=code, difference_minor=str(gap))
+
+
 def analyze(name, header, records, scales, *, unit, date_order, bank_positive):
     """Preserve the source ordering and all citations, including rejected rows."""
     table = {"name": name, "row_count": len(records), "issues": [], "role": "unresolved",
@@ -522,7 +551,6 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive):
     if table["issues"]:
         return table
     order = table["date_order"] = candidates.pop()
-    previous = {}
     seen = {}
     entries = defaultdict(list)
     for number, values in records:
@@ -553,14 +581,12 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive):
             value = movement(source, scales[code], bank, bank_positive)
             if bank and "balance" in source:
                 balance = minor(source["balance"], scales[code])
-                if code in previous and previous[code] + value != balance:
-                    issue(table, "balance_gap", "check for missing lines or reverse chronological statement order",
-                          row=number, unit=code, difference_minor=str(balance - previous[code] - value))
-                previous[code] = balance
         except ValueError as error:
             issue(table, "invalid_amount", str(error), row=number)
             continue
         row = {"row": number, "date": day(source["date"], order), "unit": code, "signed_minor": str(value)}
+        if bank and "balance" in source:
+            row["balance_minor"] = str(balance)
         for key in ("entry_id", "account", "party", "legal_entity", "reference", "source_record"):
             if source.get(key):
                 row[key] = source[key]
@@ -570,6 +596,8 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive):
 
     table["units"] = sorted({r["unit"] for r in table["rows"]})
     table["parties"] = sorted({r["party"] for r in table["rows"] if "party" in r})
+    if bank and "balance" in mapping and len(table["rows"]) == len(records):
+        check_running_balances(table)
     if bank or invoice:
         return table
     table["accounts"] = sorted({r["account"] for r in table["rows"]})
@@ -768,6 +796,10 @@ def inspect_file(path, data, scales, options):
             report.update(kind="ofx", bank_format="ofx")
         elif match := re.search(rb"\bcamt\.(052|053)\.", data[:4096]):
             report.update(kind="camt", bank_format="camt" + match[1].decode("ascii"))
+        elif re.match(rb":20:[^\r\n]+\r?\n:25:[^\r\n]+\r?\n:28C?:", data[:4096]):
+            report.update(kind="mt940", bank_format="mt940")
+        elif re.match(rb"(?:01,[^\r\n]+/\r?\n02,|02,[^\r\n]+/\r?\n03,)", data[:4096]):
+            report.update(kind="bai2", bank_format="bai2")
         elif suffix == ".xlsx" or data.startswith(b"PK\x03\x04"):
             report["kind"] = "workbook"
             for name, header, records, title in workbook(data):
@@ -800,7 +832,7 @@ def inspect_file(path, data, scales, options):
         if "public_case" in report:
             issue(report, "case_source", "Run scan_argv to inspect the exhibit separately from the journal.")
         elif "bank_format" in report:
-            issue(report, "bank_source", "review the statement identity with fa bank import --help --json",
+            issue(report, "bank_source", "Use bank_preview with a known instrument and draft for native parsing.",
                   bank_format=report["bank_format"])
         else:
             issue(report, "unparsed_document", "retain original bytes, verify a cited extraction separately")
@@ -1029,6 +1061,15 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
     digest = hashlib.sha256(encoded(manifest).encode()).hexdigest()
     conflicts(files)
     statement_conflicts(files, cash_account)
+    # A preview is independent of local cash pairing. Check source identity
+    # and CSV continuity before reconciliation adds its own review issues.
+    for item in files:
+        if "bank_format" in item and [i["code"] for i in item["issues"]] == ["bank_source"]:
+            item["preview_format"] = item["bank_format"]
+        elif item["kind"] == "csv" and not item["issues"] and len(item["tables"]) == 1:
+            table = item["tables"][0]
+            if table.get("statement") and not table["issues"]:
+                item["preview_format"] = "csv"
     matches, links, review = reconcile(files, cash_account)
     counts = Counter()
     proposals = 0
@@ -1160,6 +1201,11 @@ def read_argv(result, directory):
 def source_selectors(result, directory, item):
     # Keep data and switches in the same argv element even for leading dashes.
     item["selector_argv"] = {"file": ["--file=" + item["path"]]}
+    if "preview_format" in item:
+        item["bank_preview"] = dict(
+            argv_prefix=[*book_argv(result, directory, source=item["sha256"]), "--bank-preview"],
+            required=["--book", "--token", "--draft", "--instrument"], mode="unretained-preview",
+            bank_format=item["preview_format"])
     if readable_group(item):
         item["group_argv"] = group_actions(result, directory, item["path"], 0, 8, None)["group_argv"]
     for table in item["tables"]:
@@ -1281,7 +1327,8 @@ def page_bounds(result, cursor, domain, total):
 
     start = 0
     if cursor is not None:
-        if not re.fullmatch(r"[1-9][0-9]{0,4}\.[0-9a-f]{64}", cursor):
+        # Several independent issues can refer to a single source row.
+        if not re.fullmatch(r"[1-9][0-9]{0,8}\.[0-9a-f]{64}", cursor):
             raise Usage("invalid --cursor", "Use the previous page's next_argv unchanged, or omit --cursor to restart.")
         start = int(cursor.partition(".")[0])
         if start % page_size or start >= total or marker(start) != cursor:
@@ -1434,6 +1481,52 @@ def reconciliation_page(result, directory, view, cursor):
                                    r["entry_id"] for r in movements if r["side"] == "ledger")]})
 
 
+def issue_page(result, directory, code, cursor):
+    """Select from the full cross-file review, never the inventory's three-item samples."""
+    counts = result["counts"]["issues"]
+    if code != "all" and code not in counts:
+        raise Usage("unknown issue code for this inventory", "Use --issues=all or one code from counts.issues.")
+    total = sum(counts.values()) if code == "all" else counts[code]
+    bounds = page_bounds(result, cursor, ["fa:issues:v1", code], total)
+    if bounds is None:
+        return cursor_mismatch()
+    start, end, marker = bounds
+    base = read_argv(result, directory)
+
+    def findings():
+        for item in result["files"]:
+            for origin in (item, *item["tables"]):
+                for problem in origin["issues"]:
+                    if code == "all" or problem["code"] == code:
+                        yield item, origin, problem
+
+    issues, paths = [], set()
+    for item, origin, problem in islice(findings(), start, end):
+        full = dict(problem)
+        if "rows" in full:
+            full["row_count"] = len(full["rows"])
+            full["rows"] = full["rows"][:3]
+        if origin is not item:
+            full.update(table_context(item, origin))
+        full["path"] = item["path"]
+        paths.add(item["path"])
+        paths.update(full[key] for key in ("other", "other_path", "previous_path", "next_path") if key in full)
+        if "ledger" in full:
+            paths.add(full["ledger"]["path"])
+        if "entry_id" in full:
+            full["selector_argv"] = ["--entry=" + full["entry_id"]]
+        issues.append(full)
+    sources = {f["path"]: f["sha256"] for f in result["files"] if f["path"] in paths}
+    return dict(v=1, event="forensic_issues", code=code, issues=issues, total=total, counts=result["counts"],
+                sources=sources, selector_argv={"sources": {p: ["--file=" + p] for p in sources}},
+                manifest_sha256=result["manifest_sha256"], units_sha256=result["units_sha256"],
+                options=result["options"], offset=start, read_argv=base, next_cursor=marker,
+                next_argv=[*base, "--issues=" + code, "--cursor", marker] if marker else None,
+                scope="All inventory issues, including routing notices. Counts cover all codes. "
+                      "The rows field shows the first three locations. Use row_count for the full count.",
+                next="Follow next_argv until null. Append a selector_argv for the entry or source to read_argv.")
+
+
 def inventory_page(result, directory, cursor):
     """Bound the file list, always report global counts, detect drift between reads."""
     bounds = page_bounds(result, cursor, "fa:inventory-page:v1", len(result["files"]))
@@ -1452,14 +1545,18 @@ def inventory_page(result, directory, cursor):
     if "reconciliation" in result:
         view = "unresolved" if result["reconciliation"]["unresolved"] else "all"
         result["reconcile_argv"] = [*result["read_argv"], "--reconcile", view]
+    if result["counts"]["issues"]:
+        result["issues_argv"] = [*result["read_argv"], "--issues=all"]
     if result["counts"]["import_candidates"]:
         # The agent provides book authority and retained OIDs independently.
         # No draft, approval or native executable is inferred from the source.
         result["rehearsal"] = rehearsal(result, directory)
-    result["next"] = ("Follow next_argv until next_cursor is null. Append files[].selector_argv.file or one "
+    result["next"] = ("Follow next_argv until next_cursor is null. Run issues_argv for all issues or append "
+                      "--issues=CODE to read_argv. Append files[].selector_argv.file or one "
                       "files[].tables[].selector_argv.entries[] to read_argv. Run group_argv for eight complete "
                       "entries. For workbooks and delimited ledgers use tables[].group_argv. "
-                      "Use accounts_argv for source movements or scan_argv for a public exhibit. Pass arrays without a shell.")
+                      "Use accounts_argv for source movements, bank_preview for a statement against a draft, "
+                      "or scan_argv for a public exhibit. Pass arrays without a shell.")
     return result
 
 
@@ -1534,9 +1631,12 @@ class Arguments(OutputParser):
         selector = r"--(?:entry|file|cursor|detail)"
         if re.fullmatch(rf"argument {selector}: not allowed with argument {selector}", message):
             raise Usage(message, "Choose one view per call: --entry=ID, --file=PATH, --cursor=MARKER or --detail.")
-        view = r"--(?:account|accounts|cell|reconcile)"
+        view = r"--(?:account|accounts|cell|reconcile|issues)"
         if re.fullmatch(rf"argument {view}: not allowed with argument {view}", message):
-            raise Usage(message, "Choose one of --accounts, --account=CODE, --cell=MARKER or --reconcile=VIEW.")
+            raise Usage(message, "Choose one of --accounts, --account=CODE, --cell=MARKER, --issues=CODE or --reconcile=VIEW.")
+        if message == "one of the arguments --document --bank-preview is required" or re.fullmatch(
+                r"argument --(?:document|bank-preview): not allowed with argument --(?:document|bank-preview)", message):
+            raise Usage("select one source mode", "Use --document OID for ledger work or --bank-preview for a statement.")
         if match := re.match(r"argument (--[a-z-]+):", message):
             flag = match[1]
             action = self._option_string_actions[flag]
@@ -1562,13 +1662,14 @@ def main(argv=None):
     mode.add_argument("--detail", action="store_true", help="expand citations, issues, matches and native mappings")
     mode.add_argument("--entry", help="explain an exact ledger entry ID across all sources and proposed matches")
     mode.add_argument("--file", help="expand a relative files[].path with cross-file issues and proposals")
-    mode.add_argument("--cursor", help="resume 12 sources, cash movements, account cells or legs via next_argv")
+    mode.add_argument("--cursor", help="resume 12 sources, issues, cash movements, account cells or legs via next_argv")
     pages = parser.add_mutually_exclusive_group()
     pages.add_argument("--reconcile", choices=("unresolved", "all"),
                        help="page both sides of --cash-account, with citations and per-unit differences")
     pages.add_argument("--accounts", action="store_true", help="page debits, credits and net by source and account")
     pages.add_argument("--account", help="same as --accounts for one exact account code, across entities and units")
     pages.add_argument("--cell", help="read a source movement's legs via read_argv + cells[].selector_argv")
+    pages.add_argument("--issues", help="page all review items with --issues=all or select a code from counts.issues")
     parser.add_argument("--group", help="read complete entries via the file, table or rehearsal group_argv")
     parser.add_argument("--table", help="exact worksheet part or delimited table supplied by tables[].group_argv")
     parser.add_argument("--expect-manifest", help="refuse a changed relative path or file digest (exit 8)")
@@ -1585,11 +1686,14 @@ def main(argv=None):
         target = args.pop("file")
         cursor = args.pop("cursor")
         review = args.pop("reconcile")
+        issues = args.pop("issues")
         account = args.pop("account")
         cell = args.pop("cell")
         movements = args.pop("accounts") or account is not None or cell is not None
         group = args.pop("group")
         table = args.pop("table")
+        if issues is not None and (target is not None or entry is not None or args["detail"] or group is not None):
+            raise Usage("competing source views", "Use --issues=all or --issues=CODE alone with scan options.")
         if movements and (target is not None or entry is not None or args["detail"] or group is not None):
             raise Usage("competing source views", "Use --accounts, --account=CODE or --cell alone with scan options.")
         if account is not None and (not account.strip() or len(account) > 512):
@@ -1604,7 +1708,7 @@ def main(argv=None):
         if group is not None and (target is None or expected is None):
             raise Usage("--group needs --file and --expect-manifest",
                         "Run files[].group_argv or the ranged rehearsal's group_argv without a shell.")
-        if entry is not None or target is not None or review or movements:
+        if entry is not None or target is not None or review or movements or issues is not None:
             args["detail"] = True
         result = scan(**args)
         if result["event"] == "error":
@@ -1615,7 +1719,9 @@ def main(argv=None):
                 "message": "source inventory changed",
                 "fix": "check source paths and SHA-256 digests against an independently retained inventory",
             }), 8)
-        if movements:
+        if issues is not None:
+            result = issue_page(result, args["directory"], issues, cursor)
+        elif movements:
             result = account_page(result, args["directory"], account, cell, cursor)
         elif review:
             result = reconciliation_page(result, args["directory"], review, cursor)

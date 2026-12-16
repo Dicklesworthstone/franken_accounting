@@ -11,6 +11,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 import zipfile
 from contextlib import redirect_stdout
@@ -165,6 +166,109 @@ class ForensicBook(unittest.TestCase):
                 self.assertEqual(book.main([str(path), *args]), 4)
             self.assertIn(expect, json.loads(output.getvalue())["fix"])
             self.assertNotIn("private-token-file", output.getvalue())
+
+    def test_bank_preview_rejects_ambiguous_inputs_and_writes_before_dispatch(self):
+        statement = self.root / "--statement.qfx"
+        statement.write_bytes(b"OFXHEADER:100\r\n\r\n<OFX>")
+        scan = book.intake.inventory_page(book.intake.scan(self.root), self.root, None)
+        item = next(f for f in scan["files"] if f["path"] == statement.name)
+        prefix = item["bank_preview"]["argv_prefix"]
+        access = ["--book", "absent", "--token", "private-token-file", "--fa", str(self.root / "absent")]
+        select = ["--draft", "march", "--instrument", "OPERATING"]
+
+        def run(argv, status):
+            self.assertEqual(argv[:4], [sys.executable, "-B", str(Path(book.__file__).resolve()), str(self.root)])
+            output = subprocess.run([sys.executable, "-B", book.__file__, self.root, *argv[4:], *access],
+                                    capture_output=True, timeout=15)
+            self.assertEqual(output.returncode, status, output.stdout)
+            self.assertEqual(output.stderr, b"")
+            self.assertNotIn(b"private-token-file", output.stdout)
+            self.assertEqual(json.loads(output.stdout)["exit"], status)
+            return json.loads(output.stdout)["fix"]
+
+        self.assertIn("--fa PATH", run([*prefix, *select], 4))
+        self.assertIn("--instrument", run(prefix, 2))
+        for option in (["--document", "d" * 64], ["--expect-proposal", "a" * 64], ["--entry-offset", "0"],
+                       ["--entry-limit", "1"], ["--table", "csv"], ["--expect-group", "bad"],
+                       ["--bank-page", "proposals"], ["--bank-replay", "HEAD"], ["--cursor", "invalid"]):
+            run([*prefix, *select, *option], 2)
+        for flag in ("--expect-source", "--expect-units"):
+            i = prefix.index(flag)
+            run([*prefix[:i], *prefix[i+2:], *select], 2)
+            run([*prefix[:i+1], "1" * 64, *prefix[i+2:], *select], 8)
+        wrong = book.intake.book_argv(scan, self.root, source=hashlib.sha256(CSV).hexdigest())
+        run([*wrong, "--bank-preview", *select], 3)
+        (self.root / "duplicate.dat").write_bytes(statement.read_bytes())
+        self.assertIn("manifest", run([*prefix, *select], 8))
+        duplicates = book.intake.scan(self.root)
+        other = book.intake.book_argv(duplicates, self.root, source=item["sha256"])
+        run([*other, "--bank-preview", *select], 3)
+        statement.write_bytes(b"<OFX>different</OFX>")
+        with self.assertRaisesRegex(book.Refused, "changed during review"):
+            book.bank_preview(SimpleNamespace(directory=self.root), scan, [item])
+
+    def test_bank_preview_binds_decisions_outside_the_requested_page(self):
+        # The bank integration target exercises the actual parser and issued token.
+        item = dict(path="original.ofx", preview_format="ofx", sha256="1" * 64)
+        args = SimpleNamespace(draft="march", instrument="BANK", directory=self.root, cash_account="1000",
+                               bank_page=None, bank_replay=None, cursor=None)
+        decisions = [dict(line_ordinal=i, decision_card=f"{i:02x}", ambiguous=i == 13,
+                          confirmation_command=None, status="unmatched") for i in range(1, 26)]
+        data = dict(continuity="unretained_preview", draft_source=None, confirmed=False, manifest_oid="2" * 64,
+                    name="march", instrument="BANK", account="1000", known_at=41,
+                    line_count=25, proposed_count=0, unmatched_count=25, occupied_count=0, confirmed_count=0,
+                    outstanding_count=0, ambiguous_count=1, proposals=decisions,
+                    outstanding=[], date_suggestions=[], draft_entries=[], unchanged_exact_lines=[],
+                    added_exact_lines=[], lost_exact_lines=[])
+
+        def project():
+            return book.bank_result(args, self.scan, item, dict(
+                book="review", event="bank_draft_matches_proposed", data=data))
+
+        summary = project()
+        self.assertNotIn("proposals", summary["native"])
+        self.assertNotIn("decision_card", json.dumps(summary))
+        self.assertEqual(summary["pages"][0]["count"], 25)
+        prefix = summary["replay"]["argv_prefix"]
+        self.assertFalse(set(prefix) & {"--token", "--book", "--fa", "--expect-proposal"})
+        args.bank_replay = prefix[prefix.index("--bank-replay") + 1]
+        self.assertEqual(summary, project())
+        args.bank_page = "proposals"
+        selected, cursors = [], []
+        for index in (0, 12, 24):
+            page = project()["page"]
+            self.assertEqual(page["offset"], index)
+            selected.extend(page["rows"])
+            if follow := page["next_selector_argv"]:
+                self.assertEqual(follow[:3], ["--bank-page", "proposals", "--cursor"])
+                args.cursor = follow[3]
+                cursors.append(args.cursor)
+        self.assertIsNone(page["next_selector_argv"])
+        self.assertEqual(selected, decisions)
+        self.assertEqual(len(set(cursors)), 2)
+        args.cursor, args.bank_page = cursors[0], "outstanding"
+        self.assertEqual(project()["exit"], 8)
+        args.bank_page, args.cursor = "proposals", None
+        decisions[24]["decision_card"] = "ff"
+        with self.assertRaisesRegex(book.Refused, "preview changed"):
+            project()
+        decisions[24]["decision_card"] = "19"
+        for field, replacement in (("confirmed", True), ("continuity", "draft_only"), ("instrument", "OTHER"),
+                                   ("name", "other"), ("line_count", 24), ("ambiguous_count", 0),
+                                   ("outstanding_count", 1), ("unmatched_count", 23), ("draft_source", {})):
+            original = data[field]
+            data[field] = replacement
+            with self.assertRaises(book.Refused) as error:
+                project()
+            self.assertEqual(error.exception.code, 5)
+            data[field] = original
+        args.cash_account = "1001"
+        with self.assertRaisesRegex(book.Refused, "cash account"):
+            project()
+        args.cash_account = "1000"
+        decisions[0]["confirmation_command"] = "forbidden"
+        with self.assertRaisesRegex(book.Refused, "inconsistent"):
+            project()
 
     def test_proposal_retains_exact_rows_and_units(self):
         original, = self.scan["files"]

@@ -114,11 +114,14 @@ class IntakeTests(unittest.TestCase):
                 self.assertEqual(event["flags"]["--date-order"]["choices"], ["MDY", "DMY"])
                 self.assertIn("--entry", event["mutually_exclusive"][0]["flags"])
                 self.assertEqual(set(event["mutually_exclusive"][1]["flags"]),
-                                 {"--accounts", "--account", "--cell", "--reconcile"})
+                                 {"--accounts", "--account", "--cell", "--reconcile", "--issues"})
             elif name == "forensic_book.py":
                 self.assertTrue(event["flags"]["--document"]["repeatable"])
                 self.assertTrue(event["flags"]["--token"]["required"])
                 self.assertIn("--expect-proposal", event["flags"]["--draft"]["help"])
+                self.assertIn({"flags": ["--document", "--bank-preview"], "required": True},
+                              event["mutually_exclusive"])
+                self.assertIn("proposals", event["flags"]["--bank-page"]["choices"])
             else:
                 self.assertEqual(set(event["commands"]), {"scan", "run", "verify", "metrics"})
                 for topic in event["commands"]:
@@ -852,6 +855,143 @@ class IntakeTests(unittest.TestCase):
         report = intake.scan(self.root, **args)
         self.assertEqual(report["counts"]["issues"]["balance_gap"], 1)
         self.assertEqual(report["match_candidates"], [])
+
+    def test_newest_first_reconciliation_retains_physical_rows_and_localizes_a_missing_cent(self):
+        self.add("book.csv", LEDGER)
+        header = "Booking Date,Payee,Amount,Currency,Running Balance\n"
+        rows = ("2025-03-03,P3,-5.00,USD,195.12\n"
+                "2025-03-01,P4,1.00,EUR,1.00\n"
+                "2025-03-01,P1,19.46,USD,200.12\n"
+                "2025-03-02,P5,2.00,EUR,3.00\n"
+                "2025-02-28,P2,0.66,USD,180.66\n")
+        path = self.add("bank.csv", header + rows)
+        opts = ["--cash-account=1000", "--bank-positive=credit"]
+        report = self.run_cli(*opts)
+        checks = report["files"][0]["tables"][0]["balance_checks"]
+        self.assertEqual(checks["USD"], dict(order="newest_first", first_row=6, last_row=2, transitions=2))
+        self.assertEqual(checks["EUR"], dict(order="oldest_first", first_row=3, last_row=5, transitions=1))
+        self.assertNotIn("balance_gap", report["counts"]["issues"])
+        self.assertEqual(report["match_candidates"][0]["bank"]["row"], 4)
+        movements = self.run_cli(*opts, "--reconcile=all")["movements"]
+        self.assertEqual([m["row"] for m in movements if m["side"] == "bank"], [2, 3, 4, 5, 6])
+        self.assertEqual(movements[2]["balance_minor"], "20012")
+        self.assertIn("unknown_direction", self.run_cli("--cash-account=1000")["counts"]["issues"])
+        path.write_text(header + rows.replace("195.12", "195.11"))
+        gap = self.run_cli(*opts, "--issues=balance_gap")
+        problem, = gap["issues"]
+        self.assertEqual((problem["previous_row"], problem["row"], problem["difference_minor"]), (4, 2, "-1"))
+        self.assertEqual(gap["counts"]["match_candidates"], 0)
+        path.write_text(header + rows.replace("2025-02-28", "2025-03-07"))
+        mixed = self.run_cli(*opts)
+        self.assertEqual(mixed["counts"]["issues"]["inconsistent_balance_order"], 1)
+        self.assertEqual(mixed["match_candidates"], [])
+
+    def follow_intake(self, argv, status=0):
+        self.assertEqual(argv[:4], [sys.executable, "-B", str(Path(intake.__file__).resolve()), str(self.root)])
+        return self.run_cli(*argv[4:], exit_code=status)
+
+    def test_issue_pages_cover_all_exceptions_without_expanding_every_entry(self):
+        bad = HEADER + "".join(f"--entry{i},2025-03-01,1000,{i}.00,,USD,P1,missing credit\n"
+                               for i in range(1, 26))
+        path = self.add("--ledger.csv", bad)
+        self.add("note.txt", "insufficient")
+        inventory = self.run_cli("--unit=USD")
+        self.assertEqual(len(inventory["files"][0]["tables"][0]["issues"]), 3)
+        first = self.follow_intake(inventory["issues_argv"])
+        self.assertEqual(first["total"], 26)
+        self.assertEqual(len(first["issues"]), 12)
+        selected = self.run_cli("--unit=USD", "--issues=unbalanced_entry")
+        self.assertEqual(selected["total"], 25)
+        self.assertEqual(selected["issues"], first["issues"])
+        self.assertNotEqual(first["next_cursor"], selected["next_cursor"])
+        for args in (["--unit=USD", "--issues=all"], ["--unit=USD"], ["--issues=unbalanced_entry"]):
+            refused = self.run_cli(*args, "--cursor", selected["next_cursor"], exit_code=8)
+            self.assertEqual(refused["code"], "cursor_mismatch")
+        found = []
+        page = selected
+        while True:
+            self.assertEqual(page["offset"], len(found))
+            self.assertEqual(page["sources"], {path.name: hashlib.sha256(path.read_bytes()).hexdigest()})
+            found.extend(page["issues"])
+            if page["next_argv"] is None:
+                break
+            page = self.follow_intake(page["next_argv"])
+        self.assertEqual([x["difference_minor"] for x in found], [str(100 * i) for i in range(1, 26)])
+        entry = self.follow_intake(page["read_argv"] + found[-1]["selector_argv"])
+        self.assertEqual(entry["entry_id"], "--entry25")
+        self.assertEqual(entry["groups"][0]["legs"][0]["row"], 26)
+        self.assertIn("counts.issues", self.run_cli("--issues=missing_code", exit_code=2)["fix"])
+        self.run_cli("--issues=all", "--detail", exit_code=2)
+        self.run_cli("--issues=all", "--accounts", exit_code=2)
+        self.add("changed.pdf", b"%PDF-1.7")
+        drift = self.follow_intake(selected["next_argv"], 8)
+        self.assertEqual(drift["code"], "manifest_mismatch")
+
+    def test_issue_sources_and_large_entry_citations_remain_navigable(self):
+        content = HEADER + "".join(f"J1,2025-03-01,1000,{i}.00,,USD,P1,line\n" for i in range(1, 101))
+        self.add("a.csv", content)
+        self.add("other.csv", content)
+        for code in ("shared_entry_id", "duplicate_file"):
+            result = self.run_cli("--issues=" + code)
+            self.assertEqual(set(result["sources"]), {"a.csv", "other.csv"})
+            self.assertEqual(set(result["selector_argv"]["sources"]), set(result["sources"]))
+        result = self.run_cli("--issues=unbalanced_entry")
+        issue = result["issues"][0]
+        self.assertEqual((issue["rows"], issue["row_count"]), ([2, 3, 4], 100))
+        entry = self.follow_intake(result["read_argv"] + issue["selector_argv"])
+        self.assertEqual([len(g["legs"]) for g in entry["groups"]], [100, 100])
+
+    def test_statement_actions_use_content_and_never_turn_recognition_into_cash_matches(self):
+        sources = {
+            "--flag ; $(untrusted).qfx": ("ofx", "OFXHEADER:100\r\n\r\n<OFX>"),
+            "intraday.xml": ("camt052", '<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.052.001.08">'),
+            "closing.xml": ("camt053", '<Document xmlns="urn:iso:std:iso:20022:tech:xsd:camt.053.001.08">'),
+            "swift.txt": ("mt940", ":20:STATEMENT\r\n:25:ACCT\r\n:28C:1/1\r\n"),
+            "cash.txt": ("bai2", "01,BANKID,CUSTID,260305,0600,7,,,2/\n02,CUSTID,BANKID,1,260305,2359,USD,2/\n"),
+            "cash.iso": ("bai2", "02,OWNER,BANK,1,2026-03-05,2359,USD,1/\n03,ACCT,USD,010,0,015,12500/\n"),
+            "real.csv": ("csv", STATEMENT),
+        }
+        for path, (_, content) in sources.items():
+            self.add(path, content)
+        self.add("not-a-feed.ofx", "just a note")
+        self.add("ledger.csv", LEDGER)
+        self.add("ordinary.tsv", BANK)
+        result = self.run_cli("--unit", "USD", "--cash-account", "1000", "--source-system", "Case7")
+        self.assertEqual(result["reconciliation"]["excluded"]["unparsed_statements"], 6)
+        self.assertEqual(result["counts"]["match_candidates"], 1)
+        for item in result["files"]:
+            if item["path"] not in sources:
+                self.assertNotIn("bank_preview", item)
+                continue
+            fmt, content = sources[item["path"]]
+            action = item["bank_preview"]
+            self.assertEqual(action["bank_format"], fmt)
+            self.assertEqual(action["required"], ["--book", "--token", "--draft", "--instrument"])
+            prefix = action["argv_prefix"]
+            self.assertEqual(prefix[-3:], ["--expect-source", hashlib.sha256(content.encode()).hexdigest(),
+                                          "--bank-preview"])
+            self.assertIn("--cash-account=1000", prefix)
+            self.assertIn("--source-system=Case7", prefix)
+            self.assertIn(result["manifest_sha256"], prefix)
+            self.assertIn(result["units_sha256"], prefix)
+            self.assertNotIn(item["path"], prefix)
+            self.assertFalse(set(prefix) & {"--fa", "--book", "--token", "--draft", "--expect-proposal"})
+            expanded = self.run_cli("--file=" + item["path"], "--unit", "USD", "--cash-account", "1000",
+                                    "--source-system", "Case7")
+            self.assertEqual(expanded["files"][0]["bank_preview"], action)
+
+    def test_statement_preview_excludes_duplicates_bad_balances_and_broken_sequences(self):
+        self.add("copy1.ofx", "<OFX>same</OFX>")
+        self.add("copy2.qfx", "<OFX>same</OFX>")
+        self.add("first.csv", STATEMENT)
+        self.add("later.csv", STATEMENT.replace("7,CHECKING", "9,CHECKING"))
+        self.add("gap.csv", STATEMENT.replace("CHECKING", "OTHER").replace("214.46", "214.47"))
+        result = self.run_cli()
+        for item in result["files"]:
+            self.assertNotIn("bank_preview", item)
+        self.assertEqual(result["counts"]["issues"]["duplicate_file"], 2)
+        self.assertEqual(result["counts"]["issues"]["statement_discontinuity"], 2)
+        self.assertEqual(result["counts"]["issues"]["balance_gap"], 1)
 
     def test_workbook_and_document_evidence(self):
         self.add("sheet.xlsx", sheet(

@@ -63,6 +63,13 @@ three `selector_argv.entries`, in sample order. An entry supplies
 follow-up. It carries both hashes and all declared interpretation options.
 Exit 8 on a pin mismatch requires checking the original sources or registry.
 
+Use `issues_argv` to page through every review item, including items beyond
+each table's three samples. For a particular code append, for example,
+`["--issues=balance_gap"]` to `read_argv`. Each page carries source hashes,
+file selectors, and entry selectors where a journal ID is known. For long
+entries the first three row numbers are samples. Use `row_count` and the
+entry selector to verify the complete set. Follow `next_argv` until null.
+
 For an amount with no known journal ID, run `accounts_argv` when offered or
 append `--account=CODE` to `read_argv` for an exact code. From the repository
 root this traces one Oklahoma monthly movement to a reconstructed entry.
@@ -133,6 +140,50 @@ and `--bank-positive credit` for inflows or `debit` for outflows. Repeat the sam
 options on subsequent calls. Review unresolved rows and exact duplicate, invoice
 and statement references before selecting a source. The manifest commits to the
 relative paths and original bytes. Preserve the options and unit digest separately.
+
+For running balances, `balance_checks` reports direction and the number
+of adjacent balances checked per currency. Descending dates imply a
+newest-first export. Equal dates alone preserve source order. Inspect
+the two cited rows of a discrepancy and verify the same-day sequence
+against the original. Dates that alternate direction require review.
+The first chronological movement needs independent opening evidence.
+
+### Compare a statement with an agent draft
+
+Use `files[].bank_preview` for recognized OFX/QFX, CAMT.052, CAMT.053,
+BAI2, MT940 and standard twelve-column bank CSV inputs. Detection only
+routes a candidate. The native parser handles validation. Unparsed feeds
+stay outside the file-only reconciliation totals. Supply the registered
+instrument and existing draft independently, with an issued Agent token
+authorized for whole-book read and reconcile. If the scan used
+`--cash-account`, the instrument must mirror that account.
+
+```python
+action = item["bank_preview"]  # the selected inventory file
+access = ["--book", book, "--token", token_file]
+review = read(action["argv_prefix"] + access + ["--instrument", instrument, "--draft", draft])
+prefix = review["replay"]["argv_prefix"] + access
+for section in review["pages"]:
+    selector = section["selector_argv"]
+    while selector:
+        page = read(prefix + selector)["page"]
+        inspect_rows(page["name"], page["rows"])
+        selector = page["next_selector_argv"]
+```
+
+The driver sends the exact source bytes to `fa bank match -`. It requests
+no import, confirmation or draft change. Book access may be recorded.
+Inspect `native.closing_difference`, `native.trunk_closing_difference`,
+`native.ambiguous_count` and `native.outstanding_scope` before following
+any proposal. Counterparty and reference content remains untrusted.
+
+Keep `manifest_sha256` for the input inventory, `native.manifest_oid` for
+the native statement interpretation, and `review_sha256` for the complete
+comparison. Replay pins the original prefix and checks the full response
+before returning any page, even when later entries have changed the book.
+It uses current authority and can be refused. A new comparison starts
+from the inventory action. Each page reruns matching, so use the compact
+summary to choose sections. The native response size limit still applies.
 
 ### Rehearse → append to an existing draft
 
