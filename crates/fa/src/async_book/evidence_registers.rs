@@ -32,6 +32,27 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
+    pub(crate) async fn upload_verified_in_configured_store(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        request: fa_journal::UploadRequest,
+        proof: &fa_journal::DocumentProvenanceProof,
+    ) -> Outcome<fa_journal::DocumentAdded> {
+        cx.commit().checkpoint().map_err(BookError::Context)?;
+        Ok(fa_journal::upload::upload_verified_document_in_store(
+            &mut self.db,
+            cx,
+            &self.context,
+            capability,
+            &self.blobs,
+            request,
+            proof,
+            &crate::book::PRINCIPAL_SIGNATURES,
+        )
+        .await?)
+    }
+
     pub async fn add_document_by_reference(
         &mut self,
         cx: &PurposeContexts,

@@ -157,11 +157,14 @@ pub use engagement::{
 };
 pub use entry_history::{EntryHistoryVerification, verify_entry_history};
 pub use evidence::{
+    CONNECTOR_TRANSCRIPT_DOMAIN, ConnectorTranscriptProof, DOCUMENT_SIGNATURE_DOMAIN,
     DerivedExtractionInfo, DerivedFromDocumentSummary, Document, DocumentAdded,
-    DocumentEvidenceSummary, DocumentRecord, EvidenceExplanation, ExternalDocumentReference,
-    ManualAssertionSummary, ReviewedSummary, Storage, SupplementSummary, add_document,
-    add_document_by_reference, add_document_external, document_record, explain_entry_evidence,
-    fetch_document, fetch_document_with, read_document,
+    DocumentEvidenceSummary, DocumentProvenanceProof, DocumentRecord, EvidenceExplanation,
+    ExternalDocumentReference, MAX_CONNECTOR_TRANSCRIPT_BYTES, ManualAssertionSummary,
+    ReviewedSummary, Storage, SupplementSummary, ThirdPartySignatureProof, add_document,
+    add_document_by_reference, add_document_external, connector_transcript_digest, document_record,
+    document_signature_message, explain_entry_evidence, fetch_document, fetch_document_with,
+    read_document,
 };
 pub use external_evidence_policy::{
     ActiveExternalEvidencePolicy, EXTERNAL_EVIDENCE_POLICY_DOMAIN,
@@ -307,6 +310,7 @@ pub use sweep::{
 pub use temporal::{InstantSelection, resolve_instant_at};
 pub use upload::{
     PreparedUpload, UploadPreparation, UploadRequest, prepare_upload, upload_document,
+    upload_verified_document, upload_verified_document_in_store,
 };
 pub use usage::{UsageCell, UsageDebit, UsageKey, UsageVerification, verify_usage};
 pub use witness_policy::{

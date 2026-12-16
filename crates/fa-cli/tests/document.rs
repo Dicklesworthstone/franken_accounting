@@ -4008,3 +4008,292 @@ fn external_evidence_policy_cli_lifecycle_by_reference_and_doctrine8_pins() -> s
     assert!(pinned_head.contains("\"coordinate\":null"), "{pinned_head}");
     Ok(())
 }
+
+/// Real-binary E2E proof for `fa-81lu` (plan §9.3, Appendix A `TrustAnchorSet`):
+/// - Activating a journaled `WitnessPolicy` (`TrustAnchorSet`) via CLI;
+/// - Importing a `BankStatement` signed with real RFC 8032 Ed25519 by a trusted
+///   key grades `ThirdPartySigned` (`self_sourced: false`);
+/// - Importing with an unknown Ed25519 key refuses `FA-REF-084` (exit 3);
+/// - Importing with `--connector fa-import:1 --transcript ...` grades
+///   `Connector` (`self_sourced: false`), while an unregistered connector refuses
+///   `FA-REF-084` (exit 3);
+/// - Posting an entry citing only the `ThirdPartySigned` bank statement shows
+///   `ThirdPartySigned` in `fa explain evidence` and produces 0 findings in
+///   `fa procedure run jet.self_sourced_evidence`.
+#[test]
+fn signed_bank_statement_and_connector_provenance_round_trip() -> std::io::Result<()> {
+    let dir = tmp("third-party-signed")?;
+    let book = dir.join("book");
+    ok(
+        &book,
+        &["book", "create", "--name", "Signed Bank Co", "--json"],
+    );
+    let chart = write(
+        &dir,
+        "chart.json",
+        br#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&book, &["chart", "import", &chart, "--json"]);
+    ok(
+        &book,
+        &["period", "create", "--fiscal-year", "2026", "--json"],
+    );
+    ok(&book, &["period", "open", "FY2026-P03", "--json"]);
+
+    let info = ok(&book, &["book", "info", "--json"]);
+    let book_id_hex = field(&info, "book_id").expect("book_id");
+    let book_id_bytes: [u8; 16] = (0..16)
+        .map(|i| u8::from_str_radix(&book_id_hex[2 * i..2 * i + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("16-byte book_id");
+    let book_id = fa_model::Id128(book_id_bytes);
+
+    let to_hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+
+    let trusted_sk = fa_notary::sign::ed25519::SigningKey::from_seed(&[0x51; 32]);
+    let trusted_pk = trusted_sk.public_key();
+    let trusted_pk_hex = to_hex(&trusted_pk);
+    let unknown_sk = fa_notary::sign::ed25519::SigningKey::from_seed(&[0x52; 32]);
+    let unknown_pk = unknown_sk.public_key();
+    let unknown_pk_hex = to_hex(&unknown_pk);
+
+    // Activate TrustAnchorSet (WitnessPolicy) containing trusted_pk under dual Human control.
+    let wp_plan = dir.join("wp.plan").display().to_string();
+    let witness_spec = format!("{trusted_pk_hex}:bank-signer");
+    let planned = ok(
+        &book,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--witness",
+            &witness_spec,
+            "--quorum",
+            "1",
+            "--reason",
+            "admit bank signing key",
+            "--dry-run",
+            "--plan-out",
+            &wp_plan,
+            "--grant",
+            "rule_change",
+            "--as",
+            "operator",
+            "--json",
+        ],
+    );
+    let wp_digest = field(&planned, "proposal_digest").expect("wp proposal_digest");
+    let app1 = ok(
+        &book,
+        &[
+            "approve",
+            "--proposal",
+            wp_digest,
+            "--as",
+            "controller",
+            "--json",
+        ],
+    );
+    let app2 = ok(
+        &book,
+        &[
+            "approve",
+            "--proposal",
+            wp_digest,
+            "--as",
+            "auditor",
+            "--json",
+        ],
+    );
+    let v1 = field(&app1, "approval_vid").expect("approval 1");
+    let v2 = field(&app2, "approval_vid").expect("approval 2");
+    ok(
+        &book,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--plan",
+            &wp_plan,
+            "--approval",
+            v1,
+            "--approval",
+            v2,
+            "--grant",
+            "rule_change",
+            "--as",
+            "operator",
+            "--json",
+        ],
+    );
+
+    let bank_bytes = b"date,memo,amount\n2026-03-15,March rent,-1500.00\n";
+    let bank_path = write(&dir, "bank.csv", bank_bytes);
+    let policy = fa_registry::evidence_policy::EvidencePolicy::embedded().unwrap();
+    let bank_kind = policy.kind_by_name("BankStatement").unwrap().tag;
+    let commit = fa_journal::evidence::doc_commit(bank_kind, bank_bytes);
+    let msg = fa::document_signature_message(book_id, &commit);
+
+    // Planted negative 1: missing --signature reports the exact signing payload (exit 2).
+    let (missing_sig_code, missing_sig_out, _) = fa(
+        &book,
+        &[
+            "document",
+            "add",
+            &bank_path,
+            "--kind",
+            "BankStatement",
+            "--mime",
+            "text/csv",
+            "--signer-key",
+            &trusted_pk_hex,
+            "--json",
+        ],
+    );
+    assert_eq!(missing_sig_code, 2, "{missing_sig_out}");
+    assert!(
+        missing_sig_out.contains(&to_hex(&msg)),
+        "usage error should include exact fa:document-signature:v1 payload: {missing_sig_out}"
+    );
+
+    // Planted negative 2: signature by an unknown Ed25519 key refuses FA-REF-084 (exit 3).
+    let unknown_sig_hex = to_hex(&unknown_sk.sign(&msg));
+    refused(
+        &book,
+        &[
+            "document",
+            "add",
+            &bank_path,
+            "--kind",
+            "BankStatement",
+            "--mime",
+            "text/csv",
+            "--signer-key",
+            &unknown_pk_hex,
+            "--signature",
+            &unknown_sig_hex,
+            "--json",
+        ],
+        "FA-REF-084",
+        3,
+    );
+
+    // Positive: signature by active TrustAnchorSet key grades ThirdPartySigned.
+    let trusted_sig_hex = to_hex(&trusted_sk.sign(&msg));
+    let signed_doc = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &bank_path,
+            "--kind",
+            "BankStatement",
+            "--mime",
+            "text/csv",
+            "--signer-key",
+            &trusted_pk_hex,
+            "--signature",
+            &trusted_sig_hex,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        field(&signed_doc, "grade"),
+        Some("ThirdPartySigned"),
+        "{signed_doc}"
+    );
+    assert_eq!(
+        field(&signed_doc, "self_sourced"),
+        Some("false"),
+        "{signed_doc}"
+    );
+    let bank_oid = field(&signed_doc, "oid")
+        .expect("signed bank oid")
+        .to_string();
+
+    // Positive & planted negative for Connector provenance grade.
+    let feed_path = write(
+        &dir,
+        "feed.csv",
+        b"date,memo,amount\n2026-03-16,Connector pull,250.00\n",
+    );
+    refused(
+        &book,
+        &[
+            "document",
+            "add",
+            &feed_path,
+            "--kind",
+            "BankStatement",
+            "--mime",
+            "text/csv",
+            "--connector",
+            "unregistered-feed:1",
+            "--transcript",
+            "batch=1",
+            "--json",
+        ],
+        "FA-REF-084",
+        3,
+    );
+    let conn_doc = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &feed_path,
+            "--kind",
+            "BankStatement",
+            "--mime",
+            "text/csv",
+            "--connector",
+            "fa-import:1",
+            "--transcript",
+            "batch=2026-03-16T00:00Z",
+            "--json",
+        ],
+    );
+    assert_eq!(field(&conn_doc, "grade"), Some("Connector"), "{conn_doc}");
+    assert_eq!(
+        field(&conn_doc, "self_sourced"),
+        Some("false"),
+        "{conn_doc}"
+    );
+
+    // Post an Original entry citing ONLY the ThirdPartySigned bank statement;
+    // verify `fa explain evidence` reports ThirdPartySigned and
+    // `jet.self_sourced_evidence` produces zero findings.
+    let intent_path = write(
+        &dir,
+        "rent.json",
+        format!(r#"{{"idempotency_key":"signed-bank-rent",{RENT}}}"#).as_bytes(),
+    );
+    let posted = ok(
+        &book,
+        &[
+            "post",
+            "--intent",
+            &intent_path,
+            "--evidence",
+            &bank_oid,
+            "--json",
+        ],
+    );
+    let entry_vid = field(&posted, "vid").expect("posted entry vid").to_string();
+    let explained = ok(
+        &book,
+        &["explain", "evidence", "--entry", &entry_vid, "--json"],
+    );
+    assert!(
+        explained.contains("\"grade\":\"ThirdPartySigned\""),
+        "{explained}"
+    );
+    let jet = ok(
+        &book,
+        &["procedure", "run", "jet.self_sourced_evidence", "--json"],
+    );
+    assert!(
+        jet.contains("\"finding_count\":0"),
+        "ThirdPartySigned evidence must not be flagged as self-sourced: {jet}"
+    );
+    Ok(())
+}

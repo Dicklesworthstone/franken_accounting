@@ -15,7 +15,11 @@ mod external_policy;
 use crate::json::{Json, obj, s};
 use fa::{BookError, PostIntent};
 use fa_journal::custody::CustodyBody;
-use fa_journal::evidence::{Document, document_vid, self_sourced};
+use fa_journal::evidence::{
+    ConnectorTranscriptProof, Document, DocumentProvenanceProof, ThirdPartySignatureProof,
+    connector_transcript_digest, doc_commit, document_signature_message, document_vid,
+    self_sourced,
+};
 use fa_journal::redaction::{DocumentRead, ViewChunk};
 use fa_model::{
     ApprovalRef, Erasable, EvidenceRef, Oid, Reader, Writer, account_vid, principal_vid,
@@ -347,6 +351,41 @@ fn show_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     Ok(())
 }
 
+fn hex64(text: &str, what: &str) -> Result<[u8; 64], Fail> {
+    let bad = || {
+        usage(
+            format!("{what}: `{text}` is not 128 hex digits"),
+            "supply a 64-byte RFC 8032 Ed25519 signature encoded as 128 lowercase hex digits",
+        )
+    };
+    if text.len() != 128 || !text.is_ascii() {
+        return Err(bad());
+    }
+    let mut out = [0u8; 64];
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[2 * i..2 * i + 2], 16).map_err(|_| bad())?;
+    }
+    Ok(out)
+}
+
+fn parse_connector_spec(text: &str) -> Result<(String, String), Fail> {
+    let Some((name, version)) = text.split_once(':') else {
+        return Err(usage(
+            format!("--connector `{text}` must be `<name>:<version>` (e.g. `fa-import:1`)"),
+            "pass a registered connector from intake_sources.toml as `<name>:<version>`",
+        ));
+    };
+    if name.is_empty() || version.is_empty() || version.contains(':') {
+        return Err(usage(
+            format!(
+                "--connector `{text}` must be `<name>:<version>` with non-empty name and version"
+            ),
+            "pass a registered connector from intake_sources.toml as `<name>:<version>`",
+        ));
+    }
+    Ok((name.to_string(), version.to_string()))
+}
+
 fn add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let path = args.positional.get(2).ok_or_else(|| {
@@ -355,6 +394,36 @@ fn add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ADD_EXAMPLE,
         )
     })?;
+    let signer_key_arg = args.flag("--signer-key");
+    let signature_arg = args.flag("--signature");
+    let connector_arg = args.flag("--connector");
+    let transcript_arg = args.flag("--transcript");
+    let digest_arg = args.flag("--digest");
+
+    let has_sig_proof = signer_key_arg.is_some() || signature_arg.is_some();
+    let has_conn_proof =
+        connector_arg.is_some() || transcript_arg.is_some() || digest_arg.is_some();
+    if has_sig_proof && has_conn_proof {
+        return Err(usage(
+            "cannot combine --signer-key/--signature with --connector/--transcript",
+            "supply either ThirdPartySigned proof (--signer-key + --signature) or Connector proof (--connector + --transcript)",
+        ));
+    }
+    if has_conn_proof && (connector_arg.is_none() || transcript_arg.is_none()) {
+        return Err(usage(
+            "--connector and --transcript must be supplied together for Connector provenance",
+            "pass --connector <name>:<version> --transcript <canonical-transcript>",
+        ));
+    }
+    let parsed_signer_key = signer_key_arg
+        .map(|k| hex32(k, "--signer-key"))
+        .transpose()?;
+    let parsed_signature = signature_arg
+        .map(|sig| hex64(sig, "--signature"))
+        .transpose()?;
+    let parsed_connector = connector_arg.map(parse_connector_spec).transpose()?;
+    let parsed_digest = digest_arg.map(|d| hex32(d, "--digest")).transpose()?;
+
     let policy = policy()?;
     let kind_name = args.flag("--kind").unwrap_or("Other");
     let kind = policy.kind_by_name(kind_name).ok_or_else(|| {
@@ -379,7 +448,71 @@ fn add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     })?;
     crate::intake_provenance::check_mime(&policy, mime)?;
     let bytes = crate::intake::read_document(&ctx.files, path)?;
-    let added = if let Some(authority) = &authority {
+    let proof = if has_sig_proof {
+        let Some(public_key) = parsed_signer_key else {
+            return Err(usage(
+                "--signature requires --signer-key <64-hex>",
+                "pass both --signer-key <64-hex> and --signature <128-hex>",
+            ));
+        };
+        let Some(signature) = parsed_signature else {
+            let commit = doc_commit(kind.tag, &bytes);
+            let msg = document_signature_message(book.context().book_id, &commit);
+            return Err(usage(
+                format!(
+                    "--signer-key requires --signature <128-hex> over fa:document-signature:v1 (doc_commit={}, message_hex={})",
+                    hex(&commit),
+                    hex(&msg)
+                ),
+                "sign the displayed message bytes with the TrustAnchorSet Ed25519 key and pass --signature <128-hex>",
+            ));
+        };
+        Some(DocumentProvenanceProof::ThirdPartySigned(
+            ThirdPartySignatureProof {
+                public_key,
+                signature,
+            },
+        ))
+    } else if let Some((connector_name, connector_version)) = parsed_connector {
+        let transcript = transcript_arg.unwrap_or_default().as_bytes().to_vec();
+        let commit = doc_commit(kind.tag, &bytes);
+        let computed = connector_transcript_digest(
+            book.context().book_id,
+            &connector_name,
+            &connector_version,
+            &commit,
+            &transcript,
+        );
+        let transcript_digest = parsed_digest.unwrap_or(computed);
+        Some(DocumentProvenanceProof::Connector(
+            ConnectorTranscriptProof {
+                connector_name,
+                connector_version,
+                transcript,
+                transcript_digest,
+            },
+        ))
+    } else {
+        None
+    };
+
+    let added = if let Some(proof) = proof {
+        let cap = match &authority {
+            Some(auth) => auth.capability().clone(),
+            None => fa_policy::Capability::embedded(retrieved_by, &["post"])
+                .map_err(|e| Fail::Internal(format!("owner upload capability: {e}")))?,
+        };
+        book.upload_verified_document(
+            &cap,
+            fa_journal::UploadRequest {
+                kind: kind.tag,
+                mime: mime.to_string(),
+                bytes,
+                asserted_grade: explicit_grade.map(|g| g.tag),
+            },
+            &proof,
+        )??
+    } else if let Some(authority) = &authority {
         book.upload_document(
             authority.capability(),
             fa_journal::UploadRequest {

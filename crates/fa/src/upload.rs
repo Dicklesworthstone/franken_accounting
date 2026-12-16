@@ -56,4 +56,19 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         self.upload_in_configured_store(cx, capability, request)
             .await
     }
+
+    /// Supply evidence with a cryptographically verified provenance proof
+    /// (`ThirdPartySigned` against the book's active `TrustAnchorSet`, or
+    /// `Connector` with a registered connector's transcript digest; plan §9.3,
+    /// bead `fa-81lu`). Uses RFC 8032 Ed25519 verification via `fa-notary`.
+    pub async fn upload_verified_document(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        request: UploadRequest,
+        proof: &fa_journal::DocumentProvenanceProof,
+    ) -> Outcome<DocumentAdded> {
+        self.upload_verified_in_configured_store(cx, capability, request, proof)
+            .await
+    }
 }

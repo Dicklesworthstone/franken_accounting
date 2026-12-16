@@ -16,6 +16,7 @@
 
 use fa_model::symbols::relation;
 use fa_model::{IntakeSource, Oid};
+use fa_policy::principal_key::SignatureVerifier;
 use fa_policy::{Capability, Op, Profile};
 use fa_registry::evidence_policy::EvidencePolicy;
 use fgdb::{Database, WriteBatch, WriteTxn, WriteTxnError};
@@ -23,7 +24,8 @@ use fgdb_types::CommitSeq;
 use fgdb_types::context::PurposeContexts;
 
 use crate::evidence::{
-    Document, DocumentAdded, derivation_sources, document_vid, drift, intake_check, stage_document,
+    Document, DocumentAdded, DocumentProvenanceProof, derivation_sources, doc_commit, document_vid,
+    drift, intake_check, intake_check_admitting, stage_document, verify_provenance_proof_in_txn,
     verify_row,
 };
 use crate::genesis::BookContext;
@@ -32,7 +34,10 @@ use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::edge_id;
 
 pub mod external;
-pub use external::{prepare_external_upload, upload_document_in_store, upload_external_document};
+pub use external::{
+    prepare_external_upload, upload_document_in_store, upload_external_document,
+    upload_verified_document_in_store, upload_verified_external_document,
+};
 
 /// Bytes supplied by a session. Identity and provenance are derived, not input.
 #[derive(Clone, Debug)]
@@ -386,6 +391,186 @@ fn admit_upload<V: asupersync::fs::Vfs + Clone>(
         summary,
         derived_from,
     }))))
+}
+
+/// Shared inline/external admission for cryptographically verified provenance
+/// intake (`ThirdPartySigned` or `Connector`, plan §9.3, bead `fa-81lu`).
+///
+/// Authorization precedes observation (doctrine 8). The cryptographic proof is
+/// verified inside the same `WriteTxn` that witnesses the book's active
+/// `TrustAnchorSet` (`WitnessPolicy`), capability revocation, and policy epoch.
+/// An already-recorded document retains its original immutable receipt and
+/// grade and is never upgraded or laundered.
+#[allow(clippy::too_many_arguments)]
+fn admit_verified_upload<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    request: UploadRequest,
+    proof: &DocumentProvenanceProof,
+    verifier: &dyn SignatureVerifier,
+    max_bytes: u64,
+) -> Outcome<UploadAdmission> {
+    cx.txn().checkpoint().map_err(WriteTxnError::Interrupted)?;
+    if let Err(denial) = fa_policy::require(capability, Op::Post, "uploading verified evidence")
+        .and_then(|()| fa_policy::scope(capability, book.book_id))
+        .and_then(|()| fa_policy::admit_direct_write(capability))
+        .and_then(|()| fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None))
+    {
+        return Ok(Err(policy::refusal(&denial)));
+    }
+    let policy =
+        EvidencePolicy::embedded().map_err(|error| KernelError::Corrupt(error.to_string()))?;
+    let expected_grade = policy
+        .grade_by_name(proof.grade_name())
+        .ok_or_else(|| {
+            KernelError::Corrupt(format!(
+                "evidence policy has no {} grade",
+                proof.grade_name()
+            ))
+        })?
+        .tag;
+    if request
+        .asserted_grade
+        .is_some_and(|asserted| asserted != expected_grade)
+    {
+        return Ok(Err(Refusal::new(
+            code::GRADE_UNVERIFIED,
+            exit::REFUSAL,
+            format!(
+                "the asserted provenance grade does not equal the verified {} grade",
+                proof.grade_name(),
+            ),
+            "plan §9.3; FA-INV-05; bead fa-81lu (provenance is derived from the verified receipt proof)",
+            "omit the grade assertion or match the supplied cryptographic proof's grade",
+        )));
+    }
+    let tentative = Document {
+        book_id: book.book_id,
+        kind: request.kind,
+        mime: request.mime,
+        grade: expected_grade,
+        retrieved_by: capability.holder(),
+        bytes: request.bytes,
+    };
+    let kind = match intake_check_admitting(&policy, book, &tentative, max_bytes, true) {
+        Ok(kind) => kind,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if let Err(refusal) = policy::current_at(db, book, capability)? {
+        return Ok(Err(refusal));
+    }
+    let txn_cx = cx.txn();
+    let txn = db.begin(&txn_cx)?;
+    if let Err(refusal) = policy::capability_witness(&txn, db, book, capability)? {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
+    let _epoch = policy::epoch_witness(&txn, db)?;
+    let commit = doc_commit(tentative.kind, &tentative.bytes);
+    let (verified_grade, proof_source) =
+        match verify_provenance_proof_in_txn(&txn, db, book, &policy, &commit, proof, verifier)? {
+            Ok(ok) => ok,
+            Err(refusal) => {
+                txn.abort();
+                return Ok(Err(refusal));
+            }
+        };
+    let mut document = tentative;
+    document.grade = verified_grade;
+    let source = proof_source.unwrap_or(IntakeSource::Upload {
+        principal: capability.holder(),
+    });
+    if let Err(refusal) = crate::custody::admit_source(&source) {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
+    let oid = document.oid();
+    let vid = document_vid(&oid);
+    if let Some(row) = txn.vertex(db, vid)? {
+        let receipt = crate::custody::custody_vid(book.book_id, &oid, 0);
+        let intake = txn.vertex(db, receipt)?;
+        txn.abort();
+        let stored = match verify_row(&row, &policy) {
+            Ok(stored) => stored,
+            Err(why) => return Ok(Err(drift(&oid, &why))),
+        };
+        let Some(intake) = intake else {
+            return Ok(Err(drift(&oid, "its custody receipt (event 0) is missing")));
+        };
+        return Ok(Ok(UploadAdmission::AlreadyRecorded(DocumentAdded {
+            oid: stored.oid(),
+            doc_commit: stored.doc_commit,
+            vid,
+            kind: stored.kind,
+            grade: stored.grade,
+            size: stored.size,
+            recorded_at: intake.created_at,
+            already_recorded: true,
+        })));
+    }
+    let derived_from = match derivation_sources(&document, &oid, &policy, book, |parent| {
+        Ok(txn.vertex(db, parent)?)
+    })? {
+        Ok(parents) => parents,
+        Err(refusal) => {
+            txn.abort();
+            return Ok(Err(refusal));
+        }
+    };
+    let summary = UploadSummary {
+        oid,
+        doc_commit: commit,
+        kind: document.kind,
+        grade: document.grade,
+        size: u64::try_from(document.bytes.len())
+            .map_err(|_| KernelError::Corrupt("document size exceeds u64".into()))?,
+    };
+    Ok(Ok(UploadAdmission::New(Box::new(AdmittedUpload {
+        txn,
+        capability: capability.clone(),
+        document,
+        kind,
+        source,
+        summary,
+        derived_from,
+    }))))
+}
+
+/// Upload an inline document with a cryptographically verified provenance proof
+/// (`ThirdPartySigned` or `Connector`, plan §9.3, bead `fa-81lu`).
+pub async fn upload_verified_document<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    request: UploadRequest,
+    proof: &DocumentProvenanceProof,
+    verifier: &dyn SignatureVerifier,
+) -> Outcome<DocumentAdded> {
+    let max_bytes = crate::evidence::inline_document_bound(
+        &EvidencePolicy::embedded().map_err(|error| KernelError::Corrupt(error.to_string()))?,
+    );
+    let admitted = match admit_verified_upload(
+        db, cx, book, capability, request, proof, verifier, max_bytes,
+    )? {
+        Err(refusal) => return Ok(Err(refusal)),
+        Ok(UploadAdmission::AlreadyRecorded(added)) => return Ok(Ok(added)),
+        Ok(UploadAdmission::New(admitted)) => admitted,
+    };
+    let mut batch = WriteBatch::new(relation::CUSTODY_OF);
+    stage_document(&mut batch, book, &admitted.document, &admitted.kind)?;
+    crate::custody::stage_receipt(
+        &mut batch,
+        book,
+        &admitted.document,
+        admitted.source.clone(),
+        capability.holder(),
+        None,
+    )?;
+    let prepared = admitted.stage(db, batch)?;
+    prepared.commit(db, cx).await
 }
 
 /// Run every inline intake and authority check without publishing.

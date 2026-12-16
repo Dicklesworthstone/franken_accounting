@@ -27,7 +27,7 @@ use fa_model::{
 };
 use fa_policy::{Capability, Intent, Party, Profile};
 use fa_time::DateDay;
-use fgdb::{Database, VertexRow, WriteBatch, WriteTxnError};
+use fgdb::{Database, VertexRow, WriteBatch, WriteTxn, WriteTxnError};
 use fgdb_crypto::Hasher;
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, VId};
@@ -519,6 +519,18 @@ pub fn policy_chain<V: asupersync::fs::Vfs + Clone>(
         });
     }
     Ok(out)
+}
+
+/// Full witness-policy generation chain inside an active [`WriteTxn`],
+/// reading every occupied slot plus the terminating absent slot as SSI
+/// point witnesses (so a concurrent witness-policy activation/rotation
+/// conflicts cleanly under first-committer-wins).
+pub(crate) fn witness_policy_chain_in_txn<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    book: &BookContext,
+) -> Result<Vec<ActiveWitnessPolicy>, KernelError> {
+    policy_chain(db, book, txn.basis(), |vid| Ok(txn.vertex(db, vid)?))
 }
 
 /// Full witness-policy generation chain as of historical `at`.

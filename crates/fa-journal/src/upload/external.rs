@@ -9,18 +9,21 @@ use asupersync::fs::Vfs;
 use fa_model::Oid;
 use fa_model::symbols::{label, property, relation};
 use fa_policy::Capability;
+use fa_policy::principal_key::SignatureVerifier;
 use fa_registry::evidence_policy::EvidencePolicy;
 use fgdb::{Database, WriteBatch, WriteTxnError};
 use fgdb_types::CanonicalScalar;
 use fgdb_types::context::PurposeContexts;
 
 use crate::blob::{BlobStore, locator_of};
-use crate::evidence::{Document, DocumentAdded, document_vid};
+use crate::evidence::{Document, DocumentAdded, DocumentProvenanceProof, document_vid};
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{scalar_bytes, scalar_text};
 
-use super::{UploadAdmission, UploadPreparation, UploadRequest, admit_upload};
+use super::{
+    UploadAdmission, UploadPreparation, UploadRequest, admit_upload, admit_verified_upload,
+};
 
 /// Shared physical representation for individually uploaded and batch-imported
 /// documents. Callers supply identities cached by their admission step. This
@@ -155,5 +158,98 @@ pub async fn upload_document_in_store<V: Vfs + Clone, B: Vfs + Clone>(
         super::upload_document(db, cx, book, capability, request).await
     } else {
         upload_external_document(db, cx, book, capability, store, request).await
+    }
+}
+
+/// Publish a cryptographically verified session upload (`ThirdPartySigned` or
+/// `Connector`, plan §9.3, bead `fa-81lu`) with external blob bytes durable
+/// before graph publication.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_verified_external_document<V: Vfs + Clone, B: Vfs + Clone>(
+    db: &mut Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    store: &BlobStore<B>,
+    request: UploadRequest,
+    proof: &DocumentProvenanceProof,
+    verifier: &dyn SignatureVerifier,
+) -> Outcome<DocumentAdded> {
+    let admitted = match admit_verified_upload(
+        db,
+        cx,
+        book,
+        capability,
+        request,
+        proof,
+        verifier,
+        store.max_document_bytes(),
+    )? {
+        Err(refusal) => return Ok(Err(refusal)),
+        Ok(UploadAdmission::AlreadyRecorded(added)) => return Ok(Ok(added)),
+        Ok(UploadAdmission::New(admitted)) => admitted,
+    };
+    let locator = locator_of(&admitted.summary.doc_commit);
+    let mut batch = WriteBatch::new(relation::CUSTODY_OF);
+    stage_external_document(
+        &mut batch,
+        &admitted.document,
+        &admitted.kind,
+        store.id(),
+        &locator,
+        admitted.summary.oid,
+        &admitted.summary.doc_commit,
+    )?;
+    crate::custody::stage_receipt(
+        &mut batch,
+        book,
+        &admitted.document,
+        admitted.source.clone(),
+        capability.holder(),
+        None,
+    )?;
+    let commit = cx.commit();
+    commit.checkpoint().map_err(WriteTxnError::Interrupted)?;
+    if let Err(error) = store.put(&commit, &locator, &admitted.document.bytes).await {
+        admitted.txn.abort();
+        return Ok(Err(Refusal::new(
+            code::BLOB_MISSING,
+            exit::FOUNDATION,
+            format!(
+                "document {locator}: store {} could not durably write its bytes: {error}",
+                store.id()
+            ),
+            "plan §9.1; FA-INV-05 (bytes durable before document and receipt publication)",
+            "restore the blob store's writable capacity and retry under current authority; no document or receipt was committed",
+        )));
+    }
+    commit.checkpoint().map_err(WriteTxnError::Interrupted)?;
+    let prepared = admitted.stage(db, batch)?;
+    prepared.commit(db, cx).await
+}
+
+/// Route a cryptographically verified session upload (`ThirdPartySigned` or
+/// `Connector`) by the registered inline bound without changing authority or
+/// proof verification semantics (plan §9.3, bead `fa-81lu`).
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_verified_document_in_store<V: Vfs + Clone, B: Vfs + Clone>(
+    db: &mut Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    capability: &Capability,
+    store: &BlobStore<B>,
+    request: UploadRequest,
+    proof: &DocumentProvenanceProof,
+    verifier: &dyn SignatureVerifier,
+) -> Outcome<DocumentAdded> {
+    let policy =
+        EvidencePolicy::embedded().map_err(|error| KernelError::Corrupt(error.to_string()))?;
+    let size = u64::try_from(request.bytes.len())
+        .map_err(|_| KernelError::Corrupt("document size exceeds u64".into()))?;
+    if size <= crate::evidence::inline_document_bound(&policy) {
+        super::upload_verified_document(db, cx, book, capability, request, proof, verifier).await
+    } else {
+        upload_verified_external_document(db, cx, book, capability, store, request, proof, verifier)
+            .await
     }
 }

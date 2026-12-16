@@ -813,6 +813,22 @@ impl Book {
         )))
     }
 
+    /// Supply evidence with a cryptographically verified provenance proof
+    /// (`ThirdPartySigned` against the book's active `TrustAnchorSet`, or
+    /// `Connector` with a registered connector's transcript digest; plan §9.3,
+    /// bead `fa-81lu`).
+    pub fn upload_verified_document(
+        &mut self,
+        capability: &fa_journal::Capability,
+        request: fa_journal::UploadRequest,
+        proof: &fa_journal::DocumentProvenanceProof,
+    ) -> Outcome<fa_journal::DocumentAdded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.upload_verified_document(
+            &purposes, capability, request, proof,
+        )))
+    }
+
     /// Upload canonical Rate evidence under the authenticated holder's
     /// existing upload policy. Source and retrieval metadata are assertions
     /// by that uploader; the rate receives no implied provider provenance.
