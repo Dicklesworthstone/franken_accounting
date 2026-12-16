@@ -157,9 +157,13 @@ fn planted_refusal_mutation_and_broken_foreign_keys_fail() {
     );
 
     let bad_event = verbs.replacen(
-        "events = [\"capabilities\"]",
+        "events = [\"capabilities\", \"capabilities_summary\"]",
         "events = [\"no_such_event\"]",
         1,
+    );
+    assert_ne!(
+        bad_event, verbs,
+        "planted event mutation must modify verbs.toml"
     );
     let err = check_verbs(&bad_event, &exits).expect_err("broken event foreign key");
     assert!(

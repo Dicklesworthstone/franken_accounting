@@ -5,7 +5,7 @@
 
 schema_version = 1
 
-scanned_docs = ["COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENACCOUNTING.md", "README.md", "AGENTS.md"]
+scanned_docs = ["COMPREHENSIVE_PLAN_FOR_THE_DESIGN_OF_FRANKENACCOUNTING.md", "README.md", "AGENTS.md", "docs/reports/palimpsest-ledger.md", "docs/reports/balance-equals-fold.md", "docs/reports/tracing-as-code.md", "docs/reports/agent-operated-books.md"]
 
 # ---- Marker family resolution rules -----------------------------------------
 
