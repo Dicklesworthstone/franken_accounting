@@ -104,9 +104,10 @@ its leg pages. Verify `postings`, the positive and negative sides of
 Keep files, worksheet parts, entities and currencies separate. OMES cells
 also carry their derived `period_end`. Check `coverage` and `counts.issues`
 for the full inventory, including excluded tables. Empty results can mean
-the inputs require review. A ledger exceeding the native batch or request
-limit can still supply complete read-only movements. Its import restrictions
-remain in force.
+the inputs require review. A complete balanced ledger that exceeds only
+the native batch or request limit still supplies read-only movements,
+cash comparisons and invoice comparisons. Its import restrictions remain
+in force. A missing leg or competing source identity excludes the table.
 
 For native exports, check `declared_coordinates[path]` before comparing
 numbers. Preserve `legal_entity_vid`, `party_vid` and the leg's `dimensions`
@@ -148,6 +149,35 @@ and `--bank-positive credit` for inflows or `debit` for outflows. Repeat the sam
 options on subsequent calls. Review unresolved rows and exact duplicate, invoice
 and statement references before selecting a source. The manifest commits to the
 relative paths and original bytes. Preserve the options and unit digest separately.
+
+### Trace an invoice to the journal
+
+For a known invoice number append `["--invoice=" + number]` to `read_argv`.
+Use the exact source text, including case and leading zeros. Otherwise run
+`invoices_argv` from the inventory. It opens unresolved invoices first when
+there are exceptions. Append `["--invoices=all"]` to `read_argv` for the
+complete eligible population. Check `invoice_review.excluded` and `issues_argv`
+before concluding an invoice or journal reference is missing.
+
+From any invoice row or related ledger leg, append
+`invoice_review.group_selector_argv` to `read_argv`. An invoice issue
+supplies `group_selector_argv` directly. The group lists all eligible
+invoice rows first and every ledger leg with that exact reference next.
+Follow `next_argv` until null on either view. Check each page's `sources`,
+physical rows and worksheet names. Append a ledger row's `selector_argv`
+to `read_argv` to see the full entry, including legs without that reference.
+
+`invoice_review.status` describes the group. On a ledger leg, check
+`candidate_leg` and `differences` inside that object. An empty difference
+list can occur on several competing entries. A null list means more than
+one invoice shared the number, so no individual comparison was made.
+Missing parties block a link. Magnitudes are compared only within a unit.
+Keep the signed amounts for each side. An invoice link proves neither
+payment nor approval. If the inventory sample has `ledger_total`, its
+first three citations are a preview. Use that link's `group_selector_argv`
+to inspect the rest.
+
+### Compare local cash movements
 
 For an ambiguous payment, append `cash_review.group_selector_argv` on the
 reconciliation movement to `read_argv`. A finding from `--issues=ambiguous_match`

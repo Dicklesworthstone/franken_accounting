@@ -12,6 +12,10 @@ Declare --cash-account to compare both sides. Use --reconcile unresolved
 for exceptions or --reconcile all for every cited movement.
 For an ambiguous movement append cash_review.group_selector_argv to
 read_argv for all competing records, then follow next_argv until null.
+Use --invoices unresolved or --invoices all to inspect invoice rows,
+or --invoice NUMBER for an exact invoice reference.
+Append invoice_review.group_selector_argv to read_argv for all invoice
+rows and ledger legs sharing that reference, including disputed entries.
 Use files[].bank_preview to compare a supplied statement with an authorized
 draft through the native bank parser, without importing the statement.
 For ordinary downloads inspect files[].bank_layout, then supply independent
@@ -48,7 +52,7 @@ import zlib
 from collections import Counter, defaultdict
 from datetime import date, timedelta
 from functools import cache
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools/public-data"))
@@ -1042,24 +1046,94 @@ def cash_key(row):
     return row["date"], row["unit"], row["signed_minor"]
 
 
-def reconcile(files, cash_account):
-    """Compare clean sources only, without changing the import eligibility of a cash leg."""
+def complete_movements(item, table):
+    """Write limits alone do not invalidate a complete read of the original rows."""
+    return bool(table.get("entry_count") and not item["issues"]
+                and len(table["rows"]) == table["row_count"]
+                and all(i["code"] in ("native_limit", "intent_limit", "requires_export")
+                        for i in table["issues"]))
+
+
+def invoice_differences(invoice, leg):
+    """Compare one referenced leg. A missing party cannot establish identity."""
+    fields = [k for k in ("party", "date", "unit", "legal_entity")
+              if invoice.get(k) != leg.get(k) or (k == "party" and not invoice.get(k))]
+    if invoice["unit"] == leg["unit"] and abs(int(invoice["signed_minor"])) != abs(int(leg["signed_minor"])):
+        fields.append("magnitude")
+    return fields
+
+
+def invoice_group_id(binding, reference):
+    return hashlib.sha256(encoded(["fa:invoice-group:v1", binding, reference]).encode()).hexdigest()
+
+
+def review_invoices(invoices, by_reference, binding, excluded):
+    # Index each reference once, including repeated invoice numbers. Never
+    # form the Cartesian product of invoice rows and competing ledger legs.
+    links = []
+    counts = Counter()
+    for reference, candidates in invoices.items():
+        related = by_reference.get(reference, [])
+        entries = {r["entry_id"] for r, _ in related}
+        selector = ["--invoice-group=" + invoice_group_id(binding, reference)]
+        # An individual comparison needs a unique bill, even when several
+        # journal entries compete for it. None means no such comparison.
+        single = candidates[0][1] if len(candidates) == 1 else None
+        compared = [(row, ref, invoice_differences(single, row) if single else None)
+                    for row, ref in related]
+        if len(candidates) > 1 or len(entries) > 1:
+            status = "ambiguous"
+            for table, invoice, _ in candidates:
+                issue(table, "ambiguous_invoice", "resolve reused invoice references",
+                      row=invoice["row"], group_selector_argv=selector)
+        else:
+            table, invoice, citation = candidates[0]
+            evidence = [ref for _, ref, differences in compared if differences == []]
+            if evidence:
+                status = "candidate"
+                links.append({"reference": reference, "invoice": citation, "ledger": evidence,
+                              "entry_id": related[0][0]["entry_id"], "basis": "reference,party,date,unit,magnitude"})
+            else:
+                status = "unresolved"
+                issue(table, "unresolved_invoice", "check ledger reference, party, day, entity and gross amount",
+                      row=invoice["row"], group_selector_argv=selector)
+        counts[status] += len(candidates)
+        decision = dict(status=status, invoice_rows=len(candidates), ledger_entries=len(entries),
+                        ledger_legs=len(related), group_selector_argv=selector)
+        for _, row, _ in candidates:
+            row["invoice_review"] = decision
+        for row, _, differences in compared:
+            row["invoice_review"] = dict(decision, differences=differences,
+                                         candidate_leg=status == "candidate" and differences == [])
+    return links, dict(invoices=counts.total(), references=len(invoices), by_status=dict(counts),
+                       unresolved=counts.total() - len(links), excluded=dict(excluded))
+
+
+def reconcile(files, cash_account, binding):
+    """Compare complete sources without changing import or draft eligibility."""
     sides = {"ledger": defaultdict(list), "bank_candidate": defaultdict(list)}
     excluded = Counter()
     invoices = defaultdict(list)
+    invoice_excluded = Counter()
     by_reference = defaultdict(list)
     for item in files:
         if "bank_format" in item:
             excluded["unparsed_statements"] += 1
         if any(i["code"] == "unreadable_table" for i in item["issues"]):
             excluded["unreadable_files"] += 1
+            invoice_excluded["unreadable_files"] += 1
         for table in item["tables"]:
             if "activity" in item:
                 excluded["monthly_activity_tables"] += 1
+                invoice_excluded["monthly_activity_tables"] += 1
                 continue
-            if item["issues"] or table["issues"]:
-                if table["role"] != "invoice_candidate":
-                    excluded[table["role"] + "_tables"] += 1
+            role = table["role"]
+            usable = complete_movements(item, table) if role == "ledger" else not (item["issues"] or table["issues"])
+            if not usable:
+                if role != "invoice_candidate":
+                    excluded[role + "_tables"] += 1
+                if role in ("invoice_candidate", "ledger", "unresolved"):
+                    invoice_excluded[role + "_tables"] += 1
                 continue
             if table["role"] == "bank_candidate" and not cash_account:
                 issue(table, "cash_scope", "set --cash-account from an independently known statement mapping")
@@ -1077,27 +1151,8 @@ def reconcile(files, cash_account):
                 sides[table["role"]][cash_key(row)].append((table, row, citation))
     matches, review = review_cash(sides, cash_account)
     review["excluded"] = dict(excluded)
-    # The same invoice reference often occurs on both sides of one entry.
-    # Link the entry only if the counterparty, day and gross amount agree.
-    links = []
-    for reference, candidates in invoices.items():
-        related = by_reference[reference]
-        for table, invoice, citation in candidates:
-            if len(candidates) > 1 or len({r["entry_id"] for r, _ in related}) > 1:
-                issue(table, "ambiguous_invoice", "resolve reused invoice references", row=invoice["row"])
-                continue
-            evidence = [ref for r, ref in related
-                        if invoice.get("party") and r.get("party") == invoice["party"]
-                        and invoice["date"] == r["date"] and invoice["unit"] == r["unit"]
-                        and invoice.get("legal_entity") == r.get("legal_entity")
-                        and abs(int(invoice["signed_minor"])) == abs(int(r["signed_minor"]))]
-            if evidence:
-                links.append({"reference": reference, "invoice": citation, "ledger": evidence,
-                              "entry_id": related[0][0]["entry_id"], "basis": "reference,party,date,unit,magnitude"})
-            else:
-                issue(table, "unresolved_invoice", "check ledger reference, party, day, entity and gross amount",
-                      row=invoice["row"])
-    return matches, links, review
+    links, billing = review_invoices(invoices, by_reference, binding, invoice_excluded)
+    return matches, links, review, billing
 
 
 def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
@@ -1174,7 +1229,7 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
             table = item["tables"][0]
             if table.get("statement") and not table["issues"]:
                 item["preview_format"] = "csv"
-    matches, links, review = reconcile(files, cash_account)
+    matches, links, review, billing = reconcile(files, cash_account, [digest, units_sha256, interpretation])
     counts = Counter()
     proposals = 0
     for item in files:
@@ -1198,10 +1253,7 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
             if table["role"] in ("ledger", "period_activity"):
                 # Batch size, request size and CSV encoding constrain writes only.
                 # Check the complete issue set before inventory samples are shortened.
-                table["movement_candidate"] = bool(
-                    table.get("entry_count") and not item["issues"]
-                    and all(i["code"] in ("native_limit", "intent_limit", "requires_export")
-                            for i in table["issues"]))
+                table["movement_candidate"] = complete_movements(item, table)
             counts.update(i["code"] for i in table["issues"])
             if not detail:
                 table.pop("rows")
@@ -1209,6 +1261,14 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
                     if key in table and len(table[key]) > 3:
                         table[key + "_total"] = len(table[key])
                         table[key] = table[key][:3]
+    samples = []
+    if not detail:
+        for link in links[:3]:
+            if len(link["ledger"]) > 3:
+                marker = invoice_group_id([digest, units_sha256, interpretation], link["reference"])
+                link = dict(link, ledger=link["ledger"][:3], ledger_total=len(link["ledger"]),
+                            group_selector_argv=["--invoice-group=" + marker])
+            samples.append(link)
     return {
         "v": 1, "event": "forensic_intake", "manifest_sha256": digest,
         "units_sha256": units_sha256,
@@ -1216,12 +1276,14 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
                             for table in item["tables"] for r in table["rows"]}} if detail else {}),
         "options": interpretation,
         **({"reconciliation": review} if cash_account else {}),
+        **({"invoice_review": billing} if detail or billing["invoices"] or
+           billing["excluded"].get("invoice_candidate_tables") else {}),
         "scope": "Proposals only. Positive ledger amounts are debits. Positive bank movements are inflows. "
                  "Account and party codes need independent book checks. No uploads or postings.",
         "counts": {"files": len(files), "rows": row_count, "import_candidates": proposals,
                    "match_candidates": len(matches), "invoice_candidates": len(links), "issues": dict(counts)},
         "files": files, "match_candidates": matches if detail else matches[:3],
-        "invoice_candidates": links if detail else links[:3],
+        "invoice_candidates": links if detail else samples,
         "next": ("For an Agent rehearsal run scripts/forensic_book.py with this manifest, the same options and "
                  "each retained --document OID. For migration pair import_fields with the retained D: source "
                  "and independent MR: run. Native migration preparation requires Human authority."
@@ -1644,6 +1706,65 @@ def reconciliation_page(result, directory, view, cursor, group=None):
     return page
 
 
+def invoice_page(result, directory, view, group, reference, cursor):
+    """Page original bills first, then every leg carrying the exact reference."""
+    summary = result["invoice_review"]
+    if reference is not None:
+        group = invoice_group_id([result["manifest_sha256"], result["units_sha256"], result["options"]], reference)
+    selector = "--invoice-group=" + group if group else "--invoices=" + view
+    bills, legs = [], []
+    for item in result["files"]:
+        for table in item["tables"]:
+            if group is None and table["role"] != "invoice_candidate":
+                continue
+            for row in table["rows"]:
+                decision = row.get("invoice_review")
+                if not decision or (group and decision["group_selector_argv"] != [selector]):
+                    continue
+                if view == "unresolved" and decision["status"] == "candidate":
+                    continue
+                target = bills if table["role"] == "invoice_candidate" else legs
+                target.append((item, table, row))
+    if group and not bills:
+        if reference is not None:
+            raise Usage("no eligible invoice with that exact reference",
+                        "Check --invoices all for exact references and --issues=all for excluded sources.")
+        return dict(v=1, event="error", exit=8, code="invoice_group_mismatch",
+                    message="invoice reference or interpretation changed",
+                    fix="Repeat --invoices all and use read_argv with the returned group_selector_argv.")
+    total = len(bills) + len(legs)
+    bounds = page_bounds(result, cursor, ["fa:invoice-page:v1", selector], total)
+    if bounds is None:
+        return cursor_mismatch()
+    start, end, more = bounds
+    rows, sources = [], {}
+    for item, table, row in islice(chain(bills, legs), start, end):
+        side = "ledger" if table["role"] == "ledger" else "invoice"
+        record = dict(cash_links(result, row), side=side, path=item["path"],
+                      scale=result["unit_scales"][row["unit"]], **table_context(item, table))
+        if side == "ledger":
+            record["selector_argv"] = ["--entry=" + row["entry_id"]]
+        rows.append(record)
+        sources[item["path"]] = item["sha256"]
+    base = read_argv(result, directory)
+    page = dict(v=1, event="forensic_invoices", view=view, offset=start, total=total,
+                invoice_review=summary, rows=rows, sources=sources, counts=result["counts"],
+                manifest_sha256=result["manifest_sha256"], units_sha256=result["units_sha256"],
+                options=result["options"], read_argv=base, next_cursor=more,
+                next_argv=[*base, selector, "--cursor", more] if more else None,
+                selector_argv={"sources": {p: ["--file=" + p] for p in sources}},
+                scope="Only eligible tables. Counts span the inventory. Exact references and matching "
+                      "gross amounts are leads, never proof of payment, approval or settlement.",
+                next="Append invoice_review.group_selector_argv from a row to read_argv. Follow next_argv until null.")
+    if group:
+        first = bills[0][2]
+        page.update(event="forensic_invoice_group", view="reference",
+                    group=dict(id=group, reference=first["reference"], **first["invoice_review"]),
+                    next="Follow next_argv for all competing rows. Append a ledger row's selector_argv to "
+                         "read_argv for its whole entry. Differences compare legs only for a single invoice.")
+    return page
+
+
 def issue_page(result, directory, code, cursor):
     """Select from the full cross-file review, never the inventory's three-item samples."""
     counts = result["counts"]["issues"]
@@ -1712,6 +1833,9 @@ def inventory_page(result, directory, cursor):
     if "reconciliation" in result:
         view = "unresolved" if result["reconciliation"]["unresolved"] else "all"
         result["reconcile_argv"] = [*result["read_argv"], "--reconcile", view]
+    if "invoice_review" in result:
+        view = "unresolved" if result["invoice_review"]["unresolved"] else "all"
+        result["invoices_argv"] = [*result["read_argv"], "--invoices", view]
     if result["counts"]["issues"]:
         result["issues_argv"] = [*result["read_argv"], "--issues=all"]
     if result["counts"]["import_candidates"]:
@@ -1722,7 +1846,8 @@ def inventory_page(result, directory, cursor):
                       "--issues=CODE to read_argv. Append files[].selector_argv.file or one "
                       "files[].tables[].selector_argv.entries[] to read_argv. Run group_argv for eight complete "
                       "entries. For workbooks and delimited ledgers use tables[].group_argv. "
-                      "Use accounts_argv for source movements, bank_preview for a statement against a draft, "
+                      "Use accounts_argv for source movements, invoices_argv for invoice review, "
+                      "bank_preview for a statement against a draft, "
                       "bank_layout for a download with independent statement controls, "
                       "or scan_argv for a public exhibit. Pass arrays without a shell.")
     return result
@@ -1832,11 +1957,15 @@ def main(argv=None):
     mode.add_argument("--detail", action="store_true", help="expand citations, issues, matches and native mappings")
     mode.add_argument("--entry", help="explain an exact ledger entry ID across all sources and proposed matches")
     mode.add_argument("--file", help="expand a relative files[].path with cross-file issues and proposals")
-    mode.add_argument("--cursor", help="resume 12 sources, issues, cash movements, account cells or legs via next_argv")
+    mode.add_argument("--cursor", help="resume pages of 12 sources, issues, invoices, movements or legs via next_argv")
     pages = parser.add_mutually_exclusive_group()
     pages.add_argument("--reconcile", choices=("unresolved", "all"),
                        help="page both sides of --cash-account, with citations and per-unit differences")
     pages.add_argument("--cash-group", help="inspect all tied bank lines and ledger legs via group_selector_argv")
+    pages.add_argument("--invoices", choices=("unresolved", "all"),
+                       help="page eligible invoice rows, including missing and disputed references")
+    pages.add_argument("--invoice", help="look up an exact invoice number and its referenced ledger legs")
+    pages.add_argument("--invoice-group", help="follow invoice_review.group_selector_argv to cited bills and legs")
     pages.add_argument("--accounts", action="store_true", help="page debits, credits and net by source and account")
     pages.add_argument("--account", help="same as --accounts for one exact account code, across entities and units")
     pages.add_argument("--cell", help="read a source movement's legs via read_argv + cells[].selector_argv")
@@ -1858,12 +1987,22 @@ def main(argv=None):
         cursor = args.pop("cursor")
         review = args.pop("reconcile")
         cash_group = args.pop("cash_group")
+        invoices = args.pop("invoices")
+        invoice_group = args.pop("invoice_group")
+        reference = args.pop("invoice")
+        billing = invoices is not None or invoice_group is not None or reference is not None
         issues = args.pop("issues")
         account = args.pop("account")
         cell = args.pop("cell")
         movements = args.pop("accounts") or account is not None or cell is not None
         group = args.pop("group")
         table = args.pop("table")
+        if invoice_group is not None:
+            check_digest("--invoice-group", invoice_group, "invoice_review.group_selector_argv")
+        if reference is not None and (not reference.strip() or len(reference) > 512):
+            raise Usage("invalid --invoice", "Use one exact reference from --invoices all.")
+        if billing and (target is not None or entry is not None or args["detail"] or group is not None):
+            raise Usage("competing source views", "Use --invoices all, --invoice or --invoice-group alone.")
         if issues is not None and (target is not None or entry is not None or args["detail"] or group is not None):
             raise Usage("competing source views", "Use --issues=all or --issues=CODE alone with scan options.")
         if movements and (target is not None or entry is not None or args["detail"] or group is not None):
@@ -1883,7 +2022,8 @@ def main(argv=None):
         if group is not None and (target is None or expected is None):
             raise Usage("--group needs --file and --expect-manifest",
                         "Run files[].group_argv or the ranged rehearsal's group_argv without a shell.")
-        if entry is not None or target is not None or review or cash_group or movements or issues is not None:
+        if (entry is not None or target is not None or review or cash_group or movements or issues is not None
+                or billing):
             args["detail"] = True
         result = scan(**args, issue_cells=issues is not None)
         if result["event"] == "error":
@@ -1900,6 +2040,8 @@ def main(argv=None):
             result = account_page(result, args["directory"], account, cell, cursor)
         elif review or cash_group:
             result = reconciliation_page(result, args["directory"], review, cursor, cash_group)
+        elif billing:
+            result = invoice_page(result, args["directory"], invoices, invoice_group, reference, cursor)
         elif entry is not None:
             result = explain(result, entry, args["directory"])
             result["read_argv"] = read_argv(result, args["directory"])

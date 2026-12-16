@@ -114,7 +114,9 @@ class IntakeTests(unittest.TestCase):
                 self.assertEqual(event["flags"]["--date-order"]["choices"], ["MDY", "DMY"])
                 self.assertIn("--entry", event["mutually_exclusive"][0]["flags"])
                 self.assertEqual(set(event["mutually_exclusive"][1]["flags"]),
-                                 {"--accounts", "--account", "--cell", "--reconcile", "--cash-group", "--issues"})
+                                 {"--accounts", "--account", "--cell", "--reconcile", "--cash-group", "--issues",
+                                  "--invoices", "--invoice", "--invoice-group"})
+                self.assertEqual(event["flags"]["--invoices"]["choices"], ["unresolved", "all"])
             elif name == "forensic_book.py":
                 self.assertTrue(event["flags"]["--document"]["repeatable"])
                 self.assertTrue(event["flags"]["--token"]["required"])
@@ -595,6 +597,40 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(blocked["counts"]["issues"], {"native_limit": 1, "unbalanced_entry": 1})
         self.assertEqual(blocked["cells"], [])
 
+    def test_comparisons_use_all_4097_entries_without_unlocking_import_or_draft(self):
+        source = self.add("full.csv", "Journal ID,Date,Account,Amount,Currency,Party,Reference\n" + "".join(
+            f"J{i},2025-03-01,{account},{sign}{i}.01,USD,P,R{i}\n"
+            for account, sign in (("cash", ""), ("other", "-")) for i in range(1, 4098)))
+        self.add("bank.csv", "Date,Amount,Currency,Payee,Reference\n2025-03-01,4097.01,USD,P,R4097\n")
+        self.add("bills.csv", "Invoice ID,Date,Amount,Currency,Party\nR4097,2025-03-01,4097.01,USD,P\n")
+        opts = ("--cash-account=cash", "--bank-positive=credit")
+        inventory = self.run_cli(*opts)
+        self.assertEqual(inventory["counts"]["issues"], {"native_limit": 1})
+        self.assertEqual(inventory["counts"]["import_candidates"], 0)
+        self.assertNotIn("rehearsal", inventory)
+        file = next(f for f in inventory["files"] if f["path"] == source.name)
+        self.assertNotIn("group_argv", file)
+        self.assertNotIn("group_argv", file["tables"][0])
+        self.assertFalse(file["tables"][0]["import_candidate"])
+        self.assertEqual(inventory["reconciliation"]["by_side"]["ledger"], {"ledger_only": 4096, "candidate": 1})
+        totals = inventory["reconciliation"]["by_unit"]["USD"]
+        self.assertEqual(int(totals["ledger_minor"]), sum(i * 100 + 1 for i in range(1, 4098)))
+        match, = inventory["match_candidates"]
+        self.assertEqual((match["ledger"]["row"], match["entry_id"]), (4098, "J4097"))
+        invoice, = inventory["invoice_candidates"]
+        self.assertEqual([r["row"] for r in invoice["ledger"]], [4098, 8195])
+        entry = self.follow_intake(inventory["read_argv"] + ["--entry=J4097"])
+        self.assertNotIn("group_argv", entry["groups"][0])
+        self.assertEqual(entry["invoice_candidates"], [invoice])
+        with source.open("a", encoding="utf-8") as out:
+            out.write("unbalanced,2025-03-01,cash,1.00,USD,P,R4097\n")
+        blocked = self.run_cli(*opts)
+        self.assertEqual(blocked["counts"]["issues"]["unbalanced_entry"], 1)
+        self.assertEqual(blocked["invoice_candidates"], [])
+        self.assertEqual(blocked["match_candidates"], [])
+        self.assertEqual(blocked["reconciliation"]["excluded"], {"ledger_tables": 1})
+        self.assertEqual(blocked["reconciliation"]["by_side"]["ledger"], {})
+
     def test_account_view_rejects_competing_selectors_before_reading(self):
         for args in (["--account="], ["--account=cash", "--file=private-value"], ["--accounts", "--detail"],
                      ["--cell=private-value"], ["--account=cash", "--reconcile=all"], ["--accounts", "--account=A"]):
@@ -924,6 +960,152 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(selected["selector_argv"]["sources"]["billing.csv"], ["--file=billing.csv"])
         for target in selected["sources"]:
             self.assertEqual(self.run_cli("--file", target)["invoice_candidates"], [link])
+
+    def test_invoice_pages_reach_every_reference_and_pin_review_scope(self):
+        self.add("--billing.csv", "Invoice Number,Date,Amount,Currency,Party\n" + "".join(
+            f"--ref={i},2026-01-07,{i}.23,USD,P\n" for i in range(25)))
+        self.add("ledger.csv", "Entry ID,Date,Account,Amount,Currency,Party,Reference\n" + "".join(
+            f"--entry={i},2026-01-07,{account},{sign}{i}.23,USD,P,--ref={i}\n"
+            for i in range(24) for account, sign in (("ar", ""), ("sales", "-"))))
+        inventory = self.run_cli()
+        self.assertEqual(len(inventory["invoice_candidates"]), 3)
+        self.assertEqual(inventory["counts"]["invoice_candidates"], 24)
+        self.assertIn("invoices_argv", inventory)
+        missing = self.follow_intake(inventory["invoices_argv"])
+        self.assertEqual((missing["view"], missing["total"]), ("unresolved", 1))
+        bill, = missing["rows"]
+        self.assertEqual((bill["reference"], bill["invoice_review"]["ledger_legs"]), ("--ref=24", 0))
+        issue, = self.follow_intake(inventory["issues_argv"])["issues"]
+        self.assertEqual(issue["group_selector_argv"], bill["invoice_review"]["group_selector_argv"])
+        alone = self.follow_intake(inventory["read_argv"] + issue["group_selector_argv"])
+        self.assertEqual(alone["rows"], [bill])
+        page = self.run_cli("--invoices=all")
+        self.assertEqual(page["event"], "forensic_invoices")
+        cursor = page["next_cursor"]
+        found = []
+        for offset, count in ((0, 12), (12, 12), (24, 1)):
+            self.assertEqual((page["offset"], len(page["rows"]), page["total"]), (offset, count, 25))
+            found.extend(page["rows"])
+            if page["next_argv"]:
+                page = self.follow_intake(page["next_argv"])
+        self.assertIsNone(page["next_argv"])
+        self.assertEqual([r["reference"] for r in found], [f"--ref={i}" for i in range(25)])
+        self.assertEqual(self.run_cli("--invoices=unresolved", "--cursor", cursor,
+                                      exit_code=8)["code"], "cursor_mismatch")
+        selector = found[23]["invoice_review"]["group_selector_argv"]
+        group = self.follow_intake(page["read_argv"] + selector)
+        self.assertEqual(group["event"], "forensic_invoice_group")
+        self.assertEqual(group, self.run_cli("--invoice=--ref=23"))
+        self.assertEqual(self.run_cli("--invoice=--Ref=23", exit_code=2)["event"], "error")
+        self.assertEqual([r["side"] for r in group["rows"]], ["invoice", "ledger", "ledger"])
+        self.assertEqual([r["signed_minor"] for r in group["rows"]], ["2323", "2323", "-2323"])
+        self.assertEqual(set(group["sources"]), {"--billing.csv", "ledger.csv"})
+        leg = group["rows"][1]
+        self.assertEqual(leg["selector_argv"], ["--entry=--entry=23"])
+        entry = self.follow_intake(group["read_argv"] + leg["selector_argv"])
+        self.assertEqual(entry["groups"][0]["legs"][0]["invoice_review"]["group_selector_argv"], selector)
+        self.assertEqual(self.run_cli("--unit=USD", *selector, exit_code=8)["code"], "invoice_group_mismatch")
+        self.assertEqual(self.run_cli("--invoice-group=bad", exit_code=2)["event"], "error")
+        self.assertEqual(self.run_cli("--entry=x", "--invoices=all", exit_code=2)["event"], "error")
+        self.add("later.txt", "changed inventory")
+        self.assertEqual(self.follow_intake(page["read_argv"] + selector, 8)["code"], "manifest_mismatch")
+
+    def test_invoice_comparisons_distinguish_leg_evidence_from_group_status(self):
+        self.add("bills.csv", "Invoice ID,Date,Amount,Currency,Party,Entity\n"
+                 "open,2026-03-01,22.00,USD,A,East\n"
+                 "missing,2026-03-01,5.00,USD,,East\n"
+                 "item,2026-03-01,22.00,USD,A,East\n")
+        self.add("gl.csv", "Journal ID,Date,Account,Amount,Currency,Party,Entity,Reference\n"
+                 "J1,2026-02-28,Cash,22.01,USD,B,West,open\n"
+                 "J1,2026-02-28,Sales,-22.01,USD,A,West,open\n"
+                 "J1,2026-02-28,Cash,22,JPY,A,East,open\n"
+                 "J1,2026-02-28,Sales,-22,JPY,A,East,open\n"
+                 "J2,2026-03-01,Cash,5.00,USD,,East,missing\n"
+                 "J2,2026-03-01,Sales,-5.00,USD,,East,missing\n"
+                 "J3,2026-03-01,Cash,22.00,USD,A,East,item\n"
+                 "J3,2026-03-01,Sales,-22.00,USD,B,East,item\n")
+        self.add("broken.csv", "Invoice ID,Date,Amount,Currency\nitem,2026-03-01,5.001,USD\n")
+        inventory = self.run_cli("--cash-account=Cash")
+        summary = inventory["invoice_review"]
+        self.assertEqual(summary["by_status"], {"candidate": 1, "unresolved": 2})
+        self.assertEqual(summary["excluded"], {"invoice_candidate_tables": 1})
+        link, = inventory["invoice_candidates"]
+        self.assertEqual(link["ledger"], [{"path": "gl.csv", "row": 8, "table": "csv"}])
+        page = self.follow_intake(inventory["invoices_argv"])
+        self.assertEqual([r["reference"] for r in page["rows"]], ["open", "missing"])
+        open_bill, missing = (self.follow_intake(page["read_argv"] + r["invoice_review"]["group_selector_argv"])
+                              for r in page["rows"])
+        comparisons = [r["invoice_review"] for r in open_bill["rows"][1:]]
+        self.assertEqual([r["differences"] for r in comparisons], [
+            ["party", "date", "legal_entity", "magnitude"], ["date", "legal_entity", "magnitude"],
+            ["date", "unit"], ["date", "unit"]])
+        self.assertTrue(all(not c["candidate_leg"] for c in comparisons))
+        self.assertEqual(missing["rows"][1]["invoice_review"]["differences"], ["party"])
+        cash = self.follow_intake(inventory["reconcile_argv"])
+        leg, = [r for r in cash["movements"] if r.get("reference") == "item"]
+        marker = leg["invoice_review"]["group_selector_argv"]
+        group = self.follow_intake(cash["read_argv"] + marker)
+        self.assertEqual([r["invoice_review"]["candidate_leg"] for r in group["rows"][1:]], [True, False])
+        self.assertEqual(group["rows"][2]["invoice_review"]["differences"], ["party"])
+        account = self.follow_intake(inventory["read_argv"] + ["--account=Cash"])
+        cell, = [c for c in account["cells"] if c["unit"] == "USD" and c["legal_entity"] == "East"]
+        legs = self.follow_intake(account["read_argv"] + cell["selector_argv"])["legs"]
+        self.assertEqual(legs[-1]["invoice_review"]["group_selector_argv"], marker)
+
+    def test_reused_invoice_numbers_page_competing_entries_and_preserve_every_citation(self):
+        self.add("a.tsv", "Invoice Number\tDate\tAmount\tCurrency\tCustomer\n"
+                 "R\t2025-03-01\t5.00\tUSD\tP\nS\t2025-03-01\t5.00\tUSD\tP\n")
+        self.add("b.csv", "Invoice Number,Date,Amount,Currency,Customer\nR,2025-03-01,5.00,USD,P\n")
+        self.add("book.csv", "Journal ID,Date,Account,Amount,Currency,Party,Reference\n" + "".join(
+            f"{ref}{i},2025-03-01,{account},{sign}5.00,USD,P,{ref}\n"
+            for ref in ("R", "S") for i in range(12) for account, sign in (("cash", ""), ("other", "-"))))
+        inventory = self.run_cli()
+        self.assertEqual(inventory["invoice_candidates"], [])
+        self.assertEqual(inventory["counts"]["issues"], {"ambiguous_invoice": 3})
+        issues = self.follow_intake(inventory["issues_argv"])["issues"]
+        r, s, other = [i["group_selector_argv"] for i in issues]
+        self.assertEqual(r, other)
+        self.assertNotEqual(r, s)
+        first = self.follow_intake(inventory["read_argv"] + r)
+        self.assertEqual(first["group"]["ledger_entries"], 12)
+        self.assertEqual(first["group"]["ledger_legs"], 24)
+        self.assertEqual(first["group"]["invoice_rows"], 2)
+        self.assertEqual(first["group"]["status"], "ambiguous")
+        rows = []
+        page = first
+        for offset in (0, 12, 24):
+            self.assertEqual((page["offset"], page["total"]), (offset, 26))
+            self.assertEqual(page["group"], first["group"])
+            self.assertEqual(set(page["sources"]), {r["path"] for r in page["rows"]})
+            rows.extend(page["rows"])
+            if page["next_argv"]:
+                page = self.follow_intake(page["next_argv"])
+        self.assertIsNone(page["next_argv"])
+        self.assertEqual([(x["path"], x["row"]) for x in rows],
+                         [("a.tsv", 2), ("b.csv", 2)] + [("book.csv", n) for n in range(2, 26)])
+        self.assertTrue(all(x["invoice_review"]["differences"] is None for x in rows[2:]))
+        self.assertTrue(all(not x["invoice_review"]["candidate_leg"] for x in rows[2:]))
+        single = self.follow_intake(inventory["read_argv"] + s)
+        self.assertEqual(single["rows"][1]["invoice_review"]["differences"], [])
+        self.assertFalse(single["rows"][1]["invoice_review"]["candidate_leg"])
+        self.assertEqual(self.run_cli(*s, "--cursor", first["next_cursor"], exit_code=8)["code"], "cursor_mismatch")
+        self.assertEqual(self.run_cli("--invoice=R", "--cursor", first["next_cursor"])["offset"], 12)
+        self.assertEqual(self.run_cli("--source-system=elsewhere", *r, exit_code=8)["code"], "invoice_group_mismatch")
+        self.assertEqual(self.run_cli("--invoices", "all", "--invoice=R", exit_code=2)["event"], "error")
+
+    def test_invoice_inventory_bounds_large_evidence_and_keeps_full_detail(self):
+        self.add("bill.csv", "Invoice ID,Date,Amount,Currency,Party\nT,2026-01-07,1.00,USD,P\n")
+        self.add("lines.csv", "Entry ID,Date,Account,Amount,Currency,Party,Reference\n" + "".join(
+            f"entry,2026-01-07,{n},{'-' if n % 2 else ''}1.00,USD,P,T\n" for n in range(30)))
+        inventory = self.run_cli()
+        sample, = inventory["invoice_candidates"]
+        self.assertEqual((len(sample["ledger"]), sample["ledger_total"]), (3, 30))
+        page = self.follow_intake(inventory["read_argv"] + sample["group_selector_argv"])
+        self.assertEqual(page["total"], 31)
+        self.assertEqual(len(page["rows"]), 12)
+        self.assertEqual(self.follow_intake(inventory["invoices_argv"])["view"], "all")
+        complete, = self.run_cli("--detail")["invoice_candidates"]
+        self.assertEqual([ref["row"] for ref in complete["ledger"]], list(range(2, 32)))
 
     def test_no_match_for_competing_legs_or_bank_discrepancies(self):
         self.add("book.csv", LEDGER + LEDGER[len(HEADER):].replace("J1", "J2"))
