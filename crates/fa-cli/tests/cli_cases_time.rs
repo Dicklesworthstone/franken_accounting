@@ -5370,3 +5370,273 @@ fn a_dimension_trial_balance_certifies_replays_and_names_what_supersedes_it() ->
     assert_eq!(replayed, original);
     Ok(())
 }
+
+/// `fa-m35p` CLI acceptance suite: stratified sampling reproducibility from a
+/// declared seed and `jet.weekend_holiday` holiday-table + `Principal.kind`
+/// filtering over the real `fa` binary.
+mod sample {
+    use super::*;
+
+    #[test]
+    fn stratified_sample_reproducible_from_seed() -> std::io::Result<()> {
+        let dir = tmp("fa-m35p-stratified-seed")?;
+        let book = dir.join("book");
+        let run = |args: &[&str]| {
+            let mut argv = args.to_vec();
+            argv.push("--json");
+            fa(Some(&book), &argv)
+        };
+        assert_eq!(run(&["book", "create", "--name", "Sample Seed Co"]).0, 0);
+        assert_eq!(run(&["chart", "import", "--template", "us-gaap-smb"]).0, 0);
+        assert_eq!(run(&["period", "create", "--fiscal-year", "2026"]).0, 0);
+        assert_eq!(run(&["period", "open", "FY2026-P03"]).0, 0);
+        let ev = source_doc(&dir, &book);
+        for (idx, amt) in [
+            "45.00 USD",
+            "85.00 USD",
+            "150.00 USD",
+            "260.00 USD",
+            "420.00 USD",
+            "780.00 USD",
+            "950.00 USD",
+            "1200.00 USD",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let intent = write(
+                &dir,
+                &format!("inv-{idx}.json"),
+                &format!(
+                    r#"{{"effective_date":"2026-03-0{}","idempotency_key":"s-{idx}","legs":[{{"side":"debit","account":"1200","amount":"{amt}"}},{{"side":"credit","account":"4000","amount":"{amt}"}}]}}"#,
+                    idx + 1
+                ),
+            );
+            let (code, out, err) = run(&["post", "--intent", &intent, "--evidence", &ev]);
+            assert_eq!(code, 0, "{out}\n{err}");
+        }
+
+        let cmd_seed_42 = [
+            "sample",
+            "stratified",
+            "--account",
+            "1200",
+            "--seed",
+            "42",
+            "--size",
+            "4",
+            "--band",
+            "100.00 USD",
+            "--band",
+            "500.00 USD",
+        ];
+        let (code1, out1, err1) = run(&cmd_seed_42);
+        assert_eq!(code1, 0, "{out1}\n{err1}");
+        let (code2, out2, err2) = run(&cmd_seed_42);
+        assert_eq!(code2, 0, "{out2}\n{err2}");
+        // Same seed on the same book reproduces byte-identical stratified sample output.
+        assert_eq!(out1, out2);
+        let data1 = doc(&out1);
+        assert_eq!(text(&data1, "method"), "stratified");
+        assert_eq!(arr(&data1, "strata").len(), 3);
+        let selected1: Vec<String> = arr(&data1, "selected")
+            .iter()
+            .map(|row| text(row, "entry_vid").to_string())
+            .collect();
+        assert_eq!(selected1.len(), 4);
+
+        // Pinning known_at replays the exact same draw even after later postings land.
+        let known_at = fa_cli::json::parse(&out1)
+            .unwrap()
+            .get("coordinate")
+            .and_then(|c| c.get("known_at"))
+            .and_then(|v| match v {
+                Json::Int(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .expect("known_at integer");
+        let later = write(
+            &dir,
+            "inv-later.json",
+            r#"{"effective_date":"2026-03-20","idempotency_key":"s-later","legs":[{"side":"debit","account":"1200","amount":"333.00 USD"},{"side":"credit","account":"4000","amount":"333.00 USD"}]}"#,
+        );
+        assert_eq!(run(&["post", "--intent", &later, "--evidence", &ev]).0, 0);
+        let mut replay = cmd_seed_42.to_vec();
+        replay.extend(["--as-known-at", &known_at]);
+        let (code3, out3, err3) = run(&replay);
+        assert_eq!(code3, 0, "{out3}\n{err3}");
+        assert_eq!(out3, out1);
+
+        // Different seed produces a valid distinct draw (different sample digest).
+        let (code_diff, out_diff, err_diff) = run(&[
+            "sample",
+            "stratified",
+            "--account",
+            "1200",
+            "--seed",
+            "43",
+            "--size",
+            "4",
+            "--band",
+            "100.00 USD",
+            "--band",
+            "500.00 USD",
+            "--as-known-at",
+            &known_at,
+        ]);
+        assert_eq!(code_diff, 0, "{out_diff}\n{err_diff}");
+        assert_ne!(
+            text(&doc(&out_diff), "sample_digest"),
+            text(&data1, "sample_digest")
+        );
+        Ok(())
+    }
+}
+
+#[test]
+fn jet_weekend_holiday_flags_holidays_and_respects_principal_kind_on_cli() -> std::io::Result<()> {
+    let dir = tmp("fa-m35p-weekend-holiday")?;
+    let book = dir.join("book");
+    let run = |args: &[&str]| {
+        let mut argv = args.to_vec();
+        argv.push("--json");
+        fa(Some(&book), &argv)
+    };
+    assert_eq!(run(&["book", "create", "--name", "Holiday Co"]).0, 0);
+    assert_eq!(run(&["chart", "import", "--template", "us-gaap-smb"]).0, 0);
+    assert_eq!(run(&["period", "create", "--fiscal-year", "2026"]).0, 0);
+    assert_eq!(run(&["period", "open", "FY2026-P07"]).0, 0);
+    let ev = source_doc(&dir, &book);
+
+    // Register an Agent-kind principal (`bot`) alongside a Human principal (`alice`).
+    let (code, out, err) = run(&[
+        "principal",
+        "register",
+        "--name",
+        "bot",
+        "--kind",
+        "agent",
+        "--program",
+        "fa-bot",
+        "--model-family",
+        "claude-4",
+        "--as",
+        "steward",
+        "--grant",
+        "issue_capability",
+    ]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (code, out, err) = run(&[
+        "principal",
+        "register",
+        "--name",
+        "alice",
+        "--kind",
+        "human",
+        "--as",
+        "steward",
+        "--grant",
+        "issue_capability",
+    ]);
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    // Post three entries in July 2026:
+    // 1. Human posting on 2026-07-03 (US observed Independence Day, Friday) -> FLAGGED under us_federal.
+    // 2. Agent-prepared posting on 2026-07-03 -> SKIPPED under default Human filter, FLAGGED under principal_kind=3.
+    // 3. Human posting on 2026-07-08 (normal Wednesday) -> NOT flagged.
+    let human_hol = write(
+        &dir,
+        "h-hol.json",
+        r#"{"effective_date":"2026-07-03","idempotency_key":"h-hol","legs":[{"side":"debit","account":"6100","amount":"50.00 USD"},{"side":"credit","account":"1010","amount":"50.00 USD"}]}"#,
+    );
+    let agent_hol = write(
+        &dir,
+        "a-hol.json",
+        r#"{"effective_date":"2026-07-03","idempotency_key":"a-hol","legs":[{"side":"debit","account":"6100","amount":"60.00 USD"},{"side":"credit","account":"1010","amount":"60.00 USD"}]}"#,
+    );
+    let human_work = write(
+        &dir,
+        "h-work.json",
+        r#"{"effective_date":"2026-07-08","idempotency_key":"h-work","legs":[{"side":"debit","account":"6100","amount":"70.00 USD"},{"side":"credit","account":"1010","amount":"70.00 USD"}]}"#,
+    );
+    let (code, out, err) = run(&[
+        "post",
+        "--intent",
+        &human_hol,
+        "--evidence",
+        &ev,
+        "--as",
+        "alice",
+    ]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let human_hol_vid = text(&doc(&out), "vid").to_string();
+
+    let (code, out, err) = run(&[
+        "post",
+        "--intent",
+        &agent_hol,
+        "--evidence",
+        &ev,
+        "--as",
+        "bot",
+    ]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let agent_hol_vid = text(&doc(&out), "vid").to_string();
+
+    let (code, out, err) = run(&[
+        "post",
+        "--intent",
+        &human_work,
+        "--evidence",
+        &ev,
+        "--as",
+        "alice",
+    ]);
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    // Default `jet.weekend_holiday` (calendar_id=1 us_federal, principal_kind=1 Human):
+    let (code, out, err) = run(&["procedure", "run", "jet.weekend_holiday"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let default_data = doc(&out);
+    let findings = arr(&default_data, "findings");
+    assert_eq!(findings.len(), 1, "{out}");
+    assert_eq!(text(&findings[0], "severity"), "Medium");
+    assert!(out.contains(&human_hol_vid), "{out}");
+    assert!(!out.contains(&agent_hol_vid), "{out}");
+
+    // Explicit `principal_kind=3` (Agent) flags only the bot's holiday entry:
+    let (code, out, err) = run(&[
+        "procedure",
+        "run",
+        "jet.weekend_holiday",
+        "--param",
+        "principal_kind=3",
+    ]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let agent_data = doc(&out);
+    let findings = arr(&agent_data, "findings");
+    assert_eq!(findings.len(), 1, "{out}");
+    assert!(out.contains(&agent_hol_vid), "{out}");
+
+    // `calendar_id=0` (weekends_only) yields zero findings on Friday 2026-07-03:
+    let (code, out, err) = run(&[
+        "procedure",
+        "run",
+        "jet.weekend_holiday",
+        "--param",
+        "calendar_id=0",
+    ]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(arr(&doc(&out), "findings").is_empty(), "{out}");
+
+    // Invalid `calendar_id=99` refuses with exit 2:
+    let (code, out, _) = run(&[
+        "procedure",
+        "run",
+        "jet.weekend_holiday",
+        "--param",
+        "calendar_id=99",
+    ]);
+    assert_eq!(code, 2, "{out}");
+    Ok(())
+}

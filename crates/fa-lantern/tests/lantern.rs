@@ -1255,7 +1255,7 @@ fn the_catalog_builds_every_registered_procedure_and_refuses_what_it_cannot() {
         h.assign_role(account, role);
     }
     let rows = fa_lantern::catalog::registered().unwrap();
-    assert_eq!(rows.len(), 71, "every registry row is listed");
+    assert_eq!(rows.len(), 72, "every registry row is listed");
     let mut ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
     ids.sort_unstable();
     ids.dedup();
@@ -8519,4 +8519,293 @@ fn seeded_commingled_tracing_agrees_with_reference_across_laws_and_orders() {
         non_exact_pro_rata_seeds > 0,
         "non-vacuity guard: expected ProRata Hamilton largest-remainder to differ from truncation on at least one seed"
     );
+}
+
+/// `fa-m35p` (`jet.weekend_holiday`): verifies holiday tables from
+/// `registries/holidays.toml` via `fa-time::BusinessCalendar`, recorded-time
+/// `TimeTick` resolution under `TimeZonePolicy` (including non-UTC midnight
+/// crossing), `Principal.kind` filtering (`Human` default vs `Agent`),
+/// calendar switching, complexity bounds, and invalid parameter refusals.
+#[test]
+fn jet_weekend_holiday_respects_holiday_table_recorded_ticks_timezone_and_principal_kind() {
+    use fa_journal::genesis::TimeZonePolicy;
+    use fa_lantern::jet::WeekendHoliday;
+    use fa_model::{ControlPayload, EntryClass};
+    use fa_policy::{PrincipalKind, PrincipalRecord};
+
+    let mut h = harness();
+    let mut snapshot = h.snapshot();
+    snapshot.coordinate.effective_through = None;
+    snapshot.time_zone_policy = Some(TimeZonePolicy::fixed_offset_minutes(-300).unwrap());
+
+    let human_vid = fa_model::principal_vid("alice-human");
+    let agent_vid = fa_model::principal_vid("nightly-agent");
+    let human_rec = PrincipalRecord::new(
+        h.book.book_id,
+        PrincipalKind::Human,
+        "alice-human",
+        None,
+        None,
+        None,
+        1,
+    );
+    let agent_rec = PrincipalRecord::new(
+        h.book.book_id,
+        PrincipalKind::Agent,
+        "nightly-agent",
+        Some("fa-worker".into()),
+        Some("claude-4".into()),
+        None,
+        1,
+    );
+
+    let make_control = |h: &mut Harness, vid: u128, seq: u64, control: ControlPayload| {
+        let mut e = make_snapshot_entry(
+            h,
+            VId(vid),
+            CommitSeq(seq),
+            day(2026, 1, 1),
+            "",
+            EntryClass::POLICY_CONTROL,
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        e.entry.proposal.control = Some(control);
+        e
+    };
+
+    let make_posting = |h: &mut Harness, vid: u128, seq: u64, eff: DateDay, preparer: VId| {
+        let period = h.period_code(eff);
+        let mut e = make_snapshot_entry(
+            h,
+            VId(vid),
+            CommitSeq(seq),
+            eff,
+            &period,
+            EntryClass::ORIGINAL,
+            vec![
+                ("6000", Side::Debit, h.usd, 12_500),
+                ("1000", Side::Credit, h.usd, 12_500),
+            ],
+            Vec::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
+        );
+        e.entry.proposal.principal_ref = preparer;
+        e
+    };
+
+    // Helper: seconds since 1970-01-01 00:00:00 UTC -> nanoseconds.
+    let utc_ns = |d: DateDay, hour: u64| -> u64 {
+        let days = u64::try_from(d.0).expect("post-epoch date");
+        (days * 86_400 + hour * 3_600) * 1_000_000_000
+    };
+
+    // Control entries: register Human + Agent principals, and commit TimeTicks:
+    // - Seq 10: 2026-07-03 15:00 UTC -> 2026-07-03 10:00 UTC-05 (US Independence Day observed, Friday holiday)
+    // - Seq 20: 2026-07-06 02:00 UTC -> 2026-07-05 21:00 UTC-05 (Sunday in UTC-05, Monday in UTC!)
+    // - Seq 30: 2026-07-08 15:00 UTC -> 2026-07-08 10:00 UTC-05 (regular Wednesday business day)
+    // - Seq 40: 2026-11-26 15:00 UTC -> 2026-11-26 10:00 UTC-05 (US Thanksgiving, Thursday holiday)
+    let ctrl_human = make_control(
+        &mut h,
+        90_001,
+        1,
+        ControlPayload::SchemaChange {
+            kind: fa_journal::SCHEMA_CHANGE_PRINCIPAL,
+            canonical_bytes: human_rec.canonical_bytes().unwrap(),
+        },
+    );
+    let ctrl_agent = make_control(
+        &mut h,
+        90_002,
+        2,
+        ControlPayload::SchemaChange {
+            kind: fa_journal::SCHEMA_CHANGE_PRINCIPAL,
+            canonical_bytes: agent_rec.canonical_bytes().unwrap(),
+        },
+    );
+    let tick_jul3 = make_control(
+        &mut h,
+        90_010,
+        10,
+        ControlPayload::TimeTick {
+            observed_utc_ns: utc_ns(day(2026, 7, 3), 15),
+            source: 1,
+            monotonic_ok: true,
+        },
+    );
+    let tick_sun_west = make_control(
+        &mut h,
+        90_020,
+        20,
+        ControlPayload::TimeTick {
+            observed_utc_ns: utc_ns(day(2026, 7, 6), 2),
+            source: 1,
+            monotonic_ok: true,
+        },
+    );
+    let tick_workday = make_control(
+        &mut h,
+        90_030,
+        30,
+        ControlPayload::TimeTick {
+            observed_utc_ns: utc_ns(day(2026, 7, 8), 15),
+            source: 1,
+            monotonic_ok: true,
+        },
+    );
+    let tick_thanksgiving = make_control(
+        &mut h,
+        90_040,
+        40,
+        ControlPayload::TimeTick {
+            observed_utc_ns: utc_ns(day(2026, 11, 26), 15),
+            source: 1,
+            monotonic_ok: true,
+        },
+    );
+
+    // Postings (all effective on normal workdays so only recorded_tick reveals the holiday/weekend!):
+    let human_holiday = make_posting(&mut h, 91_001, 11, day(2026, 7, 2), human_vid);
+    let agent_holiday = make_posting(&mut h, 91_002, 12, day(2026, 7, 2), agent_vid);
+    let human_tz_weekend = make_posting(&mut h, 91_003, 21, day(2026, 7, 6), human_vid);
+    let human_workday = make_posting(&mut h, 91_004, 31, day(2026, 7, 8), human_vid);
+    let human_thanksgiving = make_posting(&mut h, 91_005, 41, day(2026, 11, 25), human_vid);
+
+    let (hh_vid, ah_vid, hw_vid, hwd_vid, ht_vid) = (
+        human_holiday.vid,
+        agent_holiday.vid,
+        human_tz_weekend.vid,
+        human_workday.vid,
+        human_thanksgiving.vid,
+    );
+    snapshot.entries = vec![
+        ctrl_human,
+        ctrl_agent,
+        tick_jul3,
+        human_holiday,
+        agent_holiday,
+        tick_sun_west,
+        human_tz_weekend,
+        tick_workday,
+        human_workday,
+        tick_thanksgiving,
+        human_thanksgiving,
+    ];
+
+    // 1. Default params (calendar_id = 1 us_federal, principal_kind = 1 Human):
+    //    flags human_holiday (Medium), human_tz_weekend (Low, Sunday in UTC-05),
+    //    and human_thanksgiving (Medium); skips agent_holiday and human_workday!
+    let default_proc = WeekendHoliday::new().unwrap();
+    let run_default = run_over(&snapshot, &h.book, &default_proc).unwrap();
+    assert_eq!(run_default.findings.len(), 3, "{:?}", run_default.findings);
+    let by_vid: std::collections::BTreeMap<VId, &fa_lantern::Finding> = run_default
+        .findings
+        .iter()
+        .map(|f| match f.cites[0] {
+            Cite::Entry(v) => (v, f),
+            _ => panic!("expected entry cite"),
+        })
+        .collect();
+    assert_eq!(by_vid[&hh_vid].severity, Severity::Medium);
+    assert_eq!(by_vid[&hh_vid].statistic.value, 2);
+    assert!(by_vid[&hh_vid].narrative.contains("2026-07-03"));
+    assert!(by_vid[&hh_vid].narrative.contains("recorded_tick"));
+    assert_eq!(by_vid[&hw_vid].severity, Severity::Low);
+    assert_eq!(by_vid[&hw_vid].statistic.value, 1);
+    assert!(by_vid[&hw_vid].narrative.contains("2026-07-05"));
+    assert_eq!(by_vid[&ht_vid].severity, Severity::Medium);
+    assert!(
+        !by_vid.contains_key(&ah_vid),
+        "Agent skipped by Human default"
+    );
+    assert!(
+        !by_vid.contains_key(&hwd_vid),
+        "regular workday not flagged"
+    );
+    assert!(run_default.work.within_registered_bound(
+        &fa_lantern::bind(WeekendHoliday::ID).unwrap().complexity,
+        &snapshot,
+    ));
+    assert!(
+        determinism(&snapshot, &h.book, &default_proc)
+            .unwrap()
+            .deterministic()
+    );
+
+    // 2. Switching book time_zone_policy to UTC: 2026-07-06 02:00 UTC is Monday
+    //    (not Sunday!), so human_tz_weekend is no longer flagged.
+    let mut utc_snap = snapshot.clone();
+    utc_snap.time_zone_policy = Some(TimeZonePolicy::Utc);
+    let run_utc = run_over(&utc_snap, &h.book, &default_proc).unwrap();
+    assert_eq!(run_utc.findings.len(), 2, "{:?}", run_utc.findings);
+    assert!(
+        !run_utc
+            .findings
+            .iter()
+            .any(|f| f.cites.contains(&Cite::Entry(hw_vid)))
+    );
+
+    // 3. Filter principal_kind = 3 (Agent): flags ONLY agent_holiday!
+    let agent_proc = WeekendHoliday::with(
+        Params::defaults(WeekendHoliday::ID)
+            .unwrap()
+            .set("principal_kind", 3)
+            .unwrap(),
+    );
+    let run_agent = run_over(&snapshot, &h.book, &agent_proc).unwrap();
+    assert_eq!(run_agent.findings.len(), 1);
+    assert_eq!(run_agent.findings[0].cites, vec![Cite::Entry(ah_vid)]);
+    assert!(run_agent.findings[0].narrative.contains("agent"));
+
+    // 4. Calendar switching: weekends_only (id=0) skips US weekday holidays
+    //    (2026-07-03 and 2026-11-26) and flags ONLY the Sunday crossing (hw_vid).
+    let wk_proc = WeekendHoliday::with(
+        Params::defaults(WeekendHoliday::ID)
+            .unwrap()
+            .set("calendar_id", 0)
+            .unwrap(),
+    );
+    let run_wk = run_over(&snapshot, &h.book, &wk_proc).unwrap();
+    assert_eq!(run_wk.findings.len(), 1, "{:?}", run_wk.findings);
+    assert_eq!(run_wk.findings[0].cites, vec![Cite::Entry(hw_vid)]);
+
+    // 5. UK Bank calendar (id=2): neither 2026-07-03 nor 2026-11-26 is a UK holiday.
+    let uk_proc = WeekendHoliday::with(
+        Params::defaults(WeekendHoliday::ID)
+            .unwrap()
+            .set("calendar_id", 2)
+            .unwrap(),
+    );
+    let run_uk = run_over(&snapshot, &h.book, &uk_proc).unwrap();
+    assert_eq!(run_uk.findings.len(), 1, "{:?}", run_uk.findings);
+    assert_eq!(run_uk.findings[0].cites, vec![Cite::Entry(hw_vid)]);
+
+    // 6. Planted negatives: unregistered calendar_id and unknown principal_kind refuse.
+    let bad_cal = WeekendHoliday::with(
+        Params::defaults(WeekendHoliday::ID)
+            .unwrap()
+            .set("calendar_id", 99)
+            .unwrap(),
+    );
+    assert!(matches!(
+        run_over(&snapshot, &h.book, &bad_cal),
+        Err(LanternError::Parameter { ref name, .. }) if name == "calendar_id"
+    ));
+    let bad_kind = WeekendHoliday::with(
+        Params::defaults(WeekendHoliday::ID)
+            .unwrap()
+            .set("principal_kind", 9)
+            .unwrap(),
+    );
+    assert!(matches!(
+        run_over(&snapshot, &h.book, &bad_kind),
+        Err(LanternError::Parameter { ref name, .. }) if name == "principal_kind"
+    ));
 }

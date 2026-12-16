@@ -31,6 +31,7 @@ use fa_registry::g0::{
     FxLaws, LotLaws, OperationCosts, PeriodStatesRegistry, ProofLanes, RelationshipBases,
     SloRegistry, SupersessionKinds, TracingLaws,
 };
+use fa_registry::holidays::HolidayCalendars;
 use fa_registry::intake_sources::IntakeSources;
 use fa_registry::invariants::Invariants;
 use fa_registry::lantern_calibration::LanternCalibration;
@@ -129,6 +130,7 @@ const EXPECTED_REGISTRIES: &[&str] = &[
     "formats.toml",
     "foundation_dependencies.toml",
     "fx_laws.toml",
+    "holidays.toml",
     "intake_sources.toml",
     "intents.toml",
     "invariants.toml",
@@ -229,6 +231,7 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
     let _disclosure_policies = DisclosurePolicies::embedded().map_err(|e| e.to_string())?;
     let _stores = DocumentStores::embedded().map_err(|e| e.to_string())?;
     let _evidence = EvidencePolicy::embedded().map_err(|e| e.to_string())?;
+    let _holidays = HolidayCalendars::embedded().map_err(|e| e.to_string())?;
     let _intake = IntakeSources::embedded().map_err(|e| e.to_string())?;
     let _procedures = Procedures::embedded().map_err(|e| e.to_string())?;
     let _reasons = ReasonCodes::embedded().map_err(|e| e.to_string())?;
@@ -244,6 +247,8 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
     let _disk_disclosure_policies =
         DisclosurePolicies::from_text(&read("disclosure_policies.toml")?)
             .map_err(|e| e.to_string())?;
+    let _disk_holidays =
+        HolidayCalendars::from_text(&read("holidays.toml")?).map_err(|e| e.to_string())?;
     let cap_caveats =
         CapabilityCaveats::parse(&read("capability_caveats.toml")?).map_err(|e| e.to_string())?;
     let cap_ops: Vec<&str> = cap_caveats.ops.iter().map(|o| o.name.as_str()).collect();

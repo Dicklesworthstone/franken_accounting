@@ -4861,7 +4861,7 @@ fn procedure_families_run_every_member_and_trace_is_procedure_run() -> std::io::
     ]));
     let deposit = text(&deposit, "vid").to_string();
 
-    for (family, members) in [("jet", 13), ("benford", 3)] {
+    for (family, members) in [("jet", 14), ("benford", 3)] {
         let out = ok(&[family]);
         let lines: Vec<Json> = out
             .lines()

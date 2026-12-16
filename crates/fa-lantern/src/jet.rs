@@ -8,12 +8,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use fa_journal::KernelError;
 use fa_journal::attestation::{AttestationClaim, Subject};
-use fa_journal::genesis::BookContext;
+use fa_journal::genesis::{BookContext, TimeZonePolicy};
 use fa_model::limits::{MAX_DESCRIPTION_BYTES, MAX_EXTERNAL_ID_BYTES};
-use fa_model::{EntryOrigin, Oid};
+use fa_model::{ControlPayload, EntryOrigin, Oid};
+use fa_policy::PrincipalKind;
 use fa_registry::evidence_policy::EvidencePolicy;
+use fa_registry::holidays::HolidayCalendars;
 use fa_time::{PeriodState, Weekday};
-use fgdb_types::VId;
+use fgdb_types::{CommitSeq, VId};
 
 use crate::amount::{amount_magnitude, amount_share_bps, signed_leg};
 use crate::{
@@ -369,6 +371,148 @@ impl Procedure for Weekend {
                     Statistic::count("iso_weekday", u64::from(iso), population),
                     vec![Cite::Entry(vid)],
                     format!("dated on ISO weekday {iso} (6 = Saturday, 7 = Sunday)"),
+                )
+            })
+            .collect())
+    }
+}
+
+/// `jet.weekend_holiday` (plan §11.2, `fa-m35p`): entries recorded on a
+/// non-business day of a registered holiday calendar (`registries/holidays.toml`)
+/// using journaled `TimeEvidence` ticks mapped through the book's
+/// `time_zone_policy` (falling back explicitly to document/effective date only
+/// when no prior `TimeTick` exists), filtered by `Principal.kind` (`Human` by
+/// default — agents post around the clock).
+pub struct WeekendHoliday {
+    params: Params,
+}
+procedure_boilerplate!(WeekendHoliday, "jet.weekend_holiday");
+
+impl WeekendHoliday {
+    fn principal_kind_filter(raw: i128) -> Result<Option<PrincipalKind>, LanternError> {
+        match raw {
+            0 => Ok(None),
+            1 => Ok(Some(PrincipalKind::Human)),
+            2 => Ok(Some(PrincipalKind::Service)),
+            3 => Ok(Some(PrincipalKind::Agent)),
+            other => Err(LanternError::Parameter {
+                procedure: Self::ID.into(),
+                name: "principal_kind".into(),
+                message: format!(
+                    "expected 0 (all), 1 (Human), 2 (Service), or 3 (Agent); got {other}"
+                ),
+            }),
+        }
+    }
+}
+
+impl Procedure for WeekendHoliday {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+    fn version(&self) -> u16 {
+        1
+    }
+    fn params(&self) -> &Params {
+        &self.params
+    }
+    fn run(
+        &self,
+        snapshot: &Snapshot,
+        _book: &BookContext,
+        work: &mut Meter<'_>,
+    ) -> Result<Vec<Finding>, LanternError> {
+        let calendar_id = self.params.get_u32("calendar_id")?;
+        let filter_kind = Self::principal_kind_filter(self.params.get("principal_kind")?)?;
+        let calendars = HolidayCalendars::embedded()?;
+        let calendar_row = calendars
+            .by_id(calendar_id)
+            .ok_or_else(|| LanternError::Parameter {
+                procedure: Self::ID.into(),
+                name: "calendar_id".into(),
+                message: format!(
+                    "calendar_id {calendar_id} is not registered in registries/holidays.toml"
+                ),
+            })?;
+        let business_calendar = calendar_row.to_business_calendar()?;
+
+        // Fold journaled PrincipalRecord controls (latest generation per vid)
+        // and TimeTick controls from the pinned snapshot in one pass.
+        let mut principals: BTreeMap<VId, (u32, PrincipalKind)> = BTreeMap::new();
+        let mut ticks: Vec<(CommitSeq, u64)> = Vec::new();
+        for e in &snapshot.entries {
+            if let Some(rec) = fa_journal::principal::record_of(&e.entry.proposal) {
+                work.compare(1)?;
+                let entry_slot = principals
+                    .entry(rec.principal)
+                    .or_insert((rec.generation, rec.kind));
+                if rec.generation >= entry_slot.0 {
+                    *entry_slot = (rec.generation, rec.kind);
+                }
+            } else if let Some(ControlPayload::TimeTick {
+                observed_utc_ns, ..
+            }) = &e.entry.proposal.control
+            {
+                work.compare(1)?;
+                ticks.push((e.recorded_at, *observed_utc_ns));
+            }
+        }
+        ticks.sort_by_key(|(seq, _)| *seq);
+
+        let tz = snapshot.time_zone_policy.unwrap_or(TimeZonePolicy::Utc);
+        let mut population = 0u64;
+        let mut hits = Vec::new();
+        for e in snapshot.live_postings_through(snapshot.coordinate.effective_through)? {
+            work.entry()?;
+            let preparer_kind = principals
+                .get(&e.entry.proposal.principal_ref)
+                .map_or(PrincipalKind::Human, |(_, kind)| *kind);
+            if let Some(want) = filter_kind
+                && preparer_kind != want
+            {
+                continue;
+            }
+            population += 1;
+
+            let tick_idx = ticks.partition_point(|(seq, _)| *seq <= e.recorded_at);
+            let (date, date_source) = if tick_idx > 0 {
+                (tz.civil_date(ticks[tick_idx - 1].1), "recorded_tick")
+            } else {
+                (
+                    e.entry
+                        .proposal
+                        .document_date
+                        .unwrap_or(e.entry.proposal.effective_date),
+                    "entry_date",
+                )
+            };
+
+            if !business_calendar.is_business_day(date) {
+                let is_holiday = business_calendar.holidays().binary_search(&date).is_ok();
+                hits.push((e.vid, date, is_holiday, date_source, preparer_kind));
+            }
+        }
+
+        Ok(hits
+            .into_iter()
+            .map(|(vid, date, is_holiday, date_source, preparer_kind)| {
+                let (severity, kind_code, reason) = if is_holiday {
+                    (Severity::Medium, 2u64, "declared holiday")
+                } else {
+                    (Severity::Low, 1u64, "weekend")
+                };
+                finding(
+                    Self::ID,
+                    severity,
+                    Statistic::count("non_business_day_code", kind_code, population),
+                    vec![Cite::Entry(vid)],
+                    format!(
+                        "{reason} on {} (ISO weekday {}) under calendar `{}` (id {}, source {date_source}, preparer kind {preparer_kind})",
+                        date.render(),
+                        date.weekday().iso(),
+                        calendar_row.code,
+                        calendar_row.id,
+                    ),
                 )
             })
             .collect())

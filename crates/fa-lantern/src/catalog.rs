@@ -36,7 +36,7 @@ use crate::graph::{
 use crate::jet::{
     IntercompanyUnmatched, LargeRoundReversals, ManualVsRule, PeriodEndTiming, PostClosing,
     RoundAmounts, SelfApproved, SelfSourcedEvidence, SuspenseAging, ThinDescriptions,
-    UnusualAccounts, UnusualPreparers, Weekend,
+    UnusualAccounts, UnusualPreparers, Weekend, WeekendHoliday,
 };
 use crate::kiting::Kiting;
 use crate::numbers::{RelativeSizeFactor, RoundAmountDensity, SequenceGaps, ThresholdSplitting};
@@ -105,6 +105,7 @@ pub fn build(id: &str, params: Params, inputs: Inputs) -> Result<Box<dyn Procedu
         PeriodEndTiming::ID => Box::new(PeriodEndTiming::with(params)),
         PostClosing::ID => Box::new(PostClosing::with(params)),
         Weekend::ID => Box::new(Weekend::with(params)),
+        WeekendHoliday::ID => Box::new(WeekendHoliday::with(params)),
         SelfApproved::ID => Box::new(SelfApproved::with(params)),
         SelfSourcedEvidence::ID => Box::new(SelfSourcedEvidence::with(params)),
         ThinDescriptions::ID => Box::new(ThinDescriptions::with(params)),

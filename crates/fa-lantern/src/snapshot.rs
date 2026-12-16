@@ -117,6 +117,10 @@ pub struct Snapshot {
     /// Populated only after the complete original-statement and match history
     /// has been authorized, replayed and authenticated at this prefix.
     pub bank_transfers: Option<Vec<crate::kiting::BankTransfer>>,
+    /// The book's declared time-zone policy at `known_at` (`BookSpec.time_zone_policy`),
+    /// used by recorded-time procedures (e.g. `jet.weekend_holiday`) to map
+    /// journaled `TimeTick` instants to civil dates without reading any wall clock.
+    pub time_zone_policy: Option<fa_journal::TimeZonePolicy>,
     /// `H(domain ‖ known_at ‖ (vid, entry_digest, recorded_at)*)`.
     pub inputs_digest: [u8; 32],
 }
@@ -274,6 +278,7 @@ impl Snapshot {
             })
             .collect();
         let book_spec = fa_journal::genesis::read_book_spec_at(db, seq)?;
+        let time_zone_policy = book_spec.as_ref().and_then(|spec| spec.time_zone_policy);
         let declared_entities = match book_spec.as_ref() {
             Some(spec) => {
                 if spec.book_id != book.book_id {
@@ -356,6 +361,7 @@ impl Snapshot {
             supplements,
             bank_reconciliations: None,
             bank_transfers: None,
+            time_zone_policy,
             inputs_digest,
         }
         .with_roles()?;

@@ -1055,6 +1055,11 @@ impl Work {
                 legs: 0,
                 comparisons: transitions,
             }),
+            "O(entries + ticks + principals)" => Some(Self {
+                entries,
+                legs: 0,
+                comparisons: entries,
+            }),
             "O(entries + approvals)" => Some(Self {
                 entries,
                 legs: 0,

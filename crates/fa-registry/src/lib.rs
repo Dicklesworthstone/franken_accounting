@@ -17,6 +17,7 @@ pub mod evidence_artifacts;
 pub mod evidence_policy;
 pub mod foundations;
 pub mod g0;
+pub mod holidays;
 pub mod intake_sources;
 pub mod invariants;
 pub mod lantern_calibration;

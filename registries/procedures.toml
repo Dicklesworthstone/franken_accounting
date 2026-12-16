@@ -1812,3 +1812,26 @@ procedure = "graph.kiting"
 name = "max_search_steps"
 default = 100000
 meaning = "Deterministic graph-search budget (1..10000000); exhaustion refuses instead of returning partial findings."
+
+[[procedure]]
+id = "jet.weekend_holiday"
+version = 1
+claim = "statistical"
+evidence = "FA-EVID-L72"
+tie_break = "entry_vid"
+complexity = "O(entries + ticks + principals)"
+calibration = "uncalibrated"
+effective_through = "optional"
+summary = "Entries recorded (via TimeEvidence under the book's time-zone policy, or document/effective date when no prior TimeTick exists) on a non-business day of a registered holiday calendar (registries/holidays.toml), filtered by Principal.kind (Human by default; agents post around the clock)."
+
+[[parameter]]
+procedure = "jet.weekend_holiday"
+name = "calendar_id"
+default = 1
+meaning = "Registered business-day calendar id in registries/holidays.toml (0 = weekends_only, 1 = us_federal, 2 = uk_bank)."
+
+[[parameter]]
+procedure = "jet.weekend_holiday"
+name = "principal_kind"
+default = 1
+meaning = "Preparer Principal.kind filter (0 = all, 1 = Human [default], 2 = Service, 3 = Agent)."

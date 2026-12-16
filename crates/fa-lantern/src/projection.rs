@@ -943,6 +943,7 @@ fn zset_bitemporal_controls_matches_naive_refold() {
         supplements: BTreeMap::new(),
         bank_reconciliations: None,
         bank_transfers: None,
+        time_zone_policy: None,
         inputs_digest: [0u8; 32],
     };
 
