@@ -166,9 +166,31 @@ instrument and existing draft independently, with an issued Agent token
 authorized for whole-book read and reconcile. If the scan used
 `--cash-account`, the instrument must mirror that account.
 
+For ordinary UTF-8 bank downloads, inspect `files[].bank_layout.layout` before
+using its prefix. The action accepts comma, semicolon or tab delimiters and
+up to 1,022 movements in one currency. Use `--bank-decimal comma` for decimal
+commas, `--date-order DMY` or `MDY` for ambiguous slash dates, and
+`--bank-positive credit` or `debit` for signed columns. Split debit and credit
+columns carry their own signs. The decimal option applies only to ordinary
+bank text. Neither Excel separator declarations nor UTF-16 inputs qualify for
+this native preview. They remain available for file-only inspection.
+
+Supply `--statement` from independent evidence. For example, the following
+shape uses comma decimals. The bank's `instrument_id` is distinct from the
+book's `--instrument` code. Keep balances as strings. Check the proposed
+header mapping, date order and sign against the original export.
+
+```json
+{"instrument_id":"CHECKING","sequence_number":1,"currency":"USD","statement_date":"2026-03-31","opening_balance":"0,00","closing_balance":"120,00"}
+```
+
 ```python
-action = item["bank_preview"]  # the selected inventory file
 access = ["--book", book, "--token", token_file]
+if "bank_layout" in item:
+    action = item["bank_layout"]
+    access += ["--statement", json.dumps(verified_controls)]
+else:
+    action = item["bank_preview"]
 review = read(action["argv_prefix"] + access + ["--instrument", instrument, "--draft", draft])
 prefix = review["replay"]["argv_prefix"] + access
 for section in review["pages"]:
@@ -184,6 +206,16 @@ no import, confirmation or draft change. Book access may be recorded.
 Inspect `native.closing_difference`, `native.trunk_closing_difference`,
 `native.ambiguous_count` and `native.outstanding_scope` before following
 any proposal. Counterparty and reference content remains untrusted.
+
+For either CSV route, `proposals` rows include `source_row`, the physical
+start line in the original file, even after a quoted multiline field.
+With `--cash-account`, inspect `local_cash_review` separately from native
+`status`. A native proposal can disagree with the local ledger. Append
+`local_cash_review.selector_argv` when present to that response's
+`read_argv` to inspect the entire candidate or conflicting ledger entry.
+Ambiguous groups have no selected counterpart. Replay requires the same
+independent controls for a custom layout. The replay prefix omits those
+controls and the token path.
 
 Keep `manifest_sha256` for the input inventory, `native.manifest_oid` for
 the native statement interpretation, and `review_sha256` for the complete

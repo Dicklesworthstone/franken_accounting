@@ -208,6 +208,110 @@ class ForensicBook(unittest.TestCase):
         with self.assertRaisesRegex(book.Refused, "changed during review"):
             book.bank_preview(SimpleNamespace(directory=self.root), scan, [item])
 
+    def test_download_requires_independent_controls_before_dispatch(self):
+        path = self.root / "account.tsv"
+        path.write_bytes(b"Date\tCredit\tDebit\tBalance\n2026-03-02\t\t7,25\t-1,25\n2026-03-01\t4,00\t\t6,00\n")
+        scan = book.intake.scan(path, bank_decimal="comma", unit="USD", detail=True)
+        item, = book.intake.inventory_page(scan, path, None)["files"]
+        prefix = item["bank_layout"]["argv_prefix"]
+        self.assertEqual(prefix[:4], [sys.executable, "-B", str(Path(book.__file__).resolve()), str(path)])
+        options = prefix[4:]
+        control = dict(currency="USD", instrument_id="private-account", sequence_number=1,
+                       statement_date="2026-03-31", opening_balance="2,00", closing_balance="-1,25")
+        valid = json.dumps(control)
+
+        def run(status, statement=valid, flags=options):
+            output = io.StringIO()
+            with redirect_stdout(output):
+                rc = book.main([str(path), *flags, "--fa", str(self.root / "absent"), "--book", "absent",
+                                "--token", "private-token", "--instrument", "BANK", "--draft", "march",
+                                *(["--statement", statement] if statement is not None else [])])
+            self.assertEqual(rc, status, output.getvalue())
+            self.assertNotIn("private-token", output.getvalue())
+            self.assertNotIn("private-account", output.getvalue())
+            failure = json.loads(output.getvalue())
+            self.assertEqual(failure["exit"], rc)
+            self.assertTrue(failure["fix"])
+            return failure["message"]
+
+        self.assertEqual(run(4), "cannot launch fa")
+        run(2, None)
+        run(2, flags=options[:-2])
+        run(8, flags=[*options[:-1], "a" * 64])
+        run(8, flags=[*options, "--date-order=MDY"])
+        run(2, '{"currency":"EUR",' + valid[1:])
+        run(2, '{"instrument_id":"other",' + valid[1:])
+        for extra in ({"column": "Credit"}, {"sequence_number": 0}, {"sequence_number": True},
+                      {"sequence_number": 2**64}, {"instrument_id": "\ud800"}, {"opening_balance": 2.0},
+                      {"closing_balance": "-1.25"}, {"opening_balance": "2,000"}, {"statement_date": "2026-02-29"}):
+            with self.subTest(extra=extra):
+                run(2, json.dumps({**control, **extra}))
+        for extra in ({"currency": "EUR"}, {"statement_date": "2026-03-01"}, {"opening_balance": "0,00"}):
+            run(3, json.dumps({**control, **extra}))
+        shifted = dict(control, opening_balance="3,00", closing_balance="-0,25")
+        self.assertIn("running balances", run(3, json.dumps(shifted)))
+
+    def test_download_sign_cannot_change_even_when_totals_and_bytes_match(self):
+        path = self.root / "zero.csv"
+        path.write_bytes(b"Date,Amount\n2026-03-01,20\n2026-03-02,-20\n")
+        original, changed = (book.intake.scan(path, unit="USD", bank_positive=sign, detail=True)
+                             for sign in ("credit", "debit"))
+        self.assertEqual(original["manifest_sha256"], changed["manifest_sha256"])
+        pin = original["files"][0]["bank_layout"]["layout_sha256"]
+        control = dict(currency="USD", instrument_id="X", sequence_number=1, statement_date="2026-03-31",
+                       opening_balance="0", closing_balance="0")
+        args = SimpleNamespace(expect_layout=pin, statement=json.dumps(control))
+        layout = book.statement_layout(args, original, original["files"][0])
+        self.assertEqual(layout["amount"]["positive"], "credit")
+        with self.assertRaisesRegex(book.Refused, "layout changed"):
+            book.statement_layout(args, changed, changed["files"][0])
+
+    def test_download_compares_native_lines_beyond_first_page_and_signed_closing(self):
+        path = self.root / "download.csv"
+        path.write_text("Date,Reference,Payee,Amount\n" + "".join(
+            f"2026-03-{i:02},R{i},P{i},{i}.01\n" for i in range(1, 14)), encoding="utf-8")
+        inventory = book.intake.scan(path, unit="USD", bank_positive="debit", detail=True)
+        item, = inventory["files"]
+        control = dict(currency="USD", instrument_id="X", sequence_number=1, statement_date="2026-03-31",
+                       opening_balance="0.00", closing_balance="-91.13")
+        args = SimpleNamespace(expect_layout=item["bank_layout"]["layout_sha256"], statement=json.dumps(control))
+        layout = book.statement_layout(args, inventory, item)
+        lines = [dict(line_ordinal=i, booking_date=f"2026-03-{i:02}", value_date=f"2026-03-{i:02}",
+                      counterparty={"untrusted_content": f"P{i}"}, reference={"untrusted_content": f"R{i}"},
+                      direction="outflow", amount=f"{i}.01 USD") for i in range(1, 14)]
+        data = dict(proposals=lines, unit="USD", statement_closing_balance="-91.13 USD", statement_date="2026-03-31")
+
+        def compare(**changes):
+            book.verify_bank_rows(dict(data, **changes), item["tables"][0], inventory["unit_scales"], layout)
+
+        compare()
+        for change in ({"statement_closing_balance": "91.13 USD"}, {"unit": "EUR"},
+                       {"statement_date": "2026-04-01"}, {"proposals": lines[:-1]}):
+            with self.assertRaisesRegex(book.Refused, "native statement"):
+                compare(**change)
+        for change in ({"amount": "13.00 USD"}, {"direction": "inflow"}, {"line_ordinal": 14},
+                       {"booking_date": "2026-03-14"}, {"value_date": "2026-03-14"},
+                       {"counterparty": None}, {"reference": {"untrusted_content": "R12"}}):
+            with self.subTest(change=change), self.assertRaisesRegex(book.Refused, "source row 14"):
+                compare(proposals=[*lines[:-1], dict(lines[-1], **change)])
+
+    def test_fixed_csv_compares_statement_controls_and_preserves_literal_reference(self):
+        path = self.root / "bank.csv"
+        path.write_bytes(b"sequence_number,instrument_id,currency,statement_date,opening_balance,closing_balance,"
+                         b"booking_date,value_date,side,amount,counterparty,reference\n"
+                         b"1,BANK,USD,2026-03-31,0.00,1.02,2026-03-01,2026-03-02,CRDT,1.02,, Ref \n")
+        inventory = book.intake.scan(self.root, cash_account="1000", detail=True)
+        item = next(f for f in inventory["files"] if f["path"] == "bank.csv")
+        table, = item["tables"]
+        line = dict(line_ordinal=1, booking_date="2026-03-01", value_date="2026-03-02",
+                    counterparty=None, reference={"untrusted_content": "Ref"}, direction="inflow", amount="1.02 USD")
+        data = dict(proposals=[line], unit="USD", statement_closing_balance="1.02 USD", statement_date="2026-03-31")
+        book.verify_bank_rows(data, table, inventory["unit_scales"], None)
+        self.assertEqual(table["rows"][0]["cash_review"]["selector_argv"], ["--entry=one"])
+        with self.assertRaisesRegex(book.Refused, "native statement"):
+            book.verify_bank_rows(dict(data, statement_closing_balance="1.03 USD"), table,
+                                  inventory["unit_scales"], None)
+
     def test_bank_preview_binds_decisions_outside_the_requested_page(self):
         # The bank integration target exercises the actual parser and issued token.
         item = dict(path="original.ofx", preview_format="ofx", sha256="1" * 64)

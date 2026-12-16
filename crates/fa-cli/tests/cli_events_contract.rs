@@ -257,6 +257,9 @@ fn agent_forensic_routes_are_discoverable() {
                 "issues_argv",
                 "--issues=CODE",
                 "files[].bank_preview.argv_prefix",
+                "files[].bank_layout.argv_prefix",
+                "--statement JSON",
+                "--bank-decimal",
                 "accounts_argv",
                 "--account=CODE",
                 "cells[].selector_argv",
@@ -269,6 +272,9 @@ fn agent_forensic_routes_are_discoverable() {
                     && out.contains("read_argv")
                     && out.contains("scan_argv")
             );
+        }
+        if args.contains(&"reconcile") {
+            assert!(out.contains("source_row") && out.contains("local_cash_review.selector_argv"));
         }
         if args.contains(&"verify") {
             assert!(out.contains("fa-verify help report --json"));

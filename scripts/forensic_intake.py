@@ -12,6 +12,8 @@ Declare --cash-account to compare both sides. Use --reconcile unresolved
 for exceptions or --reconcile all for every cited movement.
 Use files[].bank_preview to compare a supplied statement with an authorized
 draft through the native bank parser, without importing the statement.
+For ordinary downloads inspect files[].bank_layout, then supply independent
+statement controls with --statement JSON on that action's argv_prefix.
 Follow issues_argv for all review items or append --issues=CODE to read_argv
 for a single code from counts.issues. Follow next_argv for subsequent pages.
 After a ranged rehearsal, use group_argv to read those exact source entries.
@@ -62,6 +64,7 @@ MAX_MONEY = (1 << 127) - 1
 UNIT_REGISTRY = Path(__file__).resolve().parents[1] / "registries/units.toml"
 BANK_COLUMNS = ("sequence_number", "instrument_id", "currency", "statement_date", "opening_balance",
                 "closing_balance", "booking_date", "value_date", "side", "amount", "counterparty", "reference")
+STATEMENT_FIELDS = BANK_COLUMNS[:6]
 
 # A matching label proposes a role. Two matches for the same role are a
 # question for the caller, never a reason to use the first column seen.
@@ -404,8 +407,12 @@ def day(value, order):
     return None
 
 
-def minor(value, scale):
+def minor(value, scale, separator="."):
     token = value.strip()
+    if separator == ",":
+        if "." in token:
+            raise ValueError("expected a comma decimal without grouping, check --bank-decimal")
+        token = token.replace(",", ".")
     if len(token) > 50 or not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", token):
         raise ValueError("expected a plain decimal without grouping or exponents")
     whole, _, fraction = token.lstrip("+-").partition(".")
@@ -417,15 +424,15 @@ def minor(value, scale):
     return -value if token.startswith("-") else value
 
 
-def movement(values, scale, bank, bank_positive):
+def movement(values, scale, bank, bank_positive, separator="."):
     amount = None
     if values.get("debit", "").strip() or values.get("credit", "").strip():
-        debit, credit = (minor(values[key].strip() or "0", scale) for key in ("debit", "credit"))
+        debit, credit = (minor(values[key].strip() or "0", scale, separator) for key in ("debit", "credit"))
         if min(debit, credit) != 0 or max(debit, credit) <= 0:
             raise ValueError("supply exactly one positive debit or credit")
         amount = credit - debit if bank else debit - credit
     if values.get("amount", "").strip():
-        signed = minor(values["amount"], scale)
+        signed = minor(values["amount"], scale, separator)
         if bank and bank_positive == "debit":
             signed = -signed
         if amount is not None and signed != amount:
@@ -497,7 +504,7 @@ def rejected_cell(number, column, value, workbook_cell):
     return cell
 
 
-def analyze(name, header, records, scales, *, unit, date_order, bank_positive, issue_cells=False):
+def analyze(name, header, records, scales, *, unit, date_order, bank_positive, bank_decimal=None, issue_cells=False):
     """Preserve the source ordering and all citations, including rejected rows."""
     table = {"name": name, "row_count": len(records), "issues": [], "role": "unresolved",
              "columns": {}, "rows": [], "default_unit": unit}
@@ -534,6 +541,7 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, i
     if table["issues"]:
         return table
     table["role"] = "invoice_candidate" if invoice else "bank_candidate" if bank else "ledger"
+    separator = "," if bank and name in ("csv", "delimited") and bank_decimal == "comma" else "."
     if invoice and ("amount" not in mapping or "debit" in mapping):
         issue(table, "invoice_amount", "supply one signed amount column with an invoice reference")
     if bank and "amount" in mapping and bank_positive is None:
@@ -602,12 +610,14 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, i
             issue(table, "padded_identity", "confirm exact identity codes without surrounding whitespace", row=number)
             continue
         try:
-            value = movement(source, scales[code], bank, bank_positive)
+            value = movement(source, scales[code], bank, bank_positive, separator)
             if bank and "balance" in source:
-                balance = minor(source["balance"], scales[code])
+                balance = minor(source["balance"], scales[code], separator)
         except ValueError as error:
             roles = ("amount", "debit", "credit") + (("balance",) if bank else ())
-            issue(table, "invalid_amount", str(error), row=number, unit=code, scale=scales[code],
+            hint = (" Check --bank-decimal dot or comma against the export."
+                    if bank and name in ("csv", "delimited") else "")
+            issue(table, "invalid_amount", str(error) + hint, row=number, unit=code, scale=scales[code],
                   **evidence(number, values, roles))
             continue
         row = {"row": number, "date": day(source["date"], order), "unit": code, "signed_minor": str(value)}
@@ -793,6 +803,52 @@ def bank_statement(records, scales):
     return table
 
 
+def bank_layout(table, header, records, delimiter, options):
+    """Project only the subset the native bank_csv_layout_v1 reader can replay verbatim."""
+    formats = {"ISO": "YYYY-MM-DD", "MDY": "MM/DD/YYYY", "DMY": "DD/MM/YYYY"}
+    if (table["role"] != "bank_candidate" or table["issues"] or len(table["units"]) != 1
+            or delimiter not in (",", ";", "\t") or table["date_order"] not in formats
+            or records[0][0] != 2 or len(records) > 1022 or len(header) > 32
+            or any(len(h.encode()) > 128 or re.search(r"[\x00-\x1f\x7f-\x9f]", h) for h in header)):
+        return None
+    # Match roles on normalized labels but retain every original header byte.
+    columns = {field(h): h for h in header if field(h)}
+    if "amount" in columns and "debit" in columns:
+        return None
+    amounts = (dict(column=columns["amount"], positive=options["bank_positive"]) if "amount" in columns
+               else dict(debit=columns["debit"], credit=columns["credit"]))
+    order = table["date_order"]
+    layout = dict(version=1, name="intake-v1", delimiter=delimiter, headers=header,
+                  date_format=formats[order], booking_date=columns["date"], amount=amounts,
+                  decimal_separator="," if options.get("bank_decimal") == "comma" else ".")
+    for role, key in (("party", "counterparty"), ("reference", "reference")):
+        if role in columns:
+            if any(len(row.get(role, "").encode()) > 512 for row in table["rows"]):
+                return None
+            layout[key] = columns[role]
+    # Do not replace a supplied value date with the booking date, or let
+    # caller-supplied controls override statement fields within the export.
+    if any(normalized(h) in ("instrumentid", "sequencenumber", "statementdate", "openingbalance")
+           for h in header):
+        return None
+    values = [i for i, h in enumerate(header) if normalized(h) == "valuedate"]
+    booking = header.index(columns["date"])
+    if len(values) > 1 or any(len(fields[booking].strip()) != 10 for _, fields in records):
+        return None
+    if values:
+        index, = values
+        dates = [day(fields[index], order) if len(fields[index].strip()) == 10 else None
+                 for _, fields in records]
+        if None in dates:
+            return None
+        layout["value_date"] = header[index]
+        table["columns"]["value_date"] = header[index].strip()
+        table["unmapped"].remove(header[index].strip())
+        for row, value in zip(table["rows"], dates, strict=True):
+            row["value_date"] = value
+    return layout
+
+
 def inspect_file(path, data, scales, options, *, issue_cells=False):
     from forensic_case_run import CASES, EXHIBITS
 
@@ -847,8 +903,11 @@ def inspect_file(path, data, scales, options, *, issue_cells=False):
             if native_csv and tuple(h.strip() for h in header) == BANK_COLUMNS:
                 report["tables"].append(bank_statement(records, scales))
             else:
-                report["tables"].append(analyze(report["kind"], header, records, scales,
-                                                issue_cells=issue_cells, **options))
+                table = analyze(report["kind"], header, records, scales, issue_cells=issue_cells, **options)
+                report["tables"].append(table)
+                if encoding == "UTF-8" and not declared:
+                    if layout := bank_layout(table, header, records, delimiter, options):
+                        report["proposed_layout"] = layout
             if tuple(header) == oklahoma_gl.LEGACY_HEADER and data == published_ledger()[0]:
                 if scales.get("USD") != 2:
                     raise ValueError("OMES monthly activity requires USD scale 2")
@@ -953,7 +1012,8 @@ def review_cash(sides, cash_account):
                 matches.append({"bank": bank_ref, "ledger": ledger_ref, "entry_id": leg["entry_id"],
                                 "account": cash_account, "date": key[0], "unit": key[1],
                                 "signed_minor": key[2], "basis": basis})
-            statement["cash_review"] = dict(decision, counterpart=ledger_ref)
+            statement["cash_review"] = dict(decision, counterpart=ledger_ref,
+                                            selector_argv=["--entry=" + leg["entry_id"]])
             leg["cash_review"] = dict(decision, counterpart=bank_ref)
         for side, population in (("bank", bank), ("ledger", ledger)):
             for table, row, _ in population:
@@ -1036,7 +1096,8 @@ def reconcile(files, cash_account):
 
 
 def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
-         source_system="legacy-csv", bank_positive=None, detail=False, expect_units=None, issue_cells=False):
+         source_system="legacy-csv", bank_positive=None, bank_decimal=None, detail=False, expect_units=None,
+         issue_cells=False):
     """Return advisory evidence. Callers must verify originals and book scope."""
     registry = UNIT_REGISTRY.read_bytes()
     units_sha256 = hashlib.sha256(registry).hexdigest()
@@ -1057,6 +1118,11 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", source_system):
         raise ValueError("use a 1..128 character ASCII --source-system identifier")
     options = {"unit": unit, "date_order": date_order, "bank_positive": bank_positive}
+    if bank_decimal is not None:
+        if bank_decimal not in ("dot", "comma"):
+            raise ValueError("expected --bank-decimal dot or comma")
+        options["bank_decimal"] = bank_decimal
+    interpretation = dict(options, cash_account=cash_account, source_system=source_system)
     files = []
     row_count = 0
     for path, data in sources(directory):
@@ -1091,7 +1157,13 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
     # A preview is independent of local cash pairing. Check source identity
     # and CSV continuity before reconciliation adds its own review issues.
     for item in files:
-        if "bank_format" in item and [i["code"] for i in item["issues"]] == ["bank_source"]:
+        layout = item.pop("proposed_layout", None)
+        if layout and not item["issues"] and not item["tables"][0]["issues"]:
+            pin = ["fa:bank-layout:v1", digest, item["sha256"], units_sha256, interpretation, layout]
+            item["preview_format"] = "csv"
+            item["bank_layout"] = dict(layout=layout, currency=item["tables"][0]["units"][0],
+                                       layout_sha256=hashlib.sha256(encoded(pin).encode()).hexdigest())
+        elif "bank_format" in item and [i["code"] for i in item["issues"]] == ["bank_source"]:
             item["preview_format"] = item["bank_format"]
         elif item["kind"] == "csv" and not item["issues"] and len(item["tables"]) == 1:
             table = item["tables"][0]
@@ -1137,7 +1209,7 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
         "units_sha256": units_sha256,
         **({"unit_scales": {r["unit"]: scales[r["unit"]] for item in files
                             for table in item["tables"] for r in table["rows"]}} if detail else {}),
-        "options": dict(options, cash_account=cash_account, source_system=source_system),
+        "options": interpretation,
         **({"reconciliation": review} if cash_account else {}),
         "scope": "Proposals only. Positive ledger amounts are debits. Positive bank movements are inflows. "
                  "Account and party codes need independent book checks. No uploads or postings.",
@@ -1219,8 +1291,8 @@ def read_argv(result, directory):
     # Reconstruct only declared interpretation inputs, never native credentials
     # or executable, append, draft, or authority options from the caller.
     options = ["--" + key.replace("_", "-") + "=" + result["options"][key]
-               for key in ("unit", "date_order", "bank_positive", "cash_account", "source_system")
-               if result["options"][key] is not None]
+               for key in ("unit", "date_order", "bank_positive", "bank_decimal", "cash_account", "source_system")
+               if result["options"].get(key) is not None]
     return [sys.executable, "-B", str(Path(__file__).resolve()), str(directory.absolute()),
             *options, "--expect-manifest", result["manifest_sha256"], "--expect-units", result["units_sha256"]]
 
@@ -1229,10 +1301,19 @@ def source_selectors(result, directory, item):
     # Keep data and switches in the same argv element even for leading dashes.
     item["selector_argv"] = {"file": ["--file=" + item["path"]]}
     if "preview_format" in item:
-        item["bank_preview"] = dict(
+        action = dict(
             argv_prefix=[*book_argv(result, directory, source=item["sha256"]), "--bank-preview"],
             required=["--book", "--token", "--draft", "--instrument"], mode="unretained-preview",
             bank_format=item["preview_format"])
+        if "bank_layout" in item:
+            proposal = item["bank_layout"]
+            action["argv_prefix"].extend(["--expect-layout", proposal["layout_sha256"]])
+            action["required"].append("--statement")
+            proposal.update(action, statement_fields=STATEMENT_FIELDS,
+                            next="Review the layout. Supply independent --statement JSON with a positive integer "
+                                 "sequence_number, ISO statement_date and exact balance strings in this layout.")
+        else:
+            item["bank_preview"] = action
     if readable_group(item):
         item["group_argv"] = group_actions(result, directory, item["path"], 0, 8, None)["group_argv"]
     for table in item["tables"]:
@@ -1584,6 +1665,7 @@ def inventory_page(result, directory, cursor):
                       "files[].tables[].selector_argv.entries[] to read_argv. Run group_argv for eight complete "
                       "entries. For workbooks and delimited ledgers use tables[].group_argv. "
                       "Use accounts_argv for source movements, bank_preview for a statement against a draft, "
+                      "bank_layout for a download with independent statement controls, "
                       "or scan_argv for a public exhibit. Pass arrays without a shell.")
     return result
 
@@ -1686,6 +1768,8 @@ def main(argv=None):
     parser.add_argument("--cash-account", help="ledger code for all supplied bank movements")
     parser.add_argument("--bank-positive", choices=("credit", "debit"),
                         help="meaning of positive signed bank amounts (credit = inflow)")
+    parser.add_argument("--bank-decimal", choices=("dot", "comma"),
+                        help="decimal mark for ordinary delimited bank downloads only (default dot)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--detail", action="store_true", help="expand citations, issues, matches and native mappings")
     mode.add_argument("--entry", help="explain an exact ledger entry ID across all sources and proposed matches")

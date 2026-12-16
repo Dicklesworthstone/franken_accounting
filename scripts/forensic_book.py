@@ -14,6 +14,8 @@ next group from the original input. Neither command needs a token or book.
 
 For a statement use files[].bank_preview.argv_prefix with --book, --token,
 --instrument and --draft. This calls bank match on the supplied bytes only.
+For files[].bank_layout use its pinned prefix and add --statement JSON from
+independent controls. Repeat --statement for replay. No balances are inferred.
 Follow replay.argv_prefix with the same authority for the same decision pages.
 The book can record access. No import, confirmation or draft change is requested.
 """
@@ -190,17 +192,21 @@ BANK_PAGES = ("proposals", "outstanding", "date_suggestions", "draft_entries",
 
 def bank_selection(args):
     if not args.bank_preview:
-        if any(v is not None for v in (args.instrument, args.bank_replay, args.bank_page, args.cursor)):
-            raise intake.Usage("bank options require --bank-preview", "Start with files[].bank_preview.argv_prefix.")
+        if any(v is not None for v in (args.instrument, args.bank_replay, args.bank_page, args.cursor,
+                                       args.statement, args.expect_layout)):
+            raise intake.Usage("bank options require --bank-preview",
+                               "Start with files[].bank_preview or files[].bank_layout.")
         return
+    intake.check_digest("--expect-layout", args.expect_layout, "bank_layout.layout_sha256")
     if any(v is not None for v in (args.expect_proposal, args.entry_offset, args.entry_limit,
                                     args.table, args.expect_group)):
         raise intake.Usage("statement preview cannot select ledger entries or append a proposal",
-                           "Use bank_preview.argv_prefix without ledger or append options.")
+                           "Use bank_preview or bank_layout without ledger or append options.")
     if not (args.expect_source and args.expect_units and args.instrument and args.draft) or any(
             v.strip() != v or v.startswith("-") for v in (args.instrument, args.draft)):
         raise intake.Usage("incomplete statement selection",
-                           "Use bank_preview.argv_prefix with --book, --token, --instrument CODE and --draft NAME.")
+                           "Use the bank_preview or bank_layout prefix with --book, --token, --instrument CODE "
+                           "and --draft NAME. Include --statement JSON for bank_layout.")
     if args.bank_replay is not None and not re.fullmatch(
             r"(?:0|[1-9][0-9]{0,19})\.[0-9a-f]{64}\.[0-9a-f]{64}", args.bank_replay):
         raise intake.Usage("invalid --bank-replay", "Use replay.argv_prefix unchanged.")
@@ -208,7 +214,101 @@ def bank_selection(args):
         raise intake.Usage("unbound statement page", "Append one pages[].selector_argv to replay.argv_prefix.")
 
 
-def bank_result(args, inventory, item, native):
+def statement_layout(args, inventory, item):
+    """Bind declared statement controls to the reviewed layout before any book access."""
+    proposal = item.get("bank_layout")
+    if not proposal:
+        if args.expect_layout is not None or args.statement is not None:
+            raise intake.Usage("unexpected CSV controls", "Use bank_preview without --statement or --expect-layout.")
+        return None
+    if args.expect_layout is None:
+        raise intake.Usage("missing layout pin", "Review files[].bank_layout and use its argv_prefix unchanged.")
+    if args.expect_layout != proposal["layout_sha256"]:
+        raise Refused("bank layout changed", "Repeat intake with the original currency, date, sign and decimal options.")
+    invalid = intake.Usage("invalid or missing --statement",
+                           "Supply one JSON object with exactly " + ", ".join(intake.STATEMENT_FIELDS)
+                           + ". Use a positive integer sequence, ISO date and exact decimal strings for balances.")
+
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise invalid
+        return dict(pairs)
+
+    if not args.statement or len(args.statement) > 16384:
+        raise invalid
+    try:
+        control = json.loads(args.statement, object_pairs_hook=unique)
+    except (ValueError, RecursionError):
+        raise invalid from None
+    if (not isinstance(control, dict) or control.keys() != set(intake.STATEMENT_FIELDS)
+            or type(control["sequence_number"]) is not int or not 0 < control["sequence_number"] < 2**64
+            or any(not isinstance(v, str) or not v or v.strip() != v
+                   for k, v in control.items() if k != "sequence_number")
+            or re.search(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]", control["instrument_id"])
+            or len(control["instrument_id"].encode()) > 256 or not intake.day(control["statement_date"], "ISO")):
+        raise invalid
+    layout = dict(proposal["layout"], statement=control)
+    if len(intake.encoded(layout)) > 16384:
+        raise intake.Usage("bank layout exceeds 16384 bytes", "Use a reviewed export with shorter headers.")
+    table, = item["tables"]
+    rows = table["rows"]
+    unit = proposal["currency"]
+    if control["currency"] != unit or any(row["date"] > control["statement_date"] for row in rows):
+        raise Refused("statement currency or date conflicts with the download",
+                      "Verify the statement currency and closing date against every booking.", 3)
+    try:
+        opening, closing = (intake.minor(control[key], inventory["unit_scales"][unit], layout["decimal_separator"])
+                            for key in ("opening_balance", "closing_balance"))
+    except ValueError as error:
+        raise intake.Usage("invalid statement balance", str(error) + ". Check bank_layout.layout.decimal_separator.")
+    if opening + sum(int(row["signed_minor"]) for row in rows) != closing:
+        raise Refused("statement does not balance", "Check independent balances, missing rows and sign convention.", 3)
+    if "balance_checks" in table:
+        check = table["balance_checks"][unit]
+        by_row = {row["row"]: row for row in rows}
+        first, last = by_row[check["first_row"]], by_row[check["last_row"]]
+        if (opening + int(first["signed_minor"]) != int(first["balance_minor"])
+                or closing != int(last["balance_minor"])):
+            raise Refused("statement conflicts with running balances",
+                          "Verify opening and closing controls against the first and last movements.", 3)
+    return layout
+
+
+def verify_bank_rows(data, table, scales, layout):
+    """Compare every native decision with the original physical record before pagination."""
+    rows = table["rows"]
+    unit = rows[0]["unit"]
+    scale = scales[unit]
+    if layout:
+        control = layout["statement"]
+        closing = intake.minor(control["closing_balance"], scale, layout["decimal_separator"])
+    else:
+        control = table["statement"]
+        closing = int(control["closing_minor"])
+    rendered = ("-" if closing < 0 else "") + amount(closing, scale, unit)
+    if (data["unit"] != unit or data["statement_date"] != control["statement_date"]
+            or data["statement_closing_balance"] != rendered
+            or len(rows) != len(data["proposals"])):
+        raise Refused("native statement disagrees with the download", "Check the layout, controls and fa build.")
+
+    def same_text(field, expected):
+        if expected is None:
+            return field is None
+        return isinstance(field, dict) and field.get("untrusted_content") == expected
+
+    for ordinal, (row, line) in enumerate(zip(rows, data["proposals"], strict=True), 1):
+        signed = int(row["signed_minor"])
+        if (type(line["line_ordinal"]) is not int or line["line_ordinal"] != ordinal
+                or line["booking_date"] != row["date"] or line["value_date"] != row.get("value_date", row["date"])
+                or line["direction"] != ("inflow" if signed > 0 else "outflow")
+                or line["amount"] != amount(signed, scale, unit)
+                or not same_text(line["counterparty"], row.get("party"))
+                or not same_text(line["reference"], row.get("reference"))):
+            raise Refused(f"native proposal disagrees with source row {row['row']}",
+                          "Check the original row, column mapping, dates, signed amounts and fa build.")
+
+
+def bank_result(args, inventory, item, native, layout=None):
     """Pin the native review, including unabridged decisions, before projecting any page."""
     data = native["data"]
     invalid = Refused("incomplete or inconsistent native statement preview",
@@ -234,6 +334,12 @@ def bank_result(args, inventory, item, native):
         raise Refused("instrument does not mirror the selected cash account",
                       "Check the book's instrument mapping and restart intake with the correct --cash-account.", 3)
     source = dict(path=item["path"], sha256=item["sha256"], bank_format=item["preview_format"])
+    if item["preview_format"] == "csv":
+        table, = item["tables"]
+        verify_bank_rows(data, table, inventory["unit_scales"], layout)
+        source["rows_sha256"] = digest(table["rows"])
+    if layout:
+        source.update(layout_sha256=item["bank_layout"]["layout_sha256"], statement_sha256=digest(layout["statement"]))
     binding = dict(book=native["book"], source=source, manifest_sha256=inventory["manifest_sha256"],
                    units_sha256=inventory["units_sha256"], options=inventory["options"])
     review_hash = digest(["fa:bank-preview:v1", binding, data])
@@ -244,14 +350,18 @@ def bank_result(args, inventory, item, native):
     prefix = intake.book_argv(inventory, args.directory, source=item["sha256"])
     prefix.extend(["--bank-preview", "--draft=" + args.draft, "--instrument=" + args.instrument,
                    "--bank-replay", pin])
+    required = ["--book", "--token"]
+    if layout:
+        prefix.extend(["--expect-layout", source["layout_sha256"]])
+        required.append("--statement")
     result = dict(v=1, event="analysis_bank_preview", **binding,
                   native={k: v for k, v in data.items() if k not in BANK_PAGES},
-                  review_sha256=review_hash, replay=dict(argv_prefix=prefix, required=["--book", "--token"]),
+                  review_sha256=review_hash, replay=dict(argv_prefix=prefix, required=required),
                   pages=[dict(name=k, count=len(data[k]), selector_argv=["--bank-page", k])
                          for k in BANK_PAGES if data[k]],
                   scope="Supplied statement only. Book access may be recorded. No retention, draft edits or "
                         "confirmation requested. Inspect unmatched lines and outstanding_scope before conclusions.",
-                  next="Append one pages[].selector_argv to replay.argv_prefix with your --book and --token.")
+                  next="Append one pages[].selector_argv to replay.argv_prefix and supply replay.required again.")
     if args.bank_page:
         rows = data[args.bank_page]
         bounds = intake.page_bounds(inventory, args.cursor, ["fa:bank-page:v1", pin, args.bank_page], len(rows))
@@ -262,13 +372,24 @@ def bank_result(args, inventory, item, native):
         result["page"] = dict(name=args.bank_page, rows=rows[start:end], offset=start, total=len(rows),
                               next_selector_argv=follow)
         result["next"] = "Append page.next_selector_argv to replay.argv_prefix until null. Reuse the same authority."
+        if item["preview_format"] == "csv" and args.bank_page == "proposals":
+            result["page"]["rows"] = cited = []
+            for line, row in zip(rows[start:end], table["rows"][start:end], strict=True):
+                projected = dict(line, source_row=row["row"])
+                if "cash_review" in row:
+                    projected["local_cash_review"] = row["cash_review"]
+                cited.append(projected)
+            if args.cash_account:
+                result["read_argv"] = intake.read_argv(inventory, args.directory)
+                result["next"] += (" Local cash comparisons use inventory files only. Append a "
+                                   "local_cash_review.selector_argv when present to read_argv for the ledger entry.")
     return result
 
 
 def bank_preview(args, inventory, found):
     if len(found) != 1 or "preview_format" not in found[0]:
         raise Refused("duplicate or ineligible statement",
-                      "Resolve source issues and select a single files[].bank_preview from the inventory.", 3)
+                      "Resolve source issues and select one files[].bank_preview or files[].bank_layout.", 3)
     item, = found
     # Use the descriptor-based reader again and send exactly the checked bytes.
     # Neither a path from the export nor a later path reopen goes to the CLI.
@@ -277,13 +398,16 @@ def bank_preview(args, inventory, found):
         raise Refused("statement changed during review", "Restart intake on a stable copy of the original files.")
     command = ["bank", "match", "-", "--bank-format", item["preview_format"],
                "--instrument", args.instrument, "--draft", args.draft]
+    layout = statement_layout(args, inventory, item)
+    if layout:
+        command.extend(["--layout", intake.encoded(layout)])
     if args.bank_replay:
         at, manifest, _ = args.bank_replay.split(".")
         command.extend(["--as-known-at", at, "--expect-manifest", manifest])
     rows = invoke(args, *command, payload=raw)
     if len(rows) != 1:
         raise Refused("unexpected number of statement receipts", "Check the native bank match version.", 5)
-    return bank_result(args, inventory, item, rows[0])
+    return bank_result(args, inventory, item, rows[0], layout)
 
 
 def run(args):
@@ -319,7 +443,8 @@ def run(args):
                            "fa document list --json, independent of the file SHA-256.")
     try:
         inventory = intake.scan(args.directory, unit=args.unit, date_order=args.date_order, detail=True,
-                                bank_positive=args.bank_positive, cash_account=args.cash_account,
+                                bank_positive=args.bank_positive, bank_decimal=args.bank_decimal,
+                                cash_account=args.cash_account,
                                 source_system=args.source_system, expect_units=args.expect_units)
     except OSError as error:
         raise Refused("cannot read the source inventory or unit registry",
@@ -331,7 +456,8 @@ def run(args):
     if args.expect_source:
         found = [f for f in inventory["files"] if f["sha256"] == args.expect_source]
         if not found:
-            raise Refused("selected source absent", "Recover the original intake and its bank_preview or group_argv.")
+            raise Refused("selected source absent",
+                          "Recover the original intake and its bank_preview, bank_layout or group_argv.")
         if args.bank_preview:
             return bank_preview(args, inventory, found)
         if args.table:
@@ -403,6 +529,8 @@ def main(argv=None):
     source.add_argument("--document", action="append", help="retained original OID, repeat for several CSVs")
     source.add_argument("--bank-preview", action="store_true", help="compare one supplied statement with an agent draft")
     parser.add_argument("--instrument", help="registered bank instrument for the supplied preview")
+    parser.add_argument("--expect-layout", help="reviewed bank_layout.layout_sha256 for ordinary downloads")
+    parser.add_argument("--statement", metavar="JSON", help="independent statement controls for files[].bank_layout")
     parser.add_argument("--bank-replay", help="pinned native comparison from replay.argv_prefix")
     parser.add_argument("--bank-page", choices=BANK_PAGES, help="section of a pinned statement comparison")
     parser.add_argument("--cursor", help="continue via page.next_selector_argv from the previous statement page")
@@ -417,6 +545,7 @@ def main(argv=None):
     parser.add_argument("--unit")
     parser.add_argument("--cash-account")
     parser.add_argument("--bank-positive", choices=("credit", "debit"), help="credit means cash inflow, debit outflow")
+    parser.add_argument("--bank-decimal", choices=("dot", "comma"), help="ordinary bank download decimal mark")
     parser.add_argument("--date-order", choices=("MDY", "DMY"), type=str.upper, help="order for year-last slash dates")
     parser.add_argument("--draft", help="compare with this draft for --bank-preview, or append with --expect-proposal")
     parser.add_argument("--expect-proposal", help="proposal_sha256 from rehearsal of this exact selection")

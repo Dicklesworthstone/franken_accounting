@@ -485,6 +485,12 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(len({(r["path"], r["row"]) for r in page["movements"]}), 10)
         self.assertFalse(any(r["cash_review"]["status"] == "candidate" for r in page["movements"]))
         entry = self.run_cli(*opts, "--entry=C")
+        conflict = next(r for r in page["movements"] if r["side"] == "bank" and r["row"] == 4)
+        self.assertEqual(conflict["cash_review"]["status"], "conflict")
+        self.assertEqual(self.follow_intake(page["read_argv"] + conflict["cash_review"]["selector_argv"]), entry)
+        for row in page["movements"]:
+            if row["cash_review"]["status"] == "ambiguous":
+                self.assertNotIn("selector_argv", row["cash_review"])
         self.assertEqual(set(entry["sources"]), {"bank.csv", "ledger.csv"})
         leg, other = entry["groups"][0]["legs"]
         self.assertEqual(leg["cash_review"]["fields"], ["party"])
@@ -979,6 +985,88 @@ class IntakeTests(unittest.TestCase):
             expanded = self.run_cli("--file=" + item["path"], "--unit", "USD", "--cash-account", "1000",
                                     "--source-system", "Case7")
             self.assertEqual(expanded["files"][0]["bank_preview"], action)
+
+    def test_download_layout_preserves_exact_headers_and_mixed_directory_semantics(self):
+        raw = ('\ufeff Booking Date ;Value Date;Payee;Reference;Amount;Currency;Running Balance\r\n'
+               '01/03/2025;02/03/2025;P1;X;19,46;USD;200,12\r\n'
+               '02/03/2025;03/03/2025;"A\r\nB";Y;-5,00;USD;195,12\r\n')
+        source = self.add("march.csv", raw)
+        self.add("book.csv", LEDGER)
+        self.add("invoice.csv", "Invoice ID,Invoice Date,Amount,Currency\nX,2025-03-01,19.46,USD\n")
+        self.add("other.csv", STATEMENT)
+        options = ("--date-order=DMY", "--bank-positive=credit", "--bank-decimal=comma")
+        result = self.run_cli(*options)
+        files = {item["path"]: item for item in result["files"]}
+        action = files["march.csv"]["bank_layout"]
+        self.assertEqual(action["layout"], dict(
+            version=1, name="intake-v1", headers=raw[1:].split("\r\n")[0].split(";"), delimiter=";",
+            decimal_separator=",", date_format="DD/MM/YYYY", booking_date=" Booking Date ",
+            value_date="Value Date", counterparty="Payee", reference="Reference",
+            amount={"column": "Amount", "positive": "credit"}))
+        self.assertEqual(action["currency"], "USD")
+        self.assertEqual(action["required"], ["--book", "--token", "--draft", "--instrument", "--statement"])
+        self.assertNotIn("statement", action["layout"])
+        self.assertNotIn("bank_preview", files["march.csv"])
+        self.assertEqual(action["argv_prefix"][-2:], ["--expect-layout", action["layout_sha256"]])
+        self.assertIn(hashlib.sha256(raw.encode()).hexdigest(), action["argv_prefix"])
+        for flag in options:
+            self.assertIn(flag, action["argv_prefix"])
+        expanded = self.follow_intake(result["read_argv"] + ["--file=march.csv"])["files"][0]
+        self.assertEqual(expanded["bank_layout"], action)
+        table, = expanded["tables"]
+        self.assertEqual(table["columns"]["value_date"], "Value Date")
+        self.assertNotIn("Value Date", table["unmapped"])
+        self.assertEqual([(r["signed_minor"], r["balance_minor"], r["value_date"]) for r in table["rows"]],
+                         [("1946", "20012", "2025-03-02"), ("-500", "19512", "2025-03-03")])
+        self.assertTrue(files["book.csv"]["tables"][0]["import_candidate"])
+        self.assertEqual([i["code"] for i in files["invoice.csv"]["tables"][0]["issues"]], ["unresolved_invoice"])
+        invoice = self.follow_intake(result["read_argv"] + ["--file=invoice.csv"])["files"][0]
+        self.assertEqual(invoice["tables"][0]["rows"][0]["signed_minor"], "1946")
+        self.assertEqual(files["other.csv"]["bank_preview"]["bank_format"], "csv")
+        self.assertEqual(source.read_bytes(), raw.encode())
+
+    def test_split_download_and_native_record_limit_include_header(self):
+        header = "Date\tMoney Out\tMoney In\tRef\n"
+        lines = [f"03/21/2026\t\t{i},01\tR{i}\n" for i in range(1, 1022)]
+        raw = header + "03/21/2026\t1,23\t\tFee\n" + "".join(lines)
+        source = self.add("full.tsv", raw)
+        item, = intake.scan(source, unit="USD", bank_decimal="comma", detail=True)["files"]
+        layout = item["bank_layout"]["layout"]
+        self.assertEqual(layout["amount"], {"debit": "Money Out", "credit": "Money In"})
+        self.assertEqual((layout["date_format"], layout["delimiter"], layout["reference"]),
+                         ("MM/DD/YYYY", "\t", "Ref"))
+        rows = item["tables"][0]["rows"]
+        self.assertEqual([rows[i]["signed_minor"] for i in (0, 1, -1)], ["-123", "101", "102101"])
+        over = self.add("over.tsv", raw + "03/22/2026\t3,00\t\tLate\n")
+        item, = intake.scan(over, unit="USD", bank_decimal="comma")["files"]
+        self.assertNotIn("bank_layout", item)
+        self.assertEqual([i["code"] for i in item["tables"][0]["issues"]], ["cash_scope"])
+
+    def test_download_layout_withheld_on_unsupported_ambiguous_or_unbalanced_inputs(self):
+        data = "Date;Amount;Currency\n2026-03-01;2,00;USD\n"
+        cases = [
+            data.encode("utf-16"), "sep=;\n" + data, "# Bank\n" + data, data.replace(";", "|"),
+            data.replace("2026-03-01", "2026/03/01"), data.replace("2026-03-01", "02/03/2026"),
+            data.replace("2026-03-01", "3/21/2026"), data + "2026-03-02;3,40;EUR\n",
+            data + "2026-03-01;2,00;USD\n", data + "2026-03-02;3,20;USD;extra\n",
+            data.replace("2,00", "2.00"), data.replace("2,00", "1.002,00"), data.replace("2,00", "2,001"),
+            "Date;Amount;Running Balance\n2026-03-01;2;3\n2026-03-02;4;6\n",
+            "Date;Amount;Debit;Credit\n2026-03-01;2;;2\n",
+            "Date;Amount;Value Date\n2026-03-01;2;invalid\n",
+            "Date;Amount;Opening Balance\n2026-03-01;2;500\n",
+            "Date;Amount;Reference\n2026-03-01;2;" + "é" * 257 + "\n",
+        ]
+        for i, text in enumerate(cases):
+            with self.subTest(case=i):
+                item, = intake.scan(self.add(f"bad{i}.csv", text), unit="USD", bank_positive="credit",
+                                    bank_decimal="comma")["files"]
+                self.assertNotIn("bank_layout", item)
+                self.assertNotIn("preview_format", item)
+        first = self.add("copies/one.csv", data)
+        self.assertNotIn("bank_layout", intake.scan(first, bank_decimal="comma")["files"][0])
+        self.add("copies/two.csv", data)
+        for item in intake.scan(first.parent, bank_decimal="comma", bank_positive="credit")["files"]:
+            self.assertNotIn("bank_layout", item)
 
     def test_statement_preview_excludes_duplicates_bad_balances_and_broken_sequences(self):
         self.add("copy1.ofx", "<OFX>same</OFX>")

@@ -637,23 +637,26 @@ mod bank_draft {
         );
         let input = &rows(&inventory, "files")[0];
         let action = input.get("bank_preview").unwrap();
-        let preview = |action: &Json, selector: &[&str], expected| {
+        let preview_source = |path: &str, action: &Json, selector: &[&str], expected| {
             let prefix = rows(action, "argv_prefix");
             assert!(Path::new(prefix[0].as_str().unwrap()).is_absolute());
             assert_eq!(prefix[1].as_str(), Some("-B"));
             let driver = scripts.join("forensic_book.py");
             assert_eq!(prefix[2].as_str(), driver.to_str());
-            assert_eq!(prefix[3].as_str(), Some(statement.as_str()));
+            assert_eq!(prefix[3].as_str(), Some(path));
             let mut cmd = Command::new("python3");
             cmd.arg("-B")
                 .arg(driver)
-                .arg(&statement)
+                .arg(path)
                 .args(prefix[4..].iter().map(|v| v.as_str().unwrap()))
                 .args(["--fa", env!("CARGO_BIN_EXE_fa"), "--book"])
                 .arg(&f.book)
                 .args(["--token", token])
                 .args(selector);
             invoke(&mut cmd, expected)
+        };
+        let preview = |action: &Json, selector: &[&str], expected| {
+            preview_source(&statement, action, selector, expected)
         };
         let select = ["--draft", "march", "--instrument", "OPERATING"];
         let before = head(&f.book);
@@ -691,6 +694,109 @@ mod bank_draft {
         assert_eq!(text(data(&missing), "refusal_id"), "FA-REF-081");
         f.file("bank feed.qfx", "<OFX>changed</OFX>");
         assert_eq!(text(&preview(replay, &[], 8), "event"), "error");
+
+        // A bank download with a multiline payee has different CSV ordinals
+        // and physical row numbers. The same two postings remain on the book.
+        let download = f.dir.join("march evidence");
+        std::fs::create_dir(&download).unwrap();
+        let download = download.to_str().unwrap();
+        f.file(
+            "march evidence/bank.csv",
+            concat!(
+                "Booking Date;Value Date;Payee;Reference;Amount;Currency;Running Balance\r\n",
+                "05/03/2026;06/03/2026;\"First\r\nCustomer\";WIRE-125;125,00;USD;125,00\r\n",
+                "07/03/2026;07/03/2026;;OTHER;-5,00;USD;120,00\r\n"
+            ),
+        );
+        f.file(
+            "march evidence/ledger.csv",
+            concat!(
+                "Journal ID,Date,Account,Amount,Currency,Reference\n",
+                "SALE,2026-03-05,1000,125.00,USD,WIRE-125\n",
+                "SALE,2026-03-05,4000,-125.00,USD,WIRE-125\n",
+                "FEE,2026-03-07,1000,-5.00,USD,DIFFERENT\n",
+                "FEE,2026-03-07,5000,5.00,USD,DIFFERENT\n"
+            ),
+        );
+        let inventory = invoke(
+            Command::new("python3")
+                .arg("-B")
+                .arg(scripts.join("forensic_intake.py"))
+                .arg(download)
+                .args([
+                    "--cash-account=1000",
+                    "--bank-decimal=comma",
+                    "--bank-positive=credit",
+                    "--date-order=DMY",
+                ]),
+            0,
+        );
+        let input = &rows(&inventory, "files")[0];
+        let layout = input.get("bank_layout").unwrap();
+        let controls = r#"{"instrument_id":"CHECKING","sequence_number":1,"currency":"USD","statement_date":"2026-03-31","opening_balance":"0,00","closing_balance":"120,00"}"#;
+        let before = head(&f.book);
+        let review = preview_source(
+            download,
+            layout,
+            &[
+                "--draft",
+                "march",
+                "--instrument",
+                "OPERATING",
+                "--statement",
+                controls,
+            ],
+            0,
+        );
+        assert_eq!(integer(review.get("native").unwrap(), "proposed_count"), 2);
+        assert_eq!(
+            text(review.get("source").unwrap(), "sha256"),
+            text(input, "sha256")
+        );
+        let replay = review.get("replay").unwrap();
+        assert!(!replay.render().contains("CHECKING"));
+        let page = preview_source(
+            download,
+            replay,
+            &["--statement", controls, "--bank-page", "proposals"],
+            0,
+        );
+        assert_eq!(page.get("review_sha256"), review.get("review_sha256"));
+        let proposals = rows(page.get("page").unwrap(), "rows");
+        assert_eq!(integer(&proposals[0], "source_row"), 2);
+        assert_eq!(text(&proposals[0], "value_date"), "2026-03-06");
+        assert_eq!(integer(&proposals[1], "source_row"), 4);
+        assert_eq!(text(&proposals[1], "direction"), "outflow");
+        assert_eq!(text(&proposals[1], "amount"), "5.00 USD");
+        assert_eq!(text(&proposals[1], "status"), "proposed");
+        let local = proposals[1].get("local_cash_review").unwrap();
+        assert_eq!(text(local, "status"), "conflict");
+        let prefix = rows(&page, "read_argv");
+        assert_eq!(
+            prefix[2].as_str(),
+            scripts.join("forensic_intake.py").to_str()
+        );
+        assert_eq!(prefix[3].as_str(), Some(download));
+        let entry = invoke(
+            Command::new("python3")
+                .arg("-B")
+                .arg(scripts.join("forensic_intake.py"))
+                .arg(download)
+                .args(prefix[4..].iter().map(|v| v.as_str().unwrap()))
+                .args(
+                    rows(local, "selector_argv")
+                        .iter()
+                        .map(|v| v.as_str().unwrap()),
+                ),
+            0,
+        );
+        assert_eq!(text(&entry, "entry_id"), "FEE");
+        assert_eq!(rows(&rows(&entry, "groups")[0], "legs").len(), 2);
+        assert_eq!(
+            text(entry.get("sources").unwrap(), "bank.csv"),
+            text(input, "sha256")
+        );
+        assert_eq!(head(&f.book) - before, access_events_since(&f.book, before));
     }
 
     #[test]

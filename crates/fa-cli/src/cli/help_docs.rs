@@ -817,13 +817,13 @@ const WORKFLOWS: &[(&str, &str, &str, &[&str])] = &[
     (
         "intake",
         "Inventory source files and review ambiguities",
-        "From the source checkout run python3 -B scripts/forensic_intake.py DIR. Run issues_argv or append --issues=CODE to read_argv for exceptions. Run accounts_argv or append --account=CODE for movements. Append cells[].selector_argv to read_argv for legs, then legs[].selector_argv to read_argv for the entry and matches. Follow next_argv for more. Run files[].group_argv for CSV entries, tables[].group_argv for worksheets or files[].scan_argv for exhibits. For a statement use files[].bank_preview.argv_prefix with --book, --token, --instrument and --draft for an unretained comparison. Pass arrays without a shell. Keep the original options, --expect-manifest HEX and --expect-units HEX. Resolve dates, signs and identities. Use scripts/forensic_book.py --help --json to rehearse with an Agent token. Use bank import for authorized intake, migrate import for historical detail and document import for evidence. MCP cannot scan host directories.",
+        "From the checkout run python3 -B scripts/forensic_intake.py DIR. Run issues_argv or append --issues=CODE to read_argv. Run accounts_argv or append --account=CODE for movements. Append cells[].selector_argv to read_argv for legs, then legs[].selector_argv for the entry and matches. Follow next_argv for more. Run files[].group_argv for CSV entries, tables[].group_argv for worksheets or files[].scan_argv for exhibits. Compare a statement without import via files[].bank_preview.argv_prefix with --book, --token, --instrument and --draft. For downloads review files[].bank_layout.argv_prefix and add --statement JSON from independent controls. Verify dates, identities, --bank-positive and --bank-decimal. Pass arrays without a shell. Keep options, --expect-manifest HEX and --expect-units HEX. See scripts/forensic_book.py --help --json for Agent rehearsal. Authorized imports use bank import, migrate import or document import. MCP cannot scan host directories.",
         &["migrate", "bank", "document"],
     ),
     (
         "reconcile",
         "Check cash and outstanding items",
-        "Compare source rows with fa bank status and fa bank history. Inspect proposals with fa bank match under the required authority. Separate unmatched rows, duplicate candidates and split settlements. Compare fa gl aging --reconcile and fa open-items with the same account and cutoff. A candidate never authorizes confirmation.",
+        "Compare source rows with fa bank status and fa bank history. Inspect proposals with fa bank match under the required authority. For CSV previews from intake with --cash-account, open the proposals page. Check source_row and append local_cash_review.selector_argv when present to read_argv for the corresponding ledger entry. Local files can disagree with book proposals. Separate unmatched rows, duplicate candidates and split settlements. Compare fa gl aging --reconcile and fa open-items with the same account and cutoff. A candidate never authorizes confirmation.",
         &["bank", "open-items", "gl"],
     ),
     (
