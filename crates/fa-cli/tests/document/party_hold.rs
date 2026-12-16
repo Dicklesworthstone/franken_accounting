@@ -117,7 +117,10 @@ fn init_party_book(name: &str) -> (std::path::PathBuf, std::path::PathBuf) {
 
 fn head_seq(book: &Path) -> i128 {
     let info = ok(book, &["book", "info"]);
-    int(info.get("coordinate").expect("book info coordinate"), "known_at")
+    int(
+        info.get("coordinate").expect("book info coordinate"),
+        "known_at",
+    )
 }
 
 fn add_party(book: &Path, dir: &Path, code: &str, name: &str, ext_ids: &[(&str, &str)]) -> String {
@@ -168,10 +171,29 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
 
     let (auth_oid, _auth_vid) = add_doc(&book, &dir, "order1.txt", "Memo", "Preservation order #1");
     let (auth2_oid, _) = add_doc(&book, &dir, "order2.txt", "Memo", "Preservation order #2");
-    let (shared_oid, shared_vid) = add_doc(&book, &dir, "shared.txt", "Invoice", "Shared contract invoice");
-    let (p412_doc_oid, p412_doc_vid) = add_doc(&book, &dir, "p412_only.txt", "Invoice", "Target invoice");
-    let (sup_oid, sup_vid) = add_doc(&book, &dir, "supplement.txt", "Receipt", "Post-commit supplement");
-    let (other_oid, other_vid) = add_doc(&book, &dir, "other_only.txt", "Invoice", "Unrelated invoice");
+    let (shared_oid, shared_vid) = add_doc(
+        &book,
+        &dir,
+        "shared.txt",
+        "Invoice",
+        "Shared contract invoice",
+    );
+    let (p412_doc_oid, p412_doc_vid) =
+        add_doc(&book, &dir, "p412_only.txt", "Invoice", "Target invoice");
+    let (sup_oid, sup_vid) = add_doc(
+        &book,
+        &dir,
+        "supplement.txt",
+        "Receipt",
+        "Post-commit supplement",
+    );
+    let (other_oid, other_vid) = add_doc(
+        &book,
+        &dir,
+        "other_only.txt",
+        "Invoice",
+        "Unrelated invoice",
+    );
 
     // E1 (P-412) cites both D_shared and D_p412_only.
     let e1 = post_entry(
@@ -200,7 +222,7 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
             "--effective",
             "2026-03-07",
             "--reason",
-            "PostingError",
+            "DataEntryError",
             "--key",
             "rev-e1",
         ],
@@ -214,7 +236,7 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
             "--effective",
             "2026-03-08",
             "--reason",
-            "PostingError",
+            "DataEntryError",
             "--key",
             "rerev-e1",
         ],
@@ -222,10 +244,7 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
     let e_rerev = text(data(&e_rerev_out), "vid").to_string();
 
     // Supplemental evidence attached after commit onto E1.
-    ok(
-        &book,
-        &["document", "attach", &e1, "--evidence", &sup_oid],
-    );
+    ok(&book, &["document", "attach", &e1, "--evidence", &sup_oid]);
 
     // Joint entry referencing BOTH P-412 and P-999 on distinct legs.
     let e_joint = post_entry(
@@ -263,7 +282,10 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
             "--json",
         ],
     );
-    assert_eq!(rc_ambig, 3, "ambiguous alias must refuse: {out_ambig} {err_ambig}");
+    assert_eq!(
+        rc_ambig, 3,
+        "ambiguous alias must refuse: {out_ambig} {err_ambig}"
+    );
     assert_eq!(text(data(&parse(&out_ambig)), "refusal_id"), "FA-REF-141");
     assert!(
         !out_ambig.contains("P-412")
@@ -288,7 +310,10 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
             "--json",
         ],
     );
-    assert_eq!(rc_ext, 3, "non-canonical external id must refuse: {out_ext}");
+    assert_eq!(
+        rc_ext, 3,
+        "non-canonical external id must refuse: {out_ext}"
+    );
     assert_eq!(text(data(&parse(&out_ext)), "refusal_id"), "FA-REF-141");
 
     let (rc_bad_scope, out_bad_scope, _) = fa(
@@ -306,7 +331,10 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
             "--json",
         ],
     );
-    assert_eq!(rc_bad_scope, 2, "unsupported scope must be exit 2: {out_bad_scope}");
+    assert_eq!(
+        rc_bad_scope, 2,
+        "unsupported scope must be exit 2: {out_bad_scope}"
+    );
 
     let (rc_branch, out_branch, _) = fa(
         &book,
@@ -325,7 +353,10 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
             "--json",
         ],
     );
-    assert_eq!(rc_branch, 3, "non-trunk party hold must refuse: {out_branch}");
+    assert_eq!(
+        rc_branch, 3,
+        "non-trunk party hold must refuse: {out_branch}"
+    );
     assert_eq!(text(data(&parse(&out_branch)), "refusal_id"), "FA-REF-141");
 
     // Place snapshot hold by code, then another by exact 32-hex Party VId at the same coordinate.
@@ -353,7 +384,11 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
     let h_code_data = data(&h_code);
     let h_code_vid = text(h_code_data, "hold_vid").to_string();
     let subjects_by_code = subject_set(h_code_data);
-    let digest_by_code = text(h_code_data.get("party").expect("party meta"), "closure_digest").to_string();
+    let digest_by_code = text(
+        h_code_data.get("party").expect("party meta"),
+        "closure_digest",
+    )
+    .to_string();
 
     let h_vid = ok(
         &book,
@@ -377,7 +412,11 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
     );
     let h_vid_data = data(&h_vid);
     let subjects_by_vid = subject_set(h_vid_data);
-    let digest_by_vid = text(h_vid_data.get("party").expect("party meta"), "closure_digest").to_string();
+    let digest_by_vid = text(
+        h_vid_data.get("party").expect("party meta"),
+        "closure_digest",
+    )
+    .to_string();
 
     assert_eq!(
         subjects_by_code, subjects_by_vid,
@@ -405,9 +444,18 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
         subjects_by_code, expected,
         "closure mismatch: observed={subjects_by_code:?} expected={expected:?}"
     );
-    assert!(!subjects_by_code.contains(&p999_vid), "unrelated party leaked");
-    assert!(!subjects_by_code.contains(&e_other), "unrelated entry leaked");
-    assert!(!subjects_by_code.contains(&other_vid), "unrelated doc leaked");
+    assert!(
+        !subjects_by_code.contains(&p999_vid),
+        "unrelated party leaked"
+    );
+    assert!(
+        !subjects_by_code.contains(&e_other),
+        "unrelated entry leaked"
+    );
+    assert!(
+        !subjects_by_code.contains(&other_vid),
+        "unrelated doc leaked"
+    );
 
     // Exact retry with same key is idempotent; altered authority under same key is conflict (exit 6).
     let retry = ok(
@@ -454,7 +502,10 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
             "--json",
         ],
     );
-    assert_eq!(rc_conflict, 6, "altered authority under same key must conflict: {out_conflict}");
+    assert_eq!(
+        rc_conflict, 6,
+        "altered authority under same key must conflict: {out_conflict}"
+    );
 
     // Continuing hold vs Snapshot hold on later arrivals.
     let h_cont = ok(
@@ -477,7 +528,13 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
     );
     let h_cont_vid = text(data(&h_cont), "hold_vid").to_string();
 
-    let (late_oid, late_vid) = add_doc(&book, &dir, "late_doc.txt", "Invoice", "Later arrival invoice");
+    let (late_oid, late_vid) = add_doc(
+        &book,
+        &dir,
+        "late_doc.txt",
+        "Invoice",
+        "Later arrival invoice",
+    );
     let _e_late = post_entry(
         &book,
         &dir,
@@ -505,8 +562,14 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
         &book,
         &["document", "erase", &late_oid, "--grant", "erase", "--json"],
     );
-    assert_eq!(rc_erase_late, 7, "continuing hold must block erasure of later arrival: {out_erase_late}");
-    assert_eq!(text(data(&parse(&out_erase_late)), "refusal_id"), "FA-REF-117");
+    assert_eq!(
+        rc_erase_late, 7,
+        "continuing hold must block erasure of later arrival: {out_erase_late}"
+    );
+    assert_eq!(
+        text(data(&parse(&out_erase_late)), "refusal_id"),
+        "FA-REF-117"
+    );
 }
 
 #[test]
@@ -519,7 +582,8 @@ fn concurrent_release_cannot_erase_a_still_held_document() {
     let (auth1_oid, _) = add_doc(&book, &dir, "auth1.txt", "Memo", "Order Alpha");
     let (auth2_oid, _) = add_doc(&book, &dir, "auth2.txt", "Memo", "Order Beta");
     let (shared_oid, shared_vid) = add_doc(&book, &dir, "shared.txt", "Invoice", "Shared contract");
-    let (only1_oid, _only1_vid) = add_doc(&book, &dir, "only1.txt", "Invoice", "Alpha-only invoice");
+    let (only1_oid, _only1_vid) =
+        add_doc(&book, &dir, "only1.txt", "Invoice", "Alpha-only invoice");
     let (only2_oid, _only2_vid) = add_doc(&book, &dir, "only2.txt", "Invoice", "Beta-only invoice");
 
     post_entry(
@@ -588,7 +652,10 @@ fn concurrent_release_cannot_erase_a_still_held_document() {
     .to_string();
 
     // Both holds must be active on D_shared.
-    let both = ok(&book, &["document", "hold", "list", "--subject", &shared_vid]);
+    let both = ok(
+        &book,
+        &["document", "hold", "list", "--subject", &shared_vid],
+    );
     let both_ids: BTreeSet<String> = arr(data(&both), "holds")
         .iter()
         .map(|h| h.as_str().expect("hold").to_string())
@@ -643,7 +710,10 @@ fn concurrent_release_cannot_erase_a_still_held_document() {
             "--json",
         ],
     );
-    assert_eq!(rc_wrong_hold, 2, "plan for H1 cannot target H2: {out_wrong_hold}");
+    assert_eq!(
+        rc_wrong_hold, 2,
+        "plan for H1 cannot target H2: {out_wrong_hold}"
+    );
 
     // Commit release of H1.
     let released = ok(
@@ -665,14 +735,24 @@ fn concurrent_release_cannot_erase_a_still_held_document() {
     let h1_show = ok(&book, &["document", "hold", "show", &h1]);
     assert!(!bool_field(data(&h1_show), "active"), "H1 must be released");
     let h2_show = ok(&book, &["document", "hold", "show", &h2]);
-    assert!(bool_field(data(&h2_show), "active"), "H2 must remain active");
+    assert!(
+        bool_field(data(&h2_show), "active"),
+        "H2 must remain active"
+    );
 
-    let remaining = ok(&book, &["document", "hold", "list", "--subject", &shared_vid]);
+    let remaining = ok(
+        &book,
+        &["document", "hold", "list", "--subject", &shared_vid],
+    );
     let rem_ids: Vec<&str> = arr(data(&remaining), "holds")
         .iter()
         .map(|h| h.as_str().expect("hold"))
         .collect();
-    assert_eq!(rem_ids, vec![h2.as_str()], "D_shared must remain pinned by H2");
+    assert_eq!(
+        rem_ids,
+        vec![h2.as_str()],
+        "D_shared must remain pinned by H2"
+    );
 
     // Competing retention cut AND erasure attempt on D_shared MUST refuse FA-REF-117 naming H2.
     let head = head_seq(&book).to_string();
@@ -693,7 +773,10 @@ fn concurrent_release_cannot_erase_a_still_held_document() {
             "--json",
         ],
     );
-    assert_eq!(rc_ret, 7, "retention cut on still-held D_shared must refuse exit 7: {out_ret}");
+    assert_eq!(
+        rc_ret, 7,
+        "retention cut on still-held D_shared must refuse exit 7: {out_ret}"
+    );
     assert_eq!(text(data(&parse(&out_ret)), "refusal_id"), "FA-REF-117");
     assert!(
         out_ret.contains(&h2),
@@ -702,9 +785,19 @@ fn concurrent_release_cannot_erase_a_still_held_document() {
 
     let (rc_erase, out_erase, _) = fa(
         &book,
-        &["document", "erase", &shared_oid, "--grant", "erase", "--json"],
+        &[
+            "document",
+            "erase",
+            &shared_oid,
+            "--grant",
+            "erase",
+            "--json",
+        ],
     );
-    assert_eq!(rc_erase, 7, "erasure on still-held D_shared must refuse exit 7: {out_erase}");
+    assert_eq!(
+        rc_erase, 7,
+        "erasure on still-held D_shared must refuse exit 7: {out_erase}"
+    );
     assert_eq!(text(data(&parse(&out_erase)), "refusal_id"), "FA-REF-117");
     assert!(
         out_erase.contains(&h2),
@@ -715,9 +808,14 @@ fn concurrent_release_cannot_erase_a_still_held_document() {
     // it reaches the registered R-ERASE absence (FA-REF-088, exit 3).
     let (rc_only1, out_only1, _) = fa(
         &book,
-        &["document", "erase", &only1_oid, "--grant", "erase", "--json"],
+        &[
+            "document", "erase", &only1_oid, "--grant", "erase", "--json",
+        ],
     );
-    assert_eq!(rc_only1, 3, "unheld Alpha-only doc should reach FA-REF-088: {out_only1}");
+    assert_eq!(
+        rc_only1, 3,
+        "unheld Alpha-only doc should reach FA-REF-088: {out_only1}"
+    );
     assert_eq!(text(data(&parse(&out_only1)), "refusal_id"), "FA-REF-088");
 
     // Competing second release attempt on already-released H1 must refuse FA-REF-118 while H2 persists.
@@ -734,7 +832,10 @@ fn concurrent_release_cannot_erase_a_still_held_document() {
             "--json",
         ],
     );
-    assert_eq!(rc_dup_rel, 3, "second release of H1 must refuse FA-REF-118: {out_dup_rel}");
+    assert_eq!(
+        rc_dup_rel, 3,
+        "second release of H1 must refuse FA-REF-118: {out_dup_rel}"
+    );
     assert_eq!(text(data(&parse(&out_dup_rel)), "refusal_id"), "FA-REF-118");
 
     // Committed amounts and balances must be completely preserved.
@@ -756,8 +857,20 @@ fn workpaper_cites_only_authorized_replayable_paths() {
     let p412_vid = add_party(&book, &dir, "P-412", "Investigated Counterparty", &[]);
     let p999_vid = add_party(&book, &dir, "P-999", "Unrelated Third Party", &[]);
 
-    let (auth_oid, _) = add_doc(&book, &dir, "subpoena.txt", "Memo", "Subpoena authority order");
-    let (inv_oid, inv_vid) = add_doc(&book, &dir, "p412_inv.txt", "Invoice", "Target invoice for P-412");
+    let (auth_oid, _) = add_doc(
+        &book,
+        &dir,
+        "subpoena.txt",
+        "Memo",
+        "Subpoena authority order",
+    );
+    let (inv_oid, inv_vid) = add_doc(
+        &book,
+        &dir,
+        "p412_inv.txt",
+        "Invoice",
+        "Target invoice for P-412",
+    );
     let (other_oid, other_vid) = add_doc(&book, &dir, "p999_doc.txt", "Invoice", s_other_doc);
 
     // P-412 cash receipt entry (Leg 0 = Cash 1000 debit, Leg 1 = AR 1200 credit tagged P-412).
@@ -947,7 +1060,10 @@ fn workpaper_cites_only_authorized_replayable_paths() {
             "--json",
         ],
     );
-    assert_eq!(rc_narrow, 7, "narrowed token must be refused exit 7: {out_narrow} {err_narrow}");
+    assert_eq!(
+        rc_narrow, 7,
+        "narrowed token must be refused exit 7: {out_narrow} {err_narrow}"
+    );
     assert!(
         !out_narrow.contains(&p412_vid)
             && !out_narrow.contains(&e_p412)
@@ -986,8 +1102,11 @@ fn workpaper_cites_only_authorized_replayable_paths() {
         arr(placed_data, "subjects").is_empty(),
         "preserve-only placement must not disclose subject IDs: {placed_data:?}"
     );
-    let placed_closure_digest =
-        text(placed_data.get("party").expect("party meta"), "closure_digest").to_string();
+    let placed_closure_digest = text(
+        placed_data.get("party").expect("party meta"),
+        "closure_digest",
+    )
+    .to_string();
     assert_eq!(placed_closure_digest.len(), 64);
 
     // Preserve-only token MUST be refused when attempting to read the workpaper.
@@ -1003,7 +1122,10 @@ fn workpaper_cites_only_authorized_replayable_paths() {
             "--json",
         ],
     );
-    assert_eq!(rc_pres_wp, 7, "preserve-only token cannot read workpaper: {out_pres_wp}");
+    assert_eq!(
+        rc_pres_wp, 7,
+        "preserve-only token cannot read workpaper: {out_pres_wp}"
+    );
 
     // Authorized investigator reads the workpaper; durable AccessEvent recorded BEFORE observation.
     let wp_env = ok(
@@ -1027,7 +1149,10 @@ fn workpaper_cites_only_authorized_replayable_paths() {
     let reach_rule = wp.get("reach_rule").expect("reach_rule section");
     assert_eq!(text(reach_rule, "rule_name"), "party-evidence-closure:v1");
     assert_eq!(text(reach_rule, "authority"), auth_oid);
-    assert_eq!(text(reach_rule, "authorized_purpose"), "Regulatory preservation");
+    assert_eq!(
+        text(reach_rule, "authorized_purpose"),
+        "Regulatory preservation"
+    );
     assert_eq!(text(reach_rule, "party_vid"), p412_vid);
     assert_eq!(text(reach_rule, "party_code"), "P-412");
     assert_eq!(text(reach_rule, "coverage"), "continuing");
@@ -1042,17 +1167,27 @@ fn workpaper_cites_only_authorized_replayable_paths() {
         .collect();
     assert!(fact_vids.contains(&p412_vid), "workpaper missing P-412");
     assert!(fact_vids.contains(&e_p412), "workpaper missing E_p412");
-    assert!(fact_vids.contains(&inv_vid), "workpaper missing invoice doc");
+    assert!(
+        fact_vids.contains(&inv_vid),
+        "workpaper missing invoice doc"
+    );
     assert!(
         fact_vids.contains(&statement_vid),
         "workpaper missing matched bank statement doc: {fact_vids:?}"
     );
     assert!(!fact_vids.contains(&p999_vid), "workpaper leaked P-999");
     assert!(!fact_vids.contains(&e_p999), "workpaper leaked E_p999");
-    assert!(!fact_vids.contains(&other_vid), "workpaper leaked unrelated doc");
+    assert!(
+        !fact_vids.contains(&other_vid),
+        "workpaper leaked unrelated doc"
+    );
 
     let bank_lines = arr(facts, "bank_lines");
-    assert_eq!(bank_lines.len(), 1, "expected 1 confirmed bank line citation: {bank_lines:?}");
+    assert_eq!(
+        bank_lines.len(),
+        1,
+        "expected 1 confirmed bank line citation: {bank_lines:?}"
+    );
     assert_eq!(text(&bank_lines[0], "statement_oid"), statement_oid);
     assert_eq!(text(&bank_lines[0], "entry_vid"), e_p412);
     assert_eq!(int(&bank_lines[0], "line_ordinal"), 1);
@@ -1061,7 +1196,8 @@ fn workpaper_cites_only_authorized_replayable_paths() {
     assert!(
         trail
             .iter()
-            .any(|ev| text(ev, "principal_name") == "investigator" && text(ev, "command") == "fa document hold"),
+            .any(|ev| text(ev, "principal_name") == "investigator"
+                && text(ev, "command") == "fa document hold"),
         "workpaper access_trail must include the investigator's durable AccessEvent: {trail:?}"
     );
 
@@ -1080,9 +1216,18 @@ fn workpaper_cites_only_authorized_replayable_paths() {
 
     // Zero leakage of unrelated sentinels in the serialized workpaper output.
     let wp_rendered = format!("{wp_env:?}");
-    assert!(!wp_rendered.contains(s_other_memo), "leaked P-999 memo sentinel");
-    assert!(!wp_rendered.contains(s_other_doc), "leaked P-999 doc sentinel");
-    assert!(!wp_rendered.contains("P-999"), "leaked unrelated party code");
+    assert!(
+        !wp_rendered.contains(s_other_memo),
+        "leaked P-999 memo sentinel"
+    );
+    assert!(
+        !wp_rendered.contains(s_other_doc),
+        "leaked P-999 doc sentinel"
+    );
+    assert!(
+        !wp_rendered.contains("P-999"),
+        "leaked unrelated party code"
+    );
 
     // Deterministic replay at the exact historical coordinate reproduces the exact digest.
     let replay_env = ok(
@@ -1131,7 +1276,10 @@ fn workpaper_cites_only_authorized_replayable_paths() {
             "--json",
         ],
     );
-    assert_eq!(rc_revoked, 7, "revoked investigator token must refuse exit 7: {out_revoked}");
+    assert_eq!(
+        rc_revoked, 7,
+        "revoked investigator token must refuse exit 7: {out_revoked}"
+    );
     let tb_after = ok(&book, &["tb", "--period", "FY2026-P03"]);
     assert_eq!(
         data(&tb_before).get("rows"),

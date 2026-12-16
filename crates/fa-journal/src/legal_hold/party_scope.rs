@@ -399,9 +399,7 @@ fn resolve_party_in_snapshot<V: asupersync::fs::Vfs + Clone>(
             return Ok(Err(Refusal::new(
                 code::LEGAL_HOLD_SUBJECT,
                 exit::REFUSAL,
-                format!(
-                    "party selector `{selector}` names a recorded vertex that is not a Party"
-                ),
+                format!("party selector `{selector}` names a recorded vertex that is not a Party"),
                 "plan §8.5 (a party hold resolves only a recorded Party identity)",
                 "pass a recorded Party code or Party VId; use --subject for individual entries or documents",
             )));
@@ -456,7 +454,10 @@ fn resolve_party_in_snapshot<V: asupersync::fs::Vfs + Clone>(
     Ok(Err(Refusal::new(
         code::LEGAL_HOLD_SUBJECT,
         exit::REFUSAL,
-        format!("party selector `{selector}` does not name a recorded Party at sequence {}", at.0),
+        format!(
+            "party selector `{selector}` does not name a recorded Party at sequence {}",
+            at.0
+        ),
         "plan §8.5 (a party hold resolves a recorded Party in this book)",
         "record the Party first (`fa party add`) or pass an existing Party code or 32-hex Party VId",
     )))
@@ -840,65 +841,21 @@ pub fn resolve_party_closure_at<V: asupersync::fs::Vfs + Clone>(
                 }
             }
 
-            // `BankMatch --CITES--> cash_leg` (gives exact bank line & statement docs).
+            // `BankMatch --CITES--> leg_vid` (legacy/direct leg citation if present).
             for match_vid in sorted_neighbours(db, leg_vid, relation::CITES, at, false)? {
-                let Some(conf) = decode_bank_match_at(db, book_id, match_vid, at)? else {
-                    continue;
-                };
-                let stmt_vid = document_vid(&conf.statement_oid);
-                if first_visit {
-                    bank_lines.insert(PartyBankLineCitation {
-                        match_vid,
-                        statement_oid: conf.statement_oid,
-                        statement_vid: stmt_vid,
-                        line_document_oid: conf.line_document_oid,
-                        bank_line_oid: conf.bank_line_oid,
-                        line_ordinal: conf.line_ordinal,
-                        entry_vid: conf.entry_ref.vid,
-                        leg_vid,
-                        leg_ordinal: conf.leg_ordinal,
-                    });
-                }
-                for (doc_oid, role_detail) in [
-                    (
-                        conf.statement_oid,
-                        format!("bank_statement:line:{}", conf.line_ordinal),
-                    ),
-                    (
-                        conf.line_document_oid,
-                        format!("bank_line_doc:line:{}", conf.line_ordinal),
-                    ),
-                    (
-                        conf.manifest_oid,
-                        format!("bank_manifest:line:{}", conf.line_ordinal),
-                    ),
-                ] {
-                    let doc_vid = document_vid(&doc_oid);
-                    if is_document_at(db, doc_vid, at)? {
-                        let mut doc_path = path.clone();
-                        doc_path.push(ClosureStep {
-                            relation: "HAS_LEG".to_string(),
-                            from_vid: evid,
-                            to_vid: leg_vid,
-                            detail: format!("leg:{}", conf.leg_ordinal),
-                        });
-                        doc_path.push(ClosureStep {
-                            relation: "BANK_MATCH".to_string(),
-                            from_vid: leg_vid,
-                            to_vid: match_vid,
-                            detail: format!("line_ordinal:{}", conf.line_ordinal),
-                        });
-                        doc_path.push(ClosureStep {
-                            relation: "CITES".to_string(),
-                            from_vid: match_vid,
-                            to_vid: doc_vid,
-                            detail: role_detail,
-                        });
-                        if update_best_path(&mut subject_paths, doc_vid, doc_path) {
-                            subject_kinds.insert(doc_vid, "Document");
-                        }
-                    }
-                }
+                record_bank_match_citation(
+                    db,
+                    book_id,
+                    evid,
+                    leg_vid,
+                    match_vid,
+                    at,
+                    first_visit,
+                    &path,
+                    &mut bank_lines,
+                    &mut subject_paths,
+                    &mut subject_kinds,
+                )?;
             }
 
             // Open-item settlements on legs directly tagged with this Party.
@@ -950,6 +907,34 @@ pub fn resolve_party_closure_at<V: asupersync::fs::Vfs + Clone>(
                     }
                 }
             }
+        }
+
+        // `BankMatch --CITES--> entry_vid` (native bank confirmation wiring in
+        // `crates/fa-journal/src/bank.rs`): records the exact confirmed bank
+        // line & cash leg and pulls the statement, line, and manifest documents
+        // into the party's hold closure without widening to other parties.
+        for match_vid in sorted_neighbours(db, evid, relation::CITES, at, false)? {
+            let Some(conf) = decode_bank_match_at(db, book_id, match_vid, at)? else {
+                continue;
+            };
+            if conf.entry_ref.vid != evid {
+                continue;
+            }
+            let cash_leg = crate::rows::leg_vid(conf.entry_ref.vid, conf.leg_ordinal);
+            covered_legs.insert(cash_leg);
+            record_bank_match_citation(
+                db,
+                book_id,
+                evid,
+                cash_leg,
+                match_vid,
+                at,
+                first_visit,
+                &path,
+                &mut bank_lines,
+                &mut subject_paths,
+                &mut subject_kinds,
+            )?;
         }
     }
 
@@ -1003,6 +988,80 @@ pub fn resolve_party_closure_at<V: asupersync::fs::Vfs + Clone>(
         paths,
         closure_digest,
     }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_bank_match_citation<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book_id: Id128,
+    evid: VId,
+    leg_vid: VId,
+    match_vid: VId,
+    at: CommitSeq,
+    first_visit: bool,
+    path: &[ClosureStep],
+    bank_lines: &mut BTreeSet<PartyBankLineCitation>,
+    subject_paths: &mut BTreeMap<VId, Vec<ClosureStep>>,
+    subject_kinds: &mut BTreeMap<VId, &'static str>,
+) -> Result<(), KernelError> {
+    let Some(conf) = decode_bank_match_at(db, book_id, match_vid, at)? else {
+        return Ok(());
+    };
+    let stmt_vid = document_vid(&conf.statement_oid);
+    if first_visit {
+        bank_lines.insert(PartyBankLineCitation {
+            match_vid,
+            statement_oid: conf.statement_oid,
+            statement_vid: stmt_vid,
+            line_document_oid: conf.line_document_oid,
+            bank_line_oid: conf.bank_line_oid,
+            line_ordinal: conf.line_ordinal,
+            entry_vid: conf.entry_ref.vid,
+            leg_vid,
+            leg_ordinal: conf.leg_ordinal,
+        });
+    }
+    for (doc_oid, role_detail) in [
+        (
+            conf.statement_oid,
+            format!("bank_statement:line:{}", conf.line_ordinal),
+        ),
+        (
+            conf.line_document_oid,
+            format!("bank_line_doc:line:{}", conf.line_ordinal),
+        ),
+        (
+            conf.manifest_oid,
+            format!("bank_manifest:line:{}", conf.line_ordinal),
+        ),
+    ] {
+        let doc_vid = document_vid(&doc_oid);
+        if is_document_at(db, doc_vid, at)? {
+            let mut doc_path = path.to_vec();
+            doc_path.push(ClosureStep {
+                relation: "HAS_LEG".to_string(),
+                from_vid: evid,
+                to_vid: leg_vid,
+                detail: format!("leg:{}", conf.leg_ordinal),
+            });
+            doc_path.push(ClosureStep {
+                relation: "BANK_MATCH".to_string(),
+                from_vid: leg_vid,
+                to_vid: match_vid,
+                detail: format!("line_ordinal:{}", conf.line_ordinal),
+            });
+            doc_path.push(ClosureStep {
+                relation: "CITES".to_string(),
+                from_vid: match_vid,
+                to_vid: doc_vid,
+                detail: role_detail,
+            });
+            if update_best_path(subject_paths, doc_vid, doc_path) {
+                subject_kinds.insert(doc_vid, "Document");
+            }
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

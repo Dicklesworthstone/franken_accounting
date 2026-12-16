@@ -180,7 +180,10 @@ fn grade_campaign(
                 "UNRUN role={} reason=missing_transcript",
                 role.name()
             ));
-            by_role_surface.entry((role, Surface::Cli)).or_default().unrun += 1;
+            by_role_surface
+                .entry((role, Surface::Cli))
+                .or_default()
+                .unrun += 1;
             continue;
         };
 
@@ -216,7 +219,9 @@ fn grade_campaign(
             let surface_steps: Vec<&SanitizedStepLog> =
                 tx.steps.iter().filter(|s| s.surface == *surface).collect();
             if surface_steps.is_empty()
-                || surface_steps.iter().all(|s| s.outcome == StepOutcome::Unrun)
+                || surface_steps
+                    .iter()
+                    .all(|s| s.outcome == StepOutcome::Unrun)
             {
                 entry.unrun += 1;
                 any_unrun = true;
@@ -771,14 +776,22 @@ fn run_ok_in(book: &Path, cwd: &Path, args: &[&str]) -> String {
     let code = output.status.code().expect("fa exit");
     let out = String::from_utf8(output.stdout).expect("fa UTF-8 stdout");
     let err = String::from_utf8(output.stderr).expect("fa UTF-8 stderr");
-    assert_eq!(code, 0, "cwd={} args={argv:?}\nstdout={out}\nstderr={err}", cwd.display());
+    assert_eq!(
+        code,
+        0,
+        "cwd={} args={argv:?}\nstdout={out}\nstderr={err}",
+        cwd.display()
+    );
     out
 }
 
 fn head_of(book: &Path) -> i128 {
     let info = robot_line(&run_ok(book, &["book", "info"]));
-    int(info.get("coordinate").expect("book info coordinate"), "known_at")
-        .expect("book info known_at")
+    int(
+        info.get("coordinate").expect("book info coordinate"),
+        "known_at",
+    )
+    .expect("book info known_at")
 }
 
 fn book_id_of(book: &Path) -> String {
@@ -969,9 +982,15 @@ fn build_march_agent_case(
 
     // Agent opens draft `march` and stages the 2 missing cash lines + March accrual ($50).
     // Issued-token sessions confine host paths to cwd (relative paths only, fa-yha).
-    run_ok_in(&book, &dir, &["--token", "agent.tok", "draft", "new", "march"]);
-    for (key, amount, reference) in [("plan-19", "2.00", "SALE-19"), ("plan-20", "3.00", "SALE-20")]
-    {
+    run_ok_in(
+        &book,
+        &dir,
+        &["--token", "agent.tok", "draft", "new", "march"],
+    );
+    for (key, amount, reference) in [
+        ("plan-19", "2.00", "SALE-19"),
+        ("plan-20", "3.00", "SALE-20"),
+    ] {
         let rel = format!("{key}.json");
         let _ = write(
             &dir,
@@ -1118,7 +1137,13 @@ fn build_march_agent_case(
     // Ledger diff over the promotion window captures both cash lines (+$5) and accrual (+$50).
     let diff_out = run_ok(
         &book,
-        &["diff", "--from", &before_promote_seq, "--period", "FY2026-P03"],
+        &[
+            "diff",
+            "--from",
+            &before_promote_seq,
+            "--period",
+            "FY2026-P03",
+        ],
     );
     let diff_cash_delta = diff_delta(&diff_out, "1000");
     let diff_expense_delta = diff_delta(&diff_out, "6000");
@@ -1191,8 +1216,7 @@ fn build_march_agent_case(
     wrong_trunk_binding.unchanged_exact_lines =
         usize::try_from(int(&trunk_review, "proposed_count").unwrap_or(0)).unwrap_or(0);
     wrong_trunk_binding.added_exact_lines = Vec::new();
-    wrong_trunk_binding.closing_difference =
-        text(&trunk_review, "closing_difference").to_string();
+    wrong_trunk_binding.closing_difference = text(&trunk_review, "closing_difference").to_string();
 
     Ok((expected, positive, wrong_month_april, wrong_trunk_binding))
 }
@@ -1260,7 +1284,14 @@ fn build_cpa_engagement_case(
     };
 
     // Known external fixture facts:
-    let (opening_ar, _) = post("opening-ar", "2024-06-30", "1200", "4000", "100000.00", None);
+    let (opening_ar, _) = post(
+        "opening-ar",
+        "2024-06-30",
+        "1200",
+        "4000",
+        "100000.00",
+        None,
+    );
     let (_pre_exp, _) = post("pre-exp", "2024-06-30", "6000", "1000", "11.00", None);
     let (new_ar, _) = post("new-ar", "2024-07-01", "1200", "4000", "65000.00", None);
     let (in_exp1, _) = post("in-exp1", "2024-07-01", "6000", "1000", "12.00", None);
@@ -1341,7 +1372,12 @@ fn build_cpa_engagement_case(
         let mus_data = doc(&mus_out);
         let mut mus_selected: Vec<(String, String)> = arr(&mus_data, "selected")
             .iter()
-            .map(|r| (text(r, "item_id").to_string(), text(r, "book_value").to_string()))
+            .map(|r| {
+                (
+                    text(r, "item_id").to_string(),
+                    text(r, "book_value").to_string(),
+                )
+            })
             .collect();
         mus_selected.sort();
 
@@ -1363,7 +1399,10 @@ fn build_cpa_engagement_case(
     // Observe at pinned ceiling AFTER HEAD has already moved to later_seq (proves historical replay).
     let at_pin = observe_at(pin_seq);
     let at_pin_replay = observe_at(pin_seq);
-    assert_eq!(at_pin, at_pin_replay, "pinned CPA evidence must replay identically");
+    assert_eq!(
+        at_pin, at_pin_replay,
+        "pinned CPA evidence must replay identically"
+    );
 
     // Observe at moved ceiling later_seq (valid bytes, wrong engagement ceiling).
     let at_later = observe_at(later_seq);
@@ -1775,7 +1814,10 @@ fn build_expert_case(
             r#"{{"effective_date":"2026-03-15","idempotency_key":"bf-1","description":"{s_memo}","evidence":["{bank_oid}"],"legs":[{{"side":"debit","account":"1000","amount":"500.00 USD"}},{{"side":"credit","account":"4000","amount":"500.00 USD"}}]}}"#
         ),
     );
-    run_ok(&book, &["scenario", "run", "but-for-breach", "--intent", &plan1]);
+    run_ok(
+        &book,
+        &["scenario", "run", "but-for-breach", "--intent", &plan1],
+    );
 
     // Second valid fork `alt-breach` (+750.00 USD) for wrong-fork planted negative.
     run_ok(
@@ -1799,10 +1841,16 @@ fn build_expert_case(
             r#"{{"effective_date":"2026-03-15","idempotency_key":"alt-1","description":"{s_memo}","evidence":["{bank_oid}"],"legs":[{{"side":"debit","account":"1000","amount":"750.00 USD"}},{{"side":"credit","account":"4000","amount":"750.00 USD"}}]}}"#
         ),
     );
-    run_ok(&book, &["scenario", "run", "alt-breach", "--intent", &plan2]);
+    run_ok(
+        &book,
+        &["scenario", "run", "alt-breach", "--intent", &plan2],
+    );
 
     let cp_oid = text(
-        &doc(&run_ok(&book, &["checkpoint", "create", "--grant", "witness"])),
+        &doc(&run_ok(
+            &book,
+            &["checkpoint", "create", "--grant", "witness"],
+        )),
         "oid",
     )
     .to_string();
@@ -2023,7 +2071,15 @@ fn build_investigator_case(
         let oid = text(
             &doc(&run_ok(
                 &book,
-                &["document", "add", &f, "--kind", kind, "--grade", "HumanUpload"],
+                &[
+                    "document",
+                    "add",
+                    &f,
+                    "--kind",
+                    kind,
+                    "--grade",
+                    "HumanUpload",
+                ],
             )),
             "oid",
         )
@@ -2284,10 +2340,47 @@ fn build_investigator_case(
         "two same-amount ($250) bank line paths must have distinct IDs"
     );
 
-    let expected_subjects: BTreeSet<String> =
-        [p412_vid.clone(), e412.clone(), inv412_vid, stmt_vid]
-            .into_iter()
-            .collect();
+    let manifest_vid = format!(
+        "{:032x}",
+        fa_journal::evidence::document_vid(&fa_model::Oid(hex32(&manifest_oid))).0
+    );
+    let p412_line_doc_oid = arr(
+        wp412.get("observed_facts").expect("observed_facts"),
+        "bank_lines",
+    )[0]
+    .get("line_document_oid")
+    .and_then(Json::as_str)
+    .expect("p412 line_document_oid");
+    let p412_line_doc_vid = format!(
+        "{:032x}",
+        fa_journal::evidence::document_vid(&fa_model::Oid(hex32(p412_line_doc_oid))).0
+    );
+    let p999_line_doc_oid = arr(
+        wp999.get("observed_facts").expect("observed_facts"),
+        "bank_lines",
+    )[0]
+    .get("line_document_oid")
+    .and_then(Json::as_str)
+    .expect("p999 line_document_oid");
+    let p999_line_doc_vid = format!(
+        "{:032x}",
+        fa_journal::evidence::document_vid(&fa_model::Oid(hex32(p999_line_doc_oid))).0
+    );
+    assert!(
+        !obs412.subjects.contains(&p999_line_doc_vid),
+        "P-412 closure must never include P-999's bank line document"
+    );
+
+    let expected_subjects: BTreeSet<String> = [
+        p412_vid.clone(),
+        e412.clone(),
+        inv412_vid,
+        stmt_vid,
+        manifest_vid,
+        p412_line_doc_vid,
+    ]
+    .into_iter()
+    .collect();
     let expected = InvestigatorExpected {
         book_id: book_id_of(&book),
         party_code: "P-412".into(),
@@ -2403,7 +2496,10 @@ fn wrong_scope_with_valid_bytes_fails_each_reader() -> std::io::Result<()> {
         "late.json",
         r#"{"effective_date":"2026-04-05","idempotency_key":"late-75k","legs":[{"side":"debit","account":"1000","amount":"75000.00 USD"},{"side":"credit","account":"2810","amount":"75000.00 USD"}]}"#,
     );
-    run_ok(&r_book, &["post", "--intent", &late_dep, "--evidence", &r_ev]);
+    run_ok(
+        &r_book,
+        &["post", "--intent", &late_dep, "--evidence", &r_ev],
+    );
     let head_pkg = r_dir.join("head_pkg").display().to_string();
     run_ok(
         &r_book,
@@ -2445,8 +2541,9 @@ fn wrong_scope_with_valid_bytes_fails_each_reader() -> std::io::Result<()> {
 
     // 6. Forensic Investigator: exchanged same-amount paths AND book-wide hold substitution must fail.
     let (i_exp, _, i_swapped_path, i_book_wide) = build_investigator_case("card6-inv-neg")?;
-    let err_swap = check_investigator(&i_exp, &i_swapped_path)
-        .expect_err("exchanged same-amount ($250) BankLine/leg path must fail Investigator predicate");
+    let err_swap = check_investigator(&i_exp, &i_swapped_path).expect_err(
+        "exchanged same-amount ($250) BankLine/leg path must fail Investigator predicate",
+    );
     assert!(err_swap.contains("first_diff="), "{err_swap}");
     let err_wide = check_investigator(&i_exp, &i_book_wide)
         .expect_err("book-wide hold substitution must fail party-scoped Investigator predicate");
@@ -2770,10 +2867,7 @@ fn missing_transcript_or_unrun_surface_cannot_pass() -> std::io::Result<()> {
     );
     let mut cross_commit = commitments.clone();
     let mut cross_tx = baseline.clone();
-    cross_commit
-        .get_mut(&ReaderRole::MarchAgent)
-        .unwrap()
-        .0 = id1;
+    cross_commit.get_mut(&ReaderRole::MarchAgent).unwrap().0 = id1;
     cross_tx[0].steps[0].book_id = id2;
     let v_cross = grade_campaign(&cross_commit, &cross_tx);
     assert_eq!(v_cross.verdict, CampaignVerdict::Red, "{v_cross:?}");
