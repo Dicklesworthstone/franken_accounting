@@ -294,3 +294,114 @@ fn constructed_ponzi_motif_windows_widen_spans_and_clip_only_the_final_day() {
         );
     }
 }
+
+/// `fa-m35p` acceptance test: detects planted investor cohorts where later-cohort
+/// inflows fund payouts to earlier-cohort investors, while a clean operating
+/// retailer with no cross-cohort funding yields zero findings.
+#[test]
+fn detects_planted_cohorts() {
+    let mut h = harness();
+    let mut ponzi = h.snapshot();
+    ponzi.coordinate.effective_through = None;
+    let early = investor(&h, &mut ponzi, "COHORT-EARLY");
+    let mid = investor(&h, &mut ponzi, "COHORT-MID");
+    let late = investor(&h, &mut ponzi, "COHORT-LATE");
+    let e_in = movement(
+        &mut h,
+        901,
+        day(2026, 1, 5),
+        "1000",
+        "2000",
+        100_000,
+        &[early],
+    );
+    let m_in = movement(
+        &mut h,
+        902,
+        day(2026, 2, 10),
+        "1000",
+        "2000",
+        80_000,
+        &[mid],
+    );
+    let e_payout = movement(
+        &mut h,
+        903,
+        day(2026, 2, 14),
+        "6000",
+        "1000",
+        60_000,
+        &[early],
+    );
+    let l_in = movement(
+        &mut h,
+        904,
+        day(2026, 3, 12),
+        "1000",
+        "2000",
+        90_000,
+        &[late],
+    );
+    let m_payout = movement(
+        &mut h,
+        905,
+        day(2026, 3, 18),
+        "2000",
+        "1000",
+        70_000,
+        &[mid],
+    );
+    let (m_in_vid, e_payout_vid, l_in_vid, m_payout_vid) =
+        (m_in.vid, e_payout.vid, l_in.vid, m_payout.vid);
+    ponzi.entries = vec![
+        e_in,
+        m_in,
+        e_payout,
+        l_in,
+        m_payout,
+        role_entry(&h, h.account("1000"), "cash", CommitSeq(950)),
+        role_entry(&h, h.account("2000"), "investor_capital", CommitSeq(951)),
+    ];
+    ponzi.fold_roles().unwrap();
+
+    let proc = with("window_days", 30);
+    let result = run_over(&ponzi, &h.book, &proc).unwrap();
+    assert_eq!(
+        result.findings.len(),
+        2,
+        "expected both cohort-funded payout windows to be flagged: {:?}",
+        result.findings
+    );
+    assert!(result.findings.iter().all(|f| f.severity == Severity::High));
+    assert!(result.findings.iter().any(|f| {
+        f.cites.contains(&Cite::Entry(e_payout_vid)) && f.cites.contains(&Cite::Entry(m_in_vid))
+    }));
+    assert!(result.findings.iter().any(|f| {
+        f.cites.contains(&Cite::Entry(m_payout_vid)) && f.cites.contains(&Cite::Entry(l_in_vid))
+    }));
+    assert!(determinism(&ponzi, &h.book, &proc).unwrap().deterministic());
+
+    // Planted negative control: clean operating retailer (operating revenue funds
+    // expenses; no investor cohort redemptions funded by later investor inflows).
+    let mut retailer = h.snapshot();
+    retailer.coordinate.effective_through = None;
+    let sale1 = movement(&mut h, 921, day(2026, 1, 10), "1000", "4000", 50_000, &[]);
+    let rent1 = movement(&mut h, 922, day(2026, 1, 15), "6000", "1000", 20_000, &[]);
+    let sale2 = movement(&mut h, 923, day(2026, 2, 10), "1000", "4000", 60_000, &[]);
+    let rent2 = movement(&mut h, 924, day(2026, 2, 15), "6000", "1000", 25_000, &[]);
+    retailer.entries = vec![
+        sale1,
+        rent1,
+        sale2,
+        rent2,
+        role_entry(&h, h.account("1000"), "cash", CommitSeq(960)),
+        role_entry(&h, h.account("2000"), "investor_capital", CommitSeq(961)),
+    ];
+    retailer.fold_roles().unwrap();
+    let clean = run_over(&retailer, &h.book, &proc).unwrap();
+    assert!(
+        clean.findings.is_empty(),
+        "clean retailer must produce zero ponzi_motif findings: {:?}",
+        clean.findings
+    );
+}

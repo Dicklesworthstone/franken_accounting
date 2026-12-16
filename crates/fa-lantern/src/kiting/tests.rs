@@ -57,6 +57,20 @@ fn cgse_witness_records_complete_deterministic_temporal_dfs() {
     assert_eq!(first.cycles, repeated.cycles);
 }
 
+pub(super) fn make_transfer(
+    id: u128,
+    from: u128,
+    to: u128,
+    available: i32,
+    clears: i32,
+) -> BankTransfer {
+    source(id, from, to, available, clears)
+}
+
+pub(super) fn make_edges(transfers: &[BankTransfer]) -> Vec<Transfer<'_>> {
+    edges(transfers)
+}
+
 fn source(id: u128, from: u128, to: u128, available: i32, clears: i32) -> BankTransfer {
     let oid = |tag: u8| {
         let mut bytes = [tag; 32];

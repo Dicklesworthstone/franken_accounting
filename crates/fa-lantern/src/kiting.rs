@@ -443,3 +443,76 @@ impl Procedure for Kiting {
 
 #[cfg(test)]
 mod tests;
+
+/// `fa-m35p` acceptance test: detects a planted three-instrument temporal
+/// float cycle across distinct bank instruments and cash-role accounts.
+#[cfg(test)]
+#[test]
+fn detects_planted_three_instrument_kite() {
+    let sources = [
+        tests::make_transfer(10, 1, 2, 1, 5),
+        tests::make_transfer(11, 2, 3, 2, 6),
+        tests::make_transfer(12, 3, 1, 3, 7),
+    ];
+    let edges = tests::make_edges(&sources);
+    let mut work = Meter::new(Kiting::ID, None, None);
+    let result = search::cycles(&edges, 3, 7, 100_000, None, &mut work).unwrap();
+    assert_eq!(result.cycles.len(), 1);
+    assert_eq!(result.cycles[0].transfers, vec![0, 1, 2]);
+    assert_eq!((result.cycles[0].start, result.cycles[0].end), (3, 5));
+    // Clean non-cyclic transfer chain across three instruments yields zero findings.
+    let clean = [
+        tests::make_transfer(20, 1, 2, 1, 5),
+        tests::make_transfer(21, 2, 3, 2, 6),
+        tests::make_transfer(22, 3, 4, 3, 7),
+    ];
+    let clean_edges = tests::make_edges(&clean);
+    let clean_result = search::cycles(
+        &clean_edges,
+        3,
+        7,
+        100_000,
+        None,
+        &mut Meter::new(Kiting::ID, None, None),
+    )
+    .unwrap();
+    assert!(clean_result.cycles.is_empty());
+}
+
+/// `fa-m35p` acceptance negative control: a three-instrument cycle whose span
+/// exceeds `window_days` (or lacks a common positive float day) is not flagged.
+#[cfg(test)]
+#[test]
+fn cycle_outside_float_window_not_flagged() {
+    let outside_window = [
+        tests::make_transfer(30, 1, 2, 1, 10),
+        tests::make_transfer(31, 2, 3, 2, 11),
+        tests::make_transfer(32, 3, 1, 3, 12),
+    ];
+    let edges = tests::make_edges(&outside_window);
+    let out = search::cycles(
+        &edges,
+        3,
+        7,
+        100_000,
+        None,
+        &mut Meter::new(Kiting::ID, None, None),
+    )
+    .unwrap();
+    assert!(
+        out.cycles.is_empty(),
+        "span 11 days exceeds 7-day float window and must not be flagged"
+    );
+    // Widening the float window to 14 days admits the exact same cycle (proves non-vacuity).
+    let widened = search::cycles(
+        &edges,
+        3,
+        14,
+        100_000,
+        None,
+        &mut Meter::new(Kiting::ID, None, None),
+    )
+    .unwrap();
+    assert_eq!(widened.cycles.len(), 1);
+    assert_eq!(widened.cycles[0].transfers, vec![0, 1, 2]);
+}
