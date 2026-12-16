@@ -233,6 +233,9 @@ class CaseRunTests(unittest.TestCase):
                                    else case.replay.source.TRANSFER_ACCOUNT, row["principal_movement_cents"], index)
                      for index, row in enumerate(self.rows, 1) if row["principal_movement_cents"]}
         folded = case.replay.reconcile_exhibit_principal(self.rows, movements)
+        for change in folded["1FR048"]["difference_changes"]:
+            seq = change["recorded_seq"]
+            change["entry"] = f"E:{seq:032x}" if seq is not None else None
         base = ["verify", "--pdf", "original.pdf", "--package", "ads", "--key", "a" * 64,
                 "--expect-checkpoint", "b" * 64, "--fa-verify", "/trusted/verifier"]
         suffix = ["--compact", "--limit", "17"]
@@ -250,6 +253,8 @@ class CaseRunTests(unittest.TestCase):
                 self.assertEqual(item.pop("account"), "1FR048")
                 item.pop("previous_difference_cents")
                 self.assertEqual(item["recorded_seq"], movements.get(item["row_id"], (None, None, None))[2])
+                seq = item["recorded_seq"]
+                self.assertEqual(item["entry"], f"E:{seq:032x}" if seq is not None else None)
                 observed.append(item)
             selected = case.parse_args(base + page["selector_argv"]["row"])
             self.assertFalse(selected.compact)

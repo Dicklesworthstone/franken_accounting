@@ -279,6 +279,39 @@ class PublicCase(unittest.TestCase):
         self.assertEqual(json.loads((output / "manifest.json").read_bytes()), manifest)
 
     @unittest.skipUnless(os.environ.get("FA_BLMIS_MAGNIFY_ADS"), "supply a signed Magnify ADS export and external pins")
+    def test_verified_compact_changes_match_all_magnify_journal_citations(self):
+        package = Path(os.environ["FA_BLMIS_MAGNIFY_ADS"])
+        report = self.event([*CASE, "verify", "--pdf", os.environ["FA_BLMIS_MAGNIFY_PDF"],
+                             "--package", package, "--key", os.environ["FA_BLMIS_MAGNIFY_KEY"],
+                             "--expect-checkpoint", os.environ["FA_BLMIS_MAGNIFY_CHECKPOINT"],
+                             "--compact", "--limit", "512"], timeout=120)
+        self.assertEqual((report["event"], report["change_count"], report["next_offset"]),
+                         ("recipient_verified", 335, None))
+        self.assertEqual(report["columns"][-2:], ["recorded_seq", "entry"])
+        # Join by printed location, independently of the verifier's recording-order traversal.
+        by_citation = {}
+        with (package / "GL_Detail.txt").open(encoding="utf-8", newline="") as stream:
+            for leg in csv.DictReader(stream, delimiter="|"):
+                if leg["Journal_Entry_Line_Number"] == "1":
+                    key = leg["GL_Account_Number"], leg["Line_Description"]
+                    self.assertNotIn(key, by_citation)
+                    by_citation[key] = [int(leg["Recorded_Seq"]), "E:" + leg["Journal_ID"]]
+        self.assertEqual(len(by_citation), 1586)
+        source = self.event([*CASE, "scan", "--exhibit-csv", MAGNIFY, "--compact", "--limit", "512"])
+        self.assertEqual([row[:-2] for row in report["changes"]], source["changes"])
+        self.assertEqual(len(report["changes"]), 335)
+        unposted = []
+        for row in report["changes"]:
+            account, row_id, _, _, _, _, page, line, seq, entry = row
+            key = f"BLMIS-{account}", f"analysis counterpart; SRC-BLM-006 Exhibit B PDF p{page} line {line}"
+            if key in by_citation:
+                self.assertEqual([seq, entry], by_citation.pop(key), row_id)
+            else:
+                self.assertEqual((seq, entry), (None, None))
+                unposted.append(row_id)
+        self.assertEqual(unposted, ["SRC-BLM-006:1FN037:p143:l29"])
+
+    @unittest.skipUnless(os.environ.get("FA_BLMIS_MAGNIFY_ADS"), "supply a signed Magnify ADS export and external pins")
     def test_recipient_checks_the_original_transfer_and_rejects_crossed_trust_and_tampering(self):
         # The package being challenged must never supply its own trust anchors.
         submitted = Path(os.environ["FA_BLMIS_MAGNIFY_ADS"]).resolve(strict=True)

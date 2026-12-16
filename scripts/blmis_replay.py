@@ -349,10 +349,19 @@ def verify_recipient_rows(rows: list[dict], exported: list[dict], *, absent_prov
             amount = ledger.source.amount_cents(first["amount"])
             movements[row["row_id"]] = (second["account_code"], amount if first["side"] == "C" else -amount, seq)
     ledger.require(len(set(parties.values())) == len(parties), "audit shares a party value across distinct source accounts")
-    return {"source_observations": len(rows), "zero_movement_observations": len(rows) - len(monetary),
-            "entries": len(monetary), "monetary_and_dimension_legs": len(exported),
-            "displayed_text_legs_compared": len(exported), "observed_party_values_by_source_account": parties,
-            **({"principal_by_account": reconcile_exhibit_principal(rows, movements)} if check_principal else {})}
+    comparison = {"source_observations": len(rows), "zero_movement_observations": len(rows) - len(monetary),
+                  "entries": len(monetary), "monetary_and_dimension_legs": len(exported),
+                  "displayed_text_legs_compared": len(exported), "observed_party_values_by_source_account": parties}
+    if check_principal:
+        accounts = reconcile_exhibit_principal(rows, movements)
+        # Only the checked two-leg population establishes this link. A printed
+        # balance can change the gap even when there was no journal movement.
+        for account in accounts.values():
+            for change in account["difference_changes"]:
+                seq = change["recorded_seq"]
+                change["entry"] = "E:" + by_sequence[seq][0]["entry_id"] if seq is not None else None
+        comparison["principal_by_account"] = accounts
+    return comparison
 
 
 def verify_original_pdf_citations(audit: portable.AuditPrefix, source_keys: dict[int, str], commitment: bytes) -> dict:

@@ -389,6 +389,29 @@ class BlmisReplayTests(unittest.TestCase):
         self.assertEqual(report["displayed_text_legs_compared"], 148)
         self.assertEqual(report["observed_party_values_by_source_account"], {"1ZA192": "a" * 32})
 
+    def test_changed_observations_use_recorded_entry_ids_and_never_borrow_a_neighboring_post(self):
+        path = Path(self.directory.name) / "reverse-order" / "GL_Detail.txt"
+
+        def reverse_groups(records):
+            records[:] = [r for i in reversed(range(0, len(records), 2)) for r in records[i:i + 2]]
+
+        posted = export_test_input(self.originals, path, "ads", reverse_groups)
+        legs = list(replay.ledger.exported_rows(path, "ads"))
+        # Plant a changing printed gap on every row, including the unposted observation.
+        rows = [dict(row, printed_balance_cents=row["printed_balance_cents"] + n)
+                for n, row in enumerate(self.rows, 1)]
+        report = replay.verify_recipient_rows(rows, legs, absent_provenance=r"\N", check_principal=True)
+        changes = report["principal_by_account"]["1ZA192"]["difference_changes"]
+        self.assertEqual(len(changes), 75)
+        for row, change in zip(rows, changes, strict=True):
+            self.assertEqual(change["row_id"], row["row_id"])
+            ref = posted.get(row["row_id"])
+            self.assertEqual(change["entry"], "E:" + ref["vid"] if ref else None)
+            self.assertEqual(change["recorded_seq"], ref["recorded_at"] if ref else None)
+        legs[0]["entry_id"] = legs[1]["entry_id"] = legs[2]["entry_id"]
+        with self.assertRaisesRegex(replay.ledger.ReplayError, "journal references"):
+            replay.verify_recipient_rows(rows, legs, absent_provenance=r"\N", check_principal=True)
+
     def test_recipient_refuses_a_population_or_recording_order_that_differs_from_the_exhibit(self):
         path = Path(self.directory.name) / "recipient-wrong-projection" / "GL_Detail.txt"
         export_test_input(self.originals, path, "ads")

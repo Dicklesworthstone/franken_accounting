@@ -150,7 +150,9 @@ trust from an incoming package. Exit 2 indicates usage, 4 environment and
     run = sub.add_parser("run", help="issue, challenge and replay a new local book", allow_abbrev=False,
                          description="Post all monetary rows with a local fixture reviewer, then check native proofs "
                          "and altered copies. Keep the output private. Share only the public ADS directory.")
-    verify = sub.add_parser("verify", help="verify a complete received ADS package offline", allow_abbrev=False)
+    verify = sub.add_parser("verify", help="verify a complete received ADS package offline", allow_abbrev=False,
+                            description="Verify the signed package and original exhibit. Use --compact --limit 512 "
+                                        "for changes with recorded_seq and entry. Both are null for unposted rows.")
     costs = sub.add_parser("metrics", help="measure a local native transcript without asserting verification",
                            allow_abbrev=False)
     for command in (parser, scan, run, verify, costs):
@@ -280,7 +282,7 @@ def compact_page(accounts, offset, limit, *, verified):
                "signed_principal_cents" if verified else "source_principal_cents",
                "printed_principal_cents", "pdf_page", "source_line"]
     if verified:
-        columns.append("recorded_seq")
+        columns.extend(("recorded_seq", "entry"))
     page = []
     for code in sorted(accounts):
         changes = accounts[code]["difference_changes"]
@@ -293,7 +295,7 @@ def compact_page(accounts, offset, limit, *, verified):
             row = [code, item["row_id"], previous, item["difference_cents"], item["signed_principal_cents"],
                    item["printed_principal_cents"], item["pdf_page"], item["source_line"]]
             if verified:
-                row.append(item["recorded_seq"])
+                row.extend((item["recorded_seq"], item["entry"]))
             page.append(row)
         if len(page) == limit:
             break

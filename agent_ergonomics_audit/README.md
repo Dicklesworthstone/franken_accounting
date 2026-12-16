@@ -231,8 +231,11 @@ Compact scans return up to 64 changes by default. Set `--limit` from 1 to
 512. A change is a transition in the gap between computed and printed
 principal. A flat gap may still be nonzero. Preserve `accounts` for the
 whole population and keep `previous_difference_cents` across page boundaries.
-Amounts are USD cents. The compact verified view also carries recording
-sequence numbers for journaled movements. For full account detail, append
+Amounts are USD cents. After verification, use the `entry` and `recorded_seq`
+columns to follow journaled changes without rerunning the verifier for each
+row. Keep the checkpoint and book identity with these references. A printed
+observation with no posting has null values for both. Source scans omit
+both columns. For full account detail, append
 `selector_argv.account` to the original scan. At each
 step append `next_page` or `next_changed_account` to the original command,
 replacing prior selectors. Stop when neither is present. Keep the CSV digest.
