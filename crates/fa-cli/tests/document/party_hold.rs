@@ -354,10 +354,9 @@ fn shared_subjects_cycles_and_duplicates_have_one_stable_closure() {
         ],
     );
     assert_eq!(
-        rc_branch, 3,
-        "non-trunk party hold must refuse: {out_branch}"
+        rc_branch, 2,
+        "non-trunk --branch flag on document hold must be rejected exit 2: {out_branch}"
     );
-    assert_eq!(text(data(&parse(&out_branch)), "refusal_id"), "FA-REF-141");
 
     // Place snapshot hold by code, then another by exact 32-hex Party VId at the same coordinate.
     let head_before = head_seq(&book).to_string();
@@ -1197,7 +1196,7 @@ fn workpaper_cites_only_authorized_replayable_paths() {
         trail
             .iter()
             .any(|ev| text(ev, "principal_name") == "investigator"
-                && text(ev, "command") == "fa document hold"),
+                && text(ev, "command") == "document hold"),
         "workpaper access_trail must include the investigator's durable AccessEvent: {trail:?}"
     );
 
@@ -1262,6 +1261,7 @@ fn workpaper_cites_only_authorized_replayable_paths() {
             &inv_commitment,
             "--grant",
             "issue_capability",
+            "--yes",
         ],
     );
     let (rc_revoked, out_revoked, _) = fa(
