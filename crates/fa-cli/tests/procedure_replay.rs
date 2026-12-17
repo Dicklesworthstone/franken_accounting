@@ -534,6 +534,84 @@ fn procedure_calibrate_emits_statistical_conformal_bound_and_fallback_card() {
     assert_eq!(exit, 0, "{stdin_out}");
     assert_eq!(text(data(&stdin_events[0]), "decision_card_digest"), digest);
 
+    // Multi-procedure e-BH FDR control via optional `ebh_hypotheses` emits `findings_ebh_calibrated`,
+    // supports both explicit `e_value_scaled` and split-conformal `score` conversion, replays bit-for-bit,
+    // and drops to conservative e-Bonferroni fallback when `--policy-epoch` mismatches.
+    let ebh_json = r#"{
+        "clean_scores": [0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 4],
+        "labeled_items": [
+            {"score": 0, "anomaly": false},
+            {"score": 1, "anomaly": false},
+            {"score": 2, "anomaly": false},
+            {"score": 4, "anomaly": true},
+            {"score": 5, "anomaly": true}
+        ],
+        "candidate_thresholds": [1, 2, 3, 4],
+        "fdr_alpha_bps": 1000,
+        "ebh_hypotheses": [
+            {"procedure": "jet.round_amounts", "key": "f-high", "e_value_scaled": 450000},
+            {"procedure": "jet.period_end_timing", "key": "f-mid", "e_value_scaled": 150000},
+            {"procedure": "numbers.threshold_splitting", "key": "f-edge", "e_value_scaled": 133334},
+            {"procedure": "jet.weekend", "key": "f-clean-score", "score": 2, "calibrator": "vovk_wang_half"}
+        ]
+    }"#;
+    let (ebh_exit, ebh_out, ebh_events) = call(
+        &path,
+        &[
+            "procedure",
+            "calibrate",
+            "jet.round_amounts",
+            "--parameter",
+            "round_power",
+            "--file",
+            "-",
+            "--alpha-bps",
+            "1500",
+            "--delta-bps",
+            "500",
+        ],
+        Some(ebh_json.as_bytes()),
+    );
+    assert_eq!(ebh_exit, 0, "{ebh_out}");
+    assert_eq!(ebh_events.len(), 2);
+    assert_eq!(text(&ebh_events[0], "event"), "procedure_calibrated");
+    assert_eq!(text(&ebh_events[1], "event"), "findings_ebh_calibrated");
+    let ebh_d = data(&ebh_events[1]);
+    assert_eq!(text(ebh_d, "claim_class"), "statistical");
+    assert_eq!(number(ebh_d, "target_fdr_bps"), 1000);
+    assert_eq!(number(ebh_d, "e_value_scale"), 10000);
+    assert_eq!(number(ebh_d, "hypothesis_count"), 4);
+    assert_eq!(number(ebh_d, "ebh_rejection_count"), 3);
+    assert_eq!(number(ebh_d, "bonferroni_fallback_rejection_count"), 1);
+    assert_eq!(number(ebh_d, "selected_rejection_count"), 3);
+    assert_eq!(ebh_d.get("used_fallback"), Some(&Json::Bool(false)));
+    let ebh_digest = text(ebh_d, "decision_card_digest").to_string();
+    assert_eq!(ebh_digest.len(), 64);
+
+    let (fb_exit, fb_out, fb_events) = call(
+        &path,
+        &[
+            "procedure",
+            "calibrate",
+            "jet.round_amounts",
+            "--parameter",
+            "round_power",
+            "--file",
+            "-",
+            "--alpha-bps",
+            "1500",
+            "--delta-bps",
+            "500",
+            "--policy-epoch",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ],
+        Some(ebh_json.as_bytes()),
+    );
+    assert_eq!(fb_exit, 0, "{fb_out}");
+    let fb_d = data(&fb_events[1]);
+    assert_eq!(fb_d.get("used_fallback"), Some(&Json::Bool(true)));
+    assert_eq!(number(fb_d, "selected_rejection_count"), 1);
+
     // Impossible conformal target on candidates strictly below empirical max forces deterministic fallback.
     let tight_json = r#"{
         "clean_scores": [4, 4, 4, 4, 4, 4, 4, 4, 4, 4],

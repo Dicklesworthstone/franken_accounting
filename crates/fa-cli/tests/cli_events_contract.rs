@@ -2180,6 +2180,41 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     );
     assert_eq!(code, 0, "{card}");
     assert_eq!(text(&doc(&card), "procedure"), "jet.round_amounts");
+    let ebh_scores = write(
+        &dir,
+        "calibration-ebh.json",
+        r#"{
+        "clean_scores":[0,0,0,1,1,1,1,1,2,2,2,2,2,2,2,2,2,2,3,4],
+        "labeled_items":[{"score":0,"anomaly":false},{"score":1,"anomaly":false},
+          {"score":2,"anomaly":false},{"score":3,"anomaly":true},{"score":4,"anomaly":true}],
+        "candidate_thresholds":[1,2,3,4],
+        "fdr_alpha_bps":1000,
+        "ebh_hypotheses":[
+          {"procedure":"jet.round_amounts","key":"f1","e_value_scaled":450000},
+          {"procedure":"jet.weekend","key":"f2","score":2,"calibrator":"vovk_wang_half"}
+        ]}"#,
+    );
+    let (code, ebh_card) = run(
+        true,
+        &[
+            "procedure",
+            "calibrate",
+            "jet.round_amounts",
+            "--parameter",
+            "round_power",
+            "--file",
+            &ebh_scores,
+            "--alpha-bps",
+            "1500",
+            "--delta-bps",
+            "500",
+        ],
+    );
+    assert_eq!(code, 0, "{ebh_card}");
+    assert_eq!(
+        field(ebh_card.lines().nth(1).unwrap(), "event"),
+        Some("findings_ebh_calibrated")
+    );
     assert_eq!(run(true, &["jet"]).0, 0);
     let (_, info) = run(true, &["book", "info"]);
     let at = field(&info, "known_at").unwrap();

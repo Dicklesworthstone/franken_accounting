@@ -69,9 +69,10 @@ use fgdb_types::context::QueryCx;
 use fgdb_types::{CommitSeq, VId};
 
 pub use conformal::{
-    DetectorThresholdCard, LabeledDetectorMetrics, SplitConformalBound,
-    ThresholdCandidateEvaluation, WilsonIntervalBps, calibrate_detector_threshold,
-    calibrate_split_conformal, wilson_interval_95_bps,
+    DetectorThresholdCard, E_VALUE_SCALE, EValueCalibrator, EbhFindingInput, EbhFindingOutcome,
+    EbhFindingsCard, LabeledDetectorMetrics, SplitConformalBound, ThresholdCandidateEvaluation,
+    WilsonIntervalBps, calibrate_detector_threshold, calibrate_findings_ebh,
+    calibrate_split_conformal, conformal_e_value_scaled, wilson_interval_95_bps,
 };
 pub use snapshot::{Snapshot, SnapshotEntry, Transition};
 

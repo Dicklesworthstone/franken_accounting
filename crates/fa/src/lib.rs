@@ -286,9 +286,10 @@ pub use fa_journal::{
     external_evidence_policy_slot_vid, witness_policy_proposal, witness_policy_slot_vid,
 };
 pub use fa_lantern::conformal::{
-    DetectorThresholdCard, LabeledDetectorMetrics, SplitConformalBound,
-    ThresholdCandidateEvaluation, WilsonIntervalBps, calibrate_detector_threshold,
-    calibrate_split_conformal, wilson_interval_95_bps,
+    DetectorThresholdCard, E_VALUE_SCALE, EValueCalibrator, EbhFindingInput, EbhFindingOutcome,
+    EbhFindingsCard, LabeledDetectorMetrics, SplitConformalBound, ThresholdCandidateEvaluation,
+    WilsonIntervalBps, calibrate_detector_threshold, calibrate_findings_ebh,
+    calibrate_split_conformal, conformal_e_value_scaled, wilson_interval_95_bps,
 };
 pub use fa_model::{
     EventKind, EventResource, EventSpec, Id128, InstrumentKind, InstrumentSpec, PartyKind,

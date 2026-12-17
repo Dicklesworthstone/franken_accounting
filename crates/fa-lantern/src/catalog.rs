@@ -15,9 +15,10 @@ use crate::aging::{InventoryAging, OpenItemsAging};
 use crate::assertion_drift::AssertionDrift;
 use crate::bank_reconciliation::BankStatementDrift;
 pub use crate::conformal::{
-    DetectorThresholdCard, LabeledDetectorMetrics, SplitConformalBound,
-    ThresholdCandidateEvaluation, WilsonIntervalBps, calibrate_detector_threshold,
-    calibrate_split_conformal, wilson_interval_95_bps,
+    DetectorThresholdCard, E_VALUE_SCALE, EValueCalibrator, EbhFindingInput, EbhFindingOutcome,
+    EbhFindingsCard, LabeledDetectorMetrics, SplitConformalBound, ThresholdCandidateEvaluation,
+    WilsonIntervalBps, calibrate_detector_threshold, calibrate_findings_ebh,
+    calibrate_split_conformal, conformal_e_value_scaled, wilson_interval_95_bps,
 };
 use crate::cutoff::{
     ConfirmCoverage, DamagesAttestedBaseline, DistributionProRata, DistributionRisingTide,

@@ -27,6 +27,321 @@ use crate::{LanternError, Params};
 /// Scale for basis-point probabilities and intervals (`10_000 == 100.00%`).
 pub const BPS_SCALE: i128 = 10_000;
 
+/// Fixed scale for exact integer e-values (`10_000 == e-value 1.0000`).
+pub const E_VALUE_SCALE: u128 = 10_000;
+
+/// Valid p-to-e calibrator converting a finite-sample split-conformal p-value
+/// $p = \frac{1 + |\{s \in \text{clean}: s \ge x\}|}{n + 1}$ into a conservative
+/// non-negative e-value ($\mathbb{E}_{H_0}[E] \le 1$) in exact integer arithmetic
+/// (`fa-4psc`, plan §11.10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EValueCalibrator {
+    /// Shafer / Vovk-Wang calibrator $E(p) = \frac{1}{2\sqrt{p}}$, floored to the
+    /// exact integer multiple of `1 / E_VALUE_SCALE` so $\mathbb{E}_{H_0}[E] \le 1$
+    /// holds unconditionally even after integer truncation.
+    VovkWangHalf,
+    /// All-or-nothing step calibrator $E(p) = \mathbf{1}[p \le \alpha] / \alpha$,
+    /// floored to `1 / E_VALUE_SCALE` at `alpha_bps` ($1 \dots 9999$).
+    Threshold { alpha_bps: u32 },
+}
+
+/// Convert a candidate nonconformity `score` against `clean_scores` into a valid
+/// finite-sample split-conformal e-value at fixed scale [`E_VALUE_SCALE`].
+pub fn conformal_e_value_scaled(
+    clean_scores: &[i128],
+    score: i128,
+    calibrator: EValueCalibrator,
+) -> Result<u128, LanternError> {
+    if clean_scores.is_empty() {
+        return Err(LanternError::Parameter {
+            procedure: "lantern.ebh".into(),
+            name: "clean_scores".into(),
+            message: "calibration corpus must contain at least one clean item".into(),
+        });
+    }
+    let overflow = || LanternError::Overflow("conformal e-value");
+    let n = u128::try_from(clean_scores.len()).map_err(|_| overflow())?;
+    let n_plus_1 = n.checked_add(1).ok_or_else(overflow)?;
+    let ge_count = u128::try_from(clean_scores.iter().filter(|&&s| s >= score).count())
+        .map_err(|_| overflow())?;
+    let c_plus_1 = ge_count.checked_add(1).ok_or_else(overflow)?;
+
+    match calibrator {
+        EValueCalibrator::VovkWangHalf => {
+            // Exact integer floor of (E_VALUE_SCALE / 2) * sqrt((n + 1) / (c + 1))
+            // = isqrt(floor(25_000_000 * (n + 1) / (c + 1))).
+            let half_scale = E_VALUE_SCALE.checked_div(2).ok_or_else(overflow)?;
+            let half_scale_sq = half_scale.checked_mul(half_scale).ok_or_else(overflow)?;
+            let numer = U256::from_product(half_scale_sq, n_plus_1);
+            let denom = U256::from_u128(c_plus_1);
+            let (quot, _) = numer.checked_div_rem(denom).ok_or_else(overflow)?;
+            Ok(quot.isqrt())
+        }
+        EValueCalibrator::Threshold { alpha_bps } => {
+            if alpha_bps == 0 || alpha_bps >= 10_000 {
+                return Err(LanternError::Parameter {
+                    procedure: "lantern.ebh".into(),
+                    name: "alpha_bps".into(),
+                    message: "alpha_bps must lie in 1..=9999".into(),
+                });
+            }
+            // Exact cross-multiplied test: (c + 1) / (n + 1) <= alpha_bps / 10_000.
+            let lhs = U256::from_product(c_plus_1, 10_000);
+            let rhs = U256::from_product(u128::from(alpha_bps), n_plus_1);
+            if lhs <= rhs {
+                let scaled_one = E_VALUE_SCALE.checked_mul(10_000).ok_or_else(overflow)?;
+                scaled_one
+                    .checked_div(u128::from(alpha_bps))
+                    .ok_or_else(overflow)
+            } else {
+                Ok(0)
+            }
+        }
+    }
+}
+
+/// One hypothesis entering an e-BH multi-procedure findings run (`fa-4psc`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EbhFindingInput {
+    pub procedure_id: String,
+    pub finding_key: String,
+    /// Non-negative e-value scaled by [`E_VALUE_SCALE`] (`10_000 == 1.0000`).
+    pub e_value_scaled: u128,
+}
+
+/// Ranked outcome of one hypothesis under Wang & Ramdas (2022) e-BH FDR control.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EbhFindingOutcome {
+    pub procedure_id: String,
+    pub finding_key: String,
+    pub e_value_scaled: u128,
+    /// 1-based descending rank among all $m$ hypotheses (deterministic tie-break
+    /// by ascending `(procedure_id, finding_key)`).
+    pub rank_1based: usize,
+    /// Exact minimum `e_value_scaled` needed to satisfy the rank-$k$ step-up
+    /// threshold $\lceil m \cdot 10\,000^2 / (k \cdot \alpha_{\text{bps}}) \rceil$.
+    pub threshold_e_scaled: u128,
+    /// Whether this finding is admitted as an FDR-controlled discovery under the
+    /// active decision card (step-up when policy epoch matches, Bonferroni
+    /// conservative fallback otherwise).
+    pub rejected: bool,
+}
+
+/// Replayable multi-procedure e-BH FDR decision card (`fa-4psc`, plan §11.10).
+///
+/// Wang & Ramdas (2022) guarantees $\mathrm{FDR} \le \alpha$ under **arbitrary
+/// dependence** among the e-values (essential when correlated Lantern detectors
+/// evaluate the same journal). Claim class is strictly [`Claim::Statistical`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EbhFindingsCard {
+    pub target_fdr_bps: u32,
+    pub claim_class: Claim,
+    pub hypothesis_count: usize,
+    pub ebh_rejection_count: usize,
+    pub bonferroni_fallback_rejection_count: usize,
+    pub selected_rejection_count: usize,
+    pub outcomes: Vec<EbhFindingOutcome>,
+    pub decision_card: DecisionCard,
+    pub decision_card_digest: [u8; 32],
+}
+
+/// Run exact integer e-BH FDR control at level `target_fdr_bps` ($1 \dots 9999$)
+/// across a multi-procedure findings set, emitting a replayable [`DecisionCard`]
+/// (`DecisionKind::LanternThreshold`, [`Claim::Statistical`]) whose conservative
+/// pinned fallback is e-Bonferroni ($e_i \ge m / \alpha$, controlling FWER $\le \alpha$).
+pub fn calibrate_findings_ebh(
+    hypotheses: &[EbhFindingInput],
+    target_fdr_bps: u32,
+    policy_epoch: Option<[u8; 32]>,
+    enforced_policy_epoch: [u8; 32],
+    subject: VId,
+) -> Result<EbhFindingsCard, LanternError> {
+    if hypotheses.is_empty() {
+        return Err(LanternError::Parameter {
+            procedure: "lantern.ebh".into(),
+            name: "hypotheses".into(),
+            message: "e-BH requires at least one hypothesis".into(),
+        });
+    }
+    if target_fdr_bps == 0 || target_fdr_bps >= 10_000 {
+        return Err(LanternError::Parameter {
+            procedure: "lantern.ebh".into(),
+            name: "target_fdr_bps".into(),
+            message: "target_fdr_bps must lie in 1..=9999".into(),
+        });
+    }
+    for item in hypotheses {
+        if item.procedure_id.trim().is_empty() {
+            return Err(LanternError::Parameter {
+                procedure: "lantern.ebh".into(),
+                name: "procedure_id".into(),
+                message: "hypothesis procedure_id must be non-empty".into(),
+            });
+        }
+        if item.finding_key.trim().is_empty() {
+            return Err(LanternError::Parameter {
+                procedure: item.procedure_id.clone(),
+                name: "finding_key".into(),
+                message: "hypothesis finding_key must be non-empty".into(),
+            });
+        }
+    }
+
+    let overflow = || LanternError::Overflow("e-BH FDR threshold");
+    let mut ranked: Vec<&EbhFindingInput> = hypotheses.iter().collect();
+    ranked.sort_by(|a, b| {
+        b.e_value_scaled
+            .cmp(&a.e_value_scaled)
+            .then_with(|| a.procedure_id.cmp(&b.procedure_id))
+            .then_with(|| a.finding_key.cmp(&b.finding_key))
+    });
+
+    let m = ranked.len();
+    let m_u128 = u128::try_from(m).map_err(|_| overflow())?;
+    let scale_sq = E_VALUE_SCALE.checked_mul(10_000).ok_or_else(overflow)?;
+    let rhs = U256::from_product(m_u128, scale_sq);
+    let alpha = u128::from(target_fdr_bps);
+
+    let mut ebh_rejection_count = 0usize;
+    let mut bonferroni_fallback_rejection_count = 0usize;
+    let mut thresholds = Vec::with_capacity(m);
+
+    for (idx, item) in ranked.iter().enumerate() {
+        let rank_1based = idx.checked_add(1).ok_or_else(overflow)?;
+        let k_u128 = u128::try_from(rank_1based).map_err(|_| overflow())?;
+        let k_alpha = k_u128.checked_mul(alpha).ok_or_else(overflow)?;
+        let lhs = U256::from_product(item.e_value_scaled, k_alpha);
+        if lhs >= rhs {
+            ebh_rejection_count = rank_1based;
+        }
+        let bonf_lhs = U256::from_product(item.e_value_scaled, alpha);
+        if bonf_lhs >= rhs {
+            bonferroni_fallback_rejection_count = bonferroni_fallback_rejection_count
+                .checked_add(1)
+                .ok_or_else(overflow)?;
+        }
+        let (q, rem) = rhs
+            .checked_div_rem(U256::from_u128(k_alpha))
+            .ok_or_else(overflow)?;
+        let threshold_q = q.to_u128().ok_or_else(overflow)?;
+        let threshold_e_scaled = if rem.is_zero() {
+            threshold_q
+        } else {
+            threshold_q.checked_add(1).ok_or_else(overflow)?
+        };
+        thresholds.push(threshold_e_scaled);
+    }
+
+    let mut state_hasher = Hasher::new();
+    state_hasher.update(b"fa:lantern:ebh-state:v1");
+    state_hasher.update(&subject.0.to_le_bytes());
+    state_hasher.update(&target_fdr_bps.to_le_bytes());
+    state_hasher.update(&(u64::try_from(m).map_err(|_| overflow())?).to_le_bytes());
+    for item in &ranked {
+        let p_len = u64::try_from(item.procedure_id.len()).map_err(|_| overflow())?;
+        let k_len = u64::try_from(item.finding_key.len()).map_err(|_| overflow())?;
+        state_hasher.update(&p_len.to_le_bytes());
+        state_hasher.update(item.procedure_id.as_bytes());
+        state_hasher.update(&k_len.to_le_bytes());
+        state_hasher.update(item.finding_key.as_bytes());
+        state_hasher.update(&item.e_value_scaled.to_le_bytes());
+    }
+    let state_space_digest = state_hasher.finalize().0;
+
+    let bonf_param = i128::try_from(bonferroni_fallback_rejection_count).map_err(|_| overflow())?;
+    let ebh_param = i128::try_from(ebh_rejection_count).map_err(|_| overflow())?;
+    let extra_discoveries = ebh_rejection_count.saturating_sub(bonferroni_fallback_rejection_count);
+    let ebh_utility = if extra_discoveries > 0 {
+        i128::try_from(extra_discoveries)
+            .ok()
+            .and_then(|d| d.checked_mul(100))
+            .and_then(|s| s.checked_add(100))
+            .ok_or_else(overflow)?
+    } else {
+        100
+    };
+
+    let card_candidates = vec![
+        DecisionCandidate {
+            action: "ebh.bonferroni_fallback".into(),
+            parameter: bonf_param,
+            analytic_score: 100,
+        },
+        DecisionCandidate {
+            action: "ebh.step_up".into(),
+            parameter: ebh_param,
+            analytic_score: ebh_utility,
+        },
+    ];
+
+    let features = vec![
+        DecisionFeature {
+            name: "hypothesis_count".into(),
+            value: i128::try_from(m).map_err(|_| overflow())?,
+            advisory: false,
+        },
+        DecisionFeature {
+            name: "target_fdr_bps".into(),
+            value: i128::from(target_fdr_bps),
+            advisory: false,
+        },
+        DecisionFeature {
+            name: "ebh_rejection_count".into(),
+            value: i128::try_from(ebh_rejection_count).map_err(|_| overflow())?,
+            advisory: false,
+        },
+        DecisionFeature {
+            name: "bonferroni_fallback_rejection_count".into(),
+            value: i128::try_from(bonferroni_fallback_rejection_count).map_err(|_| overflow())?,
+            advisory: false,
+        },
+    ];
+
+    let decision_card = evaluate_decision(
+        policy_epoch,
+        enforced_policy_epoch,
+        DecisionKind::LanternThreshold,
+        state_space_digest.to_vec(),
+        card_candidates,
+        features,
+        BenefitInterval {
+            lower_bps: 100,
+            upper_bps: 600,
+        },
+    );
+    let decision_card_digest = decision_card.digest()?;
+    let selected_rejection_count = if decision_card.used_fallback() {
+        bonferroni_fallback_rejection_count
+    } else {
+        ebh_rejection_count
+    };
+
+    let mut outcomes = Vec::with_capacity(m);
+    for ((idx, item), threshold_e_scaled) in ranked.into_iter().enumerate().zip(thresholds) {
+        let rank_1based = idx.checked_add(1).ok_or_else(overflow)?;
+        outcomes.push(EbhFindingOutcome {
+            procedure_id: item.procedure_id.clone(),
+            finding_key: item.finding_key.clone(),
+            e_value_scaled: item.e_value_scaled,
+            rank_1based,
+            threshold_e_scaled,
+            rejected: rank_1based <= selected_rejection_count,
+        });
+    }
+
+    Ok(EbhFindingsCard {
+        target_fdr_bps,
+        claim_class: Claim::Statistical,
+        hypothesis_count: m,
+        ebh_rejection_count,
+        bonferroni_fallback_rejection_count,
+        selected_rejection_count,
+        outcomes,
+        decision_card,
+        decision_card_digest,
+    })
+}
+
 /// Finite-sample split-conformal calibration result over clean nonconformity scores.
 ///
 /// Under exchangeability of calibration scores $S_1, \dots, S_n$ and a fresh clean
@@ -494,7 +809,10 @@ pub fn calibrate_detector_threshold(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fa_reference::lantern::{naive_split_conformal_quantile, naive_wilson_interval_bps};
+    use fa_reference::lantern::{
+        naive_conformal_e_value_vovk_wang_scaled, naive_ebh_rejections,
+        naive_split_conformal_quantile, naive_wilson_interval_bps,
+    };
 
     #[test]
     fn split_conformal_calibration_holds_finite_sample_coverage_and_matches_oracle() {
@@ -634,5 +952,123 @@ mod tests {
         assert_eq!(extreme.recall.upper_bps, 10_000);
         assert_eq!(extreme.clean_fpr.lower_bps, 0);
         assert_eq!(extreme.clean_fpr.upper_bps, 10_000);
+    }
+
+    #[test]
+    fn ebh_step_up_controls_fdr_under_dependence_and_matches_reference_oracle() {
+        // 1. Exact Vovk-Wang p->e calibration agrees with fa-reference and obeys E_H0[E] <= 1.
+        let clean: Vec<i128> = (1..=99).collect();
+        let mut null_sum = 0u128;
+        for probe in 1..=100 {
+            let e = conformal_e_value_scaled(&clean, probe, EValueCalibrator::VovkWangHalf)
+                .expect("vovk-wang e-value");
+            let oracle = naive_conformal_e_value_vovk_wang_scaled(&clean, probe);
+            assert_eq!(e, oracle, "probe {probe}");
+            null_sum = null_sum.checked_add(e).expect("sum");
+        }
+        // Uniform rank average under H0 must be <= E_VALUE_SCALE (1.0000).
+        assert!(
+            null_sum <= 100 * E_VALUE_SCALE,
+            "null expectation exceeded 1.0: mean = {null_sum} / {}",
+            100 * E_VALUE_SCALE
+        );
+        // Strict outlier above max(clean) gets p = 1/100 => 1/(2*sqrt(1/100)) = 5.0000 = 50_000.
+        assert_eq!(
+            conformal_e_value_scaled(&clean, 100, EValueCalibrator::VovkWangHalf).unwrap(),
+            50_000
+        );
+        // Threshold calibrator at alpha=5% yields 20.0000 (200_000) when p <= 0.05 else 0.
+        assert_eq!(
+            conformal_e_value_scaled(&clean, 96, EValueCalibrator::Threshold { alpha_bps: 500 })
+                .unwrap(),
+            200_000
+        );
+        assert_eq!(
+            conformal_e_value_scaled(&clean, 95, EValueCalibrator::Threshold { alpha_bps: 500 })
+                .unwrap(),
+            0
+        );
+
+        // 2. e-BH at m = 4, alpha = 10% (1000 bps):
+        //    thresholds: k=1 -> 40.0 (400_000), k=2 -> 20.0 (200_000), k=3 -> 13.3334 (133_334), k=4 -> 10.0 (100_000).
+        //    With [450_000, 150_000, 133_334, 50_000]:
+        //    Bonferroni accepts only k=1 (450_000 >= 400_000), while e-BH step-up accepts k=3 (133_334 >= 133_334)!
+        let epoch = [0xA5; 32];
+        let inputs = vec![
+            EbhFindingInput {
+                procedure_id: "jet.weekend".into(),
+                finding_key: "f-low".into(),
+                e_value_scaled: 50_000,
+            },
+            EbhFindingInput {
+                procedure_id: "jet.round_amounts".into(),
+                finding_key: "f-high".into(),
+                e_value_scaled: 450_000,
+            },
+            EbhFindingInput {
+                procedure_id: "numbers.threshold_splitting".into(),
+                finding_key: "f-edge".into(),
+                e_value_scaled: 133_334,
+            },
+            EbhFindingInput {
+                procedure_id: "jet.period_end_timing".into(),
+                finding_key: "f-mid".into(),
+                e_value_scaled: 150_000,
+            },
+        ];
+        let card = calibrate_findings_ebh(&inputs, 1_000, Some(epoch), epoch, VId(99)).unwrap();
+        let raw: Vec<u128> = inputs.iter().map(|h| h.e_value_scaled).collect();
+        assert_eq!(card.claim_class, Claim::Statistical);
+        assert_eq!(card.ebh_rejection_count, naive_ebh_rejections(&raw, 1_000));
+        assert_eq!(card.ebh_rejection_count, 3);
+        assert_eq!(card.bonferroni_fallback_rejection_count, 1);
+        assert_eq!(card.selected_rejection_count, 3);
+        assert!(!card.decision_card.used_fallback());
+        assert_eq!(
+            card.decision_card.verify_replay(epoch).unwrap(),
+            card.decision_card_digest
+        );
+        assert_eq!(
+            card.outcomes
+                .iter()
+                .map(|o| (o.finding_key.as_str(), o.rejected))
+                .collect::<Vec<_>>(),
+            vec![
+                ("f-high", true),
+                ("f-mid", true),
+                ("f-edge", true),
+                ("f-low", false),
+            ]
+        );
+
+        // One unit below the exact k=3 boundary (133_333 < 400_000/3) drops k=3 and k=2 (150_000 < 200_000) -> only k=1!
+        let mut just_below = inputs.clone();
+        just_below[2].e_value_scaled = 133_333;
+        let below_card =
+            calibrate_findings_ebh(&just_below, 1_000, Some(epoch), epoch, VId(99)).unwrap();
+        assert_eq!(below_card.ebh_rejection_count, 1);
+        assert_eq!(
+            below_card.ebh_rejection_count,
+            naive_ebh_rejections(
+                &just_below
+                    .iter()
+                    .map(|h| h.e_value_scaled)
+                    .collect::<Vec<_>>(),
+                1_000
+            )
+        );
+
+        // Missing policy epoch forces conservative e-Bonferroni fallback (1 rejection instead of 3).
+        let fallback = calibrate_findings_ebh(&inputs, 1_000, None, epoch, VId(99)).unwrap();
+        assert!(fallback.decision_card.used_fallback());
+        assert_eq!(fallback.selected_rejection_count, 1);
+        assert_eq!(fallback.outcomes.iter().filter(|o| o.rejected).count(), 1);
+
+        // Permutation invariance: reversed input order produces the exact same card digest.
+        let mut reversed = inputs;
+        reversed.reverse();
+        let rev_card =
+            calibrate_findings_ebh(&reversed, 1_000, Some(epoch), epoch, VId(99)).unwrap();
+        assert_eq!(rev_card.decision_card_digest, card.decision_card_digest);
     }
 }

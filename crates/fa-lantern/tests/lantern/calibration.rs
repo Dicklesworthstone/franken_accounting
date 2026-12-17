@@ -241,3 +241,234 @@ fn labeled_procedures_measure_what_the_calibration_registry_pins() {
         "{artifact_id} is not what this measurement produced"
     );
 }
+
+#[test]
+fn every_detector_has_measured_pr() {
+    use fa_lantern::conformal::LabeledDetectorMetrics;
+    use fa_registry::procedures::Calibration;
+
+    let procedures = Procedures::embedded().expect("procedures.toml");
+    let calibration = fa_lantern::catalog::calibration()
+        .expect("every corpus-calibrated detector row matches exact 95% Wilson bounds");
+    assert!(calibration.seeds >= fa_registry::lantern_calibration::MIN_SEEDS);
+    assert!(!calibration.rows.is_empty());
+
+    let corpus_procs: Vec<&str> = procedures
+        .rows
+        .iter()
+        .filter(|p| p.calibration == Calibration::Corpus)
+        .map(|p| p.id.as_str())
+        .collect();
+    assert_eq!(
+        calibration.rows.len(),
+        corpus_procs.len(),
+        "every calibration=\"corpus\" procedure must have a measured precision/recall row"
+    );
+    for id in corpus_procs {
+        let row = calibration
+            .row(id)
+            .unwrap_or_else(|| panic!("missing measured calibration row for {id}"));
+        let tn = row
+            .clean_entries
+            .checked_sub(row.clean_flagged)
+            .expect("clean flags <= clean entries");
+        let metrics = LabeledDetectorMetrics::from_counts(
+            row.true_positives,
+            row.false_positives,
+            tn,
+            row.false_negatives,
+        );
+        assert_eq!(
+            metrics.precision.point_estimate_bps, row.precision_bps,
+            "{id}"
+        );
+        assert_eq!(metrics.precision.lower_bps, row.precision_lower_bps, "{id}");
+        assert_eq!(metrics.precision.upper_bps, row.precision_upper_bps, "{id}");
+        assert_eq!(metrics.recall.point_estimate_bps, row.recall_bps, "{id}");
+        assert_eq!(metrics.recall.lower_bps, row.recall_lower_bps, "{id}");
+        assert_eq!(metrics.recall.upper_bps, row.recall_upper_bps, "{id}");
+        assert!(row.true_positives + row.false_negatives > 0, "{id}");
+        assert!(row.clean_entries > 0, "{id}");
+    }
+}
+
+#[test]
+fn clean_corpus_fpr_within_conformal_bound() {
+    use fa_lantern::conformal::{
+        E_VALUE_SCALE, EValueCalibrator, EbhFindingInput, calibrate_detector_threshold,
+        calibrate_findings_ebh, calibrate_split_conformal, conformal_e_value_scaled,
+    };
+
+    // 1. Clean retailer corpora across fresh seeds keep empirical clean FPR within
+    //    the split-conformal marginal bound (500 bps = 5%) for every corpus procedure.
+    let calibration = LanternCalibration::embedded().expect("lantern_calibration.toml");
+    for row in &calibration.rows {
+        assert!(
+            row.clean_rate_bps <= 500 && row.clean_rate_upper_bps <= 500,
+            "{} clean rate {}bps (upper {}bps) exceeded 500bps conformal budget",
+            row.id,
+            row.clean_rate_bps,
+            row.clean_rate_upper_bps
+        );
+    }
+
+    // 2. Realistic near-miss clean nonconformity distribution (heavy-tailed legitimate
+    //    weekend/round/period-end scores 1..=99) calibrated at alpha=5% holds held-out
+    //    clean FPR <= 5% while rejecting an uncalibrated low threshold.
+    let clean_cal: Vec<i128> = (1..=99).collect();
+    let bound = calibrate_split_conformal(&clean_cal, 500, 500).expect("split conformal");
+    assert_eq!(bound.calibrated_threshold, 95);
+    assert!(bound.marginal_fpr_bound_bps <= 500);
+
+    let held_out_clean: Vec<i128> = (1..=100).collect();
+    let flagged = held_out_clean
+        .iter()
+        .filter(|&&s| s > bound.calibrated_threshold)
+        .count();
+    let held_out_fpr_bps = (flagged * 10_000) / held_out_clean.len();
+    assert!(
+        held_out_fpr_bps <= usize::try_from(bound.marginal_fpr_bound_bps).unwrap(),
+        "held-out clean FPR {held_out_fpr_bps}bps exceeded bound {}bps",
+        bound.marginal_fpr_bound_bps
+    );
+
+    // Planted negative control: candidate strictly below conformal quantile is marked inadmissible.
+    let mut labeled: Vec<(i128, bool)> = held_out_clean.iter().map(|&s| (s, false)).collect();
+    for fraud in [120, 140, 180, 220] {
+        labeled.push((fraud, true));
+    }
+    let epoch = [0x5A; 32];
+    let card = calibrate_detector_threshold(
+        "jet.round_amounts",
+        "round_power",
+        &clean_cal,
+        &labeled,
+        &[50, 95, 110],
+        500,
+        500,
+        Some(epoch),
+        epoch,
+        VId(11),
+    )
+    .expect("detector threshold card");
+    let low = card.candidates.iter().find(|c| c.threshold == 50).unwrap();
+    assert!(
+        !low.satisfies_conformal_bound,
+        "uncalibrated threshold 50 must violate the conformal bound"
+    );
+    assert!(card.selected_threshold >= bound.calibrated_threshold);
+
+    // 3. Multi-procedure e-BH FDR control over split-conformal Vovk-Wang e-values:
+    //    all-clean run admits zero false discoveries, while planted extreme outliers
+    //    plus correlated medium-strength signals are controlled at target FDR.
+    let clean_e_inputs: Vec<EbhFindingInput> = [10, 40, 75, 90]
+        .into_iter()
+        .enumerate()
+        .map(|(i, score)| EbhFindingInput {
+            procedure_id: "jet.round_amounts".into(),
+            finding_key: format!("clean-{i}"),
+            e_value_scaled: conformal_e_value_scaled(
+                &clean_cal,
+                score,
+                EValueCalibrator::VovkWangHalf,
+            )
+            .unwrap(),
+        })
+        .collect();
+    let clean_ebh =
+        calibrate_findings_ebh(&clean_e_inputs, 500, Some(epoch), epoch, VId(11)).unwrap();
+    assert_eq!(clean_ebh.selected_rejection_count, 0);
+
+    let mixed_inputs = vec![
+        EbhFindingInput {
+            procedure_id: "jet.round_amounts".into(),
+            finding_key: "planted-1".into(),
+            e_value_scaled: 500 * E_VALUE_SCALE,
+        },
+        EbhFindingInput {
+            procedure_id: "jet.period_end_timing".into(),
+            finding_key: "planted-2".into(),
+            e_value_scaled: 25 * E_VALUE_SCALE,
+        },
+        EbhFindingInput {
+            procedure_id: "jet.weekend".into(),
+            finding_key: "clean-noise".into(),
+            e_value_scaled: conformal_e_value_scaled(
+                &clean_cal,
+                50,
+                EValueCalibrator::VovkWangHalf,
+            )
+            .unwrap(),
+        },
+    ];
+    let mixed_ebh =
+        calibrate_findings_ebh(&mixed_inputs, 1_000, Some(epoch), epoch, VId(11)).unwrap();
+    assert_eq!(mixed_ebh.ebh_rejection_count, 2);
+    assert_eq!(mixed_ebh.bonferroni_fallback_rejection_count, 1);
+    assert_eq!(mixed_ebh.selected_rejection_count, 2);
+    assert!(mixed_ebh.outcomes[0].rejected);
+    assert!(mixed_ebh.outcomes[1].rejected);
+    assert!(!mixed_ebh.outcomes[2].rejected);
+}
+
+#[test]
+fn planted_label_requires_artifact() {
+    let procedures = Procedures::embedded().expect("procedures.toml");
+    let calibration = LanternCalibration::embedded().expect("lantern_calibration.toml");
+    let ledger = EvidenceArtifacts::embedded().expect("evidence_artifacts.toml");
+
+    // Positive: lantern_calibration.toml binds a live calibration artifact in evidence_artifacts.toml.
+    let artifact_id = calibration
+        .artifact
+        .as_deref()
+        .expect("lantern_calibration.toml must cite its artifact");
+    let artifact = ledger
+        .get(artifact_id)
+        .unwrap_or_else(|| panic!("missing calibration artifact {artifact_id}"));
+    assert!(matches!(artifact.witness, ArtifactWitness::Calibration(_)));
+
+    // Planted negative 1: dropping a calibration="corpus" procedure row must refuse.
+    let raw = include_str!("../../../../registries/lantern_calibration.toml");
+    let first_row = raw
+        .find("[[procedure]]")
+        .expect("at least one [[procedure]] row");
+    let second_row = raw[first_row + 13..]
+        .find("[[procedure]]")
+        .map(|offset| first_row + 13 + offset)
+        .expect("at least two [[procedure]] rows");
+    let missing_one = format!("{}{}", &raw[..first_row], &raw[second_row..]);
+    let err = LanternCalibration::from_text(&missing_one, &procedures)
+        .expect_err("omitting a corpus-calibrated procedure must fail");
+    assert!(
+        err.to_string().contains("no row measures it"),
+        "unexpected error: {err}"
+    );
+
+    // Planted negative 2: claiming a calibration="planted" procedure in lantern_calibration.toml must refuse.
+    let planted_proc = procedures
+        .rows
+        .iter()
+        .find(|p| p.calibration == fa_registry::procedures::Calibration::Planted)
+        .expect("at least one planted procedure");
+    let bogus_planted = format!(
+        "{raw}\n[[procedure]]\nid = \"{}\"\nevidence = \"{}\"\ntrue_positives = 10\nfalse_positives = 0\nfalse_negatives = 0\nprecision_bps = 10000\nprecision_lower_bps = 7225\nprecision_upper_bps = 10000\nrecall_bps = 10000\nrecall_lower_bps = 7225\nrecall_upper_bps = 10000\nclean_entries = 100\nclean_flagged = 0\nclean_rate_bps = 0\nclean_rate_upper_bps = 370\n",
+        planted_proc.id, planted_proc.evidence
+    );
+    assert!(
+        LanternCalibration::from_text(&bogus_planted, &procedures).is_err(),
+        "a planted-only procedure must not be admitted as corpus-calibrated"
+    );
+
+    // Planted negative 3: fewer than 30 seeds must refuse.
+    let too_few_seeds = raw.replacen("seeds = 30", "seeds = 10", 1);
+    let err = LanternCalibration::from_text(&too_few_seeds, &procedures)
+        .expect_err("fewer than 30 seeds must fail");
+    assert!(err.to_string().contains("at least 30 seeds"), "{err}");
+
+    // Planted negative 4: mismatched evidence id must refuse.
+    let wrong_evid = raw.replacen("FA-EVID-L11", "FA-EVID-L99", 1);
+    assert!(
+        LanternCalibration::from_text(&wrong_evid, &procedures).is_err(),
+        "mismatched FA-EVID id must fail"
+    );
+}

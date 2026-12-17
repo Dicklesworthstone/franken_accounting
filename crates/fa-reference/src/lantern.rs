@@ -1122,6 +1122,54 @@ pub fn naive_wilson_interval_bps(successes: u64, trials: u64) -> (u32, u32, u32)
     (pt, lo.min(pt), hi.max(pt))
 }
 
+/// Independent reference oracle for the conservative Vovk-Wang $p \mapsto \frac{1}{2\sqrt{p}}$
+/// split-conformal e-value at fixed scale `10_000` (`fa-4psc`).
+///
+/// For super-uniform split-conformal p-value $p = \frac{1 + |\{s \in \text{clean}: s \ge x\}|}{n + 1}$,
+/// returns $\lfloor \frac{10\,000}{2\sqrt{p}} \rfloor = \lfloor \sqrt{\frac{5\,000^2 (n + 1)}{c + 1}} \rfloor$.
+#[must_use]
+pub fn naive_conformal_e_value_vovk_wang_scaled(clean_scores: &[i128], score: i128) -> u128 {
+    if clean_scores.is_empty() {
+        return 0;
+    }
+    let n_plus_1 = (clean_scores.len() as u128) + 1;
+    let c_plus_1 = (clean_scores.iter().filter(|&&s| s >= score).count() as u128) + 1;
+    let (q, _) = crate::Int::from_u128(25_000_000)
+        .mul(&crate::Int::from_u128(n_plus_1))
+        .div_rem(&crate::Int::from_u128(c_plus_1))
+        .expect("c_plus_1 >= 1");
+    // Exact integer floor of sqrt(q) via u128::isqrt (q <= 25_000_000 * (n + 1)).
+    q.to_u128().expect("e-value radicand fits u128").isqrt()
+}
+
+/// Independent reference oracle for Wang & Ramdas (2022) e-BH FDR control at
+/// target FDR `target_fdr_bps` ($1 \dots 9999$) over e-values scaled by
+/// `10_000` (`fa-4psc`). Returns the exact rejection count $k^* \in 0..=m$.
+#[must_use]
+pub fn naive_ebh_rejections(e_values_scaled: &[u128], target_fdr_bps: u32) -> usize {
+    if e_values_scaled.is_empty() || target_fdr_bps == 0 || target_fdr_bps >= 10_000 {
+        return 0;
+    }
+    let mut sorted = e_values_scaled.to_vec();
+    sorted.sort_unstable_by(|a, b| b.cmp(a));
+    let m = sorted.len() as u128;
+    let rhs = crate::Int::from_u128(m)
+        .mul(&crate::Int::from_u128(10_000))
+        .mul(&crate::Int::from_u128(10_000));
+    let alpha = crate::Int::from_u128(u128::from(target_fdr_bps));
+    let mut best = 0usize;
+    for (idx, &e_k) in sorted.iter().enumerate() {
+        let k = (idx as u128) + 1;
+        let lhs = crate::Int::from_u128(e_k)
+            .mul(&crate::Int::from_u128(k))
+            .mul(&alpha);
+        if lhs >= rhs {
+            best = idx + 1;
+        }
+    }
+    best
+}
+
 /// Independent reference oracle for Monetary Unit Sampling (`fa-kaf7`).
 ///
 /// Given canonical `(item_id, book_value_mantissa)` pairs, `start_mantissa` in

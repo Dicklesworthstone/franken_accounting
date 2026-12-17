@@ -686,7 +686,7 @@ writes = false
 subcommands = ["list", "run", "calibrate"]
 flags = ["--known-at", "--effective-through", "--param", "--parameter", "--file", "--alpha-bps", "--delta-bps", "--policy-epoch", "--account", "--source", "--budget", "--grant", "--certificate-out"]
 switches = ["--certify"]
-events = ["procedure_list", "procedure_run", "procedure_calibrated", "report_certificate"]
+events = ["procedure_list", "procedure_run", "procedure_calibrated", "findings_ebh_calibrated", "report_certificate"]
 exits = [0, 2, 3, 4, 5, 7, 8]
 usage = ["procedure list", "procedure run <procedure id[@version]> [--known-at HEAD|<seq>] [--effective-through YYYY-MM-DD] [--param <name>=<integer>]... [--account <code>] [--source <entry vid>] [--budget <work units>] [--certify] [--certificate-out <new-file>]", "procedure calibrate <procedure id> --parameter <name> --file <calibration.json|-> [--alpha-bps 500] [--delta-bps 500] [--policy-epoch <64-hex>]   (plan §11.8: split-conformal calibration + Wilson precision/recall/clean-FPR intervals over clean_scores and labeled_items, selecting the highest-recall candidate satisfying the marginal FPR bound under a replay-verified DecisionCard with pinned fallback; Claim::Statistical; writes nothing)", "--budget caps the run's work (entries, legs and comparisons counted as the procedure runs): the procedure stops at the first unit past it and the run is refused with exit 3 and no finding. A run is also stopped, with no finding, when its caller is cancelled. A procedure runs under its work meter alone, with no clock, entropy, network or filesystem.", "Parameters default to procedures.toml's pinned values; --param overrides one registered parameter. aging.* and trace.* need --effective-through; trace.* also need --account (the commingled account) and --source (the deposit entry).", "recon.bank_statement_drift needs current whole-book read and reconcile authority; supply --grant reconcile on the embedded owner route. A run without certification needs no produce grant. It evaluates every retained exact statement close at --known-at; --effective-through selects statement close dates without changing their immutable cash cutoff. Use --certify to retain the complete observations, or finding record to publish them into the finding-review journal.", "--certify retains a replayable procedure certificate without journaling a FindingRun; --certificate-out implies certification and also writes a new file (never overwrites). Certification needs current whole-book Read and Produce authority, plus Reconcile for bank statement drift. The procedure_run event names its certificate, followed by report_certificate. Use replay --certificate or certificate status to read the retained result, and bundle produce --certificate to export supported independent-verifier profiles. Native certification supports audited input closures; unsupported profiles refuse. Portable recomputation supports only the profiles listed by fa-verify. Explicit id@version selects a retained algorithm; jet.round_amounts@1 and jet.period_end_timing@1 preserve their original no-cutoff law, while their current v2 accepts an optional effective-through date."]
 example = "fa procedure run jet.round_amounts --book ./books/myco --json"
@@ -9139,4 +9139,15 @@ name = "rule_landed_cost_backtest"
 book = true
 doc = "Deterministic multi-version backtest of landed-cost rules over a container with exact per-lot delta conservation (fa-txgy.1). Writes nothing."
 fields = ["container_id:string", "effective_date:date", "unit:string", "versions_count:int", "runs:[landed_cost_backtest_run]"]
+
+[[shape]]
+name = "ebh_finding_outcome"
+doc = "Ranked e-BH FDR outcome for one multi-procedure finding hypothesis at fixed integer e-value scale 10_000."
+fields = ["procedure:string", "key:string", "e_value_scaled:int", "rank_1based:int", "threshold_e_scaled:int", "rejected:bool"]
+
+[[event]]
+name = "findings_ebh_calibrated"
+book = true
+doc = "Exact integer Wang-Ramdas e-BH FDR control across a multi-procedure Lantern findings run under arbitrary dependence, bound to a replay-verified DecisionCard with conservative e-Bonferroni fallback (Claim::Statistical)."
+fields = ["claim_class:string", "target_fdr_bps:int", "e_value_scale:int", "hypothesis_count:int", "ebh_rejection_count:int", "bonferroni_fallback_rejection_count:int", "selected_rejection_count:int", "used_fallback:bool", "decision_card_digest:hex", "outcomes:[ebh_finding_outcome]"]
 

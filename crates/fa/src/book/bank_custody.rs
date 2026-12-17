@@ -662,6 +662,23 @@ impl Book {
         ))
     }
 
+    /// Run exact integer e-BH FDR control across a multi-procedure Lantern
+    /// findings set under this book's current security policy epoch
+    /// (plan §11.10, bead fa-4psc).
+    pub fn calibrate_findings_ebh(
+        &self,
+        hypotheses: &[fa_lantern::EbhFindingInput],
+        target_fdr_bps: u32,
+        requested_policy_epoch: Option<[u8; 32]>,
+    ) -> Result<fa_lantern::EbhFindingsCard, BookError> {
+        with_store!(&self.store, core => core.calibrate_findings_ebh(
+            &self.purposes(),
+            hypotheses,
+            target_fdr_bps,
+            requested_policy_epoch,
+        ))
+    }
+
     /// Verify all retention policies recorded in this book against their
     /// `PolicyControl` entries, canonical policy bodies, and authority documents.
     pub fn verify_retention_policies(

@@ -462,6 +462,48 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// Run exact integer e-BH FDR control across a multi-procedure Lantern
+    /// findings set under this book's current security policy epoch
+    /// (plan §11.10, bead fa-4psc), returning a replay-verified
+    /// [`fa_lantern::EbhFindingsCard`] with conservative e-Bonferroni fallback.
+    pub fn calibrate_findings_ebh(
+        &self,
+        cx: &PurposeContexts,
+        hypotheses: &[fa_lantern::EbhFindingInput],
+        target_fdr_bps: u32,
+        requested_policy_epoch: Option<[u8; 32]>,
+    ) -> Result<fa_lantern::EbhFindingsCard, BookError> {
+        self.query(cx, |db, book| {
+            let epoch = fa_journal::policy::security_policy_epoch(db)?;
+            let policy_oid = fa_policy::Steward::embedded()
+                .map_err(|e| KernelError::Corrupt(e.to_string()))?
+                .policy_oid;
+            let enforced_policy_epoch = fa_model::domain_digest(
+                b"fa:lantern:policy-epoch:v1",
+                &[&policy_oid, &epoch.to_le_bytes()],
+            );
+            let subject = VId(u128::from_le_bytes(book.book_id.0));
+            let card = fa_lantern::calibrate_findings_ebh(
+                hypotheses,
+                target_fdr_bps,
+                Some(requested_policy_epoch.unwrap_or(enforced_policy_epoch)),
+                enforced_policy_epoch,
+                subject,
+            )?;
+            let replayed = card
+                .decision_card
+                .verify_replay(enforced_policy_epoch)
+                .map_err(|e| KernelError::Corrupt(format!("e-BH card replay drift: {e:?}")))?;
+            if replayed != card.decision_card_digest {
+                return Err(KernelError::Corrupt(
+                    "calibrated e-BH decision card digest differed on replay".into(),
+                )
+                .into());
+            }
+            Ok(card)
+        })
+    }
+
     pub fn verify_retention_policies(
         &self,
         cx: &PurposeContexts,

@@ -1100,11 +1100,15 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             for (k, _) in fields {
                 if !matches!(
                     k.as_str(),
-                    "clean_scores" | "labeled_items" | "candidate_thresholds"
+                    "clean_scores"
+                        | "labeled_items"
+                        | "candidate_thresholds"
+                        | "ebh_hypotheses"
+                        | "fdr_alpha_bps"
                 ) {
                     return Err(usage(
                         format!("unknown field `{k}` in calibration input"),
-                        "allowed fields: clean_scores, labeled_items, candidate_thresholds",
+                        "allowed fields: clean_scores, labeled_items, candidate_thresholds, ebh_hypotheses, fdr_alpha_bps",
                     ));
                 }
             }
@@ -1198,6 +1202,122 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     candidate_thresholds.push(*n);
                 }
             }
+            let fdr_alpha_bps: u32 = match fields.iter().find(|(k, _)| k == "fdr_alpha_bps") {
+                Some((_, Json::Int(n))) => u32::try_from(*n).map_err(|_| {
+                    usage(
+                        format!("`fdr_alpha_bps` `{n}` is not an integer in 1..=9999"),
+                        CAL_EXAMPLE,
+                    )
+                })?,
+                Some(_) => {
+                    return Err(usage(
+                        "`fdr_alpha_bps` must be an integer in 1..=9999",
+                        CAL_EXAMPLE,
+                    ));
+                }
+                None => alpha_bps,
+            };
+            let mut ebh_hypotheses: Option<Vec<fa_lantern::EbhFindingInput>> = None;
+            if let Some((_, val)) = fields.iter().find(|(k, _)| k == "ebh_hypotheses") {
+                let Json::Arr(items) = val else {
+                    return Err(usage(
+                        "`ebh_hypotheses` must be an array of hypothesis objects",
+                        CAL_EXAMPLE,
+                    ));
+                };
+                let mut parsed = Vec::with_capacity(items.len());
+                for item in items {
+                    let Json::Obj(h_fields) = item else {
+                        return Err(usage(
+                            "each `ebh_hypotheses` entry must be a JSON object",
+                            CAL_EXAMPLE,
+                        ));
+                    };
+                    for (hk, _) in h_fields {
+                        if !matches!(
+                            hk.as_str(),
+                            "procedure" | "key" | "e_value_scaled" | "score" | "calibrator"
+                        ) {
+                            return Err(usage(
+                                format!("unknown field `{hk}` in `ebh_hypotheses` entry"),
+                                "allowed fields: procedure, key, e_value_scaled, score, calibrator",
+                            ));
+                        }
+                    }
+                    let proc_id = h_fields
+                        .iter()
+                        .find(|(k, _)| k == "procedure")
+                        .and_then(|(_, v)| match v {
+                            Json::Str(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .ok_or_else(|| {
+                            usage(
+                                "each `ebh_hypotheses` entry needs a string `procedure`",
+                                CAL_EXAMPLE,
+                            )
+                        })?;
+                    let finding_key = h_fields
+                        .iter()
+                        .find(|(k, _)| k == "key")
+                        .and_then(|(_, v)| match v {
+                            Json::Str(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .ok_or_else(|| {
+                            usage(
+                                "each `ebh_hypotheses` entry needs a string `key`",
+                                CAL_EXAMPLE,
+                            )
+                        })?;
+                    let explicit_e = h_fields.iter().find(|(k, _)| k == "e_value_scaled");
+                    let raw_score = h_fields.iter().find(|(k, _)| k == "score");
+                    let e_value_scaled = match (explicit_e, raw_score) {
+                        (Some((_, Json::Int(v))), None) => u128::try_from(*v).map_err(|_| {
+                            usage(
+                                "`e_value_scaled` must be a non-negative integer",
+                                CAL_EXAMPLE,
+                            )
+                        })?,
+                        (None, Some((_, Json::Int(score)))) => {
+                            let calibrator = match h_fields
+                                .iter()
+                                .find(|(k, _)| k == "calibrator")
+                                .and_then(|(_, v)| match v {
+                                    Json::Str(s) => Some(s.as_str()),
+                                    _ => None,
+                                }) {
+                                None | Some("vovk_wang_half") => {
+                                    fa_lantern::EValueCalibrator::VovkWangHalf
+                                }
+                                Some("threshold") => fa_lantern::EValueCalibrator::Threshold {
+                                    alpha_bps: fdr_alpha_bps,
+                                },
+                                Some(other) => {
+                                    return Err(usage(
+                                        format!("unknown e-value calibrator `{other}`"),
+                                        "use `vovk_wang_half` or `threshold`",
+                                    ));
+                                }
+                            };
+                            fa_lantern::conformal_e_value_scaled(&clean_scores, *score, calibrator)
+                                .map_err(lantern_usage)?
+                        }
+                        _ => {
+                            return Err(usage(
+                                "each `ebh_hypotheses` entry needs exactly one of integer `e_value_scaled` or integer `score`",
+                                CAL_EXAMPLE,
+                            ));
+                        }
+                    };
+                    parsed.push(fa_lantern::EbhFindingInput {
+                        procedure_id: proc_id,
+                        finding_key,
+                        e_value_scaled,
+                    });
+                }
+                ebh_hypotheses = Some(parsed);
+            }
             let card = book.calibrate_procedure_threshold(
                 id,
                 param_name,
@@ -1208,6 +1328,12 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 delta_bps,
                 requested_epoch,
             )?;
+            let ebh_card = match ebh_hypotheses.as_deref() {
+                Some(hypotheses) => {
+                    Some(book.calibrate_findings_ebh(hypotheses, fdr_alpha_bps, requested_epoch)?)
+                }
+                None => None,
+            };
             out.at_book(&book)?;
             let wilson_json = |w: &fa_lantern::WilsonIntervalBps| {
                 obj(vec![
@@ -1308,6 +1434,68 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     card_digest_hex
                 ),
             );
+            if let Some(ebh) = ebh_card {
+                let ebh_digest_hex = hex(&ebh.decision_card_digest);
+                let outcomes_json: Vec<Json> = ebh
+                    .outcomes
+                    .iter()
+                    .map(|o| {
+                        obj(vec![
+                            ("procedure", s(&o.procedure_id)),
+                            ("key", s(&o.finding_key)),
+                            (
+                                "e_value_scaled",
+                                Json::Int(i128::try_from(o.e_value_scaled).unwrap_or(i128::MAX)),
+                            ),
+                            ("rank_1based", Json::Int(o.rank_1based as i128)),
+                            (
+                                "threshold_e_scaled",
+                                Json::Int(
+                                    i128::try_from(o.threshold_e_scaled).unwrap_or(i128::MAX),
+                                ),
+                            ),
+                            ("rejected", Json::Bool(o.rejected)),
+                        ])
+                    })
+                    .collect();
+                out.event(
+                    "findings_ebh_calibrated",
+                    vec![
+                        ("claim_class", s(ebh.claim_class.name())),
+                        ("target_fdr_bps", Json::Int(i128::from(ebh.target_fdr_bps))),
+                        (
+                            "e_value_scale",
+                            Json::Int(fa_lantern::E_VALUE_SCALE as i128),
+                        ),
+                        ("hypothesis_count", Json::Int(ebh.hypothesis_count as i128)),
+                        (
+                            "ebh_rejection_count",
+                            Json::Int(ebh.ebh_rejection_count as i128),
+                        ),
+                        (
+                            "bonferroni_fallback_rejection_count",
+                            Json::Int(ebh.bonferroni_fallback_rejection_count as i128),
+                        ),
+                        (
+                            "selected_rejection_count",
+                            Json::Int(ebh.selected_rejection_count as i128),
+                        ),
+                        ("used_fallback", Json::Bool(ebh.decision_card.used_fallback())),
+                        ("decision_card_digest", s(&ebh_digest_hex)),
+                        ("outcomes", Json::Arr(outcomes_json)),
+                    ],
+                    &format!(
+                        "e-BH FDR ({} bps): selected {}/{} discoveries (e-BH {}, Bonferroni fallback {}, used_fallback={}, card {})",
+                        ebh.target_fdr_bps,
+                        ebh.selected_rejection_count,
+                        ebh.hypothesis_count,
+                        ebh.ebh_rejection_count,
+                        ebh.bonferroni_fallback_rejection_count,
+                        ebh.decision_card.used_fallback(),
+                        ebh_digest_hex
+                    ),
+                );
+            }
             Ok(())
         }
         _ => Err(unhandled("procedure", sub)),
