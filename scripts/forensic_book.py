@@ -1178,8 +1178,8 @@ def run(args):
         followups["duplicate_reason_sha256"] = hashlib.sha256(reason.encode()).hexdigest()
     if args.entry_limit is not None:
         source, = sources
-        followups = intake.group_actions(inventory, args.directory, source["path"], source["entry_offset"],
-                                         args.entry_limit, source["next_offset"], args.table)
+        followups.update(intake.group_actions(inventory, args.directory, source["path"], source["entry_offset"],
+                                              args.entry_limit, source["next_offset"], args.table))
     prefix = intake.book_argv(inventory, args.directory, source=args.expect_source,
                               offset=args.entry_offset or 0, limit=args.entry_limit,
                               table=args.table, marker=args.expect_group)
