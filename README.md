@@ -3091,6 +3091,9 @@ Append one selector to the inventory's `read_argv` to investigate a discrepancy.
   signed movement, or the opening balance and gross inflows and outflows
   for a whole statement. `difference_minor` is observed minus expected at
   the cited currency scale. Running balances cite physical source rows.
+  An explicit signed zero with a running balance remains an observation.
+  The `balance_observations` issue excludes the whole table from cash
+  matching and native previews. Blank amounts still prevent a complete check.
 * `--issues=statement_discontinuity` cites both files and the failed controls.
   Follow `next_argv` for every break. Counts cover excluded statements.
   Group by `previous_path` and `next_path` to count broken pairs. A statement

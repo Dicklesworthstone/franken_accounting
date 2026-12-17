@@ -603,6 +603,10 @@ def movement(values, scale, bank, bank_positive, separator=".", side=None):
         if amount is not None and signed != amount:
             raise ValueError("reconcile conflicting signed and debit/credit amounts")
         amount = signed
+    # Only an explicit signed zero with its own running balance can
+    # describe an observation. Blank amounts and zero legs remain invalid.
+    if amount == 0 and bank and "balance" in values and "debit" not in values:
+        return 0
     if not amount:
         raise ValueError("supply a nonzero movement")
     return amount
@@ -924,6 +928,8 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
             row["side_marker"] = source["side"]
         if bank and "balance" in source:
             row["balance_minor"] = str(balance)
+            if value == 0:
+                row["observation_only"] = True
         for key in ("entry_id", "account", "party", "legal_entity", "reference", "source_record"):
             if source.get(key):
                 row[key] = source[key]
@@ -933,8 +939,13 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
 
     table["units"] = sorted({r["unit"] for r in table["rows"]})
     table["parties"] = sorted({r["party"] for r in table["rows"] if "party" in r})
-    if bank and "balance" in mapping and len(table["rows"]) == len(records):
-        check_running_balances(table)
+    if bank and "balance" in mapping:
+        if observations := [r["row"] for r in table["rows"] if r.get("observation_only")]:
+            issue(table, "balance_observations",
+                  "review zero-amount balance observations against the original. "
+                  "This table is excluded from matching and native previews.", rows=observations)
+        if len(table["rows"]) == len(records):
+            check_running_balances(table)
     if bank or invoice:
         return table
     table["accounts"] = sorted({r["account"] for r in table["rows"]})

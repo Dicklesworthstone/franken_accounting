@@ -13,7 +13,9 @@ import zipfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import blmis_magnify
 import blmis_source
+import blmis_square_one
 import forensic_intake as intake
 
 HEADER = "Journal ID,Posting Date,Account Code,Debit,Credit,Currency,Party,Memo\n"
@@ -435,6 +437,74 @@ class IntakeTests(unittest.TestCase):
             else:
                 self.assertEqual(event["account_scope"], ["1ZA192"])
                 self.assertNotIn("row", event["selector_argv"])
+
+    def test_reformatted_exhibits_locate_every_balance_change_including_unposted_rows(self):
+        # Controlled bank-shaped projections of public observations, in original
+        # order. Compare adjacent balances against an independent cumulative fold.
+        streams = {}
+        for module in (blmis_source, blmis_square_one, blmis_magnify):
+            rows, _ = module.load_fixture()
+            for row in rows:
+                streams.setdefault(row["account"], []).append(row)
+        expected = {}
+        for account, rows in streams.items():
+            export = ["Date,Amount,Currency,Running Balance,Reference\n"]
+            running = previous_gap = 0
+            for number, row in enumerate(rows, 2):
+                movement = row["cash_movement_cents"] + row["transfer_movement_cents"]
+                printed = row["printed_balance_cents"]
+                running += movement
+                gap = printed - running
+                if gap != previous_gap:
+                    expected[account, number] = gap - previous_gap
+                previous_gap = gap
+                export.append(f'{row["date"]},{blmis_source.money(movement)},USD,'
+                              f'{blmis_source.money(printed)},{row["row_id"]}\n')
+            self.add(account + ".csv", "".join(export))
+        scan = intake.scan(self.root, bank_positive="credit", cash_account="1000", detail=True)
+        self.assertEqual(scan["counts"]["rows"], 3489)
+        self.assertEqual(scan["counts"]["issues"], dict(balance_gap=410, balance_observations=6,
+                                                        unmatched_bank_line=4))
+        self.assertEqual(scan["reconciliation"]["excluded"], {"bank_candidate_tables": 7})
+        self.assertEqual(scan["reconciliation"]["movements"], 4)
+        actual = {}
+        observations = 0
+        for item in scan["files"]:
+            table, = item["tables"]
+            self.assertEqual(len(table["rows"]), table["row_count"])
+            observations += sum(bool(row.get("observation_only")) for row in table["rows"])
+            for issue in table["issues"]:
+                if issue["code"] == "balance_gap":
+                    actual[Path(item["path"]).stem, issue["row"]] = int(issue["difference_minor"])
+        self.assertEqual(observations, 1489)
+        self.assertEqual(actual, expected)
+
+    def test_explicit_zero_with_balance_never_becomes_a_movement_or_preview(self):
+        path = self.add("bank.csv", "Date,Amount,Currency,Balance\n2025-03-01,0.00,USD,10.00\n"
+                        "2025-03-02,2.00,USD,12.00\n2025-03-03,-0.00,USD,12.01\n")
+        args = ["--cash-account=1000", "--bank-positive=credit"]
+        scan = self.run_cli(*args)
+        self.assertEqual(scan["reconciliation"]["movements"], 0)
+        self.assertNotIn("bank_layout", scan["files"][0])
+        self.assertNotIn("bank_preview", scan["files"][0])
+        notice, = self.run_cli(*args, "--issues=balance_observations")["issues"]
+        self.assertEqual(notice["rows"], [2, 4])
+        gap, = self.run_cli(*args, "--issues=balance_gap")["issues"]
+        self.assertEqual((gap["previous_row"], gap["row"], gap["difference_minor"]), (3, 4, "1"))
+        self.assertEqual(gap["balance_check"]["signed_minor"], "0")
+        path.write_text(path.read_text().replace("12.01", "12.00"))
+        exact = self.run_cli(*args)
+        self.assertEqual(exact["counts"]["issues"], {"balance_observations": 1})
+        self.assertEqual(exact["reconciliation"]["excluded"], {"bank_candidate_tables": 1})
+        self.assertNotIn("bank_layout", exact["files"][0])
+        self.assertNotIn("bank_preview", exact["files"][0])
+        for header, row in [("Amount", "0"), ("Amount,Balance", ",0"), ("Amount,Balance", "0,"),
+                            ("Debit,Credit,Balance", "0,,0"), ("Amount,Balance", "0.000,0")]:
+            with self.subTest(header=header, row=row):
+                path.write_text(f"Date,Currency,{header}\n2025-03-01,USD,{row}\n")
+                invalid = self.run_cli(*args)
+                self.assertEqual(invalid["counts"]["issues"], {"invalid_amount": 1})
+                self.assertEqual(invalid["reconciliation"]["movements"], 0)
 
     def test_glantz_real_normalized_rows(self):
         # Use every monetary row of the authenticated B-2 exhibit. The
