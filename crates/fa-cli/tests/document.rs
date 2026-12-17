@@ -711,14 +711,6 @@ fn attach_creates_supplemental_evidence() -> std::io::Result<()> {
         &book,
         &["checkpoint", "create", "--grant", "witness", "--json"],
     );
-    let info = ok(&book, &["book", "info", "--json"]);
-    let key_hex = field(&info, "checkpoint_public_key").expect("checkpoint_public_key");
-    let key_bytes: [u8; 32] = (0..key_hex.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&key_hex[i..i + 2], 16).unwrap())
-        .collect::<Vec<_>>()
-        .try_into()
-        .expect("32-byte key");
     let fab_path = dir.join("closure.fab");
     let rcpt_path = dir.join("closure.receipt");
     let produced = ok(
@@ -741,6 +733,13 @@ fn attach_creates_supplemental_evidence() -> std::io::Result<()> {
         Some("bundle_produced"),
         "{produced}"
     );
+    let key_hex = field(&produced, "checkpoint_public_key").expect("checkpoint_public_key");
+    let key_bytes: [u8; 32] = (0..key_hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&key_hex[i..i + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("32-byte key");
     let fab_bytes = std::fs::read(&fab_path).expect("bundle bytes");
     let rcpt_bytes = std::fs::read(&rcpt_path).expect("receipt bytes");
     let verified = fa_verify::verify_bundle(&fab_bytes, &[key_bytes], Some(&rcpt_bytes))
@@ -4279,10 +4278,7 @@ fn signed_bank_statement_and_connector_provenance_round_trip() -> std::io::Resul
         ],
     );
     let entry_vid = field(&posted, "vid").expect("posted entry vid").to_string();
-    let explained = ok(
-        &book,
-        &["explain", "evidence", "--entry", &entry_vid, "--json"],
-    );
+    let explained = ok(&book, &["explain", "evidence", &entry_vid, "--json"]);
     assert!(
         explained.contains("\"grade\":\"ThirdPartySigned\""),
         "{explained}"
