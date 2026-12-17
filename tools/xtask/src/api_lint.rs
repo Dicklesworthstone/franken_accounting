@@ -80,22 +80,15 @@ const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "accounts",
     "certify_report",
     "certify_trial_balance",
-    "corroborated_tick_at",
     "draft",
-    "due_holds",
-    "due_reversals",
     "fold_period",
-    "has_delta_since",
     "head",
-    "open_items",
     "periods",
-    "query_native",
     "rea_snapshot",
     "read_entry",
     "replay_report",
     "spec",
     "statement",
-    "verify_registers",
 ];
 
 /// Strip comments and string/char literals while preserving line numbers so
