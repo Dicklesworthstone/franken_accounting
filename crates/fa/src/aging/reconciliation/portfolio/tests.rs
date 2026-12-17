@@ -492,3 +492,91 @@ fn portfolio_row_cap_counts_after_filtering_and_enforces_exact_boundaries() {
         }
     }
 }
+
+#[test]
+fn portfolio_account_cap_counts_after_filtering_and_enforces_exact_boundaries() {
+    let make_row = |id: u128, is_leaf: bool| AccountRow {
+        vid: VId(id),
+        code: format!("{id:06}"),
+        name: format!("Acct {id}"),
+        account_type: 1,
+        normal_balance: 0,
+        is_leaf,
+        unit_policy: fa_journal::UnitPolicy::AnyCurrency,
+        limit: None,
+        created_at: CommitSeq(1),
+    };
+
+    // 1. A large chart (> MAX_AGING_PORTFOLIO_ACCOUNTS total accounts) must still
+    //    admit an explicit AgingAccountScope::Selected up to MAX_AGING_PORTFOLIO_ACCOUNTS,
+    //    and refuse Selected at cap+1 or containing a summary/missing account.
+    let mut big_chart = BTreeMap::new();
+    let leaf_total = MAX_AGING_PORTFOLIO_ACCOUNTS + 50;
+    for i in 1..=leaf_total {
+        let vid = VId(i as u128);
+        big_chart.insert(vid, make_row(vid.0, true));
+    }
+    let summary_vid = VId(100_000);
+    big_chart.insert(summary_vid, make_row(summary_vid.0, false));
+
+    let narrow = selected_accounts(&big_chart, &AgingAccountScope::Selected(vec![VId(1)]))
+        .expect("narrow Selected scope must succeed on a >4096-account chart");
+    assert_eq!(narrow, BTreeSet::from([VId(1)]));
+
+    let at_cap: Vec<VId> = (1..=MAX_AGING_PORTFOLIO_ACCOUNTS)
+        .map(|i| VId(i as u128))
+        .collect();
+    let selected_cap = selected_accounts(&big_chart, &AgingAccountScope::Selected(at_cap.clone()))
+        .expect("Selected at exact cap must succeed");
+    assert_eq!(selected_cap.len(), MAX_AGING_PORTFOLIO_ACCOUNTS);
+
+    let mut over_cap = at_cap;
+    over_cap.push(VId((MAX_AGING_PORTFOLIO_ACCOUNTS + 1) as u128));
+    let over_refusal = selected_accounts(&big_chart, &AgingAccountScope::Selected(over_cap))
+        .expect_err("Selected at cap+1 must refuse");
+    assert_eq!(over_refusal.code, fa_journal::refusal::code::STRUCTURE);
+    assert_eq!(over_refusal.exit, fa_journal::refusal::exit::USAGE);
+
+    // AllPosting on >4096 leaves must refuse with typed guidance naming Selected.
+    let all_over = selected_accounts(&big_chart, &AgingAccountScope::AllPosting)
+        .expect_err("AllPosting above cap leaves must refuse");
+    assert_eq!(all_over.code, fa_journal::refusal::code::STRUCTURE);
+    assert_eq!(all_over.exit, fa_journal::refusal::exit::USAGE);
+    assert!(
+        all_over.message.contains("MAX_AGING_PORTFOLIO_ACCOUNTS"),
+        "{all_over}"
+    );
+    assert!(
+        all_over.fix.contains("AgingAccountScope::Selected"),
+        "{all_over}"
+    );
+
+    // Planted negative controls: summary and unknown accounts remain refused.
+    assert!(
+        selected_accounts(&big_chart, &AgingAccountScope::Selected(vec![summary_vid])).is_err()
+    );
+    assert!(
+        selected_accounts(&big_chart, &AgingAccountScope::Selected(vec![VId(999_999)])).is_err()
+    );
+
+    // 2. AllPosting counts posting leaves after filtering out summary/header accounts:
+    //    exact boundaries at cap-1 and cap leaves plus 500 summary accounts must succeed.
+    for target_leaves in [
+        MAX_AGING_PORTFOLIO_ACCOUNTS - 1,
+        MAX_AGING_PORTFOLIO_ACCOUNTS,
+    ] {
+        let mut mixed_chart = BTreeMap::new();
+        for i in 1..=target_leaves {
+            let vid = VId(i as u128);
+            mixed_chart.insert(vid, make_row(vid.0, true));
+        }
+        for s in 1..=500usize {
+            let vid = VId(200_000 + s as u128);
+            mixed_chart.insert(vid, make_row(vid.0, false));
+        }
+        assert!(mixed_chart.len() > MAX_AGING_PORTFOLIO_ACCOUNTS);
+        let chosen = selected_accounts(&mixed_chart, &AgingAccountScope::AllPosting)
+            .expect("AllPosting with <= cap leaves and summary headers must succeed");
+        assert_eq!(chosen.len(), target_leaves);
+    }
+}

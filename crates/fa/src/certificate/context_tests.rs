@@ -1143,11 +1143,99 @@ fn substrate_row_storage_and_txn_budget_errors_return_catalog_refusals_never_exi
     ));
     assert_eq!(lantern_invalid_sel.exit(), fa_journal::exit::USAGE);
 
+    // RegisterError::Write capacity limits, PendingHoldLimit, Overflow, and StaleFold
+    // must classify cleanly (never exit 5) both directly and nested inside Lantern.
+    let mut oversized_reg = WriteBatch::new(relation::IN_BOOK);
+    oversized_reg.create_vertex(
+        VId(0xDEAD_BEEF_0002),
+        vec![label::REGISTER],
+        vec![(
+            property::FA_PAYLOAD,
+            CanonicalScalar::Bytes(fgdb_types::BoundedBytes::new(vec![0x5b; 20_000]).unwrap()),
+        )],
+    );
+    let reg_storage_err = h
+        .runtime
+        .block_on(h.book.db.write(&cx.commit(), oversized_reg))
+        .expect_err("20 KiB inline register vertex must fail substrate row storage admission");
+    for (err, expected_code, expected_exit) in [
+        (
+            BookError::Registers(fa_registers::RegisterError::Write(reg_storage_err)),
+            fa_journal::refusal::code::STRUCTURE,
+            fa_journal::exit::USAGE,
+        ),
+        (
+            BookError::Lantern(fa_lantern::LanternError::Register(
+                fa_registers::RegisterError::Write(WriteError::RootCapacity(Box::new(
+                    fgdb::RootCapacityExceeded {
+                        blocks: 10,
+                        added_blocks: 1,
+                        max_blocks: 10,
+                        patches: 0,
+                        added_patches: 0,
+                        max_patches: 16,
+                    },
+                ))),
+            )),
+            fa_journal::refusal::code::BATCH_BYTE_BUDGET,
+            fa_journal::exit::REFUSAL,
+        ),
+        (
+            BookError::Registers(fa_registers::RegisterError::PendingHoldLimit {
+                period: "FY2026-P03".into(),
+                count: fa_model::limits::MAX_BATCH_ENTRIES + 1,
+            }),
+            fa_journal::refusal::code::REGISTER_CAPACITY,
+            fa_journal::exit::REFUSAL,
+        ),
+        (
+            BookError::Lantern(fa_lantern::LanternError::Register(
+                fa_registers::RegisterError::PendingHoldLimit {
+                    period: "FY2026-P03".into(),
+                    count: fa_model::limits::MAX_BATCH_ENTRIES + 1,
+                },
+            )),
+            fa_journal::refusal::code::REGISTER_CAPACITY,
+            fa_journal::exit::REFUSAL,
+        ),
+    ] {
+        assert_eq!(err.exit(), expected_exit, "{err}");
+        let refusal = err
+            .refusal()
+            .unwrap_or_else(|| panic!("expected typed refusal for {err}"));
+        assert_eq!(refusal.code, expected_code);
+        assert_eq!(refusal.exit, expected_exit);
+        assert!(!refusal.fix.is_empty());
+    }
+    assert_eq!(
+        BookError::Registers(fa_registers::RegisterError::Overflow).exit(),
+        fa_journal::exit::REFUSAL
+    );
+    assert_eq!(
+        BookError::Lantern(fa_lantern::LanternError::Register(
+            fa_registers::RegisterError::Overflow
+        ))
+        .exit(),
+        fa_journal::exit::REFUSAL
+    );
+    assert_eq!(
+        BookError::Registers(fa_registers::RegisterError::StaleFold).exit(),
+        fa_journal::exit::CONFLICT
+    );
+    assert_eq!(
+        BookError::Lantern(fa_lantern::LanternError::Register(
+            fa_registers::RegisterError::StaleFold
+        ))
+        .exit(),
+        fa_journal::exit::CONFLICT
+    );
+
     // Planted negative controls: genuine corruption or empty-batch errors stay exit 5
     // across direct, Registers, and Lantern wrappers.
     for genuine in [
         BookError::Kernel(fa_journal::KernelError::Corrupt("damaged row".into())),
         BookError::Kernel(fa_journal::KernelError::Write(WriteError::EmptyBatch)),
+        BookError::Registers(fa_registers::RegisterError::Write(WriteError::EmptyBatch)),
         BookError::Registers(fa_registers::RegisterError::Kernel(
             fa_journal::KernelError::Corrupt("damaged register row".into()),
         )),

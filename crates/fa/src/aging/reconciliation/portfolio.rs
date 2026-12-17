@@ -246,21 +246,38 @@ fn normalize(
 }
 
 fn selected(chart: &ChartSnapshot, scope: &AgingAccountScope) -> Result<BTreeSet<VId>, Refusal> {
-    if chart.accounts().len() > MAX_AGING_PORTFOLIO_ACCOUNTS {
-        return Err(selection_error(
-            "historical chart exceeds the 4096-account portfolio bound",
-        ));
-    }
+    selected_accounts(chart.accounts(), scope)
+}
+
+fn selected_accounts(
+    accounts: &BTreeMap<VId, AccountRow>,
+    scope: &AgingAccountScope,
+) -> Result<BTreeSet<VId>, Refusal> {
     match scope {
-        AgingAccountScope::AllPosting => Ok(chart
-            .accounts()
-            .values()
-            .filter(|a| a.is_leaf)
-            .map(|a| a.vid)
-            .collect()),
+        AgingAccountScope::AllPosting => {
+            let mut ids = BTreeSet::new();
+            for account in accounts.values().filter(|a| a.is_leaf) {
+                if ids.len() == MAX_AGING_PORTFOLIO_ACCOUNTS {
+                    return Err(Refusal::new(
+                        fa_journal::refusal::code::STRUCTURE,
+                        fa_journal::refusal::exit::USAGE,
+                        format!(
+                            "aging portfolio: posting leaves exceed MAX_AGING_PORTFOLIO_ACCOUNTS ({MAX_AGING_PORTFOLIO_ACCOUNTS})"
+                        ),
+                        "plan §9.1 / §14.3, fa:aging-portfolio:v1, limits.toml",
+                        "narrow the portfolio request with AgingAccountScope::Selected (at most 4096 posting leaves per report)",
+                    ));
+                }
+                ids.insert(account.vid);
+            }
+            Ok(ids)
+        }
         AgingAccountScope::Selected(ids) => {
+            if ids.len() > MAX_AGING_PORTFOLIO_ACCOUNTS {
+                return Err(selection_error("portfolio selects more than 4096 accounts"));
+            }
             for id in ids {
-                if !chart.accounts().get(id).is_some_and(|a| a.is_leaf) {
+                if !accounts.get(id).is_some_and(|a| a.is_leaf) {
                     return Err(selection_error(
                         "portfolio selection names a missing or summary account",
                     ));

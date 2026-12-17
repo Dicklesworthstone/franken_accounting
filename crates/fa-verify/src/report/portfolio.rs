@@ -15,6 +15,7 @@ const FORMAT: &[u8] = b"fa:aging-portfolio-certificate:v1";
 const OUTPUT_FORMAT: &[u8] = b"fa:aging-portfolio:v1";
 const DIGEST_DOMAIN: &[u8] = b"fa:aging-portfolio-digest:v1";
 const MAX_ACCOUNTS: usize = 4096;
+const MAX_CHART_ACCOUNTS: usize = 1_000_000;
 const MAX_DETAIL_ROWS: usize = 100_000;
 
 /// The exact accounting question, distinct from disclosure authority.
@@ -222,20 +223,35 @@ pub(super) fn replay(
     control_rows: Vec<ReportRow>,
     units: &[u32],
 ) -> Result<(VerifiedAgingPortfolio, Vec<u8>), ReportError> {
-    if schema.accounts.len() > MAX_ACCOUNTS {
+    if schema.accounts.len() > MAX_CHART_ACCOUNTS {
         return Err(failed(
             "bounded_input",
-            "portfolio historical chart exceeds 4096 accounts",
+            "portfolio historical chart exceeds 1000000 accounts",
         ));
     }
     let selected: BTreeSet<u128> = match &certificate.scope {
-        AgingPortfolioScope::AllPosting => schema
-            .accounts
-            .iter()
-            .filter(|(_, account)| account.is_leaf)
-            .map(|(id, _)| *id)
-            .collect(),
+        AgingPortfolioScope::AllPosting => {
+            let mut ids = BTreeSet::new();
+            for (&id, account) in &schema.accounts {
+                if account.is_leaf {
+                    if ids.len() == MAX_ACCOUNTS {
+                        return Err(failed(
+                            "bounded_input",
+                            "portfolio AllPosting scope exceeds MAX_ACCOUNTS (4096 posting leaves)",
+                        ));
+                    }
+                    ids.insert(id);
+                }
+            }
+            ids
+        }
         AgingPortfolioScope::Selected(accounts) => {
+            if accounts.len() > MAX_ACCOUNTS {
+                return Err(failed(
+                    "bounded_input",
+                    "portfolio Selected scope exceeds MAX_ACCOUNTS (4096 accounts)",
+                ));
+            }
             for id in accounts {
                 if !schema.accounts.get(id).is_some_and(|a| a.is_leaf) {
                     return Err(failed(
@@ -678,5 +694,158 @@ mod tests {
                 assert!(err.detail.contains("MAX_DETAIL_ROWS"), "{err:?}");
             }
         }
+    }
+
+    #[test]
+    fn portfolio_account_cap_counts_after_filtering_and_enforces_exact_boundaries() {
+        const AR: u128 = 1;
+        const USD: u32 = 1;
+        let make_account = |id: u128, is_leaf: bool| metadata::Account {
+            code: format!("{id:06}"),
+            name: format!("Acct {id}"),
+            account_type: 1,
+            normal_balance: 0,
+            is_leaf,
+            unit_policy: -1,
+            limit: None,
+            created_at: 1,
+        };
+        let empty_aging = VerifiedAging {
+            book_id: [1; 16],
+            known_at: 2,
+            effective_through: 20_500,
+            account_filter: None,
+            source_certificate_digest: [2; 32],
+            bands: vec![VerifiedAgingBand {
+                lower_inclusive: 0,
+                upper_inclusive: None,
+            }],
+            items: Vec::new(),
+            cells: Vec::new(),
+            totals: Vec::new(),
+        };
+        let aging_cert = aging::Certificate {
+            source: &[],
+            effective_through: 20_500,
+            upper_bounds: Vec::new(),
+            output: &[],
+            digest: [3; 32],
+        };
+
+        // 1. Selected([AR]) must verify even when total schema accounts > MAX_ACCOUNTS.
+        let mut big_schema = metadata::Schema::default();
+        for id in 1..=(MAX_ACCOUNTS as u128 + 10) {
+            big_schema.accounts.insert(id, make_account(id, true));
+        }
+        let mut uncovered: Vec<_> = (2..=(MAX_ACCOUNTS as u128 + 10))
+            .map(|id| open_items::account(id, &big_schema).unwrap())
+            .collect();
+        uncovered.sort_by(|a, b| a.code.cmp(&b.code));
+        let selected_report = VerifiedAgingPortfolio {
+            book_id: [1; 16],
+            scope: AgingPortfolioScope::Selected(vec![AR]),
+            known_at: 2,
+            effective_through: 20_500,
+            upper_bounds: Vec::new(),
+            accounts: vec![VerifiedAgingPortfolioAccount {
+                account: open_items::account(AR, &big_schema).unwrap(),
+                rows: Vec::new(),
+            }],
+            uncovered_accounts: uncovered,
+            aging_certificate_digest: [3; 32],
+            control_certificate_digest: [4; 32],
+        };
+        let selected_output = encode(&selected_report);
+        let selected_cert = Certificate {
+            scope: AgingPortfolioScope::Selected(vec![AR]),
+            aging: &[],
+            control: &[],
+            output: &selected_output,
+            digest: [5; 32],
+        };
+        let (verified, _) = replay(
+            &selected_cert,
+            &aging_cert,
+            [4; 32],
+            &big_schema,
+            empty_aging.clone(),
+            Vec::new(),
+            &[USD],
+        )
+        .expect("Selected([AR]) must verify on a >4096-account chart");
+        assert_eq!(verified.accounts.len(), 1);
+        assert_eq!(verified.uncovered_accounts.len(), MAX_ACCOUNTS + 9);
+
+        // AllPosting on > MAX_ACCOUNTS posting leaves must fail bounded_input.
+        let all_over_cert = Certificate {
+            scope: AgingPortfolioScope::AllPosting,
+            aging: &[],
+            control: &[],
+            output: &[],
+            digest: [5; 32],
+        };
+        let err = replay(
+            &all_over_cert,
+            &aging_cert,
+            [4; 32],
+            &big_schema,
+            empty_aging.clone(),
+            Vec::new(),
+            &[USD],
+        )
+        .expect_err("AllPosting with > MAX_ACCOUNTS posting leaves must fail");
+        assert_eq!(err.predicate, "bounded_input");
+        assert!(err.detail.contains("MAX_ACCOUNTS"), "{err:?}");
+
+        // 2. AllPosting with exact MAX_ACCOUNTS posting leaves + 100 summary accounts
+        //    (total schema.accounts > MAX_ACCOUNTS) must verify cleanly.
+        let mut mixed_schema = metadata::Schema::default();
+        for id in 1..=(MAX_ACCOUNTS as u128) {
+            mixed_schema.accounts.insert(id, make_account(id, true));
+        }
+        for s in 1..=100u128 {
+            mixed_schema
+                .accounts
+                .insert(100_000 + s, make_account(100_000 + s, false));
+        }
+        assert!(mixed_schema.accounts.len() > MAX_ACCOUNTS);
+        let mut all_accounts: Vec<_> = (1..=(MAX_ACCOUNTS as u128))
+            .map(|id| VerifiedAgingPortfolioAccount {
+                account: open_items::account(id, &mixed_schema).unwrap(),
+                rows: Vec::new(),
+            })
+            .collect();
+        all_accounts.sort_by(|a, b| a.account.code.cmp(&b.account.code));
+        let all_report = VerifiedAgingPortfolio {
+            book_id: [1; 16],
+            scope: AgingPortfolioScope::AllPosting,
+            known_at: 2,
+            effective_through: 20_500,
+            upper_bounds: Vec::new(),
+            accounts: all_accounts,
+            uncovered_accounts: Vec::new(),
+            aging_certificate_digest: [3; 32],
+            control_certificate_digest: [4; 32],
+        };
+        let all_output = encode(&all_report);
+        let all_cert = Certificate {
+            scope: AgingPortfolioScope::AllPosting,
+            aging: &[],
+            control: &[],
+            output: &all_output,
+            digest: [5; 32],
+        };
+        let (verified_all, _) = replay(
+            &all_cert,
+            &aging_cert,
+            [4; 32],
+            &mixed_schema,
+            empty_aging,
+            Vec::new(),
+            &[USD],
+        )
+        .expect("AllPosting at exact MAX_ACCOUNTS leaves with summary headers must verify");
+        assert_eq!(verified_all.accounts.len(), MAX_ACCOUNTS);
+        assert!(verified_all.uncovered_accounts.is_empty());
     }
 }

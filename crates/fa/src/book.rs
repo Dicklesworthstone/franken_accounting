@@ -477,9 +477,15 @@ impl BookError {
                     KernelError::EngagementSourceChanged { .. },
                 )),
             ) => fa_journal::exit::REFUSAL,
-            Self::Registers(fa_registers::RegisterError::Capacity(_))
+            Self::Registers(fa_registers::RegisterError::StaleFold)
             | Self::Lantern(fa_lantern::LanternError::Register(
-                fa_registers::RegisterError::Capacity(_),
+                fa_registers::RegisterError::StaleFold,
+            )) => fa_journal::exit::CONFLICT,
+            Self::Registers(
+                fa_registers::RegisterError::Capacity(_) | fa_registers::RegisterError::Overflow,
+            )
+            | Self::Lantern(fa_lantern::LanternError::Register(
+                fa_registers::RegisterError::Capacity(_) | fa_registers::RegisterError::Overflow,
             )) => fa_journal::exit::REFUSAL,
             Self::Registers(fa_registers::RegisterError::InvalidSelection(_))
             | Self::Lantern(
@@ -529,6 +535,29 @@ impl BookError {
             | Self::Lantern(fa_lantern::LanternError::Register(
                 fa_registers::RegisterError::Capacity(diagnosis),
             )) => Some(diagnosis.refusal()),
+            Self::Registers(fa_registers::RegisterError::PendingHoldLimit { period, count })
+            | Self::Lantern(fa_lantern::LanternError::Register(
+                fa_registers::RegisterError::PendingHoldLimit { period, count },
+            )) => Some(
+                Refusal::new(
+                    fa_journal::refusal::code::REGISTER_CAPACITY,
+                    fa_journal::exit::REFUSAL,
+                    format!(
+                        "period `{period}` has {count} unresolved holds and its register snapshot can carry at most {}",
+                        fa_model::limits::MAX_BATCH_ENTRIES
+                    ),
+                    "plan §5.4; limits.toml max_batch_entries (period unresolved-hold snapshot capacity)",
+                    format!(
+                        "resolve pending holds in period `{period}` down to at most {} (via `fa resolve` or `fa sweep expiry`), then retry register maintenance",
+                        fa_model::limits::MAX_BATCH_ENTRIES
+                    ),
+                )
+                .at("period", period.as_str()),
+            ),
+            Self::Registers(fa_registers::RegisterError::Write(error))
+            | Self::Lantern(fa_lantern::LanternError::Register(
+                fa_registers::RegisterError::Write(error),
+            )) => substrate_write_refusal(error),
             Self::KeyFilePermissions {
                 path,
                 mode,
@@ -654,18 +683,14 @@ fn kernel_refusal(error: &KernelError) -> Option<Refusal> {
     substrate_capacity_refusal(error)
 }
 
-/// Classify substrate row-storage and transaction-budget limits as typed
-/// catalog refusals (never exit 5 foundation failures), while leaving genuine
-/// storage/I/O/corruption errors as `None` (`fa-7mhm`).
-fn substrate_capacity_refusal(error: &KernelError) -> Option<Refusal> {
-    use fgdb::{WriteError, WriteTxnError};
+/// Classify substrate write-admission and partition-root capacity limits as
+/// typed catalog refusals (never exit 5 foundation failures), while leaving
+/// genuine storage/I/O/corruption write errors as `None` (`fa-7mhm`).
+fn substrate_write_refusal(error: &fgdb::WriteError) -> Option<Refusal> {
+    use fgdb::WriteError;
 
     match error {
-        KernelError::Write(WriteError::VertexStorageAdmission { vid, source })
-        | KernelError::Txn(WriteTxnError::Write(WriteError::VertexStorageAdmission {
-            vid,
-            source,
-        })) => Some(Refusal::new(
+        WriteError::VertexStorageAdmission { vid, source } => Some(Refusal::new(
             fa_journal::refusal::code::STRUCTURE,
             fa_journal::exit::USAGE,
             format!(
@@ -675,11 +700,7 @@ fn substrate_capacity_refusal(error: &KernelError) -> Option<Refusal> {
             "plan §4.2 / §5.8; fa-7mhm / fa-nd7g (substrate single-row storage bound)",
             "split the payload into smaller entries or chunks, or store oversized attachments via chunked object routes (`fa document add`)",
         )),
-        KernelError::Write(WriteError::EdgeStorageAdmission { eid, source })
-        | KernelError::Txn(WriteTxnError::Write(WriteError::EdgeStorageAdmission {
-            eid,
-            source,
-        })) => Some(Refusal::new(
+        WriteError::EdgeStorageAdmission { eid, source } => Some(Refusal::new(
             fa_journal::refusal::code::STRUCTURE,
             fa_journal::exit::USAGE,
             format!(
@@ -689,6 +710,27 @@ fn substrate_capacity_refusal(error: &KernelError) -> Option<Refusal> {
             "plan §4.2 / §5.8; fa-7mhm (substrate edge-row storage bound)",
             "split the mutation or reduce per-edge properties so each edge sidecar row stays within the substrate row limit",
         )),
+        WriteError::RootCapacity(exceeded) => Some(Refusal::new(
+            fa_journal::refusal::code::BATCH_BYTE_BUDGET,
+            fa_journal::exit::REFUSAL,
+            format!("transaction exceeded substrate partition root capacity: {exceeded}"),
+            "plan §5.8; fa-7mhm (substrate partition root capacity)",
+            "split the batch into smaller commits (`fa batch <batch.json>`) so each commit stays within the partition root reference ceiling",
+        )),
+        _ => None,
+    }
+}
+
+/// Classify substrate row-storage and transaction-budget limits as typed
+/// catalog refusals (never exit 5 foundation failures), while leaving genuine
+/// storage/I/O/corruption errors as `None` (`fa-7mhm`).
+fn substrate_capacity_refusal(error: &KernelError) -> Option<Refusal> {
+    use fgdb::WriteTxnError;
+
+    match error {
+        KernelError::Write(write) | KernelError::Txn(WriteTxnError::Write(write)) => {
+            substrate_write_refusal(write)
+        }
         KernelError::Txn(WriteTxnError::OrderedWriteBudgetExceeded { limit, required }) => {
             Some(Refusal::new(
                 fa_journal::refusal::code::BATCH_BYTE_BUDGET,
@@ -707,16 +749,6 @@ fn substrate_capacity_refusal(error: &KernelError) -> Option<Refusal> {
             "plan §5.8; fa-7mhm (substrate savepoint budget)",
             "split the operation into smaller batches so nested savepoints stay within the substrate limit",
         )),
-        KernelError::Write(WriteError::RootCapacity(exceeded))
-        | KernelError::Txn(WriteTxnError::Write(WriteError::RootCapacity(exceeded))) => {
-            Some(Refusal::new(
-                fa_journal::refusal::code::BATCH_BYTE_BUDGET,
-                fa_journal::exit::REFUSAL,
-                format!("transaction exceeded substrate partition root capacity: {exceeded}"),
-                "plan §5.8; fa-7mhm (substrate partition root capacity)",
-                "split the batch into smaller commits (`fa batch <batch.json>`) so each commit stays within the partition root reference ceiling",
-            ))
-        }
         _ => None,
     }
 }
