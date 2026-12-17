@@ -3,12 +3,12 @@
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-DOCS_SYNC = ROOT / "scripts" / "docs_sync_check.sh"
 TRUNK_AUDIT = ROOT / "scripts" / "trunk_audit.sh"
 
 MINIMAL_REGISTRY = """[global]
@@ -36,11 +36,22 @@ def _git(repo: pathlib.Path, *args: str, date: str | None = None) -> str:
     return proc.stdout.strip()
 
 
+def _docs_sync(repo: pathlib.Path, *options: str) -> subprocess.CompletedProcess[str]:
+    # gate_init fingerprints cwd and gate_verdict runs in the script's project.
+    # Both must be the fixture whose documents and Git notes are under test.
+    return subprocess.run(
+        ["bash", "scripts/docs_sync_check.sh", *options, str(repo)],
+        cwd=repo, capture_output=True, text=True,
+    )
+
+
 def _init_fixture(base: pathlib.Path, status_line: str, commit_date: str) -> pathlib.Path:
     repo = base / "repo"
     repo.mkdir()
     (repo / "registries").mkdir()
-    (repo / "scripts").mkdir()
+    (repo / "scripts/lib").mkdir(parents=True)
+    for script in ("scripts/docs_sync_check.sh", "scripts/lib/gate_verdict.sh"):
+        shutil.copyfile(ROOT / script, repo / script)
     (repo / "registries" / "verbs.toml").write_text(MINIMAL_REGISTRY, encoding="utf-8")
     (repo / "scripts" / "check.sh").write_text("# CANONICAL_STEPS: fmt\n", encoding="utf-8")
     (repo / "AGENTS.md").write_text("<!-- check-sh-steps: fmt -->\n", encoding="utf-8")
@@ -76,7 +87,7 @@ class DocsSyncAndTrunkAuditTest(unittest.TestCase):
                 )
 
             def check(expected: int) -> None:
-                res = subprocess.run(["bash", str(DOCS_SYNC), str(repo)], capture_output=True, text=True)
+                res = _docs_sync(repo)
                 self.assertEqual(res.returncode, expected, res.stdout + res.stderr)
                 if expected:
                     self.assertIn(cited[:12], res.stdout + res.stderr)
@@ -108,11 +119,7 @@ class DocsSyncAndTrunkAuditTest(unittest.TestCase):
                 f"Verified at {c1[:12]} (2026-12-09): PASS\n> **Status (2026-12-09):** fixture\n## TL;DR\n",
                 encoding="utf-8",
             )
-            res = subprocess.run(
-                ["bash", str(DOCS_SYNC), str(repo)],
-                capture_output=True,
-                text=True,
-            )
+            res = _docs_sync(repo)
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertIn("no refs/notes/fa-verdict note present", res.stdout + res.stderr)
 
@@ -131,11 +138,7 @@ class DocsSyncAndTrunkAuditTest(unittest.TestCase):
                 ),
                 c1,
             )
-            res = subprocess.run(
-                ["bash", str(DOCS_SYNC), str(repo)],
-                capture_output=True,
-                text=True,
-            )
+            res = _docs_sync(repo)
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertIn("lacks an authentic Rust test PASS witness", res.stdout + res.stderr)
 
@@ -154,11 +157,7 @@ class DocsSyncAndTrunkAuditTest(unittest.TestCase):
                 ),
                 c1,
             )
-            res = subprocess.run(
-                ["bash", str(DOCS_SYNC), str(repo)],
-                capture_output=True,
-                text=True,
-            )
+            res = _docs_sync(repo)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
 
             # Negative control 3: non-ancestor commit SHA cited in Verified at ... PASS must fail.
@@ -170,11 +169,7 @@ class DocsSyncAndTrunkAuditTest(unittest.TestCase):
                 f"Verified at {side_sha[:12]} (2026-12-09): PASS\n> **Status (2026-12-09):** fixture\n## TL;DR\n",
                 encoding="utf-8",
             )
-            res = subprocess.run(
-                ["bash", str(DOCS_SYNC), str(repo)],
-                capture_output=True,
-                text=True,
-            )
+            res = _docs_sync(repo)
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertIn("not an ancestor of HEAD", res.stdout + res.stderr)
 
@@ -184,11 +179,7 @@ class DocsSyncAndTrunkAuditTest(unittest.TestCase):
                 encoding="utf-8",
             )
             _git(repo, "commit", "-q", "--allow-empty", "-m", "advance 16d", date="2026-12-25T12:00:00Z")
-            res = subprocess.run(
-                ["bash", str(DOCS_SYNC), str(repo)],
-                capture_output=True,
-                text=True,
-            )
+            res = _docs_sync(repo)
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             self.assertIn("16 days", res.stdout + res.stderr)
 
@@ -196,19 +187,11 @@ class DocsSyncAndTrunkAuditTest(unittest.TestCase):
                 f"Verified at {c1[:12]} (2026-12-09): RED\n> **Status (2026-12-09):** fixture\n## TL;DR\n",
                 encoding="utf-8",
             )
-            res_default_red = subprocess.run(
-                ["bash", str(DOCS_SYNC), str(repo)],
-                capture_output=True,
-                text=True,
-            )
+            res_default_red = _docs_sync(repo)
             self.assertEqual(res_default_red.returncode, 0, res_default_red.stdout + res_default_red.stderr)
             self.assertIn("DOCS_SYNC_STALE_VERDICT", res_default_red.stdout)
 
-            res_strict_red = subprocess.run(
-                ["bash", str(DOCS_SYNC), "--require-fresh-verdict", str(repo)],
-                capture_output=True,
-                text=True,
-            )
+            res_strict_red = _docs_sync(repo, "--require-fresh-verdict")
             self.assertEqual(res_strict_red.returncode, 1, res_strict_red.stdout + res_strict_red.stderr)
             self.assertIn("readme-verdict-stale", res_strict_red.stdout + res_strict_red.stderr)
 
