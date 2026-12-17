@@ -271,6 +271,7 @@ fn short_lived_connections_do_not_exhaust_the_serving_runtime() {
         cwd: None,
         stdin: None,
         token: None,
+        work_witness: false,
     };
     // start() inherits stderr, so per-connection diagnostics cannot fill an
     // undrained pipe and turn the regression into a logging deadlock.
@@ -401,6 +402,7 @@ fn fiscal_year_launch_maintains_future_created_periods_and_posted_amounts_over_t
             cwd: None,
             stdin: Some(br#"{"effective_date":"2027-01-05","idempotency_key":"fiscal-cohort-rent","legs":[{"side":"debit","account":"6000","amount":"1.00 USD"},{"side":"credit","account":"1000","amount":"1.00 USD"}]}"#.to_vec()),
             token: None,
+            work_witness: false,
         }, &reg.daemon).unwrap();
         assert_eq!(posted.exit, 0, "{}{}", posted.stdout, posted.stderr);
         assert_eq!(checked(&posted.stdout), vec!["posted"]);
@@ -782,6 +784,7 @@ fn stdin_and_relative_paths_travel_with_the_request() {
             cwd: cwd.map(|c| c.display().to_string()),
             stdin: stdin.map(|s| s.as_bytes().to_vec()),
             token: None,
+            work_witness: false,
         };
         assert_eq!(
             reg.check_line(&request.to_json(reg.daemon.protocol).render()),
@@ -987,6 +990,7 @@ fn every_daemon_event_is_emitted_and_fad_refuses_what_it_does_not_know() {
         cwd: None,
         stdin: None,
         token: None,
+        work_witness: false,
     };
     let response =
         client::call(&book.join(&reg.daemon.socket), &request, &reg.daemon).expect("fad answers");
@@ -1185,6 +1189,7 @@ fn concurrent_slow_client_does_not_starve_other_clients_and_unauthorized_stop_is
         cwd: None,
         stdin: None,
         token: None,
+        work_witness: false,
     };
     let frame_a = encode(
         req_a.to_json(reg.daemon.protocol).render().as_bytes(),
@@ -1263,6 +1268,7 @@ fn concurrent_slow_client_does_not_starve_other_clients_and_unauthorized_stop_is
             cwd: None,
             stdin: None,
             token: None,
+            work_witness: false,
         },
         &reg.daemon,
     )
@@ -1544,6 +1550,7 @@ fn fad_confinement_refuses_host_file_paths_without_files_root_and_rejects_escape
         cwd: Some(outside_dir.display().to_string()),
         stdin: None,
         token: None,
+        work_witness: false,
     };
     let wire_bytes = fa_cli::wire::encode(
         hostile_req.to_json(reg.daemon.protocol).render().as_bytes(),
@@ -1612,6 +1619,7 @@ fn fad_confinement_refuses_host_file_paths_without_files_root_and_rejects_escape
         cwd: Some(sub.display().to_string()),
         stdin: None,
         token: None,
+        work_witness: false,
     };
     let mut sub_client =
         std::os::unix::net::UnixStream::connect(&sock_path).expect("connect raw socket");
@@ -2251,6 +2259,7 @@ fn token_sessions_through_fad_bind_each_request_to_its_holder() {
             cwd: None,
             stdin: None,
             token: Some(tok_a_bytes),
+            work_witness: false,
         };
         let req2 = Request {
             op: Op::Run,
@@ -2263,6 +2272,7 @@ fn token_sessions_through_fad_bind_each_request_to_its_holder() {
             cwd: None,
             stdin: None,
             token: None,
+            work_witness: false,
         };
         let req3 = Request {
             op: Op::Run,
@@ -2275,6 +2285,7 @@ fn token_sessions_through_fad_bind_each_request_to_its_holder() {
             cwd: None,
             stdin: None,
             token: Some(tok_b_bytes),
+            work_witness: false,
         };
         let mut stream = UnixStream::connect(&socket).expect("connect to fad");
         for req in [&req1, &req2, &req3] {
@@ -3905,4 +3916,128 @@ fn stopping_an_mcp_hosted_daemon_exits_cleanly() {
         transport.is_empty(),
         "the MCP transport carries no fad event: {transport}"
     );
+}
+
+/// fa-0hs4.6: real `fad` daemon process serves `work_witness = true` requests
+/// over the live Unix socket, emitting a schema-validated `work` object with
+/// `posture == "fad"`, zero full vertex/edge scans on warm two-leg posts, and
+/// `rows_read` independent of book size while leaving unwitnessed envelopes
+/// byte-identical without a `work` field.
+#[test]
+fn fad_emits_bounded_counted_work_witness_over_the_real_socket() {
+    use fa_cli::json::{self, Json};
+    let dir = tmp("work-witness");
+    let (book, oid) = book(&dir);
+    let b = book.display().to_string();
+    let reg = registry().expect("verbs.toml");
+    let socket = book.join(&reg.daemon.socket);
+    let daemon = start(&book);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let call_witnessed = |argv: &[&str], stdin: Option<&str>, work_witness: bool| {
+            let req = Request {
+                op: Op::Run,
+                argv: argv.iter().map(|a| (*a).to_string()).collect(),
+                cwd: Some(dir.display().to_string()),
+                stdin: stdin.map(|s| s.as_bytes().to_vec()),
+                token: None,
+                work_witness,
+            };
+            assert_eq!(
+                reg.check_line(&req.to_json(reg.daemon.protocol).render()),
+                Ok("fad_request")
+            );
+            let resp = client::call(&socket, &req, &reg.daemon).expect("fad answers");
+            assert_eq!(
+                resp.exit, 0,
+                "argv={argv:?}\n{}\n{}",
+                resp.stdout, resp.stderr
+            );
+            checked(&resp.stdout);
+            json::parse(resp.stdout.lines().last().expect("robot line")).expect("json")
+        };
+
+        // Plain request omits `work`; witnessed request carries `work` with identical `data`.
+        let plain_tb = call_witnessed(
+            &["tb", "--period", "FY2026-P03", "--book", &b, "--json"],
+            None,
+            false,
+        );
+        assert!(plain_tb.get("work").is_none());
+        let witnessed_tb = call_witnessed(
+            &["tb", "--period", "FY2026-P03", "--book", &b, "--json"],
+            None,
+            true,
+        );
+        assert_eq!(plain_tb.get("data"), witnessed_tb.get("data"));
+        let tb_work = witnessed_tb
+            .get("work")
+            .expect("work object on witnessed tb");
+        assert_eq!(tb_work.get("posture"), Some(&Json::Str("fad".into())));
+
+        // Warm up carried history, then measure a resident two-leg post at small size.
+        let post = |key: &str| {
+            let body = format!(
+                r#"{{"effective_date":"2026-03-18","idempotency_key":"{key}","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"5.00 USD"}},{{"side":"credit","account":"1000","amount":"5.00 USD"}}]}}"#
+            );
+            call_witnessed(
+                &["post", "--intent", "-", "--book", &b, "--json"],
+                Some(&body),
+                true,
+            )
+        };
+        let _ = post("fad-witness-warmup");
+        let small = post("fad-witness-small");
+
+        // Grow book by 60 entries in a batch through the live daemon.
+        let mut intents = Vec::with_capacity(60);
+        for i in 0..60usize {
+            intents.push(format!(
+                r#"{{"effective_date":"2026-03-19","idempotency_key":"fad-witness-b-{i}","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"1.{:02} USD"}},{{"side":"credit","account":"1000","amount":"1.{:02} USD"}}]}}"#,
+                (i % 90) + 1,
+                (i % 90) + 1
+            ));
+        }
+        let batch_body = format!(
+            r#"{{"idempotency_key":"fad-witness-batch","intents":[{}]}}"#,
+            intents.join(",")
+        );
+        call_witnessed(
+            &["batch", "--intent", "-", "--book", &b, "--json"],
+            Some(&batch_body),
+            true,
+        );
+
+        let large = post("fad-witness-large");
+        let counter = |line: &Json, k: &str| -> i128 {
+            match line.get("work").and_then(|w| w.get(k)) {
+                Some(Json::Int(n)) => *n,
+                other => panic!("missing work.{k}: {other:?} in {}", line.render()),
+            }
+        };
+        for line in [&small, &large] {
+            assert_eq!(
+                line.get("work").and_then(|w| w.get("posture")),
+                Some(&Json::Str("fad".into()))
+            );
+            assert_eq!(counter(line, "vertex_scans"), 0, "{}", line.render());
+            assert_eq!(counter(line, "edge_scans"), 0, "{}", line.render());
+            assert!(counter(line, "rows_hashed") > 0, "{}", line.render());
+            assert!(counter(line, "staged_bytes") > 0, "{}", line.render());
+        }
+        let small_reads = counter(&small, "rows_read");
+        let large_reads = counter(&large, "rows_read");
+        assert!(
+            large_reads <= small_reads + 4,
+            "resident post rows_read grew with book size: small={small_reads}, large={large_reads}"
+        );
+    }));
+
+    let (stop_code, stopped, stop_err) = fad(&["stop", "--book", &b, "--json"]);
+    let (exit, rest) = daemon.finish();
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    assert_eq!(stop_code, 0, "{stopped}\n{stop_err}");
+    assert_eq!(exit, 0, "{rest}");
 }

@@ -253,6 +253,10 @@ pub struct Request {
     /// daemon binds this request to the token's principal and journaled
     /// capability instead of the embedded-owner posture.
     pub token: Option<Vec<u8>>,
+    /// When true (`FA_WORK_WITNESS=1`, bead `fa-0hs4.6`), the daemon emits the
+    /// counted-work witness under the robot envelope's `work` field. Omitted
+    /// from wire frames when false so legacy frames stay byte-identical.
+    pub work_witness: bool,
 }
 
 /// A `fad_response` frame.
@@ -328,7 +332,7 @@ pub fn from_hex(text: &str) -> Option<Vec<u8>> {
 impl Request {
     #[must_use]
     pub fn to_json(&self, protocol: i128) -> Json {
-        obj(vec![
+        let mut fields = vec![
             ("event", s("fad_request")),
             ("v", Json::Int(protocol)),
             ("op", s(self.op.name())),
@@ -342,7 +346,11 @@ impl Request {
                 "token",
                 self.token.as_ref().map_or(Json::Null, |b| s(to_hex(b))),
             ),
-        ])
+        ];
+        if self.work_witness {
+            fields.push(("work_witness", Json::Bool(true)));
+        }
+        obj(fields)
     }
 
     pub fn from_json(v: &Json, protocol: i128) -> Result<Self, FrameError> {
@@ -378,12 +386,22 @@ impl Request {
                 ));
             }
         };
+        let work_witness = match v.get("work_witness") {
+            None => false,
+            Some(Json::Bool(b)) => *b,
+            Some(_) => {
+                return Err(FrameError::Malformed(
+                    "`work_witness` must be a boolean".into(),
+                ));
+            }
+        };
         Ok(Self {
             op,
             argv,
             cwd: opt_text(v, "cwd")?.map(str::to_string),
             stdin,
             token,
+            work_witness,
         })
     }
 }
@@ -556,18 +574,39 @@ mod tests {
             cwd: None,
             stdin: None,
             token: Some(vec![0xfa, 0x00, 0x7e]),
+            work_witness: false,
         };
         let wire = req.to_json(1).render();
         assert!(wire.contains("\"token\":\"fa007e\""), "{wire}");
+        assert!(!wire.contains("work_witness"), "{wire}");
         let back = Request::from_json(&canonical(wire.as_bytes()).expect("canonical"), 1);
         assert_eq!(back, Ok(req));
+        let witnessed = Request {
+            op: Op::Run,
+            argv: vec!["tb".into()],
+            cwd: None,
+            stdin: None,
+            token: None,
+            work_witness: true,
+        };
+        let witnessed_wire = witnessed.to_json(1).render();
+        assert!(
+            witnessed_wire.contains("\"work_witness\":true"),
+            "{witnessed_wire}"
+        );
+        assert_eq!(
+            Request::from_json(&canonical(witnessed_wire.as_bytes()).expect("canonical"), 1),
+            Ok(witnessed)
+        );
         let legacy =
             br#"{"argv":[],"cwd":null,"event":"fad_request","op":"run","stdin":null,"v":1}"#;
         let back = Request::from_json(&canonical(legacy).expect("canonical"), 1).unwrap();
         assert_eq!(back.token, None);
+        assert!(!back.work_witness);
         for bad in [
             &br#"{"argv":[],"cwd":null,"event":"fad_request","op":"run","stdin":null,"token":"FA","v":1}"#[..],
             br#"{"argv":[],"cwd":null,"event":"fad_request","op":"run","stdin":null,"token":7,"v":1}"#,
+            br#"{"argv":[],"cwd":null,"event":"fad_request","op":"run","stdin":null,"v":1,"work_witness":"1"}"#,
         ] {
             assert!(Request::from_json(&canonical(bad).expect("canonical"), 1).is_err());
         }
@@ -581,6 +620,7 @@ mod tests {
             cwd: Some("/tmp/x".into()),
             stdin: Some(vec![0, 1, 0xfe]),
             token: None,
+            work_witness: false,
         };
         let wire = req.to_json(1).render();
         let back = Request::from_json(&canonical(wire.as_bytes()).expect("canonical"), 1);
@@ -600,6 +640,7 @@ mod tests {
             cwd: None,
             stdin: None,
             token: None,
+            work_witness: false,
         }
         .to_json(2);
         assert!(Request::from_json(&other_protocol, 1).is_err());

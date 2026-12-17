@@ -458,6 +458,43 @@ pub struct At {
 /// constructor leaves `certificate` null; certified reports bind their
 /// retained replay certificate per event. A daemon wire frame is its own
 /// flat object, never a robot line.
+/// Whether the counted-work witness is requested via `FA_WORK_WITNESS=1` (`fa-0hs4.6`).
+#[must_use]
+pub fn env_work_witness() -> bool {
+    std::env::var("FA_WORK_WITNESS").as_deref() == Ok("1")
+}
+
+fn work_witness_json(posture: &str, census: fa_journal::op_witness::RawOpCensus) -> Json {
+    obj(vec![
+        ("posture", s(posture)),
+        ("rows_read", Json::Int(i128::from(census.rows_read()))),
+        ("rows_hashed", Json::Int(i128::from(census.rows_hashed))),
+        ("staged_bytes", Json::Int(i128::from(census.staged_bytes))),
+        ("point_reads", Json::Int(i128::from(census.point_reads))),
+        ("witnesses", Json::Int(i128::from(census.witnesses))),
+        ("vertex_scans", Json::Int(i128::from(census.vertex_scans))),
+        ("scanned_rows", Json::Int(i128::from(census.scanned_rows))),
+        ("edge_scans", Json::Int(i128::from(census.edge_scans))),
+        ("scanned_edges", Json::Int(i128::from(census.scanned_edges))),
+        (
+            "register_cell_touches",
+            Json::Int(i128::from(census.register_cell_touches)),
+        ),
+        (
+            "verify_cells_checked",
+            Json::Int(i128::from(census.verify_cells_checked)),
+        ),
+        (
+            "verify_legs_folded",
+            Json::Int(i128::from(census.verify_legs_folded)),
+        ),
+        (
+            "snapshot_frontier_scans",
+            Json::Int(i128::from(census.snapshot_frontier_scans)),
+        ),
+    ])
+}
+
 #[must_use]
 pub fn robot_line(event: &str, data: Json, at: Option<&At>, warnings: &[String]) -> Json {
     robot_line_with_actions(
@@ -470,6 +507,7 @@ pub fn robot_line(event: &str, data: Json, at: Option<&At>, warnings: &[String])
             certificate: None,
             time_selection: None,
             authority: owner_envelope(None),
+            work: None,
         },
     )
 }
@@ -478,6 +516,7 @@ struct RobotMetadata<'a> {
     certificate: Option<&'a str>,
     time_selection: Option<&'a fa::InstantSelection>,
     authority: Json,
+    work: Option<(&'static str, fa_journal::op_witness::RawOpCensus)>,
 }
 
 fn robot_line_with_actions(
@@ -501,7 +540,7 @@ fn robot_line_with_actions(
             .iter()
             .map(|(command, why)| obj(vec![("command", s(command)), ("why", s(why))])),
     );
-    obj(vec![
+    let mut envelope = vec![
         ("v", Json::Int(verbs::ENVELOPE_VERSION)),
         ("event", s(event)),
         ("book", at.map_or(Json::Null, |a| s(&a.book))),
@@ -526,7 +565,11 @@ fn robot_line_with_actions(
         ("authority", metadata.authority),
         ("warnings", Json::Arr(warnings.iter().map(s).collect())),
         ("next_actions", Json::Arr(next_actions)),
-    ])
+    ];
+    if let Some((posture, census)) = metadata.work {
+        envelope.push(("work", work_witness_json(posture, census)));
+    }
+    obj(envelope)
 }
 
 /// Point `said`'s coordinate at `book`'s head now, keeping a narrowed
@@ -574,6 +617,7 @@ pub(crate) struct Out {
     sink: Sink,
     stdout_failure: Cell<Option<std::io::ErrorKind>>,
     said: Rc<RefCell<Said>>,
+    work_witness_posture: Option<&'static str>,
 }
 
 impl Out {
@@ -601,6 +645,11 @@ impl Out {
                 authority.is_some_and(|a| a.profile() == crate::authority::LaunchProfile::Agent);
             said.can_confirm = authority.is_some_and(LaunchAuthority::can_confirm);
         }
+        self
+    }
+
+    fn with_work_witness(mut self, posture: Option<&'static str>) -> Self {
+        self.work_witness_posture = posture;
         self
     }
 
@@ -644,6 +693,7 @@ impl Out {
             },
             stdout_failure: Cell::new(None),
             said: Rc::new(RefCell::new(Said::default())),
+            work_witness_posture: None,
         }
     }
 
@@ -792,6 +842,9 @@ impl Out {
                         .clone()
                         .or_else(|| said.issuer_authority.clone())
                         .unwrap_or_else(|| owner_envelope(said.owner_principal.as_deref())),
+                    work: self.work_witness_posture.and_then(|posture| {
+                        fa_journal::op_witness::snapshot().map(|census| (posture, census))
+                    }),
                 },
             );
             match self.format {
@@ -883,6 +936,30 @@ pub fn run_for_daemon(
     stdin: Stdin,
     capture: bool,
 ) -> (u8, Captured) {
+    run_for_daemon_with_witness(
+        argv,
+        book,
+        dir,
+        files_root,
+        client_cwd,
+        stdin,
+        env_work_witness(),
+        capture,
+    )
+}
+
+/// [`run_for_daemon`] with an explicit counted-work witness switch (`fa-0hs4.6`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_for_daemon_with_witness(
+    argv: &[String],
+    book: &mut Book,
+    dir: PathBuf,
+    files_root: Option<PathBuf>,
+    client_cwd: Option<PathBuf>,
+    stdin: Stdin,
+    work_witness: bool,
+    capture: bool,
+) -> (u8, Captured) {
     let daemon_files = DaemonFiles {
         book_dir: dir.clone(),
         files_root: files_root.clone(),
@@ -891,13 +968,15 @@ pub fn run_for_daemon(
         cwd: client_cwd,
         stdin,
     };
-    run_scoped(
+    run_scoped_with(
         argv,
         Books::Held { book, dir },
         files,
         None,
         Some(daemon_files),
+        work_witness,
         capture,
+        dispatch,
     )
 }
 
@@ -915,6 +994,32 @@ pub fn run_for_daemon_bound(
     authority: &LaunchAuthority,
     capture: bool,
 ) -> (u8, Captured) {
+    run_for_daemon_bound_with_witness(
+        argv,
+        book,
+        dir,
+        files_root,
+        client_cwd,
+        stdin,
+        authority,
+        env_work_witness(),
+        capture,
+    )
+}
+
+/// [`run_for_daemon_bound`] with an explicit counted-work witness switch (`fa-0hs4.6`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_for_daemon_bound_with_witness(
+    argv: &[String],
+    book: &mut Book,
+    dir: PathBuf,
+    files_root: Option<PathBuf>,
+    client_cwd: Option<PathBuf>,
+    stdin: Stdin,
+    authority: &LaunchAuthority,
+    work_witness: bool,
+    capture: bool,
+) -> (u8, Captured) {
     let daemon_files = DaemonFiles {
         book_dir: dir.clone(),
         files_root,
@@ -923,13 +1028,15 @@ pub fn run_for_daemon_bound(
         cwd: client_cwd,
         stdin,
     };
-    run_scoped(
+    run_scoped_with(
         argv,
         Books::Held { book, dir },
         files,
         Some(authority),
         Some(daemon_files),
+        work_witness,
         capture,
+        dispatch,
     )
 }
 
@@ -963,6 +1070,7 @@ pub fn preflight_for_daemon(
         },
         authority,
         Some(daemon_files),
+        false,
         true,
         |ctx, reg, args| {
             dispatch_with(ctx, reg, args, |ctx, verb, args, _handler| {
@@ -1184,26 +1292,36 @@ fn run_scoped(
         files,
         authority,
         daemon_files,
+        env_work_witness(),
         capture,
         dispatch,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_scoped_with(
     argv: &[String],
     books: Books<'_>,
     mut files: Files,
     authority: Option<&LaunchAuthority>,
     daemon_files: Option<DaemonFiles>,
+    work_witness: bool,
     capture: bool,
     dispatch: impl FnOnce(&mut Ctx<'_>, &Registry, &Args) -> Result<(), Fail>,
 ) -> (u8, Captured) {
+    let witness_posture = work_witness.then_some(if daemon_files.is_some() {
+        "fad"
+    } else {
+        "direct"
+    });
+    let _work_guard = work_witness.then(fa_journal::op_witness::begin);
     let reg = match registry() {
         Ok(r) => r,
         Err(fail) => {
             return finish_into(
                 Out::new_format(output_format_from_raw_argv(argv), capture)
-                    .with_authority(authority),
+                    .with_authority(authority)
+                    .with_work_witness(witness_posture),
                 Err(fail),
             );
         }
@@ -1215,7 +1333,9 @@ fn run_scoped_with(
         Ok(a) => a,
         Err(e) => {
             return finish_into(
-                Out::new_format(raw_format, capture).with_authority(authority),
+                Out::new_format(raw_format, capture)
+                    .with_authority(authority)
+                    .with_work_witness(witness_posture),
                 Err(Fail::Usage(e)),
             );
         }
@@ -1259,7 +1379,9 @@ fn run_scoped_with(
         Ok(f) => f,
         Err(fail) => {
             return finish_into(
-                Out::new_format(raw_format, capture).with_authority(authority),
+                Out::new_format(raw_format, capture)
+                    .with_authority(authority)
+                    .with_work_witness(witness_posture),
                 Err(fail),
             );
         }
@@ -1271,7 +1393,9 @@ fn run_scoped_with(
         std::io::stdout().is_terminal(),
         |name| std::env::var(name).ok(),
     );
-    let out = Out::styled_format(format, capture, style).with_authority(authority);
+    let out = Out::styled_format(format, capture, style)
+        .with_authority(authority)
+        .with_work_witness(witness_posture);
     for (flag, fix) in corrections {
         out.warn(format!("`{flag}` is not a flag; ran as `{fix}`"));
     }

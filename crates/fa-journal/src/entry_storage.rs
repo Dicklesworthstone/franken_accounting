@@ -98,6 +98,7 @@ pub fn payload_staged<V: Vfs + Clone>(
 
 fn decoded(row: &VertexRow, payload: &[u8]) -> Result<Entry, KernelError> {
     let entry = Entry::decode(payload)?;
+    crate::op_witness::record_rows_hashed(1);
     if entry.proposal.book_id != book_id(row)? {
         return Err(KernelError::Corrupt(
             "entry storage book differs from canonical bytes".into(),
@@ -162,6 +163,9 @@ pub fn stage(
     entry: &Entry,
     vid: VId,
 ) -> Result<(), KernelError> {
+    let encoded = entry.encode()?;
+    crate::op_witness::record_rows_hashed(1);
+    crate::op_witness::record_staged_bytes(encoded.len() as u64);
     object::stage(
         cx,
         batch,
@@ -169,6 +173,6 @@ pub fn stage(
         vid,
         label::ENTRY_FRAGMENT,
         ObjectKind::Entry,
-        &entry.encode()?,
+        &encoded,
     )
 }

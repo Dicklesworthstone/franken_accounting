@@ -29,6 +29,7 @@ fn request(op: Op, n: usize) -> Request {
         cwd: None,
         stdin: None,
         token: None,
+        work_witness: false,
     }
 }
 
@@ -212,6 +213,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
         cwd: None,
         stdin: None,
         token: Some(bytes),
+        work_witness: false,
     };
     let checkpoint = |token: &fa_cli::authority::CapabilityToken| {
         request(
@@ -432,6 +434,7 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
         cwd: None,
         stdin: None,
         token: None,
+        work_witness: false,
     };
     for argv in [
         vec!["period", "create", "--fiscal-year", "2026", "--json"],
@@ -681,6 +684,7 @@ fn fiscal_year_cohort_picks_up_later_period_creation_without_widening_to_another
                 cwd: None,
                 stdin: None,
                 token: None,
+                work_witness: false,
             },
         ));
         assert_eq!(
@@ -784,6 +788,7 @@ fn server_wakes_configured_registers_only_when_a_request_commits() {
         cwd: None,
         stdin: None,
         token: None,
+        work_witness: false,
     };
     let before = server.book.head().unwrap();
     let (read, _) = runtime.block_on(server.handle(&cx, run(&["book", "info", "--json"])));
@@ -1323,6 +1328,7 @@ fn slow_client_sending_a_frame_every_29s_does_not_starve_other_clients_and_unaut
                 cwd: None,
                 stdin: Some(OWNER_TOKEN.to_vec()),
                 token: None,
+                work_witness: false,
             };
             client_stop.write_all(&frame(&auth_stop)).await.unwrap();
             let reply_stop = read_frame(&cx, &mut client_stop, MAX)
@@ -1558,6 +1564,7 @@ fn connection_session_token_is_bound_for_lifetime_and_refuses_mid_connection_swi
             cwd: None,
             stdin: None,
             token: token.map(<[u8]>::to_vec),
+            work_witness: false,
         }
     }
 
@@ -1749,6 +1756,7 @@ fn constant_time_token_comparison_and_stalled_writer_deadline() {
         cwd: None,
         stdin: Some(expected.to_vec()),
         token: None,
+        work_witness: false,
     });
     let listener = Arc::new(OneShotStopListener {
         stream: std::sync::Mutex::new(Some(StalledWriteStream {
@@ -1880,6 +1888,7 @@ fn constant_time_token_comparison_and_stalled_writer_deadline() {
                 cwd: None,
                 stdin: Some(expected.to_vec()),
                 token: None,
+                work_witness: false,
             }),
             read_pos: 0,
         })),

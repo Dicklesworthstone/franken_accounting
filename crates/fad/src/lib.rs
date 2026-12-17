@@ -868,17 +868,19 @@ impl Server<'_> {
                     .as_ref()
                     .filter(|work| work.register_maintenance().is_some())
                     .and_then(|_| self.book.head().ok());
+                let work_witness = request.work_witness || cli::env_work_witness();
                 let (exit, out) = match &bound {
-                    None => cli::run_for_daemon(
+                    None => cli::run_for_daemon_with_witness(
                         &request.argv,
                         &mut *self.book,
                         self.dir.clone(),
                         files_root,
                         cwd,
                         stdin,
+                        work_witness,
                         true,
                     ),
-                    Some(authority) => cli::run_for_daemon_bound(
+                    Some(authority) => cli::run_for_daemon_bound_with_witness(
                         &request.argv,
                         &mut *self.book,
                         self.dir.clone(),
@@ -886,6 +888,7 @@ impl Server<'_> {
                         cwd,
                         stdin,
                         authority,
+                        work_witness,
                         true,
                     ),
                 };

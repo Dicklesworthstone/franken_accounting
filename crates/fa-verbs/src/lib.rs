@@ -1421,7 +1421,15 @@ impl Registry {
             .cloned()
             .collect();
         if self.is_frame(name) {
-            self.check_fields(&event.fields, &rest, name)
+            let mut frame_fields = event.fields.clone();
+            if name == "fad_request" && rest.iter().any(|(k, _)| k == "work_witness") {
+                frame_fields.push(Field {
+                    name: "work_witness".into(),
+                    type_text: "bool".into(),
+                    ty: Type::Scalar(Scalar::Bool),
+                });
+            }
+            self.check_fields(&frame_fields, &rest, name)
                 .map_err(|e| format!("{e}\n  in: {line}"))?;
             return Ok(&event.name);
         }
@@ -1431,8 +1439,95 @@ impl Registry {
             type_text: "object".into(),
             ty: Type::Object,
         });
+        let has_work = rest.iter().any(|(k, _)| k == "work");
+        if has_work {
+            top.push(Field {
+                name: "work".into(),
+                type_text: "object".into(),
+                ty: Type::Object,
+            });
+        }
         self.check_fields(&top, &rest, name)
             .map_err(|e| format!("{e}\n  in: {line}"))?;
+        if has_work {
+            let Some(Json::Obj(work_fields)) = value.get("work") else {
+                return Err(format!("{name}.work is not an object\n  in: {line}"));
+            };
+            let work_schema = [
+                Field {
+                    name: "posture".into(),
+                    type_text: "string".into(),
+                    ty: Type::Scalar(Scalar::String),
+                },
+                Field {
+                    name: "rows_read".into(),
+                    type_text: "int".into(),
+                    ty: Type::Scalar(Scalar::Int),
+                },
+                Field {
+                    name: "rows_hashed".into(),
+                    type_text: "int".into(),
+                    ty: Type::Scalar(Scalar::Int),
+                },
+                Field {
+                    name: "staged_bytes".into(),
+                    type_text: "int".into(),
+                    ty: Type::Scalar(Scalar::Int),
+                },
+                Field {
+                    name: "point_reads".into(),
+                    type_text: "int".into(),
+                    ty: Type::Scalar(Scalar::Int),
+                },
+                Field {
+                    name: "witnesses".into(),
+                    type_text: "int".into(),
+                    ty: Type::Scalar(Scalar::Int),
+                },
+                Field {
+                    name: "vertex_scans".into(),
+                    type_text: "int".into(),
+                    ty: Type::Scalar(Scalar::Int),
+                },
+                Field {
+                    name: "scanned_rows".into(),
+                    type_text: "int".into(),
+                    ty: Type::Scalar(Scalar::Int),
+                },
+                Field {
+                    name: "edge_scans".into(),
+                    type_text: "int".into(),
+                    ty: Type::Scalar(Scalar::Int),
+                },
+                Field {
+                    name: "scanned_edges".into(),
+                    type_text: "int".into(),
+                    ty: Type::Scalar(Scalar::Int),
+                },
+                Field {
+                    name: "register_cell_touches".into(),
+                    type_text: "int".into(),
+                    ty: Type::Scalar(Scalar::Int),
+                },
+                Field {
+                    name: "verify_cells_checked".into(),
+                    type_text: "int".into(),
+                    ty: Type::Scalar(Scalar::Int),
+                },
+                Field {
+                    name: "verify_legs_folded".into(),
+                    type_text: "int".into(),
+                    ty: Type::Scalar(Scalar::Int),
+                },
+                Field {
+                    name: "snapshot_frontier_scans".into(),
+                    type_text: "int".into(),
+                    ty: Type::Scalar(Scalar::Int),
+                },
+            ];
+            self.check_fields(&work_schema, work_fields, &format!("{name}.work"))
+                .map_err(|e| format!("{e}\n  in: {line}"))?;
+        }
         let Some(Json::Obj(data)) = value.get(&self.envelope.payload) else {
             return Err(format!(
                 "{name}.{} is not an object\n  in: {line}",

@@ -163,6 +163,7 @@ pub(super) fn request_as(
         cwd: Some(cwd),
         stdin: None,
         token,
+        work_witness: crate::cli::env_work_witness(),
     };
     let forward = wants_stdin(parsed)
         && match &files.stdin {

@@ -1,0 +1,1163 @@
+//! Real-book operability and counted-work witness tests (bead `fa-0hs4.6`).
+//!
+//! Verifies:
+//! 1. `FA_WORK_WITNESS=1` emits a deterministic, schema-validated `work` object
+//!    on robot-mode JSON envelopes (`posture`, `rows_read`, `rows_hashed`,
+//!    `staged_bytes`, plus the raw substrate operation census), while leaving
+//!    default envelopes (without `FA_WORK_WITNESS=1`) byte-identical.
+//! 2. In the resident posture (`fad`-dispatched held `fa::Book` over Unix socket,
+//!    auto-routed by `fa` when the writer lease is held), a warm two-leg post's
+//!    counted work (`rows_read`, `vertex_scans == 0`, `edge_scans == 0`) is
+//!    independent of book size and matches the literal journal fold.
+//! 3. A planted O(book) full-scan regression inside the same work-witness scope
+//!    fails the exact same work-bound check, proving the witness discriminates.
+//! 4. The slow-lane 100,000-entry 12-period operability workflow drives the
+//!    complete resident operation suite (`fa batch`, `fa post`, `fa tb`,
+//!    `fa explain balance`, `fa verify book`, `fa procedure run jet.round_amounts`,
+//!    `fa bundle produce`, and offline `fa-verify`) with per-step structured
+//!    logging and refold verification.
+
+use std::io::{Read, Write};
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use fa::{Book, BookKeys, Entropy};
+use fa_cli::cli::{Stdin, run_for_daemon_with_witness};
+use fa_cli::json::{self, Json};
+use fa_cli::lease::Lease;
+use fa_cli::verbs::registry;
+use fa_cli::wire::{Op, PREFIX_BYTES, Request, Response, announced, canonical, encode};
+
+const FA_BIN: &str = env!("CARGO_BIN_EXE_fa");
+const FA_VERIFY_BIN: &str = env!("CARGO_BIN_FILE_FA_VERIFY");
+
+/// Registered constant slack on resident two-leg post `rows_read` across book
+/// scales (allows small bounded key/index variation while rejecting O(book)
+/// growth and forbidding any full vertex/edge scan).
+const RESIDENT_POST_ROWS_READ_SLACK: u64 = 4;
+
+fn short_tmp(label: &str) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        // Keep Unix socket path safely under sockaddr_un's 104-byte limit on
+        // remote RCH workers where TMPDIR may already be deeply nested.
+        let dir = PathBuf::from("/tmp").join(format!("fa-op-{}-{label}-{n}", std::process::id()));
+        if std::fs::create_dir(&dir).is_ok() {
+            let dir = dir.canonicalize().unwrap_or(dir);
+            assert!(
+                dir.join("book/fad.sock")
+                    .as_os_str()
+                    .as_encoded_bytes()
+                    .len()
+                    < 104,
+                "socket path exceeds portable limit: {}",
+                dir.display()
+            );
+            return dir;
+        }
+        assert!(n < 1_000, "cannot create scratch directory for {label}");
+    }
+}
+
+fn write_file(dir: &Path, name: &str, body: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, body).expect("write fixture file");
+    path
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WorkWitness {
+    posture: String,
+    rows_read: u64,
+    rows_hashed: u64,
+    staged_bytes: u64,
+    point_reads: u64,
+    witnesses: u64,
+    vertex_scans: u64,
+    scanned_rows: u64,
+    edge_scans: u64,
+    scanned_edges: u64,
+}
+
+impl WorkWitness {
+    fn from_envelope(line: &Json) -> Option<Self> {
+        let work = line.get("work")?;
+        let u = |k: &str| -> u64 {
+            let Some(Json::Int(v)) = work.get(k) else {
+                panic!("missing or non-int work.{k}: {}", work.render());
+            };
+            u64::try_from(*v).expect("non-negative work counter")
+        };
+        Some(Self {
+            posture: work
+                .get("posture")
+                .and_then(Json::as_str)
+                .expect("work.posture string")
+                .to_string(),
+            rows_read: u("rows_read"),
+            rows_hashed: u("rows_hashed"),
+            staged_bytes: u("staged_bytes"),
+            point_reads: u("point_reads"),
+            witnesses: u("witnesses"),
+            vertex_scans: u("vertex_scans"),
+            scanned_rows: u("scanned_rows"),
+            edge_scans: u("edge_scans"),
+            scanned_edges: u("scanned_edges"),
+        })
+    }
+
+    fn from_census(posture: &str, census: fa_journal::op_witness::RawOpCensus) -> Self {
+        Self {
+            posture: posture.to_string(),
+            rows_read: census.rows_read(),
+            rows_hashed: census.rows_hashed,
+            staged_bytes: census.staged_bytes,
+            point_reads: u64::from(census.point_reads),
+            witnesses: u64::from(census.witnesses),
+            vertex_scans: u64::from(census.vertex_scans),
+            scanned_rows: u64::from(census.scanned_rows),
+            edge_scans: u64::from(census.edge_scans),
+            scanned_edges: u64::from(census.scanned_edges),
+        }
+    }
+}
+
+/// Acceptance work bound for a warm resident two-leg post comparing a smaller
+/// book baseline against a larger book: zero full vertex/edge scans, nonzero
+/// hashing and staging, and `rows_read` independent of book size within
+/// `RESIDENT_POST_ROWS_READ_SLACK`.
+fn check_resident_post_work_bound(small: &WorkWitness, large: &WorkWitness) -> Result<(), String> {
+    if small.posture != "fad" || large.posture != "fad" {
+        return Err(format!(
+            "expected resident posture 'fad', got small='{}', large='{}'",
+            small.posture, large.posture
+        ));
+    }
+    if small.vertex_scans != 0 || large.vertex_scans != 0 {
+        return Err(format!(
+            "resident post performed full vertex scan: small.vertex_scans={}, large.vertex_scans={} (scanned_rows: {} -> {})",
+            small.vertex_scans, large.vertex_scans, small.scanned_rows, large.scanned_rows
+        ));
+    }
+    if small.edge_scans != 0 || large.edge_scans != 0 {
+        return Err(format!(
+            "resident post performed full edge scan: small.edge_scans={}, large.edge_scans={} (scanned_edges: {} -> {})",
+            small.edge_scans, large.edge_scans, small.scanned_edges, large.scanned_edges
+        ));
+    }
+    if small.rows_hashed == 0 || large.rows_hashed == 0 {
+        return Err(format!(
+            "resident post must report positive rows_hashed: small={}, large={}",
+            small.rows_hashed, large.rows_hashed
+        ));
+    }
+    if small.staged_bytes == 0 || large.staged_bytes == 0 {
+        return Err(format!(
+            "resident post must report positive staged_bytes: small={}, large={}",
+            small.staged_bytes, large.staged_bytes
+        ));
+    }
+    let upper = small
+        .rows_read
+        .saturating_add(RESIDENT_POST_ROWS_READ_SLACK);
+    if large.rows_read > upper {
+        return Err(format!(
+            "resident post rows_read grew with book size: small={}, large={}, bound={} (delta={})",
+            small.rows_read,
+            large.rows_read,
+            upper,
+            large.rows_read.saturating_sub(small.rows_read)
+        ));
+    }
+    Ok(())
+}
+
+struct StepResult {
+    exit: i32,
+    stdout: String,
+    stderr: String,
+    lines: Vec<Json>,
+    elapsed: Duration,
+}
+
+impl StepResult {
+    fn last(&self) -> &Json {
+        self.lines.last().expect("at least one robot JSON line")
+    }
+
+    fn work(&self) -> Option<WorkWitness> {
+        WorkWitness::from_envelope(self.last())
+    }
+}
+
+/// Run the real `fa` binary, validate every robot JSON line against
+/// `registries/verbs.toml`, log the exact step summary (`argv`, `exit`,
+/// `event`, `refusal_id`, `coordinate.known_at`, `work`), and assert `exit == 0`.
+fn run_fa(step: &str, args: &[&str], with_witness: bool) -> StepResult {
+    let started = Instant::now();
+    let mut cmd = Command::new(FA_BIN);
+    cmd.args(args).env_remove("FA_BOOK").env_remove("FA_TOKEN");
+    if with_witness {
+        cmd.env("FA_WORK_WITNESS", "1");
+    } else {
+        cmd.env_remove("FA_WORK_WITNESS");
+    }
+    let output = cmd.output().expect("spawn fa binary");
+    let elapsed = started.elapsed();
+    let exit = output.status.code().unwrap_or(-1);
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    let reg = registry().expect("verbs.toml");
+    let mut lines = Vec::new();
+    for line in stdout.lines() {
+        let checked = reg.check_line(line);
+        assert!(
+            checked.is_ok(),
+            "step={step} argv={args:?} schema violation: {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            checked.err().unwrap_or_default()
+        );
+        lines.push(json::parse(line).expect("valid robot JSON"));
+    }
+
+    let event = lines
+        .last()
+        .and_then(|v| v.get("event"))
+        .and_then(Json::as_str)
+        .unwrap_or("<none>");
+    let refusal = lines
+        .last()
+        .and_then(|v| v.get("data"))
+        .and_then(|d| d.get("refusal_id"))
+        .and_then(Json::as_str)
+        .unwrap_or("-");
+    let known_at = lines
+        .last()
+        .and_then(|v| v.get("coordinate"))
+        .and_then(|c| c.get("known_at"))
+        .map(Json::render)
+        .unwrap_or_else(|| "null".to_string());
+    let work_summary = lines
+        .last()
+        .and_then(WorkWitness::from_envelope)
+        .map(|w| {
+            format!(
+                "posture={} rows_read={} rows_hashed={} staged_bytes={} vscans={} escans={}",
+                w.posture, w.rows_read, w.rows_hashed, w.staged_bytes, w.vertex_scans, w.edge_scans
+            )
+        })
+        .unwrap_or_else(|| "none".to_string());
+
+    eprintln!(
+        "[operability] step={step} argv={args:?} exit={exit} event={event} refusal={refusal} known_at={known_at} work=({work_summary}) elapsed_ms={}",
+        elapsed.as_millis()
+    );
+    assert_eq!(
+        exit, 0,
+        "step={step} argv={args:?} failed (exit={exit})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    StepResult {
+        exit,
+        stdout,
+        stderr,
+        lines,
+        elapsed,
+    }
+}
+
+/// Serve a real persisted `fa::Book` in resident posture over its book-local
+/// `fad.sock` while holding the book's writer `Lease`, dispatching every wire
+/// `Request` through `fa_cli::cli::run_for_daemon_with_witness` — the exact
+/// execution path `fad` uses. Runs inside `std::thread::scope` so the server
+/// thread is always cleanly joined (never detached).
+fn serve_resident_book<R>(book_dir: &Path, files_root: &Path, body: impl FnOnce() -> R) -> R {
+    let reg = registry().expect("verbs.toml");
+    let daemon_cfg = reg.daemon.clone();
+    let lease = Lease::acquire(
+        book_dir,
+        &daemon_cfg.lease,
+        &format!("resident-operability pid={}", std::process::id()),
+    )
+    .expect("acquire writer lease");
+    let keys = BookKeys::load(&book_dir.join("book.keys")).expect("load book.keys");
+    let mut book =
+        Book::open_dir(book_dir, keys, Entropy::deterministic(46)).expect("open resident book");
+    let socket_path = book_dir.join(&daemon_cfg.socket);
+    let listener = UnixListener::bind(&socket_path).expect("bind resident fad.sock");
+    let root = files_root
+        .canonicalize()
+        .unwrap_or_else(|_| files_root.to_path_buf());
+    let book_dir_owned = book_dir.to_path_buf();
+    let socket_for_stop = socket_path.clone();
+    let cfg_for_stop = daemon_cfg.clone();
+
+    let result = std::thread::scope(|scope| {
+        let server = scope.spawn(move || {
+            let _held_lease = lease;
+            for incoming in listener.incoming() {
+                let mut stream = incoming.expect("accept client socket");
+                let mut prefix = [0u8; PREFIX_BYTES];
+                if stream.read_exact(&mut prefix).is_err() {
+                    continue;
+                }
+                let len = announced(prefix, daemon_cfg.max_frame_bytes).expect("frame length");
+                let mut payload = vec![0u8; len];
+                stream.read_exact(&mut payload).expect("frame payload");
+                let req = Request::from_json(
+                    &canonical(&payload).expect("canonical request"),
+                    daemon_cfg.protocol,
+                )
+                .expect("decode request");
+                let (resp, stop) = match req.op {
+                    Op::Stop => (
+                        Response {
+                            op: Op::Stop,
+                            exit: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        },
+                        true,
+                    ),
+                    Op::Status => (
+                        Response {
+                            op: Op::Status,
+                            exit: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        },
+                        false,
+                    ),
+                    Op::Run => {
+                        let stdin = match req.stdin {
+                            Some(bytes) => Stdin::Forwarded(bytes),
+                            None => Stdin::Missing,
+                        };
+                        let (exit, captured) = run_for_daemon_with_witness(
+                            &req.argv,
+                            &mut book,
+                            book_dir_owned.clone(),
+                            Some(root.clone()),
+                            req.cwd.map(PathBuf::from),
+                            stdin,
+                            req.work_witness,
+                            true,
+                        );
+                        (
+                            Response {
+                                op: Op::Run,
+                                exit,
+                                stdout: captured.stdout,
+                                stderr: captured.stderr,
+                            },
+                            false,
+                        )
+                    }
+                };
+                let frame = encode(
+                    resp.to_json(daemon_cfg.protocol).render().as_bytes(),
+                    daemon_cfg.max_frame_bytes,
+                )
+                .expect("encode response frame");
+                stream.write_all(&frame).expect("write response frame");
+                stream.flush().expect("flush response frame");
+                if stop {
+                    break;
+                }
+            }
+        });
+
+        let body_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+        let stop_req = Request {
+            op: Op::Stop,
+            argv: vec!["--json".into()],
+            cwd: None,
+            stdin: None,
+            token: None,
+            work_witness: false,
+        };
+        let _ = fa_cli::client::call(&socket_for_stop, &stop_req, &cfg_for_stop);
+        server.join().expect("join resident server thread");
+        body_result
+    });
+
+    match result {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+fn setup_book(dir: &Path, periods_to_open: &[&str]) -> (PathBuf, String) {
+    let book_dir = dir.join("book");
+    let b = book_dir.display().to_string();
+    run_fa(
+        "book_create",
+        &[
+            "book",
+            "create",
+            "--book",
+            &b,
+            "--name",
+            "Operability Co",
+            "--json",
+        ],
+        false,
+    );
+    let chart = write_file(
+        dir,
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+            {"code":"1200","name":"Accounts Receivable","type":"Asset","unit":"USD"},
+            {"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},
+            {"code":"6000","name":"Operating Expense","type":"Expense","unit":"USD"},
+            {"code":"6100","name":"Travel Expense","type":"Expense","unit":"USD"}
+        ]}"#,
+    );
+    run_fa(
+        "chart_import",
+        &[
+            "chart",
+            "import",
+            chart.to_str().unwrap(),
+            "--book",
+            &b,
+            "--json",
+        ],
+        false,
+    );
+    run_fa(
+        "period_create",
+        &[
+            "period",
+            "create",
+            "--fiscal-year",
+            "2026",
+            "--book",
+            &b,
+            "--json",
+        ],
+        false,
+    );
+    for period in periods_to_open {
+        run_fa(
+            &format!("period_open_{period}"),
+            &["period", "open", period, "--book", &b, "--json"],
+            false,
+        );
+    }
+    let doc_path = write_file(dir, "invoice.txt", "OPERABILITY SOURCE DOCUMENT");
+    let added = run_fa(
+        "document_add",
+        &[
+            "document",
+            "add",
+            doc_path.to_str().unwrap(),
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+            "--book",
+            &b,
+            "--json",
+        ],
+        false,
+    );
+    let oid = added
+        .last()
+        .get("data")
+        .and_then(|d| d.get("oid"))
+        .and_then(Json::as_str)
+        .expect("document oid")
+        .to_string();
+    (book_dir, oid)
+}
+
+fn build_batch_json(
+    batch_key: &str,
+    start_idx: usize,
+    count: usize,
+    oid: &str,
+    multi_period: bool,
+) -> String {
+    let mut intents = Vec::with_capacity(count);
+    for offset in 0..count {
+        let i = start_idx + offset;
+        let (month, day) = if multi_period {
+            ((i % 12) + 1, ((i / 12) % 28) + 1)
+        } else {
+            (3, (i % 28) + 1)
+        };
+        let date = format!("2026-{month:02}-{day:02}");
+        // Include both round-dollar entries (so jet.round_amounts finds real
+        // targets) and varied 2-to-4-leg entries.
+        let entry = if i % 50 == 0 {
+            format!(
+                r#"{{"effective_date":"{date}","idempotency_key":"op-entry-{i}","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"1000.00 USD"}},{{"side":"credit","account":"1000","amount":"1000.00 USD"}}]}}"#
+            )
+        } else if i % 5 == 0 {
+            let a = (i % 90) + 11;
+            let b = (i % 40) + 7;
+            let total = a + b;
+            format!(
+                r#"{{"effective_date":"{date}","idempotency_key":"op-entry-{i}","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"{a}.13 USD"}},{{"side":"debit","account":"6100","amount":"{b}.24 USD"}},{{"side":"credit","account":"1000","amount":"{total}.37 USD"}}]}}"#
+            )
+        } else {
+            let dollars = (i % 250) + 1;
+            let cents = (i % 97) + 1;
+            format!(
+                r#"{{"effective_date":"{date}","idempotency_key":"op-entry-{i}","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"{dollars}.{cents:02} USD"}},{{"side":"credit","account":"1000","amount":"{dollars}.{cents:02} USD"}}]}}"#
+            )
+        };
+        intents.push(entry);
+    }
+    format!(
+        r#"{{"idempotency_key":"{batch_key}","intents":[{}]}}"#,
+        intents.join(",")
+    )
+}
+
+#[test]
+fn resident_post_work_is_independent_of_book_size() {
+    let dir = short_tmp("resident-indep");
+    let (book_dir, oid) = setup_book(&dir, &["FY2026-P03"]);
+    let b = book_dir.display().to_string();
+
+    // 1. Direct posture (no daemon): verify FA_WORK_WITNESS=1 emits `work` with
+    //    `posture == "direct"`, while default invocation omits `work` and
+    //    returns byte-identical `data`.
+    let direct_plain = run_fa(
+        "direct_tb_plain",
+        &["tb", "--period", "FY2026-P03", "--book", &b, "--json"],
+        false,
+    );
+    assert!(
+        direct_plain.work().is_none(),
+        "default envelope must omit work when FA_WORK_WITNESS is unset"
+    );
+    let direct_witnessed = run_fa(
+        "direct_tb_witnessed",
+        &["tb", "--period", "FY2026-P03", "--book", &b, "--json"],
+        true,
+    );
+    let direct_work = direct_witnessed
+        .work()
+        .expect("FA_WORK_WITNESS=1 must emit work object");
+    assert_eq!(direct_work.posture, "direct");
+    assert_eq!(
+        direct_plain.last().get("data"),
+        direct_witnessed.last().get("data"),
+        "FA_WORK_WITNESS=1 must not perturb report data"
+    );
+
+    // 2. Resident posture: hold the real book + lease over fad.sock.
+    //    Notice `fa` is called WITHOUT `--via fad` — auto-routing must select
+    //    the resident server and report `posture == "fad"`.
+    serve_resident_book(&book_dir, &dir, || {
+        // Seed baseline (20 entries) via `fa batch`.
+        let small_batch = write_file(
+            &dir,
+            "batch_small.json",
+            &build_batch_json("batch-small", 0, 20, &oid, false),
+        );
+        run_fa(
+            "seed_small_batch",
+            &[
+                "batch",
+                "--intent",
+                small_batch.to_str().unwrap(),
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+
+        // One warm-up single post so the resident book's carried memos are hot.
+        let warmup = write_file(
+            &dir,
+            "post_warmup.json",
+            &format!(
+                r#"{{"effective_date":"2026-03-10","idempotency_key":"op-warmup","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"12.34 USD"}},{{"side":"credit","account":"1000","amount":"12.34 USD"}}]}}"#
+            ),
+        );
+        run_fa(
+            "resident_warmup_post",
+            &[
+                "post",
+                "--intent",
+                warmup.to_str().unwrap(),
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+
+        // Measure steady-state resident single two-leg post at small book size (21 entries).
+        let probe_small_file = write_file(
+            &dir,
+            "post_probe_small.json",
+            &format!(
+                r#"{{"effective_date":"2026-03-11","idempotency_key":"op-probe-small","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"25.00 USD"}},{{"side":"credit","account":"1000","amount":"25.00 USD"}}]}}"#
+            ),
+        );
+        let probe_small = run_fa(
+            "resident_probe_small",
+            &[
+                "post",
+                "--intent",
+                probe_small_file.to_str().unwrap(),
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+        let small_work = probe_small
+            .work()
+            .expect("resident post must emit work witness");
+        assert_eq!(small_work.posture, "fad");
+
+        // Grow book by 10x (+200 entries via `fa batch`).
+        let large_batch = write_file(
+            &dir,
+            "batch_large.json",
+            &build_batch_json("batch-large", 100, 200, &oid, false),
+        );
+        run_fa(
+            "seed_large_batch",
+            &[
+                "batch",
+                "--intent",
+                large_batch.to_str().unwrap(),
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+
+        // Measure steady-state resident single two-leg post at 10x larger book size (222 entries).
+        let probe_large_file = write_file(
+            &dir,
+            "post_probe_large.json",
+            &format!(
+                r#"{{"effective_date":"2026-03-12","idempotency_key":"op-probe-large","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"25.00 USD"}},{{"side":"credit","account":"1000","amount":"25.00 USD"}}]}}"#
+            ),
+        );
+        let probe_large = run_fa(
+            "resident_probe_large",
+            &[
+                "post",
+                "--intent",
+                probe_large_file.to_str().unwrap(),
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+        let large_work = probe_large
+            .work()
+            .expect("resident post at 10x scale must emit work witness");
+        check_resident_post_work_bound(&small_work, &large_work).unwrap_or_else(|err| {
+            panic!(
+                "resident post work bound failed: {err}\nsmall={small_work:?}\nlarge={large_work:?}"
+            )
+        });
+
+        // Also verify default (no FA_WORK_WITNESS) through resident server omits `work`.
+        let plain_tb = run_fa(
+            "resident_tb_plain",
+            &["tb", "--period", "FY2026-P03", "--book", &b, "--json"],
+            false,
+        );
+        assert!(plain_tb.work().is_none());
+
+        // Registers must match the literal journal fold (FA-INV-04).
+        let verified = run_fa(
+            "resident_verify_registers",
+            &[
+                "verify",
+                "registers",
+                "--period",
+                "FY2026-P03",
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+        assert_eq!(
+            verified.last().get("data").and_then(|d| d.get("green")),
+            Some(&Json::Bool(true)),
+            "register verification must be green: {}",
+            verified.stdout
+        );
+    });
+}
+
+#[test]
+fn planted_full_scan_regression_fails_the_work_bound() {
+    let dir = short_tmp("planted-scan");
+    let (book_dir, oid) = setup_book(&dir, &["FY2026-P03"]);
+    let b = book_dir.display().to_string();
+
+    // Seed small book (20 entries) and measure clean resident post vs planted full scan.
+    let small_batch = write_file(
+        &dir,
+        "small_batch.json",
+        &build_batch_json("planted-small", 0, 20, &oid, false),
+    );
+    run_fa(
+        "planted_seed_small",
+        &[
+            "batch",
+            "--intent",
+            small_batch.to_str().unwrap(),
+            "--book",
+            &b,
+            "--json",
+        ],
+        false,
+    );
+
+    let keys = BookKeys::load(&book_dir.join("book.keys")).expect("load keys");
+    let mut book =
+        Book::open_dir(&book_dir, keys, Entropy::deterministic(47)).expect("open resident book");
+
+    let run_post = |book: &mut Book, key: &str, plant_full_scan: bool| -> WorkWitness {
+        let intent = write_file(
+            &dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"effective_date":"2026-03-14","idempotency_key":"{key}","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"19.99 USD"}},{{"side":"credit","account":"1000","amount":"19.99 USD"}}]}}"#
+            ),
+        );
+        let argv = vec![
+            "post".into(),
+            "--intent".into(),
+            intent.to_str().unwrap().into(),
+            "--book".into(),
+            b.clone(),
+            "--json".into(),
+        ];
+        if !plant_full_scan {
+            let (exit, captured) = run_for_daemon_with_witness(
+                &argv,
+                book,
+                book_dir.clone(),
+                Some(dir.clone()),
+                Some(dir.clone()),
+                Stdin::Missing,
+                true,
+                true,
+            );
+            assert_eq!(exit, 0, "{}{}", captured.stdout, captured.stderr);
+            let parsed = json::parse(captured.stdout.lines().last().unwrap()).unwrap();
+            WorkWitness::from_envelope(&parsed).expect("work witness present")
+        } else {
+            // Planted O(book) regression: re-enable a full-book capacity scan
+            // (`book.verify_availability()`, which executes `op_witness::vertices_at`)
+            // inside the exact same post witness scope.
+            let guard = fa_journal::op_witness::begin();
+            let _ = book
+                .verify_availability()
+                .expect("planted full-book capacity scan");
+            let (exit, captured) = run_for_daemon_with_witness(
+                &argv,
+                book,
+                book_dir.clone(),
+                Some(dir.clone()),
+                Some(dir.clone()),
+                Stdin::Missing,
+                false,
+                true,
+            );
+            assert_eq!(exit, 0, "{}{}", captured.stdout, captured.stderr);
+            // Note: `run_for_daemon_with_witness(..., false, ...)` does not open a
+            // nested op_witness scope, so the outer guard captures both the planted
+            // full scan and the post's exact kernel operations.
+            WorkWitness::from_census("fad", guard.finish())
+        }
+    };
+
+    // Warm up carried memos at N=20.
+    let _ = run_post(&mut book, "planted-warmup", false);
+    let small_clean = run_post(&mut book, "planted-small-clean", false);
+    let small_planted = run_post(&mut book, "planted-small-scan", true);
+
+    // Grow book by +200 entries in-process through the same resident handle.
+    let large_batch = write_file(
+        &dir,
+        "large_batch.json",
+        &build_batch_json("planted-large", 200, 200, &oid, false),
+    );
+    let (exit, out) = run_for_daemon_with_witness(
+        &[
+            "batch".into(),
+            "--intent".into(),
+            large_batch.to_str().unwrap().into(),
+            "--book".into(),
+            b.clone(),
+            "--json".into(),
+        ],
+        &mut book,
+        book_dir.clone(),
+        Some(dir.clone()),
+        Some(dir.clone()),
+        Stdin::Missing,
+        false,
+        true,
+    );
+    assert_eq!(exit, 0, "{}{}", out.stdout, out.stderr);
+
+    let large_clean = run_post(&mut book, "planted-large-clean", false);
+    let large_planted = run_post(&mut book, "planted-large-scan", true);
+
+    // Positive control: unmutated resident post passes the exact bound.
+    check_resident_post_work_bound(&small_clean, &large_clean).unwrap_or_else(|err| {
+        panic!("clean resident post must pass bound: {err}\nsmall={small_clean:?}\nlarge={large_clean:?}")
+    });
+
+    // Negative control: planted full-book scan MUST fail the exact same bound
+    // and show O(N) linear growth in scanned rows.
+    let failure = check_resident_post_work_bound(&small_planted, &large_planted)
+        .expect_err("planted full-book scan must fail the work bound");
+    assert!(
+        failure.contains("full vertex scan"),
+        "expected full vertex scan refusal, got: {failure}"
+    );
+    assert!(
+        large_planted.vertex_scans > 0 && small_planted.vertex_scans > 0,
+        "planted scan must be counted: small={small_planted:?} large={large_planted:?}"
+    );
+    assert!(
+        large_planted
+            .rows_read
+            .saturating_sub(small_planted.rows_read)
+            >= 200,
+        "planted O(book) scan must scale linearly with added entries: small={} large={}",
+        small_planted.rows_read,
+        large_planted.rows_read
+    );
+}
+
+#[test]
+#[ignore = "fa-0hs4.6 slow-lane: 100,000-entry 12-period real-book operability test; run with --ignored in release/slow-lane"]
+fn hundred_thousand_entry_book_operates_through_fad() {
+    const TOTAL_ENTRIES: usize = 100_000;
+    const CHUNK_SIZE: usize = 1_000;
+    const PERIODS: [&str; 12] = [
+        "FY2026-P01",
+        "FY2026-P02",
+        "FY2026-P03",
+        "FY2026-P04",
+        "FY2026-P05",
+        "FY2026-P06",
+        "FY2026-P07",
+        "FY2026-P08",
+        "FY2026-P09",
+        "FY2026-P10",
+        "FY2026-P11",
+        "FY2026-P12",
+    ];
+
+    let dir = short_tmp("100k-book");
+    let (book_dir, oid) = setup_book(&dir, &PERIODS);
+    let b = book_dir.display().to_string();
+
+    serve_resident_book(&book_dir, &dir, || {
+        // Post chunk 0 (1,000 entries), warm up, and record the 1,000-entry baseline work.
+        let chunk0 = write_file(
+            &dir,
+            "chunk_000.json",
+            &build_batch_json("chunk-000", 0, CHUNK_SIZE, &oid, true),
+        );
+        run_fa(
+            "batch_chunk_000",
+            &[
+                "batch",
+                "--intent",
+                chunk0.to_str().unwrap(),
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+
+        let warmup = write_file(
+            &dir,
+            "post_1k_warmup.json",
+            &format!(
+                r#"{{"effective_date":"2026-12-15","idempotency_key":"op-100k-warmup","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"50.00 USD"}},{{"side":"credit","account":"1000","amount":"50.00 USD"}}]}}"#
+            ),
+        );
+        run_fa(
+            "post_1k_warmup",
+            &[
+                "post",
+                "--intent",
+                warmup.to_str().unwrap(),
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+
+        let probe_1k_file = write_file(
+            &dir,
+            "post_1k_probe.json",
+            &format!(
+                r#"{{"effective_date":"2026-12-16","idempotency_key":"op-100k-probe-1k","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"75.00 USD"}},{{"side":"credit","account":"1000","amount":"75.00 USD"}}]}}"#
+            ),
+        );
+        let probe_1k = run_fa(
+            "post_1k_probe",
+            &[
+                "post",
+                "--intent",
+                probe_1k_file.to_str().unwrap(),
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+        let work_1k = probe_1k.work().expect("1k post work witness");
+
+        // Post remaining 99 chunks of 1,000 entries (= 100,000 batch entries total).
+        for chunk in 1..(TOTAL_ENTRIES / CHUNK_SIZE) {
+            let file = write_file(
+                &dir,
+                &format!("chunk_{chunk:03}.json"),
+                &build_batch_json(
+                    &format!("chunk-{chunk:03}"),
+                    chunk * CHUNK_SIZE,
+                    CHUNK_SIZE,
+                    &oid,
+                    true,
+                ),
+            );
+            run_fa(
+                &format!("batch_chunk_{chunk:03}"),
+                &[
+                    "batch",
+                    "--intent",
+                    file.to_str().unwrap(),
+                    "--book",
+                    &b,
+                    "--json",
+                ],
+                true,
+            );
+        }
+
+        // Single two-leg post at 100,000 entries: counted work must stay O(1) vs 1,000 entries.
+        let probe_100k_file = write_file(
+            &dir,
+            "post_100k_probe.json",
+            &format!(
+                r#"{{"effective_date":"2026-12-17","idempotency_key":"op-100k-probe-100k","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"75.00 USD"}},{{"side":"credit","account":"1000","amount":"75.00 USD"}}]}}"#
+            ),
+        );
+        let probe_100k = run_fa(
+            "post_100k_probe",
+            &[
+                "post",
+                "--intent",
+                probe_100k_file.to_str().unwrap(),
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+        let work_100k = probe_100k.work().expect("100k post work witness");
+        check_resident_post_work_bound(&work_1k, &work_100k).unwrap_or_else(|err| {
+            panic!(
+                "100k resident post work bound failed: {err}\n1k={work_1k:?}\n100k={work_100k:?}"
+            )
+        });
+
+        // Certified trial balance, explain balance, verify registers, verify book,
+        // forensic procedure, checkpoint + bundle produce + offline fa-verify.
+        let cert_path = dir.join("tb_p12.cert");
+        let tb = run_fa(
+            "tb_p12",
+            &[
+                "tb",
+                "--period",
+                "FY2026-P12",
+                "--certificate-out",
+                cert_path.to_str().unwrap(),
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+        let retained_cert = tb
+            .last()
+            .get("certificate")
+            .and_then(Json::as_str)
+            .expect("retained tb certificate")
+            .to_string();
+
+        run_fa(
+            "explain_balance_1000",
+            &[
+                "explain",
+                "balance",
+                "1000",
+                "--period",
+                "FY2026-P12",
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+
+        let verified_regs = run_fa(
+            "verify_registers_p12",
+            &[
+                "verify",
+                "registers",
+                "--period",
+                "FY2026-P12",
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+        assert_eq!(
+            verified_regs
+                .last()
+                .get("data")
+                .and_then(|d| d.get("green")),
+            Some(&Json::Bool(true))
+        );
+
+        run_fa(
+            "verify_book",
+            &["verify", "book", "--book", &b, "--json"],
+            true,
+        );
+
+        let proc_out = run_fa(
+            "procedure_jet_round_amounts",
+            &[
+                "procedure",
+                "run",
+                "jet.round_amounts",
+                "--budget",
+                "1000000",
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+        assert!(
+            proc_out
+                .last()
+                .get("data")
+                .and_then(|d| d.get("finding_count"))
+                .and_then(|v| match v {
+                    Json::Int(n) => Some(*n),
+                    _ => None,
+                })
+                .unwrap_or(0)
+                > 0,
+            "jet.round_amounts must surface planted round-dollar entries"
+        );
+
+        let cp = run_fa(
+            "checkpoint_create",
+            &[
+                "checkpoint",
+                "create",
+                "--grant",
+                "witness",
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+        let cp_oid = cp
+            .last()
+            .get("data")
+            .and_then(|d| d.get("oid"))
+            .and_then(Json::as_str)
+            .expect("checkpoint oid")
+            .to_string();
+        let signed = run_fa(
+            "proof_signed_checkpoint",
+            &[
+                "proof",
+                "signed-checkpoint",
+                "--state",
+                &cp_oid,
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+        let pubkey_hex = signed
+            .last()
+            .get("data")
+            .and_then(|d| d.get("checkpoint_public_key"))
+            .and_then(Json::as_str)
+            .expect("checkpoint public key")
+            .to_string();
+
+        let bundle_path = dir.join("tb_p12.fab");
+        let receipt_path = dir.join("tb_p12.receipt");
+        run_fa(
+            "bundle_produce",
+            &[
+                "bundle",
+                "produce",
+                "--certificate",
+                &retained_cert,
+                "--out",
+                bundle_path.to_str().unwrap(),
+                "--receipt-out",
+                receipt_path.to_str().unwrap(),
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
+
+        let verify_out = Command::new(FA_VERIFY_BIN)
+            .args([
+                "report",
+                bundle_path.to_str().unwrap(),
+                "--key",
+                &pubkey_hex,
+                "--receipt",
+                receipt_path.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .expect("run fa-verify binary");
+        assert!(
+            verify_out.status.success(),
+            "fa-verify bundle failed: {}\n{}",
+            String::from_utf8_lossy(&verify_out.stdout),
+            String::from_utf8_lossy(&verify_out.stderr)
+        );
+    });
+}

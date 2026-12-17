@@ -342,6 +342,18 @@ pub mod op_witness {
         pub verify_cells_checked: u32,
         pub verify_legs_folded: u32,
         pub snapshot_frontier_scans: u32,
+        pub rows_hashed: u64,
+        pub staged_bytes: u64,
+    }
+
+    impl RawOpCensus {
+        /// Total rows examined across point lookups, vertex scans, and edge scans.
+        #[must_use]
+        pub fn rows_read(&self) -> u64 {
+            u64::from(self.point_reads)
+                .saturating_add(u64::from(self.scanned_rows))
+                .saturating_add(u64::from(self.scanned_edges))
+        }
     }
 
     thread_local! {
@@ -373,6 +385,22 @@ pub mod op_witness {
     pub fn begin() -> OpWitnessGuard {
         let previous = ACTIVE.with(|slot| slot.replace(Some(RawOpCensus::default())));
         OpWitnessGuard { previous }
+    }
+
+    /// Snapshot the active census without ending the current witness scope.
+    #[must_use]
+    pub fn snapshot() -> Option<RawOpCensus> {
+        ACTIVE.with(Cell::get)
+    }
+
+    #[inline]
+    pub fn record_rows_hashed(n: u64) {
+        update(|c| c.rows_hashed = c.rows_hashed.saturating_add(n));
+    }
+
+    #[inline]
+    pub fn record_staged_bytes(bytes: u64) {
+        update(|c| c.staged_bytes = c.staged_bytes.saturating_add(bytes));
     }
 
     #[inline]

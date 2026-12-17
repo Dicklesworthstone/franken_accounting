@@ -199,6 +199,10 @@ name = "notary"
 path = "tests/notary.rs"
 
 [[test]]
+name = "operability"
+path = "tests/operability.rs"
+
+[[test]]
 name = "operator_tokens"
 path = "tests/operator_tokens.rs"
 

@@ -722,6 +722,7 @@ fn request(op: Op, json: bool) -> Request {
         cwd: None,
         stdin: None,
         token: None,
+        work_witness: false,
     }
 }
 
