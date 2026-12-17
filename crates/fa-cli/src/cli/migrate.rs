@@ -590,7 +590,7 @@ pub(super) fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             };
             let book_id = book.context().book_id;
             let run_vid = resolve_migration_run_vid(book_id, &run_str);
-            let run_row = book.migration_run(run_vid, None)?;
+            let run_row = book.migration_run(&capability, run_vid, None)??;
             let mut filtered = Vec::new();
             let mut has_class = false;
             let mut has_period = false;
@@ -830,8 +830,14 @@ pub(super) fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         .map(|k| k.as_bytes().to_vec())
                         .unwrap_or_else(|| format!("migrate:{sub}:{:032x}", r_vid.0).into_bytes());
                     let description = book.seal_text(args.flag("--description").unwrap_or(""))?;
-                    let planned =
-                        book.plan_migration_transition(r_vid, kind, who, &key, description)??;
+                    let planned = book.plan_migration_transition(
+                        &capability,
+                        r_vid,
+                        kind,
+                        who,
+                        &key,
+                        description,
+                    )??;
                     (r_vid, planned)
                 }
             };
@@ -842,9 +848,9 @@ pub(super) fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Some(ControlPayload::MigrationControl { tie_out_digest, .. }) => *tie_out_digest,
                 _ => [0u8; 32],
             };
-            let run_row = book.migration_run(run_vid, None)?;
+            let run_row = book.migration_run(&capability, run_vid, None)??;
             let chunk_count = match &run_row {
-                Some(r) => book.migration_tie_out(r, None)?.chunks.len(),
+                Some(r) => book.migration_tie_out(&capability, r, None)??.chunks.len(),
                 None => 0,
             };
             if args.switch("--dry-run") || args.flag("--plan-out").is_some() {
@@ -933,7 +939,7 @@ pub(super) fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ctx.out.at_book(&book)?;
             }
             let run_vid = resolve_migration_run_vid(book.context().book_id, run_str);
-            let Some(run) = book.migration_run(run_vid, known_at)? else {
+            let Some(run) = book.migration_run(&capability, run_vid, known_at)?? else {
                 return Err(Refusal::new(
                     fa_journal::refusal::code::MIGRATION_OUTSIDE_RUN,
                     exit::REFUSAL,
@@ -943,7 +949,7 @@ pub(super) fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 )
                 .into());
             };
-            let tie = book.migration_tie_out(&run, known_at)?;
+            let tie = book.migration_tie_out(&capability, &run, known_at)??;
             let units = &book.context().units;
             let run_hex = format!("{:032x}", run.vid.0);
             let chunks_json: Vec<Json> = tie

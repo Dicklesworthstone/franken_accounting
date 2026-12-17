@@ -451,12 +451,15 @@ fn observe_month_snapshot(
     }
 
     let book_id = book.context().book_id;
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let lots_report = book
         .lots(
+            &read_cap,
             account_vid(book_id, accounts::INVENTORY_LOTS),
             Some(month_end),
             None,
         )
+        .unwrap()
         .unwrap();
     let lots: Vec<LotBalanceSnapshot> = lots_report
         .lots

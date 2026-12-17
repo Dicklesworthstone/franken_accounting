@@ -626,9 +626,11 @@ fn statement_diff_bundle_counts_migration_only_after_finalize_at_each_source_fro
         .unwrap()
         .unwrap();
     let staged = fixture.book.head().unwrap();
+    let mig_cap = fa_policy::Capability::embedded(PRINCIPAL, &["read", "migrate"]).unwrap();
     let proposal = fixture
         .book
         .plan_migration_transition(
+            &mig_cap,
             body.vid(),
             fa_journal::migration::kind::FINALIZE,
             PRINCIPAL,

@@ -820,7 +820,7 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.prepare_native_certificate_history(capability, known_at)?;
         let certified = match requested_utc_ns {
             Some(instant) => {
-                book.certify_trial_balance_at_instant(selection.clone(), instant)??
+                book.certify_trial_balance_at_instant(capability, selection.clone(), instant)??
             }
             None => book.certify_trial_balance(selection.clone(), known_at)??,
         };
@@ -1692,7 +1692,7 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
         // starts by its day.
         book.read_scope(who, &read_cap)??
             .admit_as_of(day, known_at)??;
-        let snapshot = book.open_items_as_of(account, day, known_at)?;
+        let snapshot = book.open_items_as_of(&read_cap, account, day, known_at)??;
         out.effective(format!("as-of:{day}"));
         let chart = book.accounts()?;
         let needed: std::collections::BTreeSet<VId> = snapshot

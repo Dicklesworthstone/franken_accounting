@@ -81,13 +81,24 @@ impl Book {
     }
 
     /// Explain the complete `SUPERSEDES` lineage component containing `entry_vid`
-    /// and its net economic effect under `registries/supersession_kinds.toml` (`fa-oz3`).
+    /// and its net economic effect under `registries/supersession_kinds.toml` (`fa-oz3`, Doctrine 8).
     pub fn explain_entry_lineage(
         &self,
+        capability: &fa_policy::Capability,
         entry_vid: VId,
         known_at: Option<CommitSeq>,
-    ) -> Result<Option<fa_journal::LineageReport>, BookError> {
-        with_store!(&self.store, core => core.explain_entry_lineage(&self.purposes(), entry_vid, known_at))
+    ) -> Outcome<Option<fa_journal::LineageReport>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.explain_entry_lineage(&scope.purposes, entry_vid, Some(seq)))?,
+        ))
     }
 
     /// Every period of the book in calendar order, with its current state.
@@ -95,12 +106,22 @@ impl Book {
         with_store!(&self.store, core => core.periods(&self.purposes()))
     }
 
-    /// Recorded period-state transitions for `period_code` in commit order.
+    /// Recorded period-state transitions for `period_code` in commit order (Doctrine 8).
     pub fn period_transitions(
         &self,
+        capability: &fa_policy::Capability,
         period_code: &str,
-    ) -> Result<Vec<fa_journal::PeriodTransitionRecord>, BookError> {
-        with_store!(&self.store, core => core.period_transitions(&self.purposes(), period_code))
+    ) -> Outcome<Vec<fa_journal::PeriodTransitionRecord>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = scope.admit_periods(&[period_code], None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.store, core => core.period_transitions(&scope.purposes, period_code))?,
+        ))
     }
 
     /// The committed journal at `(known_at, effective_through)` in the
@@ -757,12 +778,29 @@ impl Book {
         with_store!(&self.store, core => core.certify_statement(&self.purposes(), selection, known_at))
     }
 
+    /// Certify a statement selected by a TimeEvidence instant (Doctrine 8).
     pub fn certify_statement_at_instant(
         &self,
+        capability: &fa_policy::Capability,
         selection: crate::StatementSelection,
         requested_utc_ns: u64,
     ) -> Outcome<crate::CertifiedStatement> {
-        with_store!(&self.store, core => core.certify_statement_at_instant(&self.purposes(), selection, requested_utc_ns))
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let instant = match with_store!(&self.store, core => core.resolve_known_at_instant(&scope.purposes, requested_utc_ns))?
+        {
+            Ok(instant) => instant,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let reach = crate::ReportSelection::Statement(Box::new(selection.clone()));
+        if let Err(refusal) =
+            scope.admit_report(&reach, Some(CommitSeq(instant.resolution.frontier)))?
+        {
+            return Ok(Err(refusal));
+        }
+        with_store!(&self.store, core => core.certify_statement_at_instant(&scope.purposes, selection, requested_utc_ns))
     }
 
     /// Evaluate a regulatory schedule (plan §12.6, `fa statement
@@ -795,13 +833,29 @@ impl Book {
     }
 
     /// Certify a trial balance selected by a TimeEvidence instant. Replay
-    /// preserves its original resolution even after later ticks are recorded.
+    /// preserves its original resolution even after later ticks are recorded (Doctrine 8).
     pub fn certify_trial_balance_at_instant(
         &self,
+        capability: &fa_policy::Capability,
         selection: crate::TrialBalanceSelection,
         requested_utc_ns: u64,
     ) -> Outcome<crate::CertifiedTrialBalance> {
-        with_store!(&self.store, core => core.certify_trial_balance_at_instant(&self.purposes(), selection, requested_utc_ns))
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let instant = match with_store!(&self.store, core => core.resolve_known_at_instant(&scope.purposes, requested_utc_ns))?
+        {
+            Ok(instant) => instant,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let reach: crate::ReportSelection = selection.clone().into();
+        if let Err(refusal) =
+            scope.admit_report(&reach, Some(CommitSeq(instant.resolution.frontier)))?
+        {
+            return Ok(Err(refusal));
+        }
+        with_store!(&self.store, core => core.certify_trial_balance_at_instant(&scope.purposes, selection, requested_utc_ns))
     }
 
     /// Certify any supported report with the original TimeEvidence frontier

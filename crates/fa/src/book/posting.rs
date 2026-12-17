@@ -388,17 +388,30 @@ impl Book {
 
     /// Plan a run's `Finalize` (or `Abandon`) against the head: the proposal
     /// whose digest the approvers approve. Its `tie_out_digest` binds the
-    /// chunks committed so far.
+    /// chunks committed so far (Doctrine 8).
+    #[allow(clippy::too_many_arguments)]
     pub fn plan_migration_transition(
         &self,
+        capability: &fa_policy::Capability,
         run: VId,
         control_kind: u8,
         principal: VId,
         idempotency_key: &[u8],
         description: Erasable<String>,
     ) -> Outcome<fa_model::EntryPayload> {
+        if let Err(denial) = fa_policy::require(
+            capability,
+            fa_policy::Op::Migrate,
+            "planning a migration transition",
+        ) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         with_store!(&self.store, core => core.plan_migration_transition(
-            &self.purposes(), run, control_kind, principal, idempotency_key, description,
+            &scope.purposes, run, control_kind, principal, idempotency_key, description,
         ))
     }
 
@@ -411,23 +424,45 @@ impl Book {
         with_store!(&mut self.store, core => self.runtime.block_on(core.transition_migration_run(&purposes, req)))
     }
 
-    /// The migration run at `run`, as of `known_at` (head when `None`).
+    /// The migration run at `run`, as of `known_at` (head when `None`, Doctrine 8).
     pub fn migration_run(
         &self,
+        capability: &fa_policy::Capability,
         run: VId,
         known_at: Option<CommitSeq>,
-    ) -> Result<Option<fa_journal::Run>, BookError> {
-        with_store!(&self.store, core => core.migration_run(&self.purposes(), run, known_at))
+    ) -> Outcome<Option<fa_journal::Run>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.migration_run(&scope.purposes, run, Some(seq)))?,
+        ))
     }
 
     /// Fold `run`'s chunks as known at `known_at` (head when `None`) against
-    /// its declared trial balance lines (plan §8.6).
+    /// its declared trial balance lines (plan §8.6, Doctrine 8).
     pub fn migration_tie_out(
         &self,
+        capability: &fa_policy::Capability,
         run: &fa_journal::Run,
         known_at: Option<CommitSeq>,
-    ) -> Result<fa_journal::TieOut, BookError> {
-        with_store!(&self.store, core => core.migration_tie_out(&self.purposes(), run, known_at))
+    ) -> Outcome<fa_journal::TieOut> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.migration_tie_out(&scope.purposes, run, Some(seq)))?,
+        ))
     }
 
     /// With current whole-book Read authority, replay the accounting history

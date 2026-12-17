@@ -730,8 +730,8 @@ fn full_document(book: &mut Book, cap: &Capability, oid: Oid) -> Result<Document
     }
 }
 
-fn load_run(book: &Book, vid: VId) -> Result<Run, Fail> {
-    let run = book.migration_run(vid, None)?.ok_or_else(|| usage("the selected migration run does not exist", "open an OpeningOnly, PeriodBalances or FullDetail run with independently retained trial balance documents and exact typed lines before importing"))?;
+fn load_run(book: &Book, cap: &Capability, vid: VId) -> Result<Run, Fail> {
+    let run = book.migration_run(cap, vid, None)??.ok_or_else(|| usage("the selected migration run does not exist", "open an OpeningOnly, PeriodBalances or FullDetail run with independently retained trial balance documents and exact typed lines before importing"))?;
     if run.body.lines.is_empty()
         && !(run.body.mode == RunMode::FullDetail && run.body.sole_opening_source)
     {
@@ -1532,8 +1532,13 @@ fn source_replay(
     Ok(())
 }
 
-fn recorded_chunks(book: &Book, run: &Run, package: &Package) -> Result<TieOut, Fail> {
-    let tie = book.migration_tie_out(run, None)?;
+fn recorded_chunks(
+    book: &Book,
+    cap: &Capability,
+    run: &Run,
+    package: &Package,
+) -> Result<TieOut, Fail> {
+    let tie = book.migration_tie_out(cap, run, None)??;
     let expected: BTreeMap<_, _> = package
         .proposals
         .iter()
@@ -1919,8 +1924,8 @@ fn stage_selection(
         ]));
     }
     let status = (|| {
-        let run = load_run(book, loaded.run.vid)?;
-        let tie = recorded_chunks(book, &run, &loaded.package)?;
+        let run = load_run(book, cap, loaded.run.vid)?;
+        let tie = recorded_chunks(book, cap, &run, &loaded.package)?;
         out.at_book(book)?;
         Ok::<_, Fail>((run, tie))
     })();
@@ -2076,7 +2081,7 @@ fn load_package(
             "retained source commitment differs from the package",
         ));
     }
-    let run = load_run(book, package.run)?;
+    let run = load_run(book, cap, package.run)?;
     if package.kind != PackageKind::for_run(&run) {
         return Err(invalid("package mode differs from the migration run"));
     }
@@ -2121,7 +2126,7 @@ fn load_package(
         }
         replay(LegacyTimestampProfile::HistoricalV1).or(Err(error))
     })?;
-    let tie = recorded_chunks(book, &run, &package)?;
+    let tie = recorded_chunks(book, cap, &run, &package)?;
     let loaded = Loaded {
         document,
         package,
@@ -2363,8 +2368,8 @@ pub(crate) fn import_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let mut request = prepared_request.ok_or_else(|| {
             Fail::Internal("migration import request missing after admission".into())
         })?;
-        let run = load_run(&book, request.run)?;
-        let tie = book.migration_tie_out(&run, None)?;
+        let run = load_run(&book, &cap, request.run)?;
+        let tie = book.migration_tie_out(&cap, &run, None)??;
         let source = full_document(&mut book, &cap, request.source)?;
         let trial_balances = trial_balance_documents(&mut book, &cap, &run)?;
         request.resolve_default_unit(&book)?;
@@ -2467,7 +2472,7 @@ pub(crate) fn import_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )??;
         let binding = if args.switch("--bind-source") {
             let bound = bind_source(&mut book, &cap, &loaded)?;
-            loaded.tie = recorded_chunks(&book, &loaded.run, &loaded.package)?;
+            loaded.tie = recorded_chunks(&book, &cap, &loaded.run, &loaded.package)?;
             obj(vec![
                 (
                     "control_entry",
@@ -2550,10 +2555,10 @@ pub(crate) fn import_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         proposal,
         approvals,
         plan_certificate: None,
-        capability: cap,
+        capability: cap.clone(),
     })??;
-    let run = load_run(&book, loaded.run.vid)?;
-    let tie = recorded_chunks(&book, &run, &loaded.package)?;
+    let run = load_run(&book, &cap, loaded.run.vid)?;
+    let tie = recorded_chunks(&book, &cap, &run, &loaded.package)?;
     let ready = run.state == RunState::Open
         && tie.chunks.len() == loaded.package.proposals.len()
         && tie.mismatches.is_empty();

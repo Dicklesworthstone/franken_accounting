@@ -1471,7 +1471,7 @@ pub fn init_dir(
         format!("demo:mig:open:s{seed}").as_bytes(),
         book.seal_text("Open go-live-2026 opening balance migration run")?,
     )?;
-    let mig_cap = Capability::embedded(operator, &["post", "migrate"])
+    let mig_cap = Capability::embedded(operator, &["read", "post", "migrate"])
         .map_err(|e| BookError::KeyFile(e.to_string()))?;
     let mig_opened = book.open_migration_run(
         &run_body,
@@ -1557,6 +1557,7 @@ pub fn init_dir(
     )?;
 
     let finalize_proposal = book.plan_migration_transition(
+        &mig_cap,
         migration_run_vid,
         fa_journal::migration::kind::FINALIZE,
         operator,

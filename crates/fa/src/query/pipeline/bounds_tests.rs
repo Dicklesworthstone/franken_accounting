@@ -7,9 +7,11 @@ fn pipeline_refuses_unrepresentable_amounts_and_parameter_overflow() {
     let invoice = f.post(f.proposal("invoice", "2026-03-01", f.usd, "ar", "sales", 1));
     let fa_query::Selection::Native(native) = fa_query::rewrite("MATCH (l:Leg) CALL fa.open_amount(l) YIELD open, age_days RETURN open EFFECTIVE AT '2026-03-31'").unwrap().selection else { panic!("native"); };
     let procedure = native.open_amount().unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let mut items = f
         .book
-        .open_items_as_of(None, DateDay::parse("2026-03-31").unwrap(), None)
+        .open_items_as_of(&read_cap, None, DateDay::parse("2026-03-31").unwrap(), None)
+        .unwrap()
         .unwrap()
         .items;
     let leg = fa_journal::rows::leg_vid(invoice.vid, 0);

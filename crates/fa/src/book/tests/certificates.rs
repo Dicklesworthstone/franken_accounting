@@ -104,8 +104,9 @@ pub(super) fn run_instant_certificates_keep_their_original_frontier_and_tick_bra
         .unwrap()
         .unwrap();
     let frontier = book.head().unwrap();
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let open = book
-        .certify_trial_balance_at_instant(selection.clone(), base + 105)
+        .certify_trial_balance_at_instant(&read_cap, selection.clone(), base + 105)
         .unwrap()
         .unwrap();
     let evidence = open.certificate.time_selection.as_ref().unwrap();
@@ -129,7 +130,7 @@ pub(super) fn run_instant_certificates_keep_their_original_frontier_and_tick_bra
         .unwrap();
     let current = book.head().unwrap();
     let closed = book
-        .certify_trial_balance_at_instant(selection.clone(), base + 105)
+        .certify_trial_balance_at_instant(&read_cap, selection.clone(), base + 105)
         .unwrap()
         .unwrap();
     let time = closed.certificate.time_selection.as_ref().unwrap();
@@ -252,8 +253,13 @@ fn instant_certificate_replay_checks_upper_tick_beyond_the_report_prefix() {
             .unix_ns();
         certificate_tick(&mut book, base + 100, true);
         let upper = certificate_tick(&mut book, base + 110, true);
+        let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
         let certificate = book
-            .certify_trial_balance_at_instant(TrialBalanceSelection::AsOf(day), base + 105)
+            .certify_trial_balance_at_instant(
+                &read_cap,
+                TrialBalanceSelection::AsOf(day),
+                base + 105,
+            )
             .unwrap()
             .unwrap()
             .certificate;

@@ -646,8 +646,10 @@ pub(super) fn certificate_stage_chunk(
 }
 
 pub(super) fn certificate_transition_run(book: &mut Book, run: VId, kind: u8) -> VId {
+    let mig_cap = Capability::embedded(VId(1), &["read", "migrate"]).unwrap();
     let proposal = book
         .plan_migration_transition(
+            &mig_cap,
             run,
             kind,
             VId(1),

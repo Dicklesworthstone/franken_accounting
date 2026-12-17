@@ -332,7 +332,8 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 // The snapshot reaches every period that starts by its day.
                 book.read_scope(who, &capability)??
                     .admit_as_of(day, requested)??;
-                let snapshot = book.open_items_as_of(Some(account), day, requested)?;
+                let snapshot =
+                    book.open_items_as_of(&capability, Some(account), day, requested)??;
                 ctx.out.at_prefix(&book, snapshot.known_at);
                 ctx.out.effective(format!("as-of:{day}"));
                 (snapshot.known_at, snapshot.items)

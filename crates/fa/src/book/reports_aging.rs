@@ -28,14 +28,25 @@ impl Book {
         with_store!(&self.store, core => core.open_items_report(&self.purposes(), account, known_at))
     }
 
-    /// Fold cost-basis lots and `RELIEVES {quantity, cost}` edges for an `AnyUnit` account (plan §6.5, `fa-2ly`).
+    /// Fold cost-basis lots and `RELIEVES {quantity, cost}` edges for an `AnyUnit` account (plan §6.5, `fa-2ly`, Doctrine 8).
     pub fn lots(
         &self,
+        capability: &fa_policy::Capability,
         account: VId,
         effective_through: Option<DateDay>,
         known_at: Option<CommitSeq>,
-    ) -> Result<fa_registers::LotsReport, BookError> {
-        with_store!(&self.store, core => core.lots(&self.purposes(), account, effective_through, known_at))
+    ) -> Outcome<fa_registers::LotsReport> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.lots(&scope.purposes, account, effective_through, Some(seq)))?,
+        ))
     }
 
     /// Read complete selected general-ledger detail at one retained prefix.
@@ -348,16 +359,25 @@ impl Book {
         ))
     }
 
-    /// Fold open items through an inclusive civil date at one known-at frontier.
+    /// Fold open items through an inclusive civil date at one known-at frontier (Doctrine 8).
     pub fn open_items_as_of(
         &self,
+        capability: &fa_policy::Capability,
         account: Option<VId>,
         effective_through: DateDay,
         known_at: Option<CommitSeq>,
-    ) -> Result<crate::OpenItemSnapshot, BookError> {
-        with_store!(&self.store, core => core.open_items_as_of(
-            &self.purposes(), account, effective_through, known_at
-        ))
+    ) -> Outcome<crate::OpenItemSnapshot> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_as_of(effective_through, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(with_store!(&self.store, core => core.open_items_as_of(
+            &scope.purposes, account, effective_through, Some(seq)
+        ))?))
     }
 
     /// Group historical open amounts into explicit age bands by effective date.
@@ -374,17 +394,26 @@ impl Book {
     }
 
     /// Group historical open amounts by days past their journaled due dates
-    /// ([`AsyncBook::due_date_aging`](crate::AsyncBook::due_date_aging)).
+    /// ([`AsyncBook::due_date_aging`](crate::AsyncBook::due_date_aging), Doctrine 8).
     pub fn due_date_aging(
         &self,
+        capability: &fa_policy::Capability,
         account: Option<VId>,
         effective_through: DateDay,
         known_at: Option<CommitSeq>,
         buckets: &crate::AgingBuckets,
-    ) -> Result<crate::DueDateAging, BookError> {
-        with_store!(&self.store, core => core.due_date_aging(
-            &self.purposes(), account, effective_through, known_at, buckets
-        ))
+    ) -> Outcome<crate::DueDateAging> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_as_of(effective_through, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(with_store!(&self.store, core => core.due_date_aging(
+            &scope.purposes, account, effective_through, Some(seq), buckets
+        ))?))
     }
 
     /// Certify contractual due-date aging under current read+produce authority.

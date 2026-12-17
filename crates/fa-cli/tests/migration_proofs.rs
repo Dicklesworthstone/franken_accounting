@@ -291,8 +291,10 @@ impl Fixture {
     }
 
     fn terminal(book: &mut Book, run: VId, transition: u8) {
+        let mig_cap = Capability::embedded(PREPARER, &["read", "migrate"]).unwrap();
         let proposal = book
             .plan_migration_transition(
+                &mig_cap,
                 run,
                 transition,
                 PREPARER,

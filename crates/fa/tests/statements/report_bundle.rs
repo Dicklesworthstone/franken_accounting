@@ -180,16 +180,17 @@ fn instant_reports_export_the_original_tick_frontier_and_verify_offline() {
         periods: vec![JANUARY.into()],
         comparative: Vec::new(),
     };
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let mut certificates = vec![
         fixture
             .book
-            .certify_trial_balance_at_instant(balance.clone(), base + 105)
+            .certify_trial_balance_at_instant(&read_cap, balance.clone(), base + 105)
             .unwrap()
             .unwrap()
             .certificate,
         fixture
             .book
-            .certify_statement_at_instant(statement.clone(), base + 105)
+            .certify_statement_at_instant(&read_cap, statement.clone(), base + 105)
             .unwrap()
             .unwrap()
             .certificate,
@@ -222,13 +223,13 @@ fn instant_reports_export_the_original_tick_frontier_and_verify_offline() {
     certificates.extend([
         fixture
             .book
-            .certify_trial_balance_at_instant(balance, base + 105)
+            .certify_trial_balance_at_instant(&read_cap, balance, base + 105)
             .unwrap()
             .unwrap()
             .certificate,
         fixture
             .book
-            .certify_statement_at_instant(statement, base + 105)
+            .certify_statement_at_instant(&read_cap, statement, base + 105)
             .unwrap()
             .unwrap()
             .certificate,
@@ -333,8 +334,10 @@ fn instant_report_production_refuses_unauthenticated_opening_date_policy() {
         .unwrap()
         .unix_ns();
     tick(&mut book, instant, true);
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let certificate = book
         .certify_trial_balance_at_instant(
+            &read_cap,
             fa::TrialBalanceSelection::AsOf(day(2026, 1, 15)),
             instant,
         )

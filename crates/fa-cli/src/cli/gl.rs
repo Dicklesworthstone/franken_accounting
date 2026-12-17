@@ -1665,7 +1665,8 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     );
                     return Ok(());
                 }
-                let report = book.due_date_aging(account, day, known_at, &buckets)?;
+                let report =
+                    book.due_date_aging(&capability, account, day, known_at, &buckets)??;
                 return render_due_date_aging(out, &book, &capability, &report, None);
             }
             if reconcile {
@@ -2501,7 +2502,11 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 let artifact = fa::ReportArtifact::try_from(&certified.certificate)?;
                 (certified.report, Some(artifact), Some(expected))
             } else {
-                (book.lots(account, effective_through, known_at)?, None, None)
+                (
+                    book.lots(&capability, account, effective_through, known_at)??,
+                    None,
+                    None,
+                )
             };
             out.known_at(report.known_at);
             let units = &book.context().units;

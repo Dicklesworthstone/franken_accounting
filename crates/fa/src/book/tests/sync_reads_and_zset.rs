@@ -1130,7 +1130,11 @@ fn sync_reads_require_capability_and_context() {
     certificate_tick(&mut book, base_ns + 100, true);
     certificate_tick(&mut book, base_ns + 110, true);
     let instant_cert = book
-        .certify_trial_balance_at_instant(crate::TrialBalanceSelection::AsOf(jan_10), base_ns + 105)
+        .certify_trial_balance_at_instant(
+            &read_cap,
+            crate::TrialBalanceSelection::AsOf(jan_10),
+            base_ns + 105,
+        )
         .unwrap()
         .unwrap()
         .certificate;
@@ -2486,4 +2490,376 @@ fn doctrine_8_gates_all_thirteen_migrated_book_reads() {
         .unwrap()
         .unwrap();
     assert_eq!(exhibit.known_at, head.0);
+}
+
+/// `fa-zc5w` Doctrine 8 regression covering all 10 newly capability-gated
+/// `Book` read/plan methods removed from `LEGACY_UNSCOPED_BOOK_READS` in
+/// Mission 48 (42 -> 32): missing `Op::Read`, missing `Op::Migrate`,
+/// account/period scope caveats, and `known_at_most` frontier caveats are
+/// refused before observing book state, while authorized capabilities succeed.
+#[test]
+fn doctrine_8_gates_all_ten_mission_48_migrated_book_reads() {
+    let (mut book, _usd, day, entry_vid) = certified_fixture();
+    let principal = VId(71);
+    let schema_cap = Capability::embedded(principal, &["schema_change"]).unwrap();
+    book.open_account(
+        &AccountSpec {
+            code: "1400".into(),
+            name: "Lots".into(),
+            account_type: 1,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: UnitPolicy::AnyUnit,
+            parent_code: None,
+            limit: None,
+        },
+        day,
+        None,
+        principal,
+        day,
+        b"m48-open-lots",
+        &schema_cap,
+    )
+    .unwrap()
+    .unwrap();
+    let base_ns = 1_773_532_800_000_000_000u64;
+    certificate_tick(&mut book, base_ns + 100, true);
+    let upper_tick = certificate_tick(&mut book, base_ns + 110, true);
+    let head = book.head().unwrap();
+    assert!(head > CommitSeq(1));
+
+    let read_cap = Capability::embedded(principal, &["read"]).unwrap();
+    let mig_cap = Capability::embedded(principal, &["read", "migrate"]).unwrap();
+    let no_read_cap = Capability::embedded(principal, &["post"]).unwrap();
+    let mig_no_read_cap = Capability::embedded(principal, &["migrate"]).unwrap();
+    let account_scoped_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_accounts(&["1000"])
+        .unwrap();
+    let p03_only_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_periods(&["FY2026-P03"])
+        .unwrap();
+    let p04_only_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_periods(&["FY2026-P04"])
+        .unwrap();
+    let capped_seq_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .known_at_most(CommitSeq(1));
+    let before_upper_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .known_at_most(CommitSeq(upper_tick.recorded_at.0 - 1));
+
+    let lot_account = account_vid(book.context().book_id, "1400");
+    let buckets = crate::AgingBuckets::thirty_day();
+    let tb_p03 = crate::TrialBalanceSelection::Periods(vec!["FY2026-P03".into()]);
+    let stmt_p03 = crate::StatementSelection {
+        definition: fa_statements::StatementDefinition::embedded("income-statement").unwrap(),
+        periods: vec!["FY2026-P03".into()],
+        comparative: Vec::new(),
+    };
+
+    // Real open migration run to exercise migration_run, migration_tie_out,
+    // and plan_migration_transition both negatively and positively.
+    let (mut mig_book, _mig_usd, mig_ev, mig_body) = certificate_migration_fixture(false);
+    let run_vid = certificate_open_run(&mut mig_book, mig_ev, &mig_body);
+    let mig_head = mig_book.head().unwrap();
+    let run_row = mig_book
+        .migration_run(&read_cap, run_vid, Some(mig_head))
+        .unwrap()
+        .unwrap()
+        .expect("opened migration run");
+
+    // 1. Missing Op::Read (and missing Op::Migrate on plan_migration_transition) -> FA-REF-011.
+    assert_eq!(
+        book.explain_entry_lineage(&no_read_cap, entry_vid, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.period_transitions(&no_read_cap, "FY2026-P03")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.lots(&no_read_cap, lot_account, None, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.open_items_as_of(&no_read_cap, None, day, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.due_date_aging(&no_read_cap, None, day, None, &buckets)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        mig_book
+            .migration_run(&no_read_cap, run_vid, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        mig_book
+            .migration_tie_out(&no_read_cap, &run_row, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    for denied in [&no_read_cap, &read_cap, &mig_no_read_cap] {
+        assert_eq!(
+            mig_book
+                .plan_migration_transition(
+                    denied,
+                    run_vid,
+                    fa_journal::migration::kind::ABANDON,
+                    principal,
+                    b"m48-abandon-denied",
+                    mig_book.seal_text("denied").unwrap(),
+                )
+                .unwrap()
+                .unwrap_err()
+                .code,
+            "FA-REF-011"
+        );
+    }
+    assert_eq!(
+        book.certify_statement_at_instant(&no_read_cap, stmt_p03.clone(), base_ns + 105)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.certify_trial_balance_at_instant(&no_read_cap, tb_p03.clone(), base_ns + 105)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+
+    // 2. Scope & known_at frontier caveats -> FA-REF-011 before storage observation.
+    assert_eq!(
+        book.explain_entry_lineage(&account_scoped_cap, entry_vid, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.explain_entry_lineage(&capped_seq_cap, entry_vid, Some(head))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.period_transitions(&p04_only_cap, "FY2026-P03")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.lots(&account_scoped_cap, lot_account, None, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.lots(&capped_seq_cap, lot_account, None, Some(head))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.open_items_as_of(&p04_only_cap, None, day, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.open_items_as_of(&capped_seq_cap, None, day, Some(head))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.due_date_aging(&p04_only_cap, None, day, None, &buckets)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.due_date_aging(&capped_seq_cap, None, day, Some(head), &buckets)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        mig_book
+            .migration_run(&account_scoped_cap, run_vid, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        mig_book
+            .migration_run(&capped_seq_cap, run_vid, Some(mig_head))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        mig_book
+            .migration_tie_out(&account_scoped_cap, &run_row, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        mig_book
+            .migration_tie_out(&capped_seq_cap, &run_row, Some(mig_head))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.certify_statement_at_instant(&p04_only_cap, stmt_p03.clone(), base_ns + 105)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.certify_statement_at_instant(&before_upper_cap, stmt_p03.clone(), base_ns + 105)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.certify_trial_balance_at_instant(&p04_only_cap, tb_p03.clone(), base_ns + 105)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.certify_trial_balance_at_instant(&before_upper_cap, tb_p03.clone(), base_ns + 105)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+
+    // 3. Positive: authorized whole-book AND period-scoped reads succeed across all 10 methods.
+    assert!(
+        book.explain_entry_lineage(&read_cap, entry_vid, Some(head))
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        !book
+            .period_transitions(&p03_only_cap, "FY2026-P03")
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        book.lots(&read_cap, lot_account, None, Some(head))
+            .unwrap()
+            .unwrap()
+            .known_at,
+        head
+    );
+    assert_eq!(
+        book.open_items_as_of(&read_cap, None, day, Some(head))
+            .unwrap()
+            .unwrap()
+            .known_at,
+        head
+    );
+    assert_eq!(
+        book.due_date_aging(&read_cap, None, day, Some(head), &buckets)
+            .unwrap()
+            .unwrap()
+            .known_at,
+        head
+    );
+    assert_eq!(
+        mig_book
+            .migration_tie_out(&read_cap, &run_row, Some(mig_head))
+            .unwrap()
+            .unwrap()
+            .chunks
+            .len(),
+        0
+    );
+    let abandon_plan = mig_book
+        .plan_migration_transition(
+            &mig_cap,
+            run_vid,
+            fa_journal::migration::kind::ABANDON,
+            principal,
+            b"m48-abandon-ok",
+            mig_book.seal_text("abandon m48 run").unwrap(),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(abandon_plan.control.is_some());
+    assert!(
+        book.certify_statement_at_instant(&p03_only_cap, stmt_p03, base_ns + 105)
+            .unwrap()
+            .is_ok()
+    );
+    // Stock trial balance through P03 reaches earlier periods (P01/P02/OPEN),
+    // so p03_only_cap is refused, while Activity(P03) succeeds for p03_only_cap
+    // and stock Periods(P03) succeeds for whole-book read_cap.
+    assert_eq!(
+        book.certify_trial_balance_at_instant(&p03_only_cap, tb_p03.clone(), base_ns + 105)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    let tb_activity_p03 = crate::TrialBalanceSelection::Activity(vec!["FY2026-P03".into()]);
+    assert!(
+        book.certify_trial_balance_at_instant(&p03_only_cap, tb_activity_p03, base_ns + 105)
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        book.certify_trial_balance_at_instant(&read_cap, tb_p03, base_ns + 105)
+            .unwrap()
+            .is_ok()
+    );
 }

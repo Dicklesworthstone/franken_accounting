@@ -389,12 +389,14 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let who = ctx.principal(args);
     let read_cap = ctx.capability(args, &["read"])?;
     let (book, seq) = open_entry_prefix(&mut ctx.books, args, out, who, &read_cap)?;
-    let report = book.explain_entry_lineage(vid, Some(seq))?.ok_or_else(|| {
-        usage(
-            format!("no entry {:032x} in this book", vid.0),
-            "pass a committed entry vid from `fa post` or `fa explain balance`",
-        )
-    })?;
+    let report = book
+        .explain_entry_lineage(&read_cap, vid, Some(seq))??
+        .ok_or_else(|| {
+            usage(
+                format!("no entry {:032x} in this book", vid.0),
+                "pass a committed entry vid from `fa post` or `fa explain balance`",
+            )
+        })?;
     let scope = book.read_scope(who, &read_cap)??;
     let accounts: std::collections::BTreeMap<VId, fa_journal::AccountRow> = scope
         .accounts_at(seq)??
@@ -1100,7 +1102,7 @@ fn explain_period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     out.effective(format!("period:{code}"));
     let reasons =
         ReasonCodes::embedded().map_err(|e| Fail::Internal(format!("reason_codes.toml: {e}")))?;
-    let transitions_raw = book.period_transitions(code)?;
+    let transitions_raw = book.period_transitions(&read_cap, code)??;
     let mut transitions = Vec::with_capacity(transitions_raw.len());
     for t in &transitions_raw {
         let reason_name = reasons

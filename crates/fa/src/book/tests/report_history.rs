@@ -284,7 +284,11 @@ fn resident_effective_open_item_facade_shares_aging_and_keeps_nonblocking_fallba
     let through = DateDay::from_ymd(2026, 3, 31).unwrap();
     let at = book.head().unwrap();
     let buckets = crate::AgingBuckets::thirty_day();
-    let snapshot = book.open_items_as_of(None, through, Some(at)).unwrap();
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+    let snapshot = book
+        .open_items_as_of(&read_cap, None, through, Some(at))
+        .unwrap()
+        .unwrap();
     assert_eq!(open_item_work(&book).0, Some(at));
     assert_eq!(open_item_work(&book).1.snapshot_reads, 1);
     let literal = with_store!(&book.store, core => {
@@ -308,7 +312,9 @@ fn resident_effective_open_item_facade_shares_aging_and_keeps_nonblocking_fallba
     // the observed amounts when its disposable memo is unavailable.
     let held = with_store!(&book.store, core => core.open_item_history.lock().unwrap());
     assert_eq!(
-        book.open_items_as_of(None, through, Some(at)).unwrap(),
+        book.open_items_as_of(&read_cap, None, through, Some(at))
+            .unwrap()
+            .unwrap(),
         snapshot
     );
     assert_eq!(

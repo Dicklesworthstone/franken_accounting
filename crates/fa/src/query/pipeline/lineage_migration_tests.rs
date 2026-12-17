@@ -162,9 +162,11 @@ fn stage(f: &mut Fixture) -> (RunBody, EntryRef, CommitSeq) {
 }
 
 fn finish(f: &mut Fixture, body: &RunBody, kind: u8) -> CommitSeq {
+    let mig_cap = fa_policy::Capability::embedded(PRINCIPAL, &["read", "migrate"]).unwrap();
     let proposal = f
         .book
         .plan_migration_transition(
+            &mig_cap,
             body.vid(),
             kind,
             PRINCIPAL,
@@ -292,10 +294,12 @@ fn lineage_migration_finalize_preserves_staged_history_and_replays_both_certific
     let mut f = Fixture::new();
     let (body, entry, staged) = stage(&mut f);
     let raw = query(&f, staged);
+    let read_cap = fa_policy::Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     assert_null(&raw, entry);
     assert!(
         f.book
-            .explain_entry_lineage(entry.vid, Some(staged))
+            .explain_entry_lineage(&read_cap, entry.vid, Some(staged))
+            .unwrap()
             .unwrap()
             .is_none()
     );
@@ -308,7 +312,8 @@ fn lineage_migration_finalize_preserves_staged_history_and_replays_both_certific
     assert_live(&f, &live, entry);
     let explained = f
         .book
-        .explain_entry_lineage(entry.vid, Some(finalized))
+        .explain_entry_lineage(&read_cap, entry.vid, Some(finalized))
+        .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(explained.root_vid, entry.vid);
@@ -338,7 +343,8 @@ fn lineage_migration_finalize_preserves_staged_history_and_replays_both_certific
     assert_eq!(query(&f, staged), raw);
     assert!(
         f.book
-            .explain_entry_lineage(entry.vid, Some(staged))
+            .explain_entry_lineage(&read_cap, entry.vid, Some(staged))
+            .unwrap()
             .unwrap()
             .is_none()
     );
@@ -360,16 +366,19 @@ fn abandoned_migration_lineage_stays_null_and_replays_before_and_after_abandonme
     let abandoned = finish(&mut f, &body, fa_journal::migration::kind::ABANDON);
     assert!(abandoned > staged);
     let raw = query(&f, abandoned);
+    let read_cap = fa_policy::Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     assert_null(&raw, entry);
     assert!(
         f.book
-            .explain_entry_lineage(entry.vid, Some(abandoned))
+            .explain_entry_lineage(&read_cap, entry.vid, Some(abandoned))
+            .unwrap()
             .unwrap()
             .is_none()
     );
     assert!(
         f.book
-            .explain_entry_lineage(entry.vid, Some(staged))
+            .explain_entry_lineage(&read_cap, entry.vid, Some(staged))
+            .unwrap()
             .unwrap()
             .is_none()
     );

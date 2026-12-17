@@ -102,8 +102,10 @@ fn issue_instant_builtin(book: &mut Book) -> ReportCertificate {
             .unwrap()
             .unwrap();
     }
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let source = book
         .certify_statement_at_instant(
+            &read_cap,
             fa::StatementSelection {
                 definition: StatementDefinition::embedded("balance-sheet").unwrap(),
                 periods: vec!["FY2025-P12".into()],

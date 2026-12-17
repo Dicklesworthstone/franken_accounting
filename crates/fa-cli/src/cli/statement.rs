@@ -626,7 +626,9 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
         )
     } else if certify {
         let certified = match requested_utc_ns {
-            Some(instant) => book.certify_statement_at_instant(selection, instant)??,
+            Some(instant) => {
+                book.certify_statement_at_instant(&capability, selection, instant)??
+            }
             None => book.certify_statement(selection, known_at)??,
         };
         ctx.out

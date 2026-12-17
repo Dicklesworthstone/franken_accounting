@@ -375,7 +375,11 @@ fn unbound_package(fixture: &Fixture, parsed_source: Option<&str>) -> (String, V
         &["read", "post", "migrate"],
     )
     .unwrap();
-    let run = book.migration_run(run_id(fixture), None).unwrap().unwrap();
+    let run = book
+        .migration_run(&cap, run_id(fixture), None)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let full = |book: &mut Book, oid: &str| {
         let DocumentRead::Full(document) = book
             .read_document_for(&cap, &parse_oid(oid))

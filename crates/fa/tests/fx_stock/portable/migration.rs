@@ -189,9 +189,11 @@ fn stage(fixture: &mut Fixture, foreign: bool) -> RunBody {
 }
 
 fn finish(fixture: &mut Fixture, body: &RunBody, kind: u8) -> CommitSeq {
+    let mig_cap = fa_policy::Capability::embedded(PRINCIPAL, &["read", "migrate"]).unwrap();
     let proposal = fixture
         .book
         .plan_migration_transition(
+            &mig_cap,
             body.vid(),
             kind,
             PRINCIPAL,

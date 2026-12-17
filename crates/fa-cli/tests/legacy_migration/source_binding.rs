@@ -599,8 +599,10 @@ fn an_existing_binding_does_not_lend_its_original_principal_to_a_prepare_retry()
     let package = text(data(&prepared), "package_oid");
     let (document, proposals) = retained(&fixture, package);
     let mut book = fixture.open();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let native_run = book
-        .migration_run(vid(&fixture.run_vid), None)
+        .migration_run(&read_cap, vid(&fixture.run_vid), None)
+        .unwrap()
         .unwrap()
         .unwrap();
     let source = parse_oid(text(data(&prepared), "source_oid"));

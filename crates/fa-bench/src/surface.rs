@@ -298,7 +298,8 @@ impl BulkMigrationBench {
             .map_err(exec)?
             .map_err(|r| exec(r.message))?;
         let evidence_ref = evidence.evidence_ref(1);
-        let migration_cap = Capability::embedded(operator, &["post", "migrate"]).map_err(exec)?;
+        let migration_cap =
+            Capability::embedded(operator, &["read", "post", "migrate"]).map_err(exec)?;
 
         let body = RunBody {
             book_id,
@@ -418,10 +419,14 @@ impl BulkMigrationBench {
         }
 
         let run = book
-            .migration_run(body.vid(), None)
+            .migration_run(&migration_cap, body.vid(), None)
             .map_err(exec)?
+            .map_err(|r| exec(r.message))?
             .ok_or_else(|| BenchError::Execution("bulk_migration missing run".into()))?;
-        let tie = book.migration_tie_out(&run, None).map_err(exec)?;
+        let tie = book
+            .migration_tie_out(&migration_cap, &run, None)
+            .map_err(exec)?
+            .map_err(|r| exec(r.message))?;
         if !tie.mismatches.is_empty() {
             return Err(BenchError::Execution(format!(
                 "bulk_migration tie-out had {} mismatches",
@@ -430,6 +435,7 @@ impl BulkMigrationBench {
         }
         let finalize_proposal = book
             .plan_migration_transition(
+                &migration_cap,
                 body.vid(),
                 fa_journal::migration::kind::FINALIZE,
                 operator,

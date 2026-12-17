@@ -166,10 +166,11 @@ pub(super) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .map_err(|e| usage(e.to_string(), MARK))?;
     book.prepare_report_history(who, &cap, None)??;
     let report = book.lots(
+        &cap,
         account_vid(book.context().book_id, &rate.account),
         Some(rate.as_of),
         None,
-    )?;
+    )??;
     if report.base_unit != rate.currency {
         return Err(usage(
             "quote currency differs from the book's functional currency",
