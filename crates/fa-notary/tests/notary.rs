@@ -2788,21 +2788,17 @@ fn portable_control_closure_rejects_omission_and_later_policy_substitution() {
     let verified1 = verify_bundle(&prefix1.bytes, &[pk], None).unwrap();
     assert!(verified1.verified(), "{:#?}", not_passed(&verified1));
 
-    // Commit a LATER SchemaControl (closing account 6000) and a LATER fiscal-year
-    // PeriodCreation (2027) at seq2 > seq1.
+    // Commit a LATER SchemaControl (fiscal-year PeriodCreation for 2027) at seq2 > seq1.
     let ctx2 = h.ctx();
     let schema_cap2 = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
-    let later_desc = seal_text(&h, "later close rent");
+    let later_desc = seal_text(&h, "later periods 2027");
     h.runtime
-        .block_on(close_account(
+        .block_on(create_periods(
             &mut h.db,
             &ctx2,
             &h.book,
-            "6000",
-            DateDay::from_ymd(2026, 3, 25).unwrap(),
+            2027,
             PRINCIPAL,
-            DateDay::from_ymd(2026, 3, 25).unwrap(),
-            b"later-close-rent",
             later_desc,
             &schema_cap2,
         ))
