@@ -44,8 +44,9 @@ pub use bank_coverage::{
 mod statement_checkpoint;
 use statement_checkpoint::statement_issuance_checkpoint_at;
 pub use statement_checkpoint::{
-    StatementIssuanceCheckpoint, statement_issuance_source_checkpoint,
-    verify_statement_issuance_checkpoint,
+    StatementIssuanceCheckpoint, SupplementaryStatementBinding, SupplementaryStatementFamily,
+    parse_supplementary_statement_certificate, statement_issuance_source_checkpoint,
+    supplementary_period_matches, verify_statement_issuance_checkpoint,
 };
 
 pub const MAX_TASKS: usize = fa_model::limits::MAX_CLOSE_RUN_TASKS;

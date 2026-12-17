@@ -20,6 +20,10 @@ use crate::object::{self, ObjectKind};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 
 mod certificate;
+pub use certificate::{
+    SupplementaryStatementBinding, SupplementaryStatementFamily,
+    parse_supplementary_statement_certificate, supplementary_period_matches,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatementIssuanceCheckpoint {

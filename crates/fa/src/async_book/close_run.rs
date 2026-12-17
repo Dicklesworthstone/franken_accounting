@@ -582,43 +582,174 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(artifact) => artifact,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let source = artifact.source_certificate();
-        if artifact.family() != crate::ReportArtifactFamily::Native
-            || source.book_id != self.context.book_id
-            || source.branch_id != fa_model::Id128::TRUNK
+        if let Some(source) = artifact.as_native() {
+            if source.book_id != self.context.book_id || source.branch_id != fa_model::Id128::TRUNK
+            {
+                return Ok(Err(fa_journal::issuance::not_issuable(
+                    "the close prerequisite is not this book's retained trunk statement",
+                )));
+            }
+            let Some(metadata) = source
+                .selection
+                .statement_metadata()
+                .map_err(KernelError::from)?
+            else {
+                return Ok(Err(fa_journal::issuance::not_issuable(
+                    "the close prerequisite is not a statement",
+                )));
+            };
+            if !metadata.periods.iter().any(|selected| selected == period)
+                || metadata.definition_digest != issuance.definition_digest
+                || metadata.definition_name != issuance.definition_name
+                || metadata.definition_version != issuance.definition_version
+                || source.known_at != issuance.certified_at
+            {
+                return Ok(Err(fa_journal::issuance::not_issuable(
+                    "the retained statement differs from its native issuance",
+                )));
+            }
+            return Ok(self.replay_report(cx, source)?.map(|report| {
+                crate::CompletedCloseStatement {
+                    checkpoint,
+                    selection: Some(source.selection.clone()),
+                    report: crate::CompletedCloseReport::Native(report),
+                    time_selection: source.time_selection.clone(),
+                    output_digest: source.output_digest,
+                }
+            }));
+        }
+        let bytes = match artifact.canonical_bytes() {
+            Ok(bytes) => bytes,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let binding = match fa_journal::close_run::parse_supplementary_statement_certificate(&bytes)
+        {
+            Ok(Some(binding)) => binding,
+            Ok(None) => {
+                return Ok(Err(fa_journal::issuance::not_issuable(
+                    "the close prerequisite is not an issuable statement family",
+                )));
+            }
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if binding.digest != issuance.certificate
+            || binding.book_id != self.context.book_id
+            || binding.branch_id != fa_model::Id128::TRUNK
+            || binding.certified_at != issuance.certified_at
+            || binding.definition_digest != issuance.definition_digest
+            || binding.definition_name != issuance.definition_name
+            || binding.definition_version != issuance.definition_version
         {
             return Ok(Err(fa_journal::issuance::not_issuable(
-                "the close prerequisite is not this book's retained trunk statement",
+                "the retained supplementary statement differs from its native issuance",
             )));
         }
-        let Some(metadata) = source
-            .selection
-            .statement_metadata()
-            .map_err(KernelError::from)?
+        let Some(period_row) = self.query(cx, |db, book| {
+            Ok(fa_journal::period_creation::canonical_period_at(
+                db,
+                book,
+                period,
+                issuance.certified_at,
+            )?)
+        })?
         else {
             return Ok(Err(fa_journal::issuance::not_issuable(
-                "the close prerequisite is not a statement",
+                "the issued period does not exist at the statement's certified prefix",
             )));
         };
-        if !metadata.periods.iter().any(|selected| selected == period)
-            || metadata.definition_digest != issuance.definition_digest
-            || metadata.definition_name != issuance.definition_name
-            || metadata.definition_version != issuance.definition_version
-            || source.known_at != issuance.certified_at
-        {
+        if !match fa_journal::close_run::supplementary_period_matches(
+            &self.context,
+            &period_row,
+            &binding,
+        ) {
+            Ok(matched) => matched,
+            Err(refusal) => return Ok(Err(refusal)),
+        } {
             return Ok(Err(fa_journal::issuance::not_issuable(
-                "the retained statement differs from its native issuance",
+                "the retained supplementary statement does not match the issued period",
             )));
         }
-        Ok(self
-            .replay_report(cx, source)?
-            .map(|report| crate::CompletedCloseStatement {
-                checkpoint,
-                selection: source.selection.clone(),
-                report,
-                time_selection: source.time_selection.clone(),
-                output_digest: source.output_digest,
-            }))
+        let principal = capability.holder();
+        if let Err(refusal) = self
+            .prepare_report_history(cx, principal, capability, Some(issuance.certified_at))
+            .await?
+        {
+            return Ok(Err(refusal));
+        }
+        let output_digest = artifact.output_digest();
+        let report = if let Some(cert) = artifact.as_cash_flow() {
+            match self.replay_cash_flow(
+                cx,
+                principal,
+                capability,
+                cert,
+                cert.request(),
+                cert.definition(),
+            )? {
+                Ok(report) => crate::CompletedCloseReport::CashFlow(Box::new(report)),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        } else if let Some(cert) = artifact.as_policy_cash_flow() {
+            match self.replay_cash_flow_with_policy(
+                cx,
+                principal,
+                capability,
+                cert,
+                cert.request(),
+                cert.policy(),
+            )? {
+                Ok(report) => crate::CompletedCloseReport::PolicyCashFlow(Box::new(report)),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        } else if let Some(cert) = artifact.as_split_cash_flow() {
+            match self.replay_split_cash_flow(
+                cx,
+                principal,
+                capability,
+                cert,
+                cert.request(),
+                cert.definition(),
+            )? {
+                Ok(report) => crate::CompletedCloseReport::SplitCashFlow(Box::new(report)),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        } else if let Some(cert) = artifact.as_indirect_cash_flow() {
+            let request = crate::IndirectCashFlowRequest {
+                cash: cert.source_certificate().request().clone(),
+                cash_definition: cert.source_certificate().definition(),
+                income_periods: cert.income_periods().to_vec(),
+                definition: cert.definition().clone(),
+            };
+            match self.replay_indirect_cash_flow(cx, principal, capability, cert, &request)? {
+                Ok(report) => crate::CompletedCloseReport::IndirectCashFlow(Box::new(report)),
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        } else if let Some(cert) = artifact.as_equity_roll_forward() {
+            match self.replay_equity_roll_forward(
+                cx,
+                principal,
+                capability,
+                cert,
+                cert.request(),
+            )? {
+                Ok(report) => crate::CompletedCloseReport::EquityRollForward {
+                    report: Box::new(report),
+                    legacy: cert.is_legacy(),
+                },
+                Err(refusal) => return Ok(Err(refusal)),
+            }
+        } else {
+            return Ok(Err(fa_journal::issuance::not_issuable(
+                "the close prerequisite is not an issuable statement family",
+            )));
+        };
+        Ok(Ok(crate::CompletedCloseStatement {
+            checkpoint,
+            selection: None,
+            report,
+            time_selection: None,
+            output_digest,
+        }))
     }
 
     pub(crate) async fn statement_issuance_basis_at(

@@ -664,6 +664,57 @@ fn gl_policy_cash_flow(
     let cf = report.report();
     let source = cf.source();
     out.known_at(source.known_at());
+    let retained = artifact
+        .as_ref()
+        .map(|artifact| {
+            notary::retain_report_artifact_for(
+                book,
+                files,
+                args,
+                artifact,
+                capability,
+                fa::ReportArtifactExpectation::PolicyCashFlow {
+                    request: &request,
+                    policy: &policy,
+                },
+            )
+        })
+        .transpose()?;
+    let digest = artifact.as_ref().map(|artifact| hex(artifact.digest()));
+    if let Some(activation) = activation {
+        crate::cash_policy::emit_selected(
+            out,
+            activation,
+            source.effective_from(),
+            source.effective_through(),
+            source.known_at(),
+        );
+    }
+    render_policy_cash_flow(out, book, &report, digest.as_deref())?;
+    if let (Some(artifact), Some((bytes, retained))) = (artifact.as_ref(), retained) {
+        notary::emit_report_artifact_for(
+            out,
+            args,
+            artifact,
+            "fa:policy-cash-flow:v1",
+            &bytes,
+            &retained,
+            &notary::policy_cash_flow_expectation_json(&request, &policy),
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn render_policy_cash_flow(
+    out: &Out,
+    book: &BookRef<'_>,
+    report: &fa::cash_flow_policy::PolicyCashFlow,
+    certificate: Option<&str>,
+) -> Result<(), Fail> {
+    let policy = report.policy();
+    let cf = report.report();
+    let source = cf.source();
+    out.known_at(source.known_at());
     let units = &book.context().units;
     let cash_accounts: Vec<Json> = source.accounts().iter().map(|a| s(&a.code)).collect();
     let unit_rows = cash_flow_units_json(cf.units(), units)?;
@@ -698,32 +749,6 @@ fn gl_policy_cash_flow(
         cf.units().len(),
         report.decisions().len()
     );
-    let retained = artifact
-        .as_ref()
-        .map(|artifact| {
-            notary::retain_report_artifact_for(
-                book,
-                files,
-                args,
-                artifact,
-                capability,
-                fa::ReportArtifactExpectation::PolicyCashFlow {
-                    request: &request,
-                    policy: &policy,
-                },
-            )
-        })
-        .transpose()?;
-    let digest = artifact.as_ref().map(|artifact| hex(artifact.digest()));
-    if let Some(activation) = activation {
-        crate::cash_policy::emit_selected(
-            out,
-            activation,
-            source.effective_from(),
-            source.effective_through(),
-            source.known_at(),
-        );
-    }
     out.event_with_certificate(
         "policy_cash_flow",
         vec![
@@ -737,19 +762,186 @@ fn gl_policy_cash_flow(
             ("decisions", Json::Arr(decisions)),
         ],
         &human,
-        digest.as_deref(),
+        certificate,
     );
-    if let (Some(artifact), Some((bytes, retained))) = (artifact.as_ref(), retained) {
-        notary::emit_report_artifact_for(
-            out,
-            args,
-            artifact,
-            "fa:policy-cash-flow:v1",
-            &bytes,
-            &retained,
-            &notary::policy_cash_flow_expectation_json(&request, &policy),
-        );
+    Ok(())
+}
+
+pub(crate) fn render_split_cash_flow(
+    out: &Out,
+    book: &BookRef<'_>,
+    report: &fa::cash_flow_split::SplitCashFlow,
+    certificate: Option<&str>,
+) -> Result<(), Fail> {
+    let source = report.source();
+    out.known_at(source.known_at());
+    let units = &book.context().units;
+    let unit_rows = cash_flow_units_json(report.units(), units)?;
+    let split_rows = cash_flow_split_rows_json(report, units)?;
+    let cash_accounts = source
+        .accounts()
+        .iter()
+        .map(|account| s(&account.code))
+        .collect();
+    let human = format!(
+        "split cash flow `{}` ({}..={}): {} unit(s), {} original cash leg split(s)",
+        report.definition().name,
+        source.effective_from().render(),
+        source.effective_through().render(),
+        report.units().len(),
+        report.definition().splits.len(),
+    );
+    out.event_with_certificate(
+        "split_cash_flow",
+        vec![
+            ("policy", s(&report.definition().name)),
+            ("label", s(source.label())),
+            ("known_at", Json::Int(i128::from(source.known_at().0))),
+            ("effective_from", s(source.effective_from().render())),
+            ("effective_through", s(source.effective_through().render())),
+            ("cash_accounts", Json::Arr(cash_accounts)),
+            ("units", Json::Arr(unit_rows)),
+            ("splits", Json::Arr(split_rows)),
+        ],
+        &human,
+        certificate,
+    );
+    Ok(())
+}
+
+pub(crate) fn render_cash_flow(
+    out: &Out,
+    book: &BookRef<'_>,
+    cf: &fa::CashFlow,
+    certificate: Option<&str>,
+) -> Result<(), Fail> {
+    let source = cf.source();
+    out.known_at(source.known_at());
+    let units = &book.context().units;
+    let cash_accounts: Vec<Json> = source.accounts().iter().map(|a| s(&a.code)).collect();
+    let unit_rows = cash_flow_units_json(cf.units(), units)?;
+    let human = format!(
+        "cash flow `{}` ({}..={}): {} unit(s)",
+        cf.definition().name,
+        source.effective_from().render(),
+        source.effective_through().render(),
+        cf.units().len()
+    );
+    out.event_with_certificate(
+        "cash_flow",
+        vec![
+            ("policy", s(&cf.definition().name)),
+            ("label", s(source.label())),
+            ("known_at", Json::Int(i128::from(source.known_at().0))),
+            ("effective_from", s(source.effective_from().render())),
+            ("effective_through", s(source.effective_through().render())),
+            ("cash_accounts", Json::Arr(cash_accounts)),
+            ("units", Json::Arr(unit_rows)),
+        ],
+        &human,
+        certificate,
+    );
+    Ok(())
+}
+
+pub(crate) fn render_indirect_cash_flow(
+    out: &Out,
+    book: &BookRef<'_>,
+    report: &fa::IndirectCashFlow,
+    certificate: Option<&str>,
+) -> Result<(), Fail> {
+    let units = &book.context().units;
+    let source = report.cash().source();
+    out.known_at(source.known_at());
+    let income_periods: Vec<String> = report
+        .income()
+        .columns
+        .first()
+        .map(|column| column.periods.clone())
+        .unwrap_or_default();
+    let cash_accounts: Vec<Json> = source.accounts().iter().map(|a| s(&a.code)).collect();
+    let mut accounts_by_id: std::collections::BTreeMap<u128, String> = source
+        .accounts()
+        .iter()
+        .map(|a| (a.id, a.code.clone()))
+        .collect();
+    if let Some(nc) = report.non_cash_source() {
+        for a in nc.accounts() {
+            accounts_by_id.entry(a.id).or_insert_with(|| a.code.clone());
+        }
     }
+    let unit_rows: Vec<Json> = report
+        .units()
+        .iter()
+        .map(|u| {
+            let unit_code = registered_unit_code(fa_money::UnitId(u.unit_id), units)?.to_string();
+            let fmt = |m: i128| render_amount(Amount::new(fa_money::UnitId(u.unit_id), m), units);
+            Ok(obj(vec![
+                ("unit", s(&unit_code)),
+                ("net_income", s(fmt(u.net_income)?)),
+                ("non_cash", s(fmt(u.non_cash)?)),
+                ("working_capital", s(fmt(u.working_capital)?)),
+                ("non_operating", s(fmt(u.non_operating)?)),
+                ("operating", s(fmt(u.operating)?)),
+                ("direct_operating", s(fmt(u.direct_operating)?)),
+                ("operating_residual", s(fmt(u.operating_residual)?)),
+                ("opening", s(fmt(u.opening)?)),
+                ("investing", s(fmt(u.investing)?)),
+                ("financing", s(fmt(u.financing)?)),
+                ("exchange_effects", s(fmt(u.exchange_effects)?)),
+                ("net_change", s(fmt(u.net_change)?)),
+                ("closing", s(fmt(u.closing)?)),
+            ]))
+        })
+        .collect::<Result<_, Fail>>()?;
+    let contributions: Vec<Json> = report
+        .contributions()
+        .iter()
+        .map(|c| {
+            let unit_code = registered_unit_code(fa_money::UnitId(c.unit_id), units)?.to_string();
+            let fmt = |m: i128| render_amount(Amount::new(fa_money::UnitId(c.unit_id), m), units);
+            let acc_code = accounts_by_id
+                .get(&c.account_id)
+                .cloned()
+                .unwrap_or_else(|| format!("{:032x}", c.account_id));
+            Ok(obj(vec![
+                ("entry_digest", s(hex(&c.entry_digest))),
+                ("leg_index", Json::Int(i128::from(c.leg_index))),
+                ("account", s(&acc_code)),
+                ("account_vid", s(format!("{:032x}", c.account_id))),
+                ("unit", s(&unit_code)),
+                ("amount", s(fmt(c.amount)?)),
+            ]))
+        })
+        .collect::<Result<_, Fail>>()?;
+    let human = format!(
+        "indirect cash flow `{}` ({}..={}): {} unit(s), {} adjustment contribution(s)",
+        report.definition().name,
+        source.effective_from().render(),
+        source.effective_through().render(),
+        report.units().len(),
+        report.contributions().len()
+    );
+    out.event_with_certificate(
+        "indirect_cash_flow",
+        vec![
+            ("policy", s(&report.definition().name)),
+            ("cash_policy", s(report.cash().definition_name())),
+            ("label", s(source.label())),
+            ("known_at", Json::Int(i128::from(source.known_at().0))),
+            ("effective_from", s(source.effective_from().render())),
+            ("effective_through", s(source.effective_through().render())),
+            (
+                "income_periods",
+                Json::Arr(income_periods.iter().map(s).collect()),
+            ),
+            ("cash_accounts", Json::Arr(cash_accounts)),
+            ("units", Json::Arr(unit_rows)),
+            ("contributions", Json::Arr(contributions)),
+        ],
+        &human,
+        certificate,
+    );
     Ok(())
 }
 

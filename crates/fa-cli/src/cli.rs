@@ -115,8 +115,11 @@ pub(crate) use explain::{
     entry_action, explain_cmd, render_balance_explanation, untrusted_text_json,
 };
 mod gl;
-pub(crate) use gl::render_due_date_aging;
 use gl::{gl_cmd, plain_gl_prefix_read};
+pub(crate) use gl::{
+    render_cash_flow, render_due_date_aging, render_indirect_cash_flow, render_policy_cash_flow,
+    render_split_cash_flow,
+};
 mod help_docs;
 use help_docs::{capabilities_cmd, emit_help, help_cmd, here, robot_docs_cmd, triage_text};
 mod migrate;

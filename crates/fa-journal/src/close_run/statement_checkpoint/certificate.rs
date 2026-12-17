@@ -4,6 +4,7 @@
 use asupersync::fs::Vfs;
 use fa_model::symbols::{label, property};
 use fa_model::{Id128, Reader, domain_digest, report_certificate_vid};
+use fa_time::DateDay;
 use fgdb::{Database, VertexRow, WriteTxnError};
 use fgdb_crypto::Hasher;
 use fgdb_types::context::PurposeContexts;
@@ -12,13 +13,94 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 use crate::BookContext;
 use crate::issuance::IssuanceRecord;
 use crate::refusal::{KernelError, Outcome, Refusal};
-use crate::rows::prop;
+use crate::rows::{PeriodRow, prop};
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const CHUNK_BYTES: usize = 12 * 1024;
 const MANIFEST: &[u8] = b"fa:certificate-chunks:v1";
 const FRAGMENT: &[u8] = b"fa:certificate-fragment:v1";
 const CUSTOM_DEFINITION: &[u8] = b"fa:custom-statement-def:v1";
+const ROLL_FORWARD_CERT: &[u8] = b"fa:roll-forward-certificate:v1";
+const ROLL_FORWARD_DIGEST: &[u8] = b"fa:roll-forward-certificate-digest:v1";
+const CASH_FLOW_CERT: &[u8] = b"fa:cash-flow-certificate:v1";
+const CASH_FLOW_DIGEST: &[u8] = b"fa:cash-flow-certificate-digest:v1";
+const POLICY_CASH_FLOW_CERT: &[u8] = b"fa:cash-flow-policy-certificate:v1";
+const POLICY_CASH_FLOW_DIGEST: &[u8] = b"fa:cash-flow-policy-certificate-digest:v1";
+const SPLIT_CASH_FLOW_CERT: &[u8] = b"fa:cash-flow-split-certificate:v1";
+const SPLIT_CASH_FLOW_DIGEST: &[u8] = b"fa:cash-flow-split-certificate-digest:v1";
+const INDIRECT_CASH_FLOW_CERT_V1: &[u8] = b"fa:indirect-cash-flow-certificate:v1";
+const INDIRECT_CASH_FLOW_DIGEST_V1: &[u8] = b"fa:indirect-cash-flow-certificate-digest:v1";
+const INDIRECT_CASH_FLOW_CERT_V2: &[u8] = b"fa:indirect-cash-flow-certificate:v2";
+const INDIRECT_CASH_FLOW_DIGEST_V2: &[u8] = b"fa:indirect-cash-flow-certificate-digest:v2";
+const EQUITY_CERT_V1: &[u8] = b"fa:equity-roll-forward-certificate:v1";
+const EQUITY_DIGEST_V1: &[u8] = b"fa:equity-roll-forward-certificate-digest:v1";
+const EQUITY_CERT_V2: &[u8] = b"fa:equity-roll-forward-certificate:v2";
+const EQUITY_DIGEST_V2: &[u8] = b"fa:equity-roll-forward-certificate-digest:v2";
+
+/// Non-native financial statement families that may be issued and bound inside a
+/// completed period-close statement package (`fa-4o0.3`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SupplementaryStatementFamily {
+    CashFlow,
+    PolicyCashFlow,
+    SplitCashFlow,
+    IndirectCashFlow,
+    EquityRollForward,
+}
+
+impl SupplementaryStatementFamily {
+    #[must_use]
+    pub const fn is_cash_flow(self) -> bool {
+        matches!(
+            self,
+            Self::CashFlow | Self::PolicyCashFlow | Self::SplitCashFlow | Self::IndirectCashFlow
+        )
+    }
+
+    #[must_use]
+    pub const fn definition_name(self) -> &'static str {
+        match self {
+            Self::CashFlow => "cash-flow",
+            Self::PolicyCashFlow => "policy-cash-flow",
+            Self::SplitCashFlow => "split-cash-flow",
+            Self::IndirectCashFlow => "indirect-cash-flow",
+            Self::EquityRollForward => "equity-roll-forward",
+        }
+    }
+
+    #[must_use]
+    pub fn from_definition_name(name: &str) -> Option<Self> {
+        match name {
+            "cash-flow" => Some(Self::CashFlow),
+            "policy-cash-flow" => Some(Self::PolicyCashFlow),
+            "split-cash-flow" => Some(Self::SplitCashFlow),
+            "indirect-cash-flow" => Some(Self::IndirectCashFlow),
+            "equity-roll-forward" => Some(Self::EquityRollForward),
+            _ => None,
+        }
+    }
+}
+
+/// Authenticated framing and deterministic issuance metadata extracted directly
+/// from a retained cash-flow or equity roll-forward certificate envelope.
+///
+/// Both `fa` (issuance planning) and `fa-journal` (close-checkpoint binding)
+/// call [`parse_supplementary_statement_certificate`] so definition digests and
+/// period-range checks can never drift between layers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SupplementaryStatementBinding {
+    pub family: SupplementaryStatementFamily,
+    pub book_id: Id128,
+    pub branch_id: Id128,
+    pub certified_at: CommitSeq,
+    pub effective_from: DateDay,
+    pub effective_through: DateDay,
+    pub income_periods: Option<Vec<String>>,
+    pub definition_name: &'static str,
+    pub definition_version: u32,
+    pub definition_digest: [u8; 32],
+    pub digest: [u8; 32],
+}
 
 fn malformed(error: impl std::fmt::Display) -> KernelError {
     super::super::corrupt(format!("issued statement certificate: {error}"))
@@ -141,16 +223,551 @@ pub(super) fn verify_retained<V: Vfs + Clone>(
     } else {
         stored.to_vec()
     };
-    if let Err(refusal) = verify_binding(&bytes, issuance) {
+    if let Err(refusal) = verify_binding(db, book, &bytes, issuance)? {
         return Ok(Err(refusal));
     }
     Ok(Ok(retained))
 }
 
+struct RollForwardHeader {
+    book_id: Id128,
+    branch_id: Id128,
+    known_at: CommitSeq,
+    effective_from: DateDay,
+    effective_through: DateDay,
+}
+
+fn non_downgraded_report_format(bytes: &[u8]) -> Option<&'static [u8]> {
+    const TAGS: [&[u8]; 15] = [
+        b"fa:report-certificate:v15",
+        b"fa:report-certificate:v14",
+        b"fa:report-certificate:v13",
+        b"fa:report-certificate:v12",
+        b"fa:report-certificate:v11",
+        b"fa:report-certificate:v10",
+        b"fa:report-certificate:v9",
+        b"fa:report-certificate:v8",
+        b"fa:report-certificate:v7",
+        b"fa:report-certificate:v6",
+        b"fa:report-certificate:v5",
+        b"fa:report-certificate:v4",
+        b"fa:report-certificate:v3",
+        b"fa:report-certificate:v2",
+        b"fa:report-certificate:v1",
+    ];
+    TAGS.into_iter().find(|tag| bytes.starts_with(tag))
+}
+
+fn parse_report_cert_header(bytes: &[u8]) -> Result<(Id128, Id128, CommitSeq), Refusal> {
+    let invalid = || super::unavailable("invalid nested native report certificate header");
+    let bad = |error: fa_model::DecodeError| {
+        super::unavailable(format!("invalid nested native report certificate: {error}"))
+    };
+    if !(32..=MAX_BYTES).contains(&bytes.len()) {
+        return Err(invalid());
+    }
+    let format = non_downgraded_report_format(bytes).ok_or_else(invalid)?;
+    let split = bytes.len() - 32;
+    if split < format.len() {
+        return Err(invalid());
+    }
+    let mut hash = Hasher::new();
+    hash.update(format);
+    hash.update(&bytes[..split]);
+    if hash.finalize().0 != bytes[split..] {
+        return Err(invalid());
+    }
+    let mut r = Reader::new(&bytes[format.len()..split]);
+    if r.str(64, "report scope").map_err(bad)? != "fa-fold-over-prefix"
+        || r.str(64, "report authority").map_err(bad)? != "embedded-owner"
+    {
+        return Err(invalid());
+    }
+    let _output_format = r.str(64, "report output format").map_err(bad)?;
+    let book_id = Id128(r.fixed::<16>("report book").map_err(bad)?);
+    let branch_id = Id128(r.fixed::<16>("report branch").map_err(bad)?);
+    let known_at = CommitSeq(r.u64("report prefix").map_err(bad)?);
+    Ok((book_id, branch_id, known_at))
+}
+
+fn parse_roll_forward_header(bytes: &[u8]) -> Result<RollForwardHeader, Refusal> {
+    let invalid = || super::unavailable("invalid nested roll-forward certificate");
+    let bad = |error: fa_model::DecodeError| {
+        super::unavailable(format!("invalid nested roll-forward certificate: {error}"))
+    };
+    if !(32..=MAX_BYTES).contains(&bytes.len()) {
+        return Err(invalid());
+    }
+    let split = bytes.len() - 32;
+    let body = &bytes[..split];
+    if domain_digest(ROLL_FORWARD_DIGEST, &[body]) != bytes[split..] {
+        return Err(invalid());
+    }
+    let mut r = Reader::new(body);
+    if r.bytes(64, "roll-forward format").map_err(bad)? != ROLL_FORWARD_CERT {
+        return Err(invalid());
+    }
+    let report = r.bytes(MAX_BYTES, "roll-forward source").map_err(bad)?;
+    let (book_id, branch_id, known_at) = parse_report_cert_header(report)?;
+    let accounts = r.count(4096, "roll-forward accounts").map_err(bad)?;
+    if accounts == 0 || accounts > r.remaining() / 16 {
+        return Err(invalid());
+    }
+    for _ in 0..accounts {
+        let _ = r.u128("roll-forward account").map_err(bad)?;
+    }
+    let units = r.count(4096, "roll-forward units").map_err(bad)?;
+    if units == 0 || units > r.remaining() / 4 {
+        return Err(invalid());
+    }
+    for _ in 0..units {
+        let _ = r.u32("roll-forward unit").map_err(bad)?;
+    }
+    let _label = r.str(256, "roll-forward label").map_err(bad)?;
+    let effective_from = DateDay(r.i32("roll-forward from").map_err(bad)?);
+    let effective_through = DateDay(r.i32("roll-forward through").map_err(bad)?);
+    let _output = r.bytes(MAX_BYTES, "roll-forward output").map_err(bad)?;
+    r.finish().map_err(bad)?;
+    if effective_from > effective_through {
+        return Err(invalid());
+    }
+    Ok(RollForwardHeader {
+        book_id,
+        branch_id,
+        known_at,
+        effective_from,
+        effective_through,
+    })
+}
+
+fn check_envelope_digest<'a>(
+    bytes: &'a [u8],
+    domain: &[u8],
+) -> Result<(&'a [u8], [u8; 32]), Refusal> {
+    let invalid = || super::unavailable("invalid supplementary statement certificate digest");
+    if !(32..=MAX_BYTES).contains(&bytes.len()) {
+        return Err(invalid());
+    }
+    let split = bytes.len() - 32;
+    let body = &bytes[..split];
+    let digest = domain_digest(domain, &[body]);
+    if digest != bytes[split..] {
+        return Err(invalid());
+    }
+    Ok((body, digest))
+}
+
+fn parse_cash_flow_cert(bytes: &[u8]) -> Result<SupplementaryStatementBinding, Refusal> {
+    let invalid = || super::unavailable("invalid cash-flow certificate");
+    let bad = |error: fa_model::DecodeError| {
+        super::unavailable(format!("invalid cash-flow certificate: {error}"))
+    };
+    let (body, digest) = check_envelope_digest(bytes, CASH_FLOW_DIGEST)?;
+    let mut r = Reader::new(body);
+    if r.bytes(64, "cash-flow format").map_err(bad)? != CASH_FLOW_CERT {
+        return Err(invalid());
+    }
+    let source = parse_roll_forward_header(r.bytes(MAX_BYTES, "cash-flow source").map_err(bad)?)?;
+    let def_start = body.len() - r.remaining();
+    let _name = r.str(256, "cash-flow definition name").map_err(bad)?;
+    let accounts = r.count(4096, "cash accounts").map_err(bad)?;
+    if accounts == 0 || accounts > r.remaining() / 16 {
+        return Err(invalid());
+    }
+    for _ in 0..accounts {
+        let _ = r.u128("cash account").map_err(bad)?;
+    }
+    let assignments = r.count(1_000_000, "cash-flow assignments").map_err(bad)?;
+    if assignments > r.remaining() / 37 {
+        return Err(invalid());
+    }
+    for _ in 0..assignments {
+        let _ = r.fixed::<32>("cash-flow entry digest").map_err(bad)?;
+        let _ = r.u32("cash-flow leg index").map_err(bad)?;
+        if r.u8("cash-flow activity").map_err(bad)? > 4 {
+            return Err(invalid());
+        }
+    }
+    let def_end = body.len() - r.remaining();
+    let _output = r.bytes(MAX_BYTES, "cash-flow output").map_err(bad)?;
+    r.finish().map_err(bad)?;
+    let definition_digest = domain_digest(
+        b"fa:statement-issuance-def:cash-flow:v1",
+        &[&body[def_start..def_end]],
+    );
+    Ok(SupplementaryStatementBinding {
+        family: SupplementaryStatementFamily::CashFlow,
+        book_id: source.book_id,
+        branch_id: source.branch_id,
+        certified_at: source.known_at,
+        effective_from: source.effective_from,
+        effective_through: source.effective_through,
+        income_periods: None,
+        definition_name: SupplementaryStatementFamily::CashFlow.definition_name(),
+        definition_version: 1,
+        definition_digest,
+        digest,
+    })
+}
+
+fn parse_policy_cash_flow_cert(bytes: &[u8]) -> Result<SupplementaryStatementBinding, Refusal> {
+    let invalid = || super::unavailable("invalid policy cash-flow certificate");
+    let bad = |error: fa_model::DecodeError| {
+        super::unavailable(format!("invalid policy cash-flow certificate: {error}"))
+    };
+    let (body, digest) = check_envelope_digest(bytes, POLICY_CASH_FLOW_DIGEST)?;
+    let mut r = Reader::new(body);
+    if r.bytes(64, "policy cash-flow format").map_err(bad)? != POLICY_CASH_FLOW_CERT {
+        return Err(invalid());
+    }
+    let source = parse_cash_flow_cert(r.bytes(MAX_BYTES, "policy cash-flow source").map_err(bad)?)?;
+    let policy_bytes = r.bytes(MAX_BYTES, "cash-flow policy bytes").map_err(bad)?;
+    let decisions = r.count(1_000_000, "policy decisions").map_err(bad)?;
+    if decisions > r.remaining() / 38 {
+        return Err(invalid());
+    }
+    for _ in 0..decisions {
+        let _ = r.fixed::<32>("policy decision entry").map_err(bad)?;
+        let _ = r.u32("policy decision leg").map_err(bad)?;
+        if r.u8("policy decision activity").map_err(bad)? > 4
+            || r.u8("policy decision basis").map_err(bad)? > 2
+        {
+            return Err(invalid());
+        }
+    }
+    r.finish().map_err(bad)?;
+    let definition_digest = domain_digest(
+        b"fa:statement-issuance-def:policy-cash-flow:v1",
+        &[policy_bytes],
+    );
+    Ok(SupplementaryStatementBinding {
+        family: SupplementaryStatementFamily::PolicyCashFlow,
+        book_id: source.book_id,
+        branch_id: source.branch_id,
+        certified_at: source.certified_at,
+        effective_from: source.effective_from,
+        effective_through: source.effective_through,
+        income_periods: None,
+        definition_name: SupplementaryStatementFamily::PolicyCashFlow.definition_name(),
+        definition_version: 1,
+        definition_digest,
+        digest,
+    })
+}
+
+fn parse_split_cash_flow_cert(bytes: &[u8]) -> Result<SupplementaryStatementBinding, Refusal> {
+    let invalid = || super::unavailable("invalid split cash-flow certificate");
+    let bad = |error: fa_model::DecodeError| {
+        super::unavailable(format!("invalid split cash-flow certificate: {error}"))
+    };
+    let (body, digest) = check_envelope_digest(bytes, SPLIT_CASH_FLOW_DIGEST)?;
+    let mut r = Reader::new(body);
+    if r.bytes(64, "split cash-flow format").map_err(bad)? != SPLIT_CASH_FLOW_CERT {
+        return Err(invalid());
+    }
+    let source =
+        parse_roll_forward_header(r.bytes(MAX_BYTES, "split cash-flow source").map_err(bad)?)?;
+    let def_bytes = r
+        .bytes(MAX_BYTES, "split cash-flow definition")
+        .map_err(bad)?;
+    let _output = r.bytes(MAX_BYTES, "split cash-flow output").map_err(bad)?;
+    r.finish().map_err(bad)?;
+    let definition_digest = domain_digest(
+        b"fa:statement-issuance-def:split-cash-flow:v1",
+        &[def_bytes],
+    );
+    Ok(SupplementaryStatementBinding {
+        family: SupplementaryStatementFamily::SplitCashFlow,
+        book_id: source.book_id,
+        branch_id: source.branch_id,
+        certified_at: source.known_at,
+        effective_from: source.effective_from,
+        effective_through: source.effective_through,
+        income_periods: None,
+        definition_name: SupplementaryStatementFamily::SplitCashFlow.definition_name(),
+        definition_version: 1,
+        definition_digest,
+        digest,
+    })
+}
+
+fn parse_indirect_cash_flow_cert(
+    bytes: &[u8],
+    v2: bool,
+) -> Result<SupplementaryStatementBinding, Refusal> {
+    let invalid = || super::unavailable("invalid indirect cash-flow certificate");
+    let bad = |error: fa_model::DecodeError| {
+        super::unavailable(format!("invalid indirect cash-flow certificate: {error}"))
+    };
+    let (format, domain) = if v2 {
+        (INDIRECT_CASH_FLOW_CERT_V2, INDIRECT_CASH_FLOW_DIGEST_V2)
+    } else {
+        (INDIRECT_CASH_FLOW_CERT_V1, INDIRECT_CASH_FLOW_DIGEST_V1)
+    };
+    let (body, digest) = check_envelope_digest(bytes, domain)?;
+    let mut r = Reader::new(body);
+    if r.bytes(64, "indirect cash-flow format").map_err(bad)? != format {
+        return Err(invalid());
+    }
+    let basis_kind = if v2 {
+        let kind = r.u8("indirect cash-flow basis kind").map_err(bad)?;
+        if kind != 1 && kind != 2 {
+            return Err(invalid());
+        }
+        kind
+    } else {
+        0
+    };
+    let basis_bytes = r
+        .bytes(MAX_BYTES, "indirect cash-flow basis")
+        .map_err(bad)?;
+    let basis = match basis_kind {
+        0 => parse_cash_flow_cert(basis_bytes)?,
+        1 => parse_policy_cash_flow_cert(basis_bytes)?,
+        2 => parse_split_cash_flow_cert(basis_bytes)?,
+        _ => return Err(invalid()),
+    };
+    let period_count = r.count(4096, "indirect income periods").map_err(bad)?;
+    if period_count == 0 || period_count > r.remaining() / 4 {
+        return Err(invalid());
+    }
+    let mut income_periods = Vec::with_capacity(period_count);
+    for _ in 0..period_count {
+        income_periods.push(
+            r.str(128, "indirect income period")
+                .map_err(bad)?
+                .to_string(),
+        );
+    }
+    let def_start = body.len() - r.remaining();
+    let _name = r.str(256, "indirect definition name").map_err(bad)?;
+    let adjustments = r.count(1_000_000, "indirect adjustments").map_err(bad)?;
+    if adjustments > r.remaining() / 42 {
+        return Err(invalid());
+    }
+    for _ in 0..adjustments {
+        let _ = r.fixed::<32>("indirect entry digest").map_err(bad)?;
+        let _ = r.u32("indirect leg index").map_err(bad)?;
+        if r.u8("indirect category").map_err(bad)? > 2 || r.u8("indirect sign").map_err(bad)? > 1 {
+            return Err(invalid());
+        }
+        let _ = r.str(256, "indirect reason").map_err(bad)?;
+    }
+    let def_end = body.len() - r.remaining();
+    let _output = r.bytes(MAX_BYTES, "indirect output").map_err(bad)?;
+    r.finish().map_err(bad)?;
+    let definition_digest = domain_digest(
+        b"fa:statement-issuance-def:indirect-cash-flow:v1",
+        &[
+            format,
+            &[basis_kind],
+            &basis.definition_digest,
+            &body[def_start..def_end],
+        ],
+    );
+    Ok(SupplementaryStatementBinding {
+        family: SupplementaryStatementFamily::IndirectCashFlow,
+        book_id: basis.book_id,
+        branch_id: basis.branch_id,
+        certified_at: basis.certified_at,
+        effective_from: basis.effective_from,
+        effective_through: basis.effective_through,
+        income_periods: Some(income_periods),
+        definition_name: SupplementaryStatementFamily::IndirectCashFlow.definition_name(),
+        definition_version: if v2 { 2 } else { 1 },
+        definition_digest,
+        digest,
+    })
+}
+
+fn parse_equity_roll_forward_cert(
+    bytes: &[u8],
+    v2: bool,
+) -> Result<SupplementaryStatementBinding, Refusal> {
+    let invalid = || super::unavailable("invalid equity roll-forward certificate");
+    let bad = |error: fa_model::DecodeError| {
+        super::unavailable(format!("invalid equity roll-forward certificate: {error}"))
+    };
+    let (format, domain) = if v2 {
+        (EQUITY_CERT_V2, EQUITY_DIGEST_V2)
+    } else {
+        (EQUITY_CERT_V1, EQUITY_DIGEST_V1)
+    };
+    let (body, digest) = check_envelope_digest(bytes, domain)?;
+    let mut r = Reader::new(body);
+    if r.bytes(64, "equity certificate format").map_err(bad)? != format {
+        return Err(invalid());
+    }
+    let source = parse_roll_forward_header(r.bytes(MAX_BYTES, "equity source").map_err(bad)?)?;
+    let roles_start = body.len() - r.remaining();
+    let issuances = r.count(4096, "equity issuance accounts").map_err(bad)?;
+    if issuances > r.remaining() / 16 {
+        return Err(invalid());
+    }
+    for _ in 0..issuances {
+        let _ = r.u128("equity issuance account").map_err(bad)?;
+    }
+    let distributions = r.count(4096, "equity distribution accounts").map_err(bad)?;
+    if distributions > r.remaining() / 16 {
+        return Err(invalid());
+    }
+    for _ in 0..distributions {
+        let _ = r.u128("equity distribution account").map_err(bad)?;
+    }
+    let roles_end = body.len() - r.remaining();
+    let _output = r.bytes(MAX_BYTES, "equity output").map_err(bad)?;
+    r.finish().map_err(bad)?;
+    let definition_digest = domain_digest(
+        b"fa:statement-issuance-def:equity-roll-forward:v1",
+        &[format, &body[roles_start..roles_end]],
+    );
+    Ok(SupplementaryStatementBinding {
+        family: SupplementaryStatementFamily::EquityRollForward,
+        book_id: source.book_id,
+        branch_id: source.branch_id,
+        certified_at: source.known_at,
+        effective_from: source.effective_from,
+        effective_through: source.effective_through,
+        income_periods: None,
+        definition_name: SupplementaryStatementFamily::EquityRollForward.definition_name(),
+        definition_version: if v2 { 2 } else { 1 },
+        definition_digest,
+        digest,
+    })
+}
+
+/// Inspect canonical bytes of a retained certificate. Returns `Ok(Some(_))` for
+/// the five supplementary close-package statement families (cash flow ×4 and
+/// equity roll-forward), `Ok(None)` for any other certificate format, or
+/// `Err(_)` if a matching family envelope fails integrity or framing checks.
+pub fn parse_supplementary_statement_certificate(
+    bytes: &[u8],
+) -> Result<Option<SupplementaryStatementBinding>, Refusal> {
+    if bytes.starts_with(b"fa:report-certificate:v") || bytes.len() < 36 || bytes.len() > MAX_BYTES
+    {
+        return Ok(None);
+    }
+    let mut r = Reader::new(bytes);
+    let Ok(format) = r.bytes(64, "certificate format") else {
+        return Ok(None);
+    };
+    if format == CASH_FLOW_CERT {
+        parse_cash_flow_cert(bytes).map(Some)
+    } else if format == POLICY_CASH_FLOW_CERT {
+        parse_policy_cash_flow_cert(bytes).map(Some)
+    } else if format == SPLIT_CASH_FLOW_CERT {
+        parse_split_cash_flow_cert(bytes).map(Some)
+    } else if format == INDIRECT_CASH_FLOW_CERT_V1 {
+        parse_indirect_cash_flow_cert(bytes, false).map(Some)
+    } else if format == INDIRECT_CASH_FLOW_CERT_V2 {
+        parse_indirect_cash_flow_cert(bytes, true).map(Some)
+    } else if format == EQUITY_CERT_V1 {
+        parse_equity_roll_forward_cert(bytes, false).map(Some)
+    } else if format == EQUITY_CERT_V2 {
+        parse_equity_roll_forward_cert(bytes, true).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Whether `binding`'s civil-date window (and `income_periods` for indirect
+/// cash flow) matches the declared `period` under `book`'s fiscal calendar.
+///
+/// Cash-flow statements must cover the exact period `[period.start, period.end - 1]`,
+/// and indirect cash flow must additionally list `income_periods == [period.code]`.
+/// Equity roll-forward statements must end on `period.end - 1` and start on
+/// either `period.start` (period-only) or the fiscal year's first day (YTD/annual).
+pub fn supplementary_period_matches(
+    book: &BookContext,
+    period: &PeriodRow,
+    binding: &SupplementaryStatementBinding,
+) -> Result<bool, Refusal> {
+    let Some(period_end) = period.end.pred().ok() else {
+        return Ok(false);
+    };
+    if binding.effective_through != period_end {
+        return Ok(false);
+    }
+    match binding.family {
+        SupplementaryStatementFamily::CashFlow
+        | SupplementaryStatementFamily::PolicyCashFlow
+        | SupplementaryStatementFamily::SplitCashFlow => Ok(binding.effective_from == period.start),
+        SupplementaryStatementFamily::IndirectCashFlow => Ok(binding.effective_from
+            == period.start
+            && binding
+                .income_periods
+                .as_deref()
+                .is_some_and(|periods| periods.len() == 1 && periods[0] == period.code)),
+        SupplementaryStatementFamily::EquityRollForward => {
+            if binding.effective_from == period.start {
+                return Ok(true);
+            }
+            let Ok((fy_start, _)) = book.calendar.year_bounds(period.fiscal_year) else {
+                return Ok(false);
+            };
+            Ok(binding.effective_from == fy_start)
+        }
+    }
+}
+
 /// Hash the complete certificate and check its bounded statement framing.
 /// Native input and output frames stay opaque here; their authenticated
 /// interpretation and mathematical replay are the facade's responsibility.
-fn verify_binding(bytes: &[u8], issuance: &IssuanceRecord) -> Result<(), Refusal> {
+fn verify_binding<V: Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    bytes: &[u8],
+    issuance: &IssuanceRecord,
+) -> Outcome<()> {
+    let invalid = || {
+        super::unavailable(
+            "the retained statement does not match its issued book, period, definition or certified prefix",
+        )
+    };
+    if !(32..=MAX_BYTES).contains(&bytes.len()) {
+        return Ok(Err(invalid()));
+    }
+    let source = &issuance.issuance;
+    if !bytes.starts_with(b"fa:report-certificate:v") {
+        let binding = match parse_supplementary_statement_certificate(bytes) {
+            Ok(Some(binding)) => binding,
+            Ok(None) => return Ok(Err(invalid())),
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if binding.digest != source.certificate
+            || binding.book_id != source.book_id
+            || binding.branch_id != Id128::TRUNK
+            || binding.certified_at != source.certified_at
+            || binding.definition_name != source.definition_name
+            || binding.definition_version != source.definition_version
+            || binding.definition_digest != source.definition_digest
+        {
+            return Ok(Err(invalid()));
+        }
+        let Some(period) = crate::period_creation::canonical_period_at(
+            db,
+            book,
+            &source.period,
+            source.certified_at,
+        )?
+        else {
+            return Ok(Err(invalid()));
+        };
+        if !match supplementary_period_matches(book, &period, &binding) {
+            Ok(matched) => matched,
+            Err(refusal) => return Ok(Err(refusal)),
+        } {
+            return Ok(Err(invalid()));
+        }
+        return Ok(Ok(()));
+    }
+    Ok(verify_native_binding(bytes, source))
+}
+
+fn verify_native_binding(
+    bytes: &[u8],
+    source: &crate::issuance::StatementIssuance,
+) -> Result<(), Refusal> {
     let bad = |error: fa_model::DecodeError| {
         super::unavailable(format!("invalid issued statement binding: {error}"))
     };
@@ -159,9 +776,6 @@ fn verify_binding(bytes: &[u8], issuance: &IssuanceRecord) -> Result<(), Refusal
             "the retained statement does not match its issued book, period, definition or certified prefix",
         )
     };
-    if !(32..=MAX_BYTES).contains(&bytes.len()) {
-        return Err(invalid());
-    }
     let (format, selector, output, custom): (&[u8], u8, &str, bool) =
         if bytes.starts_with(b"fa:report-certificate:v11") {
             (
@@ -189,7 +803,6 @@ fn verify_binding(bytes: &[u8], issuance: &IssuanceRecord) -> Result<(), Refusal
         } else {
             return Err(invalid());
         };
-    let source = &issuance.issuance;
     let split = bytes.len() - 32;
     if split < format.len() {
         return Err(invalid());

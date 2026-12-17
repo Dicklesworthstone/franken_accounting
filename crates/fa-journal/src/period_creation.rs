@@ -32,7 +32,7 @@ pub(crate) const DOMAIN: &[u8; 21] = b"fa:period-creation:v1";
 
 /// Read an installed period at an admitted prefix and verify its immutable
 /// coordinates before using its date bounds to select source records.
-pub(crate) fn canonical_period_at<V: asupersync::fs::Vfs + Clone>(
+pub fn canonical_period_at<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     code: &str,

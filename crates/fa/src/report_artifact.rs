@@ -583,6 +583,54 @@ impl ReportArtifact {
             Artifact::AccessLog(c) => c.canonical_bytes(),
         }
     }
+
+    #[must_use]
+    pub(crate) fn as_native(&self) -> Option<&ReportCertificate> {
+        match &self.inner {
+            Artifact::Native(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn as_cash_flow(&self) -> Option<&CashFlowCertificate> {
+        match &self.inner {
+            Artifact::CashFlow(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn as_policy_cash_flow(&self) -> Option<&CashFlowPolicyCertificate> {
+        match &self.inner {
+            Artifact::PolicyCashFlow(c) => Some(&c.certificate),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn as_split_cash_flow(&self) -> Option<&CashFlowSplitCertificate> {
+        match &self.inner {
+            Artifact::SplitCashFlow(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn as_indirect_cash_flow(&self) -> Option<&IndirectCashFlowCertificate> {
+        match &self.inner {
+            Artifact::IndirectCashFlow(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn as_equity_roll_forward(&self) -> Option<&crate::EquityRollForwardCertificate> {
+        match &self.inner {
+            Artifact::EquityRollForward(c) => Some(c),
+            _ => None,
+        }
+    }
 }
 
 // Typed entrypoints still validate the complete family encoding. In particular,

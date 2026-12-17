@@ -2121,3 +2121,613 @@ fn close_run_selected_rehearsal_requires_the_exact_run_family_and_locator() {
     );
     assert_eq!(head(&f.book), before);
 }
+
+#[test]
+fn close_statement_package_binds_run_receipts_and_issued_reports() {
+    let f = Fixture::with_chart(
+        false,
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+            {"code":"3000","name":"Retained earnings","type":"Equity","unit":"USD"},
+            {"code":"3100","name":"Common stock","type":"Equity","unit":"USD"},
+            {"code":"3200","name":"Dividends","type":"Equity","unit":"USD"},
+            {"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"},
+            {"code":"6000","name":"Expense","type":"Expense","unit":"USD"}
+        ]}"#,
+    );
+    f.post("pkg-equity-issue", "1000", "3100", "500.00");
+    f.post("pkg-sale", "1000", "4000", "200.00");
+    f.post("pkg-expense", "6000", "1000", "75.00");
+    f.post("pkg-dividend", "3200", "1000", "25.00");
+
+    let approve = |book: &Path, who: &str, digest: &str| {
+        let approved = ok(book, &["approve", "--proposal", digest, "--as", who]);
+        text(&approved, "approval_vid").to_string()
+    };
+    let issue_cert =
+        |fixture: &Fixture, cert_oid: &str, period: &str, label: &str| -> (i128, String) {
+            let plan = ok(
+                &fixture.book,
+                &[
+                    "statement",
+                    "issue",
+                    "--certificate",
+                    cert_oid,
+                    "--for",
+                    period,
+                    "--issued-to",
+                    "auditor",
+                    "--dry-run",
+                    "--as",
+                    CONTROLLER,
+                ],
+            );
+            let plan_file = write(
+                &fixture.dir,
+                &format!("issue-{label}.plan"),
+                text(&plan, "bytes"),
+            );
+            let approval = approve(
+                &fixture.book,
+                "package-issuance-approver",
+                text(&plan, "proposal_digest"),
+            );
+            let issued = ok(
+                &fixture.book,
+                &[
+                    "statement",
+                    "issue",
+                    "--plan",
+                    &plan_file,
+                    "--approval",
+                    &approval,
+                    "--as",
+                    CONTROLLER,
+                ],
+            );
+            let record = get(&issued, "issuance");
+            (
+                integer(record, "ordinal"),
+                text(record, "control_entry").to_string(),
+            )
+        };
+    let issue_native = |fixture: &Fixture, name: &str, tag: &str| -> (String, i128, String) {
+        let events = close_events(fixture, &["statement", name, "--for", PERIOD, "--certify"]);
+        let cert = events
+            .iter()
+            .find(|event| text(event, "event") == "report_certificate")
+            .unwrap();
+        let oid = text(cert, "oid").to_string();
+        let (ordinal, control_entry) = issue_cert(fixture, &oid, PERIOD, &format!("{name}-{tag}"));
+        (oid, ordinal, control_entry)
+    };
+    let cash_policy_file = write(
+        &f.dir,
+        "close-cash-policy.json",
+        r#"{"name":"close-cash","cash_accounts":["1000"],"account_rules":[{"account":"3100","activity":"financing"},{"account":"3200","activity":"financing"},{"account":"4000","activity":"operating"},{"account":"6000","activity":"operating"}],"overrides":[]}"#,
+    );
+    let certify_cash = |fixture: &Fixture, from: &str, to: &str, label: &str| -> String {
+        let events = close_events(
+            fixture,
+            &[
+                "gl",
+                "cash-flow",
+                "--policy",
+                &cash_policy_file,
+                "--account",
+                "1000",
+                "--unit",
+                "USD",
+                "--from",
+                from,
+                "--to",
+                to,
+                "--label",
+                label,
+                "--certify",
+            ],
+        );
+        let cert = events
+            .iter()
+            .find(|event| text(event, "event") == "report_certificate")
+            .unwrap();
+        text(cert, "oid").to_string()
+    };
+    let certify_equity = |fixture: &Fixture, from: &str, to: &str, label: &str| -> String {
+        let events = close_events(
+            fixture,
+            &[
+                "statement",
+                "equity-roll-forward",
+                "--from",
+                from,
+                "--to",
+                to,
+                "--issuance",
+                "3100",
+                "--distribution",
+                "3200",
+                "--label",
+                label,
+                "--certify",
+            ],
+        );
+        let cert = events
+            .iter()
+            .find(|event| text(event, "event") == "report_certificate")
+            .unwrap();
+        text(cert, "oid").to_string()
+    };
+
+    // 1. Issue balance sheet and income statement only; complete package refuses
+    //    because cash flow is missing.
+    issue_native(&f, "balance-sheet", "v1");
+    issue_native(&f, "income-statement", "v1");
+    let complete_tasks = r#"{"statement_package":"auditor","transition":"close","complete":true}"#;
+    let before = head(&f.book);
+    let (exit, missing_cf) = run(
+        &f.book,
+        &[
+            "close",
+            "start",
+            "--run",
+            "stale-package",
+            "--period",
+            PERIOD,
+            "--tasks",
+            complete_tasks,
+            "--as",
+            CONTROLLER,
+        ],
+    );
+    assert_eq!(exit, 3, "{}", missing_cf.render());
+    assert!(missing_cf.render().contains("FA-REF-173"));
+    assert!(missing_cf.render().contains("cash-flow"));
+    assert_eq!(head(&f.book), before);
+
+    // 2. Wrong-period cash flow refuses before issuance.
+    let nov_cf = certify_cash(&f, "2026-11-01", "2026-11-30", "November cash");
+    let before = head(&f.book);
+    let (exit, wrong_cf) = run(
+        &f.book,
+        &[
+            "statement",
+            "issue",
+            "--certificate",
+            &nov_cf,
+            "--for",
+            PERIOD,
+            "--issued-to",
+            "auditor",
+            "--dry-run",
+            "--as",
+            CONTROLLER,
+        ],
+    );
+    assert_eq!(exit, 3, "{}", wrong_cf.render());
+    assert_eq!(head(&f.book), before);
+
+    // 3. Issue December cash flow; complete package now refuses because an
+    //    applicable equity roll-forward is still missing.
+    let dec_cf_v1 = certify_cash(&f, "2026-12-01", "2026-12-31", "December cash v1");
+    issue_cert(&f, &dec_cf_v1, PERIOD, "cf-v1");
+    let before = head(&f.book);
+    let (exit, missing_eq) = run(
+        &f.book,
+        &[
+            "close",
+            "start",
+            "--run",
+            "stale-package",
+            "--period",
+            PERIOD,
+            "--tasks",
+            complete_tasks,
+            "--as",
+            CONTROLLER,
+        ],
+    );
+    assert_eq!(exit, 3, "{}", missing_eq.render());
+    assert!(missing_eq.render().contains("FA-REF-173"));
+    assert!(missing_eq.render().contains("equity-roll-forward"));
+    assert_eq!(head(&f.book), before);
+
+    // 4. Wrong-period equity roll-forward refuses before issuance; valid YTD
+    //    equity roll-forward ending on FY2026-P12's closing day issues cleanly.
+    let wrong_eq = certify_equity(&f, "2026-01-01", "2026-11-30", "Wrong equity");
+    let (exit, wrong_eq_err) = run(
+        &f.book,
+        &[
+            "statement",
+            "issue",
+            "--certificate",
+            &wrong_eq,
+            "--for",
+            PERIOD,
+            "--issued-to",
+            "auditor",
+            "--dry-run",
+            "--as",
+            CONTROLLER,
+        ],
+    );
+    assert_eq!(exit, 3, "{}", wrong_eq_err.render());
+    let eq_v1 = certify_equity(&f, "2026-01-01", "2026-12-31", "Annual equity v1");
+    issue_cert(&f, &eq_v1, PERIOD, "eq-v1");
+
+    // 5. Open and rehearse the complete 4-statement close package, then mutate
+    //    the contributing basis with a late sale. The stale review must fail,
+    //    requiring fresh statements and a fresh review.
+    let stale_opened = ok(
+        &f.book,
+        &[
+            "close",
+            "start",
+            "--run",
+            "stale-package",
+            "--period",
+            PERIOD,
+            "--tasks",
+            complete_tasks,
+            "--as",
+            CONTROLLER,
+        ],
+    );
+    let stale_run = get(&stale_opened, "run");
+    assert_eq!(get(stale_run, "tasks").as_arr().unwrap().len(), 5);
+    assert_eq!(
+        get(task(stale_run, "finish"), "depends_on"),
+        &Json::Arr(
+            [
+                "balance-sheet",
+                "cash-flow",
+                "equity-roll-forward",
+                "income-statement",
+            ]
+            .into_iter()
+            .map(|id| Json::Str(id.into()))
+            .collect()
+        )
+    );
+    let stale_review = combined_certificate(&f, "stale-package");
+    f.post("pkg-late-sale", "1000", "4000", "25.00");
+    let before = head(&f.book);
+    let (exit, stale_exec_err) = run(
+        &f.book,
+        &[
+            "close",
+            "run",
+            "--run",
+            "stale-package",
+            "--rehearsal",
+            &stale_review,
+            "--as",
+            CONTROLLER,
+            "--yes",
+        ],
+    );
+    assert_ne!(
+        exit, 0,
+        "stale review must refuse after contributing basis changed"
+    );
+    assert_eq!(text(&stale_exec_err, "event"), "error");
+    assert_eq!(head(&f.book), before);
+    let (exit, stale_rehearse_err) = run(
+        &f.book,
+        &["close", "dry-run", "--run", "stale-package", "--certify"],
+    );
+    assert_ne!(
+        exit,
+        0,
+        "stale statements pinned by stale-package cannot pass a fresh rehearsal either: {}",
+        stale_rehearse_err.render()
+    );
+
+    // 6. Certify and issue refreshed statements after the late sale, open a
+    //    fresh complete close run, rehearse, execute all 4 checks, and close.
+    let (bs_oid, bs_ord, bs_ctrl) = issue_native(&f, "balance-sheet", "v2");
+    let (is_oid, is_ord, is_ctrl) = issue_native(&f, "income-statement", "v2");
+    let cf_oid = certify_cash(&f, "2026-12-01", "2026-12-31", "December cash v2");
+    let (cf_ord, cf_ctrl) = issue_cert(&f, &cf_oid, PERIOD, "cf-v2");
+    let eq_oid = certify_equity(&f, "2026-01-01", "2026-12-31", "Annual equity v2");
+    let (eq_ord, eq_ctrl) = issue_cert(&f, &eq_oid, PERIOD, "eq-v2");
+
+    let final_opened = ok(
+        &f.book,
+        &[
+            "close",
+            "start",
+            "--run",
+            "final-package",
+            "--period",
+            PERIOD,
+            "--tasks",
+            complete_tasks,
+            "--as",
+            CONTROLLER,
+        ],
+    );
+    assert_eq!(
+        get(get(&final_opened, "run"), "tasks")
+            .as_arr()
+            .unwrap()
+            .len(),
+        5
+    );
+    let review_1 = combined_certificate(&f, "final-package");
+    close_events(
+        &f,
+        &[
+            "close",
+            "run",
+            "--run",
+            "final-package",
+            "--rehearsal",
+            &review_1,
+            "--as",
+            CONTROLLER,
+            "--yes",
+        ],
+    );
+    let package_args = [
+        "close",
+        "status",
+        "--run",
+        "final-package",
+        "--package-audience",
+        "auditor",
+    ];
+    // Incomplete package (terminal close not yet executed) must refuse.
+    assert_ne!(run(&f.book, &package_args).0, 0);
+
+    let finish_plan = f.dir.join("final-package-close.plan").display().to_string();
+    ok(
+        &f.book,
+        &[
+            "close",
+            "step",
+            "--run",
+            "final-package",
+            "--task",
+            "finish",
+            "--key",
+            "final-package-close",
+            "--reason",
+            "AuditComplete",
+            "--dry-run",
+            "--plan-out",
+            &finish_plan,
+            "--as",
+            CONTROLLER,
+        ],
+    );
+    let review_2 = combined_certificate(&f, "final-package");
+    ok(
+        &f.book,
+        &[
+            "close",
+            "step",
+            "--run",
+            "final-package",
+            "--task",
+            "finish",
+            "--plan",
+            &finish_plan,
+            "--rehearsal",
+            &review_2,
+            "--as",
+            CONTROLLER,
+            "--yes",
+        ],
+    );
+    let terminal = head(&f.book);
+
+    // 7. Inspect completed statement package: all 4 reports replay and bind
+    //    their exact run reviews, task receipts, and issued certificates.
+    let events = close_events(&f, &package_args);
+    let event_names: Vec<&str> = events.iter().map(|ev| text(ev, "event")).collect();
+    assert_eq!(
+        event_names,
+        vec![
+            "statement",
+            "policy_cash_flow",
+            "equity_roll_forward",
+            "statement",
+            "completed_close_statements",
+        ],
+        "expected balance sheet, cash flow, equity roll-forward, income statement, and package summary"
+    );
+    let package = events.last().unwrap();
+    assert_eq!(integer(package, "completed_at"), terminal);
+    let run_json = get(package, "run");
+    let reviews = get(run_json, "reviews").as_arr().unwrap();
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(format!("C:{}", text(&reviews[0], "certificate")), review_1);
+    assert_eq!(format!("C:{}", text(&reviews[1], "certificate")), review_2);
+
+    let statements = get(package, "statements").as_arr().unwrap();
+    assert_eq!(statements.len(), 4);
+    let expected = [
+        ("balance-sheet", "balance-sheet", bs_oid, bs_ord, bs_ctrl),
+        ("cash-flow", "policy-cash-flow", cf_oid, cf_ord, cf_ctrl),
+        (
+            "equity-roll-forward",
+            "equity-roll-forward",
+            eq_oid,
+            eq_ord,
+            eq_ctrl,
+        ),
+        (
+            "income-statement",
+            "income-statement",
+            is_oid,
+            is_ord,
+            is_ctrl,
+        ),
+    ];
+    for (member, (task_id, def_name, cert_oid, ord, ctrl)) in statements.iter().zip(expected) {
+        assert_eq!(text(member, "definition"), def_name);
+        assert_eq!(text(member, "certificate"), cert_oid);
+        assert_eq!(integer(member, "ordinal"), ord);
+        assert_eq!(text(member, "control_entry"), ctrl);
+        let task_receipt = get(task(run_json, task_id), "completion");
+        assert_eq!(text(task_receipt, "effect"), ctrl);
+    }
+    let package_digest = text(package, "digest").to_string();
+
+    // 8. Exact digest pin passes; perturbed digest and wrong audience refuse.
+    let pinned = close_events(
+        &f,
+        &[
+            "close",
+            "status",
+            "--run",
+            "final-package",
+            "--package-audience",
+            "auditor",
+            "--digest",
+            &package_digest,
+        ],
+    );
+    assert_eq!(text(pinned.last().unwrap(), "digest"), package_digest);
+    let bad_digest = format!(
+        "{}{}",
+        if package_digest.starts_with('0') {
+            "1"
+        } else {
+            "0"
+        },
+        &package_digest[1..]
+    );
+    assert_ne!(
+        run(
+            &f.book,
+            &[
+                "close",
+                "status",
+                "--run",
+                "final-package",
+                "--package-audience",
+                "auditor",
+                "--digest",
+                &bad_digest,
+            ],
+        )
+        .0,
+        0
+    );
+    assert_ne!(
+        run(
+            &f.book,
+            &[
+                "close",
+                "status",
+                "--run",
+                "final-package",
+                "--package-audience",
+                "board",
+            ],
+        )
+        .0,
+        0
+    );
+
+    // 9. Later activity in a subsequent period does not mutate the completed
+    //    package or its commitment digest.
+    ok(&f.book, &["period", "create", "--year", "2027", "--yes"]);
+    let later = write(
+        &f.dir,
+        "later-2027.json",
+        r#"{"effective_date":"2027-01-15","description":"Next year activity","idempotency_key":"pkg-later-2027","legs":[{"side":"debit","account":"1000","amount":"99.00 USD"},{"side":"credit","account":"4000","amount":"99.00 USD"}]}"#,
+    );
+    ok(
+        &f.book,
+        &["post", "--intent", &later, "--evidence", &f.evidence],
+    );
+    let after_later = close_events(
+        &f,
+        &[
+            "close",
+            "status",
+            "--run",
+            "final-package",
+            "--package-audience",
+            "auditor",
+            "--digest",
+            &package_digest,
+        ],
+    );
+    assert_eq!(text(after_later.last().unwrap(), "digest"), package_digest);
+
+    // 10. Book with no equity accounts omits equity roll-forward cleanly under
+    //     complete:true while still requiring balance sheet, income statement,
+    //     and cash flow.
+    let no_eq = Fixture::with_chart(
+        false,
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+            {"code":"2000","name":"Customer deposits","type":"Liability","unit":"USD"}
+        ]}"#,
+    );
+    no_eq.post("custodial-deposit", "1000", "2000", "400.00");
+    let no_eq_policy = write(
+        &no_eq.dir,
+        "custodial-cash.json",
+        r#"{"name":"custodial-cash","cash_accounts":["1000"],"account_rules":[{"account":"2000","activity":"financing"}],"overrides":[]}"#,
+    );
+    issue_native(&no_eq, "balance-sheet", "cust");
+    issue_native(&no_eq, "income-statement", "cust");
+    let no_eq_cf_events = close_events(
+        &no_eq,
+        &[
+            "gl",
+            "cash-flow",
+            "--policy",
+            &no_eq_policy,
+            "--account",
+            "1000",
+            "--unit",
+            "USD",
+            "--from",
+            "2026-12-01",
+            "--to",
+            "2026-12-31",
+            "--label",
+            "Custodial cash",
+            "--certify",
+        ],
+    );
+    let no_eq_cf_oid = text(
+        no_eq_cf_events
+            .iter()
+            .find(|ev| text(ev, "event") == "report_certificate")
+            .unwrap(),
+        "oid",
+    )
+    .to_string();
+    issue_cert(&no_eq, &no_eq_cf_oid, PERIOD, "cust-cf");
+    let no_eq_opened = ok(
+        &no_eq.book,
+        &[
+            "close",
+            "start",
+            "--run",
+            "custodial-package",
+            "--period",
+            PERIOD,
+            "--tasks",
+            complete_tasks,
+            "--as",
+            CONTROLLER,
+        ],
+    );
+    assert_eq!(
+        get(task(get(&no_eq_opened, "run"), "finish"), "depends_on"),
+        &Json::Arr(
+            ["balance-sheet", "cash-flow", "income-statement"]
+                .into_iter()
+                .map(|id| Json::Str(id.into()))
+                .collect()
+        )
+    );
+}

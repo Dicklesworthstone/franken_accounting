@@ -79,7 +79,7 @@ enum CloseChecklist {
     StatementPackage {
         audience: fa_journal::IssuedTo,
         transition: PeriodTransition,
-        include_active_definitions: bool,
+        options: fa::StatementPackageOptions,
     },
 }
 
@@ -105,11 +105,16 @@ fn checklist(text: &str) -> Result<CloseChecklist, Fail> {
         if fields.iter().any(|(key, _)| {
             !matches!(
                 key.as_str(),
-                "statement_package" | "transition" | "include_active_definitions"
+                "statement_package"
+                    | "transition"
+                    | "include_active_definitions"
+                    | "include_cash_flow"
+                    | "include_equity_roll_forward"
+                    | "complete"
             )
         }) {
             return Err(usage(
-                "a statement package accepts statement_package, transition and optional include_active_definitions",
+                "a statement package accepts statement_package, transition and optional include_active_definitions, include_cash_flow, include_equity_roll_forward or complete",
                 EXAMPLE,
             ));
         }
@@ -132,9 +137,22 @@ fn checklist(text: &str) -> Result<CloseChecklist, Fail> {
                     EXAMPLE,
                 )
             })?;
-        let include_active_definitions = match value.get("include_active_definitions") {
+        let complete = match value.get("complete") {
             None => false,
-            Some(Json::Bool(include)) => *include,
+            Some(Json::Bool(flag)) => *flag,
+            Some(_) => return Err(usage("complete must be true or false", EXAMPLE)),
+        };
+        let include_active_definitions = match value.get("include_active_definitions") {
+            None => complete,
+            Some(Json::Bool(include)) => {
+                if complete && !*include {
+                    return Err(usage(
+                        "complete: true cannot be combined with include_active_definitions: false",
+                        EXAMPLE,
+                    ));
+                }
+                *include
+            }
             Some(_) => {
                 return Err(usage(
                     "include_active_definitions must be true or false",
@@ -142,10 +160,57 @@ fn checklist(text: &str) -> Result<CloseChecklist, Fail> {
                 ));
             }
         };
+        let include_cash_flow = match value.get("include_cash_flow") {
+            None => complete,
+            Some(Json::Bool(include)) => {
+                if complete && !*include {
+                    return Err(usage(
+                        "complete: true cannot be combined with include_cash_flow: false",
+                        EXAMPLE,
+                    ));
+                }
+                *include
+            }
+            Some(_) => {
+                return Err(usage("include_cash_flow must be true or false", EXAMPLE));
+            }
+        };
+        let include_equity_roll_forward = match value.get("include_equity_roll_forward") {
+            None => {
+                if complete {
+                    fa::EquityRollForwardInclusion::IfApplicable
+                } else {
+                    fa::EquityRollForwardInclusion::Exclude
+                }
+            }
+            Some(Json::Bool(true)) => fa::EquityRollForwardInclusion::Require,
+            Some(Json::Bool(false)) => {
+                if complete {
+                    return Err(usage(
+                        "complete: true cannot be combined with include_equity_roll_forward: false",
+                        EXAMPLE,
+                    ));
+                }
+                fa::EquityRollForwardInclusion::Exclude
+            }
+            Some(Json::Str(mode)) if mode == "if-applicable" => {
+                fa::EquityRollForwardInclusion::IfApplicable
+            }
+            Some(_) => {
+                return Err(usage(
+                    "include_equity_roll_forward must be true, false or \"if-applicable\"",
+                    EXAMPLE,
+                ));
+            }
+        };
         return Ok(CloseChecklist::StatementPackage {
             audience,
             transition: parse_transition(transition)?,
-            include_active_definitions,
+            options: fa::StatementPackageOptions {
+                include_active_definitions,
+                include_cash_flow,
+                include_equity_roll_forward,
+            },
         });
     }
     let rows = value
@@ -731,7 +796,7 @@ pub(super) fn start(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         CloseChecklist::StatementPackage {
             audience,
             transition,
-            include_active_definitions,
+            options,
         } => {
             if at.is_some() {
                 return Err(usage(
@@ -739,25 +804,15 @@ pub(super) fn start(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     EXAMPLE,
                 ));
             }
-            if include_active_definitions {
-                book.start_statement_package_close_with_active_definitions(
-                    capability,
-                    name,
-                    period,
-                    audience,
-                    transition,
-                    description,
-                )??
-            } else {
-                book.start_statement_package_close(
-                    capability,
-                    name,
-                    period,
-                    audience,
-                    transition,
-                    description,
-                )??
-            }
+            book.start_statement_package_close_with_options(
+                capability,
+                name,
+                period,
+                audience,
+                transition,
+                description,
+                options,
+            )??
         }
     };
     ctx.out.at_book(&book)?;
@@ -812,7 +867,7 @@ pub(super) fn status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     .canonical_bytes()
                     .map_err(|e| Fail::Internal(e.to_string()))?;
                 Ok(obj(vec![
-                    ("output_format", s(member.selection.output_format())),
+                    ("output_format", s(member.output_format())),
                     ("output_digest", s(hex(&member.output_digest))),
                     ("output_bytes", s(hex(&output))),
                     ("ordinal", Json::Int(i128::from(issuance.ordinal))),
@@ -849,13 +904,13 @@ pub(super) fn status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ctx.out.time_selection(member.time_selection.as_ref());
             let digest = hex(&member.checkpoint.issuance().issuance.certificate);
             match &member.report {
-                fa::ReportOutput::Statement(report) => {
+                fa::CompletedCloseReport::Native(fa::ReportOutput::Statement(report)) => {
                     crate::cli::render_statement(&ctx.out, &book, report, Some(&digest))?
                 }
-                fa::ReportOutput::FunctionalStatement(report) => {
+                fa::CompletedCloseReport::Native(fa::ReportOutput::FunctionalStatement(report)) => {
                     crate::cli::render_functional_statement(&ctx.out, &book, report, Some(&digest))?
                 }
-                fa::ReportOutput::CustomStatement(report) => {
+                fa::CompletedCloseReport::Native(fa::ReportOutput::CustomStatement(report)) => {
                     let periods = report
                         .statement
                         .columns
@@ -865,7 +920,49 @@ pub(super) fn status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     ctx.out.effective(crate::cli::periods_selector(&periods));
                     crate::custom_statement::render(&ctx.out, &book, report, Some(&digest))?
                 }
-                _ => {
+                fa::CompletedCloseReport::CashFlow(report) => {
+                    ctx.out.effective(format!(
+                        "{}..={}",
+                        report.source().effective_from().render(),
+                        report.source().effective_through().render()
+                    ));
+                    crate::cli::render_cash_flow(&ctx.out, &book, report, Some(&digest))?
+                }
+                fa::CompletedCloseReport::PolicyCashFlow(report) => {
+                    let src = report.report().source();
+                    ctx.out.effective(format!(
+                        "{}..={}",
+                        src.effective_from().render(),
+                        src.effective_through().render()
+                    ));
+                    crate::cli::render_policy_cash_flow(&ctx.out, &book, report, Some(&digest))?
+                }
+                fa::CompletedCloseReport::SplitCashFlow(report) => {
+                    ctx.out.effective(format!(
+                        "{}..={}",
+                        report.source().effective_from().render(),
+                        report.source().effective_through().render()
+                    ));
+                    crate::cli::render_split_cash_flow(&ctx.out, &book, report, Some(&digest))?
+                }
+                fa::CompletedCloseReport::IndirectCashFlow(report) => {
+                    let src = report.cash().source();
+                    ctx.out.effective(format!(
+                        "{}..={}",
+                        src.effective_from().render(),
+                        src.effective_through().render()
+                    ));
+                    crate::cli::render_indirect_cash_flow(&ctx.out, &book, report, Some(&digest))?
+                }
+                fa::CompletedCloseReport::EquityRollForward { report, .. } => {
+                    ctx.out.effective(format!(
+                        "{}..={}",
+                        report.statement.effective_from.render(),
+                        report.statement.effective_through.render()
+                    ));
+                    crate::cli::render_equity_roll_forward(&ctx.out, &book, report, Some(&digest))?
+                }
+                fa::CompletedCloseReport::Native(_) => {
                     return Err(Fail::Internal(
                         "verified statement package contains a different report family".into(),
                     ));
@@ -1519,7 +1616,11 @@ mod tests {
             Ok(CloseChecklist::StatementPackage {
                 audience: fa_journal::IssuedTo::Auditor,
                 transition: PeriodTransition::Lock,
-                include_active_definitions: false,
+                options: fa::StatementPackageOptions {
+                    include_active_definitions: false,
+                    include_cash_flow: false,
+                    include_equity_roll_forward: fa::EquityRollForwardInclusion::Exclude,
+                },
             })
         ));
         assert!(matches!(
@@ -1529,7 +1630,37 @@ mod tests {
             Ok(CloseChecklist::StatementPackage {
                 audience: fa_journal::IssuedTo::Auditor,
                 transition: PeriodTransition::Lock,
-                include_active_definitions: true,
+                options: fa::StatementPackageOptions {
+                    include_active_definitions: true,
+                    include_cash_flow: false,
+                    include_equity_roll_forward: fa::EquityRollForwardInclusion::Exclude,
+                },
+            })
+        ));
+        assert!(matches!(
+            checklist(r#"{"statement_package":"auditor","transition":"close","complete":true}"#),
+            Ok(CloseChecklist::StatementPackage {
+                audience: fa_journal::IssuedTo::Auditor,
+                transition: PeriodTransition::Close,
+                options: fa::StatementPackageOptions {
+                    include_active_definitions: true,
+                    include_cash_flow: true,
+                    include_equity_roll_forward: fa::EquityRollForwardInclusion::IfApplicable,
+                },
+            })
+        ));
+        assert!(matches!(
+            checklist(
+                r#"{"statement_package":"auditor","transition":"close","include_cash_flow":true,"include_equity_roll_forward":true}"#
+            ),
+            Ok(CloseChecklist::StatementPackage {
+                audience: fa_journal::IssuedTo::Auditor,
+                transition: PeriodTransition::Close,
+                options: fa::StatementPackageOptions {
+                    include_active_definitions: false,
+                    include_cash_flow: true,
+                    include_equity_roll_forward: fa::EquityRollForwardInclusion::Require,
+                },
             })
         ));
         for text in [
@@ -1540,8 +1671,14 @@ mod tests {
             r#"{"statement_package":"auditor","transition":"close","include_active_definitions":"true"}"#,
             r#"{"statement_package":"auditor","transition":"close","include_active_definitions":null}"#,
             r#"{"statement_package":"auditor","transition":"close","include_active_definitions":1}"#,
+            r#"{"statement_package":"auditor","transition":"close","include_cash_flow":"yes"}"#,
+            r#"{"statement_package":"auditor","transition":"close","include_equity_roll_forward":"always"}"#,
+            r#"{"statement_package":"auditor","transition":"close","complete":"true"}"#,
+            r#"{"statement_package":"auditor","transition":"close","complete":true,"include_cash_flow":false}"#,
+            r#"{"statement_package":"auditor","transition":"close","complete":true,"include_equity_roll_forward":false}"#,
+            r#"{"statement_package":"auditor","transition":"close","complete":true,"include_active_definitions":false}"#,
         ] {
-            assert!(checklist(text).is_err());
+            assert!(checklist(text).is_err(), "should fail: {text}");
         }
     }
 

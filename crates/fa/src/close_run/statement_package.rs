@@ -1,6 +1,8 @@
 //! Replay the issued statements selected by a completed, reviewed period close.
 
-use fa_journal::close_run::{CloseRunView, StatementIssuanceCheckpoint};
+use fa_journal::close_run::{
+    CloseRunView, StatementIssuanceCheckpoint, SupplementaryStatementFamily,
+};
 use fa_journal::{IssuedTo, KernelError, Refusal};
 use fa_model::{CloseTaskBody, CloseTaskBodyAction, Writer, domain_digest};
 use fa_policy::Capability;
@@ -10,14 +12,93 @@ use crate::{
     Book, BookError, CloseRunRehearsalCertificate, Outcome, ReportOutput, ReportSelection,
 };
 
+/// Replayed financial statement output bound inside a completed close package
+/// (`fa-4o0.3`): native statements (balance sheet, income statement, custom
+/// definitions), cash-flow statements (direct, policy, split, indirect), and
+/// applicable equity roll-forward statements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompletedCloseReport {
+    Native(ReportOutput),
+    CashFlow(Box<crate::CashFlow>),
+    PolicyCashFlow(Box<crate::cash_flow_policy::PolicyCashFlow>),
+    SplitCashFlow(Box<crate::cash_flow_split::SplitCashFlow>),
+    IndirectCashFlow(Box<crate::IndirectCashFlow>),
+    EquityRollForward {
+        report: Box<crate::EquityRollForwardReport>,
+        legacy: bool,
+    },
+}
+
+impl CompletedCloseReport {
+    #[must_use]
+    pub fn known_at(&self) -> CommitSeq {
+        match self {
+            Self::Native(report) => report.known_at(),
+            Self::CashFlow(report) => report.source().known_at(),
+            Self::PolicyCashFlow(report) => report.report().source().known_at(),
+            Self::SplitCashFlow(report) => report.source().known_at(),
+            Self::IndirectCashFlow(report) => report.cash().source().known_at(),
+            Self::EquityRollForward { report, .. } => CommitSeq(report.statement.known_at),
+        }
+    }
+
+    #[must_use]
+    pub fn output_format(&self, selection: Option<&ReportSelection>) -> &'static str {
+        match self {
+            Self::Native(_) => selection.map_or("fa:statement:v1", ReportSelection::output_format),
+            Self::CashFlow(_) => crate::CASH_FLOW_FORMAT,
+            Self::PolicyCashFlow(_) => "fa:policy-cash-flow:v1",
+            Self::SplitCashFlow(_) => crate::cash_flow_split::CASH_FLOW_SPLIT_FORMAT,
+            Self::IndirectCashFlow(report) => report.format(),
+            Self::EquityRollForward { legacy, .. } => {
+                if *legacy {
+                    "fa:equity-roll-forward-report:v1"
+                } else {
+                    crate::EQUITY_REPORT_FORMAT
+                }
+            }
+        }
+    }
+
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, BookError> {
+        match self {
+            Self::Native(report) => report
+                .canonical_bytes()
+                .map_err(|e| KernelError::from(e).into()),
+            Self::CashFlow(report) => report
+                .canonical_bytes()
+                .map_err(|e| super::corrupt(&e.message)),
+            Self::PolicyCashFlow(report) => report
+                .canonical_bytes()
+                .map_err(|e| super::corrupt(&e.message)),
+            Self::SplitCashFlow(report) => report
+                .canonical_bytes()
+                .map_err(|e| super::corrupt(&e.message)),
+            Self::IndirectCashFlow(report) => report
+                .canonical_bytes()
+                .map_err(|e| super::corrupt(&e.message)),
+            Self::EquityRollForward { report, legacy } => report
+                .canonical_bytes_for(*legacy)
+                .map_err(|e| super::corrupt(&e.message)),
+        }
+    }
+}
+
 /// The statement computation replayed byte-for-byte against its issued certificate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompletedCloseStatement {
     pub checkpoint: StatementIssuanceCheckpoint,
-    pub selection: ReportSelection,
-    pub report: ReportOutput,
+    pub selection: Option<ReportSelection>,
+    pub report: CompletedCloseReport,
     pub time_selection: Option<fa_journal::InstantSelection>,
     pub output_digest: [u8; 32],
+}
+
+impl CompletedCloseStatement {
+    #[must_use]
+    pub fn output_format(&self) -> &'static str {
+        self.report.output_format(self.selection.as_ref())
+    }
 }
 
 /// Native task and review receipts with the original issued statements,
@@ -234,25 +315,33 @@ impl Book {
                     "an issuance has a different audience or was published after the close opened",
                 )));
             }
-            if !selected_definition(task, &member.selection, &record.issuance)? {
+            if !selected_definition(
+                task,
+                member.selection.as_ref(),
+                &member.report,
+                &record.issuance,
+            )? {
                 return Ok(Err(unavailable(
                     "an issuance does not certify the selected statement definition",
                 )));
             }
-            let metadata = member
-                .selection
-                .statement_metadata()
-                .map_err(KernelError::from)?
-                .ok_or_else(|| super::corrupt("replayed issuance has no statement selection"))?;
-            let basis = (metadata.functional, metadata.comparative.to_vec());
-            if metadata.periods != std::slice::from_ref(&run.body.period)
-                || columns.as_ref().is_some_and(|previous| previous != &basis)
-            {
-                return Ok(Err(unavailable(
-                    "issued statements have incompatible primary periods, comparative columns or valuation bases",
-                )));
+            if let Some(selection) = member.selection.as_ref() {
+                let metadata = selection
+                    .statement_metadata()
+                    .map_err(KernelError::from)?
+                    .ok_or_else(|| {
+                        super::corrupt("replayed issuance has no statement selection")
+                    })?;
+                let basis = (metadata.functional, metadata.comparative.to_vec());
+                if metadata.periods != std::slice::from_ref(&run.body.period)
+                    || columns.as_ref().is_some_and(|previous| previous != &basis)
+                {
+                    return Ok(Err(unavailable(
+                        "issued statements have incompatible primary periods, comparative columns or valuation bases",
+                    )));
+                }
+                columns = Some(basis);
             }
-            columns = Some(basis);
             statements.push(member);
         }
         let digest = commitment(&run, at, audience, &statements)?;
@@ -273,13 +362,16 @@ impl Book {
 
 fn selected_definition(
     task: &CloseTaskBody,
-    selection: &ReportSelection,
+    selection: Option<&ReportSelection>,
+    report: &CompletedCloseReport,
     issuance: &fa_journal::StatementIssuance,
 ) -> Result<bool, BookError> {
-    match selection {
-        ReportSelection::Statement(_) | ReportSelection::FunctionalStatement(_)
-            if matches!(task.id.as_str(), "balance-sheet" | "income-statement") =>
-        {
+    match (task.id.as_str(), selection, report) {
+        (
+            "balance-sheet" | "income-statement",
+            Some(ReportSelection::Statement(_) | ReportSelection::FunctionalStatement(_)),
+            CompletedCloseReport::Native(_),
+        ) => {
             let embedded = crate::StatementDefinition::embedded(&task.id)
                 .map_err(|e| super::corrupt(&e.to_string()))?;
             let digest = embedded
@@ -287,8 +379,23 @@ fn selected_definition(
                 .map_err(|e| super::corrupt(&e.to_string()))?;
             Ok(issuance.definition_digest == digest)
         }
-        ReportSelection::CustomStatement(_) => {
+        (_, Some(ReportSelection::CustomStatement(_)), CompletedCloseReport::Native(_)) => {
             Ok(task.id.strip_prefix("definition:") == Some(issuance.definition_name.as_str()))
+        }
+        (
+            "cash-flow",
+            None,
+            CompletedCloseReport::CashFlow(_)
+            | CompletedCloseReport::PolicyCashFlow(_)
+            | CompletedCloseReport::SplitCashFlow(_)
+            | CompletedCloseReport::IndirectCashFlow(_),
+        ) => Ok(
+            SupplementaryStatementFamily::from_definition_name(&issuance.definition_name)
+                .is_some_and(SupplementaryStatementFamily::is_cash_flow),
+        ),
+        ("equity-roll-forward", None, CompletedCloseReport::EquityRollForward { .. }) => {
+            Ok(issuance.definition_name
+                == SupplementaryStatementFamily::EquityRollForward.definition_name())
         }
         _ => Ok(false),
     }

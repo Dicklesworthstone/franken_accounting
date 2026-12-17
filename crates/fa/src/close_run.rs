@@ -7,7 +7,46 @@
 
 mod statement_package;
 
-pub use statement_package::{CompletedCloseStatement, CompletedCloseStatements};
+pub use statement_package::{
+    CompletedCloseReport, CompletedCloseStatement, CompletedCloseStatements,
+};
+
+/// Whether a statement-package close binds an issued Statement of Changes in
+/// Equity (`fa-4o0.3`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EquityRollForwardInclusion {
+    /// Core 2-statement (or custom-layout) package; no equity roll-forward task.
+    #[default]
+    Exclude,
+    /// Bind an issued `equity-roll-forward` whenever the chart at the opening
+    /// prefix has leaf Equity accounts with equity or nominal activity (or an
+    /// equity roll-forward was already issued for this period and audience).
+    IfApplicable,
+    /// Always require an issued `equity-roll-forward` for this period and audience.
+    Require,
+}
+
+/// Statement families included in a close statement package (`fa-4o0.3`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StatementPackageOptions {
+    pub include_active_definitions: bool,
+    pub include_cash_flow: bool,
+    pub include_equity_roll_forward: EquityRollForwardInclusion,
+}
+
+impl StatementPackageOptions {
+    /// Complete close statement package: balance sheet, income statement, cash
+    /// flow, applicable equity roll-forward, and any active approved company
+    /// statement definitions.
+    #[must_use]
+    pub const fn complete() -> Self {
+        Self {
+            include_active_definitions: true,
+            include_cash_flow: true,
+            include_equity_roll_forward: EquityRollForwardInclusion::IfApplicable,
+        }
+    }
+}
 
 use fa_journal::close_run::{CloseRunView, CloseTaskRecorded, CloseTaskReview};
 use fa_journal::{Refusal, TransitionPlan};
@@ -527,14 +566,14 @@ impl Book {
         transition: PeriodTransition,
         description: &str,
     ) -> Outcome<CloseRunView> {
-        self.start_selected_statement_package_close(
+        self.start_statement_package_close_with_options(
             capability,
             name,
             period,
             audience,
             transition,
             description,
-            false,
+            StatementPackageOptions::default(),
         )
     }
 
@@ -557,19 +596,26 @@ impl Book {
         transition: PeriodTransition,
         description: &str,
     ) -> Outcome<CloseRunView> {
-        self.start_selected_statement_package_close(
+        self.start_statement_package_close_with_options(
             capability,
             name,
             period,
             audience,
             transition,
             description,
-            true,
+            StatementPackageOptions {
+                include_active_definitions: true,
+                include_cash_flow: false,
+                include_equity_roll_forward: EquityRollForwardInclusion::Exclude,
+            },
         )
     }
 
+    /// Open a statement-package close run binding the issued balance sheet,
+    /// income statement, and any requested cash-flow statement, applicable
+    /// equity roll-forward, and active approved company definitions (`fa-4o0.3`).
     #[allow(clippy::too_many_arguments)]
-    fn start_selected_statement_package_close(
+    pub fn start_statement_package_close_with_options(
         &mut self,
         capability: Capability,
         name: &str,
@@ -577,14 +623,25 @@ impl Book {
         audience: fa_journal::IssuedTo,
         transition: PeriodTransition,
         description: &str,
-        include_active_definitions: bool,
+        options: StatementPackageOptions,
     ) -> Outcome<CloseRunView> {
+        use fa_journal::close_run::SupplementaryStatementFamily;
+
         if let Err(refusal) = admit_execution(self, &capability)? {
             return Ok(Err(refusal));
         }
         let original = match self.close_run_status(name, &capability)? {
             Ok(view) => view.map(|view| view.opened_at),
             Err(refusal) => return Ok(Err(refusal)),
+        };
+        let at = match original {
+            Some(opened_at) => fgdb_types::CommitSeq(
+                opened_at
+                    .0
+                    .checked_sub(1)
+                    .ok_or_else(|| corrupt("close opening has no preceding prefix"))?,
+            ),
+            None => self.head()?,
         };
         let mut definitions = Vec::new();
         for id in ["balance-sheet", "income-statement"] {
@@ -595,16 +652,7 @@ impl Book {
                 .map_err(|error| corrupt(&error.to_string()))?;
             definitions.push((id.to_string(), id.to_string(), digest, None));
         }
-        if include_active_definitions {
-            let at = match original {
-                Some(opened_at) => fgdb_types::CommitSeq(
-                    opened_at
-                        .0
-                        .checked_sub(1)
-                        .ok_or_else(|| corrupt("close opening has no preceding prefix"))?,
-                ),
-                None => self.head()?,
-            };
+        if options.include_active_definitions {
             let selected_period = {
                 let scope = match self.read_scope(capability.holder(), &capability)? {
                     Ok(scope) => scope,
@@ -628,13 +676,6 @@ impl Book {
                 Ok(active) => active,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            if active.len() > fa_journal::close_run::MAX_TASKS.saturating_sub(3) {
-                return Ok(Err(invalid(format!(
-                    "the complete statement package needs {} tasks, exceeding max_close_run_tasks={}; no active definition was omitted",
-                    active.len().saturating_add(3),
-                    fa_journal::close_run::MAX_TASKS,
-                ))));
-            }
             for active in active {
                 let digest = active
                     .definition
@@ -653,9 +694,40 @@ impl Book {
             Ok(issuances) => issuances,
             Err(refusal) => return Ok(Err(refusal)),
         };
+        let include_equity = match options.include_equity_roll_forward {
+            EquityRollForwardInclusion::Exclude => false,
+            EquityRollForwardInclusion::Require => true,
+            EquityRollForwardInclusion::IfApplicable => {
+                let already_issued = issuances.iter().any(|record| {
+                    original.is_none_or(|seq| record.recorded_at < seq)
+                        && record.issuance.issued_to == audience
+                        && record.issuance.definition_name
+                            == SupplementaryStatementFamily::EquityRollForward.definition_name()
+                });
+                if already_issued {
+                    true
+                } else {
+                    match self.equity_roll_forward_applicable(&capability, period, at)? {
+                        Ok(applicable) => applicable,
+                        Err(refusal) => return Ok(Err(refusal)),
+                    }
+                }
+            }
+        };
+        let total_tasks = definitions
+            .len()
+            .saturating_add(usize::from(options.include_cash_flow))
+            .saturating_add(usize::from(include_equity))
+            .saturating_add(1);
+        if total_tasks > fa_journal::close_run::MAX_TASKS {
+            return Ok(Err(invalid(format!(
+                "the complete statement package needs {total_tasks} tasks, exceeding max_close_run_tasks={}; no active definition was omitted",
+                fa_journal::close_run::MAX_TASKS,
+            ))));
+        }
         let mut columns = None;
-        let mut tasks = Vec::with_capacity(definitions.len() + 1);
-        let mut prerequisites = Vec::with_capacity(definitions.len());
+        let mut tasks = Vec::with_capacity(total_tasks);
+        let mut prerequisites = Vec::with_capacity(total_tasks.saturating_sub(1));
         for (task_id, id, digest, activation) in definitions {
             let Some(record) = issuances.iter().rev().find(|record| {
                 original.is_none_or(|at| record.recorded_at < at)
@@ -725,12 +797,117 @@ impl Book {
                 },
             });
         }
+        if options.include_cash_flow {
+            let Some(record) = issuances.iter().rev().find(|record| {
+                original.is_none_or(|seq| record.recorded_at < seq)
+                    && record.issuance.issued_to == audience
+                    && SupplementaryStatementFamily::from_definition_name(
+                        &record.issuance.definition_name,
+                    )
+                    .is_some_and(SupplementaryStatementFamily::is_cash_flow)
+            }) else {
+                return Ok(Err(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::NOT_ISSUED_TO,
+                    fa_journal::exit::REFUSAL,
+                    format!(
+                        "the {period} statement package lacks an issued cash-flow statement for {}",
+                        audience.name()
+                    ),
+                    "plan §7.5 / §12.1 / §12.5 (a complete close statement package requires an issued cash-flow statement for the selected period and audience)",
+                    "certify and issue a direct, policy, split or indirect cash-flow certificate for this period and audience, then start the close",
+                )));
+            };
+            if let Err(refusal) = self.replay_statement_issuance_checkpoint(
+                period,
+                record.issuance.ordinal,
+                Some(at),
+                &capability,
+            )? {
+                return Ok(Err(refusal));
+            }
+            prerequisites.push("cash-flow".to_string());
+            tasks.push(ReviewedCloseTask {
+                id: "cash-flow".to_string(),
+                depends_on: Vec::new(),
+                action: ReviewedCloseAction::RequireCurrentStatementIssuance {
+                    ordinal: record.issuance.ordinal,
+                },
+            });
+        }
+        if include_equity {
+            let Some(record) = issuances.iter().rev().find(|record| {
+                original.is_none_or(|seq| record.recorded_at < seq)
+                    && record.issuance.issued_to == audience
+                    && record.issuance.definition_name
+                        == SupplementaryStatementFamily::EquityRollForward.definition_name()
+            }) else {
+                return Ok(Err(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::NOT_ISSUED_TO,
+                    fa_journal::exit::REFUSAL,
+                    format!(
+                        "the {period} statement package lacks an issued equity-roll-forward for {}",
+                        audience.name()
+                    ),
+                    "plan §7.5 / §12.1 / §12.5 (when equity accounts and equity/income activity exist, the close statement package requires an issued equity roll-forward)",
+                    "certify and issue an equity roll-forward certificate for this period and audience, then start the close",
+                )));
+            };
+            if let Err(refusal) = self.replay_statement_issuance_checkpoint(
+                period,
+                record.issuance.ordinal,
+                Some(at),
+                &capability,
+            )? {
+                return Ok(Err(refusal));
+            }
+            prerequisites.push("equity-roll-forward".to_string());
+            tasks.push(ReviewedCloseTask {
+                id: "equity-roll-forward".to_string(),
+                depends_on: Vec::new(),
+                action: ReviewedCloseAction::RequireCurrentStatementIssuance {
+                    ordinal: record.issuance.ordinal,
+                },
+            });
+        }
+        prerequisites.sort();
         tasks.push(ReviewedCloseTask {
             id: "finish".to_string(),
             depends_on: prerequisites,
             action: ReviewedCloseAction::PeriodTransition(transition),
         });
         self.start_close_run(capability, name, period, tasks, description)
+    }
+
+    fn equity_roll_forward_applicable(
+        &self,
+        capability: &Capability,
+        period: &str,
+        at: CommitSeq,
+    ) -> Outcome<bool> {
+        let accounts = match self.accounts_at(at, capability)? {
+            Ok(accounts) => accounts,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let has_equity_leaf = accounts.iter().any(|account| {
+            account.is_leaf && account.account_type == fa_model::AccountType::EQUITY.0
+        });
+        if !has_equity_leaf {
+            return Ok(Ok(false));
+        }
+        let tb = match self.trial_balance_at(capability, &[period.to_string()], Some(at))? {
+            Ok(tb) => tb,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let has_equity_or_income_activity = tb.rows.iter().any(|row| {
+            (row.debits != 0 || row.credits != 0)
+                && matches!(
+                    row.account_type,
+                    fa_model::AccountType::EQUITY
+                        | fa_model::AccountType::REVENUE
+                        | fa_model::AccountType::EXPENSE
+                )
+        });
+        Ok(Ok(has_equity_or_income_activity))
     }
 
     /// Execute ready tasks in lexical task-ID order, resuming from their

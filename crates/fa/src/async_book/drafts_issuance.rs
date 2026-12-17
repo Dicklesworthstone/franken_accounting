@@ -331,46 +331,155 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })? {
             return Ok(Err(r));
         }
-        let source = match self.trunk_statement(cx, capability, certificate).await? {
-            Ok(Ok(found)) => found,
-            Ok(Err(why)) => return Ok(Err(not_issuable(why))),
+        let artifact = match self
+            .read_report_artifact(cx, capability.holder(), capability, certificate)
+            .await?
+        {
+            Ok(artifact) => artifact,
             Err(r) => return Ok(Err(r)),
         };
-        let selection = source
-            .selection
-            .statement_metadata()
-            .map_err(KernelError::from)?
-            .ok_or_else(|| KernelError::Corrupt("issuable statement metadata vanished".into()))?;
         let digest = fa_journal::evidence::hex(certificate);
-        let period = match (period, selection.periods) {
-            (Some(p), periods) if periods.iter().any(|q| q == p) => p.to_string(),
-            (Some(p), periods) => {
+        if artifact.family() == crate::ReportArtifactFamily::Native {
+            let source = artifact.source_certificate();
+            let Some(selection) = source
+                .selection
+                .statement_metadata()
+                .map_err(KernelError::from)?
+            else {
                 return Ok(Err(not_issuable(format!(
-                    "certificate {digest} reports {}, not period `{p}` (a comparative column is not what a statement reports)",
-                    periods.join(", ")
+                    "certificate {digest} certifies a {} report, not a supported native or functional statement",
+                    source.selection.output_format()
+                ))));
+            };
+            if source.book_id != self.context.book_id || source.branch_id != fa_model::Id128::TRUNK
+            {
+                return Ok(Err(not_issuable(format!(
+                    "certificate {digest} does not certify this book's trunk"
                 ))));
             }
-            (None, [only]) => only.clone(),
-            (None, periods) => {
+            let period = match (period, selection.periods) {
+                (Some(p), periods) if periods.iter().any(|q| q == p) => p.to_string(),
+                (Some(p), periods) => {
+                    return Ok(Err(not_issuable(format!(
+                        "certificate {digest} reports {}, not period `{p}` (a comparative column is not what a statement reports)",
+                        periods.join(", ")
+                    ))));
+                }
+                (None, [only]) => only.clone(),
+                (None, periods) => {
+                    return Ok(Err(not_issuable(format!(
+                        "certificate {digest} reports {} periods ({}); name the one issued with --for",
+                        periods.len(),
+                        periods.join(", ")
+                    ))));
+                }
+            };
+            return Ok(Ok(fa_journal::StatementIssuance {
+                book_id: self.context.book_id,
+                period,
+                ordinal: 0,
+                definition_digest: selection.definition_digest,
+                definition_name: selection.definition_name.to_string(),
+                definition_version: selection.definition_version,
+                certificate: *certificate,
+                certified_at: source.known_at,
+                issued_to,
+                document,
+            }));
+        }
+        if matches!(
+            artifact.family(),
+            crate::ReportArtifactFamily::CashFlow
+                | crate::ReportArtifactFamily::PolicyCashFlow
+                | crate::ReportArtifactFamily::SplitCashFlow
+                | crate::ReportArtifactFamily::IndirectCashFlow
+                | crate::ReportArtifactFamily::EquityRollForward
+        ) {
+            let bytes = match artifact.canonical_bytes() {
+                Ok(bytes) => bytes,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let binding = match fa_journal::close_run::parse_supplementary_statement_certificate(
+                &bytes,
+            ) {
+                Ok(Some(binding)) => binding,
+                Ok(None) => {
+                    return Ok(Err(not_issuable(format!(
+                        "certificate {digest} is a {} certificate, not an issuable financial statement",
+                        artifact.family().name()
+                    ))));
+                }
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if binding.digest != *certificate
+                || binding.book_id != self.context.book_id
+                || binding.branch_id != fa_model::Id128::TRUNK
+            {
                 return Ok(Err(not_issuable(format!(
-                    "certificate {digest} reports {} periods ({}); name the one issued with --for",
-                    periods.len(),
-                    periods.join(", ")
+                    "certificate {digest} does not certify this book's trunk"
                 ))));
             }
-        };
-        Ok(Ok(fa_journal::StatementIssuance {
-            book_id: self.context.book_id,
-            period,
-            ordinal: 0,
-            definition_digest: selection.definition_digest,
-            definition_name: selection.definition_name.to_string(),
-            definition_version: selection.definition_version,
-            certificate: *certificate,
-            certified_at: source.known_at,
-            issued_to,
-            document,
-        }))
+            let selected_period = match (period, binding.income_periods.as_deref()) {
+                (Some(p), _) => p.to_string(),
+                (None, Some([only])) => only.clone(),
+                (None, _) => {
+                    return Ok(Err(not_issuable(format!(
+                        "certificate {digest} ({}) covers {}..={}; name the period issued with --for",
+                        binding.definition_name,
+                        binding.effective_from.render(),
+                        binding.effective_through.render()
+                    ))));
+                }
+            };
+            let period_row = match self.query(cx, |db, book| {
+                Ok(fa_journal::period_creation::canonical_period_at(
+                    db,
+                    book,
+                    &selected_period,
+                    binding.certified_at,
+                )?)
+            })? {
+                Some(row) => row,
+                None => {
+                    return Ok(Err(not_issuable(format!(
+                        "period `{selected_period}` does not exist at certificate {digest}'s certified prefix {}",
+                        binding.certified_at.0
+                    ))));
+                }
+            };
+            let matched = match fa_journal::close_run::supplementary_period_matches(
+                &self.context,
+                &period_row,
+                &binding,
+            ) {
+                Ok(matched) => matched,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            if !matched {
+                return Ok(Err(not_issuable(format!(
+                    "certificate {digest} ({}) covers {}..={} and does not match period `{selected_period}`",
+                    binding.definition_name,
+                    binding.effective_from.render(),
+                    binding.effective_through.render()
+                ))));
+            }
+            return Ok(Ok(fa_journal::StatementIssuance {
+                book_id: self.context.book_id,
+                period: selected_period,
+                ordinal: 0,
+                definition_digest: binding.definition_digest,
+                definition_name: binding.definition_name.to_string(),
+                definition_version: binding.definition_version,
+                certificate: *certificate,
+                certified_at: binding.certified_at,
+                issued_to,
+                document,
+            }));
+        }
+        Ok(Err(not_issuable(format!(
+            "certificate {digest} is a {} certificate, not a statement certificate",
+            artifact.family().name()
+        ))))
     }
 
     /// The retained trunk statement certificate `digest` of this book, read
