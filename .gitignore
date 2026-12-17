@@ -166,3 +166,6 @@ __pycache__/
 /formal/lean/.lake/lakefile.olean
 /formal/lean/.lake/lakefile.olean.trace
 /formal/lean/.lake/build/
+
+# ee session hook state, written into whatever directory a session starts in
+.ee/

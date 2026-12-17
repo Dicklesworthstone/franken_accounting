@@ -60,7 +60,7 @@ operative text. Do not invent the missing sections.
 
 ## Branch Policy
 
-**Owner directive (2026-10-27; reaffirmed 2026-12-07): one canonical `main`, mirrored to `master`, ZERO git worktrees.**
+**Owner directive (2026-10-27; reaffirmed 2026-12-07 and 2026-12-17): one canonical `main`, mirrored to `master`, ZERO git worktrees.**
 
 - Work only in `/Users/jemanuel/projects/franken_accounting` on `main`.
 - **ABSOLUTELY NEVER use git worktrees (`git worktree add` or auxiliary linked checkouts) for ANY reason in this project** — not for gating, watching, merges, experiments, parallel agents, or reviews. All work happens directly in the single canonical checkout `/Users/jemanuel/projects/franken_accounting` on `main`.
