@@ -316,3 +316,150 @@ fn external_document_storage_and_empty_documents_use_the_same_public_export() {
     assert!(large_proof.bytes.len() < 8192);
     assert_eq!(reopened.head().unwrap(), head);
 }
+
+/// Acceptance test (`fa-redacted-view-row-limit-d15d`):
+/// Exercises the document policy's largest admitted governed `BankStatement`
+/// (16 MiB) alongside a co-resident small inline governed `BankStatement`:
+/// - Absence before derivation (`FA-REF-142`);
+/// - Derivation succeeds without hitting the substrate's 16,384-byte row limit;
+/// - Exact idempotency on repeat derivation (zero new commits);
+/// - Persists across `Book::open_dir` reopen and verifies offline through
+///   `fa_verify::disclosure::verify`;
+/// - Inline view remains compatible in the same book;
+/// - Flipping one byte of the persisted external redacted-view blob refuses
+///   with `FA-REF-143` (exit 8) on read, disclosure export, and re-derivation.
+#[test]
+fn oversized_redacted_view_reopens_and_refuses_changed_blob() {
+    let directory = temp();
+    let keys = BookKeys::for_development(78);
+    let mut book =
+        Book::create_dir(&directory, keys.clone(), spec(), Entropy::deterministic(78)).unwrap();
+    let policy = fa_registry::evidence_policy::EvidencePolicy::embedded().unwrap();
+    let bank_kind = policy.kind_by_name("BankStatement").unwrap().tag;
+    let max_size = usize::try_from(policy.max_document_bytes).unwrap();
+
+    // 1. Co-resident small governed BankStatement (stays inline).
+    let small = document(bank_kind, 2 * 4096 + 19);
+    book.add_document(&small).unwrap().unwrap();
+    let small_derived = book
+        .derive_redacted_view(&cap(&["privileged"]), &small.oid())
+        .unwrap()
+        .unwrap();
+    assert!(!small_derived.already_recorded);
+
+    // 2. Document policy's largest admitted governed BankStatement (16 MiB).
+    let huge = document(bank_kind, max_size);
+    book.add_document(&huge).unwrap().unwrap();
+    let reader = cap(&["read", "produce"]);
+
+    // Absence before derivation.
+    let absent = book
+        .export_document_disclosure(&reader, &huge.oid(), &[1])
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(absent.code, fa_journal::refusal::code::REDACTED_VIEW_ABSENT);
+
+    // Derive oversized redacted view: must succeed without RowExceedsStorageLimit.
+    let head_before = book.head().unwrap();
+    let derived = book
+        .derive_redacted_view(&cap(&["privileged"]), &huge.oid())
+        .unwrap()
+        .unwrap();
+    assert!(!derived.already_recorded);
+    assert_eq!(book.head().unwrap().0, head_before.0 + 1);
+
+    // Exact idempotency: second derivation returns the recorded outcome with
+    // zero new graph commits.
+    let head_after = book.head().unwrap();
+    let repeated = book
+        .derive_redacted_view(&cap(&["privileged"]), &huge.oid())
+        .unwrap()
+        .unwrap();
+    assert!(repeated.already_recorded);
+    assert_eq!(repeated.view, derived.view);
+    assert_eq!(repeated.view_commit, derived.view_commit);
+    assert_eq!(repeated.recorded_at, derived.recorded_at);
+    assert_eq!(book.head().unwrap(), head_after);
+
+    // Reopen persisted book and verify both the 16 MiB external view and the
+    // co-resident small inline view through the independent verifier.
+    drop(book);
+    let mut reopened =
+        Book::open_dir(&directory, keys.clone(), Entropy::deterministic(79)).unwrap();
+    let last_chunk = (huge.bytes.len() as u64 - 1) / 4096;
+    let huge_proof = reopened
+        .export_document_disclosure(&reader, &huge.oid(), &[1, last_chunk])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        huge_proof.access,
+        DisclosureAccess::Redacted { contract: 1 }
+    );
+    assert_verified(&huge_proof, &huge, &[1, last_chunk]);
+    // Privileged chunk 0 remains refused.
+    assert_eq!(
+        reopened
+            .export_document_disclosure(&reader, &huge.oid(), &[0])
+            .unwrap()
+            .unwrap_err()
+            .code,
+        fa_journal::refusal::code::CAPABILITY
+    );
+    // Co-resident inline view still verifies after reopen.
+    let small_proof = reopened
+        .export_document_disclosure(&reader, &small.oid(), &[1])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        small_proof.access,
+        DisclosureAccess::Redacted { contract: 1 }
+    );
+    assert_verified(&small_proof, &small, &[1]);
+
+    // Planted corruption: flip one byte in the persisted redacted-view blob on
+    // disk and verify every reader/re-deriver refuses FA-REF-143 (exit 8).
+    let locator: String = derived
+        .view_commit
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let blob_path = directory.join("blobs").join(&locator[..2]).join(&locator);
+    assert!(
+        blob_path.is_file(),
+        "oversized redacted view blob must exist at {}",
+        blob_path.display()
+    );
+    let mut tampered = std::fs::read(&blob_path).unwrap();
+    let idx = tampered.len() - 1;
+    tampered[idx] ^= 0x01;
+    std::fs::write(&blob_path, &tampered).unwrap();
+
+    let corrupt_export = reopened
+        .export_document_disclosure(&reader, &huge.oid(), &[1])
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (corrupt_export.code, corrupt_export.exit),
+        (
+            fa_journal::refusal::code::REDACTION_PROOF,
+            fa_journal::refusal::exit::VERIFICATION
+        )
+    );
+    let corrupt_rederive = reopened
+        .derive_redacted_view(&cap(&["privileged"]), &huge.oid())
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (corrupt_rederive.code, corrupt_rederive.exit),
+        (
+            fa_journal::refusal::code::REDACTION_PROOF,
+            fa_journal::refusal::exit::VERIFICATION
+        )
+    );
+    // The unaffected inline view still verifies cleanly.
+    let small_still_ok = reopened
+        .export_document_disclosure(&reader, &small.oid(), &[1])
+        .unwrap()
+        .unwrap();
+    assert_verified(&small_still_ok, &small, &[1]);
+}

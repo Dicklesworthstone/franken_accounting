@@ -41,11 +41,25 @@ use crate::rows::{edge_id, prop, scalar_bytes};
 /// Domain of `view_commit`.
 pub const VIEW_DOMAIN: &[u8] = b"fa:redacted-view:v1";
 const VIEW_VERSION: u16 = 1;
+/// External content-addressed redacted-view pointer payload (`fa-redacted-view-row-limit-d15d`):
+/// keeps the graph vertex safely below the substrate's 16,384-byte row ceiling
+/// while authenticating the full canonical `VIEW_VERSION = 1` bytes in the
+/// book's durable blob store under `locator_of(&view_commit)`.
+const VIEW_EXTERNAL_VERSION: u16 = 2;
 const DISCLOSED: u8 = 0;
 const WITHHELD: u8 = 1;
 /// The decoder's bound on a view's chunk count: the document decoder's
 /// 64 MiB ceiling in 4 KiB chunks.
 const MAX_VIEW_CHUNKS: usize = 64 * 1024 * 1024 / CHUNK_BYTES;
+/// Maximum canonical redacted-view byte length stored inline in `_fa_payload`.
+/// Mirrors `MAX_INLINE_DOCUMENT_BYTES` (12 KiB) so 9/8 memcomparable scalar
+/// encoding plus `_fa_digest` stays strictly under the 16,384-byte row limit.
+const MAX_INLINE_REDACTED_VIEW_BYTES: usize = crate::evidence::MAX_INLINE_DOCUMENT_BYTES as usize;
+/// Maximum canonical byte length of an externally stored redacted view
+/// (64 MiB document ceiling + per-chunk framing overhead).
+const MAX_EXTERNAL_REDACTED_VIEW_BYTES: u64 =
+    64 * 1024 * 1024 + (MAX_VIEW_CHUNKS as u64) * 40 + 1024;
+const MAX_VIEW_LOCATOR_BYTES: usize = 2048;
 
 /// One chunk of a view, in the original's chunk order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -314,24 +328,77 @@ fn proof_failed(view: VId, why: &str) -> Refusal {
     )
 }
 
-/// The view stored at `row`, checked against what the book records without
-/// reading the document's bytes (WhiteCreek 3428): it names `oid` and the
-/// contract; it proves `document_commit`, the commitment the book recorded
-/// for `oid` (which binds its kind and size too); it rebuilds that
-/// commitment; and it withholds exactly the chunks the contract's privileged
-/// ranges touch — never a privileged chunk disclosed, however consistent its
-/// hashes. Otherwise why not.
-fn stored_view(
+/// Inline pointer stored in a `REDACTED_VIEW` vertex's `_fa_payload` when the
+/// canonical `RedactedView` bytes exceed [`MAX_INLINE_REDACTED_VIEW_BYTES`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExternalViewRef {
+    original: Oid,
+    contract: u16,
+    kind: u8,
+    size: u64,
+    doc_commit: [u8; 32],
+    view_commit: [u8; 32],
+    canonical_len: u64,
+    store: u16,
+    locator: String,
+}
+
+impl ExternalViewRef {
+    fn canonical_bytes(&self) -> Result<Vec<u8>, KernelError> {
+        let mut w = Writer::with_capacity(192);
+        w.u16(VIEW_EXTERNAL_VERSION)
+            .fixed(&self.original.0)
+            .u16(self.contract)
+            .u8(self.kind)
+            .u64(self.size)
+            .fixed(&self.doc_commit)
+            .fixed(&self.view_commit)
+            .u64(self.canonical_len)
+            .u16(self.store)
+            .str(&self.locator);
+        w.finish().map_err(|e| KernelError::Model(e.into()))
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(bytes);
+        if r.u16("view.version")? != VIEW_EXTERNAL_VERSION {
+            return Err(r.invalid("view.version"));
+        }
+        let ext = Self {
+            original: Oid(r.fixed("view.original")?),
+            contract: r.u16("view.contract")?,
+            kind: r.u8("view.kind")?,
+            size: r.u64("view.size")?,
+            doc_commit: r.fixed("view.doc_commit")?,
+            view_commit: r.fixed("view.view_commit")?,
+            canonical_len: r.u64("view.canonical_len")?,
+            store: r.u16("view.store")?,
+            locator: r.str(MAX_VIEW_LOCATOR_BYTES, "view.locator")?.to_string(),
+        };
+        r.finish()?;
+        Ok(ext)
+    }
+}
+
+fn view_blob_missing(view: VId, why: &str) -> Refusal {
+    Refusal::new(
+        code::BLOB_MISSING,
+        exit::FOUNDATION,
+        format!("redacted view {:032x}: {why}", view.0),
+        "plan §9.1, §9.6 (oversized redacted views live in the book's durable content-addressed evidence store; FA-INV-14 public-commitment)",
+        "restore the book's blob store containing the redacted-view bytes, or have a privileged principal re-derive the view onto a healthy store",
+    )
+}
+
+fn verify_decoded_view(
     row: &VertexRow,
+    view: RedactedView,
     book: Id128,
     oid: &Oid,
     contract: &Contract,
     document_commit: &[u8; 32],
+    view_commit: [u8; 32],
 ) -> Result<RedactedView, String> {
-    let Some(CanonicalScalar::Bytes(b)) = prop(row, property::FA_PAYLOAD) else {
-        return Err("carries no view payload".into());
-    };
-    let view = RedactedView::decode(b.as_slice()).map_err(|e| format!("does not decode: {e}"))?;
     if view.original != *oid || view.contract != contract.id {
         return Err("is another document's or another contract's view".into());
     }
@@ -363,10 +430,202 @@ fn stored_view(
             _ => {}
         }
     }
-    let commit = view.view_commit().map_err(|e| e.to_string())?;
     match prop(row, property::FA_DIGEST) {
-        Some(CanonicalScalar::Bytes(d)) if d.as_slice() == commit => Ok(view),
+        Some(CanonicalScalar::Bytes(d))
+            if d.len() == 32
+                && d.as_slice()
+                    .iter()
+                    .zip(&view_commit)
+                    .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                    == 0 =>
+        {
+            Ok(view)
+        }
         _ => Err("its digest mirror is not its view commitment".into()),
+    }
+}
+
+/// Authenticate the view stored at `row` — either inline (`VIEW_VERSION = 1`)
+/// or via an external durable blob (`VIEW_EXTERNAL_VERSION = 2`) — without
+/// reading the source document's privileged bytes.
+async fn load_stored_view<B: asupersync::fs::Vfs + Clone>(
+    row: &VertexRow,
+    ctx: &PurposeContexts,
+    store: &BlobStore<B>,
+    book: Id128,
+    oid: &Oid,
+    contract: &Contract,
+    document_commit: &[u8; 32],
+) -> Outcome<(RedactedView, [u8; 32])> {
+    let Some(CanonicalScalar::Bytes(b)) = prop(row, property::FA_PAYLOAD) else {
+        return Ok(Err(proof_failed(row.vid, "carries no view payload")));
+    };
+    let bytes = b.as_slice();
+    if bytes.len() < 2 {
+        return Ok(Err(proof_failed(
+            row.vid,
+            "does not decode: truncated view version",
+        )));
+    }
+    let version = u16::from_le_bytes([bytes[0], bytes[1]]);
+    match version {
+        VIEW_VERSION => {
+            let view = match RedactedView::decode(b.as_slice()) {
+                Ok(view) => view,
+                Err(e) => return Ok(Err(proof_failed(row.vid, &format!("does not decode: {e}")))),
+            };
+            let commit = domain_digest(VIEW_DOMAIN, &[b.as_slice()]);
+            match verify_decoded_view(row, view, book, oid, contract, document_commit, commit) {
+                Ok(view) => Ok(Ok((view, commit))),
+                Err(why) => Ok(Err(proof_failed(row.vid, &why))),
+            }
+        }
+        VIEW_EXTERNAL_VERSION => {
+            let ext = match ExternalViewRef::decode(b.as_slice()) {
+                Ok(ext) => ext,
+                Err(e) => {
+                    return Ok(Err(proof_failed(
+                        row.vid,
+                        &format!("external view reference does not decode: {e}"),
+                    )));
+                }
+            };
+            if ext.original != *oid || ext.contract != contract.id {
+                return Ok(Err(proof_failed(
+                    row.vid,
+                    "is another document's or another contract's view",
+                )));
+            }
+            if document_oid(book, &ext.doc_commit) != *oid || ext.doc_commit != *document_commit {
+                return Ok(Err(proof_failed(
+                    row.vid,
+                    &format!(
+                        "proves commitment {}, not the {} the book recorded for the document",
+                        hex(&ext.doc_commit),
+                        hex(document_commit)
+                    ),
+                )));
+            }
+            let digest_ok = match prop(row, property::FA_DIGEST) {
+                Some(CanonicalScalar::Bytes(d)) if d.len() == 32 => {
+                    d.as_slice()
+                        .iter()
+                        .zip(&ext.view_commit)
+                        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                        == 0
+                }
+                _ => false,
+            };
+            if !digest_ok {
+                return Ok(Err(proof_failed(
+                    row.vid,
+                    "its digest mirror is not its view commitment",
+                )));
+            }
+            if ext.canonical_len == 0 || ext.canonical_len > MAX_EXTERNAL_REDACTED_VIEW_BYTES {
+                return Ok(Err(proof_failed(
+                    row.vid,
+                    &format!(
+                        "external view length {} is outside 1..={MAX_EXTERNAL_REDACTED_VIEW_BYTES}",
+                        ext.canonical_len
+                    ),
+                )));
+            }
+            let expected_locator = crate::blob::locator_of(&ext.view_commit);
+            if ext.locator != expected_locator {
+                return Ok(Err(proof_failed(
+                    row.vid,
+                    "external view locator is not its view commitment",
+                )));
+            }
+            if ext.store != store.id() {
+                return Ok(Err(view_blob_missing(
+                    row.vid,
+                    &format!(
+                        "its bytes live in store {}, not store {}",
+                        ext.store,
+                        store.id()
+                    ),
+                )));
+            }
+            let raw = match store
+                .get(&ctx.query(), &ext.locator, ext.canonical_len)
+                .await
+            {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => {
+                    return Ok(Err(view_blob_missing(
+                        row.vid,
+                        &format!("store {} holds no blob {}", ext.store, ext.locator),
+                    )));
+                }
+                Err(e) => {
+                    return Ok(Err(view_blob_missing(
+                        row.vid,
+                        &format!("store {} could not be read: {e}", ext.store),
+                    )));
+                }
+            };
+            if raw.len() as u64 != ext.canonical_len {
+                return Ok(Err(proof_failed(
+                    row.vid,
+                    &format!(
+                        "external blob {} is {} bytes, expected {}",
+                        ext.locator,
+                        raw.len(),
+                        ext.canonical_len
+                    ),
+                )));
+            }
+            let actual_commit = domain_digest(VIEW_DOMAIN, &[raw.as_slice()]);
+            let commit_ok = actual_commit
+                .iter()
+                .zip(&ext.view_commit)
+                .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+                == 0;
+            if !commit_ok {
+                return Ok(Err(proof_failed(
+                    row.vid,
+                    &format!(
+                        "external blob {} hashes to {}, not committed view_commit {}",
+                        ext.locator,
+                        hex(&actual_commit),
+                        hex(&ext.view_commit)
+                    ),
+                )));
+            }
+            let view = match RedactedView::decode(&raw) {
+                Ok(view) => view,
+                Err(e) => {
+                    return Ok(Err(proof_failed(
+                        row.vid,
+                        &format!("external blob does not decode as RedactedView: {e}"),
+                    )));
+                }
+            };
+            if view.kind != ext.kind || view.size != ext.size {
+                return Ok(Err(proof_failed(
+                    row.vid,
+                    "external view bytes disagree with reference header kind/size",
+                )));
+            }
+            match verify_decoded_view(
+                row,
+                view,
+                book,
+                oid,
+                contract,
+                document_commit,
+                actual_commit,
+            ) {
+                Ok(view) => Ok(Ok((view, actual_commit))),
+                Err(why) => Ok(Err(proof_failed(row.vid, &why))),
+            }
+        }
+        other => Ok(Err(proof_failed(
+            row.vid,
+            &format!("does not decode: unsupported view version {other}"),
+        ))),
     }
 }
 
@@ -441,7 +700,8 @@ where
             "a derived view does not rebuild its commitment: {why}"
         ))
     })?;
-    let view_commit = view.view_commit()?;
+    let canonical_bytes = view.canonical_bytes()?;
+    let view_commit = domain_digest(VIEW_DOMAIN, &[canonical_bytes.as_slice()]);
     let vid = redacted_view_vid(book.book_id, &oid, contract.id);
     let txn_cx = ctx.txn();
     let mut txn = db.begin(&txn_cx)?;
@@ -451,15 +711,62 @@ where
     }
     if let Some(row) = txn.vertex(db, vid)? {
         txn.abort();
-        return recorded(
+        return recorded_async(
             &row,
+            ctx,
+            store,
             book.book_id,
             &oid,
             contract,
             &view.doc_commit,
             view_commit,
-        );
+        )
+        .await;
     }
+    let payload_bytes = if canonical_bytes.len() <= MAX_INLINE_REDACTED_VIEW_BYTES {
+        canonical_bytes
+    } else {
+        let canonical_len = u64::try_from(canonical_bytes.len())
+            .map_err(|_| KernelError::Corrupt("redacted view size exceeds u64".into()))?;
+        if canonical_len > MAX_EXTERNAL_REDACTED_VIEW_BYTES {
+            txn.abort();
+            return Ok(Err(Refusal::new(
+                code::DOCUMENT_INTAKE,
+                exit::USAGE,
+                format!(
+                    "redacted view is {canonical_len} bytes, exceeding the external view ceiling of {MAX_EXTERNAL_REDACTED_VIEW_BYTES}"
+                ),
+                "plan §9.1, §9.6; document_stores.toml",
+                "split the source document within the registered store ceiling",
+            )));
+        }
+        let locator = crate::blob::locator_of(&view_commit);
+        let commit_cx = ctx.commit();
+        commit_cx.checkpoint().map_err(WriteTxnError::Interrupted)?;
+        if let Err(error) = store.put(&commit_cx, &locator, &canonical_bytes).await {
+            txn.abort();
+            return Ok(Err(view_blob_missing(
+                vid,
+                &format!(
+                    "store {} could not durably write external view blob {locator}: {error}",
+                    store.id()
+                ),
+            )));
+        }
+        commit_cx.checkpoint().map_err(WriteTxnError::Interrupted)?;
+        ExternalViewRef {
+            original: oid,
+            contract: contract.id,
+            kind: view.kind,
+            size: view.size,
+            doc_commit: view.doc_commit,
+            view_commit,
+            canonical_len,
+            store: store.id(),
+            locator,
+        }
+        .canonical_bytes()?
+    };
     let mut batch = WriteBatch::new(relation::REDACTS);
     batch.create_vertex(
         vid,
@@ -467,7 +774,7 @@ where
         vec![
             (
                 property::FA_PAYLOAD,
-                scalar_bytes("_fa_payload", view.canonical_bytes()?)?,
+                scalar_bytes("_fa_payload", payload_bytes)?,
             ),
             (
                 property::FA_DIGEST,
@@ -492,14 +799,19 @@ where
         Err(WriteTxnError::Write(
             fgdb::WriteError::AlreadyLive { .. } | fgdb::WriteError::IdentitySpent { .. },
         )) => match db.vertex(vid)? {
-            Some(row) => recorded(
-                &row,
-                book.book_id,
-                &oid,
-                contract,
-                &view.doc_commit,
-                view_commit,
-            ),
+            Some(row) => {
+                recorded_async(
+                    &row,
+                    ctx,
+                    store,
+                    book.book_id,
+                    &oid,
+                    contract,
+                    &view.doc_commit,
+                    view_commit,
+                )
+                .await
+            }
             None => Err(KernelError::Corrupt(
                 "redacted view identity spent but no live row".into(),
             )),
@@ -517,16 +829,19 @@ where
     }
 }
 
-fn recorded(
+#[allow(clippy::too_many_arguments)]
+async fn recorded_async<B: asupersync::fs::Vfs + Clone>(
     row: &VertexRow,
+    ctx: &PurposeContexts,
+    store: &BlobStore<B>,
     book: Id128,
     oid: &Oid,
     contract: &Contract,
     document_commit: &[u8; 32],
     view_commit: [u8; 32],
 ) -> Outcome<ViewDerived> {
-    match stored_view(row, book, oid, contract, document_commit) {
-        Ok(stored) if stored.view_commit()? == view_commit => Ok(Ok(ViewDerived {
+    match load_stored_view(row, ctx, store, book, oid, contract, document_commit).await? {
+        Ok((_stored, stored_commit)) if stored_commit == view_commit => Ok(Ok(ViewDerived {
             view: row.vid,
             view_commit,
             contract: contract.id,
@@ -537,7 +852,7 @@ fn recorded(
             row.vid,
             "differs from the view the contract derives from the document's verified bytes",
         ))),
-        Err(why) => Ok(Err(proof_failed(row.vid, &why))),
+        Err(refusal) => Ok(Err(refusal)),
     }
 }
 
@@ -920,9 +1235,19 @@ where
         )));
     };
     Ok(
-        match stored_view(&row, book.book_id, &oid, contract, &recorded_commit) {
-            Ok(view) => Ok(DocumentRead::Redacted(view)),
-            Err(why) => Err(proof_failed(vid, &why)),
+        match load_stored_view(
+            &row,
+            ctx,
+            store,
+            book.book_id,
+            &oid,
+            contract,
+            &recorded_commit,
+        )
+        .await?
+        {
+            Ok((view, _commit)) => Ok(DocumentRead::Redacted(view)),
+            Err(refusal) => Err(refusal),
         },
     )
 }
@@ -1805,5 +2130,285 @@ mod tests {
         // Another contract over the same document is another view.
         let other = RedactedView::derive(&doc(2 * CHUNK_BYTES + 9), 4, &[(0, 1)]);
         assert_ne!(other.view_commit().unwrap(), commit);
+    }
+
+    /// `fa-redacted-view-row-limit-d15d`: proves durable blob-before-graph
+    /// publication for oversized redacted views using `FaultVfs` (dirent_loss
+    /// crash simulation), separates blob durability fences from graph commits,
+    /// verifies zero redundant blob writes on idempotent repeat, preserves
+    /// inline `VIEW_VERSION = 1` compatibility for small views, and refuses
+    /// missing (`FA-REF-116`) or corrupted (`FA-REF-143`) blobs.
+    #[test]
+    fn oversized_redacted_view_publishes_blob_durably_before_graph_and_preserves_inline_views() {
+        use fgdb_sim::vfs::{FaultPlan, FaultVfs, Trigger};
+
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let keys = DatabaseKeys::new(
+            [0x41; 32],
+            DatabaseSecurityNamespaceId([0x42; 32]),
+            [0x43; 32],
+        );
+        let mut db = runtime
+            .block_on(Database::open_memory(&ctx.commit(), keys))
+            .unwrap();
+        let units = UnitRegistry::with_defaults();
+        let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+        let symbols = SymbolTable::compiled();
+        let spec = BookSpec {
+            book_id: Id128([5; 16]),
+            name: "Oversized RedactedView durability".into(),
+            base_unit: units.lookup("USD").unwrap(),
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        runtime
+            .block_on(create_book(&mut db, &ctx, &spec, &units, &symbols))
+            .unwrap();
+        let book = BookContext {
+            book_id: spec.book_id,
+            calendar,
+            units,
+            seal_key: SealKey([0x44; 32]),
+            symbols,
+        };
+
+        let vfs = FaultVfs::new(
+            MemVfs::new().unwrap(),
+            FaultPlan {
+                dirent_loss: Trigger::Always,
+                ..FaultPlan::faultless()
+            },
+        );
+        let blob_dir = runtime
+            .block_on(DurableDirectory::create(
+                &ctx.commit(),
+                vfs.clone(),
+                Path::new("blobs"),
+            ))
+            .unwrap();
+        let store = BlobStore::open(1, blob_dir).unwrap();
+        let counsel = Capability::issued(
+            VId(10),
+            Profile::Human,
+            book.book_id,
+            &["read", "privileged"],
+            None,
+            fa_policy::Scope::default(),
+        )
+        .unwrap();
+        let reader = Capability::issued(
+            VId(11),
+            Profile::Human,
+            book.book_id,
+            &["read"],
+            None,
+            fa_policy::Scope::default(),
+        )
+        .unwrap();
+
+        // 1. Small governed BankStatement stays inline (`VIEW_VERSION = 1`).
+        let small = doc(2 * CHUNK_BYTES + 17);
+        runtime
+            .block_on(crate::evidence::add_document(&mut db, &ctx, &book, &small))
+            .unwrap()
+            .unwrap();
+        let small_derived = runtime
+            .block_on(derive_redacted_view(
+                &mut db,
+                &ctx,
+                &book,
+                &counsel,
+                &store,
+                small.oid(),
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(!small_derived.already_recorded);
+        let small_row = db.vertex(small_derived.view).unwrap().unwrap();
+        let CanonicalScalar::Bytes(small_raw) =
+            prop(&small_row, property::FA_PAYLOAD).expect("inline payload")
+        else {
+            panic!("bytes");
+        };
+        assert_eq!(
+            u16::from_le_bytes([small_raw[0], small_raw[1]]),
+            VIEW_VERSION,
+            "small view must remain inline VIEW_VERSION = 1"
+        );
+        assert!(RedactedView::decode(small_raw).is_ok());
+
+        // 2. Oversized governed BankStatement (> 12 KiB, e.g. 128 KiB) stores
+        //    canonical view in BlobStore with all dirents fenced before graph
+        //    commit, surviving a FaultVfs crash!
+        let large = doc(128 * 1024 + 33);
+        runtime
+            .block_on(crate::evidence::add_document_external(
+                &mut db, &ctx, &book, &store, &large,
+            ))
+            .unwrap()
+            .unwrap();
+        // Absence before derivation.
+        let absent = runtime
+            .block_on(read_document_for(
+                &mut db,
+                &ctx,
+                &book,
+                &reader,
+                &store,
+                large.oid(),
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(absent.code, code::REDACTED_VIEW_ABSENT);
+
+        let before_graph = db.frontier().unwrap();
+        let derived = runtime
+            .block_on(derive_redacted_view(
+                &mut db,
+                &ctx,
+                &book,
+                &counsel,
+                &store,
+                large.oid(),
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(!derived.already_recorded);
+        assert_eq!(
+            db.frontier().unwrap().0,
+            before_graph.0 + 1,
+            "exactly one graph publication commit for REDACTS root"
+        );
+        assert_eq!(
+            vfs.pending_dirent_ops(),
+            0,
+            "all blob directory fences must complete before returning"
+        );
+        // Simulate crash on blob VFS: fenced blob MUST survive.
+        runtime.block_on(vfs.crash()).unwrap();
+
+        let ext_row = db.vertex(derived.view).unwrap().unwrap();
+        let CanonicalScalar::Bytes(ext_raw) =
+            prop(&ext_row, property::FA_PAYLOAD).expect("external ref payload")
+        else {
+            panic!("bytes");
+        };
+        assert_eq!(
+            u16::from_le_bytes([ext_raw[0], ext_raw[1]]),
+            VIEW_EXTERNAL_VERSION
+        );
+        assert!(ext_raw.len() < 256);
+
+        // Idempotent repeat: zero graph writes, zero pending dirent ops.
+        let after_first = db.frontier().unwrap();
+        let repeat = runtime
+            .block_on(derive_redacted_view(
+                &mut db,
+                &ctx,
+                &book,
+                &counsel,
+                &store,
+                large.oid(),
+            ))
+            .unwrap()
+            .unwrap();
+        assert!(repeat.already_recorded);
+        assert_eq!(repeat.view, derived.view);
+        assert_eq!(repeat.view_commit, derived.view_commit);
+        assert_eq!(repeat.recorded_at, derived.recorded_at);
+        assert_eq!(db.frontier().unwrap(), after_first);
+        assert_eq!(vfs.pending_dirent_ops(), 0);
+
+        // Governed reader reads the authenticated external redacted view.
+        let read = runtime
+            .block_on(read_document_for(
+                &mut db,
+                &ctx,
+                &book,
+                &reader,
+                &store,
+                large.oid(),
+            ))
+            .unwrap()
+            .unwrap();
+        let DocumentRead::Redacted(view) = read else {
+            panic!("expected redacted view");
+        };
+        assert_eq!(view.size, large.bytes.len() as u64);
+        assert_eq!(view.view_commit().unwrap(), derived.view_commit);
+        assert!(matches!(view.chunks[0], ViewChunk::Withheld(_)));
+        assert!(matches!(view.chunks[1], ViewChunk::Disclosed(_)));
+
+        // Missing blob store refuses FA-REF-116 (BLOB_MISSING).
+        let empty_dir = runtime
+            .block_on(DurableDirectory::create(
+                &ctx.commit(),
+                MemVfs::new().unwrap(),
+                Path::new("empty-blobs"),
+            ))
+            .unwrap();
+        let empty_store = BlobStore::open(1, empty_dir).unwrap();
+        let missing = runtime
+            .block_on(read_document_for(
+                &mut db,
+                &ctx,
+                &book,
+                &reader,
+                &empty_store,
+                large.oid(),
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            (missing.code, missing.exit),
+            (code::BLOB_MISSING, exit::FOUNDATION)
+        );
+
+        // Tampered blob refuses FA-REF-143 (REDACTION_PROOF, exit 8) on both
+        // read and re-derivation.
+        let locator = crate::blob::locator_of(&derived.view_commit);
+        let mut bad_bytes = runtime
+            .block_on(store.get(&ctx.query(), &locator, MAX_EXTERNAL_REDACTED_VIEW_BYTES))
+            .unwrap()
+            .unwrap();
+        let last = bad_bytes.len() - 1;
+        bad_bytes[last] ^= 0x01;
+        runtime
+            .block_on(store.put(&ctx.commit(), &locator, &bad_bytes))
+            .unwrap();
+        let corrupt_read = runtime
+            .block_on(read_document_for(
+                &mut db,
+                &ctx,
+                &book,
+                &reader,
+                &store,
+                large.oid(),
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            (corrupt_read.code, corrupt_read.exit),
+            (code::REDACTION_PROOF, exit::VERIFICATION)
+        );
+        let corrupt_rederive = runtime
+            .block_on(derive_redacted_view(
+                &mut db,
+                &ctx,
+                &book,
+                &counsel,
+                &store,
+                large.oid(),
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            (corrupt_rederive.code, corrupt_rederive.exit),
+            (code::REDACTION_PROOF, exit::VERIFICATION)
+        );
     }
 }
