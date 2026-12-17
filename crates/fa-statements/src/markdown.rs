@@ -19,7 +19,10 @@ pub const MARKDOWN_IR_FORMAT: &[u8] = b"fa:statement-markdown-ir:v1";
 const MAX_IR_TABLES: usize = 64;
 const MAX_IR_COLS: usize = 16;
 const MAX_IR_ROWS: usize = 4096;
-const MAX_DEFINITION_NAME_BYTES: usize = 80; // "open-items:" (11) + MAX_ACCOUNT_CODE_BYTES (64) = 75
+// Longest valid producer name: custom statement definition (64) +
+// " (functional " (13) + MAX_UNIT_CODE_BYTES (72) + "; retained base amounts)" (24) = 173.
+// Also covers "open-items:" (11) + MAX_ACCOUNT_CODE_BYTES (64) = 75.
+const MAX_DEFINITION_NAME_BYTES: usize = 173;
 const MAX_LINE_CODE_BYTES: usize = 129; // 64 (line code) + 1 ('_') + 64 (residual code)
 const MAX_UNIT_CODE_BYTES: usize = 72; // 64 (fa-money unit code) + 7 ("@v65535") = 71
 const MAX_CELL_BYTES: usize = 512;
@@ -725,6 +728,12 @@ pub fn render_statement_ir<'a>(
     let mut distinct_units: Vec<u32> = statement.lines.iter().map(|l| l.unit_id).collect();
     distinct_units.sort_unstable();
     distinct_units.dedup();
+    if distinct_units.len() > MAX_IR_TABLES {
+        return Err(StatementError::Input(format!(
+            "statement has {} unit tables, exceeding MAX_IR_TABLES ({MAX_IR_TABLES}); narrow the unit scope",
+            distinct_units.len()
+        )));
+    }
 
     let mut headers = Vec::with_capacity(2 + statement.columns.len());
     headers.push("Code".to_string());
@@ -880,6 +889,12 @@ pub fn render_restatement_diff_ir<'a>(
         .collect();
     distinct_units.sort_unstable();
     distinct_units.dedup();
+    if distinct_units.len() > MAX_IR_TABLES {
+        return Err(StatementError::Input(format!(
+            "restatement diff has {} unit tables, exceeding MAX_IR_TABLES ({MAX_IR_TABLES}); narrow the unit scope",
+            distinct_units.len()
+        )));
+    }
 
     // A separate period column keeps comparative exhibits within the document
     // width and column bounds even at the full certified selection size.
@@ -1032,6 +1047,12 @@ pub fn render_trial_balance_ir(
         })?;
         distinct_units.push(first.unit_id);
     }
+    if distinct_units.len() > MAX_IR_TABLES {
+        return Err(StatementError::Input(format!(
+            "trial balance has {} unit tables, exceeding MAX_IR_TABLES ({MAX_IR_TABLES}); narrow the unit scope",
+            distinct_units.len()
+        )));
+    }
 
     let definition_name = if input.activity_only {
         "period-activity".to_string()
@@ -1068,8 +1089,15 @@ pub fn render_trial_balance_ir(
         let mut unit_rows: Vec<&TrialBalanceIrRow> =
             input.rows.iter().filter(|r| r.unit_id == unit_id).collect();
         unit_rows.sort_by(|a, b| a.account_code.cmp(&b.account_code));
+        let total_rows = unit_rows.len().saturating_add(1);
+        if total_rows > MAX_IR_ROWS {
+            return Err(StatementError::Input(format!(
+                "trial balance table for unit `{}` has {total_rows} rows (including total), exceeding MAX_IR_ROWS ({MAX_IR_ROWS}); narrow the account or period scope",
+                spec.code
+            )));
+        }
 
-        let mut rows = Vec::with_capacity(unit_rows.len() + 1);
+        let mut rows = Vec::with_capacity(total_rows);
         let mut total_debits: i128 = 0;
         let mut total_credits: i128 = 0;
 
@@ -1228,7 +1256,15 @@ pub fn render_register_ir(
         ColumnAlignment::Right,
     ];
 
-    let mut rows = Vec::with_capacity(input.rows.len() + 2);
+    let total_rows = input.rows.len().saturating_add(2);
+    if total_rows > MAX_IR_ROWS {
+        return Err(StatementError::Input(format!(
+            "register table for account `{}` has {total_rows} rows (including opening and closing), exceeding MAX_IR_ROWS ({MAX_IR_ROWS}); narrow the date range or stream with `--stream`",
+            input.account_code
+        )));
+    }
+
+    let mut rows = Vec::with_capacity(total_rows);
     let mut running = input.opening_balance;
     rows.push(MarkdownRow {
         line_code: "opening_balance".to_string(),
@@ -1391,7 +1427,15 @@ pub fn render_open_items_ir(
         ColumnAlignment::Right,
     ];
 
-    let mut rows = Vec::with_capacity(input.items.len() + 1);
+    let total_rows = input.items.len().saturating_add(1);
+    if total_rows > MAX_IR_ROWS {
+        return Err(StatementError::Input(format!(
+            "open-items table for account `{}` has {total_rows} rows (including total), exceeding MAX_IR_ROWS ({MAX_IR_ROWS}); narrow the account or date scope",
+            input.account_code
+        )));
+    }
+
+    let mut rows = Vec::with_capacity(total_rows);
     let mut total_orig: i128 = 0;
     let mut total_settled: i128 = 0;
     let mut total_open: i128 = 0;
@@ -2281,11 +2325,153 @@ mod tests {
         let oi_bytes = oi_ir.canonical_bytes().unwrap();
         assert_eq!(StatementMarkdownIr::decode(&oi_bytes).unwrap(), oi_ir);
 
+        // Functional custom statements append " (functional <unit>; retained base amounts)"
+        // to the definition name; the longest legal custom name (64 B) + unit spelling (71 B)
+        // must round-trip cleanly through canonical_bytes and decode.
+        let mut functional_ir = oi_ir.clone();
+        functional_ir.definition_name = format!(
+            "{} (functional {}@v65535; retained base amounts)",
+            "C".repeat(64),
+            "U".repeat(64)
+        );
+        assert_eq!(functional_ir.definition_name.len(), 172);
+        assert!(functional_ir.definition_name.len() <= MAX_DEFINITION_NAME_BYTES);
+        let functional_bytes = functional_ir.canonical_bytes().unwrap();
+        assert_eq!(
+            StatementMarkdownIr::decode(&functional_bytes).unwrap(),
+            functional_ir
+        );
+
         // Negative control: definition_name strictly above MAX_DEFINITION_NAME_BYTES still fails decode.
         let mut oversized_name_ir = oi_ir.clone();
         oversized_name_ir.definition_name = "x".repeat(MAX_DEFINITION_NAME_BYTES + 1);
         let oversized_bytes = oversized_name_ir.canonical_bytes().unwrap();
         assert!(StatementMarkdownIr::decode(&oversized_bytes).is_err());
+
+        // Exact MAX_IR_ROWS / MAX_IR_TABLES boundary checks so render_*_ir never emits
+        // an IR that StatementMarkdownIr::decode would reject.
+        let tb_input = |count: usize| TrialBalanceIrInput {
+            book_id: Id128([0x45; 16]),
+            branch_id: Id128::TRUNK,
+            known_at: 10,
+            effective_label: "FY2026-P01".into(),
+            activity_only: false,
+            rows: (0..count)
+                .map(|i| TrialBalanceIrRow {
+                    account_code: format!("A{i:04}"),
+                    account_name: "Leaf".into(),
+                    unit_id: 1,
+                    debits: 100,
+                    credits: 100,
+                })
+                .collect(),
+        };
+        let exact_tb = render_trial_balance_ir(&tb_input(MAX_IR_ROWS - 1), &units[..1]).unwrap();
+        assert_eq!(exact_tb.tables[0].rows.len(), MAX_IR_ROWS);
+        assert_eq!(
+            StatementMarkdownIr::decode(&exact_tb.canonical_bytes().unwrap()).unwrap(),
+            exact_tb
+        );
+        let over_tb_err = render_trial_balance_ir(&tb_input(MAX_IR_ROWS), &units[..1]).unwrap_err();
+        assert!(
+            matches!(&over_tb_err, StatementError::Input(msg) if msg.contains("MAX_IR_ROWS")),
+            "expected MAX_IR_ROWS refusal, got {over_tb_err:?}"
+        );
+
+        let many_units: Vec<UnitFormatSpec> = (1..=(MAX_IR_TABLES + 1) as u32)
+            .map(|id| UnitFormatSpec {
+                unit_id: id,
+                code: format!("U{id:03}"),
+                scale: 2,
+            })
+            .collect();
+        let tb_units_input = |unit_count: usize| TrialBalanceIrInput {
+            book_id: Id128([0x46; 16]),
+            branch_id: Id128::TRUNK,
+            known_at: 10,
+            effective_label: "FY2026-P01".into(),
+            activity_only: false,
+            rows: (1..=unit_count as u32)
+                .map(|unit_id| TrialBalanceIrRow {
+                    account_code: "1000".into(),
+                    account_name: "Cash".into(),
+                    unit_id,
+                    debits: 100,
+                    credits: 100,
+                })
+                .collect(),
+        };
+        let exact_tables =
+            render_trial_balance_ir(&tb_units_input(MAX_IR_TABLES), &many_units[..MAX_IR_TABLES])
+                .unwrap();
+        assert_eq!(exact_tables.tables.len(), MAX_IR_TABLES);
+        assert_eq!(
+            StatementMarkdownIr::decode(&exact_tables.canonical_bytes().unwrap()).unwrap(),
+            exact_tables
+        );
+        let over_tables_err =
+            render_trial_balance_ir(&tb_units_input(MAX_IR_TABLES + 1), &many_units).unwrap_err();
+        assert!(
+            matches!(&over_tables_err, StatementError::Input(msg) if msg.contains("MAX_IR_TABLES")),
+            "expected MAX_IR_TABLES refusal, got {over_tables_err:?}"
+        );
+
+        let over_reg_err = render_register_ir(
+            &RegisterIrInput {
+                book_id: Id128([0x47; 16]),
+                branch_id: Id128::TRUNK,
+                known_at: 10,
+                account_code: "1000".into(),
+                account_name: "Cash".into(),
+                unit_id: 1,
+                opening_balance: 0,
+                rows: vec![
+                    RegisterIrRow {
+                        recorded_at: 1,
+                        effective_date: "2026-01-01".into(),
+                        entry_vid_hex: "0001".into(),
+                        description: "tx".into(),
+                        debit: 1,
+                        credit: 0,
+                    };
+                    MAX_IR_ROWS - 1
+                ],
+            },
+            &units[..1],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&over_reg_err, StatementError::Input(msg) if msg.contains("MAX_IR_ROWS")),
+            "expected register MAX_IR_ROWS refusal, got {over_reg_err:?}"
+        );
+
+        let over_oi_err = render_open_items_ir(
+            &OpenItemsIrInput {
+                book_id: Id128([0x48; 16]),
+                branch_id: Id128::TRUNK,
+                known_at: 10,
+                account_code: "1200".into(),
+                account_name: "AR".into(),
+                unit_id: 1,
+                items: vec![
+                    OpenItemIrRow {
+                        item_vid_hex: "0001".into(),
+                        effective_date: "2026-01-01".into(),
+                        counterparty_or_memo: "inv".into(),
+                        original_amount: 10,
+                        settled_amount: 0,
+                        open_amount: 10,
+                    };
+                    MAX_IR_ROWS
+                ],
+            },
+            &units[..1],
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&over_oi_err, StatementError::Input(msg) if msg.contains("MAX_IR_ROWS")),
+            "expected open-items MAX_IR_ROWS refusal, got {over_oi_err:?}"
+        );
 
         // Legal 64-byte fa-money unit codes with @v<u16> version suffixes (up to 71 bytes)
         // must validate and round-trip through Markdown IR decode, while empty or > 72-byte

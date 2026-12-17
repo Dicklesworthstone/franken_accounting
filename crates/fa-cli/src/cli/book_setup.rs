@@ -531,11 +531,7 @@ pub(super) fn demo_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let keys_file = keys_path(args, &dir, ctx.files.cwd.as_deref());
             ctx.books.prepare_create(&dir)?;
             let initialized =
-                fa_demo::init_dir(&dir, &keys_file, scenario, seed).map_err(|e| match e {
-                    fa_demo::DemoError::Book(b) => Fail::Book(b),
-                    fa_demo::DemoError::Refusal(r) => Fail::Refusal(r),
-                    fa_demo::DemoError::Verification(m) => Fail::Internal(m),
-                })?;
+                fa_demo::init_dir(&dir, &keys_file, scenario, seed).map_err(demo_error_to_fail)?;
             let book = ctx.books.open(args)?;
             out.at_book(&book)?;
             let planted_facts: Vec<Json> = initialized
@@ -729,4 +725,20 @@ pub fn parse_cli_invocation(argv: &[String]) -> Result<Args, UsageError> {
         })?;
     }
     Ok(args)
+}
+
+pub(crate) fn demo_error_to_fail(error: fa_demo::DemoError) -> Fail {
+    match error {
+        fa_demo::DemoError::Book(book) => Fail::Book(book),
+        fa_demo::DemoError::Refusal(refusal) => Fail::Refusal(refusal),
+        fa_demo::DemoError::Verification(message) => Fail::Verification {
+            message,
+            detail: Json::Null,
+            cite: Some("plan §15.3 (exit 8 verification failure), §16 (self-verified demo init)".into()),
+            fix: Some(
+                "inspect the demo book with `fa verify all --book <dir>` and report the verification mismatch"
+                    .into(),
+            ),
+        },
+    }
 }

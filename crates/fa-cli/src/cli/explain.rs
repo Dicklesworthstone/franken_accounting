@@ -18,7 +18,8 @@ use super::{
     BookRef, BookSource, Ctx, Fail, Out, Rendering, admit_direct_certification, emit_rendering,
     hex, kind_name, known_at_read_flag, lineage_json, prepare_native_certificate_history,
     registered_unit_code, reject_future_whole_book_prefix, render_amount, render_ir,
-    render_request, side_name, unhandled, unit_format_specs, usage, write_rendering,
+    render_request, side_name, statement_render_fail, unhandled, unit_format_specs, usage,
+    write_rendering,
 };
 
 /// `fa explain balance|entry|lineage|evidence|refusal|period|register ...`.
@@ -506,7 +507,7 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 &nodes,
                 &edges,
             )
-            .map_err(|e| Fail::Internal(format!("lineage diagram: {e}")))?;
+            .map_err(|e| statement_render_fail("lineage diagram", e))?;
             let (bytes, tick) = match request.format {
                 fa::StatementRenderFormat::Markdown => (diagram.markdown.as_bytes().to_vec(), None),
                 fa::StatementRenderFormat::Svg => {
@@ -1416,7 +1417,7 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 rows,
             };
             let ir = fa::render_register_ir(&input, &specs)
-                .map_err(|e| Fail::Internal(format!("register IR: {e}")))?;
+                .map_err(|e| statement_render_fail("register IR", e))?;
             let rendering = render_ir(&book, &ctx.files, request, &ir)?;
             write_rendering(&ctx.files, request, &rendering)?;
             Ok::<_, Fail>(rendering)

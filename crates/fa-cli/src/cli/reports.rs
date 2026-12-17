@@ -1108,8 +1108,27 @@ fn render_trial_balance_document(
             .collect(),
     };
     let ir = fa::render_trial_balance_ir(&input, &specs)
-        .map_err(|e| Fail::Internal(format!("trial balance IR: {e}")))?;
+        .map_err(|e| statement_render_fail("trial balance IR", e))?;
     render_ir(book, files, request, &ir)
+}
+
+/// Map `StatementError` from IR construction or document rendering to a typed
+/// `FA-REF-152` refusal (`exit::REFUSAL` = 3) for input, capacity, overflow,
+/// definition, partition, and identity errors, while keeping genuine codec
+/// (`Encode`/`Decode`) failures at `Fail::Internal` (`exit::FOUNDATION` = 5).
+pub(crate) fn statement_render_fail(context: &str, error: fa::StatementError) -> Fail {
+    match error {
+        fa::StatementError::Encode(_) | fa::StatementError::Decode(_) => {
+            Fail::Internal(format!("{context}: {error}"))
+        }
+        other => Fail::Refusal(fa_journal::Refusal::new(
+            fa::statements::STATEMENT_INVALID,
+            fa_journal::exit::REFUSAL,
+            format!("{context}: {other}"),
+            "plan §12.1 / §12.5, fa:statement-markdown-ir:v1",
+            "narrow the rendered report scope (period, account, or unit), shorten columns/labels, or render Markdown/HTML instead of a constrained page format",
+        )),
+    }
 }
 
 pub(crate) fn render_summary_trial_balance(
@@ -1436,8 +1455,9 @@ pub(crate) fn render_ir(
     type Renderer = fn(&fa::StatementMarkdownIr, u64) -> Result<Vec<u8>, fa::StatementError>;
     let dated = |render: Renderer| -> Result<(Vec<u8>, Option<fa_journal::Tick>), Fail> {
         let tick = require_tick()?;
-        let bytes = render(ir, tick.observed_utc_ns / 1_000_000_000)
-            .map_err(|e| Fail::Internal(format!("rendering {}: {e}", request.format.as_str())))?;
+        let bytes = render(ir, tick.observed_utc_ns / 1_000_000_000).map_err(|e| {
+            statement_render_fail(&format!("rendering {}", request.format.as_str()), e)
+        })?;
         Ok((bytes, Some(tick)))
     };
     let (bytes, tick) = match request.format {
@@ -1783,7 +1803,7 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
                 items: ir_items,
             };
             let ir = fa::render_open_items_ir(&input, &specs)
-                .map_err(|e| Fail::Internal(format!("open-items IR: {e}")))?;
+                .map_err(|e| statement_render_fail("open-items IR", e))?;
             let rendering = render_ir(&book, &ctx.files, request, &ir)?;
             write_rendering(&ctx.files, request, &rendering)?;
             Ok::<_, Fail>(rendering)

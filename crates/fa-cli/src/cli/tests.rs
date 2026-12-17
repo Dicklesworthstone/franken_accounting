@@ -402,3 +402,54 @@ fn retained_case_reclose_scenario_append_needs_no_publication_tick() {
         );
     }
 }
+
+#[test]
+fn statement_render_and_demo_verification_failures_preserve_exit_classes() {
+    // Rendering input/capacity/overflow errors map to FA-REF-152 (exit 3), never exit 5.
+    for error in [
+        fa::StatementError::Input("PDF content exceeds the 14400-unit page limit".into()),
+        fa::StatementError::Input("trial balance table exceeds MAX_IR_ROWS (4096)".into()),
+        fa::StatementError::Overflow {
+            line: "total_trial_balance".into(),
+            column: "Debits".into(),
+            unit_id: 1,
+        },
+        fa::StatementError::Definition("missing section".into()),
+    ] {
+        match statement_render_fail("rendering pdf", error) {
+            Fail::Refusal(refusal) => {
+                assert_eq!(refusal.code, fa::statements::STATEMENT_INVALID);
+                assert_eq!(refusal.exit, exit::REFUSAL);
+                assert!(!refusal.fix.is_empty());
+            }
+            _ => panic!("expected FA-REF-152 refusal (exit 3)"),
+        }
+    }
+
+    // Planted negative controls: genuine codec errors remain foundation failures (exit 5).
+    let decode_err = fa_model::Reader::new(&[]).u8("test").unwrap_err();
+    for error in [
+        fa::StatementError::Encode(fa_model::EncodeError::LengthOverflow),
+        fa::StatementError::Decode(decode_err),
+    ] {
+        assert!(matches!(
+            statement_render_fail("statement IR", error),
+            Fail::Internal(_)
+        ));
+    }
+
+    // Demo self-verification failure maps to exit 8 (Fail::Verification), not exit 5.
+    match demo_error_to_fail(fa_demo::DemoError::Verification(
+        "register verification failed for FY2026-P01".into(),
+    )) {
+        Fail::Verification { message, fix, .. } => {
+            assert!(message.contains("FY2026-P01"));
+            assert!(fix.as_deref().is_some_and(|h| h.contains("fa verify all")));
+        }
+        _ => panic!("expected Fail::Verification (exit 8)"),
+    }
+    assert!(matches!(
+        demo_error_to_fail(fa_demo::DemoError::Book(BookError::NoBook)),
+        Fail::Book(BookError::NoBook)
+    ));
+}

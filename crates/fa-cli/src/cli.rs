@@ -60,6 +60,8 @@ pub(crate) use allocation_review::{checked_entry_approval_review, plan_dimension
 mod batch_plan;
 pub(crate) use batch_plan::emit as emit_batch_plan;
 mod book_setup;
+#[cfg(test)]
+use book_setup::demo_error_to_fail;
 pub use book_setup::parse_cli_invocation;
 use book_setup::{book_cmd, book_dir, demo_cmd, req_str};
 pub(crate) use book_setup::{date_flag, hex, keys_path, named_book, parse_json, principal};
@@ -162,8 +164,8 @@ pub(crate) use reports::{
     prepare_native_certificate_history, reject_future_functional_prefix,
     reject_future_whole_book_prefix, render_aging, render_general_ledger, render_ir,
     render_open_items, render_request, render_roll_forward, render_summary_trial_balance,
-    selected_periods, selected_periods_at, tb_cmd, time_selection_json, unit_format_specs,
-    write_rendering,
+    selected_periods, selected_periods_at, statement_render_fail, tb_cmd, time_selection_json,
+    unit_format_specs, write_rendering,
 };
 use reports::{GlWindow, gl_known_at, parse_gl_window, tb_net, validate_trial_balance_units};
 mod scenario_batch;

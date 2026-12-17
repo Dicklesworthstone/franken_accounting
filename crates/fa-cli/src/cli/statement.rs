@@ -20,7 +20,7 @@ use super::{
     known_at_read_flag, periods_selector, prepare_certificate_history,
     prepare_native_certificate_history, registered_unit_code, render_amount, render_ir,
     render_request, statement_equity_diff_from_certificates, statement_equity_roll_forward,
-    unit_format_specs, usage, write_rendering,
+    statement_render_fail, unit_format_specs, usage, write_rendering,
 };
 
 /// `fa statement lint --definition <name> [--as-known-at HEAD|<seq>]`: does
@@ -650,11 +650,11 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 statement.lines.iter().map(|line| line.unit_id),
             )?;
             let mut ir = fa::render_statement_ir(&statement, definition, &specs)
-                .map_err(|e| Fail::Internal(format!("statement IR: {e}")))?;
+                .map_err(|e| statement_render_fail("statement IR", e))?;
             if let Some(presented) = &presented {
                 ir = ir
                     .with_presentation(&presented.units)
-                    .map_err(|e| Fail::Internal(format!("presented statement IR: {e}")))?;
+                    .map_err(|e| statement_render_fail("presented statement IR", e))?;
             }
             if functional {
                 let unit = functional_statement_unit(&statement, &book.context().units)?;

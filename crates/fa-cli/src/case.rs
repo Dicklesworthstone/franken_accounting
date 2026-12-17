@@ -923,7 +923,7 @@ fn posted_statements(ctx: &mut Ctx<'_>, args: &Args, ordinal: u32) -> Result<(),
                 diff.lines().iter().map(|line| line.unit_id),
             )?;
             let diff_ir = fa::render_restatement_diff_ir(diff.before(), diff.after(), def, &specs)
-                .map_err(|e| Fail::Internal(format!("restatement diff IR: {e}")))?;
+                .map_err(|e| crate::cli::statement_render_fail("restatement diff IR", e))?;
             if req.fmd_bin.is_none() && req.format == fa::StatementRenderFormat::Html {
                 let tick = book
                         .corroborated_tick_at(fgdb_types::CommitSeq(diff_ir.known_at))?
@@ -934,15 +934,15 @@ fn posted_statements(ctx: &mut Ctx<'_>, args: &Args, ordinal: u32) -> Result<(),
                             ))
                         })?;
                 let orig_ir = fa::render_statement_ir(diff.before(), def, &specs)
-                    .map_err(|e| Fail::Internal(format!("original statement IR: {e}")))?;
+                    .map_err(|e| crate::cli::statement_render_fail("original statement IR", e))?;
                 let curr_ir = fa::render_statement_ir(diff.after(), def, &specs)
-                    .map_err(|e| Fail::Internal(format!("restated statement IR: {e}")))?;
+                    .map_err(|e| crate::cli::statement_render_fail("restated statement IR", e))?;
                 let bytes = fa::render_semantic_diff_html(
                     &orig_ir,
                     &curr_ir,
                     tick.observed_utc_ns / 1_000_000_000,
                 )
-                .map_err(|e| Fail::Internal(format!("semantic diff HTML: {e}")))?;
+                .map_err(|e| crate::cli::statement_render_fail("semantic diff HTML", e))?;
                 let ir_digest = diff_ir
                     .digest()
                     .map_err(|e| Fail::Internal(format!("restatement diff IR digest: {e}")))?
