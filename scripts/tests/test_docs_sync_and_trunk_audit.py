@@ -9,7 +9,6 @@ import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-TRUNK_AUDIT = ROOT / "scripts" / "trunk_audit.sh"
 
 MINIMAL_REGISTRY = """[global]
 flags = ["--token", "--book"]
@@ -21,14 +20,22 @@ subcommands = ["close"]
 """
 
 
+def _fixture_env(repo: pathlib.Path) -> dict[str, str]:
+    # Keep the actual tool search path, but never inherit the caller's Git
+    # directory, index, author dates or global configuration in a fixture.
+    return {"PATH": os.pathsep.join(os.get_exec_path()), "HOME": str(repo.parent),
+            "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "LC_ALL": "C"}
+
+
 def _git(repo: pathlib.Path, *args: str, date: str | None = None) -> str:
-    env = os.environ.copy()
+    env = _fixture_env(repo)
     if date is not None:
         env["GIT_AUTHOR_DATE"] = date
         env["GIT_COMMITTER_DATE"] = date
     proc = subprocess.run(
         ["git", "-C", str(repo), *args],
         env=env,
+        timeout=30,
         check=True,
         capture_output=True,
         text=True,
@@ -41,7 +48,14 @@ def _docs_sync(repo: pathlib.Path, *options: str) -> subprocess.CompletedProcess
     # Both must be the fixture whose documents and Git notes are under test.
     return subprocess.run(
         ["bash", "scripts/docs_sync_check.sh", *options, str(repo)],
-        cwd=repo, capture_output=True, text=True,
+        cwd=repo, env=_fixture_env(repo), timeout=30, capture_output=True, text=True,
+    )
+
+
+def _trunk_audit(repo: pathlib.Path, *options: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", "scripts/trunk_audit.sh", "--repository", str(repo), *options, "--json"],
+        cwd=repo, env=_fixture_env(repo), timeout=30, capture_output=True, text=True,
     )
 
 
@@ -50,7 +64,7 @@ def _init_fixture(base: pathlib.Path, status_line: str, commit_date: str) -> pat
     repo.mkdir()
     (repo / "registries").mkdir()
     (repo / "scripts/lib").mkdir(parents=True)
-    for script in ("scripts/docs_sync_check.sh", "scripts/lib/gate_verdict.sh"):
+    for script in ("scripts/docs_sync_check.sh", "scripts/trunk_audit.sh", "scripts/lib/gate_verdict.sh"):
         shutil.copyfile(ROOT / script, repo / script)
     (repo / "registries" / "verbs.toml").write_text(MINIMAL_REGISTRY, encoding="utf-8")
     (repo / "scripts" / "check.sh").write_text("# CANONICAL_STEPS: fmt\n", encoding="utf-8")
@@ -210,11 +224,8 @@ class DocsSyncAndTrunkAuditTest(unittest.TestCase):
                 streak.append(_git(repo, "rev-parse", "HEAD"))
 
             # Planted negative control: 3-commit unverified streak -> JSON lists all 3 and exits 1.
-            res = subprocess.run(
-                ["bash", str(TRUNK_AUDIT), "--repository", str(repo), "--since", anchor, "--head", "HEAD", "--tier0", "--json"],
-                capture_output=True,
-                text=True,
-            )
+            scope = ("--since", anchor, "--head", "HEAD", "--tier0")
+            res = _trunk_audit(repo, *scope)
             self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
             payload = json.loads(res.stdout)
             self.assertEqual(payload["mode"], "tier0")
@@ -234,11 +245,7 @@ class DocsSyncAndTrunkAuditTest(unittest.TestCase):
                 "verdict=pass\ntree=0000000000000000000000000000000000000000\n",
                 streak[0],
             )
-            res_wrong_tree = subprocess.run(
-                ["bash", str(TRUNK_AUDIT), "--repository", str(repo), "--since", anchor, "--head", "HEAD", "--tier0", "--json"],
-                capture_output=True,
-                text=True,
-            )
+            res_wrong_tree = _trunk_audit(repo, *scope)
             self.assertEqual(res_wrong_tree.returncode, 1, res_wrong_tree.stdout + res_wrong_tree.stderr)
             self.assertEqual(json.loads(res_wrong_tree.stdout)["missing"], 3)
 
@@ -255,11 +262,7 @@ class DocsSyncAndTrunkAuditTest(unittest.TestCase):
                     f"verdict=pass\ntree={tree}\n",
                     sha,
                 )
-            res_ok = subprocess.run(
-                ["bash", str(TRUNK_AUDIT), "--repository", str(repo), "--since", anchor, "--head", "HEAD", "--tier0", "--json"],
-                capture_output=True,
-                text=True,
-            )
+            res_ok = _trunk_audit(repo, *scope)
             self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
             ok_payload = json.loads(res_ok.stdout)
             self.assertEqual(ok_payload["status"], "PASS")
@@ -275,11 +278,7 @@ class DocsSyncAndTrunkAuditTest(unittest.TestCase):
             head_tree = _git(repo, "rev-parse", f"{head}^{{tree}}")
 
             # Planted negative 1: bare invocation without --since must audit HEAD (not vacuous 0 commits).
-            res_tier0 = subprocess.run(
-                ["bash", str(TRUNK_AUDIT), "--repository", str(repo), "--tier0", "--json"],
-                capture_output=True,
-                text=True,
-            )
+            res_tier0 = _trunk_audit(repo, "--tier0")
             self.assertEqual(res_tier0.returncode, 1, res_tier0.stdout + res_tier0.stderr)
             payload_tier0 = json.loads(res_tier0.stdout)
             self.assertEqual(payload_tier0["status"], "FAIL")
@@ -298,11 +297,7 @@ class DocsSyncAndTrunkAuditTest(unittest.TestCase):
                 f"verdict=pass\ntree={head_tree}\ntest_inventory_digest=none\n",
                 head,
             )
-            res_selftest = subprocess.run(
-                ["bash", str(TRUNK_AUDIT), "--repository", str(repo), "--json"],
-                capture_output=True,
-                text=True,
-            )
+            res_selftest = _trunk_audit(repo)
             self.assertEqual(res_selftest.returncode, 1, res_selftest.stdout + res_selftest.stderr)
             self.assertEqual(json.loads(res_selftest.stdout)["missing"], 1)
 
@@ -328,11 +323,7 @@ class DocsSyncAndTrunkAuditTest(unittest.TestCase):
                 head,
             )
             for extra in ([], ["--tier0"]):
-                res_ok = subprocess.run(
-                    ["bash", str(TRUNK_AUDIT), "--repository", str(repo), *extra, "--json"],
-                    capture_output=True,
-                    text=True,
-                )
+                res_ok = _trunk_audit(repo, *extra)
                 self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
                 ok_payload = json.loads(res_ok.stdout)
                 self.assertEqual(ok_payload["status"], "PASS")
