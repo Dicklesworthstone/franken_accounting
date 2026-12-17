@@ -394,12 +394,16 @@ pub(super) fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let units = &book.context().units;
             let accounts = parse_chart_specs_fail(path, &text, base_unit, units)?;
             let roles = crate::chart_role::chart_roles(path, &text, &accounts)?;
-            let date = date_flag(args, DateDay(0))?;
             let key = match args.flag("--key") {
                 Some(k) => k.as_bytes().to_vec(),
                 None => templates::chart_key(&text).into_bytes(),
             };
-            let installed = book.install_chart(&accounts, who, date, &key, &capability)??;
+            let installed = if args.flag("--date").is_some() {
+                let date = date_flag(args, DateDay(0))?;
+                book.install_chart(&accounts, who, date, &key, &capability)??
+            } else {
+                book.install_chart_undated(&accounts, who, &key, &capability)??
+            };
             // Each account role is its own control, keyed under the chart's
             // key, so a retried import completes them without duplicates.
             let mut role_items = Vec::with_capacity(roles.len());

@@ -201,3 +201,176 @@ pub fn decide_cell(
         DispositionFamily::Standard => decide_disposition(class, state, false),
     }
 }
+
+/// Hand-transcribed plan §7.1 / §8.1 control-payload scope & class matrix for
+/// the independent reference oracle (`fa-0hs4.18` Slice 6).
+///
+/// Does NOT read `registries/entry_classes.toml`, so any drift between the
+/// registry, the kernel, and the plan is caught by four-way cross-checks.
+/// Returns `(scope, supported, allowed_classes)` for each registered wire tag
+/// (`None` for reserved tag 12 or unknown tags).
+#[must_use]
+pub fn oracle_control_scope(
+    tag: u8,
+) -> Option<(fa_registry::ControlScope, bool, &'static [&'static str])> {
+    use fa_registry::ControlScope::{Book, DispositionDependent, Period};
+    Some(match tag {
+        0 => (Period, true, &["PeriodControl"]),
+        1 => (Book, true, &["SchemaControl"]),
+        2 => (Book, true, &["PolicyControl"]),
+        3 => (
+            Book,
+            true,
+            &[
+                "PolicyControl",
+                "DraftControl",
+                "ScenarioControl",
+                "ProductionControl",
+                "IssuanceControl",
+                "EngagementControl",
+                "CaseControl",
+                "CloseControl",
+            ],
+        ),
+        4 => (Book, true, &["TimeControl"]),
+        5 => (Book, true, &["SweepControl"]),
+        6 => (Book, true, &["ScheduleControl"]),
+        7 => (Book, true, &["PolicyControl"]),
+        8 => (Book, true, &["HoldControl"]),
+        9 => (Book, false, &["HoldControl"]),
+        10 => (Book, true, &["MigrationControl"]),
+        11 => (DispositionDependent, true, &["Resolution"]),
+        13 => (Book, true, &["ImportControl"]),
+        _ => return None,
+    })
+}
+
+/// Independent reference-oracle admission decision for a control publication
+/// `(tag, class, has_posting_date, has_effective_period)` (`fa-0hs4.18`).
+pub fn oracle_admit_control(
+    tag: u8,
+    class: &str,
+    has_posting_date: bool,
+    has_effective_period: bool,
+) -> Result<fa_registry::ControlScope, &'static str> {
+    let Some((scope, supported, allowed_classes)) = oracle_control_scope(tag) else {
+        return Err("unregistered_or_reserved_control_tag");
+    };
+    if !supported {
+        return Err("unsupported_control_payload");
+    }
+    if !allowed_classes.contains(&class) {
+        return Err("class_not_allowed_for_control_payload");
+    }
+    match scope {
+        fa_registry::ControlScope::Book => {
+            if has_posting_date {
+                return Err("book_control_forbids_posting_date");
+            }
+            if has_effective_period {
+                return Err("book_control_forbids_effective_period");
+            }
+        }
+        fa_registry::ControlScope::Period => {
+            if !has_posting_date {
+                return Err("period_control_requires_posting_date");
+            }
+            if tag == 0 && !has_effective_period {
+                return Err("period_transition_requires_effective_period");
+            }
+        }
+        fa_registry::ControlScope::DispositionDependent => {}
+    }
+    Ok(scope)
+}
+
+#[cfg(test)]
+mod control_scope_tests {
+    use super::*;
+
+    #[test]
+    fn control_scope_oracle_agrees_with_embedded_registry_on_every_discriminant() {
+        let classes = fa_registry::EntryClasses::embedded().expect("entry_classes");
+        let payloads = fa_registry::ControlPayloads::embedded(&classes).expect("control_payloads");
+
+        for row in &payloads.rows {
+            let (scope, supported, allowed) = oracle_control_scope(row.tag)
+                .unwrap_or_else(|| panic!("oracle missing registered tag {}", row.tag));
+            assert_eq!(scope, row.scope, "scope mismatch on tag {}", row.tag);
+            assert_eq!(
+                supported, row.supported,
+                "supported mismatch on tag {}",
+                row.tag
+            );
+            let reg_allowed: Vec<&str> = row.allowed_classes.iter().map(String::as_str).collect();
+            assert_eq!(
+                allowed,
+                reg_allowed.as_slice(),
+                "allowed_classes mismatch on tag {}",
+                row.tag
+            );
+
+            // Verify positive & negative scope/date decisions per discriminant.
+            let primary_class = allowed[0];
+            if !supported {
+                assert_eq!(
+                    oracle_admit_control(row.tag, primary_class, false, false),
+                    Err("unsupported_control_payload")
+                );
+                continue;
+            }
+            match scope {
+                fa_registry::ControlScope::Book => {
+                    assert_eq!(
+                        oracle_admit_control(row.tag, primary_class, false, false),
+                        Ok(scope)
+                    );
+                    assert_eq!(
+                        oracle_admit_control(row.tag, primary_class, true, false),
+                        Err("book_control_forbids_posting_date")
+                    );
+                    assert_eq!(
+                        oracle_admit_control(row.tag, primary_class, false, true),
+                        Err("book_control_forbids_effective_period")
+                    );
+                }
+                fa_registry::ControlScope::Period => {
+                    assert_eq!(
+                        oracle_admit_control(row.tag, primary_class, true, true),
+                        Ok(scope)
+                    );
+                    assert_eq!(
+                        oracle_admit_control(row.tag, primary_class, false, true),
+                        Err("period_control_requires_posting_date")
+                    );
+                    assert_eq!(
+                        oracle_admit_control(row.tag, primary_class, true, false),
+                        Err("period_transition_requires_effective_period")
+                    );
+                }
+                fa_registry::ControlScope::DispositionDependent => {
+                    assert_eq!(
+                        oracle_admit_control(row.tag, primary_class, true, false),
+                        Ok(scope)
+                    );
+                    assert_eq!(
+                        oracle_admit_control(row.tag, primary_class, false, false),
+                        Ok(scope)
+                    );
+                }
+            }
+            assert_eq!(
+                oracle_admit_control(row.tag, "Original", false, false),
+                Err("class_not_allowed_for_control_payload")
+            );
+        }
+        // Reserved tag 12 and out-of-range tags must refuse.
+        for reserved in [12u8, 14, 255] {
+            assert_eq!(oracle_control_scope(reserved), None);
+            assert_eq!(
+                oracle_admit_control(reserved, "SchemaControl", false, false),
+                Err("unregistered_or_reserved_control_tag")
+            );
+        }
+    }
+}

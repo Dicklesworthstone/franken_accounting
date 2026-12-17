@@ -1956,6 +1956,17 @@ fn prepare_transition_in<V: asupersync::fs::Vfs + Clone>(
         idempotency_key,
         description,
     );
+    if let Some(control) = &proposal.control
+        && let Err(r) = policy::validate_control_scope(
+            proposal.class,
+            control,
+            Some(proposal.effective_date),
+            proposal.effective_period.as_ref(),
+        )
+    {
+        txn.abort();
+        return Ok(Err(r));
+    }
     let proposal_digest = proposal.proposal_digest()?;
     // Segregation of duties for this transition from this state (plan §14.3):
     // every cited approval is a witnessed Approval of exactly this proposal

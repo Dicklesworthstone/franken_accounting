@@ -1187,6 +1187,23 @@ impl EntryPayload {
         Ok(h.finalize().0)
     }
 
+    /// Compute the private semantic transcript digest at a specific durable
+    /// schema major (`SCHEMA_MAJOR` or `SCHEMA_MAJOR_SCOPE_AWARE`) so retries
+    /// across historical v1 and new v2 control writers can compare semantic
+    /// identity without rewriting history (`fa-0hs4.18`).
+    pub fn semantic_digest_for_major(
+        &self,
+        major: u16,
+        posting_date: Option<DateDay>,
+        key: &SealKey,
+    ) -> Result<[u8; 32], EntryError> {
+        if major == SCHEMA_MAJOR_SCOPE_AWARE {
+            self.semantic_digest_v2(posting_date, key)
+        } else {
+            self.semantic_digest(key)
+        }
+    }
+
     /// Bind the envelope — the dry-run plan certificate (if any) and the
     /// approval transcript — and produce the committed entry. Every new
     /// entry is sealed here, so a schema minor this build does not know is
@@ -1571,6 +1588,13 @@ impl Entry {
         } else {
             self.proposal.canonical_bytes()
         }
+    }
+
+    /// Private semantic transcript digest computed at this stored entry's exact
+    /// durable schema major (`1` or `2`).
+    pub fn semantic_digest_for_stored(&self, key: &SealKey) -> Result<[u8; 32], EntryError> {
+        self.proposal
+            .semantic_digest_for_major(self.schema_major, self.posting_date, key)
     }
 
     /// The `_fa_payload` bytes (preserving the entry's exact durable major).

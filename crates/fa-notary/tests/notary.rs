@@ -2618,3 +2618,405 @@ fn bundles_refuse_scopes_the_index_cannot_prove_and_entries_beyond_the_prefix() 
         .unwrap_err();
     assert_eq!(refusal.code, code::NOT_IN_PREFIX);
 }
+
+#[test]
+fn portable_control_closure_rejects_omission_and_later_policy_substitution() {
+    use fa_verify::verify_bundle;
+
+    // 1. Control-only fresh book (undated v2 ChartInstall + undated v2 PeriodCreation,
+    //    zero monetary postings): portable prefix bundle verifies offline without
+    //    inventing an account, unit, or effective date.
+    let runtime = RuntimeBuilder::new().build().expect("runtime");
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let ctx = PurposeContexts::narrow_runtime_root(&root);
+    let keys = DatabaseKeys::new(
+        [0x71; 32],
+        DatabaseSecurityNamespaceId([0x72; 32]),
+        [0x73; 32],
+    );
+    let mut ctrl_db = runtime
+        .block_on(Database::open_memory(&ctx.commit(), keys))
+        .expect("open control-only book");
+    let units = UnitRegistry::with_defaults();
+    let usd = units.lookup("USD").unwrap();
+    let book_id = Id128([0x44; 16]);
+    let calendar = FiscalCalendar::monthly("cal-ctrl-only", 1, 1).unwrap();
+    let spec = BookSpec {
+        book_id,
+        name: "Control Only Co".into(),
+        base_unit: usd,
+        calendar: calendar.clone(),
+        time_zone_policy: Some(TimeZonePolicy::Utc),
+        entities: Vec::new(),
+        opening_date: None,
+    };
+    let symbols = SymbolTable::compiled();
+    runtime
+        .block_on(create_book(&mut ctrl_db, &ctx, &spec, &units, &symbols))
+        .expect("create_book");
+    let ctrl_book = BookContext {
+        book_id,
+        calendar,
+        units,
+        seal_key: SealKey([0x33; 32]),
+        symbols,
+    };
+    let schema_cap = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+    let chart = vec![
+        AccountSpec {
+            code: "1000".into(),
+            name: "Cash".into(),
+            account_type: 1,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: UnitPolicy::Single(usd),
+            parent_code: None,
+            limit: None,
+        },
+        AccountSpec {
+            code: "6000".into(),
+            name: "Rent".into(),
+            account_type: 5,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: UnitPolicy::Single(usd),
+            parent_code: None,
+            limit: None,
+        },
+    ];
+    runtime
+        .block_on(install_chart_undated(
+            &mut ctrl_db,
+            &ctx,
+            &ctrl_book,
+            &chart,
+            PRINCIPAL,
+            b"ctrl-only-chart",
+            Erasable::seal(
+                &"undated chart".to_string(),
+                None,
+                &ctrl_book.seal_key,
+                [11; 32],
+                [12; 24],
+            ),
+            &schema_cap,
+        ))
+        .unwrap()
+        .expect("undated v2 chart installs");
+    runtime
+        .block_on(create_periods(
+            &mut ctrl_db,
+            &ctx,
+            &ctrl_book,
+            2026,
+            PRINCIPAL,
+            Erasable::seal(
+                &"undated periods".to_string(),
+                None,
+                &ctrl_book.seal_key,
+                [13; 32],
+                [14; 24],
+            ),
+            &schema_cap,
+        ))
+        .unwrap()
+        .expect("undated v2 period creation commits");
+
+    let ctrl_signer = SigningKey::from_seed(&[0x74; 32]);
+    let ctrl_cp = runtime
+        .block_on(checkpoint(&mut ctrl_db, &ctx, &ctrl_book, &ctrl_signer))
+        .unwrap()
+        .expect("control-only checkpoint");
+    let ctrl_journal = Journal::read(
+        &ctrl_db,
+        &ctrl_book,
+        Some(ctrl_cp.stored.state.through_seq),
+        ctrl_cp.stored.state.evidence_after,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ctrl_journal.len(), 2, "two undated v2 controls only");
+    for leaf in &ctrl_journal.leaves {
+        assert_eq!(leaf.envelope.class, EntryClass::SCHEMA_CONTROL);
+        assert_eq!(leaf.envelope.effective_day, None);
+        assert!(leaf.envelope.account_vids.is_empty());
+        assert!(leaf.envelope.unit_ids.is_empty());
+    }
+    let ctrl_bundle = fa_notary::bundle::assemble(
+        &ctrl_journal,
+        &ctrl_cp.checkpoint,
+        &BundleRequest {
+            scope: BundleScope::Prefix,
+            balances: Vec::new(),
+            inline_documents: false,
+        },
+        &std::collections::BTreeMap::new(),
+    )
+    .unwrap()
+    .expect("control-only prefix bundle");
+    let ctrl_verified = verify_bundle(&ctrl_bundle.bytes, &[ctrl_signer.public_key()], None)
+        .expect("offline fa-verify accepts control-only bundle");
+    assert!(
+        ctrl_verified.verified(),
+        "control-only extract must verify offline without inventing account/unit/date: {:#?}",
+        not_passed(&ctrl_verified)
+    );
+
+    // 2. Full book with undated v2 PeriodCreation + ChartInstall + PeriodTransition +
+    //    balanced monetary postings at seq1, followed by a LATER PolicyControl /
+    //    SchemaControl recorded at seq2 > seq1.
+    let (mut h, cp1, [rent_3, _, _, _]) = bundle_book();
+    let pk = h.signer.public_key();
+    let seq1 = cp1.stored.state.through_seq;
+    let j1 = Journal::read(&h.db, &h.book, Some(seq1), cp1.stored.state.evidence_after)
+        .unwrap()
+        .unwrap();
+    let rent_pos = j1.leaf_index(rent_3).unwrap();
+    assert_eq!(j1.leaves[0].envelope.class, EntryClass::SCHEMA_CONTROL);
+    assert_eq!(j1.leaves[1].envelope.class, EntryClass::SCHEMA_CONTROL);
+    assert_eq!(j1.leaves[1].envelope.effective_day, None);
+    let prefix1 = h
+        .bundle(
+            &cp1.stored,
+            &BundleRequest {
+                scope: BundleScope::Prefix,
+                balances: vec![balance(h.rent, h.usd, Some(day(31)))],
+                inline_documents: false,
+            },
+        )
+        .unwrap();
+    let verified1 = verify_bundle(&prefix1.bytes, &[pk], None).unwrap();
+    assert!(verified1.verified(), "{:#?}", not_passed(&verified1));
+
+    // Commit a LATER SchemaControl (closing account 6000) and a LATER fiscal-year
+    // PeriodCreation (2027) at seq2 > seq1.
+    let ctx2 = h.ctx();
+    let schema_cap2 = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+    let later_desc = seal_text(&h, "later close rent");
+    h.runtime
+        .block_on(close_account(
+            &mut h.db,
+            &ctx2,
+            &h.book,
+            "6000",
+            DateDay::from_ymd(2026, 3, 25).unwrap(),
+            PRINCIPAL,
+            DateDay::from_ymd(2026, 3, 25).unwrap(),
+            b"later-close-rent",
+            later_desc,
+            &schema_cap2,
+        ))
+        .unwrap()
+        .expect("later schema control commits");
+    let cp2 = h.checkpointed();
+    let j2 = Journal::read(
+        &h.db,
+        &h.book,
+        Some(cp2.stored.state.through_seq),
+        cp2.stored.state.evidence_after,
+    )
+    .unwrap()
+    .unwrap();
+    let later_control_leaf = j2
+        .leaves
+        .iter()
+        .rfind(|leaf| leaf.envelope.class == EntryClass::SCHEMA_CONTROL)
+        .expect("later SchemaControl leaf");
+    assert!(later_control_leaf.envelope.commit_seq > seq1);
+
+    // 3. Negative control A: Strip one required Book-scoped control (leaf 0, ChartInstall)
+    //    from the portable bundle while keeping EVERY monetary posting leaf and balance
+    //    proof intact (so monetary amounts still foot!): fa-verify MUST reject.
+    let cut = Cut::of(&prefix1.bytes);
+    let mut stripped = cut.clone();
+    let removed = stripped.entries.remove(0);
+    assert_eq!(removed.leaf_index, 0);
+    assert!(
+        stripped
+            .entries
+            .iter()
+            .any(|e| e.leaf_index == rent_pos as u64),
+        "monetary posting remains so amounts still foot"
+    );
+    let stripped_report =
+        verify_bundle(&stripped.with_md(&verified1.manifest).bytes(), &[pk], None).unwrap();
+    assert!(
+        !stripped_report.verified(),
+        "omitting a required Book control must fail offline verification even when amounts foot"
+    );
+
+    // 4. Negative control B: Substitute the LATER seq2 SchemaControl payload bytes
+    //    into the seq1 bundle's control slot: fa-verify MUST reject even with a
+    //    regenerated manifest!
+    let mut substituted = cut.clone();
+    substituted.entries[0].proposal_len = u32::try_from(later_control_leaf.proposal_len).unwrap();
+    substituted.entries[0].record = later_control_leaf.payload.clone();
+    let sub_report = verify_bundle(
+        &substituted.with_md(&verified1.manifest).bytes(),
+        &[pk],
+        None,
+    )
+    .unwrap();
+    assert!(
+        !sub_report.verified(),
+        "substituting a later control/policy into an earlier portable bundle must fail offline verification"
+    );
+
+    // 5. Negative control C: Even if a malicious producer fabricates a self-signed
+    //    checkpoint over a tampered LeafEnvelope that injects an effective_day onto
+    //    an undated v2 Book control (claiming a producer-supplied scope label),
+    //    independent fa-verify rejects because it reconstructs scope from the
+    //    authenticated v2 payload bytes.
+    let v2_ctrl = &ctrl_journal.leaves[0];
+    let mut tampered_env = v2_ctrl.envelope.clone();
+    tampered_env.effective_day = Some(day(15));
+    let tampered_env_bytes = tampered_env.canonical_bytes().unwrap();
+    let v_tampered_env = fa_verify::LeafEnvelope::decode(&tampered_env_bytes).unwrap();
+    assert!(
+        fa_verify::envelope::check_record(&v_tampered_env, &v2_ctrl.payload, v2_ctrl.proposal_len)
+            .is_err(),
+        "offline fa-verify must reject a producer-supplied effective_day on an undated v2 Book control"
+    );
+
+    // 6. Negative control D: Re-signing a forged prefix report bundle that strips
+    //    the ChartInstall control leaf (so checkpoint signature & prefix root are
+    //    internally consistent AND monetary debits == credits still foot) MUST still
+    //    fail offline `fa-verify::report::verify_report` on missing chart closure!
+    let rent_leaf = &j1.leaves[rent_pos];
+    let stripped_entries_only: Vec<_> = j1
+        .leaves
+        .iter()
+        .filter(|leaf| {
+            leaf.envelope.is_entry() && leaf.envelope.class != EntryClass::SCHEMA_CONTROL
+        })
+        .collect();
+    assert!(
+        !stripped_entries_only.is_empty()
+            && stripped_entries_only
+                .iter()
+                .any(|leaf| leaf.vid == rent_leaf.vid),
+        "stripped prefix still retains monetary postings"
+    );
+    let mut forged_tree = fa_notary::tree::Tree::new();
+    let mut forged_tuples = Vec::new();
+    for (idx, leaf) in stripped_entries_only.iter().enumerate() {
+        forged_tree.push(leaf.hash);
+        if let Some(d) = leaf.envelope.effective_day {
+            for acct in &leaf.envelope.account_vids {
+                forged_tuples.push(fa_notary::scope::ScopeTuple {
+                    account: acct.0,
+                    day: d,
+                    leaf_index: idx as u64,
+                });
+            }
+        }
+    }
+    forged_tuples.sort_unstable();
+    let mut scope_tree =
+        fa_notary::tree::Tree::with_node_domain(fa_notary::scope::SCOPE_NODE_DOMAIN);
+    for t in &forged_tuples {
+        scope_tree.push(fa_model::domain_digest(
+            fa_notary::scope::SCOPE_LEAF_DOMAIN,
+            &[&t.bytes(h.book.book_id, Id128::TRUNK)],
+        ));
+    }
+    let forged_scope_root = fa_notary::scope::scope_root(
+        forged_tuples.len() as u64,
+        &if forged_tuples.is_empty() {
+            [0u8; 32]
+        } else {
+            scope_tree.root()
+        },
+    );
+    let forged_root = forged_tree.root();
+    let forged_count = stripped_entries_only.len() as u64;
+    let forged_stmt = fa_notary::Statement {
+        book_id: h.book.book_id,
+        branch_id: Id128::TRUNK,
+        through_seq: seq1,
+        leaf_count: forged_count,
+        root: forged_root,
+    };
+    let forged_cp_body = fa_notary::checkpoint::CheckpointBody {
+        statement: forged_stmt,
+        state_oid: Oid([0x99; 32]),
+        scope_index_root: forged_scope_root,
+        substrate_chain_commitment: [0u8; 32],
+        witness_policy_oid: None,
+        time_evidence_oid: None,
+    };
+    let forged_cp =
+        fa_notary::checkpoint::TransparencyCheckpoint::sign(forged_cp_body, &[&h.signer])
+            .expect("forged producer signs stripped checkpoint");
+    let forged_cp_bytes = forged_cp.canonical_bytes().unwrap();
+    let mut forged_prefix_w = Writer::new();
+    forged_prefix_w.bytes(fa_notary::journal::PREFIX_FORMAT);
+    forged_stmt.encode(&mut forged_prefix_w);
+    forged_prefix_w.list(&stripped_entries_only, |w, leaf| {
+        w.bytes(&leaf.envelope_bytes);
+    });
+    let forged_prefix_bytes = forged_prefix_w.finish().unwrap();
+
+    let mut forged_out_w = Writer::new();
+    forged_out_w
+        .fixed(b"fa:trial-balance:v1")
+        .list(&["FY2026-P03"], |w, p| {
+            w.str(p);
+        })
+        .u64(seq1.0)
+        .u8(1)
+        .i32(day(31))
+        .u8(0)
+        .u32(0)
+        .u32(0)
+        .u32(0);
+    let forged_out = forged_out_w.finish().unwrap();
+    let forged_out_digest = fa_model::domain_digest(b"fa:report-output:v1", &[&forged_out]);
+    let mut forged_cert_w = Writer::new();
+    forged_cert_w
+        .fixed(b"fa:report-certificate:v1")
+        .str("fa-fold-over-prefix")
+        .str("embedded-owner")
+        .str("fa:trial-balance:v1")
+        .fixed(&h.book.book_id.0)
+        .fixed(&Id128::TRUNK.0)
+        .u64(seq1.0)
+        .u8(1)
+        .i32(day(31))
+        .fixed(&[0u8; 32])
+        .fixed(&forged_root)
+        .u64(forged_count)
+        .list(&[0u8; 7], |w, _| {
+            w.bytes(b"opaque native control read");
+        })
+        .bytes(&forged_out)
+        .fixed(&forged_out_digest);
+    let forged_cert_prefix = forged_cert_w.finish().unwrap();
+    let forged_cert_digest =
+        fa_model::domain_digest(b"fa:report-certificate:v1", &[&forged_cert_prefix]);
+    let mut forged_cert = forged_cert_prefix;
+    forged_cert.extend_from_slice(&forged_cert_digest);
+
+    let mut forged_bundle_w = Writer::new();
+    forged_bundle_w
+        .bytes(fa_notary::report::REPORT_BUNDLE_FORMAT)
+        .u16(1)
+        .u16(0)
+        .bytes(&forged_cert)
+        .bytes(&forged_cp_bytes)
+        .bytes(&forged_prefix_bytes)
+        .list(&stripped_entries_only, |w, leaf| {
+            w.u32(u32::try_from(leaf.proposal_len).unwrap())
+                .bytes(&leaf.payload);
+        })
+        .u32(0);
+    let forged_bundle = forged_bundle_w.finish().unwrap();
+
+    let forged_err = fa_verify::report::verify_report(&forged_bundle, &[pk], None, None)
+        .expect_err("re-signed report bundle with required SchemaControls stripped MUST fail offline fa-verify");
+    assert!(
+        forged_err.predicate != "checkpoint_signature"
+            && forged_err.predicate != "scope_index_root",
+        "checkpoint and scope root matched; rejection must come from missing chart/control closure, got: {forged_err:?}"
+    );
+}

@@ -941,6 +941,10 @@ pub struct ChartInstalled {
 /// Install a chart as one journaled schema effect: a `SchemaControl` entry
 /// (legs = [], `ControlPayload::SchemaChange` over the canonical chart bytes)
 /// plus the `Account` vertices and their `CHILD_OF` edges, in one commit.
+///
+/// Legacy v1 entry point: preserves historical v1 bytes (carrying `effective_date`)
+/// for callers that pin v1 chart control digests. New Book-scoped callers that
+/// do not carry or fabricate a posting date should use [`install_chart_undated`].
 #[allow(clippy::too_many_arguments)]
 pub async fn install_chart<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
@@ -949,6 +953,61 @@ pub async fn install_chart<V: asupersync::fs::Vfs + Clone>(
     accounts: &[AccountSpec],
     principal_ref: VId,
     effective_date: DateDay,
+    idempotency_key: &[u8],
+    description: Erasable<String>,
+    capability: &crate::Capability,
+) -> Outcome<ChartInstalled> {
+    install_chart_impl(
+        db,
+        ctx,
+        book,
+        accounts,
+        principal_ref,
+        Some(effective_date),
+        idempotency_key,
+        description,
+        capability,
+    )
+    .await
+}
+
+/// Install a chart as an undated Book-scoped `SchemaControl` entry at
+/// `SCHEMA_MAJOR_SCOPE_AWARE` (v2, `fa-0hs4.18`): requires no pre-existing
+/// posting period, writes zero date bytes on disk, and emits no
+/// `_fa_effective_day` mirror.
+#[allow(clippy::too_many_arguments)]
+pub async fn install_chart_undated<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    accounts: &[AccountSpec],
+    principal_ref: VId,
+    idempotency_key: &[u8],
+    description: Erasable<String>,
+    capability: &crate::Capability,
+) -> Outcome<ChartInstalled> {
+    install_chart_impl(
+        db,
+        ctx,
+        book,
+        accounts,
+        principal_ref,
+        None,
+        idempotency_key,
+        description,
+        capability,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_chart_impl<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    accounts: &[AccountSpec],
+    principal_ref: VId,
+    legacy_v1_effective_date: Option<DateDay>,
     idempotency_key: &[u8],
     description: Erasable<String>,
     capability: &crate::Capability,
@@ -1148,12 +1207,27 @@ pub async fn install_chart<V: asupersync::fs::Vfs + Clone>(
         1,
         canonical_bytes,
         principal_ref,
-        effective_date,
+        legacy_v1_effective_date.unwrap_or(DateDay(0)),
         idempotency_key,
         description,
     );
-    let proposal_digest = proposal.proposal_digest()?;
-    let entry: Entry = proposal.seal(Vec::new(), None)?;
+    if let Some(control) = &proposal.control
+        && let Err(refusal) = crate::policy::validate_control_scope(
+            proposal.class,
+            control,
+            None,
+            proposal.effective_period.as_ref(),
+        )
+    {
+        return Ok(Err(refusal));
+    }
+    let (proposal_digest, entry): ([u8; 32], Entry) = if legacy_v1_effective_date.is_some() {
+        let digest = proposal.proposal_digest()?;
+        (digest, proposal.seal(Vec::new(), None)?)
+    } else {
+        let digest = proposal.proposal_digest_v2(None)?;
+        (digest, proposal.seal_v2(None, Vec::new(), None)?)
+    };
     let evid = entry_vid(
         book.book_id,
         &principal_ref.0.to_le_bytes(),
@@ -1210,13 +1284,14 @@ pub async fn install_chart<V: asupersync::fs::Vfs + Clone>(
             return Ok(Err(crate::outcome::key_conflict()));
         }
         let same = stored.proposal_digest == proposal_digest
-            || matches!(
-                (
-                    stored.proposal.semantic_digest(&book.seal_key),
-                    entry.proposal.semantic_digest(&book.seal_key),
-                ),
-                (Ok(recorded), Ok(requested)) if recorded == requested
-            );
+            || (stored.schema_major() == entry.schema_major()
+                && matches!(
+                    (
+                        stored.semantic_digest_for_stored(&book.seal_key),
+                        entry.semantic_digest_for_stored(&book.seal_key),
+                    ),
+                    (Ok(recorded), Ok(requested)) if recorded == requested
+                ));
         return if same {
             Ok(Ok(ChartInstalled {
                 recorded_at: row.created_at,

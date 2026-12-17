@@ -192,6 +192,7 @@ pub use fx_purchase::{
 pub use genesis::{
     AccountSpec, BookContext, BookSpec, ChartInstalled, LegalEntitySpec, TimeZonePolicy,
     UnitPolicy, check_entity_functional_unit, create_book, create_periods, install_chart,
+    install_chart_undated,
 };
 pub use import::{
     DerivedExtractionMetadata, ExtractionMethod, ImportRecorded, ImportRequest, RunReceipt,

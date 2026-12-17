@@ -5982,3 +5982,221 @@ fn as_flag_cannot_manufacture_second_approver() -> std::io::Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn historical_control_closure_is_distinct_from_filtered_posting_rows() -> std::io::Result<()> {
+    let dir = tmp("historical-control-closure")?;
+    let book = dir.join("book");
+    let ok = |args: &[&str]| -> String {
+        let (code, out, err) = fa(Some(&book), args);
+        assert_eq!(code, 0, "{args:?}\nstdout:\n{out}\nstderr:\n{err}");
+        out
+    };
+
+    // 1. Fresh book: chart import and fiscal-year period creation commit as
+    //    undated v2 Book-scoped controls before any posting period exists or opens.
+    ok(&["book", "create", "--name", "Closure Co", "--json"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+            {"code":"6000","name":"Rent","type":"Expense","unit":"USD"},
+            {"code":"7000","name":"Utilities","type":"Expense","unit":"USD"}
+        ]}"#,
+    );
+    ok(&["chart", "import", &chart, "--json"]);
+    ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
+
+    // Control-only book: date-filtered trial balance and GL detail have zero
+    // monetary rows (undated Book controls never turn into monetary rows), while
+    // `fa verify` passes green.
+    let empty_tb = doc(&ok(&["tb", "--as-of", "2026-03-31", "--json"]));
+    assert!(
+        arr(&empty_tb, "rows").is_empty(),
+        "control-only book must have zero monetary TB rows: {empty_tb:?}"
+    );
+    let empty_gl = doc(&ok(&[
+        "gl",
+        "detail",
+        "--account",
+        "6000",
+        "--from",
+        "2026-03-01",
+        "--to",
+        "2026-03-31",
+        "--json",
+    ]));
+    assert!(
+        arr(&empty_gl, "rows").is_empty(),
+        "control-only book must have zero monetary GL rows: {empty_gl:?}"
+    );
+    ok(&["verify", "--json"]);
+
+    // 2. Open March, add evidence, and post two entries on distinct March dates.
+    ok(&["period", "open", "FY2026-P03", "--json"]);
+    let evidence = source_doc(&dir, &book);
+    let post = |key: &str, date: &str, debit: &str, amount: &str| {
+        let intent = write(
+            &dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"idempotency_key":"{key}","effective_date":"{date}","legs":[{{"side":"debit","account":"{debit}","amount":"{amount}"}},{{"side":"credit","account":"1000","amount":"{amount}"}}]}}"#
+            ),
+        );
+        ok(&[
+            "post",
+            "--intent",
+            &intent,
+            "--evidence",
+            &evidence,
+            "--json",
+        ])
+    };
+    post("mar-10-rent", "2026-03-10", "6000", "100.00 USD");
+    post("mar-20-util", "2026-03-20", "7000", "40.00 USD");
+
+    let info_seq1 = robot_line(&ok(&["book", "info", "--json"]));
+    let seq1 = info_seq1
+        .get("coordinate")
+        .and_then(|c| int(c, "known_at"))
+        .expect("known_at at seq1")
+        .to_string();
+
+    // Certify a date-filtered TB at pinned known_at = seq1 (--as-of 2026-03-15):
+    // Entry A (2026-03-10) is selected, Entry B (2026-03-20) is excluded, and
+    // the undated ChartInstall/PeriodCreation Book controls remain in closure to
+    // resolve accounts 1000 and 6000.
+    let cert_tb_raw = ok(&[
+        "tb",
+        "--known-at",
+        &seq1,
+        "--as-of",
+        "2026-03-15",
+        "--certify",
+        "--json",
+    ]);
+    let cert_tb_line = robot_line(&cert_tb_raw);
+    let cert_oid = text(&cert_tb_line, "certificate").to_string();
+    assert!(
+        !cert_oid.is_empty(),
+        "certified TB must carry certificate OID"
+    );
+    let tb_at_seq1 = doc(&cert_tb_raw);
+    let tb_codes_seq1: Vec<&str> = arr(&tb_at_seq1, "rows")
+        .iter()
+        .map(|row| text(row, "code"))
+        .collect();
+    assert_eq!(
+        tb_codes_seq1,
+        ["1000", "6000"],
+        "date filter selects only 2026-03-10 posting rows while preserving undated chart closure: {tb_at_seq1:?}"
+    );
+
+    // Filtered GL detail at seq1 selects only the 2026-03-10 posting on 6000.
+    let gl_at_seq1 = doc(&ok(&[
+        "gl",
+        "detail",
+        "--known-at",
+        &seq1,
+        "--account",
+        "6000",
+        "--from",
+        "2026-03-01",
+        "--to",
+        "2026-03-15",
+        "--json",
+    ]));
+    let gl_rows = arr(&gl_at_seq1, "rows");
+    assert_eq!(
+        gl_rows.len(),
+        1,
+        "only one monetary leg in [2026-03-01, 2026-03-15]: {gl_at_seq1:?}"
+    );
+    assert_eq!(text(&gl_rows[0], "effective_date"), "2026-03-10");
+
+    // 3. Commit LATER Book-scoped controls, an earlier fiscal year, a later
+    //    back-dated posting, and a period close AFTER seq1.
+    ok(&["period", "create", "--fiscal-year", "2025", "--json"]);
+    ok(&["chart", "close", "6000", "--on", "2026-03-25", "--json"]);
+    post("mar-12-rent-late", "2026-03-12", "6000", "55.00 USD");
+    ok(&[
+        "period",
+        "close",
+        "FY2026-P03",
+        "--reason",
+        "Scheduled",
+        "--yes",
+        "--json",
+    ]);
+
+    // 4. Fixed known_at = seq1 answers and retained certificate replay are
+    //    completely unaffected by the later controls, newly created earlier
+    //    periods, later postings, and later period transitions.
+    let tb_at_seq1_again = doc(&ok(&[
+        "tb",
+        "--known-at",
+        &seq1,
+        "--as-of",
+        "2026-03-15",
+        "--json",
+    ]));
+    assert_eq!(
+        arr(&tb_at_seq1_again, "rows"),
+        arr(&tb_at_seq1, "rows"),
+        "later controls, earlier-year period creation, and transitions must not alter fixed known_at TB"
+    );
+    let replayed = ok(&["replay", &cert_oid, "--json"]);
+    assert_eq!(
+        arr(&doc(&replayed), "rows"),
+        arr(&tb_at_seq1, "rows"),
+        "retained certificate must replay identically after later controls and period close"
+    );
+
+    // 5. Ledger diff from sequence 1 through seq1 separates the two undated
+    //    Book-scoped SchemaControls (`period: null`) from the Period-scoped
+    //    PeriodControl (`FY2026-P03`) and the filtered monetary delta (100.00 USD).
+    let diff = doc(&ok(&[
+        "diff",
+        "--from",
+        "1",
+        "--to",
+        &seq1,
+        "--as-of",
+        "2026-03-15",
+        "--json",
+    ]));
+    let diff_entries = arr(&diff, "entries");
+    let schema_controls: Vec<&Json> = diff_entries
+        .iter()
+        .filter(|row| text(row, "class") == "SchemaControl")
+        .collect();
+    assert_eq!(
+        schema_controls.len(),
+        2,
+        "chart install + FY2026 birth: {diff:?}"
+    );
+    assert!(
+        schema_controls
+            .iter()
+            .all(|row| row.get("period") == Some(&Json::Null)),
+        "undated Book-scoped SchemaControls must never acquire a posting period: {diff:?}"
+    );
+    let period_controls: Vec<&str> = diff_entries
+        .iter()
+        .filter(|row| text(row, "class") == "PeriodControl")
+        .map(|row| text(row, "period"))
+        .collect();
+    assert_eq!(period_controls, ["FY2026-P03"]);
+    let changes: Vec<(&str, &str)> = arr(&diff, "changes")
+        .iter()
+        .map(|row| (text(row, "code"), text(row, "delta")))
+        .collect();
+    assert_eq!(
+        changes,
+        [("1000", "-100.00 USD"), ("6000", "100.00 USD")],
+        "date-filtered delta includes only 2026-03-10 posting at seq1: {diff:?}"
+    );
+
+    Ok(())
+}

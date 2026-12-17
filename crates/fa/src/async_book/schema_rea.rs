@@ -277,6 +277,30 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
+    /// Install a chart as an undated Book-scoped v2 `SchemaControl` (`fa-0hs4.18`).
+    pub async fn install_chart_undated(
+        &mut self,
+        cx: &PurposeContexts,
+        accounts: &[AccountSpec],
+        principal: VId,
+        idempotency_key: &[u8],
+        capability: &fa_journal::Capability,
+    ) -> Outcome<ChartInstalled> {
+        let description =
+            self.seal_text(cx, &format!("chart install: {} accounts", accounts.len()))?;
+        Ok(fa_journal::install_chart_undated(
+            &mut self.db,
+            cx,
+            &self.context,
+            accounts,
+            principal,
+            idempotency_key,
+            description,
+            capability,
+        )
+        .await?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn open_account(
         &mut self,

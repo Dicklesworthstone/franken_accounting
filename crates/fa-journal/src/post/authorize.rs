@@ -797,9 +797,23 @@ fn checked_entry_with(
             row.vid.0
         ))
     };
-    match prop(row, property::FA_EFFECTIVE_DAY) {
-        Some(CanonicalScalar::Int(d)) if *d == i64::from(entry.proposal.effective_date.0) => {}
-        other => return Err(drift(format!("the _fa_effective_day mirror {other:?}"))),
+    let expects_undated_mirror = (entry.schema_major() == fa_model::SCHEMA_MAJOR_SCOPE_AWARE
+        && entry.posting_date().is_none())
+        || matches!(
+            entry.proposal.origin,
+            fa_model::EntryOrigin::Control {
+                control_kind: fa_model::ControlKind::PERIOD_CREATION,
+                ..
+            }
+        );
+    match (
+        expects_undated_mirror,
+        prop(row, property::FA_EFFECTIVE_DAY),
+    ) {
+        (true, None) => {}
+        (false, Some(CanonicalScalar::Int(d)))
+            if *d == i64::from(entry.proposal.effective_date.0) => {}
+        (_, other) => return Err(drift(format!("the _fa_effective_day mirror {other:?}"))),
     }
     let legs = &entry.proposal.legs;
     for k in 0..=legs.len() {

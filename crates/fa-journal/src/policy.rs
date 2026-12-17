@@ -49,7 +49,7 @@ use fa_model::limits::MAX_ISSUANCE_LINEAGE;
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
     ApprovalRef, ControlPayload, Entry, EntryClass, EntryOrigin, EntryPayload, Erasable, Id128,
-    Oid, account_vid, entry_mirrors, entry_vid,
+    Oid, PeriodRef, account_vid, entry_mirrors, entry_vid,
 };
 use fa_policy::principal_key::{KeyError, SCHEME_ED25519};
 use fa_policy::sod::{AuthorityGraph, AuthorityVertex, SodBypassViolation, SodGraphProof};
@@ -2370,6 +2370,149 @@ pub(crate) fn payload_reach_in_branch(
     )
 }
 
+/// Validate a control publication against the canonical scope/class contract
+/// in `registries/entry_classes.toml` (`[[control_payload]]`, `fa-0hs4.18`).
+///
+/// Enforces:
+/// - the discriminant is registered and supported (`ErasureCut` refuses);
+/// - `class` is registered and listed in the discriminant's `allowed_classes`;
+/// - `Book`-scoped controls refuse any posting date or `effective_period`;
+/// - `Period`-scoped controls require a posting date (and `PeriodTransition`
+///   requires its named `effective_period`);
+/// - `DispositionDependent` controls (`ReservationRelease`) delegate posting
+///   date / period judgment to the disposition and authenticated Pending target.
+pub fn validate_control_scope(
+    class: EntryClass,
+    control: &ControlPayload,
+    posting_date: Option<DateDay>,
+    effective_period: Option<&PeriodRef>,
+) -> Result<fa_registry::ControlScope, Refusal> {
+    let classes = fa_registry::EntryClasses::embedded().map_err(|e| {
+        Refusal::new(
+            code::CLASS_NOT_IMPLEMENTED,
+            exit::REFUSAL,
+            format!("embedded entry_classes.toml failed to load: {e}"),
+            "registries/entry_classes.toml",
+            "rebuild with valid embedded registries",
+        )
+    })?;
+    let payloads = fa_registry::ControlPayloads::embedded(&classes).map_err(|e| {
+        Refusal::new(
+            code::CLASS_NOT_IMPLEMENTED,
+            exit::REFUSAL,
+            format!("embedded control_payload registry failed to load: {e}"),
+            "registries/entry_classes.toml",
+            "rebuild with valid embedded registries",
+        )
+    })?;
+    let Some(row) = payloads.by_tag(control.tag()) else {
+        return Err(Refusal::new(
+            code::CLASS_NOT_IMPLEMENTED,
+            exit::REFUSAL,
+            format!(
+                "control payload `{}` (tag {}) is not registered",
+                control.variant_name(),
+                control.tag()
+            ),
+            "registries/entry_classes.toml ([[control_payload]])",
+            "register the control discriminant before publishing it",
+        ));
+    };
+    if !row.supported {
+        return Err(Refusal::new(
+            code::CLASS_NOT_IMPLEMENTED,
+            exit::REFUSAL,
+            format!(
+                "control payload `{}` (tag {}) is not supported by this build",
+                row.name, row.tag
+            ),
+            "registries/entry_classes.toml ([[control_payload]].supported)",
+            "use a supported control payload",
+        ));
+    }
+    let Some(class_name) = class.name() else {
+        return Err(Refusal::new(
+            code::STRUCTURE,
+            exit::USAGE,
+            format!("entry class tag {} is not registered", class.0),
+            "registries/entry_classes.toml",
+            "use a registered control entry class",
+        ));
+    };
+    if !row
+        .allowed_classes
+        .iter()
+        .any(|allowed| allowed == class_name)
+    {
+        return Err(Refusal::new(
+            code::STRUCTURE,
+            exit::USAGE,
+            format!(
+                "control payload `{}` is not permitted under entry class `{class_name}` (allowed: {})",
+                row.name,
+                row.allowed_classes.join(", ")
+            ),
+            "registries/entry_classes.toml ([[control_payload]].allowed_classes)",
+            "publish the control under one of its registered entry classes",
+        ));
+    }
+    match row.scope {
+        fa_registry::ControlScope::Book => {
+            if posting_date.is_some() {
+                return Err(Refusal::new(
+                    code::STRUCTURE,
+                    exit::USAGE,
+                    format!(
+                        "Book-scoped control `{}` (`{class_name}`) must not carry a posting date",
+                        row.name
+                    ),
+                    "plan §7.1, registries/entry_classes.toml (scope = book)",
+                    "omit the posting date when publishing a Book-scoped control",
+                ));
+            }
+            if effective_period.is_some() {
+                return Err(Refusal::new(
+                    code::STRUCTURE,
+                    exit::USAGE,
+                    format!(
+                        "Book-scoped control `{}` (`{class_name}`) must not carry an effective_period",
+                        row.name
+                    ),
+                    "plan §7.1, registries/entry_classes.toml (scope = book)",
+                    "omit effective_period when publishing a Book-scoped control",
+                ));
+            }
+        }
+        fa_registry::ControlScope::Period => {
+            if posting_date.is_none() {
+                return Err(Refusal::new(
+                    code::STRUCTURE,
+                    exit::USAGE,
+                    format!(
+                        "Period-scoped control `{}` (`{class_name}`) requires a posting date",
+                        row.name
+                    ),
+                    "plan §7.1, registries/entry_classes.toml (scope = period)",
+                    "supply the period's registered effective date",
+                ));
+            }
+            if matches!(control, ControlPayload::PeriodTransition { .. })
+                && effective_period.is_none()
+            {
+                return Err(Refusal::new(
+                    code::STRUCTURE,
+                    exit::USAGE,
+                    "PeriodTransition requires its named effective_period",
+                    "plan §7.1, §7.3 (PeriodTransition resolves against its named period)",
+                    "name the target period in effective_period",
+                ));
+            }
+        }
+        fa_registry::ControlScope::DispositionDependent => {}
+    }
+    Ok(row.scope)
+}
+
 /// Whether the entry at `vid` lies wholly inside the capability's scope,
 /// decided from its metadata alone (WhiteCreek 3575/3582): the ENTRY label,
 /// the class and `_fa_effective_day` mirrors and each leg vertex's `account_ref`
@@ -2416,16 +2559,52 @@ pub fn entry_in_scope_by_metadata<V: asupersync::fs::Vfs + Clone>(
         None
     };
     let day = match txn.vertex_property(db, vid, property::FA_EFFECTIVE_DAY)? {
-        Some(CanonicalScalar::Int(d)) => DateDay(
-            i32::try_from(d)
-                .map_err(|_| KernelError::Corrupt(format!("entry _fa_effective_day {d}")))?,
-        ),
+        Some(CanonicalScalar::Int(d)) => {
+            Some(DateDay(i32::try_from(d).map_err(|_| {
+                KernelError::Corrupt(format!("entry _fa_effective_day {d}"))
+            })?))
+        }
+        None => {
+            // An undated Book-scoped control intentionally omits `_fa_effective_day`
+            // (plan §7.1, `fa-0hs4.18`). Verify the class mirror actually names a
+            // registered Book-scoped control before admitting without a day; any
+            // Period-scoped entry missing its mirror remains corrupt.
+            let mirror_class = match class {
+                Some(class) => class,
+                None => match txn.vertex_property(db, vid, property::CLASS)? {
+                    Some(CanonicalScalar::Int(tag)) => u16::try_from(tag)
+                        .ok()
+                        .map(EntryClass)
+                        .filter(|c| c.name().is_some())
+                        .ok_or_else(|| {
+                            KernelError::Corrupt(format!("entry class mirror: {tag}"))
+                        })?,
+                    other => {
+                        return Err(KernelError::Corrupt(format!(
+                            "entry class mirror: {other:?}"
+                        )));
+                    }
+                },
+            };
+            if !mirror_class.is_book_scoped_control() {
+                return Err(KernelError::Corrupt(
+                    "entry _fa_effective_day mirror: None".into(),
+                ));
+            }
+            // Undated Book-scoped controls never satisfy account, period, or
+            // effective-date posting caveats; they require whole-book (or
+            // class-only) read authority.
+            return Ok(capability.accounts().is_none()
+                && capability.periods().is_none()
+                && capability.effective_bound().is_none());
+        }
         other => {
             return Err(KernelError::Corrupt(format!(
                 "entry _fa_effective_day mirror: {other:?}"
             )));
         }
     };
+    let day = day.expect("returned early for undated Book-scoped controls");
     let mut legs: Vec<VId> = Vec::new();
     for ordinal in 0..=u16::MAX {
         let leg = crate::rows::leg_vid(vid, ordinal);
@@ -2861,16 +3040,10 @@ fn scoped_entry_metadata<V: asupersync::fs::Vfs + Clone>(
             Ok(day) => Some(DateDay(day)),
             Err(_) => return Ok(None),
         },
-        // These are the only classes with registered undated book controls.
-        // The canonical mirror check distinguishes PeriodCreation from
-        // other SchemaControl records whose date mirror was damaged.
-        None if matches!(
-            class,
-            EntryClass::CLOSE_CONTROL | EntryClass::SCHEMA_CONTROL
-        ) =>
-        {
-            None
-        }
+        // Any registered Book-scoped control class may omit `_fa_effective_day`
+        // under scope-aware v2 (and v1 PeriodCreation). The canonical mirror check
+        // distinguishes lawful undated controls from a damaged dated entry.
+        None if class.is_book_scoped_control() => None,
         _ => return Ok(None),
     };
     let linked = txn.neighbours(db, vid, relation::HAS_LEG)?;

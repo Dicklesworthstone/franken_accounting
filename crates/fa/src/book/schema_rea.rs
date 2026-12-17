@@ -22,6 +22,22 @@ impl Book {
         )))
     }
 
+    /// Install a chart as an undated Book-scoped v2 `SchemaControl` (`fa-0hs4.18`):
+    /// requires no posting period, writes zero date bytes on disk, and emits no
+    /// `_fa_effective_day` mirror.
+    pub fn install_chart_undated(
+        &mut self,
+        accounts: &[AccountSpec],
+        principal: VId,
+        idempotency_key: &[u8],
+        capability: &fa_journal::Capability,
+    ) -> Outcome<ChartInstalled> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.install_chart_undated(
+            &purposes, accounts, principal, idempotency_key, capability,
+        )))
+    }
+
     /// Open a new account as a journaled `SchemaChange` (`kind = 2`, plan §5.6).
     #[allow(clippy::too_many_arguments)]
     pub fn open_account(

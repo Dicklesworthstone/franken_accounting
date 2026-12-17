@@ -242,6 +242,7 @@ pub fn declared_creation(
     if payload.class != EntryClass::SCHEMA_CONTROL
         || payload.book_id != book.book_id
         || payload.branch_id != Id128::TRUNK
+        || entry.posting_date().is_some()
         || payload.effective_date != DateDay(0)
         || payload.effective_period.is_some()
         || payload.document_date.is_some()
@@ -559,9 +560,8 @@ async fn prepare_creation<V: asupersync::fs::Vfs + Clone>(
         book_id: book.book_id,
         branch_id: Id128::TRUNK,
         class: EntryClass::SCHEMA_CONTROL,
-        // The v1 Entry container requires this scalar; the registered new
-        // control reserves zero as an uninterpreted wire placeholder. No
-        // effective-day mirror or posting period is created for it.
+        // Scope-aware v2 (`seal_v2(None, ...)`) writes zero date bytes on disk
+        // and emits no `_fa_effective_day` mirror or posting period.
         effective_date: DateDay(0),
         document_date: None,
         description,
@@ -587,7 +587,18 @@ async fn prepare_creation<V: asupersync::fs::Vfs + Clone>(
         extensions: Vec::new(),
         tags: Vec::new(),
     };
-    let digest = proposal.proposal_digest()?;
+    if let Some(control) = &proposal.control
+        && let Err(refusal) = policy::validate_control_scope(
+            proposal.class,
+            control,
+            None,
+            proposal.effective_period.as_ref(),
+        )
+    {
+        txn.abort();
+        return Ok(Err(refusal));
+    }
+    let digest = proposal.proposal_digest_v2(None)?;
     if let Err(refusal) = policy::authorize_approvals(
         &txn,
         db,
@@ -603,7 +614,7 @@ async fn prepare_creation<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(refusal));
     }
     let evid = creation_vid(book, fiscal_year);
-    let entry = proposal.seal(Vec::new(), None)?;
+    let entry = proposal.seal_v2(None, Vec::new(), None)?;
     let claimed = match crate::outcome::witness_named_key(
         &txn,
         db,
@@ -642,8 +653,12 @@ async fn prepare_creation<V: asupersync::fs::Vfs + Clone>(
             // Fresh encryption salts do not change a request's meaning.
             if stored.proposal_digest != entry.proposal_digest {
                 match (
-                    stored.proposal.semantic_digest(&book.seal_key),
-                    entry.proposal.semantic_digest(&book.seal_key),
+                    stored.semantic_digest_for_stored(&book.seal_key),
+                    entry.proposal.semantic_digest_for_major(
+                        stored.schema_major(),
+                        None,
+                        &book.seal_key,
+                    ),
                 ) {
                     (Ok(a), Ok(b)) if a == b => {}
                     (Ok(_), Ok(_)) => {
@@ -1255,6 +1270,8 @@ mod tests {
             crate::outcome::verify_period_creation_recorded(&h.db, &h.book, &control, &entry)
                 .unwrap()
         );
+        assert_eq!(entry.schema_major(), fa_model::SCHEMA_MAJOR_SCOPE_AWARE);
+        assert_eq!(entry.posting_date(), None);
         assert_eq!(entry.proposal.principal_ref, PRINCIPAL);
         assert_eq!(entry.proposal.class, EntryClass::SCHEMA_CONTROL);
         assert!(entry.proposal.effective_period.is_none());

@@ -4860,3 +4860,461 @@ fn competing_refusal_never_overwrites_committed_outcome_and_tampered_refusal_is_
         report.drift
     );
 }
+
+#[test]
+fn book_controls_do_not_require_or_fabricate_a_posting_period() {
+    use fa_model::{EntryScope, PeriodRef, SCHEMA_MAJOR_SCOPE_AWARE};
+
+    let runtime = RuntimeBuilder::new().build().expect("runtime");
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let ctx = PurposeContexts::narrow_runtime_root(&root);
+    let keys = DatabaseKeys::new(
+        [0x61; 32],
+        DatabaseSecurityNamespaceId([0x62; 32]),
+        [0x63; 32],
+    );
+    let mut db = runtime
+        .block_on(Database::open_memory(&ctx.commit(), keys))
+        .expect("open fresh book");
+    let units = UnitRegistry::with_defaults();
+    let usd = units.lookup("USD").unwrap();
+    let book_id = Id128([0x41; 16]);
+    let calendar = FiscalCalendar::monthly("cal-fresh", 1, 1).unwrap();
+    let spec = BookSpec {
+        book_id,
+        name: "Fresh Scope-Aware Co".into(),
+        base_unit: usd,
+        calendar: calendar.clone(),
+        time_zone_policy: Some(TimeZonePolicy::Utc),
+        entities: Vec::new(),
+        opening_date: None,
+    };
+    let symbols = SymbolTable::compiled();
+    runtime
+        .block_on(create_book(&mut db, &ctx, &spec, &units, &symbols))
+        .expect("create_book");
+    let book = BookContext {
+        book_id,
+        calendar,
+        units,
+        seal_key: SealKey([0x22; 32]),
+        symbols,
+    };
+
+    // 1. Fresh book starts with ZERO periods.
+    assert!(
+        fa_journal::genesis::list_periods(&db).unwrap().is_empty(),
+        "fresh book must have zero periods before Book-scoped controls commit"
+    );
+
+    let schema_cap = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+    let chart = vec![
+        AccountSpec {
+            code: "1000".into(),
+            name: "Cash".into(),
+            account_type: 1,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: UnitPolicy::Single(usd),
+            parent_code: None,
+            limit: None,
+        },
+        AccountSpec {
+            code: "6000".into(),
+            name: "Rent".into(),
+            account_type: 5,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: UnitPolicy::Single(usd),
+            parent_code: None,
+            limit: None,
+        },
+    ];
+    let seal_text = |text: &str, salt: u8| {
+        Erasable::seal(
+            &text.to_string(),
+            None,
+            &book.seal_key,
+            [salt; 32],
+            [salt.wrapping_add(1); 24],
+        )
+    };
+
+    // Book scope never confers schema_change as a universal permission:
+    // post-only, period-scoped, or account-scoped tokens refuse before writing.
+    let before_chart = db.frontier().unwrap();
+    for bad_cap in [
+        Capability::embedded(PRINCIPAL, &["post"]).unwrap(),
+        schema_cap.clone().for_periods(&["FY2026-P01"]).unwrap(),
+        schema_cap.clone().for_accounts(&["1000"]).unwrap(),
+    ] {
+        let refused = runtime
+            .block_on(install_chart_undated(
+                &mut db,
+                &ctx,
+                &book,
+                &chart,
+                PRINCIPAL,
+                b"fresh-chart-v2",
+                seal_text("fresh undated chart", 11),
+                &bad_cap,
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refused.exit, exit::SAFETY);
+        assert_eq!(db.frontier().unwrap(), before_chart);
+    }
+
+    // 2. Chart installs as an undated v2 Book-scoped control BEFORE any period exists.
+    let installed = runtime
+        .block_on(install_chart_undated(
+            &mut db,
+            &ctx,
+            &book,
+            &chart,
+            PRINCIPAL,
+            b"fresh-chart-v2",
+            seal_text("fresh undated chart", 11),
+            &schema_cap,
+        ))
+        .unwrap()
+        .expect("undated Book-scoped chart installs with zero periods");
+    assert_eq!(installed.accounts, 2);
+    assert!(
+        fa_journal::genesis::list_periods(&db).unwrap().is_empty(),
+        "installing a chart must not fabricate any posting period"
+    );
+
+    let chart_row = db.vertex(installed.control_entry).unwrap().unwrap();
+    let (chart_entry, _) = read_entry(&db, installed.control_entry).unwrap().unwrap();
+    assert_eq!(chart_entry.schema_major(), SCHEMA_MAJOR_SCOPE_AWARE);
+    assert_eq!(chart_entry.scope().unwrap(), EntryScope::Book);
+    assert_eq!(chart_entry.posting_date(), None);
+    assert_eq!(chart_entry.proposal.effective_period, None);
+    assert_eq!(
+        chart_entry.proposal_bytes().unwrap()[38],
+        0,
+        "v2 Book-scoped chart install writes 0u8 (no fabricated date bytes) at opt(DateDay)"
+    );
+    assert!(
+        fa_journal::rows::prop(&chart_row, property::FA_EFFECTIVE_DAY).is_none(),
+        "v2 Book-scoped chart install must omit _fa_effective_day mirror"
+    );
+
+    // Retry with resealed ciphertext is idempotent; conflicting chart content refuses.
+    let retried = runtime
+        .block_on(install_chart_undated(
+            &mut db,
+            &ctx,
+            &book,
+            &chart,
+            PRINCIPAL,
+            b"fresh-chart-v2",
+            seal_text("fresh undated chart", 19),
+            &schema_cap,
+        ))
+        .unwrap()
+        .expect("idempotent retry of undated chart install");
+    assert_eq!(retried, installed);
+    let mut conflicting_chart = chart.clone();
+    conflicting_chart[0].name = "Different Cash".into();
+    let conflict = runtime
+        .block_on(install_chart_undated(
+            &mut db,
+            &ctx,
+            &book,
+            &conflicting_chart,
+            PRINCIPAL,
+            b"fresh-chart-v2",
+            seal_text("fresh undated chart", 23),
+            &schema_cap,
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        (conflict.code, conflict.exit),
+        (code::IDEMPOTENCY_CONFLICT, exit::CONFLICT)
+    );
+
+    // 3. Fiscal-year period birth commits as an undated v2 Book-scoped control
+    //    before any posting period is open.
+    let (creation_seq, created_periods) = runtime
+        .block_on(create_periods(
+            &mut db,
+            &ctx,
+            &book,
+            2026,
+            PRINCIPAL,
+            seal_text("create FY2026", 31),
+            &schema_cap,
+        ))
+        .unwrap()
+        .expect("create_periods commits as undated v2 control");
+    assert!(!created_periods.is_empty());
+    let creation_vid = fa_journal::period_creation::creation_vid(&book, 2026);
+    let creation_row = db.vertex(creation_vid).unwrap().unwrap();
+    let (creation_entry, _) = read_entry(&db, creation_vid).unwrap().unwrap();
+    assert_eq!(creation_entry.schema_major(), SCHEMA_MAJOR_SCOPE_AWARE);
+    assert_eq!(creation_entry.scope().unwrap(), EntryScope::Book);
+    assert_eq!(creation_entry.posting_date(), None);
+    assert_eq!(creation_entry.proposal.effective_period, None);
+    assert_eq!(
+        creation_entry.proposal_bytes().unwrap()[38],
+        0,
+        "v2 Book-scoped period creation writes 0u8 (no fabricated date bytes)"
+    );
+    assert!(
+        fa_journal::rows::prop(&creation_row, property::FA_EFFECTIVE_DAY).is_none(),
+        "v2 Book-scoped period creation must omit _fa_effective_day mirror"
+    );
+
+    // 4. Control-only book verifies green and respects scoped reads.
+    assert!(verify_projections(&db, &book, None).unwrap().is_green());
+    assert!(verify_periods(&db, &book, None).unwrap().is_green());
+    let snapshot = fa_journal::chart::read_at(&db, &book, creation_seq).unwrap();
+    assert_eq!(snapshot.accounts().len(), 2);
+
+    let read_schema = Capability::embedded(PRINCIPAL, &["read"])
+        .unwrap()
+        .on_branch(Id128::TRUNK)
+        .unwrap()
+        .for_classes(&[EntryClass::SCHEMA_CONTROL])
+        .unwrap();
+    for ctrl_vid in [installed.control_entry, creation_vid] {
+        let got = fa_journal::policy::read_entry_scoped_at_head(
+            &mut db,
+            &ctx,
+            &book,
+            PRINCIPAL,
+            &read_schema,
+            ctrl_vid,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            got.is_some(),
+            "whole-book class-scoped reader observes undated control"
+        );
+
+        let date_bounded = read_schema
+            .clone()
+            .effective_through(DateDay::from_ymd(2026, 12, 31).unwrap());
+        let period_bounded = read_schema.clone().for_periods(&["FY2026-P01"]).unwrap();
+        let account_bounded = Capability::embedded(PRINCIPAL, &["read"])
+            .unwrap()
+            .for_accounts(&["1000"])
+            .unwrap();
+        for filtered in [&date_bounded, &period_bounded, &account_bounded] {
+            let hidden = fa_journal::policy::read_entry_scoped_at_head(
+                &mut db, &ctx, &book, PRINCIPAL, filtered, ctrl_vid,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                hidden.is_none(),
+                "date/period/account-scoped read must not turn undated Book control into a matched row"
+            );
+        }
+    }
+
+    // 5. Monetary entry without a posting date is refused at v2 sealing, and posting
+    //    into an unopened Future period is refused without moving the frontier.
+    let cash_vid = account_vid(book_id, "1000");
+    let rent_vid = account_vid(book_id, "6000");
+    let monetary_legs = vec![
+        LegPayload::simple(Side::Debit, rent_vid, Amount::new(usd, 500)),
+        LegPayload::simple(Side::Credit, cash_vid, Amount::new(usd, 500)),
+    ];
+    let monetary_proposal = EntryPayload {
+        schema_minor: 0,
+        book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::ORIGINAL,
+        effective_date: DateDay::from_ymd(2026, 3, 15).unwrap(),
+        document_date: None,
+        description: seal_text("monetary entry", 41),
+        effective_period: None,
+        unit_totals: EntryPayload::fold_unit_totals(&monetary_legs).unwrap(),
+        legs: monetary_legs,
+        control: None,
+        base_totals: None,
+        idempotency_key: b"monetary-before-open".to_vec(),
+        origin: EntryOrigin::Intent {
+            intent_kind: 1,
+            intent_oid: Oid([0x55; 32]),
+        },
+        principal_ref: PRINCIPAL,
+        session_ref: None,
+        evidence: Vec::new(),
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        tags: Vec::new(),
+        extensions: Vec::new(),
+    };
+    assert!(
+        monetary_proposal
+            .clone()
+            .seal_v2(None, Vec::new(), None)
+            .is_err(),
+        "ordinary monetary entry without a posting date must be refused in v2"
+    );
+
+    let head_before_post = db.frontier().unwrap();
+    let post_refusal = runtime
+        .block_on(post(
+            &mut db,
+            &ctx,
+            &book,
+            PostRequest {
+                proposal: monetary_proposal,
+                approvals: Vec::new(),
+                plan_certificate: None,
+                capability: Capability::embedded(PRINCIPAL, &["post"]).unwrap(),
+            },
+        ))
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(post_refusal.exit, exit::REFUSAL);
+    assert_eq!(db.frontier().unwrap(), head_before_post);
+
+    // 6. Registry-driven scope admission rejects Book controls with posting
+    //    date/period, PeriodTransition without required date/period, mismatched
+    //    classes, and unsupported ErasureCut.
+    let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+    let period_ref = PeriodRef {
+        calendar: book.calendar.id.clone(),
+        code: "FY2026-P03".into(),
+    };
+    let schema_ctrl = ControlPayload::SchemaChange {
+        kind: 1,
+        canonical_bytes: vec![1],
+    };
+    assert_eq!(
+        fa_journal::policy::validate_control_scope(
+            EntryClass::SCHEMA_CONTROL,
+            &schema_ctrl,
+            None,
+            None,
+        )
+        .unwrap(),
+        fa_registry::ControlScope::Book
+    );
+    assert!(
+        fa_journal::policy::validate_control_scope(
+            EntryClass::SCHEMA_CONTROL,
+            &schema_ctrl,
+            Some(day),
+            None,
+        )
+        .is_err(),
+        "Book control with posting date must be refused"
+    );
+    assert!(
+        fa_journal::policy::validate_control_scope(
+            EntryClass::SCHEMA_CONTROL,
+            &schema_ctrl,
+            None,
+            Some(&period_ref),
+        )
+        .is_err(),
+        "Book control with effective_period must be refused"
+    );
+    assert!(
+        fa_journal::policy::validate_control_scope(
+            EntryClass::PERIOD_CONTROL,
+            &schema_ctrl,
+            None,
+            None,
+        )
+        .is_err(),
+        "Book control under PeriodControl class must be refused"
+    );
+    let transition_ctrl = ControlPayload::PeriodTransition {
+        period_ref: period_ref.clone(),
+        from: PeriodState::Future.tag(),
+        to: PeriodState::Open.tag(),
+        reason_code: 0,
+        case_ref: None,
+    };
+    assert_eq!(
+        fa_journal::policy::validate_control_scope(
+            EntryClass::PERIOD_CONTROL,
+            &transition_ctrl,
+            Some(day),
+            Some(&period_ref),
+        )
+        .unwrap(),
+        fa_registry::ControlScope::Period
+    );
+    assert!(
+        fa_journal::policy::validate_control_scope(
+            EntryClass::PERIOD_CONTROL,
+            &transition_ctrl,
+            None,
+            Some(&period_ref),
+        )
+        .is_err(),
+        "PeriodTransition without posting date must be refused"
+    );
+    assert!(
+        fa_journal::policy::validate_control_scope(
+            EntryClass::PERIOD_CONTROL,
+            &transition_ctrl,
+            Some(day),
+            None,
+        )
+        .is_err(),
+        "PeriodTransition without effective_period must be refused"
+    );
+    assert!(
+        fa_journal::policy::validate_control_scope(
+            EntryClass::SCHEMA_CONTROL,
+            &transition_ctrl,
+            Some(day),
+            Some(&period_ref),
+        )
+        .is_err(),
+        "PeriodTransition under SchemaControl must be refused"
+    );
+    assert_eq!(
+        fa_journal::policy::validate_control_scope(
+            EntryClass::RESOLUTION,
+            &ControlPayload::ReservationRelease,
+            Some(day),
+            None,
+        )
+        .unwrap(),
+        fa_registry::ControlScope::DispositionDependent
+    );
+    let erasure_ctrl = ControlPayload::ErasureCut {
+        subject_ref: VId(99),
+        field_digests: vec![[0xbb; 32]],
+    };
+    assert!(
+        fa_journal::policy::validate_control_scope(
+            EntryClass::HOLD_CONTROL,
+            &erasure_ctrl,
+            None,
+            None,
+        )
+        .is_err(),
+        "unsupported ErasureCut must be refused"
+    );
+
+    // 7. Planted negative: injecting a rogue _fa_effective_day mirror onto an
+    //    undated Book control is detected as mirror drift.
+    let mut tamper = WriteBatch::new(relation::IN_BOOK);
+    tamper.set_vertex_property(
+        creation_vid,
+        property::FA_EFFECTIVE_DAY,
+        Some(CanonicalScalar::Int(i64::from(day.0))),
+    );
+    runtime
+        .block_on(db.write(&ctx.commit(), tamper))
+        .expect("plant mirror tamper");
+    assert!(
+        verify_periods(&db, &book, None).is_err(),
+        "rogue _fa_effective_day mirror on undated v2 period creation must fail verification"
+    );
+}
