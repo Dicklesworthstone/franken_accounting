@@ -874,7 +874,8 @@ fn period_close_rehearses_discovered_assets_and_fx_at_one_prefix() {
     let chart = write_file(
         "chart.json",
         r#"{"accounts":[
-            {"code":"1000","name":"Operating Cash","type":"Asset","unit":"USD","lower_bound":"0.00"},
+            {"code":"1000","name":"Operating Cash","type":"Asset","unit":"USD"},
+            {"code":"1010","name":"Reserve Cash","type":"Asset","unit":"USD","lower_bound":"0.00"},
             {"code":"1200","name":"EUR Receivable","type":"Asset","unit":"EUR"},
             {"code":"1290","name":"Receivable Valuation","type":"Asset","unit":"USD"},
             {"code":"1500","name":"Equipment","type":"Asset","unit":"USD"},
@@ -966,6 +967,24 @@ fn period_close_rehearses_discovered_assets_and_fx_at_one_prefix() {
     ok(
         &book,
         &["post", "--intent", &sale, "--evidence", &evidence, "--yes"],
+    );
+    let reserve_seed = write_file(
+        "reserve-seed.json",
+        r#"{"effective_date":"2026-01-10","idempotency_key":"reserve-seed","legs":[
+            {"side":"debit","account":"1010","amount":"100.00 USD"},
+            {"side":"credit","account":"3000","amount":"100.00 USD"}
+        ]}"#,
+    );
+    ok(
+        &book,
+        &[
+            "post",
+            "--intent",
+            &reserve_seed,
+            "--evidence",
+            &evidence,
+            "--yes",
+        ],
     );
     let csv = write_file(
         "operating-bank.csv",
@@ -1559,7 +1578,7 @@ fn period_close_rehearses_discovered_assets_and_fx_at_one_prefix() {
         let spend_json = format!(
             r#"{{"effective_date":"2026-01-20","idempotency_key":"{key}","legs":[
                 {{"side":"debit","account":"6200","amount":"{amount} USD"}},
-                {{"side":"credit","account":"1000","amount":"{amount} USD"}}
+                {{"side":"credit","account":"1010","amount":"{amount} USD"}}
             ]}}"#
         );
         let (status, planned) = fx_agent_with_input(

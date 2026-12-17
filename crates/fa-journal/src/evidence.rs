@@ -3465,7 +3465,7 @@ mod tests {
 fn third_party_signed_requires_trusted_key() {
     use asupersync::Budget;
     use asupersync::runtime::RuntimeBuilder;
-    use fa_model::{ApprovalRef, Erasable, SealKey, SymbolTable};
+    use fa_model::{Erasable, SealKey, SymbolTable};
     use fa_money::UnitRegistry;
     use fa_policy::{Capability, Profile};
     use fa_time::{DateDay, FiscalCalendar};
@@ -3559,15 +3559,7 @@ fn third_party_signed_requires_trusted_key() {
     let connector_tag = policy.grade_by_name("Connector").unwrap().tag;
     let agent_tag = policy.grade_by_name("AgentUpload").unwrap().tag;
 
-    let agent_cap = Capability::issued(
-        AGENT,
-        Profile::Agent,
-        book.book_id,
-        &["post"],
-        None,
-        fa_policy::Scope::default(),
-    )
-    .unwrap();
+    let agent_cap = Capability::new(AGENT, Profile::Agent, &[fa_policy::Op::Post], AGENT).unwrap();
 
     let statement_bytes = b"date,desc,amount\n2026-03-15,ACH Settlement,1500.00\n".to_vec();
     let commit = doc_commit(bank_kind, &statement_bytes);
@@ -3620,34 +3612,34 @@ fn third_party_signed_requires_trusted_key() {
         &wp_record,
         DateDay::from_ymd(2026, 3, 1).unwrap(),
         b"wp-gen-0",
-        Erasable::Clear("Activate bank TrustAnchorSet".into()),
+        Erasable::seal(
+            &"Activate bank TrustAnchorSet".to_string(),
+            None,
+            &book.seal_key,
+            [1; 32],
+            [2; 24],
+        ),
     )
     .unwrap();
-    let cap_prep = Capability::issued(
+    let cap_prep = Capability::new(
         PREPARER,
         Profile::Human,
-        book.book_id,
-        &["rule_change"],
-        None,
-        fa_policy::Scope::default(),
+        &[fa_policy::Op::RuleChange],
+        PREPARER,
     )
     .unwrap();
-    let cap_a = Capability::issued(
+    let cap_a = Capability::new(
         APPROVER_A,
         Profile::Human,
-        book.book_id,
-        &["approve"],
-        None,
-        fa_policy::Scope::default(),
+        &[fa_policy::Op::Approve],
+        APPROVER_A,
     )
     .unwrap();
-    let cap_b = Capability::issued(
+    let cap_b = Capability::new(
         APPROVER_B,
         Profile::Human,
-        book.book_id,
-        &["approve"],
-        None,
-        fa_policy::Scope::default(),
+        &[fa_policy::Op::Approve],
+        APPROVER_B,
     )
     .unwrap();
     let app_a = runtime
@@ -3681,16 +3673,7 @@ fn third_party_signed_requires_trusted_key() {
                 record: wp_record,
                 proposal: wp_proposal,
                 capability: cap_prep,
-                approvals: vec![
-                    ApprovalRef {
-                        approval_vid: app_a.vid,
-                        approved_digest: app_a.approved_digest,
-                    },
-                    ApprovalRef {
-                        approval_vid: app_b.vid,
-                        approved_digest: app_b.approved_digest,
-                    },
-                ],
+                approvals: vec![app_a.approval(), app_b.approval()],
                 publisher_public_key: PUBLISHER_PK,
             },
             |_| Ok(()),

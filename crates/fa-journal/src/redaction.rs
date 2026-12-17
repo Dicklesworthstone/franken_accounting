@@ -2191,24 +2191,15 @@ mod tests {
             ))
             .unwrap();
         let store = BlobStore::open(1, blob_dir).unwrap();
-        let counsel = Capability::issued(
+        let counsel = Capability::new(
             VId(10),
             Profile::Human,
-            book.book_id,
-            &["read", "privileged"],
-            None,
-            fa_policy::Scope::default(),
+            &[fa_policy::Op::Read, fa_policy::Op::Privileged],
+            VId(10),
         )
         .unwrap();
-        let reader = Capability::issued(
-            VId(11),
-            Profile::Human,
-            book.book_id,
-            &["read"],
-            None,
-            fa_policy::Scope::default(),
-        )
-        .unwrap();
+        let reader =
+            Capability::new(VId(11), Profile::Human, &[fa_policy::Op::Read], VId(11)).unwrap();
 
         // 1. Small governed BankStatement stays inline (`VIEW_VERSION = 1`).
         let small = doc(2 * CHUNK_BYTES + 17);
@@ -2234,12 +2225,13 @@ mod tests {
         else {
             panic!("bytes");
         };
+        let small_bytes = small_raw.as_slice();
         assert_eq!(
-            u16::from_le_bytes([small_raw[0], small_raw[1]]),
+            u16::from_le_bytes([small_bytes[0], small_bytes[1]]),
             VIEW_VERSION,
             "small view must remain inline VIEW_VERSION = 1"
         );
-        assert!(RedactedView::decode(small_raw).is_ok());
+        assert!(RedactedView::decode(small_bytes).is_ok());
 
         // 2. Oversized governed BankStatement (> 12 KiB, e.g. 128 KiB) stores
         //    canonical view in BlobStore with all dirents fenced before graph
@@ -2297,11 +2289,12 @@ mod tests {
         else {
             panic!("bytes");
         };
+        let ext_bytes = ext_raw.as_slice();
         assert_eq!(
-            u16::from_le_bytes([ext_raw[0], ext_raw[1]]),
+            u16::from_le_bytes([ext_bytes[0], ext_bytes[1]]),
             VIEW_EXTERNAL_VERSION
         );
-        assert!(ext_raw.len() < 256);
+        assert!(ext_bytes.len() < 256);
 
         // Idempotent repeat: zero graph writes, zero pending dirent ops.
         let after_first = db.frontier().unwrap();
