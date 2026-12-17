@@ -3093,8 +3093,8 @@ can still be recorded.
 
 An `analysis_comparison` with `matched: true` covers the selected accounts,
 currencies and date range. Trunk and draft replay have separate coordinates.
-The comparison supplies neither a snapshot certificate nor proof of which
-document was attached to each intent. A discrepancy exits 8. Inspect
+The comparison cannot certify a snapshot or establish which document
+was attached to each intent. A discrepancy exits 8. Inspect
 `entry_sample` for the first differing leg and physical source row.
 `missing_entries` and `extra_entries` count monetary differences separately
 from journal identity checks. Both can be zero on a failed comparison.
