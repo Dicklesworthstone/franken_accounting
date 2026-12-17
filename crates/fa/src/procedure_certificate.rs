@@ -384,7 +384,9 @@ fn pre_weekend_holiday_registry_text() -> Result<&'static str, Refusal> {
         ));
     }
     text.split_once(BOUNDARY)
-        .map(|(previous, _)| previous)
+        // c897ff9f appended a blank separator before the marker. Only that
+        // newline belongs to the new epoch. The old file's final LF is signed.
+        .and_then(|(prefix, _)| prefix.strip_suffix('\n'))
         .ok_or_else(|| invalid("the pre-weekend-holiday procedure registry is unavailable"))
 }
 

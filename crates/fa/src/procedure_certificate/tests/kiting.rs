@@ -405,6 +405,11 @@ fn foundation_upgrade_replays_kiting_on_its_published_registry() {
     assert_eq!(certified.certificate.registry, registry_digest().unwrap());
     let retained_document = pre_intercompany_registry_document().unwrap();
     let retained_text = pre_intercompany_registry_text().unwrap();
+    // The holiday separator changes the raw commitment despite identical TOML.
+    // Never admit the unissued variant alongside the original signed bytes.
+    let extra_lf = format!("{retained_text}\n");
+    let unpublished = raw_procedure_closure(&extra_lf, published_foundations()[0]);
+    assert_eq!(registry_versions(&unpublished).unwrap(), None);
     let cx = f.cx();
     for (foundations, (canonical_hex, raw_hex)) in
         published_foundations().into_iter().zip(commitments)
