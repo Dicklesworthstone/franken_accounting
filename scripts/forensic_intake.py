@@ -430,7 +430,11 @@ def report_header(rows, delimiter=None):
                 or tuple(names[:13]) == plaintext_oracle.CSV_COLUMNS or number > MAX_TABLE):
             break
         roles = {field(n) for n in names}
-        if ledger_profile(names)[0] or "date" in roles and ("amount" in roles or {"debit", "credit"} <= roles):
+        monetary = "amount" in roles or {"debit", "credit"} <= roles
+        # A journal can be identifiable before its date or amount label is
+        # mapped. Never guess which unknown column supplies the missing role.
+        journal = {"entry_id", "account"} <= roles and None in roles and ("date" in roles or monetary)
+        if ledger_profile(names)[0] or journal or ("date" in roles and monetary):
             return values, rows, dict(header_row=number, header=names, preamble=titles, preamble_count=len(titles))
         break
     return first[1], chain(pending, rows), {}
@@ -2654,6 +2658,8 @@ def issue_page(result, directory, code, cursor):
                 if "columns_template" in origin:
                     full.update(header=origin["header"], preamble=origin["preamble"],
                                 columns_template=origin["columns_template"])
+                    if origin.get("unmapped"):
+                        full.update(columns=origin["columns"], unmapped=origin["unmapped"])
                 else:
                     full["fix"] = "Resolve file and worksheet issues before selecting a header."
             if full["code"] == "invalid_amount" and "number_formats" in origin:

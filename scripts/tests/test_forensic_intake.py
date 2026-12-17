@@ -1061,6 +1061,43 @@ class IntakeTests(unittest.TestCase):
         self.add("copy.csv", raw)
         self.assertEqual(self.follow_intake(table["group_argv"], 8)["code"], "columns_mismatch")
 
+    def test_preamble_unfamiliar_journal_labels_require_explicit_mapping(self):
+        self.add("local.csv", "January totals\nEntry ID,Date,Account,Local,Dr/Cr,Party\n"
+                 "J1,03/04/2026,Cash,1.002,DR,P1\nJ1,03/04/2026,Sales,1.002,CR,P1\n")
+        self.add("dates.csv", "Journal\nEntry ID,When,Account,Amount,Currency\n"
+                 "J2,2026-04-03,Cash,10.02,USD\nJ2,2026-04-03,Sales,-10.02,USD\n")
+        self.add("contacts.csv", "Phone list\nEntry ID,Account,Name,Phone\nJ3,A,P1,1000\n")
+        cold = self.run_cli("--triage")
+        self.assertEqual(cold["counts"]["issues"].get("header_review"), 2)
+        review = self.follow_intake(cold["read_argv"] + cold["selector_argv"]["headers"])
+        dates, local = review["issues"]
+        self.assertEqual(dates["unmapped"], ["When"])
+        self.assertNotIn("date", dates["columns"])
+        self.assertEqual(local["unmapped"], ["Local", "Dr/Cr"])
+        self.assertNotIn("amount", local["columns"])
+        choices = [i["columns_template"] for i in review["issues"]]
+        self.assertEqual([c["fields"] for c in choices], [{}, {}])
+
+        def read():
+            return self.follow_intake(review["read_argv"] + ["--columns=" + json.dumps(c) for c in choices])
+
+        incomplete = read()
+        self.assertEqual(incomplete["counts"]["issues"]["unmapped_table"], 2)
+        self.assertNotIn("accounts_argv", incomplete)
+        self.assertNotIn("rehearsal", incomplete)
+        choices[0]["fields"] = {"date": "When"}
+        choices[1].update(fields={"amount": "Local"}, options={"date_order": "DMY", "unit": "KWD"},
+                          side=dict(column="Dr/Cr", debit="DR", credit="CR"))
+        approved = read()
+        self.assertEqual(approved["counts"]["import_candidates"], 0)
+        dates_file, local_file = approved["files"][1:]
+        for item, unit in ((dates_file, "USD"), (local_file, "KWD")):
+            group = self.follow_intake(item["tables"][0]["group_argv"])
+            self.assertEqual([r["signed_minor"] for r in group["rows"]], ["1002", "-1002"])
+            self.assertEqual([r["row"] for r in group["rows"]], [3, 4])
+            self.assertEqual({r["date"] for r in group["rows"]}, {"2026-04-03"})
+            self.assertEqual({r["unit"] for r in group["rows"]}, {unit})
+
     def test_preamble_review_pages_preserve_title_identity_without_expanding_transactions(self):
         for i in range(13):
             self.add(f"r{i:02}.csv", f"Monthly report {i}\n" + LEDGER.replace("J1", f"id{i}"))

@@ -2979,7 +2979,11 @@ to inspect the proposed `header` and each untrusted `preamble` cell by
 physical row and column without loading the transactions. Follow
 `next_argv` until null. Intake looks past at most eight single-cell text
 or empty padding rows for the first structured row with recognizable
-date and amount columns. It keeps the original line numbers,
+date and amount columns. A journal ID and account can also identify a
+table with one of those two roles missing. Compare `columns` with
+`unmapped` and supply the missing role in `columns_template.fields`.
+Approving the header alone leaves that table excluded.
+Intake keeps the original line numbers,
 including quoted line breaks and spreadsheet gaps. If every preceding
 cell belongs to the title, pass the complete `columns_template` with its
 proposed `header_row` to `--columns`. The choice applies only to that file
