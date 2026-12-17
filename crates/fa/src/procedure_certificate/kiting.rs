@@ -36,22 +36,23 @@ pub(super) fn capture<V: Vfs + Clone>(
     cx: &PurposeContexts,
     book: &fa_journal::BookContext,
     at: CommitSeq,
-) -> Result<Vec<NativeResultCertificate>, BookError> {
+) -> crate::Outcome<Vec<NativeResultCertificate>> {
     let mut inputs = Vec::with_capacity(COUNT);
     for statement in statements(at) {
         cx.query().checkpoint().map_err(BookError::Context)?;
-        let (_, native) = db
-            .execute_certified(
-                &cx.query(),
-                &statement,
-                &GqlParameters::new(),
-                book.symbols.clone(),
-                policy(),
-            )
-            .map_err(BookError::CertifiedRead)?;
+        let native = match crate::certificate::execute_certified_bounded(
+            db,
+            &cx.query(),
+            book,
+            &statement,
+            policy(),
+        )? {
+            Ok(native) => native,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         inputs.push(native);
     }
-    Ok(inputs)
+    Ok(Ok(inputs))
 }
 
 pub(super) fn validate(certificate: &ProcedureCertificate) -> Result<(), Refusal> {

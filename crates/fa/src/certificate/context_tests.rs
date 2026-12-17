@@ -846,3 +846,248 @@ fn statement_status_accepts_later_dimension_constraint_control() {
         }
     );
 }
+
+#[test]
+fn certified_read_row_and_record_budgets_refuse_at_exact_boundaries_and_never_exit_five() {
+    use fgdb::QueryResult;
+    use fgdb_gql::{GqlParameters, GqlQueryPolicy};
+
+    let mut h = Harness::new(SymbolTable::compiled().digest().0);
+    h.populate();
+    let cx = h.cx();
+    let at = h.head();
+    let selection: super::ReportSelection = super::TrialBalanceSelection::AsOf(day()).into();
+
+    let context = h.book.context().clone();
+
+    // Measure the exact largest native input row count for this book/selector.
+    let mut largest_stmt = String::new();
+    let mut max_rows = 0u64;
+    for stmt in super::statements(at, &selection) {
+        let (result, _) = h
+            .book
+            .db
+            .execute_certified(
+                &cx.query(),
+                &stmt,
+                &GqlParameters::new(),
+                context.symbols.clone(),
+                super::certified_read_policy(),
+            )
+            .unwrap();
+        let QueryResult::Rows { rows, .. } = result else {
+            panic!("expected rows from certified source query");
+        };
+        let count = rows.len() as u64;
+        if count > max_rows {
+            max_rows = count;
+            largest_stmt = stmt;
+        }
+    }
+    assert!(
+        max_rows >= 2,
+        "populated fixture must produce >= 2 rows on its largest source query, got {max_rows}"
+    );
+
+    let baseline = super::certify_selected_with_policy(
+        &h.book.db,
+        &cx,
+        &context,
+        selection.clone(),
+        Some(at),
+        None,
+        super::certified_read_policy(),
+    )
+    .unwrap()
+    .unwrap();
+
+    // cap - 1 usage (1 row of headroom: policy allows max_rows + 1): admitted.
+    let admitted_below = super::certify_selected_with_policy(
+        &h.book.db,
+        &cx,
+        &context,
+        selection.clone(),
+        Some(at),
+        None,
+        GqlQueryPolicy::new(
+            super::CERTIFIED_READ_MAX_RECORDS,
+            max_rows + 1,
+            super::CERTIFIED_READ_MAX_WORK_UNITS,
+            super::CERTIFIED_READ_MAX_SCRATCH_ENTRIES,
+        ),
+    )
+    .unwrap()
+    .expect("max_rows within cap - 1 headroom must admit");
+    assert_eq!(
+        admitted_below.certificate.output_digest,
+        baseline.certificate.output_digest
+    );
+
+    // Exact cap (policy allows exactly max_rows): admitted.
+    let admitted_exact = super::certify_selected_with_policy(
+        &h.book.db,
+        &cx,
+        &context,
+        selection.clone(),
+        Some(at),
+        None,
+        GqlQueryPolicy::new(
+            super::CERTIFIED_READ_MAX_RECORDS,
+            max_rows,
+            super::CERTIFIED_READ_MAX_WORK_UNITS,
+            super::CERTIFIED_READ_MAX_SCRATCH_ENTRIES,
+        ),
+    )
+    .unwrap()
+    .expect("exact max_rows == cap boundary must admit");
+    assert_eq!(
+        admitted_exact.certificate.output_digest,
+        baseline.certificate.output_digest
+    );
+
+    // cap + 1 rows over budget (policy allows max_rows - 1): typed FA-REF-188 refusal, exit 3 (never 5).
+    let row_refusal = super::certify_selected_with_policy(
+        &h.book.db,
+        &cx,
+        &context,
+        selection.clone(),
+        Some(at),
+        None,
+        GqlQueryPolicy::new(
+            super::CERTIFIED_READ_MAX_RECORDS,
+            max_rows - 1,
+            super::CERTIFIED_READ_MAX_WORK_UNITS,
+            super::CERTIFIED_READ_MAX_SCRATCH_ENTRIES,
+        ),
+    )
+    .expect("row-budget overflow must return a typed refusal, not BookError")
+    .expect_err("max_rows > row cap must refuse");
+    assert_eq!(row_refusal.code, crate::query::code::QUERY_PROFILE);
+    assert_eq!(row_refusal.exit, fa_journal::exit::REFUSAL);
+    assert_ne!(row_refusal.exit, fa_journal::exit::FOUNDATION);
+    assert!(
+        row_refusal.fix.contains("CERTIFIED_READ_MAX_ROWS")
+            && row_refusal.fix.contains("narrow the report scope"),
+        "fix must name limit and scope-narrowing alternative: {}",
+        row_refusal.fix
+    );
+
+    // Snapshot-record budget overflow: typed FA-REF-188 refusal, exit 3 (never 5).
+    let record_refusal = super::certify_selected_with_policy(
+        &h.book.db,
+        &cx,
+        &context,
+        selection,
+        Some(at),
+        None,
+        GqlQueryPolicy::new(
+            1,
+            super::CERTIFIED_READ_MAX_ROWS,
+            super::CERTIFIED_READ_MAX_WORK_UNITS,
+            super::CERTIFIED_READ_MAX_SCRATCH_ENTRIES,
+        ),
+    )
+    .expect("snapshot-record overflow must return a typed refusal, not BookError")
+    .expect_err("snapshot_records = 1 must refuse populated book");
+    assert_eq!(record_refusal.code, crate::query::code::QUERY_PROFILE);
+    assert_eq!(record_refusal.exit, fa_journal::exit::REFUSAL);
+
+    // BookError::CertifiedRead wrapper over a real native budget error also classifies
+    // to FA-REF-188 / exit 3 (never exit 5).
+    let raw_budget_err = h
+        .book
+        .db
+        .execute_certified(
+            &cx.query(),
+            &largest_stmt,
+            &GqlParameters::new(),
+            context.symbols.clone(),
+            GqlQueryPolicy::new(
+                super::CERTIFIED_READ_MAX_RECORDS,
+                max_rows - 1,
+                super::CERTIFIED_READ_MAX_WORK_UNITS,
+                super::CERTIFIED_READ_MAX_SCRATCH_ENTRIES,
+            ),
+        )
+        .expect_err("tight row cap must error in fgdb");
+    let wrapped = BookError::CertifiedRead(raw_budget_err);
+    assert_eq!(wrapped.exit(), fa_journal::exit::REFUSAL);
+    let wrapped_refusal = wrapped
+        .refusal()
+        .expect("BookError::CertifiedRead budget overflow must expose catalog refusal");
+    assert_eq!(wrapped_refusal.code, crate::query::code::QUERY_PROFILE);
+    assert_eq!(wrapped_refusal.exit, fa_journal::exit::REFUSAL);
+
+    // Planted negative control: genuine storage/read failures stay exit 5 (FOUNDATION)
+    // and are never misclassified as capacity refusals.
+    let genuine_read =
+        BookError::CertifiedRead(fgdb::QueryError::Read(ReadError::DeltaCursorRetired {
+            asked: CommitSeq(0),
+            retained_after: CommitSeq(1),
+            frontier: CommitSeq(2),
+        }));
+    assert_eq!(genuine_read.exit(), fa_journal::exit::FOUNDATION);
+    assert!(genuine_read.refusal().is_none());
+}
+
+#[test]
+fn substrate_row_storage_and_txn_budget_errors_return_catalog_refusals_never_exit_five() {
+    use fgdb::{WriteError, WriteTxnError};
+
+    let mut h = Harness::new(SymbolTable::compiled().digest().0);
+    let cx = h.cx();
+
+    // Trigger a genuine substrate single-row VertexStorageAdmission error (> 16 KiB).
+    let mut oversized = WriteBatch::new(relation::IN_BOOK);
+    oversized.create_vertex(
+        VId(0x9001),
+        vec![label::DOCUMENT],
+        vec![(
+            property::FA_PAYLOAD,
+            CanonicalScalar::Bytes(fgdb_types::BoundedBytes::new(vec![0x5a; 20_000]).unwrap()),
+        )],
+    );
+    let storage_err = h
+        .runtime
+        .block_on(h.book.db.write(&cx.commit(), oversized))
+        .expect_err("20 KiB inline vertex row must fail substrate row storage admission");
+    assert!(
+        matches!(storage_err, WriteError::VertexStorageAdmission { .. }),
+        "expected VertexStorageAdmission, got {storage_err:?}"
+    );
+    let direct_err = BookError::Kernel(fa_journal::KernelError::Write(storage_err));
+    assert_eq!(direct_err.exit(), fa_journal::exit::USAGE);
+    let direct_refusal = direct_err
+        .refusal()
+        .expect("VertexStorageAdmission must map to catalog refusal");
+    assert_eq!(direct_refusal.code, fa_journal::refusal::code::STRUCTURE);
+    assert_eq!(direct_refusal.exit, fa_journal::exit::USAGE);
+    assert!(direct_refusal.message.contains("single-row storage limit"));
+
+    // Transaction budget limits map to FA-REF-201 (exit 3), never exit 5.
+    let txn_cases = [
+        WriteTxnError::SavepointLimit { limit: 8 },
+        WriteTxnError::OrderedWriteBudgetExceeded {
+            limit: 100,
+            required: 101,
+        },
+    ];
+    for case in txn_cases {
+        let err = BookError::Kernel(fa_journal::KernelError::Txn(case));
+        assert_eq!(err.exit(), fa_journal::exit::REFUSAL);
+        let refusal = err
+            .refusal()
+            .expect("substrate txn budget limit must return catalog refusal");
+        assert_eq!(refusal.code, fa_journal::refusal::code::BATCH_BYTE_BUDGET);
+        assert_eq!(refusal.exit, fa_journal::exit::REFUSAL);
+    }
+
+    // Planted negative controls: genuine corruption or empty-batch errors stay exit 5.
+    for genuine in [
+        BookError::Kernel(fa_journal::KernelError::Corrupt("damaged row".into())),
+        BookError::Kernel(fa_journal::KernelError::Write(WriteError::EmptyBatch)),
+    ] {
+        assert_eq!(genuine.exit(), fa_journal::exit::FOUNDATION);
+        assert!(genuine.refusal().is_none());
+    }
+}

@@ -463,6 +463,9 @@ impl BookError {
     /// The exit class (plan §15.3).
     #[must_use]
     pub fn exit(&self) -> u8 {
+        if let Some(refusal) = self.refusal() {
+            return refusal.exit;
+        }
         match self {
             Self::Kernel(KernelError::EngagementSourceChanged { .. }) => fa_journal::exit::REFUSAL,
             Self::Registers(fa_registers::RegisterError::Capacity(_)) => fa_journal::exit::REFUSAL,
@@ -494,8 +497,9 @@ impl BookError {
     }
 
     /// When the error corresponds to a typed catalog refusal (e.g.
-    /// `FA-REF-155` key-file permissions, exit 4), return the structured
-    /// [`Refusal`].
+    /// `FA-REF-155` key-file permissions, exit 4; `FA-REF-188` native read
+    /// budget exceeded, exit 3; `FA-REF-100`/`FA-REF-201` substrate row or
+    /// transaction budget limits), return the structured [`Refusal`].
     #[must_use]
     pub fn refusal(&self) -> Option<Refusal> {
         match self {
@@ -515,6 +519,8 @@ impl BookError {
                     "review `fa engagement show {engagement:?} --json`; refresh affected carry-forwards oldest ancestor first with `fa engagement carry-forward {engagement:?} --from <reviewed prior engagement code> [--turned-around-source <source engagement>:N]... [--corrected-source <source engagement>:N]... --key <fresh key>`"
                 ),
             )),
+            Self::Kernel(error) => substrate_capacity_refusal(error),
+            Self::CertifiedRead(error) => certified_read_budget_refusal(error),
             Self::Registers(fa_registers::RegisterError::Capacity(diagnosis)) => {
                 Some(diagnosis.refusal())
             }
@@ -553,6 +559,133 @@ impl BookError {
             }
             _ => None,
         }
+    }
+}
+
+fn query_budget_detail(error: &fgdb::QueryError) -> Option<String> {
+    use fgdb::QueryError;
+    use fgdb_gql::GqlQueryError;
+
+    match error {
+        QueryError::Refused { source, .. } => query_budget_detail(source),
+        QueryError::Pattern(GqlQueryError::Rows(limit))
+        | QueryError::Aggregate(GqlQueryError::Rows(limit))
+        | QueryError::Set(GqlQueryError::Rows(limit))
+        | QueryError::Stream(GqlQueryError::Rows(limit))
+        | QueryError::EdgeStream(GqlQueryError::Rows(limit))
+        | QueryError::AggregateStream(GqlQueryError::Rows(limit))
+        | QueryError::EdgeAggregateStream(GqlQueryError::Rows(limit)) => Some(limit.to_string()),
+        QueryError::Pattern(GqlQueryError::Evaluator(limit))
+        | QueryError::Aggregate(GqlQueryError::Evaluator(limit))
+        | QueryError::Set(GqlQueryError::Evaluator(limit))
+        | QueryError::Stream(GqlQueryError::Evaluator(limit))
+        | QueryError::EdgeStream(GqlQueryError::Evaluator(limit))
+        | QueryError::AggregateStream(GqlQueryError::Evaluator(limit))
+        | QueryError::EdgeAggregateStream(GqlQueryError::Evaluator(limit)) => {
+            Some(limit.to_string())
+        }
+        QueryError::TransactionPattern(inner) => match inner.as_ref() {
+            GqlQueryError::Rows(limit) => Some(limit.to_string()),
+            GqlQueryError::Evaluator(limit) => Some(limit.to_string()),
+            _ => None,
+        },
+        QueryError::TransactionAggregate(inner) => match inner.as_ref() {
+            GqlQueryError::Rows(limit) => Some(limit.to_string()),
+            GqlQueryError::Evaluator(limit) => Some(limit.to_string()),
+            _ => None,
+        },
+        QueryError::TransactionSet(inner) => match inner.as_ref() {
+            GqlQueryError::Rows(limit) => Some(limit.to_string()),
+            GqlQueryError::Evaluator(limit) => Some(limit.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Classify a native GQL read-budget or evaluator-limit error as a typed
+/// `FA-REF-188` refusal (exit 3) rather than a foundation failure (exit 5),
+/// while leaving genuine storage/read/interruption errors as `None`
+/// (`fa-7mhm`, `fa-vdc`).
+pub(crate) fn certified_read_budget_refusal(error: &fgdb::QueryError) -> Option<Refusal> {
+    let detail = query_budget_detail(error)?;
+    Some(Refusal::new(
+        crate::query::code::QUERY_PROFILE,
+        fa_journal::exit::REFUSAL,
+        format!("certified native read exceeded its registered execution budget ({detail})"),
+        "plan §13.6 / §15.5; fa-7mhm / fa-vdc (bounded native closure read budget)",
+        format!(
+            "narrow the report scope (period, account subtree, effective range, or earlier known-at sequence) so each certified native read stays within CERTIFIED_READ_MAX_RECORDS ({}) and CERTIFIED_READ_MAX_ROWS ({}), or read uncertified registers via `fa tb` / `fa gl detail --stream`",
+            crate::certificate::CERTIFIED_READ_MAX_RECORDS,
+            crate::certificate::CERTIFIED_READ_MAX_ROWS,
+        ),
+    ))
+}
+
+/// Classify substrate row-storage and transaction-budget limits as typed
+/// catalog refusals (never exit 5 foundation failures), while leaving genuine
+/// storage/I/O/corruption errors as `None` (`fa-7mhm`).
+fn substrate_capacity_refusal(error: &KernelError) -> Option<Refusal> {
+    use fgdb::{WriteError, WriteTxnError};
+
+    match error {
+        KernelError::Write(WriteError::VertexStorageAdmission { vid, source })
+        | KernelError::Txn(WriteTxnError::Write(WriteError::VertexStorageAdmission {
+            vid,
+            source,
+        })) => Some(Refusal::new(
+            fa_journal::refusal::code::STRUCTURE,
+            fa_journal::exit::USAGE,
+            format!(
+                "vertex {:032x} exceeds the substrate single-row storage limit: {source}",
+                vid.0
+            ),
+            "plan §4.2 / §5.8; fa-7mhm / fa-nd7g (substrate single-row storage bound)",
+            "split the payload into smaller entries or chunks, or store oversized attachments via chunked object routes (`fa document add`)",
+        )),
+        KernelError::Write(WriteError::EdgeStorageAdmission { eid, source })
+        | KernelError::Txn(WriteTxnError::Write(WriteError::EdgeStorageAdmission {
+            eid,
+            source,
+        })) => Some(Refusal::new(
+            fa_journal::refusal::code::STRUCTURE,
+            fa_journal::exit::USAGE,
+            format!(
+                "edge {:032x} exceeds the substrate single-row sidecar storage limit: {source}",
+                eid.0
+            ),
+            "plan §4.2 / §5.8; fa-7mhm (substrate edge-row storage bound)",
+            "split the mutation or reduce per-edge properties so each edge sidecar row stays within the substrate row limit",
+        )),
+        KernelError::Txn(WriteTxnError::OrderedWriteBudgetExceeded { limit, required }) => {
+            Some(Refusal::new(
+                fa_journal::refusal::code::BATCH_BYTE_BUDGET,
+                fa_journal::exit::REFUSAL,
+                format!(
+                    "transaction required {required} ordered write rows, exceeding the substrate limit of {limit}"
+                ),
+                "plan §5.8; fa-7mhm (substrate ordered write budget)",
+                "split the operation into smaller batches (`fa batch <batch.json>`) so each transaction stays within the ordered write budget",
+            ))
+        }
+        KernelError::Txn(WriteTxnError::SavepointLimit { limit }) => Some(Refusal::new(
+            fa_journal::refusal::code::BATCH_BYTE_BUDGET,
+            fa_journal::exit::REFUSAL,
+            format!("transaction reached the substrate savepoint limit of {limit}"),
+            "plan §5.8; fa-7mhm (substrate savepoint budget)",
+            "split the operation into smaller batches so nested savepoints stay within the substrate limit",
+        )),
+        KernelError::Write(WriteError::RootCapacity(exceeded))
+        | KernelError::Txn(WriteTxnError::Write(WriteError::RootCapacity(exceeded))) => {
+            Some(Refusal::new(
+                fa_journal::refusal::code::BATCH_BYTE_BUDGET,
+                fa_journal::exit::REFUSAL,
+                format!("transaction exceeded substrate partition root capacity: {exceeded}"),
+                "plan §5.8; fa-7mhm (substrate partition root capacity)",
+                "split the batch into smaller commits (`fa batch <batch.json>`) so each commit stays within the partition root reference ceiling",
+            ))
+        }
+        _ => None,
     }
 }
 

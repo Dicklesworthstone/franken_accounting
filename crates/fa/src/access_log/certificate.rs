@@ -18,9 +18,7 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, VId};
 
 use super::RecordedAccess;
-use crate::{
-    AsyncBook, BookError, Outcome, ReportCertificate, ReportSelection, TrialBalanceSelection,
-};
+use crate::{AsyncBook, Outcome, ReportCertificate, ReportSelection, TrialBalanceSelection};
 
 pub const ACCESS_LOG_CERTIFICATE_FORMAT: &[u8] = b"fa:access-log-certificate:v1";
 pub const ACCESS_LOG_OUTPUT_FORMAT: &str = "fa:access-log:v1";
@@ -244,8 +242,7 @@ fn statement(at: CommitSeq) -> String {
 }
 
 fn policy() -> GqlQueryPolicy {
-    // The same bounded native closure budget as ordinary report certificates.
-    GqlQueryPolicy::new(10_000_000, 1_000_000, 256 * 1024 * 1024, 256 * 1024 * 1024)
+    crate::certificate::certified_read_policy()
 }
 
 impl AccessLogCertificate {
@@ -475,17 +472,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(source) => source.certificate,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let native = self.query(cx, |db, book| {
-            db.execute_certified(
+        let native = match self.query(cx, |db, book| {
+            crate::certificate::execute_certified_bounded(
+                db,
                 &cx.query(),
+                book,
                 &statement(report.known_at),
-                &GqlParameters::new(),
-                book.symbols.clone(),
                 policy(),
             )
-            .map(|(_, certificate)| certificate)
-            .map_err(BookError::CertifiedRead)
-        })?;
+        })? {
+            Ok(certificate) => certificate,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         let capability_commitment = match capability.commitment() {
             Ok(commitment) => commitment,
             Err(error) => return Ok(Err(invalid(error.to_string()))),

@@ -923,7 +923,7 @@ fn approval_statement(at: CommitSeq) -> String {
     )
 }
 fn policy() -> GqlQueryPolicy {
-    GqlQueryPolicy::new(10_000_000, 1_000_000, 256 * 1024 * 1024, 256 * 1024 * 1024)
+    crate::certificate::certified_read_policy()
 }
 fn raw_digest(domain: &[u8], bytes: &[u8]) -> [u8; 32] {
     let mut h = Hasher::new();
@@ -2392,21 +2392,31 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Ok(s) => s.certificate,
                 Err(r) => return Ok(Err(r)),
             };
-            let (_, approvals) = db
-                .execute_certified(
-                    &cx.query(),
-                    &approval_statement(source.known_at),
-                    &GqlParameters::new(),
-                    book.symbols.clone(),
-                    policy(),
-                )
-                .map_err(BookError::CertifiedRead)?;
+            let approvals = match crate::certificate::execute_certified_bounded(
+                db,
+                &cx.query(),
+                book,
+                &approval_statement(source.known_at),
+                policy(),
+            )? {
+                Ok(approvals) => approvals,
+                Err(r) => return Ok(Err(r)),
+            };
             let extended_inputs = if kiting_procedure {
-                kiting::capture(db, cx, book, source.known_at)?
+                match kiting::capture(db, cx, book, source.known_at)? {
+                    Ok(inputs) => inputs,
+                    Err(r) => return Ok(Err(r)),
+                }
             } else if bank_procedure {
-                bank::capture(db, cx, book, source.known_at)?
+                match bank::capture(db, cx, book, source.known_at)? {
+                    Ok(inputs) => inputs,
+                    Err(r) => return Ok(Err(r)),
+                }
             } else if extended::supported(&row.id, row.version) {
-                extended::capture(db, cx, book, source.known_at)?
+                match extended::capture(db, cx, book, source.known_at)? {
+                    Ok(inputs) => inputs,
+                    Err(r) => return Ok(Err(r)),
+                }
             } else {
                 Vec::new()
             };

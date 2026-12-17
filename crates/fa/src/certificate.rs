@@ -1665,10 +1665,49 @@ fn input_snapshot(at: CommitSeq, selection: &ReportSelection, index: usize) -> C
     at
 }
 
+/// Bounded native GQL execution limits shared by every certified-read
+/// producer (`ReportCertificate`, `ProcedureCertificate`,
+/// `AccessLogCertificate`, `ExternalFeedCertificate`; `fa-7mhm`, `fa-vdc`).
+/// Exceeding any bound returns a typed `FA-REF-188` refusal (exit 3), never a
+/// truncated certificate or an exit 5 foundation error.
+pub(crate) const CERTIFIED_READ_MAX_RECORDS: u64 = 10_000_000;
+pub(crate) const CERTIFIED_READ_MAX_ROWS: u64 = 1_000_000;
+pub(crate) const CERTIFIED_READ_MAX_WORK_UNITS: u64 = 256 * 1024 * 1024;
+pub(crate) const CERTIFIED_READ_MAX_SCRATCH_ENTRIES: u64 = 256 * 1024 * 1024;
+
+pub(crate) const fn certified_read_policy() -> GqlQueryPolicy {
+    GqlQueryPolicy::new(
+        CERTIFIED_READ_MAX_RECORDS,
+        CERTIFIED_READ_MAX_ROWS,
+        CERTIFIED_READ_MAX_WORK_UNITS,
+        CERTIFIED_READ_MAX_SCRATCH_ENTRIES,
+    )
+}
+
+pub(crate) fn execute_certified_bounded<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    book: &BookContext,
+    statement: &str,
+    query_policy: GqlQueryPolicy,
+) -> Outcome<NativeResultCertificate> {
+    match db.execute_certified(
+        cx,
+        statement,
+        &GqlParameters::new(),
+        book.symbols.clone(),
+        query_policy,
+    ) {
+        Ok((_, certificate)) => Ok(Ok(certificate)),
+        Err(error) => match crate::book::certified_read_budget_refusal(&error) {
+            Some(refusal) => Ok(Err(refusal)),
+            None => Err(BookError::CertifiedRead(error)),
+        },
+    }
+}
+
 fn policy() -> GqlQueryPolicy {
-    // Bounded native execution: exceeding the closure budget is a typed source
-    // refusal, never a truncated certificate or an ungoverned eager fallback.
-    GqlQueryPolicy::new(10_000_000, 1_000_000, 256 * 1024 * 1024, 256 * 1024 * 1024)
+    certified_read_policy()
 }
 
 fn write_observation(w: &mut Writer, tick: &fa_time::TimeObservation) {
@@ -2288,6 +2327,26 @@ fn certify_selected<V: Vfs + Clone>(
     known_at: Option<CommitSeq>,
     time_selection: Option<fa_journal::InstantSelection>,
 ) -> Outcome<CertifiedReport> {
+    certify_selected_with_policy(
+        db,
+        cx,
+        book,
+        selection,
+        known_at,
+        time_selection,
+        certified_read_policy(),
+    )
+}
+
+fn certify_selected_with_policy<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &PurposeContexts,
+    book: &BookContext,
+    selection: ReportSelection,
+    known_at: Option<CommitSeq>,
+    time_selection: Option<fa_journal::InstantSelection>,
+    query_policy: GqlQueryPolicy,
+) -> Outcome<CertifiedReport> {
     let query = cx.query();
     query.checkpoint().map_err(BookError::Context)?;
     let selection = selection.normalize();
@@ -2339,15 +2398,11 @@ fn certify_selected<V: Vfs + Clone>(
     source_queries.extend(migration_storage_statements_at(db, at)?);
     for statement in source_queries {
         query.checkpoint().map_err(BookError::Context)?;
-        let (_, certificate) = db
-            .execute_certified(
-                &query,
-                &statement,
-                &GqlParameters::new(),
-                book.symbols.clone(),
-                policy(),
-            )
-            .map_err(BookError::CertifiedRead)?;
+        let certificate =
+            match execute_certified_bounded(db, &query, book, &statement, query_policy)? {
+                Ok(certificate) => certificate,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
         inputs.push(certificate);
     }
     let journal = match Journal::read(db, book, Some(at), None)? {
