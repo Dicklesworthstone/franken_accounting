@@ -1046,7 +1046,11 @@ impl Book {
                 task.completion.is_none()
                     && run.body.tasks.iter().any(|body| {
                         body.id == task.id
-                            && matches!(body.action, CloseTaskBodyAction::PromoteDraft { .. })
+                            && matches!(
+                                body.action,
+                                CloseTaskBodyAction::PromoteDraft { .. }
+                                    | CloseTaskBodyAction::PostRecurring(_)
+                            )
                     })
             })
             && let Err(refusal) =

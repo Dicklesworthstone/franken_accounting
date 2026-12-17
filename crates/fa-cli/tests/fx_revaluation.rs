@@ -838,6 +838,875 @@ fn reviewed_asset_and_fx_drafts_rehearse_at_one_recorded_prefix() {
 }
 
 #[test]
+fn period_close_rehearses_discovered_assets_and_fx_at_one_prefix() {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = loop {
+        let dir = std::env::temp_dir().join(format!(
+            "fa-combined-period-close-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => break dir,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => panic!("create combined close fixture {}: {error}", dir.display()),
+        }
+    };
+    let book = dir.join("book");
+    let write_file = |name: &str, content: &str| -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        path.display().to_string()
+    };
+    ok(
+        &book,
+        &[
+            "book",
+            "create",
+            "--name",
+            "Combined month-end close",
+            "--opening-date",
+            "2026-01-01",
+            "--time-zone",
+            "UTC",
+        ],
+    );
+    let chart = write_file(
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1000","name":"Operating Cash","type":"Asset","unit":"USD","lower_bound":"0.00"},
+            {"code":"1200","name":"EUR Receivable","type":"Asset","unit":"EUR"},
+            {"code":"1290","name":"Receivable Valuation","type":"Asset","unit":"USD"},
+            {"code":"1500","name":"Equipment","type":"Asset","unit":"USD"},
+            {"code":"1590","name":"Accumulated Depreciation","type":"Asset","normal_balance":"credit","unit":"USD"},
+            {"code":"2100","name":"Accrued Liabilities","type":"Liability","unit":"USD"},
+            {"code":"2200","name":"EUR Payable","type":"Liability","unit":"EUR"},
+            {"code":"2290","name":"Payable Valuation","type":"Liability","unit":"USD"},
+            {"code":"3000","name":"Capital","type":"Equity","unit":"USD"},
+            {"code":"4000","name":"EUR Revenue","type":"Revenue","unit":"EUR"},
+            {"code":"4010","name":"USD Revenue","type":"Revenue","unit":"USD"},
+            {"code":"4700","name":"Unrealized Gain","type":"Revenue","unit":"USD"},
+            {"code":"6000","name":"EUR Expense","type":"Expense","unit":"EUR"},
+            {"code":"6100","name":"Shared Overhead","type":"Expense","unit":"USD"},
+            {"code":"6200","name":"Rent Accrual","type":"Expense","unit":"USD"},
+            {"code":"6500","name":"Depreciation Expense","type":"Expense","unit":"USD"},
+            {"code":"6700","name":"Unrealized Loss","type":"Expense","unit":"USD"}
+        ]}"#,
+    );
+    ok(&book, &["chart", "import", &chart]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&book, &["period", "open", PERIOD]);
+    for cc in ["SHARED", "ENG", "SALES"] {
+        ok(
+            &book,
+            &["dimension", "add", "cost_center", cc, "--name", cc],
+        );
+    }
+    ok(&book, &["dimension", "require", "cost_center", "6100"]);
+
+    // Register a bank instrument and retain a reconciled period-end statement.
+    let bank_party = write_file(
+        "bank-party.json",
+        r#"{"code":"PARTY-OPERATING","kind":"Bank","name":"Operating bank"}"#,
+    );
+    ok(&book, &["party", "add", &bank_party]);
+    let bank_instrument = write_file(
+        "bank-instrument.json",
+        r#"{"code":"OPERATING","name":"Operating cash","kind":"BankAccount","unit":"USD","held_at":"PARTY-OPERATING","mirrors":"1000"}"#,
+    );
+    ok(&book, &["instrument", "add", &bank_instrument]);
+
+    let source_path = write_file("evidence.txt", "Retained invoices, lease and asset memos.");
+    let evidence_doc = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &source_path,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let evidence = text(data(&evidence_doc), "oid").to_string();
+
+    let routes = ok(
+        &book,
+        &[
+            "fx",
+            "routes",
+            "set",
+            "--route",
+            "1200:1290:4700",
+            "--route",
+            "2200:2290:6700",
+            "--effective-from",
+            "2026-01-01",
+            "--key",
+            "combined-fx-routes",
+            "--yes",
+        ],
+    );
+    let f = Fixture {
+        dir: dir.clone(),
+        book: book.clone(),
+        evidence: evidence.clone(),
+        routes,
+    };
+
+    // Seed operating cash sale and reconcile bank coverage at period end.
+    let sale = write_file(
+        "cash-sale.json",
+        r#"{"effective_date":"2026-01-10","idempotency_key":"cash-sale","legs":[
+            {"side":"debit","account":"1000","amount":"100.00 USD","memo":"SALE"},
+            {"side":"credit","account":"4010","amount":"100.00 USD","memo":"SALE"}
+        ]}"#,
+    );
+    ok(
+        &book,
+        &["post", "--intent", &sale, "--evidence", &evidence, "--yes"],
+    );
+    let csv = write_file(
+        "operating-bank.csv",
+        "sequence_number,instrument_id,currency,statement_date,opening_balance,closing_balance,booking_date,value_date,side,amount,counterparty,reference\n1,OPERATING-1,USD,2026-01-31,0.00,100.00,2026-01-10,2026-01-10,CRDT,100.00,Customer,SALE\n",
+    );
+    let imported = ok(
+        &book,
+        &[
+            "bank",
+            "import",
+            &csv,
+            "--bank-format",
+            "csv",
+            "--account",
+            "1000",
+        ],
+    );
+    let bank_manifest = text(data(&imported), "manifest_oid").to_string();
+    let matched = ok(
+        &book,
+        &[
+            "bank",
+            "match",
+            "--import",
+            &bank_manifest,
+            "--grant",
+            "privileged",
+        ],
+    );
+    let proposal = &rows(data(&matched), "proposals")[0];
+    let line_ordinal = integer(proposal, "line_ordinal").to_string();
+    let match_known_at = integer(data(&matched), "known_at").to_string();
+    ok(
+        &book,
+        &[
+            "bank",
+            "confirm",
+            "--import",
+            &bank_manifest,
+            "--line-ordinal",
+            &line_ordinal,
+            "--proposal-digest",
+            text(proposal, "proposal_digest"),
+            "--source-known-at",
+            &match_known_at,
+            "--proposer",
+            text(proposal, "proposer"),
+            "--as",
+            "bank-confirmer",
+            "--grant",
+            "privileged",
+        ],
+    );
+    let reconcile_at = head(&book).to_string();
+    ok(
+        &book,
+        &[
+            "bank",
+            "reconcile",
+            "--import",
+            &bank_manifest,
+            "--source-known-at",
+            &reconcile_at,
+            "--as",
+            "statement-reviewer",
+            "--grant",
+            "privileged",
+            "--yes",
+        ],
+    );
+
+    // Seed shared overhead for balance-derived allocation.
+    let shared_overhead = write_file(
+        "shared-overhead.json",
+        r#"{"effective_date":"2026-01-08","idempotency_key":"shared-overhead","legs":[
+            {"side":"debit","account":"6100","amount":"100.00 USD","dimensions":{"cost_center":"SHARED"}},
+            {"side":"credit","account":"2100","amount":"100.00 USD"}
+        ]}"#,
+    );
+    ok(
+        &book,
+        &[
+            "post",
+            "--intent",
+            &shared_overhead,
+            "--evidence",
+            &evidence,
+            "--yes",
+        ],
+    );
+
+    // Seed depreciable equipment and create its asset schedule.
+    let acquisition = write_file(
+        "close-asset.json",
+        r#"{"effective_date":"2026-01-05","idempotency_key":"combined-acquisition","legs":[
+            {"side":"debit","account":"1500","amount":"100.00 USD"},
+            {"side":"credit","account":"3000","amount":"100.00 USD"}
+        ]}"#,
+    );
+    let acquired = ok(
+        &book,
+        &[
+            "post",
+            "--intent",
+            &acquisition,
+            "--evidence",
+            &evidence,
+            "--yes",
+        ],
+    );
+    ok(
+        &book,
+        &[
+            "schedule",
+            "asset",
+            "create",
+            "press",
+            "--kind",
+            "depreciation",
+            "--acquisition",
+            text(data(&acquired), "vid"),
+            "--leg",
+            "0",
+            "--first-period",
+            PERIOD,
+            "--periods",
+            "3",
+            "--salvage",
+            "0.00 USD",
+            "--expense",
+            "6500",
+            "--accumulated",
+            "1590",
+            "--rounding-law",
+            "HalfEven",
+            "--date",
+            "2026-01-05",
+            "--key",
+            "combined-press",
+        ],
+    );
+
+    // Seed two FX-routed exposures (one nonzero delta, one zero-delta no-op) and retained closing rates.
+    f.post_source("combined-eur-receivable", false, "100.00");
+    f.post_source("combined-eur-payable", true, "50.00");
+    let closing_12 = f.closing_rate(12);
+    let closing_11 = f.closing_rate(11);
+    let rate_12 = format!("D:{}", text(data(&closing_12), "oid"));
+    let rate_11 = format!("D:{}", text(data(&closing_11), "oid"));
+
+    // Create an independently approved recurring accrual schedule and record period-end TimeEvidence.
+    let recurring_template = write_file(
+        "accrued-rent.json",
+        &format!(
+            r#"{{"effective_date":"2026-01-31","description":"Monthly rent accrual","idempotency_key":"accrued-rent-template","evidence":["{evidence}"],"legs":[{{"side":"debit","account":"6200","amount":"25.00 USD"}},{{"side":"credit","account":"2100","amount":"25.00 USD"}}]}}"#
+        ),
+    );
+    let recurring_plan_path = f.path("accrued-rent.plan");
+    let recurring_plan = ok(
+        &book,
+        &[
+            "schedule",
+            "recurring",
+            "create",
+            "accrued-rent",
+            "--template",
+            &recurring_template,
+            "--every-months",
+            "1",
+            "--month-end",
+            "ClampToMonthEnd",
+            "--end",
+            "2026-12-31",
+            "--dry-run",
+            "--plan-out",
+            &recurring_plan_path,
+        ],
+    );
+    let recurring_approval = ok(
+        &book,
+        &[
+            "approve",
+            "--proposal",
+            text(data(&recurring_plan), "proposal_digest"),
+            "--as",
+            "recurring-approver",
+        ],
+    );
+    ok(
+        &book,
+        &[
+            "schedule",
+            "recurring",
+            "create",
+            "accrued-rent",
+            "--plan",
+            &recurring_plan_path,
+            "--approval",
+            text(data(&recurring_approval), "approval_vid"),
+        ],
+    );
+    {
+        let keys = BookKeys::load(&book.join("book.keys")).unwrap();
+        let mut opened = Book::open_dir(&book, keys, Entropy::production()).unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+        let witness = fa_policy::Capability::embedded(VId(7), &["witness"]).unwrap();
+        let tick = fa_time::UtcInstant::parse("2026-01-31T12:00:00Z").unwrap();
+        runtime
+            .block_on(opened.record_tick(&cx, tick.unix_ns(), true, &witness))
+            .unwrap()
+            .unwrap();
+    }
+
+    // 1. Discover due assets, full FX rate inventory, and bank coverage at ONE recorded prefix.
+    let baseline_tb = ok(&book, &["tb", "--period", PERIOD]);
+    let checklist = ok(&book, &["close", "dry-run", "--period", PERIOD]);
+    let [charge] = rows(data(&checklist), "charges") else {
+        panic!("expected one due asset charge: {checklist:?}");
+    };
+    assert_eq!(text(charge, "amount"), "33.33 USD");
+    let discover_at = integer(data(&checklist), "known_at");
+    let discover_at_arg = discover_at.to_string();
+
+    let fx_inventory = ok(
+        &book,
+        &[
+            "close",
+            "fx-rates",
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &discover_at_arg,
+        ],
+    );
+    let scopes = rows(data(&fx_inventory), "scopes");
+    assert_eq!(
+        scopes.len(),
+        2,
+        "expected both EUR scopes: {fx_inventory:?}"
+    );
+    let scope_binding = |code: &str, rate_ref: &str| -> String {
+        let scope = scopes
+            .iter()
+            .find(|row| text(row, "account") == code)
+            .unwrap_or_else(|| panic!("missing scope {code}: {scopes:?}"));
+        format!("{}={rate_ref}", text(scope, "account_vid"))
+    };
+    let ar_binding = scope_binding("1200", &rate_12);
+    let ap_binding = scope_binding("2200", &rate_11);
+
+    let bank_inventory = ok(
+        &book,
+        &[
+            "close",
+            "bank-coverage",
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &discover_at_arg,
+        ],
+    );
+    assert_eq!(
+        rows(data(&bank_inventory), "manifest_oids"),
+        &[Json::Str(bank_manifest.clone())]
+    );
+
+    // 2. Missing inputs refuse explicitly without inferring evidence; zero-delta FX reports noop.
+    agent_ok(&f, &["draft", "new", "asset-close"]);
+    agent_ok(&f, &["draft", "new", "fx-close"]);
+    let before_refusals = head(&book);
+    let (status, missing_asset_ev) = fx_agent(
+        &f,
+        &["read", "post"],
+        &[
+            "close",
+            "stage-assets",
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &discover_at_arg,
+            "--draft",
+            "asset-close",
+            "--key",
+            "close-depreciation",
+        ],
+    );
+    assert_ne!(
+        status, 0,
+        "missing asset evidence must refuse: {missing_asset_ev:?}"
+    );
+    assert_eq!(head(&book), before_refusals);
+
+    let (status, missing_fx_binding) = fx_agent(
+        &f,
+        &["read", "post"],
+        &[
+            "close",
+            "stage-fx",
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &discover_at_arg,
+            "--draft",
+            "fx-close",
+            "--key",
+            "close-revaluation",
+            "--rate-binding",
+            &ar_binding,
+        ],
+    );
+    assert_eq!(
+        status, 2,
+        "incomplete FX bindings must refuse: {missing_fx_binding:?}"
+    );
+    assert_eq!(head(&book), before_refusals);
+
+    let prepared_fx = ok(
+        &book,
+        &[
+            "close",
+            "fx-rates",
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &discover_at_arg,
+            "--rate-binding",
+            &ar_binding,
+            "--rate-binding",
+            &ap_binding,
+        ],
+    );
+    assert_eq!(data(&prepared_fx).get("prepared"), Some(&Json::Bool(true)));
+    let prepared_scopes = rows(data(&prepared_fx), "scopes");
+    let ar_prepared = prepared_scopes
+        .iter()
+        .find(|row| text(row, "account") == "1200")
+        .unwrap();
+    assert_eq!(text(ar_prepared, "delta"), "10.00 USD");
+    let ap_prepared = prepared_scopes
+        .iter()
+        .find(|row| text(row, "account") == "2200")
+        .unwrap();
+    assert_eq!(
+        ap_prepared.get("noop"),
+        Some(&Json::Bool(true)),
+        "zero-delta scope must report an explicit no-op: {ap_prepared:?}"
+    );
+
+    // 3. Stage discovered asset charges, full FX inventory, and balance-derived allocation into drafts.
+    let asset_evidence = format!("{}=D:{evidence}", text(charge, "schedule_entry"));
+    let staged_asset = agent_ok(
+        &f,
+        &[
+            "close",
+            "stage-assets",
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &discover_at_arg,
+            "--draft",
+            "asset-close",
+            "--evidence",
+            &asset_evidence,
+            "--key",
+            "close-depreciation",
+        ],
+    );
+    assert_eq!(text(&staged_asset, "event"), "draft_planned");
+    let asset_entry = text(data(&staged_asset), "entry").to_string();
+
+    let staged_fx = agent_ok(
+        &f,
+        &[
+            "close",
+            "stage-fx",
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &discover_at_arg,
+            "--draft",
+            "fx-close",
+            "--key",
+            "close-revaluation",
+            "--rate-binding",
+            &ar_binding,
+            "--rate-binding",
+            &ap_binding,
+        ],
+    );
+    assert_eq!(text(&staged_fx, "event"), "draft_planned");
+    let fx_entry = text(data(&staged_fx), "entry").to_string();
+
+    let alloc_intent = write_file(
+        "alloc-overhead.json",
+        r#"{"source":"6100","dimensions":{"cost_center":"SHARED"},"effective_date":"2026-01-31","idempotency_key":"close-overhead-alloc","description":"Allocate shared January overhead","source_period":"FY2026-P01","unit":"USD","method":"largest_remainder","targets":[{"account":"6100","weight":3,"dimensions":{"cost_center":"ENG"}},{"account":"6100","weight":2,"dimensions":{"cost_center":"SALES"}}]}"#,
+    );
+    let alloc_review_path = f.path("alloc-overhead.review");
+    let alloc_driver_path = f.path("alloc-overhead.basis");
+    let alloc_review = ok(
+        &book,
+        &[
+            "allocate",
+            "--intent",
+            &alloc_intent,
+            "--review-out",
+            &alloc_review_path,
+            "--workpaper-out",
+            &alloc_driver_path,
+        ],
+    );
+    assert_eq!(text(data(&alloc_review), "total"), "100.00 USD");
+    ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &alloc_driver_path,
+            "--kind",
+            "Workpaper",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    ok(&book, &["draft", "new", "alloc-close"]);
+    let staged_alloc = ok(
+        &book,
+        &[
+            "allocate",
+            "--review",
+            &alloc_review_path,
+            "--digest",
+            text(data(&alloc_review), "review_digest"),
+            "--draft",
+            "alloc-close",
+        ],
+    );
+    assert_eq!(text(&staged_alloc, "event"), "draft_planned");
+    let alloc_entry = text(data(&staged_alloc), "entry").to_string();
+
+    // Trunk trial balance remains untouched after staging.
+    assert_eq!(
+        rows(data(&ok(&book, &["tb", "--period", PERIOD])), "rows"),
+        rows(data(&baseline_tb), "rows")
+    );
+
+    // 4. Assemble one combined CloseRun (recurring + asset + FX + allocation + bank + close)
+    //    and rehearse/certify it in one scratch book with exact statement deltas and replay.
+    let review_at = head(&book);
+    let review_at_arg = review_at.to_string();
+    let tasks = format!(
+        r#"[
+            {{"id":"recurring","post_recurring":{review_at}}},
+            {{"id":"asset","depends_on":["recurring"],"draft":"asset-close"}},
+            {{"id":"fx","depends_on":["asset"],"draft":"fx-close"}},
+            {{"id":"alloc","depends_on":["fx"],"draft":"alloc-close"}},
+            {{"id":"bank","depends_on":["alloc"],"verify_bank_instrument_coverage":true}},
+            {{"id":"finish","depends_on":["bank"],"transition":"close"}}
+        ]"#
+    );
+    let started = ok(
+        &book,
+        &[
+            "close",
+            "start",
+            "--run",
+            "month-end",
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &review_at_arg,
+            "--tasks",
+            &tasks,
+            "--as",
+            "close-controller",
+            "--grant",
+            "reconcile",
+        ],
+    );
+    assert_eq!(text(&started, "event"), "close_run");
+
+    let (code, events) = run_many(
+        &book,
+        &[
+            "close",
+            "dry-run",
+            "--run",
+            "month-end",
+            "--statement",
+            "balance-sheet",
+            "--statement",
+            "income-statement",
+            "--certify",
+            "--grant",
+            "reconcile",
+        ],
+        None,
+    );
+    assert_eq!(code, 0, "combined rehearsal must certify: {events:?}");
+    let [review, certificate] = events.as_slice() else {
+        panic!("expected combined close rehearsal and certificate: {events:?}");
+    };
+    assert_eq!(text(review, "event"), "close_run_rehearsal");
+    assert_eq!(
+        data(review).get("complete_on_trunk"),
+        Some(&Json::Bool(false))
+    );
+    let [
+        rec_task,
+        asset_task,
+        fx_task,
+        alloc_task,
+        bank_task,
+        finish_task,
+    ] = rows(data(review), "tasks")
+    else {
+        panic!("expected all 6 ordered close tasks: {review:?}");
+    };
+    assert_eq!(text(rec_task, "id"), "recurring");
+    assert_eq!(text(rec_task, "state"), "rehearsed");
+    assert_eq!(rows(rec_task, "entries").len(), 1);
+    for (task, id, expected_vid) in [
+        (asset_task, "asset", asset_entry.as_str()),
+        (fx_task, "fx", fx_entry.as_str()),
+        (alloc_task, "alloc", alloc_entry.as_str()),
+    ] {
+        assert_eq!(text(task, "id"), id);
+        assert_eq!(text(task, "state"), "rehearsed");
+        let [effect] = rows(task, "entries") else {
+            panic!("expected one native effect for {id}: {task:?}");
+        };
+        assert_eq!(text(effect, "vid"), expected_vid);
+    }
+    assert!(integer(rec_task, "recorded_at") < integer(asset_task, "recorded_at"));
+    assert!(integer(asset_task, "recorded_at") < integer(fx_task, "recorded_at"));
+    assert!(integer(fx_task, "recorded_at") < integer(alloc_task, "recorded_at"));
+    assert_eq!(text(bank_task, "id"), "bank");
+    assert_eq!(
+        text(bank_task, "state"),
+        "bank-instrument-coverage-verified"
+    );
+    let bank_cov = bank_task.get("bank_instrument_coverage").unwrap();
+    let [bank_row] = rows(bank_cov, "instruments") else {
+        panic!("expected one reconciled bank instrument: {bank_cov:?}");
+    };
+    assert_eq!(text(bank_row, "code"), "OPERATING");
+    assert_eq!(text(bank_row, "manifest_oid"), bank_manifest);
+    assert_eq!(text(finish_task, "id"), "finish");
+    assert_eq!(text(finish_task, "state"), "transition-review-required");
+    assert_eq!(text(finish_task, "transition"), "close");
+
+    for (account, expected_delta) in [
+        ("6200", "25.00 USD"),
+        ("6500", "33.33 USD"),
+        ("1590", "-33.33 USD"),
+        ("1290", "10.00 USD"),
+        ("4700", "-10.00 USD"),
+    ] {
+        let row = rows(data(review), "rows")
+            .iter()
+            .find(|row| text(row, "code") == account)
+            .unwrap_or_else(|| panic!("missing delta row for {account}: {review:?}"));
+        assert_eq!(text(row, "delta"), expected_delta, "account {account}");
+    }
+    let statements = rows(data(review), "statements");
+    assert_eq!(statements.len(), 2, "expected BS + IS: {review:?}");
+    let statement_defs: Vec<_> = statements
+        .iter()
+        .map(|stmt| text(stmt, "definition"))
+        .collect();
+    assert_eq!(statement_defs, vec!["balance-sheet", "income-statement"]);
+
+    let cert_locator = format!("C:{}", text(data(certificate), "oid"));
+    let replayed = ok(&book, &["replay", &cert_locator, "--grant", "reconcile"]);
+    assert_eq!(data(&replayed), data(review));
+    assert_eq!(
+        rows(data(&ok(&book, &["tb", "--period", PERIOD])), "rows"),
+        rows(data(&baseline_tb), "rows"),
+        "combined rehearsal must leave trunk accounting balances untouched"
+    );
+
+    // 5. Two interacting valid tasks cannot bypass a combined account lower bound.
+    for (draft, key) in [("spend-a", "limit-spend-a"), ("spend-b", "limit-spend-b")] {
+        agent_ok(&f, &["draft", "new", draft]);
+        let spend_json = format!(
+            r#"{{"effective_date":"2026-01-20","idempotency_key":"{key}","legs":[
+                {{"side":"debit","account":"6200","amount":"60.00 USD"}},
+                {{"side":"credit","account":"1000","amount":"60.00 USD"}}
+            ]}}"#
+        );
+        let (status, planned) = fx_agent_with_input(
+            &f,
+            &["read", "post"],
+            &[
+                "post",
+                "--intent",
+                "-",
+                "--evidence",
+                &evidence,
+                "--draft",
+                draft,
+            ],
+            Some(&spend_json),
+        );
+        assert_eq!(
+            status, 0,
+            "each 60.00 USD draft is individually valid: {planned:?}"
+        );
+    }
+    let limit_at = head(&book).to_string();
+    let limit_tasks = r#"[
+        {"id":"a","draft":"spend-a"},
+        {"id":"b","depends_on":["a"],"draft":"spend-b"}
+    ]"#;
+    ok(
+        &book,
+        &[
+            "close",
+            "start",
+            "--run",
+            "combined-limit",
+            "--period",
+            PERIOD,
+            "--as-known-at",
+            &limit_at,
+            "--tasks",
+            limit_tasks,
+            "--as",
+            "close-controller",
+        ],
+    );
+    let before_limit_check = head(&book);
+    let (status, refused_dry) = run(
+        &book,
+        &["close", "dry-run", "--run", "combined-limit"],
+        None,
+    );
+    assert_ne!(
+        status, 0,
+        "combined overspend must refuse rehearsal: {refused_dry:?}"
+    );
+    assert_eq!(
+        text(data(&refused_dry), "refusal_id"),
+        code::AVAILABILITY_LOWER,
+        "{refused_dry:?}"
+    );
+    assert_eq!(head(&book), before_limit_check);
+
+    let (status, refused_run) = run(
+        &book,
+        &[
+            "close",
+            "run",
+            "--run",
+            "combined-limit",
+            "--as",
+            "close-controller",
+            "--yes",
+        ],
+        None,
+    );
+    assert_ne!(
+        status, 0,
+        "combined overspend must refuse execution: {refused_run:?}"
+    );
+    assert_eq!(
+        text(data(&refused_run), "refusal_id"),
+        code::AVAILABILITY_LOWER,
+        "{refused_run:?}"
+    );
+    assert_eq!(
+        head(&book),
+        before_limit_check,
+        "preflight must stop before promoting spend-a"
+    );
+    let spend_a_state = ok(&book, &["draft", "show", "spend-a"]);
+    assert_eq!(
+        text(data(&spend_a_state).get("draft").unwrap(), "state"),
+        "open"
+    );
+
+    // 6. A later contributing posting invalidates the prior close review and requires rerun,
+    //    while historical replay of the retained certificate stays intact.
+    f.post_source("late-contributing-eur", false, "25.00");
+    let after_drift = head(&book);
+    let (status, stale_rehearsal) = run(
+        &book,
+        &[
+            "close",
+            "dry-run",
+            "--run",
+            "month-end",
+            "--grant",
+            "reconcile",
+        ],
+        None,
+    );
+    assert_eq!(
+        status, 6,
+        "contributing FX posting must invalidate rehearsal: {stale_rehearsal:?}"
+    );
+    assert_eq!(
+        text(data(&stale_rehearsal), "refusal_id"),
+        code::PLAN_INVALIDATED
+    );
+    assert_eq!(head(&book), after_drift);
+
+    let (status, stale_exec) = run(
+        &book,
+        &[
+            "close",
+            "run",
+            "--run",
+            "month-end",
+            "--rehearsal",
+            &cert_locator,
+            "--as",
+            "close-controller",
+            "--grant",
+            "reconcile",
+            "--yes",
+        ],
+        None,
+    );
+    assert_eq!(
+        status, 6,
+        "stale certified review must refuse execution: {stale_exec:?}"
+    );
+    assert_eq!(
+        text(data(&stale_exec), "refusal_id"),
+        code::PLAN_INVALIDATED
+    );
+    assert_eq!(head(&book), after_drift);
+
+    let historical_replay = ok(&book, &["replay", &cert_locator, "--grant", "reconcile"]);
+    assert_eq!(data(&historical_replay), data(review));
+}
+
+#[test]
 fn pinned_revaluation_refuses_late_evidence_and_stale_exposure_without_staging() {
     let f = Fixture::new();
     f.post_source("first-exposure", false, "100.00");
