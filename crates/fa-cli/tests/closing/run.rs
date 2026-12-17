@@ -2634,7 +2634,8 @@ fn close_statement_package_binds_run_receipts_and_issued_reports() {
 
     // 9. Later activity in a subsequent period does not mutate the completed
     //    package or its commitment digest.
-    ok(&f.book, &["period", "create", "--year", "2027", "--yes"]);
+    ok(&f.book, &["period", "create", "--fiscal-year", "2027"]);
+    ok(&f.book, &["period", "open", "FY2027-P01"]);
     let later = write(
         &f.dir,
         "later-2027.json",
