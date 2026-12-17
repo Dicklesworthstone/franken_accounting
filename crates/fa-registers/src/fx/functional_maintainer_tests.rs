@@ -153,11 +153,64 @@ fn functional_snapshot_bounds_precede_allocation_and_large_bodies_use_objects() 
     let stored = object::payload(ObjectKind::RegisterCheckpoint, &bytes).unwrap();
     assert!(stored.len() < object::CHUNK_BYTES);
     assert_eq!(Snapshot::decode(&bytes, BOOK, PERIOD).unwrap(), snapshot);
-    snapshot.state.pending_holds = (0..=MAX_BATCH_ENTRIES)
+    // Exact cap (MAX_BATCH_ENTRIES): functional snapshot encodes and round-trips cleanly.
+    snapshot.state.fold.pending = vec![cell(1, 1, 0, 1)];
+    snapshot.state.pending_holds = (0..MAX_BATCH_ENTRIES)
         .map(|index| ((CommitSeq(4), VId(index as u128)), [1; 32]))
         .collect();
     refresh(&mut snapshot.state).unwrap();
-    assert!(snapshot.encode().is_err());
+    let at_cap_bytes = snapshot
+        .encode()
+        .expect("exact MAX_BATCH_ENTRIES holds must encode");
+    assert_eq!(
+        Snapshot::decode(&at_cap_bytes, BOOK, PERIOD).unwrap(),
+        snapshot
+    );
+
+    // Cap + 1 (MAX_BATCH_ENTRIES + 1): encode returns typed PendingHoldLimit (FA-REF-198, exit 3),
+    // never ProjectionDrift (exit 5), matching maintainer::encode (fa-7apf / fa-7mhm).
+    snapshot
+        .state
+        .pending_holds
+        .insert((CommitSeq(4), VId(MAX_BATCH_ENTRIES as u128)), [1; 32]);
+    refresh(&mut snapshot.state).unwrap();
+    assert!(
+        matches!(
+            snapshot.encode(),
+            Err(RegisterError::PendingHoldLimit { ref period, count })
+                if period == PERIOD && count == MAX_BATCH_ENTRIES + 1
+        ),
+        "exceeding MAX_BATCH_ENTRIES pending holds must return PendingHoldLimit, not ProjectionDrift"
+    );
+
+    // Planted negative control: a stored snapshot whose encoded hold count exceeds
+    // MAX_BATCH_ENTRIES is corrupt storage and still decodes as ProjectionDrift.
+    let mut forged = at_cap_bytes;
+    let mut reader = Reader::new(&forged);
+    reader.fixed::<{ FORMAT.len() }>("fmt").unwrap();
+    reader.fixed::<16>("book").unwrap();
+    reader.fixed::<16>("branch").unwrap();
+    reader.str(MAX_PERIOD_REF_BYTES, "period").unwrap();
+    reader.u32("base").unwrap();
+    reader.fixed::<32>("spec").unwrap();
+    reader.u64("through").unwrap();
+    let _ = reader.opt("prev", read_reference).unwrap();
+    let _ = reader.opt("watermark", |r| r.u64("wm")).unwrap();
+    reader.u64("entries").unwrap();
+    reader.fixed::<32>("fold_digest").unwrap();
+    reader.fixed::<32>("posted_digest").unwrap();
+    let pos = reader.offset();
+    assert_eq!(
+        u32::from_le_bytes(forged[pos..pos + 4].try_into().unwrap()) as usize,
+        MAX_BATCH_ENTRIES,
+        "offset must locate the exact encoded pending-hold count"
+    );
+    forged[pos..pos + 4]
+        .copy_from_slice(&u32::try_from(MAX_BATCH_ENTRIES + 1).unwrap().to_le_bytes());
+    assert!(matches!(
+        Snapshot::decode(&forged, BOOK, PERIOD),
+        Err(RegisterError::ProjectionDrift(_))
+    ));
 }
 
 #[test]

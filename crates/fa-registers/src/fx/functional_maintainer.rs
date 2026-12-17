@@ -357,6 +357,12 @@ fn read_cells(
 
 impl Snapshot {
     fn encode(&self) -> Result<Vec<u8>, RegisterError> {
+        if self.state.pending_holds.len() > MAX_BATCH_ENTRIES {
+            return Err(RegisterError::PendingHoldLimit {
+                period: self.state.fold.period.clone(),
+                count: self.state.pending_holds.len(),
+            });
+        }
         validate(self)?;
         let state = &self.state;
         let fold = &state.fold;
