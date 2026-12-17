@@ -338,6 +338,7 @@ pub(super) fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 "draft_detail",
                 vec![
                     ("draft", draft_json(&view)),
+                    ("evidence_visible", Json::Bool(show_evidence)),
                     ("intents", Json::Arr(intents)),
                     ("promoted_entries", entries),
                 ],

@@ -3081,9 +3081,19 @@ Continue from the accepted batch's `next_argv` so no group is counted twice.
 Rehearsal checks each posting's source document ID, commitment and role
 against the original bytes read from the book. Before writing, the helper
 checks that `fa robot-docs schema draft_detail --json` exposes
-`draft_intent.evidence`. It checks the retained citations on append and
-retry. In `fa draft show NAME --json`, a null evidence list means access
-is restricted. An empty list means the intent has no citations.
+`draft_intent.evidence` and that `fa draft show NAME --json` reports
+`evidence_visible: true` for this token, even on an empty draft. It checks
+the same draft ID and retained citations on append and retry. A null
+evidence list means access is restricted. An empty list means the intent
+has no citations.
+
+If a single entry gets `FA-REF-213`, inspect the cited postings and the
+named draft under the same token. Stop if the event is the same or still
+uncertain. For a distinct event, add `--allow-duplicate "reason"` to that
+entry's pinned append command. Keep the original key and date. The helper
+checks the native acknowledgment and returns `duplicate_reason_sha256`
+for the trimmed UTF-8 reason. Keep the reason with the review. The helper
+never applies it to a batch or carries it into the next command.
 
 When the accepted batch has no next group, run
 `readback.source_ledger.compare.argv_prefix` with the same `--book`,

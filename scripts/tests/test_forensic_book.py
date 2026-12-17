@@ -126,13 +126,29 @@ class ForensicBook(unittest.TestCase):
 
     def test_refuse_competing_selectors_before_access(self):
         for option in ("--token", "--expect-manifest", "--expect-units", "--book", "--draft", "--expect-proposal",
-                       "--compare-ledger", "--ledger-page"):
+                       "--compare-ledger", "--ledger-page", "--allow-duplicate"):
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(book.main([option, "first", option + "=last"]), 2)
             error = json.loads(output.getvalue())
             self.assertIn(option + " only once", error["message"])
             self.assertNotIn("first", output.getvalue())
+
+    def test_duplicate_reason_requires_a_pinned_append_before_access(self):
+        base = [str(self.source), "--book", "absent", "--fa", "absent", "--token", "private-name",
+                "--expect-manifest", "0" * 64]
+        source = ["--document", "a" * 64]
+        append = [*source, "--draft", "case1", "--expect-proposal", "b" * 64]
+        for action, reason in [
+            (source, "preview"), (["--bank-preview", "--draft", "case1"], "statement"),
+            ([*source, "--draft", "case1", "--compare-ledger", "a" * 64], "comparison"),
+            (append, "   "), (append, "line\nbreak"), (append, "é" * 257), (append, "--grant"),
+        ]:
+            output = io.StringIO()
+            with self.subTest(action=action), redirect_stdout(output):
+                self.assertEqual(book.main([*base, *action, "--allow-duplicate=" + reason]), 2)
+            self.assertIn("--allow-duplicate", json.loads(output.getvalue())["message"])
+            self.assertNotIn("private-name", output.getvalue())
 
     def test_intake_hands_off_only_pinned_interpretations_before_book_access(self):
         def inspect():
@@ -675,6 +691,17 @@ class ForensicBook(unittest.TestCase):
                 book.require_citation_readback([changed], authority)
             self.assertEqual(error.exception.code, 4)
             self.assertIn("--fa PATH", error.exception.fix)
+        detail = dict(draft=dict(name="case1", draft="1" * 32), intents=[], evidence_visible=True)
+        show = dict(envelope, event="draft_detail", book="B", data=detail, warnings=[])
+        self.assertEqual(book.visible_draft([show], "B", authority, "case1"), detail)
+        for changed, code in [(dict(show, book="C"), 8), (dict(show, authority={}), 8),
+                              (dict(show, warnings=["partial"]), 8),
+                              (dict(show, data=dict(detail, evidence_visible=False)), 7),
+                              (dict(show, data=dict(detail, evidence_visible=1)), 4),
+                              (dict(show, data=dict(draft=detail["draft"], intents=[])), 4)]:
+            with self.assertRaises(book.Refused) as error:
+                book.visible_draft([changed], "B", authority, "case1")
+            self.assertEqual(error.exception.code, code)
 
     def test_source_ledger_never_changes_an_account_selector_or_omits_a_unit(self):
         raw = ("Entry ID,Date,Account,Amount,Currency\n"
@@ -1648,6 +1675,24 @@ class ForensicBook(unittest.TestCase):
                            "--entry-limit", "1", "--entry-offset", str(start)])
             return run([*preview["append"]["argv_prefix"], *access, "--draft", "case1"])
 
+        # Redaction contract 1 governs bank statements. This token can read
+        # a spreadsheet in full but could never verify a retained citation.
+        limited = self.root / "limited.token"
+        native("capability", "issue", "--holder", "test-agent", "--profile", "agent", "--op", "read",
+               "--op", "post", "--redaction", "1", "--out", limited, "--grant", "issue_capability",
+               "--grant", "read", "--grant", "post")
+        self.assertEqual(native("--token", limited, "document", "read", previous)["view"], "full")
+        self.assertIs(native("--token", limited, "draft", "show", "case1")["evidence_visible"], False)
+        empty = native("--token", token, "draft", "show", "case1")
+        self.assertIs(empty["evidence_visible"], True)
+        self.assertEqual(empty["intents"], [])
+        scan = run([sys.executable, "-B", book.intake.__file__, other])
+        plan = run([*scan["rehearsal"]["argv_prefix"], *access, "--document", previous,
+                    "--entry-limit", "1", "--entry-offset", "0"])
+        blocked = run([*plan["append"]["argv_prefix"], "--book", path, "--token", limited,
+                       "--fa", fa, "--draft", "case1"], 7)
+        self.assertIn("citations are withheld", blocked["message"])
+        self.assertEqual(native("--token", token, "draft", "show", "case1"), empty)
         stage(other, previous, 0)
         last = stage(self.source, selected, 1)
         show = ["--token", token, "draft", "show", "case1"]
@@ -1673,6 +1718,7 @@ class ForensicBook(unittest.TestCase):
                 native("capability", "issue", "--holder", "test-agent", "--profile", "agent", "--op", "read",
                        flag, value, "--out", confined, "--grant", "issue_capability", "--grant", "read")
                 bounded = native("--token", confined, "draft", "show", "case1")
+                self.assertIs(bounded["evidence_visible"], False)
                 self.assertEqual(bounded["intents"], [dict(i, evidence=None) for i in before["intents"]])
 
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
@@ -1774,13 +1820,36 @@ class ForensicBook(unittest.TestCase):
         oid = self.retain_and_issue(native, self.source, token)
         access = ["--book", path, "--token", token, "--fa", fa]
 
-        def append(source, doc, offset):
+        def append(source, doc, offset, *, distinct=None):
             scan = run([sys.executable, "-B", book.intake.__file__, source])
             args = [*scan["rehearsal"]["argv_prefix"], *access, "--document", doc,
                     "--entry-limit", "1", "--entry-offset", str(offset)]
-            return run([*run(args)["append"]["argv_prefix"], *access, "--draft", "case1"])
+            planned = run(args)
+            command = [*planned["append"]["argv_prefix"], *access, "--draft", "case1"]
+            if distinct is None:
+                return run(command)
+            before = native("--token", token, "draft", "show", "case1")
+            refusal = run(command, 3)
+            self.assertEqual(refusal["refusal_id"], "FA-REF-213")
+            self.assertIn("--allow-duplicate", refusal["fix"])
+            self.assertIn("append.argv_prefix", refusal["fix"])
+            self.assertNotIn(str(token), json.dumps(refusal))
+            self.assertEqual(native("--token", token, "draft", "show", "case1"), before)
+            result = run([*command, "--allow-duplicate", distinct])
+            self.assertEqual(result["proposal_sha256"], planned["proposal_sha256"])
+            self.assertEqual(result["duplicate_reason_sha256"], hashlib.sha256(distinct.encode()).hexdigest())
+            self.assertNotIn(distinct, json.dumps(result))
+            self.assertNotIn("--allow-duplicate", json.dumps(result))
+            return result
 
-        other_action = append(other, evidence, 0)["readback"]["source_ledger"]["compare"]
+        initial = native("--token", token, "draft", "show", "case1")
+        scan = run([sys.executable, "-B", book.intake.__file__, self.source])
+        both = run([*scan["rehearsal"]["argv_prefix"], *access, "--document", oid])
+        batch = [*both["append"]["argv_prefix"], *access, "--draft", "case1"]
+        self.assertIn("batch", run([*batch, "--allow-duplicate", "two sales"], 2)["message"])
+        self.assertEqual(native("--token", token, "draft", "show", "case1"), initial)
+        other_result = append(other, evidence, 0, distinct="Separate test sale other from the prior order")
+        other_action = other_result["readback"]["source_ledger"]["compare"]
         match = run([*other_action["argv_prefix"], *access])
         self.assertTrue(match["matched"])
         self.assertEqual((match["draft_lines"], match["trunk_lines"]), (4, 2))
@@ -1790,7 +1859,7 @@ class ForensicBook(unittest.TestCase):
         self.assertFalse(substituted["matched"])
         self.assertEqual((substituted["missing_entries"], substituted["extra_entries"]), (0, 0))
         self.assertEqual(substituted["intent_sample"][0]["entry_id"], "one")
-        append(self.source, oid, 0)
+        append(self.source, oid, 0, distinct="Separate test sale one from other and the prior order")
         extra = run(check, 8)
         self.assertEqual(extra["missing_intents"], 0)
         self.assertEqual(extra["extra_entries"], 1)

@@ -3,6 +3,8 @@
 Scan with forensic_intake.py first. Pass the same directory and options, the
 pinned manifest, unit registry digest and OID of each reviewed source held by the book. By default
 rehearse only. To append, repeat with --expect-proposal HEX --draft NAME.
+After FA-REF-213, inspect the existing entries. Only for a distinct event
+may you add --allow-duplicate REASON to that single-entry draft append.
 This tool never issues tokens, attests, creates accounts or promotes a draft.
 For workbooks and delimited text, start with the table's group_argv and
 use the returned rehearsal.argv_prefix with the retained original document.
@@ -49,9 +51,10 @@ import forensic_intake as intake
 
 
 class Refused(ValueError):
-    def __init__(self, message, fix, code=8):
+    def __init__(self, message, fix, code=8, *, refusal_id=None):
         super().__init__(message)
         self.fix, self.code = fix, code
+        self.refusal_id = refusal_id
 
 
 def digest(value):
@@ -207,6 +210,14 @@ def native_response(result, token, argv=()):
             # Avoid replacing letters inside commands when a relative path is one letter long.
             return re.sub(r"(?<![\w<-])" + re.escape(str(token)) + r"(?![\w>])", "<token file>", text)
 
+        if (result.returncode == 3 and error.get("refusal_id") == "FA-REF-213"
+                and argv[:4] == ("post", "--intent", "-", "--draft")):
+            raise Refused(redact(message),
+                          "Inspect the cited entries with fa entry show VID and fa draft show NAME using "
+                          "the same book and token. Stop for the same event or if uncertain. Only for a "
+                          "distinct event, add --allow-duplicate REASON to this exact single-entry "
+                          "append.argv_prefix with the same --draft, --book and --token.",
+                          3, refusal_id="FA-REF-213")
         fix = redact(fix)
         if size_limit:
             fix += (". For a table, run smaller_argv from the original group and review the new rehearsal. "
@@ -236,6 +247,26 @@ def require_citation_readback(rows, authority):
     raise Refused("fa cannot confirm draft citations",
                   "Set --fa PATH to a build with draft_intent.evidence in robot-docs schema draft_detail. "
                   "No append was requested.", 4)
+
+
+def visible_draft(rows, book, authority, name):
+    """A token can read an ungoverned spreadsheet yet have restricted draft visibility."""
+    if (len(rows) != 1 or rows[0].get("event") != "draft_detail" or rows[0].get("warnings") != []
+            or rows[0].get("book") != book or rows[0].get("authority") != authority):
+        raise Refused("unexpected draft response", "Inspect the named draft, issued token and native warnings.")
+    detail = rows[0]["data"]
+    draft = detail.get("draft")
+    if (not isinstance(draft, dict) or draft.get("name") != name or not isinstance(draft.get("draft"), str)
+            or not re.fullmatch("[0-9a-f]{32}", draft["draft"])):
+        raise Refused("unexpected draft identity", "Inspect fa draft show NAME with the same book and token.")
+    if detail.get("evidence_visible") is False:
+        raise Refused("draft citations are withheld",
+                      "Use an issued Agent token with unredacted whole-book read access. "
+                      "Inspect fa draft show NAME --json before retrying.", 7)
+    if detail.get("evidence_visible") is not True:
+        raise Refused("unknown draft citation visibility",
+                      "Set --fa PATH to a build exposing draft_detail.evidence_visible.", 4)
+    return detail
 
 
 CASH_PAGES = ("proposals", "outstanding", "date_suggestions")
@@ -900,16 +931,14 @@ def compare_ledger(args, scan, selection, book, authority, commitment, documents
         return rows[0]
 
     def draft_history():
-        return checked("draft_detail", invoke(args, "draft", "show", args.draft))["data"]
+        return visible_draft(invoke(args, "draft", "show", args.draft), book, authority, args.draft)
 
     history = draft_history()
-    draft = history.get("draft")
+    draft = history["draft"]
     intents = history.get("intents")
-    if (not isinstance(draft, dict) or draft.get("name") != args.draft or draft.get("state") != "open"
-            or not isinstance(draft.get("draft"), str) or not re.fullmatch("[0-9a-f]{32}", draft["draft"])
-            or not isinstance(intents, list) or type(draft.get("intents")) is not int
+    if (draft.get("state") != "open" or not isinstance(intents, list) or type(draft.get("intents")) is not int
             or draft["intents"] != len(intents) or not draft.get("owner")
-            or comparison_pin(commitment, authority, draft.get("draft")) != args.compare_ledger):
+            or comparison_pin(commitment, authority, draft["draft"]) != args.compare_ledger):
         raise Refused("comparison selection or draft changed", "Use compare.argv_prefix from the last accepted group.")
     membership = {}
     for intent in intents:
@@ -1020,6 +1049,16 @@ def compare_ledger(args, scan, selection, book, authority, commitment, documents
 
 
 def run(args):
+    reason = args.allow_duplicate
+    if reason is not None:
+        if (not args.draft or not args.expect_proposal or args.bank_preview or args.compare_ledger is not None):
+            raise intake.Usage("--allow-duplicate requires a pinned single-entry draft append",
+                               "Omit --allow-duplicate for rehearsal, comparison and statement preview.")
+        reason = reason.strip()
+        if (not reason or reason.startswith("-") or len(reason.encode()) > 512
+                or re.search(r"[\x00-\x1f\x7f-\x9f]", reason)):
+            raise intake.Usage("invalid --allow-duplicate reason",
+                               "Explain why the event is distinct in one line of at most 512 UTF-8 bytes.")
     if args.ledger_all and (args.compare_ledger is None or args.bank_preview
                             or args.ledger_page is not None or args.cursor is not None):
         raise intake.Usage("invalid or unbound --ledger-all",
@@ -1111,10 +1150,17 @@ def run(args):
         return compare_ledger(args, inventory, selection, book, authority, commitment, documents)
     if args.draft and not hmac.compare_digest(commitment.encode(), args.expect_proposal.encode()):
         raise Refused("analysis proposal changed", "rehearse again and inspect the new selection before appending")
-    if args.draft:
-        require_citation_readback(invoke(args, *DRAFT_SCHEMA), authority)
     batch = "intents" in payload
     mode = ["--draft", args.draft] if args.draft else ["--dry-run"]
+    if reason is not None:
+        if batch:
+            raise intake.Usage("--allow-duplicate cannot authorize a batch",
+                               "Rehearse the distinct entry alone with --entry-limit 1 and its --entry-offset.")
+        mode.extend(["--allow-duplicate", reason])
+    if args.draft:
+        require_citation_readback(invoke(args, *DRAFT_SCHEMA), authority)
+        draft_id = visible_draft(invoke(args, "draft", "show", args.draft),
+                                 book, authority, args.draft)["draft"]["draft"]
     result = invoke(args, "batch" if batch else "post", "--intent", "-", *mode, payload=payload)
     expected = "draft_planned" if args.draft else ("batch_plan" if batch else "plan")
     count = sum(s["entries"] for s in sources)
@@ -1123,6 +1169,13 @@ def run(args):
         raise Refused("native receipt does not cover the selected journal", "inspect draft state before retrying")
     receipt = result[0]["data"]
     followups = {}
+    if reason is not None:
+        warnings = result[0].get("warnings")
+        if (not isinstance(warnings, list)
+                or f"PossibleDuplicate opt-in recorded (--allow-duplicate): {reason}" not in warnings):
+            raise Refused("draft append lacks native duplicate acknowledgment",
+                          "Inspect fa draft show NAME before retrying. The append may already be recorded.")
+        followups["duplicate_reason_sha256"] = hashlib.sha256(reason.encode()).hexdigest()
     if args.entry_limit is not None:
         source, = sources
         followups = intake.group_actions(inventory, args.directory, source["path"], source["entry_offset"],
@@ -1139,11 +1192,11 @@ def run(args):
             raise Refused("append acknowledged but draft readback failed",
                           "Inspect fa draft show NAME --json with the same book and token before retrying.",
                           exc.code if isinstance(exc, Refused) else 5) from exc
-        if (len(history) != 1 or history[0]["event"] != "draft_detail"
-                or history[0]["book"] != book or history[0]["authority"] != authority):
-            raise Refused("draft readback changed book or authority", "inspect draft state before retrying")
+        detail = visible_draft(history, book, authority, args.draft)
+        if detail["draft"]["draft"] != draft_id:
+            raise Refused("draft changed during append", "Inspect the acknowledged record before retrying.")
         followups["readback"] = verify_control(args.draft, payload, [r["data"] for r in result],
-                                               history[0]["data"], documents)
+                                               detail, documents)
         next_step = "Follow next_argv for the next group. No promotion."
         if followups.get("next_argv") is None:
             pair = source_ledger(args.draft, selection)
@@ -1206,6 +1259,8 @@ def main(argv=None):
     parser.add_argument("--ledger-all", action="store_true",
                         help="include detail.entries and detail.other for local processing in one comparison")
     parser.add_argument("--expect-proposal", help="proposal_sha256 from rehearsal of this exact selection")
+    parser.add_argument("--allow-duplicate", metavar="REASON",
+                        help="explain a reviewed distinct event for one pinned draft entry after FA-REF-213")
     parser.add_argument("--json", action="store_true", help="one JSON object (default)")
     try:
         repeatable = ("--document", "--columns")
@@ -1216,6 +1271,8 @@ def main(argv=None):
                       help_argv=[sys.executable, "-B", str(Path(__file__).resolve()), "--json", "--help"])
     except Refused as exc:
         result = dict(v=1, event="error", exit=exc.code, message=str(exc), fix=exc.fix)
+        if exc.refusal_id:
+            result["refusal_id"] = exc.refusal_id
     except (ValueError, OSError, subprocess.TimeoutExpired, KeyError, TypeError) as exc:
         if isinstance(exc, ValueError) and not isinstance(exc, json.JSONDecodeError):
             result = dict(v=1, event="error", exit=2, message=str(exc),

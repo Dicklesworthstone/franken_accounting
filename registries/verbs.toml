@@ -1957,8 +1957,8 @@ fields = ["drafts:[draft_summary]"]
 [[event]]
 name = "draft_detail"
 book = true
-doc = "One draft: its summary, its planned intents in promotion order, and the entries its promotion created (null until promoted)."
-fields = ["draft:draft_summary", "intents:[draft_intent]", "promoted_entries:[hex]?"]
+doc = "One draft with its planned intents in promotion order and the entries its promotion created (null until promoted). evidence_visible tells whether this reader can inspect intent citations, even on an empty draft."
+fields = ["draft:draft_summary", "evidence_visible:bool", "intents:[draft_intent]", "promoted_entries:[hex]?"]
 
 [[event]]
 name = "draft_promoted"
