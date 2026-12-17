@@ -672,11 +672,11 @@ fn reviewed_asset_and_fx_drafts_rehearse_at_one_recorded_prefix() {
     let asset_entry = text(data(&asset), "entry");
     let fx_entry = text(data(&fx), "entry");
     agent_ok(&f, &["draft", "new", "changed-close"]);
-    let plan_adjustment = |key: &str| {
+    let plan_adjustment = |key: &str, amount: &str| {
         let adjustment = format!(
             r#"{{"effective_date":"2026-01-06","idempotency_key":"{key}","legs":[
-                {{"side":"debit","account":"1500","amount":"1.00 USD"}},
-                {{"side":"credit","account":"3000","amount":"1.00 USD"}}
+                {{"side":"debit","account":"1500","amount":"{amount} USD"}},
+                {{"side":"credit","account":"3000","amount":"{amount} USD"}}
             ]}}"#
         );
         let (status, event) = fx_agent_with_input(
@@ -696,7 +696,7 @@ fn reviewed_asset_and_fx_drafts_rehearse_at_one_recorded_prefix() {
         assert_eq!(status, 0, "{event:?}");
         assert_eq!(text(&event, "event"), "draft_planned");
     };
-    plan_adjustment("before-close-review");
+    plan_adjustment("before-close-review", "1.00");
     let review_at = head(&f.book);
     let selected = review_at.to_string();
     let tasks = r#"[
@@ -739,7 +739,7 @@ fn reviewed_asset_and_fx_drafts_rehearse_at_one_recorded_prefix() {
     assert!(refused.render().contains("close_run.cycle"), "{refused:?}");
     assert_eq!(head(&f.book), review_at, "a cycle retains no reviews");
 
-    plan_adjustment("after-close-review");
+    plan_adjustment("after-close-review", "2.00");
     let changed = head(&f.book);
     let stale = tasks.replace("fx-close", "changed-close");
     let (code, refused) = start(&stale, &selected);
@@ -1534,10 +1534,11 @@ fn period_close_rehearses_discovered_assets_and_fx_at_one_prefix() {
     }
     let statements = rows(data(review), "statements");
     assert_eq!(statements.len(), 2, "expected BS + IS: {review:?}");
-    let statement_defs: Vec<_> = statements
+    let mut statement_defs: Vec<_> = statements
         .iter()
         .map(|stmt| text(stmt, "definition"))
         .collect();
+    statement_defs.sort_unstable();
     assert_eq!(statement_defs, vec!["balance-sheet", "income-statement"]);
 
     let cert_locator = format!("C:{}", text(data(certificate), "oid"));
@@ -1550,12 +1551,15 @@ fn period_close_rehearses_discovered_assets_and_fx_at_one_prefix() {
     );
 
     // 5. Two interacting valid tasks cannot bypass a combined account lower bound.
-    for (draft, key) in [("spend-a", "limit-spend-a"), ("spend-b", "limit-spend-b")] {
+    for (draft, key, amount) in [
+        ("spend-a", "limit-spend-a", "60.00"),
+        ("spend-b", "limit-spend-b", "61.00"),
+    ] {
         agent_ok(&f, &["draft", "new", draft]);
         let spend_json = format!(
             r#"{{"effective_date":"2026-01-20","idempotency_key":"{key}","legs":[
-                {{"side":"debit","account":"6200","amount":"60.00 USD"}},
-                {{"side":"credit","account":"1000","amount":"60.00 USD"}}
+                {{"side":"debit","account":"6200","amount":"{amount} USD"}},
+                {{"side":"credit","account":"1000","amount":"{amount} USD"}}
             ]}}"#
         );
         let (status, planned) = fx_agent_with_input(
@@ -1574,7 +1578,7 @@ fn period_close_rehearses_discovered_assets_and_fx_at_one_prefix() {
         );
         assert_eq!(
             status, 0,
-            "each 60.00 USD draft is individually valid: {planned:?}"
+            "each {amount} USD draft is individually valid: {planned:?}"
         );
     }
     let limit_at = head(&book).to_string();
