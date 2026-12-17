@@ -243,7 +243,10 @@ fn retained_regulatory_bundles_reopen_and_ignore_later_backdated_postings() {
         Entropy::deterministic(u64::from(seed)),
     )
     .unwrap();
-    let loaded = book.read_certificate(&retained.digest).unwrap().unwrap();
+    let loaded = book
+        .read_certificate(&producer, &retained.digest)
+        .unwrap()
+        .unwrap();
     assert_eq!(loaded, certified.certificate);
     let repeated = book
         .produce_report_bundle(

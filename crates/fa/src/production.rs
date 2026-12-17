@@ -321,9 +321,12 @@ impl Book {
         self.admit_current(capability)
     }
 
-    fn held_documents(&self) -> Outcome<BTreeMap<Oid, fa_journal::evidence::DocumentSummary>> {
+    fn held_documents(
+        &self,
+        capability: &Capability,
+    ) -> Outcome<BTreeMap<Oid, fa_journal::evidence::DocumentSummary>> {
         Ok(self
-            .documents(None)?
+            .documents(capability, None)?
             .map(|rows| rows.into_iter().map(|s| (s.oid, s)).collect()))
     }
 
@@ -360,7 +363,7 @@ impl Book {
         };
         let policy = EvidencePolicy::embedded()?;
         let contracts = RedactionContracts::embedded()?;
-        let held = match self.held_documents()? {
+        let held = match self.held_documents(capability)? {
             Ok(held) => held,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -557,7 +560,7 @@ impl Book {
         let assignments = bates_assignments_from_produced(&produced).map_err(|e| {
             BookError::Kernel(KernelError::Corrupt(format!("Bates assignment: {e}")))
         })?;
-        let summaries = match self.held_documents()? {
+        let summaries = match self.held_documents(capability)? {
             Ok(held) => held,
             Err(refusal) => return Ok(Err(refusal)),
         };
@@ -646,7 +649,7 @@ impl Book {
         }
         let policy = EvidencePolicy::embedded()?;
         let contracts = RedactionContracts::embedded()?;
-        let summaries = match self.held_documents()? {
+        let summaries = match self.held_documents(capability)? {
             Ok(held) => held,
             Err(refusal) => return Ok(Err(refusal)),
         };

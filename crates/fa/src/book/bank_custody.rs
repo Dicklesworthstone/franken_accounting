@@ -894,12 +894,21 @@ impl Book {
     }
 
     /// Every document the book holds at `known_at`, as public metadata
-    /// (plan §9.6); never the bytes.
+    /// (plan §9.6, Doctrine 8); never the bytes.
     pub fn documents(
         &self,
+        capability: &fa_policy::Capability,
         known_at: Option<CommitSeq>,
     ) -> Outcome<Vec<fa_journal::evidence::DocumentSummary>> {
-        with_store!(&self.store, core => core.documents(&self.purposes(), known_at))
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.store, core => core.documents(&scope.purposes, Some(seq)))
     }
 
     /// The legal holds active on `subject`, ascending.

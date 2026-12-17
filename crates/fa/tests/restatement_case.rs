@@ -99,6 +99,7 @@ fn issue_original_case_statement(book: &mut Book, period: &str) {
     let capability = Capability::embedded(PRINCIPAL, &["read", "produce", "close"]).unwrap();
     let certificate = book
         .certify_statement(
+            &capability,
             fa::StatementSelection {
                 definition: fa::StatementDefinition::embedded("balance-sheet").unwrap(),
                 periods: vec![period.into()],
@@ -972,17 +973,17 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         periods: vec![period.into()],
         comparative: Vec::new(),
     };
+    let reader = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let statement_before = book
-        .certify_statement(statement_selection("FY2026-P02"), None)
+        .certify_statement(&reader, statement_selection("FY2026-P02"), None)
         .unwrap()
         .unwrap()
         .certificate;
     let unaffected_statement = book
-        .certify_statement(statement_selection("FY2025-P12"), None)
+        .certify_statement(&reader, statement_selection("FY2025-P12"), None)
         .unwrap()
         .unwrap()
         .certificate;
-    let reader = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     assert!(matches!(
         book.certificate_status(&reader, &statement_before)
             .unwrap()
@@ -1120,7 +1121,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         "a case's declared source period does not supersede a statement whose values it did not change"
     );
     let statement_after = book
-        .certify_statement(statement_selection("FY2026-P02"), None)
+        .certify_statement(&reader, statement_selection("FY2026-P02"), None)
         .unwrap()
         .unwrap()
         .certificate;

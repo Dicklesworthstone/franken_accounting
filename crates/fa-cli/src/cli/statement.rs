@@ -629,7 +629,7 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             Some(instant) => {
                 book.certify_statement_at_instant(&capability, selection, instant)??
             }
-            None => book.certify_statement(selection, known_at)??,
+            None => book.certify_statement(&capability, selection, known_at)??,
         };
         ctx.out
             .time_selection(certified.certificate.time_selection.as_ref());

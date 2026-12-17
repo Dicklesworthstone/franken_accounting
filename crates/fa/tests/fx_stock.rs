@@ -484,9 +484,10 @@ fn functional_statements_combine_retained_rates_and_replay_comparatives_after_ba
     let bytes = income.certificate.canonical_bytes().unwrap();
     let saved = fa::ReportCertificate::decode(&bytes).unwrap();
     assert_eq!(saved, income.certificate);
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let native_income = f
         .book
-        .certify_statement(income_selection.clone(), Some(pin))
+        .certify_statement(&read_cap, income_selection.clone(), Some(pin))
         .unwrap()
         .unwrap();
     assert_ne!(native_income.certificate.digest, saved.digest);

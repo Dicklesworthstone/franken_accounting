@@ -1242,8 +1242,8 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let account = account_vid(book.context().book_id, code);
     let explain_error = |error| explanation_selection_error(&book, code, period, known_at, error);
     let ex = book
-        .explain_balance(account, period, known_at)
-        .map_err(explain_error)?;
+        .explain_balance(&read_cap, account, period, known_at)
+        .map_err(explain_error)??;
     validate_balance_explanation_units(&ex, &book.context().units)?;
     let v = book.verify_registers(period)?;
     out.known_at(ex.known_at);
@@ -1628,8 +1628,8 @@ fn explain_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         (*ex, Some(certified.certificate))
     } else {
         (
-            book.explain_balance(account, period, known_at)
-                .map_err(explain_error)?,
+            book.explain_balance(&read_cap, account, period, known_at)
+                .map_err(explain_error)??,
             None,
         )
     };

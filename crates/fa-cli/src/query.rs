@@ -257,7 +257,7 @@ pub(crate) fn query_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     let (raw, instant) = parsed_instant.ok_or_else(|| {
                         Fail::Internal("parsed query instant is missing".into())
                     })?;
-                    let time = book.resolve_known_at_instant(instant.unix_ns())??;
+                    let time = book.resolve_known_at_instant(&capability, instant.unix_ns())??;
                     if certify {
                         return Err(usage(
                             "a query certificate binds a recorded sequence; this statement selects an instant",

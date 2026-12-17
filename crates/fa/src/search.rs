@@ -354,25 +354,43 @@ mod tests {
             },
         ];
 
+        let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
+
         // Entry-only search must ignore Document/Finding inputs for both count and index digest.
         let entry_only = book
-            .search("harbor", None, &records, Some(SearchRecordKind::Entry))
+            .search(
+                &read_cap,
+                "harbor",
+                None,
+                &records,
+                Some(SearchRecordKind::Entry),
+            )
+            .unwrap()
             .unwrap();
         let entry_empty = book
-            .search("harbor", None, &[], Some(SearchRecordKind::Entry))
+            .search(
+                &read_cap,
+                "harbor",
+                None,
+                &[],
+                Some(SearchRecordKind::Entry),
+            )
+            .unwrap()
             .unwrap();
         assert_eq!(entry_only.records, 0);
         assert!(entry_only.hits.is_empty());
         assert_eq!(entry_only.index_digest, entry_empty.index_digest);
 
         // Unfiltered search counts only the single live in-horizon document.
-        let all = book.search("harbor", None, &records, None).unwrap();
+        let all = book
+            .search(&read_cap, "harbor", None, &records, None)
+            .unwrap()
+            .unwrap();
         assert_eq!(all.records, 1);
         assert_eq!(all.hits.len(), 1);
         assert_eq!(all.hits[0].id, SearchRecordId::Document(Oid([0x11; 32])));
 
         // verify_search per-kind counts must match the indexed corpus and sum to records.
-        let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
         let verified = book
             .verify_search(&read_cap, None, &records)
             .unwrap()

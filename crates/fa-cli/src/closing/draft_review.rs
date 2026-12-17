@@ -314,7 +314,7 @@ pub(super) fn stage_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // Ordinary native draft planning then checks the evidence law, the
     // current source basis, and every member's admissibility atomically.
     let documents: BTreeMap<_, _> = book
-        .documents(Some(at))??
+        .documents(&capability, Some(at))??
         .into_iter()
         .map(|doc| (doc.oid, doc.doc_commit))
         .collect();

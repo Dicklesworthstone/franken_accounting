@@ -529,8 +529,9 @@ fn build_fixture_book_vectors() -> BookVectorDigests {
         periods: vec![march.clone()],
         comparative: Vec::new(),
     };
+    let read_cap = Capability::embedded(principal, &["read"]).expect("read cap");
     let certified_bs = book
-        .certify_statement(bs_sel, None)
+        .certify_statement(&read_cap, bs_sel, None)
         .expect("certify_statement bs io")
         .expect("certify_statement bs ok");
     let bs_bytes = certified_bs
@@ -549,7 +550,7 @@ fn build_fixture_book_vectors() -> BookVectorDigests {
         comparative: Vec::new(),
     };
     let certified_is = book
-        .certify_statement(is_sel, None)
+        .certify_statement(&read_cap, is_sel, None)
         .expect("certify_statement is io")
         .expect("certify_statement is ok");
     let is_bytes = certified_is

@@ -80,7 +80,12 @@ fn historical_explanations_recompute_whole_period_digest_released_holds_lineage_
             LegPayload::simple(Side::Credit, revenue, Amount::new(usd, 1_000)),
         ],
     ));
-    let before_other = fixture.book.explain_balance(cash, JANUARY, None).unwrap();
+    let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
+    let before_other = fixture
+        .book
+        .explain_balance(&read_cap, cash, JANUARY, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(before_other.cells[0].entry_count, 1);
     assert_eq!(before_other.contributions.len(), 2);
     let unrelated = fixture.transfer(
@@ -90,7 +95,11 @@ fn historical_explanations_recompute_whole_period_digest_released_holds_lineage_
         ("6000", "2000"),
         25,
     );
-    let after_other = fixture.book.explain_balance(cash, JANUARY, None).unwrap();
+    let after_other = fixture
+        .book
+        .explain_balance(&read_cap, cash, JANUARY, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(after_other.contributions, before_other.contributions);
     assert_eq!(after_other.history, before_other.history);
     assert_ne!(after_other.fold_digest, before_other.fold_digest);

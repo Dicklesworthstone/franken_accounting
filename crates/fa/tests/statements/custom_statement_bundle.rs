@@ -192,7 +192,10 @@ fn native_custom_bundles_preserve_approved_layout_rounding_and_historical_reopen
         Entropy::deterministic(u64::from(seed)),
     )
     .unwrap();
-    let loaded = book.read_certificate(&retained.digest).unwrap().unwrap();
+    let loaded = book
+        .read_certificate(&producer, &retained.digest)
+        .unwrap()
+        .unwrap();
     assert_eq!(loaded, certified.certificate);
     let repeated = book
         .produce_report_bundle(

@@ -100,6 +100,7 @@ fn issue_for(
     let certified = f
         .book
         .certify_statement(
+            &cap(ADMIN, &["read"]),
             StatementSelection {
                 definition: StatementDefinition::embedded(name).unwrap(),
                 periods: vec![PERIOD.into()],

@@ -367,7 +367,7 @@ fn dimension_report_export_requires_produce_before_disclosing_or_writing() {
     let digest: [u8; 32] = unhex(locator.strip_prefix("C:").unwrap())
         .try_into()
         .unwrap();
-    let certificate = book.read_certificate(&digest).unwrap().unwrap();
+    let certificate = book.read_certificate(&reader, &digest).unwrap().unwrap();
     let refused = book
         .produce_report_bundle(principal, &reader, None, &certificate)
         .unwrap()

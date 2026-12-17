@@ -335,8 +335,11 @@ fn large_cli_reports_replay_from_digest_and_file_after_reopen_and_backdated_post
     );
     let locator = format!("C:{}", text(metadata, "oid"));
     let mut book = f.open();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert_eq!(
-        book.read_certificate(&certificate.digest).unwrap().unwrap(),
+        book.read_certificate(&read_cap, &certificate.digest)
+            .unwrap()
+            .unwrap(),
         certificate
     );
     post(&mut book, 64);
@@ -845,8 +848,9 @@ fn compact_legacy_trial_balance_certificates_still_round_trip_through_the_cli() 
     assert!(bytes.starts_with(fa::certificate::CERTIFICATE_FORMAT));
     let certificate = ReportCertificate::decode(&bytes).unwrap();
     let book = f.open();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert_eq!(
-        book.read_certificate(&certificate.digest)
+        book.read_certificate(&read_cap, &certificate.digest)
             .unwrap()
             .unwrap()
             .canonical_bytes()

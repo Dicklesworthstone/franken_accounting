@@ -552,13 +552,14 @@ fn leg_preview(
 
 fn supplemental_evidence(
     book: &mut Book,
+    capability: &Capability,
     args: &Args,
     known_at: Option<CommitSeq>,
 ) -> Result<Vec<EvidenceRef>, Fail> {
     let evidence = crate::document::parse_evidence(&obj(Vec::new()), args, book)?;
     if let Some(at) = known_at.filter(|_| !evidence.is_empty()) {
         let commitments: BTreeMap<_, _> = book
-            .documents(Some(at))??
+            .documents(capability, Some(at))??
             .into_iter()
             .map(|document| (document.oid, document.doc_commit))
             .collect();
@@ -813,7 +814,7 @@ fn stage_closing_inventory(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Ok(())
     })?;
     let prepared = book.prepare_fx_close_at(period, at, &bindings, &capability)??;
-    let evidence = supplemental_evidence(&mut book, args, Some(at))?;
+    let evidence = supplemental_evidence(&mut book, &capability, args, Some(at))?;
     let mut intents = Vec::new();
     for item in prepared.iter().filter(|item| !item.is_noop()) {
         let entity = item.basis().entity.map(|id| id.0.to_le_bytes());
@@ -1077,7 +1078,7 @@ fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), 
         .map_or(Json::Null, |vid| s(format!("{:032x}", vid.0)));
     if prepared.is_noop() {
         if known_at.is_some() && !args.flag_all("--evidence").is_empty() {
-            supplemental_evidence(&mut book, args, known_at)?;
+            supplemental_evidence(&mut book, &capability, args, known_at)?;
         }
         if stage_only {
             let current = book.prepare_fx_revaluation(prepared.request(), &capability)??;
@@ -1108,7 +1109,7 @@ fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), 
         );
         return Ok(());
     }
-    let evidence = supplemental_evidence(&mut book, args, known_at)?;
+    let evidence = supplemental_evidence(&mut book, &capability, args, known_at)?;
     let proposal = proposal(
         &book,
         &prepared,

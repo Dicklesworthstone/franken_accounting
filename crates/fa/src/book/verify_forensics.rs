@@ -272,30 +272,58 @@ impl Book {
     }
 
     /// Explain an account's register cells in one period (`fa explain
-    /// balance`): the cells, the fold they belong to, every contributing leg
-    /// with its recorded sequence, and the cells' known-at history. `None`
-    /// selects the current head; the result records the resolved sequence.
+    /// balance`, Doctrine 8): the cells, the fold they belong to, every
+    /// contributing leg with its recorded sequence, and the cells' known-at
+    /// history. `None` selects the current head; the result records the
+    /// resolved sequence.
     pub fn explain_balance(
         &self,
+        capability: &fa_policy::Capability,
         account: VId,
         period_code: &str,
         known_at: Option<CommitSeq>,
-    ) -> Result<BalanceExplanation, BookError> {
-        with_store!(&self.store, core => core.explain_balance(&self.purposes(), account, period_code, known_at))
+    ) -> Outcome<BalanceExplanation> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let reach = crate::ReportSelection::ExplainBalance {
+            account,
+            period: period_code.to_string(),
+        };
+        let seq = match scope.admit_report(&reach, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.explain_balance(&scope.purposes, account, period_code, Some(seq)))?,
+        ))
     }
 
     /// Rank the entries visible at `known_at` (the head when `None`) whose
     /// description or memos match `query`, with the caller's `documents`
-    /// records in the same index (`fa search`; see [`crate::search`]): an
-    /// index rebuilt from the journal for this query and never stored.
+    /// records in the same index (`fa search`; see [`crate::search`],
+    /// Doctrine 8): an index rebuilt from the journal for this query and never
+    /// stored.
     pub fn search(
         &self,
+        capability: &fa_policy::Capability,
         query: &str,
         known_at: Option<CommitSeq>,
         documents: &[crate::SearchIndexableRecord],
         kind: Option<crate::SearchRecordKind>,
-    ) -> Result<crate::SearchResults, BookError> {
-        with_store!(&self.store, core => core.search(&self.purposes(), query, known_at, documents, kind))
+    ) -> Outcome<crate::SearchResults> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.search(&scope.purposes, query, Some(seq), documents, kind))?,
+        ))
     }
 
     /// Rebuild the search index at `known_at` (the head when `None`) over

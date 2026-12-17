@@ -203,13 +203,14 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
             .any(|pair| pair.source_seq == retained.recorded_at),
         "retaining a source-bound certificate is not a scratch accounting commit"
     );
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let refusal = scratch
-        .read_certificate(&retained.digest)
+        .read_certificate(&read_cap, &retained.digest)
         .unwrap()
         .unwrap_err();
     assert_eq!((refusal.code, refusal.exit), ("FA-REF-150", 8));
     assert_eq!(
-        book.read_certificate(&retained.digest)
+        book.read_certificate(&read_cap, &retained.digest)
             .unwrap()
             .unwrap()
             .canonical_bytes()
@@ -545,9 +546,10 @@ pub(super) fn run_explain_balance_resolves_the_account_at_the_requested_sequence
     post_rent(&mut book, usd, principal, day, b"rent", 150_000)
         .expect("kernel")
         .expect("admitted");
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let cash = account_vid(book_id, "1000");
     let refused = book
-        .explain_balance(cash, &march, Some(before_chart))
+        .explain_balance(&read_cap, cash, &march, Some(before_chart))
         .unwrap_err();
     assert!(
         matches!(
@@ -557,7 +559,6 @@ pub(super) fn run_explain_balance_resolves_the_account_at_the_requested_sequence
         "{refused}"
     );
     assert_eq!(refused.exit(), fa_journal::exit::USAGE);
-    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let historical_items = book.open_items_report(&read_cap, Some(cash), Some(before_chart));
     assert!(matches!(
         historical_items,
@@ -588,11 +589,15 @@ pub(super) fn run_explain_balance_resolves_the_account_at_the_requested_sequence
     assert_eq!(empty_items.accounts[&cash].name, "Cash");
     assert!(empty_items.items.is_empty());
     let then = book
-        .explain_balance(cash, &march, Some(installed.recorded_at))
+        .explain_balance(&read_cap, cash, &march, Some(installed.recorded_at))
+        .unwrap()
         .unwrap();
     assert_eq!(then.account_row.name, "Cash");
     assert!(then.contributions.is_empty() && then.cells.is_empty());
-    let now = book.explain_balance(cash, &march, None).unwrap();
+    let now = book
+        .explain_balance(&read_cap, cash, &march, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(now.contributions.len(), 1);
     assert_eq!(
         now.cells.iter().map(|c| c.credits).collect::<Vec<_>>(),
@@ -1273,8 +1278,9 @@ fn directory_book_persists_across_reopen() {
     let mut book = Book::open_dir(&dir, keys, Entropy::deterministic(8)).expect("open_dir");
     assert_eq!(book.context().book_id, book_id);
     assert_eq!(book.context().calendar, spec.calendar);
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let certificate = book
-        .read_certificate(&retained_certificate.digest)
+        .read_certificate(&read_cap, &retained_certificate.digest)
         .unwrap()
         .expect("the retained certificate survived reopen");
     assert_eq!(certificate, certified_report.certificate);

@@ -1011,8 +1011,12 @@ fn instant_selected_cli_reports_retain_tick_evidence_and_replay() -> std::io::Re
         open_frontier.0 + 1,
         "only certificate metadata is published"
     );
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert_eq!(
-        open().read_certificate(&retained.digest).unwrap().unwrap(),
+        open()
+            .read_certificate(&read_cap, &retained.digest)
+            .unwrap()
+            .unwrap(),
         retained
     );
     let bound_time = retained.time_selection.as_ref().unwrap();

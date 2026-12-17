@@ -769,13 +769,24 @@ impl Book {
     }
 
     /// Certify the complete statement definition, chart partition, historical
-    /// period columns and exact native-unit amounts without writing the book.
+    /// period columns and exact native-unit amounts without writing the book
+    /// (Doctrine 8).
     pub fn certify_statement(
         &self,
+        capability: &fa_policy::Capability,
         selection: crate::StatementSelection,
         known_at: Option<CommitSeq>,
     ) -> Outcome<crate::CertifiedStatement> {
-        with_store!(&self.store, core => core.certify_statement(&self.purposes(), selection, known_at))
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let reach = crate::ReportSelection::Statement(Box::new(selection.clone()));
+        let seq = match scope.admit_report(&reach, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.store, core => core.certify_statement(&scope.purposes, selection, Some(seq)))
     }
 
     /// Certify a statement selected by a TimeEvidence instant (Doctrine 8).
@@ -823,13 +834,19 @@ impl Book {
         with_store!(&self.store, core => core.regulatory_schedule(&scope.purposes, selection, known_at))
     }
 
-    /// Resolve a UTC instant from retained ticks without reading a clock.
-    /// Keep the returned frontier and brackets with the resolved sequence.
+    /// Resolve a UTC instant from retained ticks without reading a clock
+    /// (Doctrine 8). Keep the returned frontier and brackets with the resolved
+    /// sequence.
     pub fn resolve_known_at_instant(
         &self,
+        capability: &fa_policy::Capability,
         requested_utc_ns: u64,
     ) -> Outcome<fa_journal::InstantSelection> {
-        with_store!(&self.store, core => core.resolve_known_at_instant(&self.purposes(), requested_utc_ns))
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.store, core => core.resolve_known_at_instant(&scope.purposes, requested_utc_ns))
     }
 
     /// Certify a trial balance selected by a TimeEvidence instant. Replay
@@ -1042,10 +1059,18 @@ impl Book {
         with_store!(&mut self.store, core => self.runtime.block_on(core.retain_certificate(&purposes, principal, capability, certificate)))
     }
 
-    /// Load a retained artifact by its full public certificate digest.
-    pub fn read_certificate(&self, digest: &[u8; 32]) -> Outcome<crate::ReportCertificate> {
-        let purposes = self.purposes();
-        with_store!(&self.store, core => self.runtime.block_on(core.read_certificate(&purposes, digest)))
+    /// Load a retained artifact by its full public certificate digest
+    /// (Doctrine 8).
+    pub fn read_certificate(
+        &self,
+        capability: &fa_policy::Capability,
+        digest: &[u8; 32],
+    ) -> Outcome<crate::ReportCertificate> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.store, core => self.runtime.block_on(core.read_certificate(&scope.purposes, digest)))
     }
 
     /// Read the original retained artifact under current whole-book authority.

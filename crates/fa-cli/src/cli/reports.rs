@@ -79,8 +79,9 @@ pub(crate) fn known_at_flag(
     args: &Args,
     book: &Book,
     out: &Out,
+    capability: &Capability,
 ) -> Result<(Option<CommitSeq>, Option<u64>), Fail> {
-    let (sequence, time) = known_at_selection(args, book)?;
+    let (sequence, time) = known_at_selection(args, book, capability)?;
     if let Some(time) = &time {
         out.time_selection(Some(time));
     }
@@ -91,6 +92,7 @@ pub(crate) fn known_at_flag(
 pub(crate) fn known_at_selection(
     args: &Args,
     book: &Book,
+    capability: &Capability,
 ) -> Result<(Option<CommitSeq>, Option<fa::InstantSelection>), Fail> {
     let flag = if args.flag("--known-at").is_some() {
         "--known-at"
@@ -121,7 +123,7 @@ pub(crate) fn known_at_selection(
                     format!("{flag} HEAD, <u64 commit sequence>, or 2026-03-15T00:00:00Z"),
                 )
             })?;
-            let time = book.resolve_known_at_instant(instant.unix_ns())??;
+            let time = book.resolve_known_at_instant(capability, instant.unix_ns())??;
             Ok((Some(CommitSeq(time.resolution.resolved_seq)), Some(time)))
         }
     }
@@ -297,7 +299,7 @@ pub(crate) fn known_at_read_flag(
     {
         admit_whole_book_read(book, capability, &[], "resolving a known-at instant")?;
     }
-    known_at_flag(args, book, out)
+    known_at_flag(args, book, out, capability)
 }
 
 /// Refuse an explicit `known_at` beyond the pre-`AccessEvent` book head,
@@ -1997,8 +1999,13 @@ pub(crate) fn render_open_items(
 
 /// Called after current read admission. Existing GL certificate formats bind
 /// a sequence, so an instant request must not silently lose its TimeEvidence.
-pub(super) fn gl_known_at(args: &Args, book: &Book, out: &Out) -> Result<Option<CommitSeq>, Fail> {
-    let (known_at, requested_utc_ns) = known_at_flag(args, book, out)?;
+pub(super) fn gl_known_at(
+    args: &Args,
+    book: &Book,
+    out: &Out,
+    capability: &Capability,
+) -> Result<Option<CommitSeq>, Fail> {
+    let (known_at, requested_utc_ns) = known_at_flag(args, book, out, capability)?;
     if let (Some(sequence), Some(_)) = (known_at, requested_utc_ns)
         && (args.switch("--certify") || args.flag("--certificate-out").is_some())
     {
@@ -2023,7 +2030,7 @@ pub(crate) fn parse_gl_scope(
     default_label: &str,
     example: &str,
 ) -> Result<RollForwardRequest, Fail> {
-    let known_at = gl_known_at(args, book.book(), out)?;
+    let known_at = gl_known_at(args, book.book(), out, capability)?;
     if let Some(seq) = known_at {
         out.known_at(seq);
     }

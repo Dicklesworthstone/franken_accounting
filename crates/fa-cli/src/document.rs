@@ -189,7 +189,7 @@ fn list_docs(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let book = ctx.books.open_admitted_unstamped(args, |book| {
         crate::rea::admit_read(book, who, &cap)?;
-        let (at, _) = crate::cli::known_at_flag(args, book, out)?;
+        let (at, _) = crate::cli::known_at_flag(args, book, out, &cap)?;
         if let Some(seq) = at {
             let head = book.head()?;
             if seq > head {
@@ -208,7 +208,7 @@ fn list_docs(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let at = known_at.unwrap_or(book.head()?);
     ctx.out.at_prefix(&book, at);
     let documents: Vec<_> = book
-        .documents(known_at)??
+        .documents(&cap, known_at)??
         .into_iter()
         .filter(|d| kind.is_none_or(|k| d.kind == k))
         .collect();
@@ -299,7 +299,11 @@ fn show_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let Some(summary) = book.documents(None)??.into_iter().find(|d| d.oid == oid) else {
+    let Some(summary) = book
+        .documents(&cap, None)??
+        .into_iter()
+        .find(|d| d.oid == oid)
+    else {
         return Err(Fail::Refusal(fa_journal::refusal::Refusal::new(
             fa_journal::refusal::code::EVIDENCE_UNKNOWN,
             fa_journal::refusal::exit::REFUSAL,

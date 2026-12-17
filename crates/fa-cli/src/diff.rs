@@ -37,6 +37,7 @@ fn frontier(
     args: &Args,
     flag: &str,
     book: &Book,
+    capability: &fa_policy::Capability,
 ) -> Result<(Option<CommitSeq>, Option<InstantSelection>), Fail> {
     match args.flag(flag) {
         None | Some("HEAD") => Ok((None, None)),
@@ -51,7 +52,7 @@ fn frontier(
                     format!("{flag} HEAD, <u64 commit sequence>, or 2026-03-15T00:00:00Z"),
                 )
             })?;
-            let time = book.resolve_known_at_instant(instant.unix_ns())??;
+            let time = book.resolve_known_at_instant(capability, instant.unix_ns())??;
             Ok((Some(CommitSeq(time.resolution.resolved_seq)), Some(time)))
         }
     }
@@ -103,8 +104,8 @@ pub(crate) fn diff_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut resolved = None;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         admit_whole_book_read(book, &capability, &[], "diffing the ledger")?;
-        let (to, to_time) = frontier(args, "--to", book)?;
-        let (from_opt, _) = frontier(args, "--from", book)?;
+        let (to, to_time) = frontier(args, "--to", book, &capability)?;
+        let (from_opt, _) = frontier(args, "--from", book, &capability)?;
         let head = book.head()?;
         for seq in [from_opt, to].into_iter().flatten() {
             if seq > head {

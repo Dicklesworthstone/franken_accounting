@@ -15,17 +15,17 @@ fn parent_anchor_activations_leave_historical_statement_certificates_current() {
         ("1000", "4000"),
         1_250,
     );
+    let schema = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let statements = ["balance-sheet", "income-statement"]
         .into_iter()
         .map(|name| {
             f.book
-                .certify_statement(selection(name, JANUARY, DECEMBER), None)
+                .certify_statement(&read, selection(name, JANUARY, DECEMBER), None)
                 .unwrap()
                 .unwrap()
         })
         .collect::<Vec<_>>();
-    let schema = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
-    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     for parent_known_at in [CommitSeq(12), CommitSeq(13)] {
         let activation = f
             .book

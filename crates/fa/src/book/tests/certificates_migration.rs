@@ -63,7 +63,7 @@ fn restored_certificate_bytes_do_not_hide_a_later_record_version() {
     );
     let before_refusal = book.head().unwrap();
     let refusal = book
-        .read_certificate(&retained.digest)
+        .read_certificate(&producer, &retained.digest)
         .unwrap()
         .unwrap_err();
     assert_eq!((refusal.code, refusal.exit), ("FA-REF-150", 8));
@@ -147,7 +147,7 @@ fn retained_certificate_rewrites_and_retirements_are_refused_without_repairing_h
                 .unwrap();
         let after_tamper = book.head().unwrap();
         let refusal = book
-            .read_certificate(&retained.digest)
+            .read_certificate(&producer, &retained.digest)
             .unwrap()
             .unwrap_err();
         assert_eq!((refusal.code, refusal.exit), ("FA-REF-150", 8));
@@ -214,7 +214,7 @@ fn retained_certificate_cannot_be_rebound_from_an_earlier_unrelated_record() {
             .unwrap();
     let after_rebind = book.head().unwrap();
     let refusal = book
-        .read_certificate(&certificate.digest)
+        .read_certificate(&producer, &certificate.digest)
         .unwrap()
         .unwrap_err();
     assert_eq!((refusal.code, refusal.exit), ("FA-REF-150", 8));

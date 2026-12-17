@@ -226,7 +226,10 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
     let (reopened, at) = book.read_entry(posted.entry_ref().vid).unwrap().unwrap();
     assert_eq!(at, recorded_at);
     assert_eq!(reopened.encode().unwrap(), canonical);
-    let loaded = book.read_certificate(&retained.digest).unwrap().unwrap();
+    let loaded = book
+        .read_certificate(&read_cap, &retained.digest)
+        .unwrap()
+        .unwrap();
     assert_eq!(loaded, certified.certificate);
     for certificate in [&original.certificate, &loaded] {
         assert_eq!(

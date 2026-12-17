@@ -1177,7 +1177,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "consolidating native member books",
         )?;
         if request.is_some() {
-            let (at, time) = known_at_selection(args, book)?;
+            let (at, time) = known_at_selection(args, book, &capability)?;
             crate::cli::reject_future_whole_book_prefix(book, at)?;
             group_head = Some(book.head()?);
             selected = Some((at.or(group_head), time));
@@ -1198,7 +1198,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         } else {
             let (known_at, time) = match selected {
                 Some(selection) => selection,
-                None => known_at_selection(args, &book)?,
+                None => known_at_selection(args, &book, &capability)?,
             };
             let instant = time.as_ref().map(|time| time.resolution.requested_utc_ns);
             let document = ctx.files.read_text(input)?;

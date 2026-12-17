@@ -743,7 +743,7 @@ fn native_and_functional_group_bundles_recompute_old_prefix_after_later_activity
             .unwrap();
         let loaded = group
             .book
-            .read_certificate(&certificate.digest)
+            .read_certificate(&producer, &certificate.digest)
             .unwrap()
             .unwrap();
         assert_eq!(

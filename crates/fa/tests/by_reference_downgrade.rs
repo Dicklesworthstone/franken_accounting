@@ -442,7 +442,7 @@ fn attested_by_reference_policy_downgrades_dependent_certificates_and_preserves_
         .unwrap()
         .expect("retain v16 certificate");
     let loaded = book
-        .read_certificate(&tb_p02.certificate.digest)
+        .read_certificate(&read_cap, &tb_p02.certificate.digest)
         .unwrap()
         .expect("read retained v16 certificate");
     assert_eq!(loaded, tb_p02.certificate);

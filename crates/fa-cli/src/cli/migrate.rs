@@ -927,7 +927,8 @@ pub(super) fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let mut resolved_known_at = None;
             let book = ctx.books.open_admitted_unstamped(args, |book| {
                 admit_migration(book, who, &capability, false)?;
-                let (known_at, _requested_utc_ns) = known_at_flag(args, book, &ctx.out)?;
+                let (known_at, _requested_utc_ns) =
+                    known_at_flag(args, book, &ctx.out, &capability)?;
                 reject_future_whole_book_prefix(book, known_at)?;
                 resolved_known_at = Some(known_at);
                 Ok(())

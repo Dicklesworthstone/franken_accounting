@@ -3232,3 +3232,236 @@ fn doctrine_8_gates_all_seven_mission_49_migrated_book_reads() {
         .is_ok()
     );
 }
+
+#[test]
+fn doctrine_8_gates_all_six_mission_50_migrated_book_reads() {
+    let (mut book, _, _day, _) = certified_fixture();
+    let principal = VId(1);
+    let cash = account_vid(book.context().book_id, "1000");
+
+    let base_ns = fa_time::UtcInstant::parse("2026-03-15T00:00:00Z")
+        .unwrap()
+        .unix_ns();
+    certificate_tick(&mut book, base_ns + 100, true);
+    let read_cap = Capability::embedded(principal, &["read"]).unwrap();
+    let producer_cap = Capability::embedded(principal, &["read", "produce"]).unwrap();
+
+    let income_sel = crate::StatementSelection {
+        definition: crate::StatementDefinition::embedded("income-statement").unwrap(),
+        periods: vec!["FY2026-P03".into()],
+        comparative: Vec::new(),
+    };
+    let balance_sel = crate::StatementSelection {
+        definition: crate::StatementDefinition::embedded("balance-sheet").unwrap(),
+        periods: vec!["FY2026-P03".into()],
+        comparative: Vec::new(),
+    };
+    let certified_income = book
+        .certify_statement(&read_cap, income_sel.clone(), None)
+        .unwrap()
+        .unwrap();
+    let retained = book
+        .retain_certificate(principal, &producer_cap, &certified_income.certificate)
+        .unwrap()
+        .unwrap();
+    let head = book.head().unwrap();
+
+    let no_read_cap = Capability::embedded(principal, &["post"]).unwrap();
+    let p03_only_cap = read_cap.clone().for_periods(&["FY2026-P03"]).unwrap();
+    let p04_only_cap = read_cap.clone().for_periods(&["FY2026-P04"]).unwrap();
+    let account_scoped_cap = read_cap.clone().for_accounts(&["1000"]).unwrap();
+    let capped_seq_cap = read_cap.clone().known_at_most(CommitSeq(head.0 - 1));
+
+    // 1. Missing Read op -> FA-REF-011 across all 6 migrated methods.
+    assert_eq!(
+        book.explain_balance(&no_read_cap, cash, "FY2026-P03", None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.search(&no_read_cap, "rent", None, &[], None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.certify_statement(&no_read_cap, income_sel.clone(), None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.resolve_known_at_instant(&no_read_cap, base_ns + 105)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.read_certificate(&no_read_cap, &retained.digest)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.documents(&no_read_cap, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+
+    // 2. Scope & frontier caveats -> FA-REF-011 before storage observation.
+    assert_eq!(
+        book.explain_balance(&p04_only_cap, cash, "FY2026-P03", None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.explain_balance(&capped_seq_cap, cash, "FY2026-P03", Some(head))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.search(&account_scoped_cap, "rent", None, &[], None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.search(&capped_seq_cap, "rent", Some(head), &[], None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.certify_statement(&p04_only_cap, income_sel.clone(), None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.certify_statement(&p03_only_cap, balance_sel.clone(), None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011",
+        "stock balance-sheet runs from inception and must refuse periods-scoped capabilities"
+    );
+    assert_eq!(
+        book.certify_statement(&capped_seq_cap, income_sel.clone(), Some(head))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.resolve_known_at_instant(&p03_only_cap, base_ns + 105)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.resolve_known_at_instant(&capped_seq_cap, base_ns + 105)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.read_certificate(&p03_only_cap, &retained.digest)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.read_certificate(&capped_seq_cap, &retained.digest)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.documents(&account_scoped_cap, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.documents(&capped_seq_cap, Some(head))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+
+    // 3. Positive: authorized calls succeed across all 6 methods (including
+    // period-scoped activity reads on explain_balance and income-statement).
+    assert_eq!(
+        book.explain_balance(&p03_only_cap, cash, "FY2026-P03", Some(head))
+            .unwrap()
+            .unwrap()
+            .known_at,
+        head
+    );
+    assert!(
+        !book
+            .search(&read_cap, "rent", Some(head), &[], None)
+            .unwrap()
+            .unwrap()
+            .hits
+            .is_empty()
+    );
+    assert_eq!(
+        book.certify_statement(&p03_only_cap, income_sel, Some(head))
+            .unwrap()
+            .unwrap()
+            .certificate
+            .known_at,
+        head
+    );
+    assert_eq!(
+        book.certify_statement(&read_cap, balance_sel, Some(head))
+            .unwrap()
+            .unwrap()
+            .certificate
+            .known_at,
+        head
+    );
+    assert_eq!(
+        book.resolve_known_at_instant(&read_cap, base_ns + 105)
+            .unwrap()
+            .unwrap()
+            .resolution
+            .resolved_seq,
+        head.0
+    );
+    assert_eq!(
+        book.read_certificate(&read_cap, &retained.digest)
+            .unwrap()
+            .unwrap(),
+        certified_income.certificate
+    );
+    assert!(
+        !book
+            .documents(&read_cap, Some(head))
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+}

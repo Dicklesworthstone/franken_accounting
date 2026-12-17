@@ -1091,9 +1091,9 @@ fn open_gl_book<'a>(
         }
         let known_at = if !is_scenario_branch {
             if certify && sub != Some("lots") {
-                gl_known_at(args, book, out)?
+                gl_known_at(args, book, out, capability)?
             } else {
-                known_at_flag(args, book, out)?.0
+                known_at_flag(args, book, out, capability)?.0
             }
         } else {
             None
@@ -1479,7 +1479,7 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let account = account_codes
                 .first()
                 .map(|code| account_vid(book.context().book_id, code));
-            let known_at = gl_known_at(args, &book, out)?;
+            let known_at = gl_known_at(args, &book, out, &capability)?;
             let account = match role {
                 None => account,
                 Some(role) => {
@@ -2486,7 +2486,7 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 }
                 None => None,
             };
-            let (known_at, _) = known_at_flag(args, &book, out)?;
+            let (known_at, _) = known_at_flag(args, &book, out, &capability)?;
             book.prepare_report_history(who, &capability, known_at)??;
             let (report, artifact, expected) = if certify {
                 let certified = book.certify_lots(

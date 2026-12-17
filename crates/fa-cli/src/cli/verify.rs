@@ -340,7 +340,7 @@ fn verify_fx_conversion(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.read_scope(principal, &capability)??;
-        let (known_at, _) = known_at_flag(args, book, out)?;
+        let (known_at, _) = known_at_flag(args, book, out, &capability)?;
         reject_future_functional_prefix(book, known_at)?;
         resolved_known_at = Some(known_at);
         Ok(())
@@ -476,7 +476,7 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     &[fa_policy::Op::Verify],
                     "verifying daily usage",
                 )?;
-                let (known_at, _) = known_at_flag(args, book, out)?;
+                let (known_at, _) = known_at_flag(args, book, out, &capability)?;
                 if let Some(seq) = known_at {
                     let head = book.head()?;
                     if seq > head {
@@ -993,7 +993,7 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     })
                     .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                 book.read_scope(principal, &capability)??;
-                let (known_at, _) = known_at_flag(args, book, out)?;
+                let (known_at, _) = known_at_flag(args, book, out, &capability)?;
                 if let Some(seq) = known_at {
                     let head = book.head()?;
                     if seq > head {

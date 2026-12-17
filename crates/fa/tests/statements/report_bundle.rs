@@ -553,11 +553,16 @@ fn historical_native_statements_export_comparatives_zero_leaves_and_pending_excl
     });
     fixture.commit(hold);
     let known_at = fixture.book.head().unwrap();
+    let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let mut reports = Vec::new();
     for name in ["balance-sheet", "income-statement"] {
         let certified = fixture
             .book
-            .certify_statement(selection(name, FEBRUARY, JANUARY), Some(known_at))
+            .certify_statement(
+                &read_cap,
+                selection(name, FEBRUARY, JANUARY),
+                Some(known_at),
+            )
             .unwrap()
             .unwrap();
         assert_eq!(certified.statement.columns.len(), 2);
@@ -594,7 +599,7 @@ fn historical_native_statements_export_comparatives_zero_leaves_and_pending_excl
         assert_eq!(
             fixture
                 .book
-                .read_certificate(&retained.digest)
+                .read_certificate(&read_cap, &retained.digest)
                 .unwrap()
                 .unwrap(),
             certified.certificate
@@ -784,10 +789,11 @@ fn atomic_pending_resolutions_export_and_replay_as_one_accounting_frontier() {
         )
         .unwrap();
         assert_eq!(verified.output, certified.certificate.output);
+        let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
         for name in ["balance-sheet", "income-statement"] {
             let certified = fixture
                 .book
-                .certify_statement(selection(name, FEBRUARY, JANUARY), Some(at))
+                .certify_statement(&read_cap, selection(name, FEBRUARY, JANUARY), Some(at))
                 .unwrap()
                 .unwrap();
             let fulfilled = if at == before { 0 } else { 300 };
@@ -947,10 +953,12 @@ fn native_offline_income_excludes_real_closing_but_keeps_source_reversals_and_ad
         code: "FY2026-CLOSE".into(),
     });
     fixture.commit(adjustment);
+    let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     for name in ["balance-sheet", "income-statement"] {
         let certified = fixture
             .book
             .certify_statement(
+                &read_cap,
                 StatementSelection {
                     definition: StatementDefinition::embedded(name).unwrap(),
                     periods: vec![JANUARY.into(), "FY2026-CLOSE".into()],
@@ -1004,6 +1012,7 @@ fn native_offline_income_excludes_real_closing_but_keeps_source_reversals_and_ad
     let certified = fixture
         .book
         .certify_statement(
+            &read_cap,
             StatementSelection {
                 definition: StatementDefinition::embedded("income-statement").unwrap(),
                 periods: vec![JANUARY.into(), "FY2026-CLOSE".into()],
@@ -1062,9 +1071,14 @@ fn authenticated_registry_upgrades_preserve_supported_semantics_or_refuse() {
         ("1000", "4000"),
         300,
     );
+    let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let certified = fixture
         .book
-        .certify_statement(selection("income-statement", JANUARY, DECEMBER), None)
+        .certify_statement(
+            &read_cap,
+            selection("income-statement", JANUARY, DECEMBER),
+            None,
+        )
         .unwrap()
         .unwrap();
     let produced = produce(&mut fixture.book, &certified.certificate);
@@ -1203,9 +1217,14 @@ fn resealed_statement_forgeries_and_missing_authenticated_records_are_refused() 
             300,
         )
         .entry_ref();
+    let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let certified = fixture
         .book
-        .certify_statement(selection("income-statement", JANUARY, DECEMBER), None)
+        .certify_statement(
+            &read_cap,
+            selection("income-statement", JANUARY, DECEMBER),
+            None,
+        )
         .unwrap()
         .unwrap();
     let produced = produce(&mut fixture.book, &certified.certificate);

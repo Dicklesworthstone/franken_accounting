@@ -353,13 +353,14 @@ fn retained_comparatives_replay_after_later_and_backdated_postings() {
     fixture.transfer(day(2026, 2, 15), b"feb-sale", usd, ("1000", "4000"), 500);
     fixture.transfer(day(2026, 2, 15), b"feb-cost", usd, ("6000", "1000"), 40);
     let at = fixture.book.head().unwrap();
+    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let mut saved = Vec::new();
     for name in ["balance-sheet", "income-statement"] {
         let chosen = selection(name, FEBRUARY, JANUARY);
         let before_read = fixture.book.head().unwrap();
         let certified = fixture
             .book
-            .certify_statement(chosen.clone(), Some(at))
+            .certify_statement(&read, chosen.clone(), Some(at))
             .unwrap()
             .unwrap();
         assert_eq!(certified.statement.known_at, at.0);
@@ -417,7 +418,7 @@ fn retained_comparatives_replay_after_later_and_backdated_postings() {
             .unwrap();
         let loaded = fixture
             .book
-            .read_certificate(&retained.digest)
+            .read_certificate(&read, &retained.digest)
             .unwrap()
             .unwrap();
         assert_eq!(loaded, certified.certificate);
@@ -443,7 +444,6 @@ fn retained_comparatives_replay_after_later_and_backdated_postings() {
         ("1000", "4000"),
         777,
     );
-    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     for (certified, _, _) in &saved {
         assert!(matches!(
             fixture
@@ -482,7 +482,7 @@ fn retained_comparatives_replay_after_later_and_backdated_postings() {
         );
         let loaded = fixture
             .book
-            .read_certificate(&retained.digest)
+            .read_certificate(&read, &retained.digest)
             .unwrap()
             .unwrap();
         assert_eq!(loaded.canonical_bytes().unwrap(), original_bytes);
@@ -491,7 +491,7 @@ fn retained_comparatives_replay_after_later_and_backdated_postings() {
         assert_eq!(
             fixture
                 .book
-                .certify_statement(chosen.clone(), Some(at))
+                .certify_statement(&read, chosen.clone(), Some(at))
                 .unwrap()
                 .unwrap()
                 .certificate,
@@ -532,9 +532,10 @@ fn large_retained_certificate_survives_reopen_as_native_fragments_without_a_blob
     fixture.transfer(day(2026, 1, 15), b"jan-sale", usd, ("1000", "4000"), 300);
     fixture.transfer(day(2026, 2, 15), b"feb-sale", usd, ("1000", "4000"), 500);
     fixture.transfer(day(2026, 2, 15), b"feb-cost", usd, ("6000", "1000"), 40);
+    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let certified = fixture
         .book
-        .certify_statement(selection("balance-sheet", FEBRUARY, JANUARY), None)
+        .certify_statement(&read, selection("balance-sheet", FEBRUARY, JANUARY), None)
         .unwrap()
         .unwrap();
     let certificate = certified.certificate;
@@ -590,7 +591,10 @@ fn large_retained_certificate_survives_reopen_as_native_fragments_without_a_blob
     .unwrap();
     let head = book.head().unwrap();
     assert_eq!(head, retained.recorded_at);
-    let loaded = book.read_certificate(&retained.digest).unwrap().unwrap();
+    let loaded = book
+        .read_certificate(&read, &retained.digest)
+        .unwrap()
+        .unwrap();
     assert_eq!(loaded, certificate);
     assert_eq!(loaded.canonical_bytes().unwrap(), canonical);
     assert_eq!(replay(&book, &loaded), certified.statement);
@@ -632,12 +636,13 @@ fn reservations_do_not_change_statements_and_resolution_posts_use_their_own_peri
     fixture.transfer(day(2026, 1, 10), b"capital", usd, ("1000", "3000"), 1_000);
     fixture.transfer(day(2026, 1, 15), b"sale", usd, ("1000", "4000"), 300);
     let before = fixture.book.head().unwrap();
+    let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
     let mut saved = Vec::new();
     for name in ["balance-sheet", "income-statement"] {
         saved.push(
             fixture
                 .book
-                .certify_statement(selection(name, FEBRUARY, JANUARY), Some(before))
+                .certify_statement(&read_cap, selection(name, FEBRUARY, JANUARY), Some(before))
                 .unwrap()
                 .unwrap(),
         );
@@ -654,7 +659,6 @@ fn reservations_do_not_change_statements_and_resolution_posts_use_their_own_peri
         disposition: None,
     });
     let hold = fixture.commit(pending).entry_ref();
-    let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
     let held_at = fixture.book.head().unwrap();
     assert_eq!(
         fixture
@@ -763,9 +767,10 @@ fn historical_zero_leaf_mappings_survive_a_later_covered_chart_extension() {
     fixture.transfer(day(2026, 1, 15), b"expense", usd, ("6000", "1000"), 20);
     let chosen = selection("income-statement", JANUARY, DECEMBER);
     let at = fixture.book.head().unwrap();
+    let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let certified = fixture
         .book
-        .certify_statement(chosen.clone(), Some(at))
+        .certify_statement(&read_cap, chosen.clone(), Some(at))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -810,7 +815,6 @@ fn historical_zero_leaf_mappings_survive_a_later_covered_chart_extension() {
         )
         .unwrap()
         .unwrap();
-    let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     assert!(matches!(
         fixture
             .book
@@ -877,7 +881,7 @@ fn historical_zero_leaf_mappings_survive_a_later_covered_chart_extension() {
     );
     let loaded = fixture
         .book
-        .read_certificate(&retained.digest)
+        .read_certificate(&read_cap, &retained.digest)
         .unwrap()
         .unwrap();
     assert_eq!(loaded, certified.certificate);
@@ -885,7 +889,7 @@ fn historical_zero_leaf_mappings_survive_a_later_covered_chart_extension() {
     assert_eq!(
         fixture
             .book
-            .certify_statement(chosen, Some(at))
+            .certify_statement(&read_cap, chosen, Some(at))
             .unwrap()
             .unwrap()
             .certificate,
@@ -920,7 +924,11 @@ fn invalid_plain_and_certified_selections_refuse_without_changing_the_book() {
             .unwrap_err();
         let certified = fixture
             .book
-            .certify_statement(chosen, known_at)
+            .certify_statement(
+                &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+                chosen,
+                known_at,
+            )
             .unwrap()
             .unwrap_err();
         for refusal in [plain, certified] {
@@ -970,7 +978,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
     let at = fixture.book.head().unwrap();
     let certified = fixture
         .book
-        .certify_statement(chosen.clone(), Some(at))
+        .certify_statement(&reader, chosen.clone(), Some(at))
         .unwrap()
         .unwrap();
     let retained = fixture
@@ -1174,7 +1182,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
     // issuance; the pin stays on the first.
     let restated = fixture
         .book
-        .certify_statement(chosen, None)
+        .certify_statement(&reader, chosen, None)
         .unwrap()
         .unwrap();
     let restated = fixture
@@ -1330,7 +1338,7 @@ fn a_restatement_view_never_answers_from_an_unreported_coordinate() {
     let chosen = selection("income-statement", FEBRUARY, JANUARY);
     let certified = fixture
         .book
-        .certify_statement(chosen, None)
+        .certify_statement(&reader, chosen, None)
         .unwrap()
         .unwrap();
     let retained = fixture

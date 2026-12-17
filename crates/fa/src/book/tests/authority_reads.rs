@@ -1818,7 +1818,8 @@ fn production_format_refusals_assign_no_bates_and_preserve_the_journal() {
     .unwrap()
     .unwrap();
     book.sign_with_principal_key(key);
-    let document = book.documents(None).unwrap().unwrap()[0].oid;
+    let read_cap = Capability::embedded(principal, &["read"]).unwrap();
+    let document = book.documents(&read_cap, None).unwrap().unwrap()[0].oid;
     let documents = vec![fa_journal::ProducedDocument {
         document,
         pages: None,
@@ -2016,7 +2017,7 @@ fn production_volumes_judge_scope_and_current_authority_before_matter_reads() {
     )
     .unwrap()
     .unwrap();
-    let document = book.documents(None).unwrap().unwrap()[0].oid;
+    let document = book.documents(&producer, None).unwrap().unwrap()[0].oid;
     let documents = vec![fa_journal::ProducedDocument {
         document,
         pages: None,

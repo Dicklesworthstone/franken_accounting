@@ -96,7 +96,11 @@ pub(super) fn run_instant_certificates_keep_their_original_frontier_and_tick_bra
     let base = fa_time::UtcInstant::parse("2026-03-15T00:00:00Z")
         .unwrap()
         .unix_ns();
-    let refused = book.resolve_known_at_instant(base).unwrap().unwrap_err();
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+    let refused = book
+        .resolve_known_at_instant(&read_cap, base)
+        .unwrap()
+        .unwrap_err();
     assert_eq!((refused.code, refused.exit), ("FA-REF-151", 3));
 
     let lower = certificate_tick(&mut book, base + 100, true);
@@ -104,7 +108,6 @@ pub(super) fn run_instant_certificates_keep_their_original_frontier_and_tick_bra
         .unwrap()
         .unwrap();
     let frontier = book.head().unwrap();
-    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let open = book
         .certify_trial_balance_at_instant(&read_cap, selection.clone(), base + 105)
         .unwrap()
@@ -202,12 +205,15 @@ pub(super) fn run_instant_certificates_keep_their_original_frontier_and_tick_bra
         );
     }
     assert_eq!(book.head().unwrap(), current, "replay appends nothing");
-    let exact = book.resolve_known_at_instant(base + 110).unwrap().unwrap();
+    let exact = book
+        .resolve_known_at_instant(&read_cap, base + 110)
+        .unwrap()
+        .unwrap();
     assert_eq!(exact.lower_entry, upper.tick.entry);
     assert_eq!(exact.resolution.resolved_seq, current.0);
     assert!(exact.upper_entry.is_none());
     let before_first = book
-        .resolve_known_at_instant(base + 99)
+        .resolve_known_at_instant(&read_cap, base + 99)
         .unwrap()
         .unwrap_err();
     assert_eq!((before_first.code, before_first.exit), ("FA-REF-151", 3));
@@ -475,7 +481,9 @@ fn generic_certificates_replay_exact_reports_and_retain_each_report_family() {
     let at = book.head().unwrap();
     let expected = [
         ReportOutput::ExplainBalance(Box::new(
-            book.explain_balance(cash, "FY2026-P03", Some(at)).unwrap(),
+            book.explain_balance(&producer, cash, "FY2026-P03", Some(at))
+                .unwrap()
+                .unwrap(),
         )),
         ReportOutput::OpenItems(
             book.open_items_report(&producer, Some(cash), Some(at))
@@ -554,7 +562,10 @@ fn generic_certificates_replay_exact_reports_and_retain_each_report_family() {
             .retain_certificate(VId(1), &producer, &result.certificate)
             .unwrap()
             .unwrap();
-        let loaded = book.read_certificate(&retained.digest).unwrap().unwrap();
+        let loaded = book
+            .read_certificate(&producer, &retained.digest)
+            .unwrap()
+            .unwrap();
         assert_eq!(loaded, result.certificate);
         assert_eq!(book.replay_report(&loaded).unwrap().unwrap(), result.report);
         assert_eq!(
@@ -800,7 +811,8 @@ fn report_replay_keeps_historical_account_metadata_and_status_refuses_rebinding(
         "Cash"
     );
     assert_eq!(
-        book.explain_balance(cash, "FY2026-P03", Some(at))
+        book.explain_balance(&read_cap, cash, "FY2026-P03", Some(at))
+            .unwrap()
             .unwrap()
             .account_row
             .name,
@@ -979,7 +991,10 @@ fn generic_instant_certificates_preserve_the_original_sequence_and_tick_brackets
             .retain_certificate(VId(1), &producer, &result.certificate)
             .unwrap()
             .unwrap();
-        let loaded = book.read_certificate(&retained.digest).unwrap().unwrap();
+        let loaded = book
+            .read_certificate(&producer, &retained.digest)
+            .unwrap()
+            .unwrap();
         assert_eq!(loaded, result.certificate);
         assert_eq!(book.replay_report(&loaded).unwrap().unwrap(), result.report);
         let mut altered = loaded;
@@ -1082,7 +1097,7 @@ fn native_certificate_retention_requires_produce() {
     assert!(refused.message.contains("produce"));
     assert_eq!(book.head().unwrap(), before);
     assert!(
-        book.read_certificate(&certified.certificate.digest)
+        book.read_certificate(&reader, &certified.certificate.digest)
             .unwrap()
             .is_err()
     );
@@ -1094,7 +1109,9 @@ fn native_certificate_retention_requires_produce() {
         .unwrap();
     assert!(retained.recorded_at > before);
     assert_eq!(
-        book.read_certificate(&retained.digest).unwrap().unwrap(),
+        book.read_certificate(&producer, &retained.digest)
+            .unwrap()
+            .unwrap(),
         certified.certificate
     );
     let published = book.head().unwrap();
@@ -1263,7 +1280,7 @@ fn native_certificate_retention_checks_presented_and_current_authority() {
             let refusal = outcome.unwrap_err();
             assert_eq!((refusal.code, refusal.exit), (*code, 7), "{case}");
             let loaded = book
-                .read_certificate(&certified.certificate.digest)
+                .read_certificate(&reader, &certified.certificate.digest)
                 .unwrap();
             if existing {
                 assert_eq!(loaded.unwrap().canonical_bytes().unwrap(), original_bytes);
@@ -1301,7 +1318,7 @@ fn native_certificate_retention_checks_presented_and_current_authority() {
         .unwrap();
     assert!(agent_stored.recorded_at > published);
     assert_eq!(
-        book.read_certificate(&agent_stored.digest)
+        book.read_certificate(&reader, &agent_stored.digest)
             .unwrap()
             .unwrap(),
         agent_report.certificate
@@ -1368,7 +1385,7 @@ fn native_certificate_retention_checks_presented_and_current_authority() {
         assert_eq!(book.head().unwrap(), before);
     }
     assert_eq!(
-        book.read_certificate(&stored.digest)
+        book.read_certificate(&reader, &stored.digest)
             .unwrap()
             .unwrap()
             .canonical_bytes()
@@ -1396,7 +1413,7 @@ fn retained_certificates_are_idempotent_without_changing_the_certified_report() 
     assert!(retained.recorded_at > original_at);
     assert_eq!(book.head().unwrap(), retained.recorded_at);
     assert_eq!(
-        book.read_certificate(&retained.digest)
+        book.read_certificate(&producer, &retained.digest)
             .unwrap()
             .unwrap()
             .canonical_bytes()
@@ -1459,7 +1476,7 @@ fn retained_certificates_are_idempotent_without_changing_the_certified_report() 
     assert_eq!((refusal.code, refusal.exit), ("FA-REF-150", 8));
     assert_eq!(book.head().unwrap(), before_refusal);
     assert_eq!(
-        book.read_certificate(&[0xe7; 32])
+        book.read_certificate(&producer, &[0xe7; 32])
             .unwrap()
             .unwrap_err()
             .code,
@@ -1570,7 +1587,9 @@ fn historical_inline_certificate_retries_do_not_reselect_placement() {
     assert!(recorded_at > certificate.known_at);
 
     assert_eq!(
-        book.read_certificate(&certificate.digest).unwrap().unwrap(),
+        book.read_certificate(&producer, &certificate.digest)
+            .unwrap()
+            .unwrap(),
         certificate
     );
     assert_eq!(
@@ -1628,7 +1647,7 @@ fn initial_certificate_retention_can_follow_unrelated_commits() {
         .unwrap();
     assert!(retained.recorded_at > after_unrelated);
     assert_eq!(
-        book.read_certificate(&retained.digest)
+        book.read_certificate(&producer, &retained.digest)
             .unwrap()
             .unwrap()
             .canonical_bytes()

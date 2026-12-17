@@ -125,7 +125,7 @@ fn gather_search_records(
     // redacted, may not read, or that is erased contributes nothing; one
     // that fails its own proof is drift and fails the search (exit 8).
     if wants(fa::SearchRecordKind::Document) {
-        for summary in book.documents(known_at)?? {
+        for summary in book.documents(capability, known_at)?? {
             let document = match book.read_document_for(capability, &summary.oid)? {
                 Ok(fa_journal::DocumentRead::Full(document)) => document,
                 Err(refusal) if refusal.exit == fa_journal::exit::VERIFICATION => {
@@ -197,7 +197,7 @@ pub(super) fn verify_search(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             &[fa_policy::Op::Verify],
             "verifying the full-text search index",
         )?;
-        let (known_at, _) = known_at_flag(args, book, &ctx.out)?;
+        let (known_at, _) = known_at_flag(args, book, &ctx.out, &capability)?;
         if let Some(seq) = known_at {
             let head = book.head()?;
             if seq > head {
@@ -366,7 +366,7 @@ pub(super) fn search_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut resolved_known_at = None;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         admit_whole_book_read(book, &capability, &[], "searching the journal")?;
-        let (known_at, _) = known_at_flag(args, book, &ctx.out)?;
+        let (known_at, _) = known_at_flag(args, book, &ctx.out, &capability)?;
         if let Some(seq) = known_at {
             let head = book.head()?;
             if seq > head {
@@ -388,7 +388,7 @@ pub(super) fn search_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ctx.out.at_book(&book)?;
     }
     let records = gather_search_records(&mut book, who, &capability, known_at, wants)?;
-    let results = book.search(query, known_at, &records, kind)?;
+    let results = book.search(&capability, query, known_at, &records, kind)??;
     ctx.out.at_prefix(&book, results.known_at);
     let shown = &results.hits[..results.hits.len().min(limit)];
     let hits: Vec<Json> = shown
