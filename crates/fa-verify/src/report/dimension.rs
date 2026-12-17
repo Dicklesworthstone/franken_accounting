@@ -382,7 +382,10 @@ pub(super) fn selected_legs(
 ) -> Result<Vec<bool>, ReportError> {
     let mut r = Reader::new(proposal);
     let major = r.u16("entry.schema_major")?;
-    if major != 1 {
+    if !matches!(
+        major,
+        crate::envelope::ENTRY_SCHEMA_MAJOR_V1 | crate::envelope::ENTRY_SCHEMA_MAJOR_V2
+    ) {
         return Err(failed("dimension_tags", "unsupported entry schema major"));
     }
     r.u16("entry.schema_minor")?;
@@ -394,7 +397,7 @@ pub(super) fn selected_legs(
     }
     r.fixed::<16>("entry.branch")?;
     r.u16("entry.class")?;
-    r.i32("entry.effective")?;
+    crate::envelope::read_entry_effective_date(&mut r, major, "entry.effective")?;
     if r.present("entry.document_date")? {
         r.i32("entry.document_date")?;
     }

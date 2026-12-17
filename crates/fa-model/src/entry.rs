@@ -41,8 +41,8 @@ pub use wire::{
     DOCUMENTATION_COMPLETION_EXTENSION, DRAFT_BODY_EXTENSION, DRAFT_INTENT_EXTENSION, Disposition,
     ENGAGEMENT_CARRY_FORWARD_EXTENSION, ENGAGEMENT_PROFILE_EXTENSION, ENTRY_DIGEST_DOMAIN,
     EVENT_REF_EXTENSION, EXTENSIONS_MINOR, EXTERNAL_SUBLEDGER_EXTENSION, EntryClass, EntryError,
-    EntryOrigin, EvidenceRef, ExternalId, FX_ITEM_CARRYING_SCHEMA_MINOR, FX_REVALUATION_EXTENSION,
-    FX_SETTLEMENT_TERMS_EXTENSION, FX_SETTLEMENT_TERMS_SCHEMA_MINOR,
+    EntryOrigin, EntryScope, EvidenceRef, ExternalId, FX_ITEM_CARRYING_SCHEMA_MINOR,
+    FX_REVALUATION_EXTENSION, FX_SETTLEMENT_TERMS_EXTENSION, FX_SETTLEMENT_TERMS_SCHEMA_MINOR,
     FX_SETTLEMENT_VALUATION_EXTENSION, INTERCOMPANY_PAIRS_EXTENSION,
     INTERCOMPANY_PAIRS_SCHEMA_MINOR, KNOWN_EXTENSION_TAGS, LEGAL_HOLD_SCOPE_EXTENSION,
     LOT_DISPOSAL_EXTENSION, LOT_DISPOSAL_SCHEMA_MINOR, LegPayload, OBLIGATION_MATURITY_EXTENSION,
@@ -51,10 +51,10 @@ pub use wire::{
     PROPORTIONAL_POST_EXTENSION, PROPORTIONAL_POST_SCHEMA_MINOR, PROPOSAL_DIGEST_DOMAIN,
     PROPOSED_ADJUSTMENT_EXTENSION, Pending, PriorPeriodAdjustment, RECURRING_OCCURRENCE_EXTENSION,
     RECURRING_SCHEDULE_EXTENSION, RESTATEMENT_CASE_EXTENSION, RULE_INPUTS_EXTENSION, Residual,
-    SCENARIO_BODY_EXTENSION, SCENARIO_INTENT_EXTENSION, SCHEMA_MAJOR, SCHEMA_MINOR,
-    SEMANTIC_DIGEST_DOMAIN, STATEMENT_ISSUANCE_EXTENSION, ScheduleTrigger, Settlement,
-    Supersession, SupersessionKind, Tag, TagValue, UnitTotal, VALUATION_ADJUSTMENT_EXTENSION,
-    YEAR_END_CLOSE_EXTENSION,
+    SCENARIO_BODY_EXTENSION, SCENARIO_INTENT_EXTENSION, SCHEMA_MAJOR, SCHEMA_MAJOR_SCOPE_AWARE,
+    SCHEMA_MINOR, SEMANTIC_DIGEST_DOMAIN, STATEMENT_ISSUANCE_EXTENSION, ScheduleTrigger,
+    Settlement, Supersession, SupersessionKind, Tag, TagValue, UnitTotal,
+    VALUATION_ADJUSTMENT_EXTENSION, YEAR_END_CLOSE_EXTENSION,
 };
 
 use fa_money::Side;
@@ -747,13 +747,101 @@ impl EntryPayload {
         Ok(())
     }
 
-    fn encode_into(&self, w: &mut Writer, sink: &mut Sink<'_>) {
-        w.u16(SCHEMA_MAJOR)
+    /// Derive the registered Book or Period scope of this proposal from its
+    /// entry class and control payload (plan §7.1, `fa-0hs4.18`).
+    pub fn resolved_scope(&self) -> Result<EntryScope, EntryError> {
+        if !self.class.is_registered() {
+            return Err(invalid("class", "not a registered entry class"));
+        }
+        if self.class.is_control() {
+            match self.class.control_scope() {
+                Some(fa_registry::ControlScope::Period) => Ok(EntryScope::Period),
+                Some(fa_registry::ControlScope::Book) => Ok(EntryScope::Book),
+                _ => Err(invalid("class", "unclassified control scope")),
+            }
+        } else {
+            Ok(EntryScope::Period)
+        }
+    }
+
+    /// Structural and scope-aware validation for `SCHEMA_MAJOR_SCOPE_AWARE` (v2):
+    /// Period-scoped entries require `Some(posting_date)`; Book-scoped controls
+    /// require `None` posting date and `None` `effective_period`, and must carry
+    /// a supported control payload matching their class scope.
+    pub fn validate_scope_v2(
+        &self,
+        posting_date: Option<DateDay>,
+    ) -> Result<EntryScope, EntryError> {
+        self.validate()?;
+        let scope = self.resolved_scope()?;
+        if let Some(control) = &self.control {
+            if !control.is_supported() {
+                return Err(invalid(
+                    "control",
+                    "unsupported control payload is refused in schema major 2",
+                ));
+            }
+            if self.class == EntryClass::PERIOD_CONTROL
+                && !matches!(control, ControlPayload::PeriodTransition { .. })
+            {
+                return Err(invalid(
+                    "control",
+                    "PeriodControl requires a PeriodTransition payload in schema major 2",
+                ));
+            }
+            if self.class.is_book_scoped_control()
+                && matches!(control, ControlPayload::PeriodTransition { .. })
+            {
+                return Err(invalid(
+                    "control",
+                    "PeriodTransition belongs only to PeriodControl",
+                ));
+            }
+        }
+        match scope {
+            EntryScope::Period => {
+                if posting_date.is_none() {
+                    return Err(invalid(
+                        "effective_date",
+                        "period-scoped entry requires a posting date in schema major 2",
+                    ));
+                }
+            }
+            EntryScope::Book => {
+                if posting_date.is_some() {
+                    return Err(invalid(
+                        "effective_date",
+                        "book-scoped control must not carry a posting date in schema major 2",
+                    ));
+                }
+                if self.effective_period.is_some() {
+                    return Err(invalid(
+                        "effective_period",
+                        "book-scoped control must not carry an effective period in schema major 2",
+                    ));
+                }
+            }
+        }
+        Ok(scope)
+    }
+
+    fn encode_into(
+        &self,
+        w: &mut Writer,
+        sink: &mut Sink<'_>,
+        major: u16,
+        posting_date: Option<DateDay>,
+    ) {
+        w.u16(major)
             .u16(self.schema_minor)
             .fixed(&self.book_id.0)
             .fixed(&self.branch_id.0)
             .u16(self.class.0);
-        encode_day(w, &self.effective_date);
+        if major == SCHEMA_MAJOR_SCOPE_AWARE {
+            w.opt(posting_date.as_ref(), encode_day);
+        } else {
+            encode_day(w, &self.effective_date);
+        }
         w.opt(self.document_date.as_ref(), encode_day);
         sink.erasable(w, &self.description, MAX_DESCRIPTION_BYTES);
         w.opt(self.effective_period.as_ref(), |w, p| p.encode(w));
@@ -860,16 +948,26 @@ impl EntryPayload {
         }
     }
 
+    #[cfg(test)]
     fn decode_from(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
+        Self::decode_versioned(r).map(|(payload, _, _)| payload)
+    }
+
+    fn decode_versioned(r: &mut Reader<'_>) -> Result<(Self, u16, Option<DateDay>), DecodeError> {
         let major = r.u16("schema_major")?;
-        if major != SCHEMA_MAJOR {
+        if major != SCHEMA_MAJOR && major != SCHEMA_MAJOR_SCOPE_AWARE {
             return Err(r.invalid("schema_major"));
         }
         let schema_minor = r.u16("schema_minor")?;
         let book_id = Id128(r.fixed("book_id")?);
         let branch_id = Id128(r.fixed("branch_id")?);
         let class = EntryClass(r.u16("class")?);
-        let effective_date = decode_day(r, "effective_date")?;
+        let (effective_date, v2_posting_date) = if major == SCHEMA_MAJOR_SCOPE_AWARE {
+            let opt_day = r.opt("effective_date", |r| decode_day(r, "effective_date"))?;
+            (opt_day.unwrap_or(DateDay(0)), opt_day)
+        } else {
+            (decode_day(r, "effective_date")?, None)
+        };
         let document_date = r.opt("document_date", |r| decode_day(r, "document_date"))?;
         let description = Erasable::decode(r, MAX_DESCRIPTION_BYTES)?;
         let effective_period = r.opt("effective_period", PeriodRef::decode)?;
@@ -976,43 +1074,71 @@ impl EntryPayload {
         } else {
             Vec::new()
         };
-        Ok(Self {
-            schema_minor,
-            book_id,
-            branch_id,
-            class,
-            effective_date,
-            document_date,
-            description,
-            effective_period,
-            legs,
-            control,
-            unit_totals,
-            base_totals,
-            idempotency_key,
-            origin,
-            principal_ref,
-            session_ref,
-            evidence,
-            supersession,
-            pending,
-            external_ids,
-            tags,
-            extensions,
-        })
+        Ok((
+            Self {
+                schema_minor,
+                book_id,
+                branch_id,
+                class,
+                effective_date,
+                document_date,
+                description,
+                effective_period,
+                legs,
+                control,
+                unit_totals,
+                base_totals,
+                idempotency_key,
+                origin,
+                principal_ref,
+                session_ref,
+                evidence,
+                supersession,
+                pending,
+                external_ids,
+                tags,
+                extensions,
+            },
+            major,
+            v2_posting_date,
+        ))
     }
 
-    /// The canonical proposal bytes (validated first).
+    /// The canonical proposal bytes (validated first, schema major 1).
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, EntryError> {
         self.validate()?;
         let mut w = Writer::with_capacity(512);
-        self.encode_into(&mut w, &mut Sink::Wire);
+        self.encode_into(&mut w, &mut Sink::Wire, SCHEMA_MAJOR, None);
         Ok(w.finish()?)
     }
 
-    /// `BLAKE3("fa:entry-proposal:v1" ‖ canonical(proposal))`.
+    /// The canonical scope-aware proposal bytes at [`SCHEMA_MAJOR_SCOPE_AWARE`]
+    /// (schema major 2): encodes `posting_date` as `opt(DateDay)` after validating
+    /// Book/Period scope rules (`fa-0hs4.18`).
+    pub fn canonical_bytes_v2(&self, posting_date: Option<DateDay>) -> Result<Vec<u8>, EntryError> {
+        self.validate_scope_v2(posting_date)?;
+        let mut w = Writer::with_capacity(512);
+        self.encode_into(
+            &mut w,
+            &mut Sink::Wire,
+            SCHEMA_MAJOR_SCOPE_AWARE,
+            posting_date,
+        );
+        Ok(w.finish()?)
+    }
+
+    /// `BLAKE3("fa:entry-proposal:v1" ‖ canonical(proposal))` (schema major 1).
     pub fn proposal_digest(&self) -> Result<[u8; 32], EntryError> {
         Ok(proposal_digest_of(&self.canonical_bytes()?))
+    }
+
+    /// `BLAKE3("fa:entry-proposal:v1" ‖ canonical_v2(proposal))` (schema major 2;
+    /// domain-separated from major 1 by the leading `schema_major = 2` prefix).
+    pub fn proposal_digest_v2(
+        &self,
+        posting_date: Option<DateDay>,
+    ) -> Result<[u8; 32], EntryError> {
+        Ok(proposal_digest_of(&self.canonical_bytes_v2(posting_date)?))
     }
 
     /// The private semantic transcript digest: the proposal encoded with
@@ -1024,7 +1150,30 @@ impl EntryPayload {
         self.validate()?;
         let mut w = Writer::with_capacity(512);
         let mut sink = Sink::Plain { key, failed: None };
-        self.encode_into(&mut w, &mut sink);
+        self.encode_into(&mut w, &mut sink, SCHEMA_MAJOR, None);
+        if let Sink::Plain {
+            failed: Some(e), ..
+        } = sink
+        {
+            return Err(EntryError::Sealed(e));
+        }
+        let bytes = w.finish()?;
+        let mut h = Hasher::new();
+        h.update(SEMANTIC_DIGEST_DOMAIN);
+        h.update(&bytes);
+        Ok(h.finalize().0)
+    }
+
+    /// Scope-aware v2 variant of [`Self::semantic_digest`].
+    pub fn semantic_digest_v2(
+        &self,
+        posting_date: Option<DateDay>,
+        key: &SealKey,
+    ) -> Result<[u8; 32], EntryError> {
+        self.validate_scope_v2(posting_date)?;
+        let mut w = Writer::with_capacity(512);
+        let mut sink = Sink::Plain { key, failed: None };
+        self.encode_into(&mut w, &mut sink, SCHEMA_MAJOR_SCOPE_AWARE, posting_date);
         if let Sink::Plain {
             failed: Some(e), ..
         } = sink
@@ -1051,6 +1200,42 @@ impl EntryPayload {
         self.seal_unchecked(approvals, plan_certificate)
     }
 
+    /// Seal a scope-aware entry at [`SCHEMA_MAJOR_SCOPE_AWARE`] (v2): Book-scoped
+    /// controls seal with `posting_date = None` (zero fabricated date bytes on the
+    /// wire); Period-scoped entries require `Some(posting_date)` (`fa-0hs4.18`).
+    pub fn seal_v2(
+        mut self,
+        posting_date: Option<DateDay>,
+        approvals: Vec<ApprovalRef>,
+        plan_certificate: Option<Oid>,
+    ) -> Result<Entry, EntryError> {
+        self.check_writer_minor()?;
+        let proposal_bytes = self.canonical_bytes_v2(posting_date)?;
+        if approvals.len() > MAX_APPROVALS {
+            return Err(invalid("approvals", "exceeds max_approvals"));
+        }
+        let proposal_digest = proposal_digest_of(&proposal_bytes);
+        let envelope_bytes = encode_envelope(plan_certificate.as_ref(), &approvals)?;
+        let entry_digest = entry_digest_of(&proposal_digest, &envelope_bytes);
+        let total = proposal_bytes.len() + envelope_bytes.len() + 64;
+        if total > MAX_ENTRY_BYTES {
+            return Err(EntryError::TooLarge {
+                bytes: total,
+                max: MAX_ENTRY_BYTES,
+            });
+        }
+        self.effective_date = posting_date.unwrap_or(DateDay(0));
+        Ok(Entry {
+            proposal: self,
+            plan_certificate,
+            approvals,
+            proposal_digest,
+            entry_digest,
+            schema_major: SCHEMA_MAJOR_SCOPE_AWARE,
+            posting_date,
+        })
+    }
+
     /// [`Self::seal`] without the writer-minor check: how a newer writer's
     /// entry is built for this module's own decode tests.
     fn seal_unchecked(
@@ -1072,12 +1257,18 @@ impl EntryPayload {
                 max: MAX_ENTRY_BYTES,
             });
         }
+        let posting_date = match self.resolved_scope()? {
+            EntryScope::Period => Some(self.effective_date),
+            EntryScope::Book => None,
+        };
         Ok(Entry {
             proposal: self,
             plan_certificate,
             approvals,
             proposal_digest,
             entry_digest,
+            schema_major: SCHEMA_MAJOR,
+            posting_date,
         })
     }
 
@@ -1338,12 +1529,53 @@ pub struct Entry {
     pub approvals: Vec<ApprovalRef>,
     pub proposal_digest: [u8; 32],
     pub entry_digest: [u8; 32],
+    schema_major: u16,
+    posting_date: Option<DateDay>,
 }
 
 impl Entry {
-    /// The `_fa_payload` bytes.
+    /// Durable entry format major (`1` for legacy v1 entries, `2` for scope-aware
+    /// v2 entries with positional optional posting dates; `fa-0hs4.18`).
+    #[must_use]
+    pub fn schema_major(&self) -> u16 {
+        self.schema_major
+    }
+
+    /// Resolved Book or Period scope of this entry.
+    pub fn scope(&self) -> Result<EntryScope, EntryError> {
+        self.proposal.resolved_scope()
+    }
+
+    /// Proven posting date of this entry: `Some(day)` for Period-scoped entries
+    /// (v1 or v2), and `None` for Book-scoped controls (both v2 undated controls
+    /// and historical v1 Book controls, whose legacy container scalar is never
+    /// reinterpreted as a proven posting date or applicability date).
+    #[must_use]
+    pub fn posting_date(&self) -> Option<DateDay> {
+        self.posting_date
+    }
+
+    /// Whether this entry is a historical v1 Book-scoped control carrying a
+    /// legacy v1 container date that is preserved verbatim in bytes/digests but
+    /// excluded from proven posting-date semantics.
+    #[must_use]
+    pub fn has_legacy_v1_control_date(&self) -> bool {
+        self.schema_major == SCHEMA_MAJOR && self.proposal.class.is_book_scoped_control()
+    }
+
+    /// Canonical proposal bytes matching this entry's durable schema major
+    /// (major 1 or scope-aware major 2).
+    pub fn proposal_bytes(&self) -> Result<Vec<u8>, EntryError> {
+        if self.schema_major == SCHEMA_MAJOR_SCOPE_AWARE {
+            self.proposal.canonical_bytes_v2(self.posting_date)
+        } else {
+            self.proposal.canonical_bytes()
+        }
+    }
+
+    /// The `_fa_payload` bytes (preserving the entry's exact durable major).
     pub fn encode(&self) -> Result<Vec<u8>, EntryError> {
-        let mut bytes = self.proposal.canonical_bytes()?;
+        let mut bytes = self.proposal_bytes()?;
         bytes.extend_from_slice(&encode_envelope(
             self.plan_certificate.as_ref(),
             &self.approvals,
@@ -1353,7 +1585,7 @@ impl Entry {
         Ok(bytes)
     }
 
-    /// Decode and verify: structure, both digests, no trailing bytes.
+    /// Decode and verify: structure, scope rules (for v2), both digests, no trailing bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, EntryError> {
         if bytes.len() > MAX_ENTRY_BYTES {
             return Err(EntryError::TooLarge {
@@ -1362,7 +1594,7 @@ impl Entry {
             });
         }
         let mut r = Reader::new(bytes);
-        let proposal = EntryPayload::decode_from(&mut r)?;
+        let (proposal, schema_major, v2_posting_date) = EntryPayload::decode_versioned(&mut r)?;
         let proposal_end = r.offset();
         let plan_certificate = r.opt("plan_certificate_oid", |r| {
             decode_oid(r, "plan_certificate_oid")
@@ -1372,7 +1604,16 @@ impl Entry {
         let proposal_digest: [u8; 32] = r.fixed("proposal_digest")?;
         let entry_digest: [u8; 32] = r.fixed("entry_digest")?;
         r.finish()?;
-        proposal.validate()?;
+        let posting_date = if schema_major == SCHEMA_MAJOR_SCOPE_AWARE {
+            proposal.validate_scope_v2(v2_posting_date)?;
+            v2_posting_date
+        } else {
+            proposal.validate()?;
+            match proposal.resolved_scope()? {
+                EntryScope::Period => Some(proposal.effective_date),
+                EntryScope::Book => None,
+            }
+        };
         if proposal_digest_of(&bytes[..proposal_end]) != proposal_digest {
             return Err(EntryError::DigestMismatch {
                 which: "proposal_digest",
@@ -1389,6 +1630,8 @@ impl Entry {
             approvals,
             proposal_digest,
             entry_digest,
+            schema_major,
+            posting_date,
         })
     }
 

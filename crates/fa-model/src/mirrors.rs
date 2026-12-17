@@ -89,9 +89,18 @@ pub fn entry_mirrors(entry: &Entry) -> Result<Vec<(PropertyKeyId, CanonicalScala
             bytes("proposal_digest", entry.proposal_digest.to_vec())?,
         ),
     ];
-    // PeriodCreation and CloseControl are Book-scoped, with no posting date.
-    // The v1 container's reserved zero scalar is not a temporal mirror.
-    if p.class != EntryClass::CLOSE_CONTROL
+    // Scope-aware v2 entries emit `_fa_effective_day` iff a posting date is
+    // present (omitting it for every Book-scoped control; `fa-0hs4.18`).
+    // Historical v1 entries preserve their existing mirror behavior while
+    // omitting the reserved zero scalar for PeriodCreation and CloseControl.
+    if entry.schema_major() == crate::SCHEMA_MAJOR_SCOPE_AWARE {
+        if let Some(day) = entry.posting_date() {
+            props.push((
+                property::FA_EFFECTIVE_DAY,
+                CanonicalScalar::Int(i64::from(day.0)),
+            ));
+        }
+    } else if p.class != EntryClass::CLOSE_CONTROL
         && !matches!(
             p.origin,
             EntryOrigin::Control {

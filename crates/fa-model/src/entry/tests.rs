@@ -1682,3 +1682,355 @@ fn digest_golden_vectors_per_minor() {
     );
     assert_eq!(Entry::decode(&e1.encode().unwrap()).unwrap(), e1);
 }
+
+/// Exact acceptance test for `fa-0hs4.18` Slice 2:
+/// - Historical major-1 entries (both Period-scoped monetary entries and
+///   Book-scoped controls carrying legacy v1 container dates) decode and
+///   re-encode byte-for-byte identically with unchanged digests, while
+///   `Entry::posting_date()` never reinterprets a v1 Book-scoped control's
+///   legacy date as a proven posting or applicability date.
+/// - Durable major-2 (`SCHEMA_MAJOR_SCOPE_AWARE`) entries encode posting date
+///   as positional `opt(DateDay)`:
+///   - Period-scoped entries (`Original`, `Adjusting`, `PeriodTransition`,
+///     `Resolution(Posts)`, `Resolution(Voids)`) require `Some(posting_date)`
+///     and refuse `None` (both on seal and on tampered wire bytes).
+///   - Book-scoped controls (every Book-scoped control class including
+///     `SchemaControl`, `PolicyControl`, `TimeControl`, `MigrationControl`,
+///     `CloseControl`) require `None` posting date and `None` `effective_period`,
+///     write zero fabricated date bytes, emit no `_fa_effective_day` mirror,
+///     and refuse `Some(posting_date)` or `Some(effective_period)`.
+///   - Unsupported `ErasureCut` is refused in major 2.
+///   - Unknown schema majors (`0`, `3`, `99`, `u16::MAX`) are refused on decode.
+#[test]
+fn entry_scope_versions_preserve_historical_bytes_and_require_posting_dates() {
+    use crate::mirrors::entry_mirrors;
+    use crate::symbols::property;
+
+    let day = DateDay(20_527);
+    let period = PeriodRef {
+        calendar: "cal".into(),
+        code: "FY2026-P03".into(),
+    };
+
+    // 1. Historical v1 Period-scoped posting preserves exact bytes & digests.
+    let v1_post = proposal(two_legs()).seal(vec![], None).unwrap();
+    let v1_post_bytes = v1_post.encode().unwrap();
+    let v1_post_decoded = Entry::decode(&v1_post_bytes).unwrap();
+    assert_eq!(v1_post_decoded.schema_major(), SCHEMA_MAJOR);
+    assert_eq!(v1_post_decoded.scope().unwrap(), EntryScope::Period);
+    assert_eq!(v1_post_decoded.posting_date(), Some(day));
+    assert!(!v1_post_decoded.has_legacy_v1_control_date());
+    assert_eq!(v1_post_decoded.encode().unwrap(), v1_post_bytes);
+    assert_eq!(v1_post_decoded.proposal_digest, v1_post.proposal_digest);
+    assert_eq!(v1_post_decoded.entry_digest, v1_post.entry_digest);
+
+    // 2. Historical v1 Book-scoped control preserves exact bytes & digests,
+    //    WITHOUT reinterpreting its legacy v1 container date as a proven posting date.
+    let mut v1_ctrl_payload = proposal(vec![]);
+    v1_ctrl_payload.class = EntryClass::SCHEMA_CONTROL;
+    v1_ctrl_payload.effective_date = DateDay(19_999);
+    v1_ctrl_payload.effective_period = None;
+    v1_ctrl_payload.origin = EntryOrigin::Control {
+        control_kind: ControlKind::CHART_INSTALL,
+        spec_body_digest: [0x11; 32],
+    };
+    v1_ctrl_payload.control = Some(ControlPayload::SchemaChange {
+        kind: 1,
+        canonical_bytes: vec![1, 2, 3],
+    });
+    let v1_ctrl = v1_ctrl_payload.clone().seal(vec![], None).unwrap();
+    let v1_ctrl_bytes = v1_ctrl.encode().unwrap();
+    let v1_ctrl_decoded = Entry::decode(&v1_ctrl_bytes).unwrap();
+    assert_eq!(v1_ctrl_decoded.schema_major(), SCHEMA_MAJOR);
+    assert_eq!(v1_ctrl_decoded.scope().unwrap(), EntryScope::Book);
+    assert_eq!(
+        v1_ctrl_decoded.posting_date(),
+        None,
+        "legacy v1 Book-control date must never be reinterpreted as a proven posting date"
+    );
+    assert!(v1_ctrl_decoded.has_legacy_v1_control_date());
+    assert_eq!(v1_ctrl_decoded.proposal.effective_date, DateDay(19_999));
+    assert_eq!(v1_ctrl_decoded.encode().unwrap(), v1_ctrl_bytes);
+    assert_eq!(v1_ctrl_decoded.proposal_digest, v1_ctrl.proposal_digest);
+    assert_eq!(v1_ctrl_decoded.entry_digest, v1_ctrl.entry_digest);
+
+    // 3. Durable v2 Period-scoped entries REQUIRE a posting date and refuse None.
+    let v2_post_proposal = proposal(two_legs());
+    let missing_post_err = v2_post_proposal
+        .clone()
+        .seal_v2(None, vec![], None)
+        .unwrap_err();
+    assert!(matches!(
+        missing_post_err,
+        EntryError::Invalid {
+            what: "effective_date",
+            ..
+        }
+    ));
+    let v2_post = v2_post_proposal
+        .clone()
+        .seal_v2(Some(day), vec![], None)
+        .unwrap();
+    assert_eq!(v2_post.schema_major(), SCHEMA_MAJOR_SCOPE_AWARE);
+    assert_eq!(v2_post.posting_date(), Some(day));
+    assert!(!v2_post.has_legacy_v1_control_date());
+    assert_ne!(
+        v2_post.proposal_digest, v1_post.proposal_digest,
+        "major 2 bytes are domain-separated from major 1"
+    );
+    let v2_post_bytes = v2_post.encode().unwrap();
+    let v2_post_decoded = Entry::decode(&v2_post_bytes).unwrap();
+    assert_eq!(v2_post_decoded, v2_post);
+    assert_eq!(v2_post_decoded.encode().unwrap(), v2_post_bytes);
+    let v2_post_mirrors = entry_mirrors(&v2_post).unwrap();
+    assert!(
+        v2_post_mirrors
+            .iter()
+            .any(|(k, _)| *k == property::FA_EFFECTIVE_DAY),
+        "v2 Period-scoped posting emits _fa_effective_day mirror"
+    );
+
+    // PeriodControl (PeriodTransition) is Period-scoped and requires a posting date.
+    let mut period_ctrl = proposal(vec![]);
+    period_ctrl.class = EntryClass::PERIOD_CONTROL;
+    period_ctrl.effective_period = Some(period.clone());
+    period_ctrl.origin = EntryOrigin::Control {
+        control_kind: ControlKind::PERIOD_TRANSITION,
+        spec_body_digest: [0x22; 32],
+    };
+    period_ctrl.control = Some(ControlPayload::PeriodTransition {
+        period_ref: period.clone(),
+        from: 0,
+        to: 1,
+        reason_code: 0,
+        case_ref: None,
+    });
+    assert!(matches!(
+        period_ctrl.clone().seal_v2(None, vec![], None).unwrap_err(),
+        EntryError::Invalid {
+            what: "effective_date",
+            ..
+        }
+    ));
+    let v2_period_ctrl = period_ctrl.seal_v2(Some(day), vec![], None).unwrap();
+    assert_eq!(v2_period_ctrl.scope().unwrap(), EntryScope::Period);
+    assert_eq!(v2_period_ctrl.posting_date(), Some(day));
+    assert_eq!(
+        Entry::decode(&v2_period_ctrl.encode().unwrap()).unwrap(),
+        v2_period_ctrl
+    );
+
+    // Resolution(Voids) with ReservationRelease stays Period-scoped (pending target period law).
+    let target = EntryRef {
+        vid: VId(77),
+        entry_digest: [0x33; 32],
+    };
+    let mut voids = proposal(vec![]);
+    voids.class = EntryClass::RESOLUTION;
+    voids.pending = Some(Pending {
+        timeout_ns: None,
+        resolution_of: Some(target),
+        disposition: Some(Disposition::Voids),
+    });
+    voids.control = Some(ControlPayload::ReservationRelease);
+    assert!(matches!(
+        voids.clone().seal_v2(None, vec![], None).unwrap_err(),
+        EntryError::Invalid {
+            what: "effective_date",
+            ..
+        }
+    ));
+    let v2_voids = voids.seal_v2(Some(day), vec![], None).unwrap();
+    assert_eq!(v2_voids.posting_date(), Some(day));
+    assert_eq!(
+        Entry::decode(&v2_voids.encode().unwrap()).unwrap(),
+        v2_voids
+    );
+
+    // 4. Durable v2 Book-scoped controls REQUIRE None posting date and None effective_period,
+    //    write 0u8 (no date bytes) on the wire, and omit _fa_effective_day in mirrors.
+    let book_cases: Vec<(EntryClass, ControlKind, ControlPayload)> = vec![
+        (
+            EntryClass::SCHEMA_CONTROL,
+            ControlKind::CHART_INSTALL,
+            ControlPayload::SchemaChange {
+                kind: 1,
+                canonical_bytes: vec![1, 2, 3],
+            },
+        ),
+        (
+            EntryClass::POLICY_CONTROL,
+            ControlKind::POLICY_ACTIVATION,
+            ControlPayload::PolicyActivation {
+                policy_oid: Oid([0x44; 32]),
+                effective_from: DateDay(20_000),
+                effective_to: DateDay(21_000),
+            },
+        ),
+        (
+            EntryClass::TIME_CONTROL,
+            ControlKind::TIME_TICK,
+            ControlPayload::TimeTick {
+                observed_utc_ns: 1_700_000_000_000_000_000,
+                source: 0,
+                monotonic_ok: true,
+            },
+        ),
+        (
+            EntryClass::MIGRATION_CONTROL,
+            ControlKind::MIGRATION_RUN,
+            ControlPayload::MigrationControl {
+                run_ref: VId(55),
+                kind: 0,
+                tie_out_digest: [0x55; 32],
+            },
+        ),
+        (
+            EntryClass::CLOSE_CONTROL,
+            ControlKind::CLOSE_TRANSITION,
+            ControlPayload::LifecycleTransition {
+                object_ref: VId(66),
+                from: 0,
+                to: 1,
+                proof_refs: vec![],
+                reason_code: 0,
+            },
+        ),
+    ];
+    for (class, kind, payload) in book_cases {
+        let mut p = proposal(vec![]);
+        p.class = class;
+        p.effective_period = None;
+        p.origin = EntryOrigin::Control {
+            control_kind: kind,
+            spec_body_digest: [0x66; 32],
+        };
+        p.control = Some(payload);
+
+        // Must refuse any posting date on a v2 Book-scoped control.
+        assert!(
+            matches!(
+                p.clone().seal_v2(Some(day), vec![], None).unwrap_err(),
+                EntryError::Invalid {
+                    what: "effective_date",
+                    ..
+                }
+            ),
+            "v2 Book-scoped {class:?} must refuse posting_date=Some"
+        );
+        // Must refuse effective_period on a v2 Book-scoped control.
+        let mut with_period = p.clone();
+        with_period.effective_period = Some(period.clone());
+        assert!(
+            matches!(
+                with_period.seal_v2(None, vec![], None).unwrap_err(),
+                EntryError::Invalid {
+                    what: "effective_period",
+                    ..
+                }
+            ),
+            "v2 Book-scoped {class:?} must refuse effective_period=Some"
+        );
+
+        let sealed = p.seal_v2(None, vec![], None).unwrap();
+        assert_eq!(sealed.schema_major(), SCHEMA_MAJOR_SCOPE_AWARE);
+        assert_eq!(sealed.scope().unwrap(), EntryScope::Book);
+        assert_eq!(sealed.posting_date(), None);
+        assert!(!sealed.has_legacy_v1_control_date());
+
+        let wire = sealed.encode().unwrap();
+        // Header layout: major(2) + minor(2) + book_id(16) + branch_id(16) + class(2) = offset 38.
+        // At offset 38, positional `opt(effective_date)` MUST be 0u8 (no 4-byte date scalar).
+        assert_eq!(
+            wire[38], 0,
+            "v2 Book-scoped {class:?} must encode opt(effective_date) as absent (0u8)"
+        );
+        let roundtrip = Entry::decode(&wire).unwrap();
+        assert_eq!(roundtrip, sealed);
+        assert_eq!(roundtrip.encode().unwrap(), wire);
+
+        let mirrors = entry_mirrors(&sealed).unwrap();
+        assert!(
+            !mirrors
+                .iter()
+                .any(|(k, _)| *k == property::FA_EFFECTIVE_DAY),
+            "v2 Book-scoped {class:?} must omit _fa_effective_day mirror"
+        );
+    }
+
+    // 5. Unsupported ErasureCut is refused in v2.
+    let mut erasure = proposal(vec![]);
+    erasure.class = EntryClass::POLICY_CONTROL;
+    erasure.effective_period = None;
+    erasure.origin = EntryOrigin::Control {
+        control_kind: ControlKind::POLICY_ACTIVATION,
+        spec_body_digest: [0x77; 32],
+    };
+    erasure.control = Some(ControlPayload::ErasureCut {
+        subject_ref: VId(99),
+        field_digests: vec![[0x88; 32]],
+    });
+    assert!(matches!(
+        erasure.seal_v2(None, vec![], None).unwrap_err(),
+        EntryError::Invalid {
+            what: "control",
+            ..
+        }
+    ));
+
+    // 6. Unknown schema majors (0, 3, 99, u16::MAX) are refused on decode.
+    for bad_major in [0u16, 3, 99, u16::MAX] {
+        let mut mutated = v2_post_bytes.clone();
+        mutated[0..2].copy_from_slice(&bad_major.to_le_bytes());
+        assert!(
+            matches!(Entry::decode(&mutated), Err(EntryError::Decode(_))),
+            "unknown schema_major={bad_major} must be refused"
+        );
+    }
+
+    // 7. Re-signed tampered wire bytes that violate v2 scope rules (e.g., Period-scoped
+    //    entry with posting_date = None, or Book-scoped control with posting_date = Some)
+    //    must be rejected on decode even when their trailing digests are recomputed.
+    let resign = |proposal_bytes: Vec<u8>| -> Vec<u8> {
+        let pd = proposal_digest_of(&proposal_bytes);
+        let env = encode_envelope(None, &[]).unwrap();
+        let ed = entry_digest_of(&pd, &env);
+        let mut full = proposal_bytes;
+        full.extend_from_slice(&env);
+        full.extend_from_slice(&pd);
+        full.extend_from_slice(&ed);
+        full
+    };
+    // Period-scoped v2 wire bytes with absent posting date (None).
+    let mut w_missing_date = Writer::with_capacity(256);
+    v2_post_proposal.encode_into(
+        &mut w_missing_date,
+        &mut Sink::Wire,
+        SCHEMA_MAJOR_SCOPE_AWARE,
+        None,
+    );
+    let tampered_missing_date = resign(w_missing_date.finish().unwrap());
+    assert!(matches!(
+        Entry::decode(&tampered_missing_date),
+        Err(EntryError::Invalid {
+            what: "effective_date",
+            ..
+        })
+    ));
+    // Book-scoped v2 wire bytes with fabricated posting date (Some).
+    let mut w_dated_book = Writer::with_capacity(256);
+    v1_ctrl_payload.encode_into(
+        &mut w_dated_book,
+        &mut Sink::Wire,
+        SCHEMA_MAJOR_SCOPE_AWARE,
+        Some(day),
+    );
+    let tampered_dated_book = resign(w_dated_book.finish().unwrap());
+    assert!(matches!(
+        Entry::decode(&tampered_dated_book),
+        Err(EntryError::Invalid {
+            what: "effective_date",
+            ..
+        })
+    ));
+}

@@ -16,8 +16,11 @@ pub(super) fn verify(
     shares: &[i128],
 ) -> Result<EvidenceCitation, AllocationError> {
     let mut r = Reader::new(proposal);
-    if r.u16("entry.major")? != 1
-        || r.u16("entry.minor")? != 1
+    let major = r.u16("entry.major")?;
+    if !matches!(
+        major,
+        crate::envelope::ENTRY_SCHEMA_MAJOR_V1 | crate::envelope::ENTRY_SCHEMA_MAJOR_V2
+    ) || r.u16("entry.minor")? != 1
         || r.fixed::<16>("entry.book")? != checkpoint.book_id
         || r.fixed::<16>("entry.branch")? != checkpoint.branch_id
         || checkpoint.branch_id != [0; 16]
@@ -25,7 +28,7 @@ pub(super) fn verify(
     {
         return Err(invalid("expected a minor-1 trunk Allocation entry"));
     }
-    r.i32("entry.effective_day")?;
+    crate::envelope::read_entry_effective_date(&mut r, major, "entry.effective_day")?;
     if r.present("entry.document_day")? {
         r.i32("entry.document_day")?;
     }

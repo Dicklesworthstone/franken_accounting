@@ -422,12 +422,12 @@ fn erasable(r: &mut Reader<'_>) -> Result<(), DecodeError> {
 // fields are digest-covered but irrelevant to this predicate.
 fn metadata(e: &LeafEnvelope, proposal: &[u8], index: u64) -> Result<Metadata, VerifyError> {
     let mut r = Reader::new(proposal);
-    r.u16("entry.major")?;
+    let major = r.u16("entry.major")?;
     r.u16("entry.minor")?;
     r.fixed::<16>("entry.book")?;
     r.fixed::<16>("entry.branch")?;
     r.u16("entry.class")?;
-    r.i32("entry.effective_date")?;
+    crate::envelope::read_entry_effective_date(&mut r, major, "entry.effective_date")?;
     if r.present("entry.document_date")? {
         r.i32("entry.document_date")?;
     }

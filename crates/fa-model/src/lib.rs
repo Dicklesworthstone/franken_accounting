@@ -65,9 +65,9 @@ pub use deposit::{
 };
 pub use entry::{
     BaseTotals, ControlKind, ControlPayload, Disposition, Entry, EntryClass, EntryError,
-    EntryOrigin, EntryPayload, EvidenceRef, ExternalId, IntakeSource, LegPayload, Pending,
-    Residual, ScheduleTrigger, Settlement, Supersession, SupersessionKind, Tag, TagValue,
-    UnitTotal,
+    EntryOrigin, EntryPayload, EntryScope, EvidenceRef, ExternalId, IntakeSource, LegPayload,
+    Pending, Residual, SCHEMA_MAJOR, SCHEMA_MAJOR_SCOPE_AWARE, ScheduleTrigger, Settlement,
+    Supersession, SupersessionKind, Tag, TagValue, UnitTotal,
 };
 pub use erasable::{Canonical, Erasable, EraseError, SealKey};
 pub use fx_settlement::{FxSettlementComponent, FxSettlementTerms};

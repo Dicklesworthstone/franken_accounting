@@ -138,7 +138,11 @@ impl LeafEnvelope {
             within_commit_ordinal,
             record_digest: entry.entry_digest,
             class: p.class,
-            effective_day: (!is_undated(p.class)).then_some(p.effective_date.0),
+            effective_day: if entry.schema_major() == fa_model::SCHEMA_MAJOR_SCOPE_AWARE {
+                entry.posting_date().map(|d| d.0)
+            } else {
+                (!is_undated(p.class)).then_some(p.effective_date.0)
+            },
             account_vids: account_vids.into_iter().map(VId).collect(),
             unit_ids: unit_ids.into_iter().collect(),
         }
@@ -198,7 +202,14 @@ impl LeafEnvelope {
             return Err(r.invalid("envelope.unit_ids must be strictly ascending"));
         }
         if kind == KIND_ENTRY {
-            if effective_day.is_some() == is_undated(class) {
+            // Archived v1 MigrationControl leaves carried an effective_day while
+            // v2 scope-aware MigrationControl leaves are undated (`None`). Every
+            // other class has one fixed envelope presence rule, and payload
+            // verification (`check_record`) binds the exact v1/v2 rule to
+            // `schema_major`.
+            let valid_day = class == EntryClass::MIGRATION_CONTROL
+                || effective_day.is_some() != is_undated(class);
+            if !valid_day {
                 return Err(r.invalid("envelope.effective_day disagrees with entry class"));
             }
         } else if effective_day.is_some() || !account_vids.is_empty() || !unit_ids.is_empty() {
@@ -380,7 +391,7 @@ impl Record {
     /// the split `fa-verify` is told when a proof carries the record.
     pub fn body_len(&self, payload: &[u8]) -> Result<usize, KernelError> {
         let trailer = match self {
-            Self::Entry(e) => return Ok(e.proposal.canonical_bytes()?.len()),
+            Self::Entry(e) => return Ok(e.proposal_bytes()?.len()),
             Self::Attestation(a) => ATTESTATION_DIGEST + a.trailer_len(),
             Self::Custody(_) | Self::Supplement(_) => DIGEST_TRAILER,
             Self::Access(_) => return Ok(payload.len()),
@@ -1846,5 +1857,147 @@ mod tests {
             matches!(&result, Err(KernelError::Corrupt(why)) if why.contains("carries other labels")),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn v2_scope_aware_entries_round_trip_through_notary_and_offline_fa_verify() {
+        use fa_model::{
+            ControlKind, ControlPayload, EntryClass, EntryOrigin, EntryPayload, Erasable,
+            LegPayload, SCHEMA_MAJOR, SCHEMA_MAJOR_SCOPE_AWARE, SealKey,
+        };
+        use fa_money::{Amount, Side, UnitId};
+        use fa_time::DateDay;
+
+        let key = SealKey([0x77; 32]);
+        let day = DateDay(20_527);
+        let usd = UnitId(1);
+        let legs = vec![
+            LegPayload::simple(Side::Debit, VId(10), Amount::new(usd, 500)),
+            LegPayload::simple(Side::Credit, VId(20), Amount::new(usd, 500)),
+        ];
+        let base_proposal = |class, legs: Vec<LegPayload>, control, origin| EntryPayload {
+            schema_minor: 0,
+            book_id: BOOK,
+            branch_id: Id128([0; 16]),
+            class,
+            effective_date: day,
+            document_date: None,
+            description: Erasable::seal(&"v2-scope-diff".to_string(), None, &key, [1; 32], [2; 24]),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+            legs,
+            control,
+            base_totals: None,
+            idempotency_key: b"v2-scope-diff-key".to_vec(),
+            origin,
+            principal_ref: VId(1),
+            session_ref: None,
+            evidence: Vec::new(),
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            tags: Vec::new(),
+            extensions: Vec::new(),
+        };
+
+        let v2_post = base_proposal(
+            EntryClass::ORIGINAL,
+            legs,
+            None,
+            EntryOrigin::Intent {
+                intent_kind: 1,
+                intent_oid: fa_model::Oid([0x11; 32]),
+            },
+        )
+        .seal_v2(Some(day), vec![], None)
+        .unwrap();
+
+        let v2_schema = base_proposal(
+            EntryClass::SCHEMA_CONTROL,
+            vec![],
+            Some(ControlPayload::SchemaChange {
+                kind: 1,
+                canonical_bytes: vec![1, 2, 3],
+            }),
+            EntryOrigin::Control {
+                control_kind: ControlKind::CHART_INSTALL,
+                spec_body_digest: [0x22; 32],
+            },
+        )
+        .seal_v2(None, vec![], None)
+        .unwrap();
+
+        let v2_mig = base_proposal(
+            EntryClass::MIGRATION_CONTROL,
+            vec![],
+            Some(ControlPayload::MigrationControl {
+                run_ref: VId(9),
+                kind: 0,
+                tie_out_digest: [0x33; 32],
+            }),
+            EntryOrigin::Control {
+                control_kind: ControlKind::MIGRATION_RUN,
+                spec_body_digest: [0x44; 32],
+            },
+        )
+        .seal_v2(None, vec![], None)
+        .unwrap();
+
+        let v1_mig = base_proposal(
+            EntryClass::MIGRATION_CONTROL,
+            vec![],
+            Some(ControlPayload::MigrationControl {
+                run_ref: VId(9),
+                kind: 0,
+                tie_out_digest: [0x33; 32],
+            }),
+            EntryOrigin::Control {
+                control_kind: ControlKind::MIGRATION_RUN,
+                spec_body_digest: [0x44; 32],
+            },
+        )
+        .seal(vec![], None)
+        .unwrap();
+
+        let cases = [
+            (v2_post, SCHEMA_MAJOR_SCOPE_AWARE, Some(day.0), 2usize),
+            (v2_schema, SCHEMA_MAJOR_SCOPE_AWARE, None, 0usize),
+            (v2_mig, SCHEMA_MAJOR_SCOPE_AWARE, None, 0usize),
+            (v1_mig, SCHEMA_MAJOR, Some(day.0), 0usize),
+        ];
+
+        for (idx, (entry, expected_major, expected_day, expected_legs)) in
+            cases.into_iter().enumerate()
+        {
+            assert_eq!(entry.schema_major(), expected_major);
+            let record = Record::Entry(Box::new(entry));
+            let payload = record.payload().unwrap();
+            let proposal_len = record.body_len(&payload).unwrap();
+            let env = record.envelope(CommitSeq(idx as u64 + 1), 0).unwrap();
+            assert_eq!(env.effective_day, expected_day, "case {idx}");
+
+            let env_bytes = env.canonical_bytes().unwrap();
+            assert_eq!(
+                LeafEnvelope::decode(&env_bytes).expect("notary decodes own v1/v2 envelope"),
+                env,
+                "case {idx}: notary LeafEnvelope round-trip"
+            );
+            let v_env = fa_verify::envelope::LeafEnvelope::decode(&env_bytes)
+                .expect("fa-verify decodes notary envelope");
+            let verified_legs = fa_verify::envelope::check_record(&v_env, &payload, proposal_len)
+                .expect("fa-verify authenticates v1/v2 entry against notary envelope");
+            assert_eq!(verified_legs.len(), expected_legs, "case {idx}");
+
+            // Flipping effective_day on the envelope must be rejected by fa-verify.
+            let mut wrong_day = v_env.clone();
+            wrong_day.effective_day = match wrong_day.effective_day {
+                Some(d) => Some(d + 1),
+                None => Some(day.0),
+            };
+            assert!(
+                fa_verify::envelope::check_record(&wrong_day, &payload, proposal_len).is_err(),
+                "case {idx}: tampered envelope effective_day must fail fa-verify"
+            );
+        }
     }
 }

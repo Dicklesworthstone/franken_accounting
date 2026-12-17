@@ -22,14 +22,19 @@ fn invalid(detail: &str) -> ReportError {
 /// or lifecycle proof, which remains outside this report certificate.
 pub(super) fn promotion_control(proposal: &[u8]) -> Result<bool, ReportError> {
     let mut header = Reader::new(proposal);
-    if header.u16("draft.major")? != 1 || header.u16("draft.minor")? != 1 {
+    let major = header.u16("draft.major")?;
+    if !matches!(
+        major,
+        crate::envelope::ENTRY_SCHEMA_MAJOR_V1 | crate::envelope::ENTRY_SCHEMA_MAJOR_V2
+    ) || header.u16("draft.minor")? != 1
+    {
         return Ok(false);
     }
     header.fixed::<32>("draft.book_and_branch")?;
     if header.u16("draft.class")? != 25 {
         return Ok(false);
     }
-    header.i32("draft.date")?;
+    crate::envelope::read_entry_effective_date(&mut header, major, "draft.date")?;
     if header.present("draft.document_date")? {
         return Ok(false);
     }
@@ -119,15 +124,18 @@ fn case_post_control(
     digest: [u8; 32],
 ) -> Result<bool, ReportError> {
     let mut header = Reader::new(proposal);
-    if header.u16("case.major")? != 1
-        || header.u16("case.minor")? != 1
+    let major = header.u16("case.major")?;
+    if !matches!(
+        major,
+        crate::envelope::ENTRY_SCHEMA_MAJOR_V1 | crate::envelope::ENTRY_SCHEMA_MAJOR_V2
+    ) || header.u16("case.minor")? != 1
         || header.fixed::<16>("case.book")? != *book
         || header.fixed::<16>("case.branch")? != [0; 16]
         || header.u16("case.class")? != 30
     {
         return Ok(false);
     }
-    header.i32("case.date")?;
+    crate::envelope::read_entry_effective_date(&mut header, major, "case.date")?;
     if header.present("case.document_date")? {
         return Ok(false);
     }
@@ -393,7 +401,9 @@ fn entity(
 /// smuggled into the independently reconstructed transfer.
 fn plain_legs(proposal: &[u8]) -> Result<(), ReportError> {
     let mut r = Reader::new(proposal);
-    r.fixed::<42>("closing.header")?;
+    let major = r.u16("closing.major")?;
+    r.fixed::<36>("closing.header")?;
+    crate::envelope::read_entry_effective_date(&mut r, major, "closing.effective_date")?;
     if r.present("closing.document_date")? {
         r.i32("closing.document_date")?;
     }
@@ -489,11 +499,26 @@ impl History<'_> {
                     let map =
                         route_map(bytes, envelope.commit_seq, info.identity, &self.spec.book)?;
                     let mut header = Reader::new(proposal);
-                    header.fixed::<38>("closing_routes.header")?;
-                    if header.i32("closing_routes.effective_date")? != map.date {
-                        return Err(invalid(
-                            "closing-map date differs from its SchemaControl header",
-                        ));
+                    let major = header.u16("closing_routes.major")?;
+                    header.fixed::<36>("closing_routes.header")?;
+                    match crate::envelope::read_entry_effective_date(
+                        &mut header,
+                        major,
+                        "closing_routes.effective_date",
+                    )? {
+                        Some(day) if major == crate::envelope::ENTRY_SCHEMA_MAJOR_V1 => {
+                            if day != map.date {
+                                return Err(invalid(
+                                    "closing-map date differs from its SchemaControl header",
+                                ));
+                            }
+                        }
+                        None if major == crate::envelope::ENTRY_SCHEMA_MAJOR_V2 => {}
+                        _ => {
+                            return Err(invalid(
+                                "closing-map SchemaControl carries an invalid effective_date for its major",
+                            ));
+                        }
                     }
                     for (&source, &target) in &map.rows {
                         for (id, nominal) in [(source, true), (target, false)] {

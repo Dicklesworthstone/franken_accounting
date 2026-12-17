@@ -13,6 +13,13 @@ use crate::ids::{EntryRef, Oid, PeriodRef};
 use crate::limits::*;
 
 pub const SCHEMA_MAJOR: u16 = 1;
+/// Durable scope-aware entry format major (`fa-0hs4.18`): positional
+/// `effective_date` is encoded as `opt(DateDay)` on the wire so Book-scoped
+/// controls carry neither a posting date nor an `effective_period`, while
+/// Period-scoped entries require a posting date. Historical major-1 entries
+/// retain their exact wire bytes and digests without reinterpreting legacy
+/// Book-control dates as proven historical applicability.
+pub const SCHEMA_MAJOR_SCOPE_AWARE: u16 = 2;
 /// The highest additive minor this reader understands in full. Minor 0 is
 /// the original layout; minor 1 appends the extension block, and minor 2
 /// admits the named proportional-post basis, and minor 3 admits the
@@ -352,6 +359,14 @@ pub const KNOWN_EXTENSION_TAGS: &[u16] = &[
 // ---------------------------------------------------------------------------
 // Entry classes (registries/entry_classes.toml, compiled)
 // ---------------------------------------------------------------------------
+
+/// Whether an entry operates at Book scope (undated control record) or Period
+/// scope (monetary posting or period-scoped transition; plan §7.1, `fa-0hs4.18`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EntryScope {
+    Book,
+    Period,
+}
 
 /// A registered entry class tag. The constants mirror
 /// `registries/entry_classes.toml`; `code_classes_match_registry` is the gate.

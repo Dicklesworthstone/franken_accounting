@@ -69,12 +69,19 @@ fn activation_fields(
     definition_digest: &[u8; 32],
 ) -> Result<(i32, [u8; 32]), ReportError> {
     let mut prefix = Reader::new(proposal);
-    prefix.u16("activation.major")?;
+    let major = prefix.u16("activation.major")?;
     prefix.u16("activation.minor")?;
     prefix.fixed::<16>("activation.book")?;
     prefix.fixed::<16>("activation.branch")?;
     prefix.u16("activation.class")?;
-    let effective_from = prefix.i32("activation.effective_from")?;
+    let effective_from = crate::envelope::read_entry_effective_date(
+        &mut prefix,
+        major,
+        "activation.effective_from",
+    )?
+    .ok_or_else(|| {
+        invalid("statement activation requires a v1 applicability day until typed applicability extension lands")
+    })?;
 
     let mut r = proposal_after_legs(proposal)?;
     if !r.present("activation.control")?

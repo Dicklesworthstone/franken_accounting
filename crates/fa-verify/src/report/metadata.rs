@@ -159,7 +159,12 @@ pub(crate) fn extract_entry_id(
 ) -> Result<u128, ReportError> {
     // New schema versions can introduce new identity rules.
     let mut header = Reader::new(proposal);
-    if header.u16("entry.major")? != 1 || header.u16("entry.minor")? > 12 {
+    let major = header.u16("entry.major")?;
+    if !matches!(
+        major,
+        crate::envelope::ENTRY_SCHEMA_MAJOR_V1 | crate::envelope::ENTRY_SCHEMA_MAJOR_V2
+    ) || header.u16("entry.minor")? > 12
+    {
         return Err(failed(
             "entry_identity",
             "unsupported proposal version for native entry identity",
@@ -181,12 +186,12 @@ fn entry_info_with_shape<'a>(
     source_shape: Option<&mut EntrySourceShape>,
 ) -> Result<EntryInfo<'a>, ReportError> {
     let mut first = Reader::new(proposal);
-    first.u16("entry.major")?;
+    let major = first.u16("entry.major")?;
     let minor = first.u16("entry.minor")?;
     first.fixed::<16>("entry.book")?;
     first.fixed::<16>("entry.branch")?;
     first.u16("entry.class")?;
-    first.i32("entry.effective")?;
+    crate::envelope::read_entry_effective_date(&mut first, major, "entry.effective")?;
     let document_date = first
         .present("entry.document_date")?
         .then(|| first.i32("entry.document_date"))

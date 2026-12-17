@@ -105,8 +105,11 @@ pub(super) fn activation(
 ) -> Result<(), ReportError> {
     let digest = definition(body)?;
     let mut r = Reader::new(proposal);
-    if r.u16("cash_policy.major")? != 1
-        || r.u16("cash_policy.minor")? < 11
+    let major = r.u16("cash_policy.major")?;
+    if !matches!(
+        major,
+        crate::envelope::ENTRY_SCHEMA_MAJOR_V1 | crate::envelope::ENTRY_SCHEMA_MAJOR_V2
+    ) || r.u16("cash_policy.minor")? < 11
         || r.fixed::<16>("cash_policy.book")? != envelope.book_id
         || r.fixed::<16>("cash_policy.branch")? != [0; 16]
         || r.u16("cash_policy.class")? != 18
@@ -117,7 +120,7 @@ pub(super) fn activation(
             "cash policy requires its own trunk PolicyControl at minor 11 or later",
         ));
     }
-    r.i32("cash_policy.effective_from")?;
+    crate::envelope::read_entry_effective_date(&mut r, major, "cash_policy.effective_from")?;
     if r.present("cash_policy.document_date")? {
         return Err(failed(
             "cash_policy_history",

@@ -215,14 +215,44 @@ pub(crate) struct LegDetails {
     pub settlements: Vec<SettlementRef>,
 }
 
-/// The selection fields an `fa:entry:v1` proposal determines, read from the
-/// front of the proposal through its legs. Every byte after the legs is
-/// covered by the digests and does not feed an envelope field.
+/// Durable entry schema major versions recognized by the offline verifier
+/// (`fa-0hs4.18`): major 1 carries a mandatory positional `i32` effective day;
+/// major 2 carries a positional `opt(i32)` posting date enforced against Book
+/// vs Period scope. Any other major is refused.
+pub const ENTRY_SCHEMA_MAJOR_V1: u16 = 1;
+pub const ENTRY_SCHEMA_MAJOR_V2: u16 = 2;
+
+/// Decode the positional `effective_date` field of an authenticated entry
+/// proposal according to its already-read `schema_major` (`1` = mandatory `i32`;
+/// `2` = positional `opt(i32)`). Unknown majors fail closed.
+pub(crate) fn read_entry_effective_date(
+    r: &mut Reader<'_>,
+    major: u16,
+    field: &'static str,
+) -> Result<Option<i32>, DecodeError> {
+    match major {
+        ENTRY_SCHEMA_MAJOR_V1 => Ok(Some(r.i32(field)?)),
+        ENTRY_SCHEMA_MAJOR_V2 => {
+            if r.present(field)? {
+                Ok(Some(r.i32(field)?))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Err(r.error("entry.schema_major", Reason::BadTag(major.to_le_bytes()[0]))),
+    }
+}
+
+/// The selection fields an `fa:entry:v1` or `fa:entry:v2` proposal determines,
+/// read from the front of the proposal through its legs. Every byte after the
+/// legs is covered by the digests and does not feed an envelope field.
+#[derive(Debug)]
 struct ProposalPrefix {
+    schema_major: u16,
     book_id: [u8; 16],
     branch_id: [u8; 16],
     class: u16,
-    effective_date: i32,
+    effective_date: Option<i32>,
     has_effective_period: bool,
     legs: Vec<Leg>,
     leg_details: Vec<LegDetails>,
@@ -303,7 +333,7 @@ pub(crate) fn proposal_legs_and_details(
 
 fn read_proposal_prefix(r: &mut Reader<'_>) -> Result<ProposalPrefix, DecodeError> {
     let major = r.u16("entry.schema_major")?;
-    if major != 1 {
+    if major != ENTRY_SCHEMA_MAJOR_V1 && major != ENTRY_SCHEMA_MAJOR_V2 {
         return Err(r.error("entry.schema_major", Reason::BadTag(major.to_le_bytes()[0])));
     }
     r.u16("entry.schema_minor")?;
@@ -325,13 +355,34 @@ fn read_proposal_prefix(r: &mut Reader<'_>) -> Result<ProposalPrefix, DecodeErro
             },
         ));
     }
-    let effective_date = r.i32("entry.effective_date")?;
+    let effective_date = if major == ENTRY_SCHEMA_MAJOR_V2 {
+        let day = if r.present("entry.effective_date")? {
+            Some(r.i32("entry.effective_date")?)
+        } else {
+            None
+        };
+        // Period-scoped classes (1..=16: posting classes and PeriodControl)
+        // require a posting date; Book-scoped control classes (17..=31) must
+        // carry none (plan §7.1, fa-0hs4.18).
+        if class <= 16 && day.is_none() {
+            return Err(r.error("entry.effective_date", Reason::BadTag(0)));
+        }
+        if class >= 17 && day.is_some() {
+            return Err(r.error("entry.effective_date", Reason::BadTag(1)));
+        }
+        day
+    } else {
+        Some(r.i32("entry.effective_date")?)
+    };
     if r.present("entry.document_date")? {
         r.i32("entry.document_date")?;
     }
     skip_erasable(r, "entry.description")?;
     let has_effective_period = r.present("entry.effective_period")?;
     if has_effective_period {
+        if major == ENTRY_SCHEMA_MAJOR_V2 && class >= 17 {
+            return Err(r.error("entry.effective_period", Reason::BadTag(1)));
+        }
         r.bytes(MAX_RECORD_BYTES, "entry.effective_period.calendar")?;
         r.bytes(MAX_RECORD_BYTES, "entry.effective_period.code")?;
     }
@@ -400,6 +451,7 @@ fn read_proposal_prefix(r: &mut Reader<'_>) -> Result<ProposalPrefix, DecodeErro
         });
     }
     Ok(ProposalPrefix {
+        schema_major: major,
         book_id,
         branch_id,
         class,
@@ -1514,7 +1566,14 @@ fn record_of_entry(
         within_commit_ordinal,
         record_digest,
         class: p.class,
-        effective_day: (!UNDATED_CLASSES.contains(&p.class)).then_some(p.effective_date),
+        effective_day: if p.schema_major == ENTRY_SCHEMA_MAJOR_V2 {
+            p.effective_date
+        } else {
+            (!UNDATED_CLASSES.contains(&p.class)).then(|| {
+                p.effective_date
+                    .expect("schema major 1 always decodes an effective_date")
+            })
+        },
         account_vids: p.account_vids(),
         unit_ids: p.unit_ids(),
     };
@@ -1686,5 +1745,117 @@ mod tests {
                 which: "proposal_digest"
             })
         );
+    }
+
+    #[test]
+    fn v2_scope_aware_entries_enforce_optional_posting_dates_and_refuse_unknown_majors() {
+        let build_prefix =
+            |major: u16, class: u16, day: Option<i32>, with_period: bool, legs: bool| -> Vec<u8> {
+                let mut w = Writer::default();
+                w.u16(major)
+                    .u16(0)
+                    .fixed(&[0x11; 16])
+                    .fixed(&[0; 16])
+                    .u16(class);
+                if major == ENTRY_SCHEMA_MAJOR_V2 {
+                    match day {
+                        Some(d) => {
+                            w.u8(1).i32(d);
+                        }
+                        None => {
+                            w.u8(0);
+                        }
+                    }
+                } else {
+                    w.i32(day.unwrap_or(0));
+                }
+                w.u8(0); // document_date = None
+                w.fixed(&[0; 32]).u8(0).fixed(&[0; 24]).bytes(&[]); // description
+                if with_period {
+                    w.u8(1).bytes(b"cal").bytes(b"FY2026-P03");
+                } else {
+                    w.u8(0);
+                }
+                if legs {
+                    w.count(2);
+                    for (side, account) in [(0u8, 10u128), (1u8, 20u128)] {
+                        w.u8(side)
+                            .u128(account)
+                            .u32(1)
+                            .i128(100)
+                            .u8(0)
+                            .count(0)
+                            .u8(0)
+                            .count(0);
+                    }
+                } else {
+                    w.count(0);
+                }
+                w.buf
+            };
+
+        let sign = |proposal: &[u8]| -> Vec<u8> {
+            let pd = hash_parts(PROPOSAL_DIGEST_DOMAIN, &[proposal]);
+            let mut env = Writer::default();
+            env.u8(0).count(0);
+            let ed = hash_parts(ENTRY_DIGEST_DOMAIN, &[&pd, &env.buf]);
+            let mut full = proposal.to_vec();
+            full.extend_from_slice(&env.buf);
+            full.extend_from_slice(&pd);
+            full.extend_from_slice(&ed);
+            full
+        };
+
+        // v1 MigrationControl (class 22) keeps its historical v1 envelope date.
+        let v1_mig = build_prefix(ENTRY_SCHEMA_MAJOR_V1, 22, Some(20_500), false, false);
+        let v1_mig_env = envelope_of_entry(&sign(&v1_mig), v1_mig.len(), 7, 0).unwrap();
+        assert_eq!(v1_mig_env.effective_day, Some(20_500));
+
+        // v2 Period-scoped Original (class 1) and PeriodControl (class 16) keep Some(day).
+        let v2_post = build_prefix(ENTRY_SCHEMA_MAJOR_V2, 1, Some(20_527), true, true);
+        let v2_post_env = envelope_of_entry(&sign(&v2_post), v2_post.len(), 8, 0).unwrap();
+        assert_eq!(v2_post_env.effective_day, Some(20_527));
+        assert_eq!(v2_post_env.account_vids, vec![10, 20]);
+
+        let v2_period = build_prefix(ENTRY_SCHEMA_MAJOR_V2, 16, Some(20_527), true, false);
+        let v2_period_env = envelope_of_entry(&sign(&v2_period), v2_period.len(), 9, 0).unwrap();
+        assert_eq!(v2_period_env.effective_day, Some(20_527));
+
+        // v2 Book-scoped controls (including SchemaControl=17 and MigrationControl=22)
+        // carry None effective_day directly from the authenticated v2 wire bytes.
+        for class in [17u16, 18, 19, 22, 31] {
+            let v2_ctrl = build_prefix(ENTRY_SCHEMA_MAJOR_V2, class, None, false, false);
+            let env = envelope_of_entry(&sign(&v2_ctrl), v2_ctrl.len(), 10, 0).unwrap();
+            assert_eq!(env.effective_day, None, "v2 class {class} must be undated");
+        }
+
+        // Negative 1: v2 Period-scoped entry missing posting date is refused.
+        for class in [1u16, 3, 16] {
+            let bad = build_prefix(ENTRY_SCHEMA_MAJOR_V2, class, None, false, class == 1);
+            let err = proposal_prefix(&bad).unwrap_err();
+            assert_eq!(err.what, "entry.effective_date");
+            assert_eq!(err.reason, Reason::BadTag(0));
+        }
+
+        // Negative 2: v2 Book-scoped control carrying posting date is refused.
+        for class in [17u16, 22, 31] {
+            let bad = build_prefix(ENTRY_SCHEMA_MAJOR_V2, class, Some(20_527), false, false);
+            let err = proposal_prefix(&bad).unwrap_err();
+            assert_eq!(err.what, "entry.effective_date");
+            assert_eq!(err.reason, Reason::BadTag(1));
+        }
+
+        // Negative 3: v2 Book-scoped control carrying effective_period is refused.
+        let bad_period = build_prefix(ENTRY_SCHEMA_MAJOR_V2, 17, None, true, false);
+        let err = proposal_prefix(&bad_period).unwrap_err();
+        assert_eq!(err.what, "entry.effective_period");
+        assert_eq!(err.reason, Reason::BadTag(1));
+
+        // Negative 4: unknown schema majors are refused.
+        for bad_major in [0u16, 3, 99, u16::MAX] {
+            let bad = build_prefix(bad_major, 1, Some(20_527), false, true);
+            let err = proposal_prefix(&bad).unwrap_err();
+            assert_eq!(err.what, "entry.schema_major");
+        }
     }
 }

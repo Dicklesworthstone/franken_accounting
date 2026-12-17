@@ -61,7 +61,12 @@ fn control<'a>(proposal: &'a [u8], selected: u128) -> Result<Option<Control<'a>>
         return Ok(None);
     }
     let mut header = Reader::new(proposal);
-    if header.u16("scenario.major")? != 1 || header.u16("scenario.minor")? != 1 {
+    let major = header.u16("scenario.major")?;
+    if !matches!(
+        major,
+        crate::envelope::ENTRY_SCHEMA_MAJOR_V1 | crate::envelope::ENTRY_SCHEMA_MAJOR_V2
+    ) || header.u16("scenario.minor")? != 1
+    {
         return Err(failed(
             "scenario_profile",
             "unsupported ScenarioControl schema",
@@ -70,7 +75,7 @@ fn control<'a>(proposal: &'a [u8], selected: u128) -> Result<Option<Control<'a>>
     header.fixed::<16>("scenario.book")?;
     header.fixed::<16>("scenario.branch")?;
     header.u16("scenario.class")?;
-    header.i32("scenario.undated_placeholder")?;
+    crate::envelope::read_entry_effective_date(&mut header, major, "scenario.undated_placeholder")?;
     if header.present("scenario.document_date")? {
         return Err(failed(
             "scenario_records",
