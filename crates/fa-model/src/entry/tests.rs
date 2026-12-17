@@ -1718,7 +1718,7 @@ fn entry_scope_versions_preserve_historical_bytes_and_require_posting_dates() {
     let v1_post_decoded = Entry::decode(&v1_post_bytes).unwrap();
     assert_eq!(v1_post_decoded.schema_major(), SCHEMA_MAJOR);
     assert_eq!(v1_post_decoded.scope().unwrap(), EntryScope::Period);
-    assert_eq!(v1_post_decoded.posting_date(), Some(day));
+    assert_eq!(v1_post_decoded.posting_date(), Some(DateDay(20_000)));
     assert!(!v1_post_decoded.has_legacy_v1_control_date());
     assert_eq!(v1_post_decoded.encode().unwrap(), v1_post_bytes);
     assert_eq!(v1_post_decoded.proposal_digest, v1_post.proposal_digest);
