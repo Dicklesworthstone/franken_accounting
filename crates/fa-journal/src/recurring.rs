@@ -1078,11 +1078,7 @@ fn history_matches<V: Vfs + Clone>(
     if history.book_id != book.book_id || history.at > db.frontier()? || history.marker.is_none() {
         return Ok(false);
     }
-    match crate::rows::marker_at(db, history.at) {
-        Ok(marker) => Ok(marker == history.marker),
-        Err(KernelError::Read(fgdb::ReadError::DeltaCursorRetired { .. })) => Ok(false),
-        Err(error) => Err(error),
-    }
+    Ok(crate::rows::marker_at_if_retained(db, history.at)? == history.marker)
 }
 
 /// Prove that the literal fold's inputs are unchanged across the complete tail.
@@ -1101,7 +1097,12 @@ fn history_unchanged<V: Vfs + Clone>(
 ) -> Result<bool, KernelError> {
     ctx.query().with_restriction(|| {
         let mut through = history.at.0;
-        for batch in db.delta_since(history.at)? {
+        let batches = match db.delta_since(history.at) {
+            Ok(batches) => batches,
+            Err(fgdb::ReadError::DeltaCursorRetired { .. }) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        for batch in batches {
             let seq = batch.commit_seq();
             if seq > at {
                 break;
@@ -1212,7 +1213,7 @@ async fn refresh_history<V: Vfs + Clone>(
         && history_unchanged(db, ctx, &previous, at, &mut work)?
     {
         previous.at = at;
-        previous.marker = crate::rows::marker_at(db, at)?;
+        previous.marker = crate::rows::marker_at_if_retained(db, at)?;
         previous.work = work;
         *history = Some(previous);
         return Ok(Ok(()));

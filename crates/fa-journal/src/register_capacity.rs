@@ -677,7 +677,7 @@ fn summarize<V: asupersync::fs::Vfs + Clone>(
     book_id: Id128,
     at: CommitSeq,
 ) -> Result<CapacityHistory, KernelError> {
-    let marker = crate::rows::marker_at(db, at)?;
+    let marker = crate::rows::marker_at_if_retained(db, at)?;
     let unusable = CapacityHistory {
         at,
         marker,
@@ -742,11 +742,11 @@ fn carry<V: asupersync::fs::Vfs + Clone>(
 ) -> Result<Option<CapacityHistory>, KernelError> {
     if history.at > at
         || history.marker.is_none()
-        || crate::rows::marker_at(db, history.at)? != history.marker
+        || crate::rows::marker_at_if_retained(db, history.at)? != history.marker
     {
         return Ok(None);
     }
-    let marker = crate::rows::marker_at(db, at)?;
+    let marker = crate::rows::marker_at_if_retained(db, at)?;
     let Some(mut cells) = history.cells else {
         // A book the summary could not stand for stays so: entries are
         // immutable, and every such cause persists.
@@ -763,7 +763,12 @@ fn carry<V: asupersync::fs::Vfs + Clone>(
     let mut migration_changed = false;
     let mut through = history.at.0;
     let mut examined = 0u64;
-    for batch in db.delta_since(history.at)? {
+    let batches = match db.delta_since(history.at) {
+        Ok(batches) => batches,
+        Err(fgdb::ReadError::DeltaCursorRetired { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    for batch in batches {
         let seq = batch.commit_seq();
         if seq > at {
             break;
@@ -1137,7 +1142,7 @@ impl ScheduledReversalCapacity {
             if self.cells.is_some()
                 && (self.at != Some(txn.basis())
                     || self.marker.is_none()
-                    || crate::rows::marker_at(db, txn.basis()).ok().flatten() != self.marker)
+                    || crate::rows::marker_at_if_retained(db, txn.basis())? != self.marker)
             {
                 // Rebuilding here would omit accepted, uncommitted entries.
                 // Stay literal for the rest of this minting transaction.
@@ -1449,6 +1454,94 @@ mod tests {
         assert!(
             ok_cells.absorb(&entries, |_| Ok(Ok(None))).unwrap(),
             "positive control: genuinely absent prior target succeeds"
+        );
+    }
+
+    #[test]
+    fn register_capacity_summarize_and_carry_survive_reopened_retired_delta_window() {
+        let runtime = asupersync::runtime::RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let vfs = fgdb::MemVfs::new().expect("mem vfs");
+        let keys = fgdb::DatabaseKeys::new(
+            [0x71; 32],
+            fgdb_types::ids::DatabaseSecurityNamespaceId([0x72; 32]),
+            [0x73; 32],
+        );
+        let mut db = runtime
+            .block_on(Database::create_with_vfs(
+                &ctx.commit(),
+                vfs.clone(),
+                vfs.database_dir(),
+                keys.clone(),
+            ))
+            .expect("create db");
+        let units = fa_money::UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").expect("USD");
+        let calendar = fa_time::FiscalCalendar::monthly("cal", 1, 1).expect("cal");
+        let book_id = Id128([0x74; 16]);
+        let spec = crate::genesis::BookSpec {
+            book_id,
+            name: "Capacity Reopen Test".into(),
+            base_unit: usd,
+            calendar,
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        let symbols = fa_model::SymbolTable::compiled();
+        runtime
+            .block_on(crate::create_book(&mut db, &ctx, &spec, &units, &symbols))
+            .expect("create book");
+        let at = db.frontier().expect("frontier");
+
+        let warm = summarize(&db, &ctx, book_id, at).expect("warm summarize");
+        assert!(warm.summarized());
+        assert!(warm.marker.is_some());
+
+        drop(db);
+        let reopened = runtime
+            .block_on(Database::open_with_vfs(
+                &ctx.commit(),
+                vfs.clone(),
+                vfs.database_dir(),
+                keys,
+            ))
+            .expect("reopen db");
+        assert!(matches!(
+            crate::rows::marker_at(&reopened, at),
+            Err(KernelError::Read(
+                fgdb::ReadError::DeltaCursorRetired { .. }
+            ))
+        ));
+
+        // Carry falls back cleanly to Ok(None); fresh summarize succeeds via snapshot reads.
+        assert!(
+            carry(&reopened, &ctx, warm, at)
+                .expect("retired carry must fall back cleanly")
+                .is_none()
+        );
+        let reopened_summary =
+            summarize(&reopened, &ctx, book_id, at).expect("reopened summarize must succeed");
+        assert!(reopened_summary.summarized());
+        assert!(reopened_summary.marker.is_none());
+
+        // Planted negative control: marker_at_if_retained still propagates genuine
+        // non-retired read errors (BeyondFrontier when `at - 1 > frontier`).
+        assert_eq!(
+            crate::rows::marker_at_if_retained(&reopened, CommitSeq(at.0 + 1))
+                .expect("delta_since(frontier) is an empty stream"),
+            None
+        );
+        let future = CommitSeq(at.0 + 2);
+        let future_err = crate::rows::marker_at_if_retained(&reopened, future)
+            .expect_err("beyond-frontier sequence must not be swallowed as None");
+        assert!(
+            matches!(
+                future_err,
+                KernelError::Read(fgdb::ReadError::BeyondFrontier { .. })
+            ),
+            "expected BeyondFrontier, got {future_err:?}"
         );
     }
 }

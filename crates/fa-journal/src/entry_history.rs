@@ -146,7 +146,8 @@ pub fn verify_entry_history_carried<V: Vfs + Clone>(
                     && prefix.verification.known_at <= at
                     && prefix.marker.is_some() =>
             {
-                crate::rows::marker_at(db, prefix.verification.known_at)? == prefix.marker
+                crate::rows::marker_at_if_retained(db, prefix.verification.known_at)?
+                    == prefix.marker
             }
             _ => false,
         };
@@ -196,7 +197,12 @@ fn extend<V: Vfs + Clone>(
     let mut births = BTreeMap::new();
     let mut fragments = BTreeMap::new();
     let mut through = prefix.verification.known_at;
-    for batch in db.delta_since(through)? {
+    let batches = match db.delta_since(through) {
+        Ok(batches) => batches,
+        Err(fgdb::ReadError::DeltaCursorRetired { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    for batch in batches {
         let sequence = batch.commit_seq();
         if sequence > at {
             break;
@@ -313,7 +319,7 @@ fn extend<V: Vfs + Clone>(
             commits_checked: at.0,
             entries_checked,
         },
-        marker: crate::rows::marker_at(db, at)?,
+        marker: crate::rows::marker_at_if_retained(db, at)?,
         entries: births.into_keys().collect(),
         fragments: fragments.into_keys().collect(),
     }))
@@ -512,4 +518,134 @@ fn verify_entry<V: Vfs + Clone>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rows::book_root;
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_model::symbols::relation;
+    use fgdb::WriteBatch;
+    use fgdb_types::CanonicalScalar;
+
+    #[test]
+    fn carried_entry_history_falls_back_to_literal_verdict_on_retired_delta_window() {
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        let root_cx = runtime.request_cx_with_budget(Budget::INFINITE);
+        let ctx = PurposeContexts::narrow_runtime_root(&root_cx);
+        let vfs = fgdb::MemVfs::new().expect("mem vfs");
+        let keys = fgdb::DatabaseKeys::new(
+            [0x81; 32],
+            fgdb_types::ids::DatabaseSecurityNamespaceId([0x82; 32]),
+            [0x83; 32],
+        );
+        let mut db = runtime
+            .block_on(Database::create_with_vfs(
+                &ctx.commit(),
+                vfs.clone(),
+                vfs.database_dir(),
+                keys.clone(),
+            ))
+            .expect("create db");
+        let units = fa_money::UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").expect("USD");
+        let calendar = fa_time::FiscalCalendar::monthly("cal", 1, 1).expect("cal");
+        let book_id = Id128([0x84; 16]);
+        let spec = crate::genesis::BookSpec {
+            book_id,
+            name: "Entry History Retired Window".into(),
+            base_unit: usd,
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        let symbols = fa_model::SymbolTable::compiled();
+        runtime
+            .block_on(crate::create_book(&mut db, &ctx, &spec, &units, &symbols))
+            .expect("create book");
+        let book = BookContext {
+            book_id,
+            calendar,
+            units,
+            seal_key: fa_model::SealKey([0x85; 32]),
+            symbols,
+        };
+
+        // Advance past genesis so the warm memo sits at a positive sequence
+        // strictly above CommitSeq(0).
+        let mut batch = WriteBatch::new(relation::IN_BOOK);
+        batch.create_vertex(
+            VId(0xE1_0001),
+            vec![label::ACCOUNT],
+            vec![(
+                property::BOOK_ID,
+                CanonicalScalar::bytes(book.book_id.0.to_vec()).expect("book id scalar"),
+            )],
+        );
+        let at = runtime
+            .block_on(db.write(&ctx.commit(), batch))
+            .expect("write doc manifest");
+        assert!(at.0 >= 2);
+
+        let mut memo = EntryHistoryMemo::default();
+        let warm = verify_entry_history_carried(&db, &ctx, &book, Some(at), &mut memo)
+            .expect("warm carried verification");
+        assert_eq!(warm.known_at, at);
+        assert_eq!(memo.verified_at(), Some(at));
+        assert!(memo.prefix.as_ref().and_then(|p| p.marker).is_some());
+        drop(db);
+
+        // Reopen with retired delta window [at, at]: both marker_at(at) and
+        // delta_since(0) are retired. The carried verifier must fall back to
+        // the exact same literal verdict as verify_entry_history (asked == 0),
+        // never leaking the memo's internal prefix sequence (asked == at - 1).
+        let mut reopened = runtime
+            .block_on(Database::open_with_vfs(
+                &ctx.commit(),
+                vfs.clone(),
+                vfs.database_dir(),
+                keys,
+            ))
+            .expect("reopen db");
+        let literal_err = verify_entry_history(&reopened, &ctx, &book, Some(at))
+            .expect_err("unhydrated reopened book must require complete history");
+        let carried_err = verify_entry_history_carried(&reopened, &ctx, &book, Some(at), &mut memo)
+            .expect_err("carried verifier must match literal verifier on retired window");
+        assert!(
+            matches!(
+                literal_err,
+                KernelError::Read(fgdb::ReadError::DeltaCursorRetired {
+                    asked: CommitSeq(0),
+                    ..
+                })
+            ),
+            "expected literal DeltaCursorRetired at 0, got {literal_err:?}"
+        );
+        assert!(
+            matches!(
+                carried_err,
+                KernelError::Read(fgdb::ReadError::DeltaCursorRetired {
+                    asked: CommitSeq(0),
+                    ..
+                })
+            ),
+            "carried verifier leaked memo cursor instead of matching literal asked=0: {carried_err:?}"
+        );
+
+        // After hydrating retained history, the same memo succeeds cleanly and
+        // matches the literal verifier (and does not mutate book_root).
+        runtime
+            .block_on(crate::scratch::ensure_history(&mut reopened, &ctx))
+            .expect("ensure history")
+            .expect("history admitted");
+        let hydrated = verify_entry_history_carried(&reopened, &ctx, &book, Some(at), &mut memo)
+            .expect("hydrated carried verification");
+        let literal =
+            verify_entry_history(&reopened, &ctx, &book, Some(at)).expect("literal verification");
+        assert_eq!(hydrated, literal);
+        assert!(reopened.vertex(book_root()).expect("book root").is_some());
+    }
 }

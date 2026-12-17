@@ -1015,14 +1015,18 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
     {
         return Ok(None);
     }
-    if fa_journal::rows::marker_at(db, stored_prev.recorded_at)? != Some(carried.publication) {
+    if fa_journal::rows::marker_at_if_retained(db, stored_prev.recorded_at)?
+        != Some(carried.publication)
+    {
         return Ok(None);
     }
     // The Chronicle marker commits to the checked prefix and to our signed
     // checkpoint's own publication. Audit every subsequent delta for writes to
     // protected state, checkpoint, record and fragment vertices.
-    let Ok(batches) = db.delta_since(stored_prev.recorded_at) else {
-        return Ok(None);
+    let batches = match db.delta_since(stored_prev.recorded_at) {
+        Ok(batches) => batches,
+        Err(fgdb::ReadError::DeltaCursorRetired { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
     };
     let mut cursor = stored_prev.recorded_at;
     let mut new_protected = BTreeSet::new();
@@ -2745,10 +2749,12 @@ mod tests {
                 .block_on(db.write(&ctx.commit(), batch))
                 .expect("write extra vertex");
         }
+        let mut memo = CarriedAccumulator::default();
         let cp = runtime
-            .block_on(checkpoint(&mut db, &ctx, &book, &signer))
+            .block_on(checkpoint_carried(&mut db, &ctx, &book, &signer, &mut memo))
             .expect("checkpoint kernel")
             .expect("checkpoint admitted");
+        assert!(memo.state.is_some(), "warm checkpoint must populate memo");
         let frontier = db.frontier().expect("frontier");
 
         // Tight record budget (4 << 40+ vertices): the indexed Book fallback must
@@ -2836,7 +2842,7 @@ mod tests {
             chain_commitment(&db, &ctx, &book, cp.stored.state.through_seq)
                 .expect("commitment before reopen");
         drop(db);
-        let reopened = runtime
+        let mut reopened = runtime
             .block_on(Database::open_with_vfs(
                 &ctx.commit(),
                 vfs.clone(),
@@ -2859,6 +2865,31 @@ mod tests {
         assert!(
             verify_accumulator(&reopened, &ctx, &book, &signer)
                 .expect("verify reopened")
+                .is_green()
+        );
+
+        // With the pre-reopen memo still live, advancing past a retired delta
+        // window must fall back cleanly to the literal checkpoint path instead of
+        // failing with DeltaCursorRetired.
+        let mut post_reopen = WriteBatch::new(relation::IN_BOOK);
+        post_reopen.create_vertex(VId(20_000), vec![label::DOCUMENT], Vec::new());
+        runtime
+            .block_on(reopened.write(&ctx.commit(), post_reopen))
+            .expect("write after reopen");
+        let cp2 = runtime
+            .block_on(checkpoint_carried(
+                &mut reopened,
+                &ctx,
+                &book,
+                &signer,
+                &mut memo,
+            ))
+            .expect("checkpoint_carried after reopen must fall back cleanly")
+            .expect("second checkpoint admitted");
+        assert!(cp2.stored.state.through_seq > cp.stored.state.through_seq);
+        assert!(
+            verify_accumulator(&reopened, &ctx, &book, &signer)
+                .expect("verify second reopened checkpoint")
                 .is_green()
         );
     }

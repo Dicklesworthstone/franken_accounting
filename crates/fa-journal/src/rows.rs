@@ -31,6 +31,21 @@ pub fn marker_at<V: asupersync::fs::Vfs + Clone>(
         .map(|batch| batch.commit_marker_identity()))
 }
 
+/// Like [`marker_at`], but treats a retired delta window (`DeltaCursorRetired`)
+/// as `Ok(None)` so optional history/checkpoint memos degrade cleanly to fresh
+/// snapshot reads after reopen or compaction while genuine read/frontier errors
+/// still propagate.
+pub fn marker_at_if_retained<V: asupersync::fs::Vfs + Clone>(
+    db: &fgdb::Database<V>,
+    at: CommitSeq,
+) -> Result<Option<fgdb_types::MarkerRef>, KernelError> {
+    match marker_at(db, at) {
+        Ok(marker) => Ok(marker),
+        Err(KernelError::Read(fgdb::ReadError::DeltaCursorRetired { .. })) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn prop(row: &VertexRow, key: PropertyKeyId) -> Option<&CanonicalScalar> {
     row.props.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
 }

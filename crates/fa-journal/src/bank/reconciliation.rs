@@ -32,7 +32,9 @@ use crate::import::bank::{
 };
 use crate::import::{BankImportManifest, BankImportWitness, RunReceipt};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{AccountRow, book_root, edge_id, marker_at, scalar_bytes, scalar_text};
+use crate::rows::{
+    AccountRow, book_root, edge_id, marker_at_if_retained, scalar_bytes, scalar_text,
+};
 
 const CASH_FOLD_DOMAIN: &[u8] = b"fa:bank-reconciled-cash-fold:v1";
 
@@ -1611,7 +1613,10 @@ pub fn extend_reconciliation_history<V: Vfs + Clone>(
     history: &ReconciliationHistory,
     at: CommitSeq,
 ) -> Result<Option<ReconciliationHistory>, KernelError> {
-    if history.at > at || history.marker.is_none() || marker_at(db, history.at)? != history.marker {
+    if history.at > at
+        || history.marker.is_none()
+        || marker_at_if_retained(db, history.at)? != history.marker
+    {
         return Ok(None);
     }
     // The marker comparison above authenticates the complete basis. All members
@@ -1625,7 +1630,12 @@ pub fn extend_reconciliation_history<V: Vfs + Clone>(
     }
     let mut through = history.at.0;
     let mut examined = 0u64;
-    for batch in db.delta_since(history.at)? {
+    let batches = match db.delta_since(history.at) {
+        Ok(batches) => batches,
+        Err(fgdb::ReadError::DeltaCursorRetired { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    for batch in batches {
         let seq = batch.commit_seq();
         if seq > at {
             break;
@@ -1675,7 +1685,7 @@ pub fn extend_reconciliation_history<V: Vfs + Clone>(
     }
     Ok(Some(ReconciliationHistory {
         at,
-        marker: marker_at(db, at)?,
+        marker: marker_at_if_retained(db, at)?,
         index: Arc::clone(&history.index),
         carried_rows: Some(examined),
         lock_candidates_examined: 0,
@@ -1719,7 +1729,7 @@ pub fn witness_reconciliation_locks<V: Vfs + Clone>(
         None => match history_at(db, cx, book, at)? {
             Ok(recorded) => ReconciliationHistory {
                 at,
-                marker: marker_at(db, at)?,
+                marker: marker_at_if_retained(db, at)?,
                 index: Arc::new(ReconciliationIndex::new(cx, recorded)?),
                 carried_rows: None,
                 lock_candidates_examined: 0,
@@ -2156,7 +2166,7 @@ mod index_tests {
         let at = runtime.block_on(db.write(&cx.commit(), batch)).unwrap();
         let mut history = ReconciliationHistory {
             at,
-            marker: marker_at(&db, at).unwrap(),
+            marker: crate::rows::marker_at(&db, at).unwrap(),
             index: Arc::clone(&index),
             carried_rows: None,
             lock_candidates_examined: 0,
@@ -2193,5 +2203,139 @@ mod index_tests {
         assert!(Arc::ptr_eq(&carried.index, &index));
         assert_eq!(carried.verified_at(), later);
         assert!(carried.carried_rows().unwrap() > 0);
+    }
+
+    #[test]
+    fn reconciliation_lock_witness_and_history_carry_survive_reopened_retired_delta_window() {
+        use asupersync::Budget;
+        use asupersync::runtime::RuntimeBuilder;
+        use fgdb::{DatabaseKeys, MemVfs};
+        use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+        let runtime = RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let cx = PurposeContexts::narrow_runtime_root(&root);
+        let vfs = MemVfs::new().expect("mem vfs");
+        let keys = DatabaseKeys::new([41; 32], DatabaseSecurityNamespaceId([42; 32]), [43; 32]);
+        let mut db = runtime
+            .block_on(Database::create_with_vfs(
+                &cx.commit(),
+                vfs.clone(),
+                vfs.database_dir(),
+                keys.clone(),
+            ))
+            .expect("create db");
+        let units = fa_money::UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").expect("USD");
+        let calendar = fa_time::FiscalCalendar::monthly("cal", 1, 1).expect("cal");
+        let book_id = Id128([44; 16]);
+        let spec = crate::genesis::BookSpec {
+            book_id,
+            name: "Reconciliation Reopen Test".into(),
+            base_unit: usd,
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        let symbols = fa_model::SymbolTable::compiled();
+        runtime
+            .block_on(crate::create_book(&mut db, &cx, &spec, &units, &symbols))
+            .expect("create book");
+        let book = BookContext {
+            book_id,
+            calendar,
+            units,
+            seal_key: fa_model::SealKey([45; 32]),
+            symbols,
+        };
+        let acct = VId(710_000);
+        let mut batch = WriteBatch::new(relation::IN_BOOK);
+        batch.create_vertex(acct, vec![label::ACCOUNT], Vec::new());
+        let at = runtime.block_on(db.write(&cx.commit(), batch)).unwrap();
+
+        // Warm path populates a retained marker on the carried history.
+        let mut warm_history = None;
+        let txn = db.begin(&cx.txn()).unwrap();
+        let warm_locks =
+            witness_reconciliation_locks(&db, &cx, &book, &txn, &[acct], &mut warm_history)
+                .expect("warm witness")
+                .expect("warm locks admitted");
+        txn.abort();
+        assert!(warm_locks.is_empty());
+        let warm_saved = warm_history.expect("warm history populated");
+        assert!(warm_saved.marker.is_some());
+
+        // Reopen retires the resident delta window: marker_at returns DeltaCursorRetired.
+        drop(db);
+        let mut reopened = runtime
+            .block_on(Database::open_with_vfs(
+                &cx.commit(),
+                vfs.clone(),
+                vfs.database_dir(),
+                keys,
+            ))
+            .expect("reopen db");
+        assert!(matches!(
+            crate::rows::marker_at(&reopened, at),
+            Err(KernelError::Read(
+                fgdb::ReadError::DeltaCursorRetired { .. }
+            ))
+        ));
+
+        // Carry must fall back cleanly to Ok(None), never crash with DeltaCursorRetired
+        // on the memo's retired `history.at` marker check.
+        assert!(
+            extend_reconciliation_history(&reopened, &cx, &warm_saved, at)
+                .expect("retired carry must fall back cleanly")
+                .is_none()
+        );
+
+        // Without hydrating deltas from sequence zero, `witness_reconciliation_locks`
+        // must fall through to `history_at` and request sequence-0 hydration rather
+        // than silently skipping attestation immutability checks.
+        let mut unhydrated_history = Some(warm_saved.clone());
+        let txn = reopened.begin(&cx.txn()).unwrap();
+        let unhydrated_err = witness_reconciliation_locks(
+            &reopened,
+            &cx,
+            &book,
+            &txn,
+            &[acct],
+            &mut unhydrated_history,
+        )
+        .expect_err("unhydrated history_at must request sequence-0 delta hydration");
+        txn.abort();
+        assert!(
+            matches!(
+                unhydrated_err,
+                KernelError::Read(fgdb::ReadError::DeltaCursorRetired {
+                    asked: CommitSeq(0),
+                    ..
+                })
+            ),
+            "expected DeltaCursorRetired at CommitSeq(0), got {unhydrated_err:?}"
+        );
+
+        // Once the caller hydrates history, `witness_reconciliation_locks` recovers
+        // cleanly and refreshes the carried history marker.
+        runtime
+            .block_on(reopened.ensure_delta_window(&cx.commit(), CommitSeq(0)))
+            .expect("hydrate delta window");
+        let mut reopened_history = Some(warm_saved);
+        let txn = reopened.begin(&cx.txn()).unwrap();
+        let reopened_locks = witness_reconciliation_locks(
+            &reopened,
+            &cx,
+            &book,
+            &txn,
+            &[acct],
+            &mut reopened_history,
+        )
+        .expect("reopened witness must succeed after hydration")
+        .expect("reopened locks admitted");
+        txn.abort();
+        assert!(reopened_locks.is_empty());
+        assert!(reopened_history.expect("reopened history").marker.is_some());
     }
 }
