@@ -216,13 +216,14 @@ pub fn oracle_control_scope(
     use fa_registry::ControlScope::{Book, DispositionDependent, Period};
     Some(match tag {
         0 => (Period, true, &["PeriodControl"]),
-        1 => (Book, true, &["SchemaControl"]),
+        1 => (Book, true, &["SchemaControl", "PolicyControl"]),
         2 => (Book, true, &["PolicyControl"]),
         3 => (
             Book,
             true,
             &[
                 "PolicyControl",
+                "ScheduleControl",
                 "DraftControl",
                 "ScenarioControl",
                 "ProductionControl",
@@ -237,7 +238,7 @@ pub fn oracle_control_scope(
         6 => (Book, true, &["ScheduleControl"]),
         7 => (Book, true, &["PolicyControl"]),
         8 => (Book, true, &["HoldControl"]),
-        9 => (Book, false, &["HoldControl"]),
+        9 => (Book, false, &["PolicyControl"]),
         10 => (Book, true, &["MigrationControl"]),
         11 => (DispositionDependent, true, &["Resolution"]),
         13 => (Book, true, &["ImportControl"]),
