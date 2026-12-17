@@ -96,7 +96,13 @@ fn lineage_metadata_checkpoint_reopen_preserves_original_births_and_historical_r
     )
     .unwrap();
     assert_eq!(cold.head().unwrap(), head);
-    assert!(!cold.has_delta_since(CommitSeq(0)).unwrap());
+    let full_reader = cap(&["read"]);
+    assert!(
+        !cold
+            .has_delta_since(&full_reader, CommitSeq(0))
+            .unwrap()
+            .unwrap()
+    );
     let profiled = fa_query::rewrite(statement).unwrap();
     let fa_query::Selection::Native(native) = profiled.selection else {
         panic!("native metadata query");
@@ -117,7 +123,12 @@ fn lineage_metadata_checkpoint_reopen_preserves_original_births_and_historical_r
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, "FA-REF-011");
-        assert!(!cold.has_delta_since(CommitSeq(0)).unwrap());
+        assert!(
+            !cold
+                .has_delta_since(&full_reader, CommitSeq(0))
+                .unwrap()
+                .unwrap()
+        );
     }
     let rows = cold
         .query_native_for(
@@ -163,7 +174,10 @@ fn lineage_metadata_checkpoint_reopen_preserves_original_births_and_historical_r
     );
     assert_eq!(cold.head().unwrap(), head);
     assert!(
-        !cold.has_delta_since(CommitSeq(0)).unwrap(),
+        !cold
+            .has_delta_since(&full_reader, CommitSeq(0))
+            .unwrap()
+            .unwrap(),
         "original-birth point reads and replay do not hydrate the retired delta window",
     );
 }

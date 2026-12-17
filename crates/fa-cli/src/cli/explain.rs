@@ -513,7 +513,7 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let (bytes, tick) = match request.format {
                 fa::StatementRenderFormat::Markdown => (diagram.markdown.as_bytes().to_vec(), None),
                 fa::StatementRenderFormat::Svg => {
-                    let tick = book.corroborated_tick_at(seq)?;
+                    let tick = book.corroborated_tick_at(&read_cap, seq)??;
                     (diagram.svg.as_bytes().to_vec(), tick)
                 }
                 _ => unreachable!(),
@@ -1036,14 +1036,18 @@ fn explain_refusal_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// tick's observed UTC instant. fad journals one immediately before every
 /// close it performs; a prefix with no corroborated tick yields null, never
 /// a clock reading taken now.
-fn recorded_after_tick(book: &Book, recorded_at: CommitSeq) -> Result<Json, Fail> {
+fn recorded_after_tick(
+    book: &impl super::ReadSource,
+    capability: &Capability,
+    recorded_at: CommitSeq,
+) -> Result<Json, Fail> {
     let Some(before) = recorded_at.0.checked_sub(1) else {
         return Ok(Json::Null);
     };
-    let Some(tick) = book.corroborated_tick_at(CommitSeq(before))? else {
+    let Some(tick) = book.corroborated_tick_at(capability, CommitSeq(before))?? else {
         return Ok(Json::Null);
     };
-    let Some((entry, tick_seq)) = book.read_entry(tick.entry)? else {
+    let Some((entry, tick_seq)) = book.book().read_entry(tick.entry)? else {
         return Err(Fail::Internal(format!(
             "the corroborated tick {:032x} has no entry",
             tick.entry.0
@@ -1121,7 +1125,10 @@ fn explain_period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ("approvals", Json::Int(t.approvals.len() as i128)),
             ("effective_date", s(t.effective_date.render())),
             ("recorded_at", Json::Int(i128::from(t.recorded_at.0))),
-            ("recorded_after", recorded_after_tick(&book, t.recorded_at)?),
+            (
+                "recorded_after",
+                recorded_after_tick(&book, &read_cap, t.recorded_at)?,
+            ),
         ]));
     }
 
@@ -1245,7 +1252,7 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .explain_balance(&read_cap, account, period, known_at)
         .map_err(explain_error)??;
     validate_balance_explanation_units(&ex, &book.context().units)?;
-    let v = book.verify_registers(period)?;
+    let v = book.verify_registers(&read_cap, period)??;
     out.known_at(ex.known_at);
     out.effective(format!("period:{}", ex.period));
 
@@ -1422,7 +1429,7 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             };
             let ir = fa::render_register_ir(&input, &specs)
                 .map_err(|e| statement_render_fail("register IR", e))?;
-            let rendering = render_ir(&book, &ctx.files, request, &ir)?;
+            let rendering = render_ir(&book, &ctx.files, &read_cap, request, &ir)?;
             write_rendering(&ctx.files, request, &rendering)?;
             Ok::<_, Fail>(rendering)
         })

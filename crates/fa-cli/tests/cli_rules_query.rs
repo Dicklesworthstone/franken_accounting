@@ -2847,7 +2847,13 @@ fn consolidate_eliminates_a_groups_intercompany_and_investments_and_allocates_th
         handle.compact_storage().unwrap();
         drop(handle);
         let reopened = Book::open_dir(&book, keys, Entropy::production()).unwrap();
-        assert!(!reopened.has_delta_since(selected).unwrap());
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        assert!(
+            !reopened
+                .has_delta_since(&read_cap, selected)
+                .unwrap()
+                .unwrap()
+        );
         assert_eq!(reopened.head().unwrap(), head);
     }
     let (code, out) = run(&[
@@ -4397,9 +4403,11 @@ fn diff_shows_what_changed_between_two_recorded_frontiers() -> std::io::Result<(
     }
     {
         let reopened = Book::open_dir(&book, keys, Entropy::production()).unwrap();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         assert!(
             !reopened
-                .has_delta_since(CommitSeq(frontier.parse().unwrap()))
+                .has_delta_since(&read_cap, CommitSeq(frontier.parse().unwrap()))
+                .unwrap()
                 .unwrap()
         );
     }

@@ -804,8 +804,8 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
         .sum();
     // FA-CFG-02: a due-but-unswept hold is still pending; it is reported
     // as due until the sweep expires it.
-    let due_holds = book.due_holds()?.len();
-    let reversals = book.due_reversals()?;
+    let due_holds = book.due_holds(&capability)??.len();
+    let reversals = book.due_reversals(&capability)??;
     let due_reversals = reversals
         .iter()
         .filter(|r| r.status == fa_journal::ReversalStatus::Due)

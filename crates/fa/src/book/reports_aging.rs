@@ -4,17 +4,22 @@ use fa_registers::OpenItem;
 use fa_time::DateDay;
 use fgdb_types::{CommitSeq, VId};
 
-use super::{Book, BookError, Outcome, Store};
+use super::{Book, Outcome, Store};
 
 impl Book {
-    /// Open items (plan §5.7): every leg of a live posted entry, optionally
-    /// on one account, with its applications and open amount.
+    /// Open items (plan §5.7, Doctrine 8): every leg of a live posted entry,
+    /// optionally on one account, with its applications and open amount.
     pub fn open_items(
         &self,
+        capability: &fa_policy::Capability,
         account: Option<VId>,
         known_at: Option<CommitSeq>,
-    ) -> Result<Vec<OpenItem>, BookError> {
-        with_store!(&self.store, core => core.open_items(&self.purposes(), account, known_at))
+    ) -> Outcome<Vec<OpenItem>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.open_items(account, known_at)
     }
 
     /// Fold open items together with the account metadata visible at the same

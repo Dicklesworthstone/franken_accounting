@@ -190,7 +190,9 @@ impl Fixture {
         else {
             panic!("native pipeline");
         };
-        self.book.query_native(&native, seq, None).unwrap()
+        self.book
+            .query_native(&cap(&["read"]), &native, seq, None)
+            .unwrap()
     }
 
     fn lineage(&self, text: &str, seq: CommitSeq) -> QueryRows {
@@ -199,7 +201,7 @@ impl Fixture {
             panic!("native lineage pipeline");
         };
         self.book
-            .query_native(&native, seq, profiled.period.as_deref())
+            .query_native(&cap(&["read"]), &native, seq, profiled.period.as_deref())
             .unwrap()
             .unwrap()
     }
@@ -907,7 +909,11 @@ fn native_amount_aggregates_require_a_direct_unit_witness() {
     else {
         panic!("native zero-hop walk");
     };
-    let raw = f.book.query_native(&raw, head, None).unwrap().unwrap();
+    let raw = f
+        .book
+        .query_native(&cap(&["read"]), &raw, head, None)
+        .unwrap()
+        .unwrap();
     assert_eq!(raw.rows.len(), 2);
     assert!(raw.rows.iter().all(|row| row[0] == QueryCell::Null));
     assert!(
@@ -988,7 +994,7 @@ fn historical_query_authority_binds_native_reads_certification_and_typed_replay(
     let head = f.book.head().unwrap();
     assert_eq!(
         f.book
-            .query_native(&native, head, None)
+            .query_native(&cap(&["read"]), &native, head, None)
             .unwrap()
             .unwrap()
             .rows,

@@ -2522,7 +2522,7 @@ pub fn init_dir(
         )));
     }
     for period_code in ["FY2026-OPEN", "FY2026-P01", "FY2026-P02", "FY2026-P03"] {
-        let reg_ver = book.verify_registers(period_code)?;
+        let reg_ver = book.verify_registers(&maintain_cap, period_code)??;
         if !reg_ver.is_green() {
             return Err(DemoError::Verification(format!(
                 "register verification failed for {period_code}: {reg_ver:?}"

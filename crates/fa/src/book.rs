@@ -1335,10 +1335,19 @@ impl Book {
         with_store!(&mut self.store, core => self.runtime.block_on(core.compact_storage(&purposes)))
     }
 
-    /// Whether the current resident delta window includes commits since `since`.
-    /// A fresh reopen can return `false` until retained capsules are loaded.
-    pub fn has_delta_since(&self, since: CommitSeq) -> Result<bool, BookError> {
-        with_store!(&self.store, core => core.has_delta_since(&self.purposes(), since))
+    /// Whether the current resident delta window includes commits since `since`
+    /// (Doctrine 8). A fresh reopen can return `false` until retained capsules
+    /// are loaded.
+    pub fn has_delta_since(
+        &self,
+        capability: &fa_policy::Capability,
+        since: CommitSeq,
+    ) -> Outcome<bool> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.has_delta_since(since)
     }
 
     /// Open reads under `capability` for `principal` (plan §14.2), through

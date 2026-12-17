@@ -731,10 +731,19 @@ fn fiscal_year_cohort_picks_up_later_period_creation_without_widening_to_another
             .iter()
             .all(|period| period.error.is_none() && period.last_success.is_some())
     );
-    let maintained = server.book.verify_registers("FY2026-P01").unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let maintained = server
+        .book
+        .verify_registers(&read_cap, "FY2026-P01")
+        .unwrap()
+        .unwrap();
     assert!(maintained.is_green(), "{maintained:?}");
     assert!(maintained.verified_through.is_some());
-    let unselected = server.book.verify_registers("FY2027-P01").unwrap();
+    let unselected = server
+        .book
+        .verify_registers(&read_cap, "FY2027-P01")
+        .unwrap()
+        .unwrap();
     assert_eq!(unselected.verified_through, None);
 }
 
@@ -823,10 +832,12 @@ fn server_wakes_configured_registers_only_when_a_request_commits() {
             .through,
         committed.0
     );
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert!(
         server
             .book
-            .verify_registers("FY2026-P03")
+            .verify_registers(&read_cap, "FY2026-P03")
+            .unwrap()
             .unwrap()
             .is_green()
     );

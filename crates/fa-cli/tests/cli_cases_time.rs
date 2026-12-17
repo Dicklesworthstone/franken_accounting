@@ -3930,13 +3930,14 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
         );
         adjustments.push(entry.entry_ref(vid(&out)));
     }
-    assert!(open().due_holds().unwrap().is_empty());
-    assert!(open().due_reversals().unwrap().is_empty());
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert!(open().due_holds(&read_cap).unwrap().unwrap().is_empty());
+    assert!(open().due_reversals(&read_cap).unwrap().unwrap().is_empty());
 
     // Being due does not itself release the money. Until the sweep commits,
     // the pending columns retain all three reservations.
     let reached = tick(ANCHOR_NS + 10);
-    let due = open().due_holds().unwrap();
+    let due = open().due_holds(&read_cap).unwrap().unwrap();
     assert_eq!(due.iter().map(|h| h.hold).collect::<Vec<_>>(), holds);
     assert_eq!(
         due.iter().map(|h| h.deadline_ns).collect::<Vec<_>>(),
@@ -3993,7 +3994,7 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
                 );
             }
         }
-        assert!(handle.due_holds().unwrap().is_empty());
+        assert!(handle.due_holds(&read_cap).unwrap().unwrap().is_empty());
         let before = handle.head().unwrap();
         assert!(
             runtime
@@ -4013,7 +4014,7 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
     // schedule execution. Only this System host fixture invokes the sweeps.
     let april = tick(APRIL_NS);
     let mut handle = open();
-    let due = handle.due_reversals().unwrap();
+    let due = handle.due_reversals(&read_cap).unwrap().unwrap();
     assert_eq!(
         due.iter().map(|r| r.schedule.target).collect::<Vec<_>>(),
         adjustments
@@ -4045,7 +4046,7 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
             );
         }
     }
-    assert!(handle.due_reversals().unwrap().is_empty());
+    assert!(handle.due_reversals(&read_cap).unwrap().unwrap().is_empty());
     let before = handle.head().unwrap();
     assert!(
         runtime
@@ -4379,7 +4380,8 @@ fn period_open_dry_run_lists_the_scheduled_reversals_the_open_mints() -> std::io
             .collect::<String>(),
         text(&scheduled[0], "reversal_digest"),
     );
-    assert!(open().due_reversals().unwrap().is_empty());
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert!(open().due_reversals(&read_cap).unwrap().unwrap().is_empty());
     // A new clock observation after publication cannot rewrite the exact
     // retained opening outcome or cause the same reversal to post twice.
     tick(APRIL_NS + 2, true);

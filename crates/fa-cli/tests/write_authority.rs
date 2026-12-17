@@ -2045,7 +2045,8 @@ fn requires_dry_run_operator_tokens_refuse_control_and_metadata_writes_but_allow
         else {
             panic!("the journal population query must be native");
         };
-        book.query_native(&query, book.head().unwrap(), None)
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        book.query_native(&read_cap, &query, book.head().unwrap(), None)
             .unwrap()
             .unwrap()
             .rows

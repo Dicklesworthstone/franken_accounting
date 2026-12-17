@@ -268,10 +268,12 @@ fn fifo_invoice_uses_capitalized_cost_and_groups_stock_lines_alongside_services(
 fn specific_id_invoice_uses_only_the_explicit_lot() -> std::io::Result<()> {
     let (_dir, book, evidence) = fixture("SpecificId")?;
     let owner = open(&book);
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let account = account_vid(owner.context().book_id, "1400");
     let quantity = owner.context().units.lookup("SHARE").unwrap();
     let target = owner
-        .open_items(Some(account), None)
+        .open_items(&read_cap, Some(account), None)
+        .unwrap()
         .unwrap()
         .into_iter()
         .find(|item| {
@@ -363,9 +365,14 @@ fn invalid_inventory_invoice_never_posts_partial_revenue_or_cost() -> std::io::R
         assert_eq!(frontier(&book), before, "{number}: refused batch wrote");
         assert_eq!(remaining_lots(&book, "1400"), lots, "{number}");
         let owner = open(&book);
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         let account = account_vid(owner.context().book_id, "1100");
         assert!(
-            owner.open_items(Some(account), None).unwrap().is_empty(),
+            owner
+                .open_items(&read_cap, Some(account), None)
+                .unwrap()
+                .unwrap()
+                .is_empty(),
             "{number}: revenue companion escaped"
         );
     }
@@ -705,9 +712,15 @@ fn post_only_agent_invoice_retries_preserve_reviewed_bytes_and_promotion_checks_
             assert_eq!(frontier(&book), head);
             assert_eq!(remaining_lots(&book, "1400"), lots);
             let owner = open(&book);
+            let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
             assert!(
                 owner
-                    .open_items(Some(account_vid(owner.context().book_id, "1100")), None)
+                    .open_items(
+                        &read_cap,
+                        Some(account_vid(owner.context().book_id, "1100")),
+                        None
+                    )
+                    .unwrap()
                     .unwrap()
                     .is_empty()
             );

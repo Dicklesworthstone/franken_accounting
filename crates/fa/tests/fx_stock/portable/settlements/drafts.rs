@@ -111,7 +111,11 @@ fn foreign_draft_review_preserves_carrying_reports_and_original_trunk() {
             .trial_balance(&read_cap, &[PERIOD.into()])
             .unwrap()
             .unwrap();
-        let original_items = fixture.book.open_items(None, None).unwrap();
+        let original_items = fixture
+            .book
+            .open_items(&read_cap, None, None)
+            .unwrap()
+            .unwrap();
         let certified = fixture
             .book
             .certify_draft_diff(REVIEWER, &reviewer(&["read", "produce"]), DRAFT, PERIOD)
@@ -143,7 +147,7 @@ fn foreign_draft_review_preserves_carrying_reports_and_original_trunk() {
                 .unwrap()
                 .is_green()
         );
-        let items = scratch.open_items(None, None).unwrap();
+        let items = scratch.open_items(&read_cap, None, None).unwrap().unwrap();
         for (target, expected) in targets.into_iter().zip(remaining) {
             let item = items
                 .iter()
@@ -187,7 +191,14 @@ fn foreign_draft_review_preserves_carrying_reports_and_original_trunk() {
                 .unwrap(),
             original_tb
         );
-        assert_eq!(fixture.book.open_items(None, None).unwrap(), original_items);
+        assert_eq!(
+            fixture
+                .book
+                .open_items(&read_cap, None, None)
+                .unwrap()
+                .unwrap(),
+            original_items
+        );
         for entry in &rehearsal.batch.entries {
             assert!(fixture.book.read_entry(entry.vid).unwrap().is_none());
         }

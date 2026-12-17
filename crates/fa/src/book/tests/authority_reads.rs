@@ -424,7 +424,13 @@ fn register_maintenance_with_caller_context_preserves_cancellation_and_exact_fol
         .unwrap();
     assert!(first.wrote);
     assert_eq!(first.fold, expected);
-    assert!(book.verify_registers(period).unwrap().is_green());
+    let reader = Capability::embedded(principal, &["read"]).unwrap();
+    assert!(
+        book.verify_registers(&reader, period)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
 
     post_rent(
         &mut book,
@@ -439,7 +445,7 @@ fn register_maintenance_with_caller_context_preserves_cancellation_and_exact_fol
     let expected = book.fold_period(period).unwrap();
     assert_eq!(expected.entries, 2);
     let before = book.head().unwrap();
-    let lagged = book.verify_registers(period).unwrap();
+    let lagged = book.verify_registers(&reader, period).unwrap().unwrap();
     assert!(lagged.stale);
     assert!(lagged.lag_entries > 0);
 
@@ -450,7 +456,10 @@ fn register_maintenance_with_caller_context_preserves_cancellation_and_exact_fol
         Err(BookError::Context(_))
     ));
     assert_eq!(book.head().unwrap(), before);
-    assert_eq!(book.verify_registers(period).unwrap(), lagged);
+    assert_eq!(
+        book.verify_registers(&reader, period).unwrap().unwrap(),
+        lagged
+    );
     assert_eq!(book.fold_period(period).unwrap(), expected);
 
     let resumed = runtime
@@ -459,7 +468,7 @@ fn register_maintenance_with_caller_context_preserves_cancellation_and_exact_fol
         .unwrap();
     assert!(resumed.wrote);
     assert_eq!(resumed.fold, expected);
-    let verified = book.verify_registers(period).unwrap();
+    let verified = book.verify_registers(&reader, period).unwrap().unwrap();
     assert!(verified.is_green(), "{verified:?}");
     assert_eq!(verified.verified_through, Some(resumed.through));
     let published_at = book.head().unwrap();
@@ -604,8 +613,14 @@ fn register_maintenance_requires_explicit_current_whole_book_authority() {
         assert_eq!(maintained, expected, "{name}");
         let published_at = book.head().unwrap();
         assert!(published_at > before, "{name}: real publication");
-        assert!(book.verify_registers(period).unwrap().is_green(), "{name}");
         let reader = Capability::embedded(principal, &["read", "verify"]).unwrap();
+        assert!(
+            book.verify_registers(&reader, period)
+                .unwrap()
+                .unwrap()
+                .is_green(),
+            "{name}"
+        );
         let balance = {
             let read_scope = book.read_scope(principal, &reader).unwrap().unwrap();
             read_scope
@@ -646,7 +661,13 @@ fn register_maintenance_requires_explicit_current_whole_book_authority() {
         assert_eq!(book.head().unwrap(), revoked_at, "{name}: revoked");
         let refusal = result.unwrap_err();
         assert_eq!((refusal.code, refusal.exit), ("FA-REF-023", 7), "{name}");
-        assert!(book.verify_registers(period).unwrap().is_green(), "{name}");
+        assert!(
+            book.verify_registers(&reader, period)
+                .unwrap()
+                .unwrap()
+                .is_green(),
+            "{name}"
+        );
         assert_eq!(
             book.head().unwrap(),
             revoked_at,
@@ -898,7 +919,13 @@ fn authorized_head_reads_use_maintained_cells_and_preserve_history_and_scope() {
         })
         .unwrap();
     assert!(matches!(mutable_cells, Served::Literal(_)));
-    assert!(!book.verify_registers(&march).unwrap().is_green());
+    assert!(
+        !book
+            .verify_registers(&reader, &march)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
     let literal_stock = book
         .trial_balance_at(&reader, &periods, Some(damaged_at))
         .unwrap()

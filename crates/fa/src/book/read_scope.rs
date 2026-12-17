@@ -1178,6 +1178,101 @@ impl ReadScope<'_> {
         ))
     }
 
+    /// [`Book::corroborated_tick_at`] under the scope caveats: `TimeEvidence`
+    /// ticks are book-scoped controls without period, account, or effective-date
+    /// scope, so admission checks current read authority and any recorded-at
+    /// ceiling against `at`.
+    pub fn corroborated_tick_at(&self, at: CommitSeq) -> Outcome<Option<fa_journal::Tick>> {
+        self.checkpoint()?;
+        let seq = match self.frontier(Some(at))? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.corroborated_tick_at(&self.purposes, seq))?,
+        ))
+    }
+
+    /// [`Book::due_holds`] under the scope caveats: whole-book reach at head.
+    pub fn due_holds(&self) -> Outcome<Vec<fa_journal::DueHold>> {
+        self.checkpoint()?;
+        if let Err(refusal) = self.admit_whole_book(None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.due_holds(&self.purposes))?,
+        ))
+    }
+
+    /// [`Book::due_reversals`] under the scope caveats: whole-book reach at head.
+    pub fn due_reversals(&self) -> Outcome<Vec<fa_journal::DueReversal>> {
+        self.checkpoint()?;
+        if let Err(refusal) = self.admit_whole_book(None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.due_reversals(&self.purposes))?,
+        ))
+    }
+
+    /// [`Book::open_items`] under the scope caveats: open items reach the
+    /// whole book up to the admitted recorded frontier.
+    pub fn open_items(
+        &self,
+        account: Option<VId>,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<Vec<fa_registers::OpenItem>> {
+        self.checkpoint()?;
+        let seq =
+            match self.admit_report(&crate::ReportSelection::OpenItems { account }, known_at)? {
+                Ok(seq) => seq,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.open_items(&self.purposes, account, Some(seq)))?,
+        ))
+    }
+
+    /// [`Book::query_native`] under the scope caveats: whole-book reach at
+    /// `known_at`.
+    pub fn query_native(
+        &self,
+        native: &crate::NativeQuery,
+        known_at: CommitSeq,
+        period: Option<&str>,
+    ) -> Outcome<crate::QueryRows> {
+        self.checkpoint()?;
+        let seq = match self.admit_whole_book(Some(known_at))? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.book.store, core => core.query_native(&self.purposes, native, seq, period))
+    }
+
+    /// [`Book::has_delta_since`] under the scope caveats: whole-book reach at
+    /// head.
+    pub fn has_delta_since(&self, since: CommitSeq) -> Outcome<bool> {
+        self.checkpoint()?;
+        if let Err(refusal) = self.admit_whole_book(None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.has_delta_since(&self.purposes, since))?,
+        ))
+    }
+
+    /// [`Book::verify_registers`] under the scope caveats: reaches its one
+    /// period at head.
+    pub fn verify_registers(&self, period_code: &str) -> Outcome<fa_registers::Verification> {
+        self.checkpoint()?;
+        if let Err(refusal) = self.admit_periods(&[period_code], None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.verify_registers(&self.purposes, period_code))?,
+        ))
+    }
+
     /// The authorized head trial balance and its actual serving basis.
     /// Admission precedes the maintained read; the scope's immutable book
     /// borrow prevents a publication between those operations. This reads

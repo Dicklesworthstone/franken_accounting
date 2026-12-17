@@ -3465,3 +3465,249 @@ fn doctrine_8_gates_all_six_mission_50_migrated_book_reads() {
             .is_empty()
     );
 }
+
+#[test]
+fn doctrine_8_gates_all_seven_mission_51_migrated_book_reads() {
+    let (mut book, _usd, _day, _entry_vid) = certified_fixture();
+    let principal = VId(1);
+    let cash = account_vid(book.context().book_id, "1000");
+
+    let base_ns = fa_time::UtcInstant::parse("2026-03-15T00:00:00Z")
+        .unwrap()
+        .unix_ns();
+    let before_tick = book.head().unwrap();
+    let _tick = certificate_tick(&mut book, base_ns + 100, true);
+    let head = book.head().unwrap();
+    assert!(head > before_tick);
+
+    let no_read_cap = Capability::embedded(principal, &["post"]).unwrap();
+    let read_cap = Capability::embedded(principal, &["read"]).unwrap();
+    let account_scoped_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_accounts(&["1000"])
+        .unwrap();
+    let p03_only_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_periods(&["FY2026-P03"])
+        .unwrap();
+    let p04_only_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_periods(&["FY2026-P04"])
+        .unwrap();
+    let capped_seq_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .known_at_most(before_tick);
+
+    let fa_query::Selection::Native(native) =
+        fa_query::rewrite("MATCH (l:Leg) RETURN COUNT(*) AS legs")
+            .unwrap()
+            .selection
+    else {
+        panic!("expected native query selection");
+    };
+
+    // 1. Missing `read` op -> FA-REF-011 before storage observation on all 7 methods.
+    assert_eq!(
+        book.corroborated_tick_at(&no_read_cap, head)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.due_holds(&no_read_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.due_reversals(&no_read_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.open_items(&no_read_cap, Some(cash), None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.query_native(&no_read_cap, &native, head, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.has_delta_since(&no_read_cap, CommitSeq(0))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_registers(&no_read_cap, "FY2026-P03")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+
+    // 2. Scope / frontier caveats enforced pre-observation.
+    assert_eq!(
+        book.corroborated_tick_at(&capped_seq_cap, head)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011",
+        "corroborated_tick_at must refuse sequences beyond known_at_most"
+    );
+    assert_eq!(
+        book.due_holds(&p03_only_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.due_holds(&capped_seq_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.due_reversals(&p03_only_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.due_reversals(&capped_seq_cap)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.open_items(&account_scoped_cap, Some(cash), Some(head))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.open_items(&p03_only_cap, Some(cash), Some(head))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.open_items(&capped_seq_cap, Some(cash), Some(head))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.query_native(&account_scoped_cap, &native, head, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.query_native(&p03_only_cap, &native, head, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.query_native(&capped_seq_cap, &native, head, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.has_delta_since(&p03_only_cap, CommitSeq(0))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.has_delta_since(&capped_seq_cap, CommitSeq(0))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_registers(&p04_only_cap, "FY2026-P03")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_registers(&capped_seq_cap, "FY2026-P03")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+
+    // 3. Positive: authorized calls succeed across all 7 methods.
+    assert!(
+        book.corroborated_tick_at(&read_cap, head)
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        book.corroborated_tick_at(&p03_only_cap, head)
+            .unwrap()
+            .unwrap()
+            .is_some(),
+        "book-scoped TimeEvidence ticks remain readable by period-scoped readers"
+    );
+    assert!(
+        book.corroborated_tick_at(&capped_seq_cap, before_tick)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert!(book.due_holds(&read_cap).unwrap().unwrap().is_empty());
+    assert!(book.due_reversals(&read_cap).unwrap().unwrap().is_empty());
+    assert!(
+        !book
+            .open_items(&read_cap, Some(cash), Some(head))
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        !book
+            .query_native(&read_cap, &native, head, None)
+            .unwrap()
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert!(
+        !book
+            .query_native(&capped_seq_cap, &native, before_tick, None)
+            .unwrap()
+            .unwrap()
+            .rows
+            .is_empty()
+    );
+    assert!(
+        book.has_delta_since(&read_cap, CommitSeq(0))
+            .unwrap()
+            .unwrap()
+    );
+    assert!(
+        book.verify_registers(&p03_only_cap, "FY2026-P03")
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        book.verify_registers(&read_cap, "FY2026-P03")
+            .unwrap()
+            .is_ok()
+    );
+}

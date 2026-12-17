@@ -455,6 +455,50 @@ impl BookRef<'_> {
         }
         Book::explain_entry_evidence(self, capability, entry_vid)
     }
+
+    pub(crate) fn corroborated_tick_at(
+        &self,
+        capability: &Capability,
+        at: CommitSeq,
+    ) -> fa::Outcome<Option<fa_journal::Tick>> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.corroborated_tick_at(at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::corroborated_tick_at(self, capability, at)
+    }
+
+    pub(crate) fn query_native(
+        &self,
+        capability: &Capability,
+        native: &fa::NativeQuery,
+        known_at: CommitSeq,
+        period: Option<&str>,
+    ) -> fa::Outcome<fa::QueryRows> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.query_native(native, known_at, period),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::query_native(self, capability, native, known_at, period)
+    }
+
+    pub(super) fn verify_registers(
+        &self,
+        capability: &Capability,
+        period_code: &str,
+    ) -> fa::Outcome<fa_registers::Verification> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.verify_registers(period_code),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::verify_registers(self, capability, period_code)
+    }
 }
 
 /// Helpers that resolve a report's defaults must keep the authorization
@@ -471,6 +515,17 @@ pub(crate) trait ReadSource {
     ) -> Result<Vec<fa_journal::AccountRow>, Fail> {
         let scope = self.read_scope(capability.holder(), capability)??;
         Ok(scope.accounts_at(known_at)??)
+    }
+
+    fn corroborated_tick_at(
+        &self,
+        capability: &Capability,
+        at: CommitSeq,
+    ) -> fa::Outcome<Option<fa_journal::Tick>> {
+        match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope.corroborated_tick_at(at),
+            Err(refusal) => Ok(Err(refusal)),
+        }
     }
 }
 

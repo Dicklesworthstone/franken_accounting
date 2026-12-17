@@ -33,9 +33,18 @@ impl Book {
         with_store!(&mut self.store, core => self.runtime.block_on(core.materialize_registers_each(&purposes, principal, capability, period_codes)))
     }
 
-    /// Refold a period and compare it to its stored registers (`fa verify registers`).
-    pub fn verify_registers(&self, period_code: &str) -> Result<Verification, BookError> {
-        with_store!(&self.store, core => core.verify_registers(&self.purposes(), period_code))
+    /// Refold a period and compare it to its stored registers (`fa verify
+    /// registers`, Doctrine 8).
+    pub fn verify_registers(
+        &self,
+        capability: &fa_policy::Capability,
+        period_code: &str,
+    ) -> Outcome<Verification> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.verify_registers(period_code)
     }
 
     /// [`Book::verify_registers`] for each period, in order, reading the

@@ -268,7 +268,10 @@ fn resident_open_item_facade_preserves_admission_and_does_not_wait_for_its_memo(
         .unwrap();
     assert_eq!(open_item_work(&book).0, Some(at));
     assert_eq!(open_item_work(&book).1.snapshot_reads, 1);
-    assert_eq!(book.open_items(None, Some(at)).unwrap(), expected.items);
+    assert_eq!(
+        book.open_items(&reader, None, Some(at)).unwrap().unwrap(),
+        expected.items
+    );
     assert_eq!(open_item_work(&book).1.snapshot_reads, 0);
     assert_eq!(open_item_work(&book).1.entries_decoded, 0);
 
@@ -279,7 +282,10 @@ fn resident_open_item_facade_preserves_admission_and_does_not_wait_for_its_memo(
             .unwrap(),
         expected
     );
-    assert_eq!(book.open_items(None, Some(at)).unwrap(), expected.items);
+    assert_eq!(
+        book.open_items(&reader, None, Some(at)).unwrap().unwrap(),
+        expected.items
+    );
     drop(held);
     assert_eq!(
         book.open_items_report(&reader, None, Some(at))

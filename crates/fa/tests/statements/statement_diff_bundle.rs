@@ -404,8 +404,12 @@ fn cold_head_functional_producers_hydrate_before_resolving_checkpoint_availabili
         )
         .unwrap();
         assert_eq!(book.head().unwrap(), at);
+        let read_cap = capability();
         assert!(
-            !book.has_delta_since(CommitSeq(0)).unwrap(),
+            !book
+                .has_delta_since(&read_cap, CommitSeq(0))
+                .unwrap()
+                .unwrap(),
             "each producer must start from the actual cold storage checkpoint"
         );
         // A signed checkpoint is published after the prefix it covers, so a
@@ -426,7 +430,11 @@ fn cold_head_functional_producers_hydrate_before_resolving_checkpoint_availabili
         .unwrap()
         .unwrap();
         assert!(result.is_none(), "the selected checkpoint does not exist");
-        assert!(book.has_delta_since(CommitSeq(0)).unwrap());
+        assert!(
+            book.has_delta_since(&read_cap, CommitSeq(0))
+                .unwrap()
+                .unwrap()
+        );
         assert_eq!(book.head().unwrap(), at, "hydration never publishes");
         if !trace_family {
             hydrated = Some(book);

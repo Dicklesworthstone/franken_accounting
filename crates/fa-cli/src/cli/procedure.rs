@@ -402,7 +402,8 @@ pub(super) fn trace_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let (bytes, tick) = match request.format {
                 fa::StatementRenderFormat::Markdown => (exhibit.markdown.as_bytes().to_vec(), None),
                 fa::StatementRenderFormat::Svg => {
-                    let tick = book.corroborated_tick_at(CommitSeq(exhibit.known_at))?;
+                    let tick =
+                        book.corroborated_tick_at(&read_cap, CommitSeq(exhibit.known_at))??;
                     (exhibit.svg.as_bytes().to_vec(), tick)
                 }
                 _ => unreachable!(),

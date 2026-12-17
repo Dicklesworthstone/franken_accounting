@@ -187,8 +187,15 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
         .unwrap()
         .unwrap();
     assert_eq!(rebuilt.fold, literal);
-    assert!(fixture.book.verify_registers(JANUARY).unwrap().is_green());
     let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
+    assert!(
+        fixture
+            .book
+            .verify_registers(&read_cap, JANUARY)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
     let projections = fixture
         .book
         .verify_projections(&read_cap, None)

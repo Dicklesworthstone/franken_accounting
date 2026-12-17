@@ -55,7 +55,12 @@ fn reopened_book_acknowledges_the_checkpoint_it_published() {
 
     let mut book = Book::open_dir(&dir, keys.clone(), Entropy::deterministic(72)).unwrap();
     assert_eq!(book.head().unwrap(), through);
-    assert!(!book.has_delta_since(receipt.observed_at).unwrap());
+    assert!(
+        !book
+            .has_delta_since(&read, receipt.observed_at)
+            .unwrap()
+            .unwrap()
+    );
     let witness = Capability::embedded(PRINCIPAL, &["witness"]).unwrap();
     let acknowledgment = book.checkpoint(PRINCIPAL, &witness);
     drop(book);

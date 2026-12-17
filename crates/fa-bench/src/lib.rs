@@ -1067,7 +1067,9 @@ pub fn measure_kernel_op_witness(op_id: &str) -> Result<OpCount, BenchError> {
                 .map_err(|r| BenchError::Execution(r.message))?;
             let (ver, live) = book
                 .measure_with_op_witness(|b| {
-                    b.verify_registers("FY2026-P01").map_err(|e| e.to_string())
+                    b.verify_registers(&maintain_cap, "FY2026-P01")
+                        .map_err(|e| e.to_string())?
+                        .map_err(|r| r.message)
                 })
                 .map_err(BenchError::Execution)?;
             if !ver.is_green() || ver.cells_checked == 0 {
@@ -1929,7 +1931,9 @@ mod tests {
             .expect("mat admitted");
         let (_, live_verify) = book
             .measure_with_op_witness(|b| {
-                b.verify_registers("FY2026-P02").map_err(|e| e.to_string())
+                b.verify_registers(&maintain_cap, "FY2026-P02")
+                    .map_err(|e| e.to_string())?
+                    .map_err(|r| r.message)
             })
             .expect("verify witness");
         assert_eq!(op_count_from_live_witness(live_verify).point_reads, 3);
@@ -2437,7 +2441,9 @@ mod tests {
                     .expect("mat p02 ok");
                 let (ver, live_ver, raw_ver) = book
                     .measure_with_op_witness_raw(|b| {
-                        b.verify_registers("FY2026-P02").map_err(|e| e.to_string())
+                        b.verify_registers(&maintain_cap, "FY2026-P02")
+                            .map_err(|e| e.to_string())?
+                            .map_err(|r| r.message)
                     })
                     .expect("verify_per_cell witness");
                 assert!(ver.is_green(), "populated FY2026-P02 verify drift: {ver:?}");

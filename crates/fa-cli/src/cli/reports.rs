@@ -875,8 +875,9 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let rendering = render
         .as_ref()
         .map(|request| {
-            let rendering =
-                render_trial_balance_document(&book, &ctx.files, &tb, &selection, request)?;
+            let rendering = render_trial_balance_document(
+                &book, &ctx.files, &read_cap, &tb, &selection, request,
+            )?;
             write_rendering(&ctx.files, request, &rendering)?;
             Ok::<_, Fail>(rendering)
         })
@@ -1064,14 +1065,15 @@ fn tb_scoped_activity_cmd(
 /// (fa-cet): one table per native unit, each row an account's debits,
 /// credits and net, exactly as `fa tb` reports them.
 fn render_trial_balance_document(
-    book: &Book,
+    book: &impl ReadSource,
     files: &Files,
+    capability: &Capability,
     tb: &fa_registers::TrialBalance,
     selection: &TrialBalanceSelection,
     request: &RenderRequest<'_>,
 ) -> Result<Rendering, Fail> {
     let specs = unit_format_specs(
-        &book.context().units,
+        &book.book().context().units,
         tb.rows
             .iter()
             .map(|row| row.unit_id)
@@ -1092,7 +1094,7 @@ fn render_trial_balance_document(
         },
     };
     let input = fa::TrialBalanceIrInput {
-        book_id: book.context().book_id,
+        book_id: book.book().context().book_id,
         branch_id: Id128::TRUNK,
         known_at: tb.known_at.0,
         effective_label,
@@ -1111,7 +1113,7 @@ fn render_trial_balance_document(
     };
     let ir = fa::render_trial_balance_ir(&input, &specs)
         .map_err(|e| statement_render_fail("trial balance IR", e))?;
-    render_ir(book, files, request, &ir)
+    render_ir(book, files, capability, request, &ir)
 }
 
 /// Map `StatementError` from IR construction or document rendering to a typed
@@ -1382,14 +1384,15 @@ pub(crate) struct Rendering {
 }
 
 pub(crate) fn render_ir(
-    book: &Book,
+    book: &impl ReadSource,
     files: &Files,
+    capability: &Capability,
     request: &RenderRequest<'_>,
     ir: &fa::StatementMarkdownIr,
 ) -> Result<Rendering, Fail> {
     use fa::StatementRenderFormat as Format;
     let require_tick = || -> Result<fa_journal::Tick, Fail> {
-        book.corroborated_tick_at(CommitSeq(ir.known_at))?
+        book.corroborated_tick_at(capability, CommitSeq(ir.known_at))??
             .ok_or_else(|| {
                 Fail::Environment(format!(
                     "--render {} dates the document by the book's latest corroborated clock tick known at {}, and none is retained; render Markdown (--render md), which carries no date, or let fad's timed work journal TimeEvidence ticks first",
@@ -1806,7 +1809,7 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
             };
             let ir = fa::render_open_items_ir(&input, &specs)
                 .map_err(|e| statement_render_fail("open-items IR", e))?;
-            let rendering = render_ir(&book, &ctx.files, request, &ir)?;
+            let rendering = render_ir(&book, &ctx.files, &read_cap, request, &ir)?;
             write_rendering(&ctx.files, request, &rendering)?;
             Ok::<_, Fail>(rendering)
         })

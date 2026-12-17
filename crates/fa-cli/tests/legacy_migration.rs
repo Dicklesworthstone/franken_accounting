@@ -954,15 +954,18 @@ fn stage_full_detail(fixture: &Fixture, prepared: &Json, period: &str) -> Vec<(S
 
 fn assert_cash_open_items(fixture: &Fixture, before_finalize: i128, expected: &[(&str, i128)]) {
     let book = fixture.open();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let account = fa_model::account_vid(book.context().book_id, "1000");
     let before = fgdb_types::CommitSeq(u64::try_from(before_finalize).unwrap());
     assert!(
-        book.open_items(Some(account), Some(before))
+        book.open_items(&read_cap, Some(account), Some(before))
+            .unwrap()
             .unwrap()
             .is_empty()
     );
     let mut actual: Vec<_> = book
-        .open_items(Some(account), None)
+        .open_items(&read_cap, Some(account), None)
+        .unwrap()
         .unwrap()
         .iter()
         .map(|item| {

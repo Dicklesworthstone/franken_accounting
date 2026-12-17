@@ -173,14 +173,28 @@ impl Book {
         with_store!(&self.store, core => core.originally_reported(&scope.purposes, period_code))
     }
 
-    /// Timed holds reached by the latest committed tick and still pending.
-    pub fn due_holds(&self) -> Result<Vec<fa_journal::DueHold>, BookError> {
-        with_store!(&self.store, core => core.due_holds(&self.purposes()))
+    /// Timed holds reached by the latest committed tick and still pending (Doctrine 8).
+    pub fn due_holds(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Vec<fa_journal::DueHold>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.due_holds()
     }
 
-    /// Scheduled reversals reached by the latest tick, with their status.
-    pub fn due_reversals(&self) -> Result<Vec<fa_journal::DueReversal>, BookError> {
-        with_store!(&self.store, core => core.due_reversals(&self.purposes()))
+    /// Scheduled reversals reached by the latest tick, with their status (Doctrine 8).
+    pub fn due_reversals(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Vec<fa_journal::DueReversal>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.due_reversals()
     }
 
     /// The latest committed TimeEvidence tick, if any.
@@ -207,13 +221,18 @@ impl Book {
     }
 
     /// The latest corroborated TimeEvidence tick known at recorded frontier
-    /// `at`: what a rendering of a report read at `at` is dated by, so the
-    /// same report renders to the same bytes whenever it is rendered.
+    /// `at` (Doctrine 8): what a rendering of a report read at `at` is dated
+    /// by, so the same report renders to the same bytes whenever it is rendered.
     pub fn corroborated_tick_at(
         &self,
+        capability: &fa_policy::Capability,
         at: CommitSeq,
-    ) -> Result<Option<fa_journal::Tick>, BookError> {
-        with_store!(&self.store, core => core.corroborated_tick_at(&self.purposes(), at))
+    ) -> Outcome<Option<fa_journal::Tick>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.corroborated_tick_at(at)
     }
 
     /// Read the corroborated tick at `at` under the caller's serving context

@@ -995,7 +995,12 @@ fn metamorphic_rebuild_registers_equals_incrementally_maintained_registers() {
             .expect("maintenance I/O")
             .expect("advance final")
             .fold;
-        let verify_before = f.book.verify_registers(&f.march).expect("verify before");
+        let read_cap = Capability::embedded(f.principal, &["read"]).expect("read cap");
+        let verify_before = f
+            .book
+            .verify_registers(&read_cap, &f.march)
+            .expect("verify before io")
+            .expect("verify before");
         let rebuilt = f
             .book
             .rebuild_registers(f.principal, &maintenance_cap, &f.march)
@@ -1003,7 +1008,11 @@ fn metamorphic_rebuild_registers_equals_incrementally_maintained_registers() {
             .expect("rebuild")
             .fold;
         let refolded = f.book.fold_period(&f.march).expect("fold_period");
-        let verify_after = f.book.verify_registers(&f.march).expect("verify after");
+        let verify_after = f
+            .book
+            .verify_registers(&read_cap, &f.march)
+            .expect("verify after io")
+            .expect("verify after");
 
         check_rebuild_matches_maintained(
             seed,
@@ -2058,20 +2067,23 @@ fn retention_cut_preserves_certified_results() {
             let cut_seq = f.book.head().expect("cut head");
             assert!(
                 f.book
-                    .has_delta_since(fgdb_types::CommitSeq(0))
+                    .has_delta_since(&read_cap, fgdb_types::CommitSeq(0))
+                    .expect("delta io")
                     .expect("delta")
             );
             f.book.compact_storage().expect("compact at cut_seq");
             f = reopen_fixture_dir_book(f, &dir, 0x4a, seed ^ 0x1111);
             assert!(
                 !f.book
-                    .has_delta_since(fgdb_types::CommitSeq(0))
+                    .has_delta_since(&read_cap, fgdb_types::CommitSeq(0))
+                    .expect("retired before cut_seq io")
                     .expect("retired before cut_seq"),
                 "seed {seed:#018x}: delta cursor at 0 must be retired after compaction+reopen"
             );
             assert!(
                 f.book
-                    .has_delta_since(cut_seq)
+                    .has_delta_since(&read_cap, cut_seq)
+                    .expect("retained at cut_seq io")
                     .expect("retained at cut_seq"),
                 "seed {seed:#018x}: delta cursor at cut_seq must remain live"
             );
@@ -2081,7 +2093,10 @@ fn retention_cut_preserves_certified_results() {
             post_entries_batched(&mut f, &entries[350..], "retained-tail");
             let head_seq = f.book.head().expect("final head");
             assert!(
-                f.book.has_delta_since(cut_seq).expect("retained range"),
+                f.book
+                    .has_delta_since(&read_cap, cut_seq)
+                    .expect("retained range io")
+                    .expect("retained range"),
                 "seed {seed:#018x}: commits in (cut_seq, head_seq] remain in retained delta range"
             );
 
@@ -2096,10 +2111,16 @@ fn retention_cut_preserves_certified_results() {
             f = reopen_fixture_dir_book(f, &dir, 0x4a, seed ^ 0x2222);
             assert!(
                 !f.book
-                    .has_delta_since(fgdb_types::CommitSeq(0))
+                    .has_delta_since(&read_cap, fgdb_types::CommitSeq(0))
+                    .expect("retired after second cut io")
                     .expect("retired after second cut")
             );
-            assert!(f.book.has_delta_since(head_seq).expect("head_seq retained"));
+            assert!(
+                f.book
+                    .has_delta_since(&read_cap, head_seq)
+                    .expect("head_seq retained io")
+                    .expect("head_seq retained")
+            );
 
             f.book
                 .prepare_report_history(f.principal, &read_cap, Some(mid_seq))
@@ -2156,7 +2177,8 @@ fn retention_cut_preserves_certified_results() {
             let head_seq = f.book.head().expect("final head");
             assert!(
                 f.book
-                    .has_delta_since(fgdb_types::CommitSeq(0))
+                    .has_delta_since(&read_cap, fgdb_types::CommitSeq(0))
+                    .expect("delta io")
                     .expect("delta")
             );
             let before_head = certify_period_reports(&f, Some(head_seq));
@@ -2165,12 +2187,16 @@ fn retention_cut_preserves_certified_results() {
             f = reopen_fixture_dir_book(f, &dir, 0x4a, seed ^ 0x2222);
             assert!(
                 !f.book
-                    .has_delta_since(fgdb_types::CommitSeq(0))
+                    .has_delta_since(&read_cap, fgdb_types::CommitSeq(0))
+                    .expect("retired after cut io")
                     .expect("retired after cut"),
                 "seed {seed:#018x}: delta cursor at 0 must be retired after compaction+reopen"
             );
             assert!(
-                f.book.has_delta_since(head_seq).expect("head_seq retained"),
+                f.book
+                    .has_delta_since(&read_cap, head_seq)
+                    .expect("head_seq retained io")
+                    .expect("head_seq retained"),
                 "seed {seed:#018x}: retained frontier must remain live"
             );
 

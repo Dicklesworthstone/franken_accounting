@@ -107,7 +107,8 @@ fn a_class_scoped_token_writes_no_control_of_another_class() {
         else {
             panic!("the journal population query must be native");
         };
-        book.query_native(&query, book.head().unwrap(), None)
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        book.query_native(&read_cap, &query, book.head().unwrap(), None)
             .unwrap()
             .unwrap()
             .rows

@@ -348,14 +348,14 @@ fn memory_book_creates_installs_opens_posts_folds_and_refuses() {
         .unwrap()
         .unwrap();
     assert_eq!(fold.entries, 1);
-    assert!(book.verify_registers(&march).unwrap().is_green());
-    let tb = book
-        .trial_balance(
-            &Capability::embedded(principal, &["read"]).unwrap(),
-            &[march],
-        )
-        .unwrap()
-        .unwrap();
+    let reader = Capability::embedded(principal, &["read"]).unwrap();
+    assert!(
+        book.verify_registers(&reader, &march)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+    let tb = book.trial_balance(&reader, &[march]).unwrap().unwrap();
     assert!(tb.is_balanced());
     assert_eq!(
         book.accounts()
@@ -1311,7 +1311,13 @@ fn directory_book_persists_across_reopen() {
         .expect("advance after reopen");
     assert_eq!(advanced.entries_decoded, 1);
     assert_eq!(advanced.fold, book.fold_period(&march).unwrap());
-    assert!(book.verify_registers(&march).unwrap().is_green());
+    let reader = Capability::embedded(principal, &["read"]).unwrap();
+    assert!(
+        book.verify_registers(&reader, &march)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
     assert!(
         !book
             .advance_registers(principal, &maintenance_capability(principal), &march)
@@ -1324,7 +1330,12 @@ fn directory_book_persists_across_reopen() {
         .expect("maintenance I/O")
         .expect("rebuild through facade");
     assert_eq!(rebuilt.fold, advanced.fold);
-    assert!(book.verify_registers(&march).unwrap().is_green());
+    assert!(
+        book.verify_registers(&reader, &march)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
     // The journal is still open for business, and the same key is still recorded.
     let again = post_rent(&mut book, usd, principal, day, b"rent", 150_000)
         .expect("kernel")

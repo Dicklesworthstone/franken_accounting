@@ -664,7 +664,7 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     .push_str(&format!(" (functional {unit}; retained base amounts)"));
                 ir.markdown.push_str(&format!("\nValuation basis: functional currency {unit}, from retained base amounts verified under their original laws.\n"));
             }
-            let rendering = render_ir(&book, &ctx.files, request, &ir)?;
+            let rendering = render_ir(&book, &ctx.files, &capability, request, &ir)?;
             write_rendering(&ctx.files, request, &rendering)?;
             Some(rendering)
         }

@@ -126,7 +126,7 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     options(args, &[], false)?;
     let user_cap =
         if ctx.authority().is_some() || args.flag("--as").is_some_and(|who| who != "system") {
-            Some(ctx.capability(args, &["post"])?)
+            Some(ctx.capability(args, &["post", "read"])?)
         } else {
             None
         };
@@ -158,7 +158,7 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             fa_policy::Capability::new(
                 system,
                 fa_policy::Profile::System,
-                &[fa_policy::Op::Post],
+                &[fa_policy::Op::Post, fa_policy::Op::Read],
                 system,
             )
             .map_err(|e| Fail::Internal(e.to_string()))?
@@ -168,10 +168,10 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.sweep_now_with_index_watermark(&capability, fa_model::limits::MAX_BATCH_ENTRIES)??;
     let index_through = index_through.unwrap_or(CommitSeq::ORIGIN).0;
     let head = book.head()?;
-    let tick = book.corroborated_tick_at(head)?;
-    let due_holds_remaining = book.due_holds()?.len();
+    let tick = book.corroborated_tick_at(&capability, head)??;
+    let due_holds_remaining = book.due_holds(&capability)??.len();
     let due_reversals_remaining = book
-        .due_reversals()?
+        .due_reversals(&capability)??
         .iter()
         .filter(|r| r.status == fa_journal::ReversalStatus::Due)
         .count();

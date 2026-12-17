@@ -216,8 +216,9 @@ fn reopened_checkpoint_head_hydrates_asset_reports_only_after_read_authorization
     drop(book);
 
     let mut book = Book::open_dir(&dir, keys.clone(), Entropy::deterministic(198)).unwrap();
+    let read = capability(&["read"]);
     assert!(
-        !book.has_delta_since(CommitSeq(0)).unwrap(),
+        !book.has_delta_since(&read, CommitSeq(0)).unwrap().unwrap(),
         "test must start from a cold checkpoint"
     );
     let head = book.head().unwrap();
@@ -229,13 +230,12 @@ fn reopened_checkpoint_head_hydrates_asset_reports_only_after_read_authorization
         7
     );
     assert!(
-        !book.has_delta_since(CommitSeq(0)).unwrap(),
+        !book.has_delta_since(&read, CommitSeq(0)).unwrap().unwrap(),
         "denied reads must not hydrate history"
     );
-    let read = capability(&["read"]);
     assert_eq!(book.asset_register(None, &read).unwrap().unwrap(), expected);
     assert!(
-        book.has_delta_since(CommitSeq(0)).unwrap(),
+        book.has_delta_since(&read, CommitSeq(0)).unwrap().unwrap(),
         "authorized HEAD report must load complete source history"
     );
     assert_eq!(
@@ -248,7 +248,7 @@ fn reopened_checkpoint_head_hydrates_asset_reports_only_after_read_authorization
     // Terms-only reads need the same source-integrity history. Reopen again
     // so this assertion cannot accidentally reuse the register's hydration.
     let mut book = Book::open_dir(&dir, keys, Entropy::deterministic(199)).unwrap();
-    assert!(!book.has_delta_since(CommitSeq(0)).unwrap());
+    assert!(!book.has_delta_since(&read, CommitSeq(0)).unwrap().unwrap());
     let expired = read.clone().expiring_at(CommitSeq(0));
     assert_eq!(
         book.asset_schedules(None, &expired)
@@ -257,9 +257,9 @@ fn reopened_checkpoint_head_hydrates_asset_reports_only_after_read_authorization
             .exit,
         7
     );
-    assert!(!book.has_delta_since(CommitSeq(0)).unwrap());
+    assert!(!book.has_delta_since(&read, CommitSeq(0)).unwrap().unwrap());
     let schedules = book.asset_schedules(None, &read).unwrap().unwrap();
     assert_eq!(schedules, vec![expected.rows[0].schedule.clone()]);
-    assert!(book.has_delta_since(CommitSeq(0)).unwrap());
+    assert!(book.has_delta_since(&read, CommitSeq(0)).unwrap().unwrap());
     assert_eq!(book.head().unwrap(), head);
 }

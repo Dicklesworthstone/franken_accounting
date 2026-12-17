@@ -2928,9 +2928,15 @@ fn authorized_head_reports_disclose_their_basis_and_keep_restricted_fallback_pin
         head
     };
     let reopened = Book::open_dir(&book, keys, Entropy::production()).unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert_eq!(reopened.head().unwrap(), head);
-    assert!(!reopened.has_delta_since(cursor).unwrap());
-    assert!(reopened.has_delta_since(head).unwrap());
+    assert!(
+        !reopened
+            .has_delta_since(&read_cap, cursor)
+            .unwrap()
+            .unwrap()
+    );
+    assert!(reopened.has_delta_since(&read_cap, head).unwrap().unwrap());
     drop(reopened);
 
     let selected = head.0.to_string();
@@ -3179,12 +3185,19 @@ fn register_advance_consumes_only_new_entries_and_refuses_damaged_cache() -> std
         damaged_balance
     );
     let reopened = Book::open_dir(&book, keys.clone(), Entropy::deterministic(57)).unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert_eq!(
         reopened.head().unwrap(),
         damaged_at,
         "refusal published nothing"
     );
-    assert!(!reopened.verify_registers(period).unwrap().is_green());
+    assert!(
+        !reopened
+            .verify_registers(&read_cap, period)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
     drop(reopened);
 
     // A fiscal-year selector includes the three special periods as well as
@@ -3245,7 +3258,13 @@ fn register_advance_consumes_only_new_entries_and_refuses_damaged_cache() -> std
         last_published,
         "the failing March period published nothing after February"
     );
-    assert!(!reopened.verify_registers(period).unwrap().is_green());
+    assert!(
+        !reopened
+            .verify_registers(&read_cap, period)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
     drop(reopened);
     assert_eq!(
         fa(

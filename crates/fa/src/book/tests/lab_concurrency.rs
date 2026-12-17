@@ -992,7 +992,7 @@ fn manual_sweep_preserves_progress_at_executor_expiry_without_advancing_index() 
         .unwrap()
         .unwrap();
     assert_eq!(swept, fa_journal::Swept::default());
-    assert!(book.due_holds().unwrap().is_empty());
+    assert!(book.due_holds(&reader).unwrap().unwrap().is_empty());
     let index = book.verify_sweep_index(&reader).unwrap().unwrap();
     assert!(index.index_present && index.is_green());
     assert_eq!(index_through, index.through);

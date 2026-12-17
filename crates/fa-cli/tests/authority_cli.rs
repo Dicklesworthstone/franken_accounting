@@ -1630,8 +1630,9 @@ mod source_draft_tests {
             else {
                 panic!("journal population must use a native query");
             };
+            let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
             self.book
-                .query_native(&query, self.book.head().unwrap(), None)
+                .query_native(&read_cap, &query, self.book.head().unwrap(), None)
                 .unwrap()
                 .unwrap()
         }

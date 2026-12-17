@@ -350,10 +350,9 @@ pub(crate) fn query_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .flag("--branch")
         .is_some_and(|branch| branch != "trunk")
     {
-        // The replay's authority history is not current authority. The
-        // whole-book HEAD admission above checked trunk before materializing
-        // this scenario or draft; historical pins never reach this branch.
-        book.query_native(&native, known_at, profiled.period.as_deref())??
+        // Authorize against trunk via BookRef::Replay's ReadScope while
+        // executing the native query against the materialized branch.
+        book.query_native(&capability, &native, known_at, profiled.period.as_deref())??
     } else {
         book.query_native_for(
             capability.holder(),

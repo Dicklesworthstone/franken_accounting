@@ -1080,7 +1080,12 @@ fn retired_delta_preserves_original_consolidation_and_rejects_wrong_prefix() {
         let mut book = open();
         let head = book.head().unwrap();
         assert_eq!(head > at, cycle == 1);
-        assert!(!book.has_delta_since(CommitSeq(0)).unwrap());
+        assert!(
+            !book
+                .has_delta_since(&producer, CommitSeq(0))
+                .unwrap()
+                .unwrap()
+        );
         let pinned = producer.clone().known_at_most(at);
         if cycle == 1 {
             let denied = book
@@ -1093,14 +1098,23 @@ fn retired_delta_preserves_original_consolidation_and_rejects_wrong_prefix() {
                 .unwrap()
                 .unwrap_err();
             assert_eq!(denied.exit, 7);
-            assert!(!book.has_delta_since(CommitSeq(0)).unwrap());
+            assert!(
+                !book
+                    .has_delta_since(&producer, CommitSeq(0))
+                    .unwrap()
+                    .unwrap()
+            );
         }
         for original in &originals_at {
             let certified = book
                 .certify_report_with_history(who, &pinned, original.selection.clone(), Some(at))
                 .unwrap()
                 .unwrap();
-            assert!(book.has_delta_since(CommitSeq(0)).unwrap());
+            assert!(
+                book.has_delta_since(&producer, CommitSeq(0))
+                    .unwrap()
+                    .unwrap()
+            );
             assert_eq!(
                 certified.certificate.canonical_bytes().unwrap(),
                 original.canonical_bytes().unwrap()

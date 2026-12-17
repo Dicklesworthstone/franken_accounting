@@ -200,7 +200,7 @@ fn production_adapter_preserves_caller_cancellation_before_native_maintenance() 
     let period = "FY2026-P03";
     let capability = Capability::embedded(principal, &["read", "verify", "maintain"]).unwrap();
     let before = book.head().unwrap();
-    let uninitialized = book.verify_registers(period).unwrap();
+    let uninitialized = book.verify_registers(&capability, period).unwrap().unwrap();
     assert_eq!(uninitialized.verified_through, None);
     let expected = book.fold_period(period).unwrap();
     let runtime = RuntimeBuilder::new().build().unwrap();
@@ -222,7 +222,10 @@ fn production_adapter_preserves_caller_cancellation_before_native_maintenance() 
         ))
         .expect_err("cancelled production maintenance must publish nothing");
     assert_eq!(book.head().unwrap(), before);
-    assert_eq!(book.verify_registers(period).unwrap(), uninitialized);
+    assert_eq!(
+        book.verify_registers(&capability, period).unwrap().unwrap(),
+        uninitialized
+    );
 
     let live = runtime.request_cx_with_budget(Budget::INFINITE);
     let publication = runtime
@@ -237,7 +240,7 @@ fn production_adapter_preserves_caller_cancellation_before_native_maintenance() 
     assert!(publication.wrote);
     assert_eq!(publication.through, before.0);
     assert!(book.head().unwrap() > before);
-    let verified = book.verify_registers(period).unwrap();
+    let verified = book.verify_registers(&capability, period).unwrap().unwrap();
     assert!(verified.is_green(), "{verified:?}");
     assert_eq!(
         verified.verified_through.map(|seq| seq.0),
@@ -324,7 +327,10 @@ fn production_adapter_preserves_caller_cancellation_before_functional_maintenanc
     assert!(verified.is_green(), "{verified:?}");
     assert_eq!(verified.through.map(|seq| seq.0), Some(publication.through));
     assert_eq!(
-        book.verify_registers(period).unwrap().verified_through,
+        book.verify_registers(&capability, period)
+            .unwrap()
+            .unwrap()
+            .verified_through,
         None
     );
     assert!(book.latest_tick(&capability).unwrap().unwrap().is_none());

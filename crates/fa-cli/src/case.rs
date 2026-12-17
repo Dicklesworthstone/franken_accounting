@@ -902,6 +902,7 @@ fn posted_statements(ctx: &mut Ctx<'_>, args: &Args, ordinal: u32) -> Result<(),
         }
         let build_case_diff_rendering = |book: &fa::Book,
                                          files: &crate::cli::Files,
+                                         capability: &fa_journal::Capability,
                                          diff: &fa::StatementDiff,
                                          req: &crate::cli::RenderRequest<'_>|
          -> Result<crate::cli::Rendering, Fail> {
@@ -926,7 +927,7 @@ fn posted_statements(ctx: &mut Ctx<'_>, args: &Args, ordinal: u32) -> Result<(),
                 .map_err(|e| crate::cli::statement_render_fail("restatement diff IR", e))?;
             if req.fmd_bin.is_none() && req.format == fa::StatementRenderFormat::Html {
                 let tick = book
-                        .corroborated_tick_at(fgdb_types::CommitSeq(diff_ir.known_at))?
+                        .corroborated_tick_at(capability, fgdb_types::CommitSeq(diff_ir.known_at))??
                         .ok_or_else(|| {
                             Fail::Environment(format!(
                                 "--render html dates the document by the book's latest corroborated clock tick known at {}, and none is retained; render Markdown (--render md), which carries no date, or let fad's timed work journal TimeEvidence ticks first",
@@ -958,7 +959,7 @@ fn posted_statements(ctx: &mut Ctx<'_>, args: &Args, ordinal: u32) -> Result<(),
                 crate::cli::write_rendering(files, req, &rendering)?;
                 return Ok(rendering);
             }
-            let rendering = crate::cli::render_ir(book, files, req, &diff_ir)?;
+            let rendering = crate::cli::render_ir(book, files, capability, req, &diff_ir)?;
             crate::cli::write_rendering(files, req, &rendering)?;
             Ok(rendering)
         };
@@ -966,7 +967,9 @@ fn posted_statements(ctx: &mut Ctx<'_>, args: &Args, ordinal: u32) -> Result<(),
             let certified = book.certify_case_statement_diff(who, &cap, &selected)??;
             let rendering = render_req
                 .as_ref()
-                .map(|req| build_case_diff_rendering(&book, &ctx.files, &certified.report, req))
+                .map(|req| {
+                    build_case_diff_rendering(&book, &ctx.files, &cap, &certified.report, req)
+                })
                 .transpose()?;
             ctx.out.event(
                 "case_statement_basis",
@@ -990,7 +993,7 @@ fn posted_statements(ctx: &mut Ctx<'_>, args: &Args, ordinal: u32) -> Result<(),
             let diff = book.case_statement_diff(who, &cap, &selected)??;
             let rendering = render_req
                 .as_ref()
-                .map(|req| build_case_diff_rendering(&book, &ctx.files, &diff, req))
+                .map(|req| build_case_diff_rendering(&book, &ctx.files, &cap, &diff, req))
                 .transpose()?;
             ctx.out.event(
                 "case_statement_basis",

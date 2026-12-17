@@ -359,17 +359,23 @@ impl Book {
     }
 
     /// Run a compiled profile query at `known_at` (`fa query`; see
-    /// [`crate::query`]): native execution over one recorded prefix. A bounded
-    /// open-amount pipeline combines its source read and historical fold with
-    /// a native continuation; `certify_query` binds both stages in v2.
-    /// With `period`, the period must exist there.
+    /// [`crate::query`], Doctrine 8): native execution over one recorded
+    /// prefix under current whole-book read authority. A bounded open-amount
+    /// pipeline combines its source read and historical fold with a native
+    /// continuation; `certify_query` binds both stages in v2. With `period`,
+    /// the period must exist there.
     pub fn query_native(
         &self,
+        capability: &fa_policy::Capability,
         native: &crate::NativeQuery,
         known_at: CommitSeq,
         period: Option<&str>,
     ) -> Outcome<crate::QueryRows> {
-        with_store!(&self.store, core => core.query_native(&self.purposes(), native, known_at, period))
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.query_native(native, known_at, period)
     }
 
     /// Run a native profile query at an explicitly selected sequence under

@@ -858,10 +858,12 @@ fn post_only_lot_review_workflow(law: &str) -> std::io::Result<()> {
     // FIFO; the confined command must authenticate it without a read grant.
     let targets = if law == "SpecificId" {
         let owner = open();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         let quantity_unit = owner.context().units.lookup("SHARE").unwrap();
         let account = fa_model::account_vid(owner.context().book_id, "1400");
         let source = owner
-            .open_items(Some(account), None)
+            .open_items(&read_cap, Some(account), None)
+            .unwrap()
             .unwrap()
             .into_iter()
             .find(|item| {
