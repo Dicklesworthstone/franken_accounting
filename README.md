@@ -3101,7 +3101,14 @@ For twelve-column bank CSVs, the explicit side determines the sign. Intake
 checks opening and closing balances and the sequence across statements.
 Multiple instrument IDs under a single cash account block those proposals.
 
-For split deposits, reversals or settlement delays, append a movement's
+For split deposits, reversals or settlement delays, append
+`--reconcile references` to `read_argv` or use `selector_argv.references` from
+triage. Each group summarizes one reference in first-seen order. Append
+`groups[].reference_selector_argv` to `read_argv` for its source rows. Blank
+references stay separate. Check `unreferenced` and follow
+`unreferenced_selector_argv` to inspect those rows.
+
+To start from one movement, append its
 `cash_review.reference_selector_argv` to `read_argv`. Bank issues and local
 CSV preview rows also expose `reference_selector_argv` on the issue or
 under `local_cash_review`. The result follows one exact, nonblank reference

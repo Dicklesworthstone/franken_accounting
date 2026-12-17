@@ -1047,6 +1047,43 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(page["pdf_search"]["selectors"], [["--pdf-text=copy.pdf", "--find=--inv=5"]])
         self.assertEqual(page["pdf_search"], invoice["pdf_search"])
 
+    def test_cash_reference_index_pages_partition_the_original_movements(self):
+        opts = ["--cash-account=1000", "--bank-positive=credit"]
+        self.add("bank.csv", "Date,Amount,Currency,Reference\n"
+                 + "".join(f"2026-01-{n:02d},{n},USD,R{n}\n" for n in range(1, 14))
+                 + "2026-01-14,-1,USD,R1\n2026-01-15,7,JPY,R1\n"
+                 + "2026-01-16,3,USD,\n2026-01-17,5,USD,   \n")
+        self.add("ledger.csv", "Entry ID,Date,Account,Amount,Currency,Reference\n"
+                 "A,2026-01-01,1000,1,USD,R1\nA,2026-01-01,4000,-1,USD,R1\n"
+                 "B,2026-01-18,1000,2,USD,\nB,2026-01-18,4000,-2,USD,\n")
+        triage = self.run_cli(*opts, "--triage")
+        first = self.follow_intake(triage["read_argv"] + triage["selector_argv"]["references"])
+        self.assertEqual(first["event"], "forensic_cash_references")
+        self.assertEqual(first["total"], 13)
+        self.assertEqual(first["unreferenced"], {"bank": 2, "ledger": 1})
+        self.assertEqual(first["reconciliation"]["movements"], 19)
+        self.assertNotIn("movements", first)
+        last = self.follow_intake(first["next_argv"])
+        self.assertEqual((last["offset"], last["next_argv"]), (12, None))
+        groups = first["groups"] + last["groups"]
+        self.assertEqual([g["reference"] for g in groups], [f"R{i}" for i in range(1, 14)])
+        self.assertEqual(sum(g["movements"] for g in groups), 16)
+        self.assertEqual(sum(g["unresolved"] for g in groups), 14)
+        self.assertEqual(groups[0]["by_unit"]["USD"]["bank_minus_ledger_minor"], "-100")
+        self.assertEqual(groups[0]["by_unit"]["JPY"]["bank_minus_ledger_minor"], "7")
+        for group in (groups[0], groups[-1]):
+            page = self.follow_intake(first["read_argv"] + group["reference_selector_argv"])
+            self.assertEqual(page["group"]["by_unit"], group["by_unit"])
+            self.assertEqual(page["group"]["reference"], group["reference"])
+            self.assertEqual(len(page["movements"]), group["movements"])
+        missing = self.follow_intake(first["read_argv"] + first["unreferenced_selector_argv"])
+        self.assertEqual([(r["path"], r["row"]) for r in missing["movements"]],
+                         [("bank.csv", 17), ("bank.csv", 18), ("ledger.csv", 4)])
+        self.assertEqual(self.follow_intake(missing["read_argv"] + missing["movements"][-1]["selector_argv"])
+                         ["entry_id"], "B")
+        self.assertEqual(self.run_cli(*opts, "--reconcile=all", "--cursor", first["next_cursor"],
+                                      exit_code=8)["code"], "cursor_mismatch")
+
     def test_cash_reference_views_preserve_whole_scan_across_repeated_reads(self):
         self.add("bank.csv", "Date,Amount,Currency,Reference\n2026-01-02,10,USD,ONE\n")
         self.add("bills.csv", "Invoice ID,Invoice Date,Customer,Invoice Total,Currency\nONE,2026-01-02,P,10,USD\n")

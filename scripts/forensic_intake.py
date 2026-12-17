@@ -12,6 +12,8 @@ selector_argv to read_argv for the contributing legs, then a leg's selector_argv
 to read_argv for the full entry and any proposed matches.
 Declare --cash-account to compare both sides. Use --reconcile unresolved
 for exceptions or --reconcile all for every cited movement.
+Use --reconcile references for totals by exact reference or
+--reconcile unreferenced for movements without a usable reference.
 For an ambiguous movement append cash_review.group_selector_argv to
 read_argv for all competing records, then follow next_argv until null.
 Append cash_review.reference_selector_argv to read_argv to compare all
@@ -2256,7 +2258,10 @@ def reference_totals(result, members):
     """Compare gross as well as net so reversals cannot disappear into a zero gap."""
     units = defaultdict(lambda: {"bank": [], "ledger": []})
     identities = defaultdict(set)
+    unresolved = 0
     for _, table, row in members:
+        if row["cash_review"]["status"] != "candidate":
+            unresolved += 1
         side = "ledger" if table["role"] == "ledger" else "bank"
         units[row["unit"]][side].append(row)
         for key in ("party", "party_vid", "legal_entity", "legal_entity_vid"):
@@ -2274,7 +2279,39 @@ def reference_totals(result, members):
         comparison["bank_minus_ledger_minor"] = str(int(comparison["bank"]["net_minor"])
                                                      - int(comparison["ledger"]["net_minor"]))
         totals[unit] = comparison
-    return dict(by_unit=totals, distinct_identities={k: len(values) for k, values in identities.items()})
+    return dict(movements=len(members), unresolved=unresolved, by_unit=totals,
+                distinct_identities={k: len(values) for k, values in identities.items()})
+
+
+def cash_reference_index(result, directory, cursor):
+    """Page references in first-seen order. Blank references never form a group."""
+    groups = defaultdict(list)
+    missing = {"bank": 0, "ledger": 0}
+    for item, table, row in cash_movements(result):
+        if row.get("reference", "").strip():
+            groups[row["reference"]].append((item, table, row))
+        else:
+            missing["ledger" if table["role"] == "ledger" else "bank"] += 1
+    bounds = page_bounds(result, cursor, "fa:cash-references:v1", len(groups))
+    if bounds is None:
+        return cursor_mismatch()
+    start, end, more = bounds
+    base = read_argv(result, directory)
+    scope = cash_reference_scope(result)
+    summaries = []
+    for reference, members in islice(groups.items(), start, end):
+        marker = cash_reference_id(scope, reference)
+        summaries.append(dict(reference=reference, reference_selector_argv=["--cash-reference=" + marker],
+                              **reference_totals(result, members)))
+    return dict(v=1, event="forensic_cash_references", groups=summaries, total=len(groups), offset=start,
+                unreferenced=missing, unreferenced_selector_argv=["--reconcile", "unreferenced"],
+                manifest_sha256=result["manifest_sha256"], units_sha256=result["units_sha256"],
+                options=result["options"], reconciliation=result["reconciliation"], read_argv=base,
+                next_cursor=more, next_argv=[*base, "--reconcile", "references", "--cursor", more] if more else None,
+                scope="Eligible cash movements only. Exact references in source order may span parties or entities. "
+                      "Missing counts cover both sides across all pages. Equal totals cannot establish settlement.",
+                next="Append one groups[].reference_selector_argv or unreferenced_selector_argv to read_argv. "
+                     "Follow next_argv for more references.")
 
 
 def add_pdf_search(page, result, reference):
@@ -2288,6 +2325,8 @@ def add_pdf_search(page, result, reference):
 
 
 def reconciliation_page(result, directory, view, cursor, group=None, reference_id=None):
+    if view == "references":
+        return cash_reference_index(result, directory, cursor)
     review = result["reconciliation"]
     rows = cash_movements(result)
     if reference_id is not None:
@@ -2304,11 +2343,17 @@ def reconciliation_page(result, directory, view, cursor, group=None, reference_i
         domain = ["fa:cash-reference-page:v1", reference_id]
         selector = ["--cash-reference=" + reference_id]
     elif group is None:
-        total = review["movements" if view == "all" else "unresolved"]
         domain = "fa:cash-page:v1:" + view
         selector = ["--reconcile", view]
         if view == "unresolved":
+            total = review["unresolved"]
             rows = (r for r in rows if r[2]["cash_review"]["status"] != "candidate")
+        elif view == "unreferenced":
+            missing = [r for r in rows if not r[2].get("reference", "").strip()]
+            total = len(missing)
+            rows = iter(missing)
+        else:
+            total = review["movements"]
     else:
         # Always compare across the entire inventory. No tie-breaker or
         # reference normalization is applied when exposing the alternatives.
@@ -2349,7 +2394,7 @@ def reconciliation_page(result, directory, view, cursor, group=None, reference_i
                                "entries": [["--entry=" + eid] for eid in dict.fromkeys(
                                    r["entry_id"] for r in movements if r["side"] == "ledger")]})
     if reference_id is not None:
-        summary = dict(id=reference_id, reference=reference, movements=total, cash_account=review["cash_account"],
+        summary = dict(id=reference_id, reference=reference, cash_account=review["cash_account"],
                        **reference_totals(result, members))
         bill = next((r for item in result["files"] for t in item["tables"] if t["role"] == "invoice_candidate"
                      for r in t["rows"] if "invoice_review" in r and r["reference"] == reference), None)
@@ -2655,6 +2700,8 @@ def pdf_text_page(result, directory, path, query, page, expected_text, cursor):
 def triage_page(result):
     """Project the same reviewed population. Share the pinned command prefix once."""
     actions = {"triage": ["--triage"]}
+    if "references_selector_argv" in result:
+        actions["references"] = result["references_selector_argv"]
     for key in ("issues", "accounts", "invoices", "reconcile"):
         if argv := result.get(key + "_argv"):
             actions[key] = argv[len(result["read_argv"]):]
@@ -2709,6 +2756,7 @@ def inventory_page(result, directory, cursor, *, triage=False):
     if "reconciliation" in result:
         view = "unresolved" if result["reconciliation"]["unresolved"] else "all"
         result["reconcile_argv"] = [*result["read_argv"], "--reconcile", view]
+        result["references_selector_argv"] = ["--reconcile", "references"]
     if "invoice_review" in result:
         view = "unresolved" if result["invoice_review"]["unresolved"] else "all"
         result["invoices_argv"] = [*result["read_argv"], "--invoices", view]
@@ -2841,7 +2889,7 @@ def main(argv=None):
     mode.add_argument("--cursor", help="resume pages of 12 sources, issues, invoices, movements or legs via next_argv")
     pages = parser.add_mutually_exclusive_group()
     pages.add_argument("--triage", action="store_true", help="compact source decisions and pinned drill-down selectors")
-    pages.add_argument("--reconcile", choices=("unresolved", "all"),
+    pages.add_argument("--reconcile", choices=("unresolved", "all", "references", "unreferenced"),
                        help="page both sides of --cash-account, with citations and per-unit differences")
     pages.add_argument("--cash-group", help="inspect all tied bank lines and ledger legs via group_selector_argv")
     pages.add_argument("--cash-reference", metavar="SHA256",
