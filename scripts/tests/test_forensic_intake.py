@@ -1003,6 +1003,144 @@ class IntakeTests(unittest.TestCase):
         self.assertIsNone(expanded["next_argv"])
         self.assertEqual(expanded["movements"], report["movements"])
 
+    def test_preamble_review_binds_physical_lines_before_cash_or_draft_actions(self):
+        raw = '"North, Inc.\nCash book"\r\nMarch 2025,,,,,,,\r\n' + LEDGER
+        path = self.add("journal.csv", raw)
+        statement = "sep=;\r\nAccount activity\r\nDate;Amount;Currency\r\n2025-03-01;19.46;USD\r\n"
+        self.add("statement.csv", b"\xff\xfe" + statement.encode("utf-16le"))
+        opts = ["--cash-account=1000", "--bank-positive=credit"]
+        cold = self.run_cli(*opts, "--triage")
+        self.assertEqual(cold["counts"]["issues"].get("header_review"), 2)
+        self.assertEqual(cold["counts"]["rows"], 3)
+        self.assertEqual(cold["counts"]["match_candidates"], 0)
+        self.assertNotIn("North", json.dumps(cold))
+        for item, line, titles in zip(cold["files"], [4, 3], [2, 1], strict=True):
+            table, = item["tables"]
+            self.assertEqual((table["header_row"], table["preamble_count"], table["header_reviewed"]),
+                             (line, titles, False))
+            self.assertFalse(table.get("movement_candidate") or table.get("draft_candidate"))
+            self.assertNotIn("preview", item)
+            self.assertEqual(table["columns_template"], dict(sha256=item["sha256"], table=table["name"],
+                                                             fields={}, header_row=line))
+        ledger, bank = [f["tables"][0]["columns_template"] for f in cold["files"]]
+        review = self.follow_intake(cold["read_argv"] + cold["selector_argv"]["headers"])
+        self.assertEqual([i["columns_template"] for i in review["issues"]], [ledger, bank])
+        self.assertEqual(review["issues"][0]["header"], HEADER.strip().split(","))
+        self.assertEqual(review["issues"][1]["preamble"], [dict(row=2, column=1, text="Account activity")])
+        self.assertNotIn("19.46", json.dumps(review))
+        self.assertNotIn("North", json.dumps(self.follow_intake(cold["read_argv"] + ["--issues=all"])))
+        detail = self.follow_intake(cold["read_argv"] + cold["files"][0]["selector_argv"]["file"])
+        table = detail["files"][0]["tables"][0]
+        self.assertEqual(table["preamble"], [dict(row=1, column=1, text="North, Inc.\nCash book"),
+                                             dict(row=3, column=1, text="March 2025")])
+        self.assertEqual(table["preamble"], review["issues"][0]["preamble"])
+        self.assertNotIn("group_argv", table)
+        for value in (0, -1, True, 1, "4", 4.0, None):
+            self.run_cli("--columns", json.dumps(dict(ledger, header_row=value)), exit_code=2)
+        for bad in (dict(ledger, header_row=3), dict(ledger, header_row=5),
+                    dict(sha256=ledger["sha256"], table="csv", fields={"account": "Account Code"})):
+            self.assertEqual(self.run_cli("--columns", json.dumps(bad), exit_code=8)["code"], "columns_mismatch")
+        reviewed = self.follow_intake(cold["read_argv"] + ["--columns", json.dumps(bank),
+                                                         "--columns", json.dumps(ledger)])
+        self.assertEqual(reviewed["counts"]["match_candidates"], 1)
+        self.assertEqual(reviewed["counts"]["import_candidates"], 0)
+        self.assertEqual(reviewed["manifest_sha256"], cold["manifest_sha256"])
+        self.assertNotIn("bank_layout", reviewed["files"][1])
+        self.assertNotIn("bank_preview", reviewed["files"][1])
+        cash = self.follow_intake(reviewed["read_argv"] + ["--reconcile=all"])
+        self.assertEqual({(m["header_row"], m["row"]) for m in cash["movements"]}, {(4, 5), (3, 4)})
+        table = reviewed["files"][0]["tables"][0]
+        self.assertTrue(table["header_reviewed"] and table["draft_candidate"] and table["movement_candidate"])
+        group = self.follow_intake(table["group_argv"])
+        self.assertEqual((group["header_row"], group["header_reviewed"]), (4, True))
+        self.assertEqual([(r["row"], r["signed_minor"]) for r in group["rows"]], [(5, "1946"), (7, "-1946")])
+        self.assertIn("rehearsal", group)
+        self.assertEqual(self.follow_intake(reviewed["read_argv"]), reviewed)
+        self.assertEqual(self.run_cli(*opts, "--triage"), cold)
+        self.assertEqual(path.read_bytes(), raw.encode())
+        self.add("copy.csv", raw)
+        self.assertEqual(self.follow_intake(table["group_argv"], 8)["code"], "columns_mismatch")
+
+    def test_preamble_review_pages_preserve_title_identity_without_expanding_transactions(self):
+        for i in range(13):
+            self.add(f"r{i:02}.csv", f"Monthly report {i}\n" + LEDGER.replace("J1", f"id{i}"))
+        cold = self.run_cli("--triage")
+        first = self.follow_intake(cold["read_argv"] + cold["selector_argv"]["headers"])
+        last = self.follow_intake(first["next_argv"])
+        self.assertEqual((len(first["issues"]), len(last["issues"]), last["next_argv"]), (12, 1, None))
+        self.assertEqual([i["preamble"][0]["text"] for i in first["issues"] + last["issues"]],
+                         [f"Monthly report {i}" for i in range(13)])
+        self.assertNotIn("19.46", json.dumps([first, last]))
+        changed = first["next_argv"] + ["--columns", json.dumps(first["issues"][0]["columns_template"])]
+        self.assertEqual(self.follow_intake(changed, 8)["code"], "cursor_mismatch")
+
+    def test_preamble_includes_comment_titles_and_blank_padding_in_the_review_budget(self):
+        raw = "# Accounting report\n" + ",,,,,,,\n" * 7 + LEDGER
+        self.add("padded.csv", raw)
+        first = self.run_cli("--triage")
+        item, = first["files"]
+        table, = item["tables"]
+        self.assertEqual((table["header_row"], table["preamble_count"]), (9, 8))
+        self.assertNotIn("draft_candidate", table)
+        self.assertEqual(first["counts"]["import_candidates"], 0)
+        issues = self.follow_intake(first["read_argv"] + ["--issues=header_review"])
+        self.assertEqual(issues["issues"][0]["row"], 9)
+        opened = self.follow_intake(issues["read_argv"] + issues["selector_argv"]["sources"][item["path"]])
+        cells = opened["files"][0]["tables"][0]["preamble"]
+        self.assertEqual(cells[0], dict(row=1, column=1, text="# Accounting report"))
+        self.assertEqual(cells[1:], [dict(row=n, column=None, text="") for n in range(2, 9)])
+        self.add("too-many.csv", ",,,,,,,\n" + raw)
+        excess = self.run_cli("--file=too-many.csv")["files"][0]
+        self.assertNotIn("header_row", excess["tables"][0])
+        self.assertNotIn("group_argv", excess)
+
+    def test_preamble_cannot_skip_structured_records_or_later_defects(self):
+        for name, prefix in (("movement", "2025-03-01,19.46,USD\n"), ("other", "x;y;z\n"),
+                             ("amount", "19.46\n"), ("long", "title\n" * 9), ("marker", "Title\n# fa_csv_gl_v1|x\n")):
+            self.add(name + ".csv", prefix + LEDGER)
+        self.add("statement.csv", "Title\n" + STATEMENT)
+        plain = self.add("normal.csv", LEDGER)
+        for item in self.run_cli("--triage")["files"]:
+            for table in item["tables"]:
+                self.assertNotIn("header_row", table, item)
+        wrong = dict(sha256=hashlib.sha256(plain.read_bytes()).hexdigest(), table="csv", fields={}, header_row=2)
+        self.assertEqual(self.run_cli("--columns", json.dumps(wrong), exit_code=8)["code"], "columns_mismatch")
+        # Date inference precedes amount parsing. Exercise each refusal on its own.
+        for defect, tail in (("invalid_date", HEADER), ("invalid_amount", "J2,2025-03-04,1000,?,,USD,P1,x\n")):
+            path = self.add(defect + ".csv", "Monthly journal\n" + LEDGER + tail)
+            selector = "--file=" + path.name
+            choice = self.run_cli(selector)["files"][0]["tables"][0]["columns_template"]
+            result = self.run_cli(selector, "--columns", json.dumps(choice))
+            table = result["files"][0]["tables"][0]
+            self.assertTrue(table["header_reviewed"])
+            self.assertEqual(table["row_count"], 3)
+            self.assertFalse(table["draft_candidate"] or table["movement_candidate"])
+            self.assertNotIn("group_argv", table)
+            self.assertIn((defect, 6), [(i["code"], i.get("row")) for i in table["issues"]])
+
+    def test_preamble_cannot_supply_date_direction_or_invoice_evidence(self):
+        self.add("ledger.csv", "Entry ID,Date,Account,Amount,Currency,Party,Invoice Number\n"
+                 "J1,2026-01-07,1100,9.23,USD,P1,Inv1\nJ1,2026-01-07,4000,-9.23,USD,P1,Inv1\n")
+        self.add("bank.csv", "Credit activity\nDate,Amount,Currency\n2026-01-07,9.23,USD\n")
+        invoice = self.add("invoice.csv", "February 2026\nInvoice ID;Invoice Date;Customer;Invoice Total;Currency\n"
+                           "Inv1;07/01/2026;P1;9.23;USD\n")
+        cold = self.run_cli("--triage", "--cash-account=1100")
+        bank, billing, _ = cold["files"]
+        first, second = [item["tables"][0]["columns_template"] for item in (bank, billing)]
+        self.assertEqual(first["options"], {"bank_positive": None})
+        self.assertEqual(second["options"], {"date_order": None})
+        self.assertEqual(cold["invoice_review"]["excluded"]["invoice_candidate_tables"], 1)
+        self.assertEqual(cold["counts"]["invoice_candidates"], 0)
+        first["options"]["bank_positive"] = "credit"
+        second["options"]["date_order"] = "DMY"
+        approved = self.follow_intake(cold["read_argv"] + ["--columns=" + json.dumps(c) for c in (first, second)])
+        self.assertEqual(approved["invoice_candidates"][0]["invoice"]["row"], 3)
+        self.assertEqual(approved["match_candidates"][0]["bank"]["row"], 3)
+        self.assertNotIn("bank_layout", approved["files"][0])
+        self.assertNotIn("bank_preview", approved["files"][0])
+        invoice.write_bytes(invoice.read_bytes().replace(b"February", b"January"))
+        self.assertEqual(self.follow_intake(approved["read_argv"], 8)["code"], "columns_mismatch")
+
     def test_cash_reference_follows_a_split_deposit_without_pairing_it(self):
         opts = ["--cash-account=1000", "--bank-positive=credit"]
         self.add("bank.csv", "Date,Amount,Currency,Reference,Party\n"

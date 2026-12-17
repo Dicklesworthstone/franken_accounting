@@ -7,6 +7,9 @@ transaction or --file PATH for one complete source. Follow next_argv for
 more inventory pages. --detail returns all interpreted rows and CSV mappings.
 Use --triage for a compact first pass. Append one selector_argv action
 to read_argv to expand a source, review issues or inspect movements.
+Use --issues=header_review to inspect proposed headers and untrusted
+title cells without loading transactions. Confirm header_row with
+--columns only after checking every preceding cell.
 Use --accounts or --account CODE for exact source movements. Append a cell's
 selector_argv to read_argv for the contributing legs, then a leg's selector_argv
 to read_argv for the full entry and any proposed matches.
@@ -271,6 +274,7 @@ def normalized(label):
 
 COLUMNS_HELP = ('Reviewed header choices, repeat once per source and table. '
                 'JSON {"sha256":"<file sha256>","table":"<table name>","fields":{"entry_id":"Journal Key"}}. '
+                'Keep header_row only after inspecting the preamble with --issues=header_review. '
                 'For mixed sources use "fields":{} and local "options" with unit, date_order (MDY or DMY), '
                 'bank_positive (credit or debit) or bank_decimal (dot or comma). '
                 'For CSV or delimited amounts, number_format (1,234.56 or 1.234,56) '
@@ -331,9 +335,13 @@ def column_choices(declarations):
     for raw in declarations:
         try:
             item = json.loads(raw, object_pairs_hook=unique)
-            if not isinstance(item, dict) or set(item) - {"monthly", "side", "options"} != {"sha256", "table", "fields"}:
+            optional = {"monthly", "side", "options", "header_row"}
+            if not isinstance(item, dict) or set(item) - optional != {"sha256", "table", "fields"}:
                 raise ValueError
             sha, table, fields = item["sha256"], item["table"], item["fields"]
+            if "header_row" in item and (type(item["header_row"]) is not int
+                                         or not 2 <= item["header_row"] <= MAX_TABLE or "monthly" in item):
+                raise ValueError
             if "options" in item:
                 local = item["options"]
                 if (not isinstance(local, dict) or not local or "monthly" in item
@@ -347,7 +355,7 @@ def column_choices(declarations):
                     raise ValueError
             if (not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha)
                     or not isinstance(table, str) or not 0 < len(table) <= 512
-                    or not isinstance(fields, dict) or not (fields or "options" in item)
+                    or not isinstance(fields, dict) or not (fields or "options" in item or "header_row" in item)
                     or not fields.keys() <= ALIASES.keys()
                     or any(not isinstance(v, str) or not v.strip() or len(v) > 256 for v in fields.values())
                     or len(set(fields.values())) != len(fields) or (sha, table) in choices):
@@ -382,7 +390,67 @@ def column_choices(declarations):
     return choices
 
 
-def delimited(data):
+def valid_header(names):
+    return (0 < len(names) <= MAX_COLUMNS and all(names) and len(set(names)) == len(names)
+            and all(len(n) <= 256 and all(ord(c) >= 32 for c in n) for n in names))
+
+
+def report_header(rows, delimiter=None):
+    """Propose only the first structured row. Replay every record on a failed probe."""
+    first = next(rows, None)
+    if first is None:
+        return [], rows, {}
+    pending = []
+    titles = []
+    number, values = first
+    for _ in range(8):
+        if len(values) > MAX_COLUMNS:
+            break
+        cells = [(i, v) for i, v in enumerate(values, 1) if v.strip()]
+        if len(cells) > 1:
+            break
+        column, text = cells[0] if cells else (None, "")
+        # A structured row under a competing delimiter is never a title.
+        if (len(text) > 512 or text and not any(c.isalpha() for c in text)
+                or text.lstrip().startswith(("# fa_", "=", "+", "-", "@"))
+                or delimiter and any(c in text for c in ",;\t|" if c != delimiter)):
+            break
+        titles.append(dict(row=number, column=column, text=text))
+        candidate = next(rows, None)
+        if candidate is None:
+            break
+        pending.append(candidate)
+        number, values = candidate
+        if not 2 <= len(values) <= MAX_COLUMNS:
+            continue
+        names = [v.strip() for v in values]
+        if not all(names):
+            continue
+        if (not valid_header(names) or tuple(names) == BANK_COLUMNS
+                or tuple(names[:13]) == plaintext_oracle.CSV_COLUMNS or number > MAX_TABLE):
+            break
+        roles = {field(n) for n in names}
+        if ledger_profile(names)[0] or "date" in roles and ("amount" in roles or {"debit", "credit"} <= roles):
+            return values, rows, dict(header_row=number, header=names, preamble=titles, preamble_count=len(titles))
+        break
+    return first[1], chain(pending, rows), {}
+
+
+def text_records(reader, *, skip_metadata):
+    """Capture line numbers before csv.reader consumes a possibly multiline record."""
+    first = True
+    while True:
+        number = reader.line_num + 1
+        values = next(reader, None)
+        if values is None:
+            return
+        if not values or skip_metadata and first and values[0].lstrip().startswith("#"):
+            continue
+        first = False
+        yield number, values
+
+
+def delimited(data, *, allow_titles=False):
     if len(data) > MAX_TABLE:
         raise ValueError("text exceeds 16 MiB, separate into complete reviewable batches")
     # Only a byte-order mark establishes UTF-16. Never repair undecodable
@@ -402,11 +470,14 @@ def delimited(data):
         try:
             if declaration:
                 next(reader, None)  # count this physical line in every citation
-            for header in reader:
-                if header and not header[0].lstrip().startswith("#"):
-                    if len(header) > 1:
-                        choices.append((sum(bool(field(v)) for v in header), delimiter, header, reader))
-                    break
+            rows = text_records(reader, skip_metadata=not allow_titles)
+            if allow_titles:
+                header, rows, proposal = report_header(rows, delimiter)
+            else:
+                _, header = next(rows, (None, []))
+                proposal = {}
+            if len(header) > 1:
+                choices.append((sum(bool(field(v)) for v in header), delimiter, header, rows, proposal))
         except csv.Error:
             continue
     if not choices:
@@ -414,22 +485,17 @@ def delimited(data):
     choices.sort(key=lambda item: item[0], reverse=True)
     if len(choices) > 1 and choices[0][0] == choices[1][0]:
         raise ValueError("multiple plausible delimiters, supply one unambiguous table")
-    _, delimiter, header, reader = choices[0]
+    _, delimiter, header, rows, proposal = choices[0]
     if declaration and declaration[1] != delimiter:
         raise ValueError("sep= declaration conflicts with the table header, confirm the original delimiter")
     if len(header) > MAX_COLUMNS:
         raise ValueError(f"header exceeds {MAX_COLUMNS} columns")
     records = []
-    while True:
-        number = reader.line_num + 1
-        values = next(reader, None)
-        if values is None:
-            break
-        if values:
-            records.append((number, values))
-            if len(records) > MAX_ROWS or len(values) > MAX_COLUMNS:
-                raise ValueError("split large tables into batches of at most 100000 rows and 128 columns")
-    return delimiter, header, records, encoding, declaration is not None
+    for number, values in rows:
+        records.append((number, values))
+        if len(records) + proposal.get("preamble_count", 0) > MAX_ROWS or len(values) > MAX_COLUMNS:
+            raise ValueError("split large tables into batches of at most 100000 rows and 128 columns")
+    return delimiter, header, records, encoding, declaration is not None, proposal
 
 
 def excel_date(value, base_1904):
@@ -559,10 +625,11 @@ def workbook(data):
                 if fields:
                     records.append((number, fields))
             if records:
-                header = records[0][1]
-                for _, values in records[1:]:
+                header, tail, proposal = report_header(iter(records))
+                data_rows = list(tail)
+                for _, values in data_rows:
                     values.extend([""] * (len(header) - len(values)))
-                yield sheet, header, records[1:], visible.get(sheet, "") if visible is not None else None
+                yield sheet, header, data_rows, visible.get(sheet, "") if visible is not None else None, proposal
 
 
 def day(value, order):
@@ -816,8 +883,7 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
         issue(table, "empty_table", "provide a header followed by data")
         return table
     names = [v.strip() for v in header]
-    if len(names) > MAX_COLUMNS or not all(names) or len(names) != len(set(names)) or any(
-            len(n) > 256 or any(ord(c) < 32 for c in n) for n in names):
+    if not valid_header(names):
         issue(table, "bad_header", "supply 1..128 distinct, nonempty column names")
         return table
     mapping = {}
@@ -1346,6 +1412,21 @@ def inspect_file(path, data, scales, options, *, issue_cells=False, choices=None
     report = {"path": path, "sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data),
               "kind": "document", "issues": [], "tables": []}
     choices = choices or {}
+
+    def interpret(name, header, records, proposal, *, cite_cells):
+        declaration = choices.get((report["sha256"], name))
+        if declaration and declaration.get("header_row") != proposal.get("header_row"):
+            # Leave this declaration unapplied so scan reports columns_mismatch.
+            declaration = None
+        table = analyze(name, header, records, scales, issue_cells=cite_cells, declaration=declaration, **options)
+        if proposal:
+            table.update(proposal, header_reviewed=declaration is not None)
+            if not declaration:
+                table["issues"].insert(0, dict(code="header_review", row=proposal["header_row"],
+                                               fix="Inspect --issues=header_review. Check the title and header "
+                                                   "before passing columns_template to --columns."))
+        return table
+
     suffix = Path(path).suffix.casefold()
     try:
         if report["sha256"] == oklahoma_gl.FIXTURE_SHA256:
@@ -1354,11 +1435,11 @@ def inspect_file(path, data, scales, options, *, issue_cells=False, choices=None
             period_activity(report, read_activity(io.BytesIO(data)))
         elif report["sha256"] in EXHIBITS:
             case, _ = EXHIBITS[report["sha256"]]
-            _, _, records, _, _ = delimited(data)
+            _, _, records, _, _, _ = delimited(data)
             report.update(kind="exhibit_csv", public_case=case, observations=len(records))
         elif data.removeprefix(b"\xef\xbb\xbf").startswith((b"# fa_csv_gl_v1|", b"# fa_csv_text_encoding_v1|")):
             report["kind"] = "csv_gl"
-            _, header, records, _, _ = delimited(data)
+            _, header, records, _, _, _ = delimited(data)
             table, export = native_ledger(data, header, records, scales)
             report.update(tables=[table], native_export=export)
         elif data.startswith(b"%PDF-"):
@@ -1376,9 +1457,8 @@ def inspect_file(path, data, scales, options, *, issue_cells=False, choices=None
             report.update(kind="bai2", bank_format="bai2")
         elif suffix == ".xlsx" or data.startswith(b"PK\x03\x04"):
             report["kind"] = "workbook"
-            for name, header, records, title in workbook(data):
-                table = analyze(name, header, records, scales, issue_cells=issue_cells and bool(title),
-                                declaration=choices.get((report["sha256"], name)), **options)
+            for name, header, records, title, proposal in workbook(data):
+                table = interpret(name, header, records, proposal, cite_cells=issue_cells and bool(title))
                 if title:
                     table["worksheet"] = title
                 elif title == "" or table["role"] == "ledger" or "declared_columns" in table:
@@ -1389,21 +1469,20 @@ def inspect_file(path, data, scales, options, *, issue_cells=False, choices=None
             if not report["tables"]:
                 raise ValueError("no data rows, supply a populated workbook")
         elif suffix in (".csv", ".tsv", ".txt", ".psv") or not suffix:
-            delimiter, header, records, encoding, declared = delimited(data)
+            delimiter, header, records, encoding, declared, proposal = delimited(data, allow_titles=True)
             native_csv = delimiter == "," and encoding == "UTF-8" and not declared
             report.update(kind="csv" if native_csv else "delimited", delimiter=delimiter, encoding=encoding,
                           delimiter_source="sep=" if declared else "header")
             if native_csv and tuple(h.strip() for h in header) == BANK_COLUMNS:
                 report["tables"].append(bank_statement(records, scales))
             else:
-                table = analyze(report["kind"], header, records, scales, issue_cells=issue_cells,
-                                declaration=choices.get((report["sha256"], report["kind"])), **options)
+                table = interpret(report["kind"], header, records, proposal, cite_cells=issue_cells)
                 report["tables"].append(table)
                 if "monthly_template" in table:
                     table["monthly_template"].update(sha256=report["sha256"], table=table["name"])
                 if table["role"] == "period_activity":
                     report.update(kind="monthly_comparison", observations=len(records), activity=table.pop("activity"))
-                if encoding == "UTF-8" and not declared:
+                if encoding == "UTF-8" and not declared and not proposal:
                     if layout := bank_layout(table, header, records, delimiter, options):
                         report["proposed_layout"] = layout
             if tuple(header) == oklahoma_gl.LEGACY_HEADER and data == published_ledger()[0]:
@@ -1716,22 +1795,25 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
         interpretation["columns"] = [choices[key] for key in sorted(choices)]
     files = []
     row_count = 0
+    title_count = 0
     for path, data in sources(directory):
         item = inspect_file(path, data, scales, options, issue_cells=issue_cells, choices=choices)
         row_count += item.get("observations", sum(t["row_count"] for t in item["tables"]))
-        if row_count > MAX_ROWS:
+        title_count += sum(t.get("preamble_count", 0) for t in item["tables"])
+        if row_count + title_count > MAX_ROWS:
             raise ValueError("split the source population into batches of at most 100000 rows")
         files.append(item)
     if not files:
         raise ValueError("supply a nonempty directory containing the original evidence")
     if choices:
         applied = Counter((item["sha256"], table["name"]) for item in files for table in item["tables"]
-                          if "declared_columns" in table and not any(
+                          if "declared_columns" in table and not item["issues"] and not any(
                               i["code"] == "unresolved_worksheet" for i in table["issues"]))
         if any(applied[key] != 1 for key in choices):
             return dict(v=1, event="error", exit=8, code="columns_mismatch",
                         message="column choices did not each match one original table",
-                        fix="Rescan without --columns. Check file SHA-256, duplicates, visible sheet and table name.")
+                        fix="Rescan without --columns. Check file SHA-256, duplicates, visible sheet, table name "
+                            "and proposed header_row.")
     # Keep location-specific actions outside the portable evidence commitment.
     root = Path(directory).absolute()
     if root.is_file():
@@ -1772,13 +1854,16 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
     counts = Counter()
     proposals = 0
     for item in files:
+        column_templates(item)
         counts.update(i["code"] for i in item["issues"])
         for table in item["tables"]:
             if table["role"] == "ledger" and (item["kind"] in ("workbook", "delimited")
+                                               or "header_row" in table
                                                or "number_format" in table.get("declared_options", {})):
                 # A draft cites the original bytes. Native CSV migration has a separate contract.
                 table["draft_candidate"] = not table["issues"] and not item["issues"]
-                issue(table, "requires_export", "Native migration requires a reviewed UTF-8 CSV with plain decimals. "
+                issue(table, "requires_export", "Native migration requires a reviewed UTF-8 CSV with plain decimals "
+                      "and no report title. "
                       "For a draft with the original bytes, use this table's group_argv if present.")
             eligible = item["kind"] == "csv" and table["role"] == "ledger" and not table["issues"] and not item["issues"]
             if eligible:
@@ -1797,6 +1882,8 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
             counts.update(i["code"] for i in table["issues"])
             if not detail:
                 table.pop("rows")
+                table.pop("preamble", None)
+                table.pop("header", None)
                 for key in ("issues", "parties", "accounts", "unmapped", "zero_rows"):
                     if key in table and len(table[key]) > 3:
                         table[key + "_total"] = len(table[key])
@@ -1944,6 +2031,16 @@ def source_selectors(result, directory, item):
             if table.get("native_format") and result["options"]["source_system"] == "legacy-csv":
                 item["native_fields_argv"] = [
                     *read_argv(result, directory, source_system=table["native_format"]), selector]
+        if table.get("draft_candidate"):
+            table["group_argv"] = group_actions(result, directory, item["path"], 0, 8, None,
+                                                table["name"])["group_argv"]
+        if entries := table.get("sample_entry_ids"):
+            table["selector_argv"] = {"entries": [["--entry=" + entry] for entry in entries]}
+
+
+def column_templates(item):
+    """Use all issues before inventory sampling can hide unresolved tabs or choices."""
+    for table in item["tables"]:
         codes = {i["code"] for i in table["issues"]}
         local = dict(table.get("declared_options", {}))
         if formats := table.get("number_formats"):
@@ -1966,23 +2063,20 @@ def source_selectors(result, directory, item):
                 local.setdefault("bank_decimal", None)
         if "unknown_unit" in codes and "unit" not in table["columns"]:
             local["unit"] = None
-        if (item["kind"] in ("csv", "delimited", "workbook") and "activity" not in item
+        if (item["kind"] in ("csv", "delimited", "workbook") and not item["issues"] and "activity" not in item
                 and "monthly_template" not in table and not table.get("statement")
-                and not any(i["code"] == "unresolved_worksheet" for i in table["issues"])
-                and (local or table.get("unmapped") or "ambiguous_column" in codes)):
+                and "unresolved_worksheet" not in codes
+                and (local or table.get("unmapped") or "ambiguous_column" in codes or "header_row" in table)):
             template = dict(sha256=item["sha256"], table=table["name"],
                             fields=dict(table.get("declared_columns", {})))
+            if "header_row" in table:
+                template["header_row"] = table["header_row"]
             if local:
                 template["options"] = local
             if markers := table.get("side_template") or table.get("side"):
                 template.update(side=markers)
                 template["fields"]["amount"] = table["columns"]["amount"]
             table["columns_template"] = template
-        if table.get("draft_candidate"):
-            table["group_argv"] = group_actions(result, directory, item["path"], 0, 8, None,
-                                                table["name"])["group_argv"]
-        if entries := table.get("sample_entry_ids"):
-            table["selector_argv"] = {"entries": [["--entry=" + entry] for entry in entries]}
 
 
 def book_argv(result, directory, *, source=None, offset=0, limit=None, table=None, marker=None):
@@ -2032,6 +2126,7 @@ def draft_table(item, name):
 
 def table_context(item, table):
     return {"table": table["name"], "excluded_tables": len(item["tables"]) - 1,
+            **{key: table[key] for key in ("header_row", "header_reviewed") if key in table},
             **{k: v for k, v in table.get("declared_options", {}).items() if k == "number_format"},
             **{key: item[key] for key in ("encoding", "delimiter", "delimiter_source") if key in item},
             **({"worksheet": table["worksheet"]} if "worksheet" in table else {})}
@@ -2376,7 +2471,7 @@ def reconciliation_page(result, directory, view, cursor, group=None, reference_i
     for item, table, row in islice(rows, start, end):
         side = "ledger" if table["role"] == "ledger" else "bank"
         movement = dict(cash_links(result, row), side=side, path=item["path"], table=table["name"])
-        if reference_id is not None:
+        if reference_id is not None or "header_row" in table:
             movement.update(table_context(item, table), **source_context(item))
         if side == "ledger":
             movement["selector_argv"] = ["--entry=" + row["entry_id"]]
@@ -2555,6 +2650,12 @@ def issue_page(result, directory, code, cursor):
         full = issue_summary(problem)
         if origin is not item:
             full.update(table_context(item, origin))
+            if code == "header_review":
+                if "columns_template" in origin:
+                    full.update(header=origin["header"], preamble=origin["preamble"],
+                                columns_template=origin["columns_template"])
+                else:
+                    full["fix"] = "Resolve file and worksheet issues before selecting a header."
             if full["code"] == "invalid_amount" and "number_formats" in origin:
                 full["number_formats"] = origin["number_formats"]
         full["path"] = item["path"]
@@ -2700,6 +2801,8 @@ def pdf_text_page(result, directory, path, query, page, expected_text, cursor):
 def triage_page(result):
     """Project the same reviewed population. Share the pinned command prefix once."""
     actions = {"triage": ["--triage"]}
+    if result["counts"]["issues"].get("header_review"):
+        actions["headers"] = ["--issues=header_review"]
     if "references_selector_argv" in result:
         actions["references"] = result["references_selector_argv"]
     for key in ("issues", "accounts", "invoices", "reconcile"):
@@ -2720,6 +2823,7 @@ def triage_page(result):
         brief["tables"] = []
         for table in item["tables"]:
             summary = {k: table[k] for k in ("name", "worksheet", "role", "row_count", "entry_count",
+                                              "header_row", "header_reviewed", "preamble_count",
                                               "sample_entry_ids", "columns_template", "monthly_template",
                                               "direction_check", "ledger_profile", "number_formats",
                                               "number_example") if k in table}

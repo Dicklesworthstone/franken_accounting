@@ -2973,6 +2973,21 @@ table. The response records declared choices separately from inferred
 roles, and the returned actions carry the choices through draft review.
 Omit the declarations to restore the automatic interpretation.
 
+For a report with a title above its column names, look for
+`header_review` in `--triage`. Append `selector_argv.headers` to `read_argv`
+to inspect the proposed `header` and each untrusted `preamble` cell by
+physical row and column without loading the transactions. Follow
+`next_argv` until null. Intake looks past at most eight single-cell text
+or empty padding rows for the first structured row with recognizable
+date and amount columns. It keeps the original line numbers,
+including quoted line breaks and spreadsheet gaps. If every preceding
+cell belongs to the title, pass the complete `columns_template` with its
+proposed `header_row` to `--columns`. The choice applies only to that file
+digest and table. Omit it to withhold the table from account totals,
+matching and drafts. A reviewed ledger can offer a table-level `group_argv`
+for a draft backed by the original file. Native CSV migration and bank
+preview require a supported layout without a title.
+
 For a ledger with unsigned amounts, review the proposed `columns_template.side`.
 Confirm the exact indicator column and both markers, for example
 `{"column":"Dr/Cr","debit":"Dr","credit":"Cr"}`. Set `fields.amount` to

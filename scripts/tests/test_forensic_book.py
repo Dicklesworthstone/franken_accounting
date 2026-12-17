@@ -27,7 +27,7 @@ CSV = (b"Journal ID,Posting Date,Account Code,Debit,Credit,Currency\n"
 
 
 def ledger_workbook(*, state="visible", second_target="worksheets/sheet2.xml", formula=False, statement=False,
-                    other_amount="72.03"):
+                    other_amount="72.03", titles=False):
     """Two sparse worksheets, with tab order deliberately different from part order."""
     stream = io.BytesIO()
     rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -48,6 +48,8 @@ def ledger_workbook(*, state="visible", second_target="worksheets/sheet2.xml", f
                 records = [(2, ["Reference", "Date", "Payee", "Amount", "Currency"]),
                            (4, ["R", "2026-03-15", "P", "19.46", "USD"])]
             rows = []
+            if titles:
+                rows.append(f'<row r="1"><c r="B1" t="inlineStr"><is><t>Journal {number}</t></is></c></row>')
             for idx, fields in records:
                 cells = []
                 for col, value in zip("ABCDE", fields, strict=True):
@@ -70,6 +72,38 @@ class ForensicBook(unittest.TestCase):
         self.source = self.root / "ledger.csv"
         self.source.write_bytes(CSV)
         self.scan = book.intake.scan(self.source, detail=True)
+
+    def test_preamble_review_is_scoped_to_one_visible_worksheet(self):
+        path = self.root / "journal.xlsx"
+        path.write_bytes(ledger_workbook(titles=True))
+        scan = book.intake.scan(path, detail=True)
+        self.assertEqual(scan["counts"]["issues"].get("header_review"), 2)
+        item, = scan["files"]
+        first, other = item["tables"]
+        self.assertEqual(first["preamble"], [dict(row=1, column=2, text="Journal 1")])
+        self.assertEqual(other["preamble"], [dict(row=1, column=2, text="Journal 2")])
+        choice = dict(sha256=item["sha256"], table=first["name"], fields={}, header_row=2)
+        reviewed = book.intake.scan(path, detail=True, columns=[json.dumps(choice)])
+        selected, untouched = reviewed["files"][0]["tables"]
+        self.assertEqual((selected["worksheet"], selected["header_row"]), ("Receipts", 2))
+        self.assertTrue(selected["draft_candidate"])
+        self.assertEqual([r["row"] for r in selected["rows"]], [4, 9])
+        self.assertEqual(untouched, other)
+        path.write_bytes(ledger_workbook(titles=True, state="hidden"))
+        self.assertEqual(book.intake.scan(path, columns=[json.dumps(choice)])["code"], "columns_mismatch")
+        blocked = book.intake.scan(path, detail=True)
+        issues = book.intake.issue_page(blocked, path, "header_review", None)["issues"]
+        self.assertEqual(issues[0]["preamble"][0]["text"], "Journal 1")
+        self.assertNotIn("columns_template", issues[1])
+        self.assertNotIn("Journal 2", json.dumps(issues))
+        hidden = dict(choice, table=other["name"], sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(book.intake.scan(path, columns=[json.dumps(hidden)])["code"], "columns_mismatch")
+        path.write_bytes(ledger_workbook(titles=True, formula=True))
+        refused, = book.intake.scan(path, detail=True)["files"]
+        self.assertIn("formula", str(refused["issues"]))
+        self.assertFalse(any(t["draft_candidate"] or t["movement_candidate"] for t in refused["tables"]))
+        rebound = dict(choice, sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(book.intake.scan(path, columns=[json.dumps(rebound)])["code"], "columns_mismatch")
 
     def test_columns_cannot_select_hidden_or_unrelated_sheets(self):
         path = self.root / "two.xlsx"
@@ -1279,6 +1313,48 @@ class ForensicBook(unittest.TestCase):
                     self.assertEqual(unit, "USD")
                     observed[month, row["code"], side] += Decimal(amount)
         self.assertEqual(observed, expected)
+
+    @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
+    def test_preamble_draft_requires_review_and_retains_the_complete_source(self):
+        run, native, fa, path, token = self.native_session()
+        chart = self.root / "chart.json"
+        chart.write_text(json.dumps({"accounts": [
+            dict(code="1000", name="Cash", type="Asset", unit="USD"),
+            dict(code="4000", name="Sales", type="Revenue", unit="USD")]}))
+        native("chart", "import", chart)
+        native("period", "create", "--fiscal-year", "2026")
+        native("period", "open", "FY2026-P03")
+        source = self.root / "report.csv"
+        raw = (b'"March\nReceipts",,,,\r\nEntry ID,Date,Account,Amount,Currency\r\n'
+               b'one,2026-03-01,1000,19.46,USD\r\none,2026-03-01,4000,-19.46,USD\r\n')
+        source.write_bytes(raw)
+        oid = self.retain_and_issue(native, source, token)
+        access = ["--fa", fa, "--book", path, "--token", token]
+        scan = run([sys.executable, "-B", book.intake.__file__, source, "--triage"])
+        choice = scan["files"][0]["tables"][0]["columns_template"]
+        self.assertEqual(choice["header_row"], 3)
+        inventory = run([*scan["read_argv"], "--columns", json.dumps(choice)])
+        group = run(inventory["files"][0]["tables"][0]["group_argv"])
+        self.assertEqual([leg["row"] for leg in group["rows"]], [4, 5])
+        plan = run([*group["rehearsal"]["argv_prefix"], *access, "--document", oid])
+        self.assertEqual(plan["gross_each_side"], {"USD": "19.46 USD"})
+        reviewed, = plan["sources"]
+        self.assertEqual((reviewed["header_row"], reviewed["header_reviewed"]), (3, True))
+        self.assertEqual(reviewed["sha256"], hashlib.sha256(raw).hexdigest())
+        append = [*plan["append"]["argv_prefix"], *access, "--draft", "case1"]
+        draft = ["--token", token, "draft", "show", "case1"]
+        before = native(*draft)
+        changed = ["--columns=" + json.dumps(dict(choice, header_row=4)) if str(v).startswith("--columns=")
+                   else v for v in append]
+        self.assertEqual(run(changed, 8)["code"], "columns_mismatch")
+        self.assertEqual(native(*draft), before)
+        accepted = run(append)
+        self.assertEqual(accepted["readback"]["members"], 1)
+        self.assertEqual(run(append)["readback"], accepted["readback"])
+        tb = ["--token", token, "tb", "--period", "FY2026-P03"]
+        self.assertIn("19.46 USD", json.dumps(native(*tb, "--branch", "draft:case1")["rows"]))
+        self.assertNotIn("19.46 USD", json.dumps(native(*tb)["rows"]))
+        self.assertEqual(source.read_bytes(), raw)
 
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_grouped_csv_rehearsal_pins_format_original_and_draft_readback(self):
