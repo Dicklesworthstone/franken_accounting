@@ -1,5 +1,6 @@
 """Exercise the read-only intake CLI and its native CSV mapping contract."""
 
+import csv
 import hashlib
 import io
 import json
@@ -437,6 +438,31 @@ class IntakeTests(unittest.TestCase):
             else:
                 self.assertEqual(event["account_scope"], ["1ZA192"])
                 self.assertNotIn("row", event["selector_argv"])
+
+    def test_grouped_original_exhibit_cells_agree_with_independent_case_readers(self):
+        # Read the original field text separately. Case-specific decoders may
+        # interpret a dash or remove a footnote. Generic intake must refuse both.
+        exact = grouped = negatives = refused = 0
+        for module in (blmis_source, blmis_square_one, blmis_magnify):
+            rows, _ = module.load_fixture()
+            with (module.FIXTURE_DIR / "rows.csv").open(encoding="utf-8", newline="") as stream:
+                for original, parsed in zip(csv.DictReader(stream), rows, strict=True):
+                    self.assertEqual(original["row_id"], parsed["row_id"])
+                    for field, cell in original.items():
+                        if not field.endswith("_literal") or field == "date_literal":
+                            continue
+                        citation = (original["row_id"], field)
+                        if cell in ("", "-") or "*" in cell or "[" in cell:
+                            with self.assertRaises(ValueError, msg=citation):
+                                intake.minor(cell, 2, number_format="1,234.56")
+                            refused += 1
+                            continue
+                        actual = intake.minor(cell, 2, number_format="1,234.56")
+                        self.assertEqual(actual, parsed[field.removesuffix("_literal") + "_cents"], citation)
+                        exact += 1
+                        grouped += "," in cell
+                        negatives += cell.startswith("(")
+        self.assertEqual((exact, grouped, negatives, refused), (10873, 5606, 9273, 23792))
 
     def test_reformatted_exhibits_locate_every_balance_change_including_unposted_rows(self):
         # Controlled bank-shaped projections of public observations, in original
@@ -1770,8 +1796,9 @@ class IntakeTests(unittest.TestCase):
         source = self.add("bank.csv", "Date;Amount;Balance;Currency\n2026-01-01;1,000.00;2,000.00;USD\n" +
                           "".join(f"2026-01-02;{v};1,000.00;USD\n" for v in bad) +
                           "2026-01-03;1,000.00;2,00.00;USD\n")
-        table = self.run_cli("--bank-positive=credit")["files"][0]["tables"][0]
-        self.assertNotIn("number_formats", table)
+        cold = self.run_cli("--bank-positive=credit")
+        self.assertEqual(cold["counts"]["issues"], {"invalid_amount": len(bad) + 2})
+        self.assertNotIn("number_formats", cold["files"][0]["tables"][0])
         choice = dict(sha256=hashlib.sha256(source.read_bytes()).hexdigest(), table="delimited", fields={},
                       options=dict(number_format="1,234.56", bank_positive="credit"))
         result = self.run_cli("--columns", json.dumps(choice))
@@ -1780,6 +1807,7 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(result["files"][0]["tables"][0]["columns_template"], choice)
         page = self.follow_intake(result["read_argv"] + ["--issues=invalid_amount"])
         errors = page["issues"] + self.follow_intake(page["next_argv"])["issues"]
+        self.assertEqual([e["row"] for e in errors], list(range(3, len(bad) + 4)))
         self.assertEqual([e["cells"]["amount"]["untrusted_content"] for e in errors[:-1]], bad)
         self.assertEqual(errors[-1]["cells"]["balance"]["untrusted_content"], "2,00.00")
         for options in (dict(number_format="auto"), dict(number_format="1,234.56", bank_decimal="dot")):
