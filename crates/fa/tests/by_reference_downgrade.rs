@@ -248,13 +248,15 @@ fn activate_policy(
     );
     let proposal = book
         .prepare_external_evidence_policy_activation(
+            &full_human(PREPARER),
             PREPARER,
             &record,
             DateDay::from_ymd(2026, 2, 1).unwrap(),
             key,
             "activate external evidence policy",
         )
-        .expect("prepare activation");
+        .expect("prepare activation")
+        .expect("rule-change capability admitted");
     let digest = proposal.proposal_digest().unwrap();
     let app_a = book
         .approve(full_human(APPROVER_A), digest)
@@ -652,17 +654,20 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
         );
         let proposal = book
             .prepare_external_evidence_policy_activation(
+                &full_human(PREPARER),
                 preparer,
                 &record,
                 DateDay::from_ymd(2026, 2, 1).unwrap(),
                 key,
                 "attempted weakening",
             )
+            .unwrap()
             .unwrap();
         (record, proposal)
     };
 
-    // Negative 2: Agent-profile capability cannot mint RuleChange OR activate ByReferenceOnly.
+    // Negative 2: Agent-profile capability cannot mint RuleChange, prepare an activation,
+    // OR activate ByReferenceOnly.
     assert!(Capability::new(AGENT, Profile::Agent, &[Op::RuleChange], PREPARER).is_err());
     let (rec_agent, prop_agent) = make_req(
         &book,
@@ -674,6 +679,18 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
     );
     let agent_cap =
         Capability::new(AGENT, Profile::Agent, &[Op::Read, Op::Post], PREPARER).unwrap();
+    let prep_refusal = book
+        .prepare_external_evidence_policy_activation(
+            &agent_cap,
+            AGENT,
+            &rec_agent,
+            DateDay::from_ymd(2026, 2, 1).unwrap(),
+            b"neg-agent-prep",
+            "agent prepare attempt",
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(prep_refusal.exit, exit::SAFETY);
     let before = book.head().unwrap();
     let err = book
         .activate_external_evidence_policy(ExternalEvidencePolicyActivationRequest {

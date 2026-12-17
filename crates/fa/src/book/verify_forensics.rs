@@ -380,15 +380,32 @@ impl Book {
         with_store!(&self.store, core => core.run_procedure(&self.purposes(), procedure, known_at, effective_through, budget))
     }
 
-    /// Keep the supporting calculation, including funded maturity schedules.
+    /// Keep the supporting calculation, including funded maturity schedules
+    /// (Doctrine 8 capability-admitted before observing book state).
     pub fn run_procedure_detailed(
         &self,
+        capability: &fa_policy::Capability,
         procedure: &dyn fa_lantern::Procedure,
         known_at: Option<CommitSeq>,
         effective_through: Option<fa_time::DateDay>,
         budget: Option<u64>,
-    ) -> Result<(fa_lantern::ProcedureRun, fa_lantern::ProcedureDetail), BookError> {
-        with_store!(&self.store, core => core.run_procedure_detailed(&self.purposes(), procedure, known_at, effective_through, budget))
+    ) -> Outcome<(fa_lantern::ProcedureRun, fa_lantern::ProcedureDetail)> {
+        let scope = match self.read_scope_in(&self.root, capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) = scope.admit_whole_book(known_at)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.store, core => core.run_procedure_detailed(
+                &scope.purposes,
+                procedure,
+                known_at,
+                effective_through,
+                budget,
+            ))?,
+        ))
     }
 
     /// Incrementally advance a derived bitemporal Z-set projection index via

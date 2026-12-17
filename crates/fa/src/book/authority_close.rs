@@ -982,17 +982,27 @@ impl Book {
     }
 
     /// Build the canonical `PolicyControl` proposal to activate or rotate a
-    /// journaled [`fa_journal::WitnessPolicyRecord`] (`fa-qtfd`).
+    /// journaled [`fa_journal::WitnessPolicyRecord`] (`fa-qtfd`, Doctrine 8).
     pub fn prepare_witness_policy(
         &self,
+        capability: &fa_policy::Capability,
         preparer: VId,
         record: &fa_journal::WitnessPolicyRecord,
         effective_date: fa_time::DateDay,
         idempotency_key: &[u8],
         description: fa_model::Erasable<String>,
-    ) -> Result<fa_model::EntryPayload, BookError> {
-        with_store!(&self.store, core => core.prepare_witness_policy(
-            preparer, record, effective_date, idempotency_key, description,
+    ) -> Outcome<fa_model::EntryPayload> {
+        if let Err(denial) = fa_policy::require(
+            capability,
+            fa_policy::Op::RuleChange,
+            "preparing a witness policy proposal",
+        ) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        Ok(Ok(
+            with_store!(&self.store, core => core.prepare_witness_policy(
+                preparer, record, effective_date, idempotency_key, description,
+            ))?,
         ))
     }
 

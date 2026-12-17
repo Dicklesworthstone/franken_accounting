@@ -1003,11 +1003,12 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 .map_err(lantern_usage)?;
                 if id == fa_lantern::cutoff::SolvencyCashFlowTest::ID {
                     let (run, detail) = book.run_procedure_detailed(
+                        &read_cap,
                         built.as_ref(),
                         known_at,
                         effective_through,
                         budget,
-                    )?;
+                    )??;
                     (run, detail, None)
                 } else {
                     (
@@ -1329,9 +1330,12 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 requested_epoch,
             )?;
             let ebh_card = match ebh_hypotheses.as_deref() {
-                Some(hypotheses) => {
-                    Some(book.calibrate_findings_ebh(hypotheses, fdr_alpha_bps, requested_epoch)?)
-                }
+                Some(hypotheses) => Some(book.calibrate_findings_ebh(
+                    &capability,
+                    hypotheses,
+                    fdr_alpha_bps,
+                    requested_epoch,
+                )??),
                 None => None,
             };
             out.at_book(&book)?;

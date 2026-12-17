@@ -334,8 +334,14 @@ pub(super) fn external_policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), 
                 record.mode.as_str()
             );
             let desc_text = args.flag("--description").unwrap_or(&default_desc);
-            let proposal = book
-                .prepare_external_evidence_policy_activation(who, &record, date, &key, desc_text)?;
+            let proposal = book.prepare_external_evidence_policy_activation(
+                &capability,
+                who,
+                &record,
+                date,
+                &key,
+                desc_text,
+            )??;
             (record, proposal)
         };
         parsed = Some((record, proposal));

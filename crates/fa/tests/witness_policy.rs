@@ -274,12 +274,14 @@ fn journaled_witness_policy_governs_checkpoints_enforces_sod_and_verifies_offlin
     );
     let bad_key_prop = book
         .prepare_witness_policy(
+            &owner,
             PREPARER,
             &bad_key_rec,
             date,
             b"wp-bad-key",
             seal(&book, "Bad key", 11),
         )
+        .unwrap()
         .unwrap();
     let refusal = book
         .activate_witness_policy(owner.clone(), bad_key_rec, bad_key_prop, Vec::new())
@@ -300,12 +302,14 @@ fn journaled_witness_policy_governs_checkpoints_enforces_sod_and_verifies_offlin
     );
     let self_witness_prop = book
         .prepare_witness_policy(
+            &owner,
             PREPARER,
             &self_witness_rec,
             date,
             b"wp-self-key",
             seal(&book, "Self witness", 12),
         )
+        .unwrap()
         .unwrap();
     let refusal = book
         .activate_witness_policy(
@@ -333,17 +337,32 @@ fn journaled_witness_policy_governs_checkpoints_enforces_sod_and_verifies_offlin
         None,
         "Initial 2-of-3 external transparency witness quorum",
     );
+    let agent_cap = Capability::new(AGENT, Profile::Agent, &[Op::Read, Op::Post], PREPARER)
+        .expect("valid agent cap");
+    // Doctrine 8: preparing a witness policy without Op::RuleChange is refused before building.
+    let prep_refusal = book
+        .prepare_witness_policy(
+            &agent_cap,
+            AGENT,
+            &gen0_rec,
+            date,
+            b"wp-agent-prep",
+            seal(&book, "Agent prepare attempt", 13),
+        )
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(prep_refusal.exit, exit::SAFETY);
     let agent_prop = book
         .prepare_witness_policy(
+            &owner,
             AGENT,
             &gen0_rec,
             date,
             b"wp-agent",
             seal(&book, "Agent attempt", 13),
         )
+        .unwrap()
         .unwrap();
-    let agent_cap = Capability::new(AGENT, Profile::Agent, &[Op::Read, Op::Post], PREPARER)
-        .expect("valid agent cap");
     let refusal = book
         .activate_witness_policy(agent_cap, gen0_rec.clone(), agent_prop, Vec::new())
         .unwrap()
@@ -359,12 +378,14 @@ fn journaled_witness_policy_governs_checkpoints_enforces_sod_and_verifies_offlin
     // 2d. Single approver and self-approval are refused by policy-activate dual-control SoD.
     let gen0_prop = book
         .prepare_witness_policy(
+            &owner,
             PREPARER,
             &gen0_rec,
             date,
             b"wp-gen0",
             seal(&book, "Activate witness policy gen 0", 14),
         )
+        .unwrap()
         .unwrap();
     let gen0_prop_digest = gen0_prop.proposal_digest().unwrap();
     let self_app = book
@@ -448,12 +469,14 @@ fn journaled_witness_policy_governs_checkpoints_enforces_sod_and_verifies_offlin
     );
     let conflicting_prop = book
         .prepare_witness_policy(
+            &owner,
             PREPARER,
             &conflicting_rec,
             date,
             b"wp-gen0",
             seal(&book, "Conflict", 15),
         )
+        .unwrap()
         .unwrap();
     let conflict_approvals = dual_approve(&mut book, conflicting_prop.proposal_digest().unwrap());
     let refusal = book
@@ -651,12 +674,14 @@ fn witness_policy_rotation_verifies_dual_quorum_handoff_and_offline_report_bundl
     );
     let gen0_prop = book
         .prepare_witness_policy(
+            &owner,
             PREPARER,
             &gen0_rec,
             date,
             b"rot-wp-0",
             seal(&book, "Gen-0 witness policy", 21),
         )
+        .unwrap()
         .unwrap();
     let gen0_approvals = dual_approve(&mut book, gen0_prop.proposal_digest().unwrap());
     let gen0 = book
@@ -718,12 +743,14 @@ fn witness_policy_rotation_verifies_dual_quorum_handoff_and_offline_report_bundl
     );
     let bad_prev_prop = book
         .prepare_witness_policy(
+            &owner,
             PREPARER,
             &bad_prev_rec,
             date,
             b"rot-wp-bad-prev",
             seal(&book, "Bad predecessor", 22),
         )
+        .unwrap()
         .unwrap();
     let bad_prev_approvals = dual_approve(&mut book, bad_prev_prop.proposal_digest().unwrap());
     let refusal = book
@@ -755,12 +782,14 @@ fn witness_policy_rotation_verifies_dual_quorum_handoff_and_offline_report_bundl
     );
     let gen1_prop = book
         .prepare_witness_policy(
+            &owner,
             PREPARER,
             &gen1_rec,
             date,
             b"rot-wp-1",
             seal(&book, "Gen-1 witness policy rotation", 23),
         )
+        .unwrap()
         .unwrap();
     let gen1_approvals = dual_approve(&mut book, gen1_prop.proposal_digest().unwrap());
     let gen1 = book
@@ -1127,4 +1156,53 @@ fn standalone_policy_record_decoder_agrees_with_producer_and_rejects_tampering()
         decode_witness_policy_record(&trailed),
         Err(WitnessError::Verification(_))
     ));
+}
+
+#[test]
+fn doctrine_8_gates_ebh_calibration_and_detailed_procedure_reads() {
+    let (book, _usd, _doc) = book_fixture(0x55);
+    let read_cap = human_cap(PREPARER, &[Op::Read]);
+    let post_only = human_cap(PREPARER, &[Op::Post]);
+    let scoped_read = Capability::new(PREPARER, Profile::Human, &[Op::Read], PREPARER)
+        .unwrap()
+        .for_accounts(&["1000"])
+        .unwrap();
+
+    let hypotheses = [fa::EbhFindingInput {
+        procedure_id: "jet.round_amounts".into(),
+        finding_key: "entry-1".into(),
+        e_value_scaled: 20 * fa::E_VALUE_SCALE,
+    }];
+    let card = book
+        .calibrate_findings_ebh(&read_cap, &hypotheses, 1_000, None)
+        .expect("book read ok")
+        .expect("whole-book read capability admitted for e-BH calibration");
+    assert_eq!(card.ebh_rejection_count, 1);
+
+    for denied_cap in [&post_only, &scoped_read] {
+        let refusal = book
+            .calibrate_findings_ebh(denied_cap, &hypotheses, 1_000, None)
+            .expect("book read ok")
+            .expect_err("unauthorized or account-scoped cap must be refused before observation");
+        assert_eq!(refusal.exit, exit::SAFETY, "{refusal}");
+    }
+
+    let proc_built = fa_lantern::catalog::build(
+        "jet.round_amounts",
+        fa_lantern::Params::defaults("jet.round_amounts").expect("defaults"),
+        fa_lantern::catalog::Inputs::default(),
+    )
+    .expect("build jet.round_amounts");
+    let (_run, _detail) = book
+        .run_procedure_detailed(&read_cap, proc_built.as_ref(), None, None, None)
+        .expect("book read ok")
+        .expect("whole-book read capability admitted for detailed procedure");
+
+    for denied_cap in [&post_only, &scoped_read] {
+        let refusal = book
+            .run_procedure_detailed(denied_cap, proc_built.as_ref(), None, None, None)
+            .expect("book read ok")
+            .expect_err("unauthorized or account-scoped cap must be refused before procedure read");
+        assert_eq!(refusal.exit, exit::SAFETY, "{refusal}");
+    }
 }

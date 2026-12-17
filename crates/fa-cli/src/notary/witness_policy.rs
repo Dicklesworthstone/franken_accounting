@@ -393,7 +393,8 @@ pub(super) fn checkpoint_policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<()
             );
             let desc_text = args.flag("--description").unwrap_or(&default_desc);
             let description = book.seal_text(desc_text)?;
-            let proposal = book.prepare_witness_policy(who, &record, date, &key, description)?;
+            let proposal = book
+                .prepare_witness_policy(&capability, who, &record, date, &key, description)??;
             (record, proposal)
         };
         parsed = Some((record, proposal));

@@ -583,17 +583,28 @@ impl Book {
 
     /// Build the sealed `PolicyControl` proposal that activates `record`
     /// without committing; two independent Human approvers bind its
-    /// `proposal_digest()` before [`Book::activate_external_evidence_policy`].
+    /// `proposal_digest()` before [`Book::activate_external_evidence_policy`]
+    /// (Doctrine 8: requires `Op::RuleChange` before preparing).
     pub fn prepare_external_evidence_policy_activation(
         &self,
+        capability: &fa_policy::Capability,
         preparer: VId,
         record: &fa_journal::ExternalEvidencePolicyRecord,
         effective_date: fa_time::DateDay,
         idempotency_key: &[u8],
         description: &str,
-    ) -> Result<fa_model::EntryPayload, BookError> {
-        with_store!(&self.store, core => core.prepare_external_evidence_policy_activation(
-            &self.purposes(), preparer, record, effective_date, idempotency_key, description,
+    ) -> Outcome<fa_model::EntryPayload> {
+        if let Err(denial) = fa_policy::require(
+            capability,
+            fa_policy::Op::RuleChange,
+            "preparing an external evidence policy activation proposal",
+        ) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        Ok(Ok(
+            with_store!(&self.store, core => core.prepare_external_evidence_policy_activation(
+                &self.purposes(), preparer, record, effective_date, idempotency_key, description,
+            ))?,
         ))
     }
 
@@ -664,18 +675,25 @@ impl Book {
 
     /// Run exact integer e-BH FDR control across a multi-procedure Lantern
     /// findings set under this book's current security policy epoch
-    /// (plan §11.10, bead fa-4psc).
+    /// (plan §11.10, bead fa-4psc, Doctrine 8 capability-admitted).
     pub fn calibrate_findings_ebh(
         &self,
+        capability: &fa_policy::Capability,
         hypotheses: &[fa_lantern::EbhFindingInput],
         target_fdr_bps: u32,
         requested_policy_epoch: Option<[u8; 32]>,
-    ) -> Result<fa_lantern::EbhFindingsCard, BookError> {
-        with_store!(&self.store, core => core.calibrate_findings_ebh(
-            &self.purposes(),
-            hypotheses,
-            target_fdr_bps,
-            requested_policy_epoch,
+    ) -> Outcome<fa_lantern::EbhFindingsCard> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.calibrate_findings_ebh(
+                &scope.purposes,
+                hypotheses,
+                target_fdr_bps,
+                requested_policy_epoch,
+            ))?,
         ))
     }
 
