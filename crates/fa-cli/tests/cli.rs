@@ -6002,7 +6002,8 @@ fn historical_control_closure_is_distinct_from_filtered_posting_rows() -> std::i
         r#"{"accounts":[
             {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
             {"code":"6000","name":"Rent","type":"Expense","unit":"USD"},
-            {"code":"7000","name":"Utilities","type":"Expense","unit":"USD"}
+            {"code":"7000","name":"Utilities","type":"Expense","unit":"USD"},
+            {"code":"8000","name":"Supplies","type":"Expense","unit":"USD"}
         ]}"#,
     );
     ok(&["chart", "import", &chart, "--json"]);
@@ -6010,7 +6011,7 @@ fn historical_control_closure_is_distinct_from_filtered_posting_rows() -> std::i
 
     // Control-only book: date-filtered trial balance and GL detail have zero
     // monetary rows (undated Book controls never turn into monetary rows), while
-    // `fa verify` passes green.
+    // `fa verify book` passes green.
     let empty_tb = doc(&ok(&["tb", "--as-of", "2026-03-31", "--json"]));
     assert!(
         arr(&empty_tb, "rows").is_empty(),
@@ -6028,10 +6029,10 @@ fn historical_control_closure_is_distinct_from_filtered_posting_rows() -> std::i
         "--json",
     ]));
     assert!(
-        arr(&empty_gl, "rows").is_empty(),
-        "control-only book must have zero monetary GL rows: {empty_gl:?}"
+        arr(&empty_gl, "lines").is_empty(),
+        "control-only book must have zero monetary GL lines: {empty_gl:?}"
     );
-    ok(&["verify", "--json"]);
+    ok(&["verify", "book", "--json"]);
 
     // 2. Open March, add evidence, and post two entries on distinct March dates.
     ok(&["period", "open", "FY2026-P03", "--json"]);
@@ -6069,20 +6070,27 @@ fn historical_control_closure_is_distinct_from_filtered_posting_rows() -> std::i
     // resolve accounts 1000 and 6000.
     let cert_tb_raw = ok(&[
         "tb",
-        "--known-at",
+        "--as-known-at",
         &seq1,
         "--as-of",
         "2026-03-15",
         "--certify",
         "--json",
     ]);
-    let cert_tb_line = robot_line(&cert_tb_raw);
-    let cert_oid = text(&cert_tb_line, "certificate").to_string();
+    let cert_tb_first = cert_tb_raw
+        .lines()
+        .next()
+        .expect("certified TB must emit trial_balance event");
+    let cert_tb_second = cert_tb_raw
+        .lines()
+        .nth(1)
+        .expect("certified TB must emit report_certificate event");
+    let cert_oid = text(&doc(cert_tb_second), "oid").to_string();
     assert!(
         !cert_oid.is_empty(),
         "certified TB must carry certificate OID"
     );
-    let tb_at_seq1 = doc(&cert_tb_raw);
+    let tb_at_seq1 = doc(cert_tb_first);
     let tb_codes_seq1: Vec<&str> = arr(&tb_at_seq1, "rows")
         .iter()
         .map(|row| text(row, "code"))
@@ -6097,7 +6105,7 @@ fn historical_control_closure_is_distinct_from_filtered_posting_rows() -> std::i
     let gl_at_seq1 = doc(&ok(&[
         "gl",
         "detail",
-        "--known-at",
+        "--as-known-at",
         &seq1,
         "--account",
         "6000",
@@ -6107,7 +6115,7 @@ fn historical_control_closure_is_distinct_from_filtered_posting_rows() -> std::i
         "2026-03-15",
         "--json",
     ]));
-    let gl_rows = arr(&gl_at_seq1, "rows");
+    let gl_rows = arr(&gl_at_seq1, "lines");
     assert_eq!(
         gl_rows.len(),
         1,
@@ -6116,9 +6124,17 @@ fn historical_control_closure_is_distinct_from_filtered_posting_rows() -> std::i
     assert_eq!(text(&gl_rows[0], "effective_date"), "2026-03-10");
 
     // 3. Commit LATER Book-scoped controls, an earlier fiscal year, a later
-    //    back-dated posting, and a period close AFTER seq1.
+    //    back-dated posting, and a period close AFTER seq1. Closing non-zero
+    //    6000 is refused under plan §5.6 (FA-REF-002); closing zero-balance
+    //    8000 commits a later ChartClose control after seq1.
     ok(&["period", "create", "--fiscal-year", "2025", "--json"]);
-    ok(&["chart", "close", "6000", "--on", "2026-03-25", "--json"]);
+    let (close_6000_code, close_6000_out, _) = fa(
+        Some(&book),
+        &["chart", "close", "6000", "--on", "2026-03-25", "--json"],
+    );
+    assert_eq!(close_6000_code, 3, "{close_6000_out}");
+    assert!(close_6000_out.contains("FA-REF-002"), "{close_6000_out}");
+    ok(&["chart", "close", "8000", "--on", "2026-03-25", "--json"]);
     post("mar-12-rent-late", "2026-03-12", "6000", "55.00 USD");
     ok(&[
         "period",
@@ -6135,7 +6151,7 @@ fn historical_control_closure_is_distinct_from_filtered_posting_rows() -> std::i
     //    periods, later postings, and later period transitions.
     let tb_at_seq1_again = doc(&ok(&[
         "tb",
-        "--known-at",
+        "--as-known-at",
         &seq1,
         "--as-of",
         "2026-03-15",

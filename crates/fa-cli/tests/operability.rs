@@ -669,7 +669,21 @@ fn resident_post_work_is_independent_of_book_size() {
         );
         assert!(plain_tb.work().is_none());
 
-        // Registers must match the literal journal fold (FA-INV-04).
+        // Materialize registers through the resident daemon and verify they
+        // match the literal journal fold (FA-INV-04) with zero lag or drift.
+        run_fa(
+            "resident_advance_registers",
+            &[
+                "registers",
+                "advance",
+                "--period",
+                "FY2026-P03",
+                "--book",
+                &b,
+                "--json",
+            ],
+            true,
+        );
         let verified = run_fa(
             "resident_verify_registers",
             &[
@@ -683,10 +697,39 @@ fn resident_post_work_is_independent_of_book_size() {
             ],
             true,
         );
+        let periods = verified
+            .last()
+            .get("data")
+            .and_then(|d| d.get("periods"))
+            .and_then(Json::as_arr)
+            .unwrap_or_else(|| panic!("missing registers_verified periods: {}", verified.stdout));
+        let p03 = periods
+            .iter()
+            .find(|p| p.get("period").and_then(Json::as_str) == Some("FY2026-P03"))
+            .unwrap_or_else(|| panic!("missing FY2026-P03 verification row: {}", verified.stdout));
         assert_eq!(
-            verified.last().get("data").and_then(|d| d.get("green")),
+            p03.get("green"),
             Some(&Json::Bool(true)),
             "register verification must be green: {}",
+            verified.stdout
+        );
+        assert_eq!(
+            p03.get("cache_status").and_then(Json::as_str),
+            Some("verified"),
+            "advanced register cache must be verified: {}",
+            verified.stdout
+        );
+        assert_eq!(
+            p03.get("lag_entries"),
+            Some(&Json::Int(0)),
+            "advanced register cache must have zero lag: {}",
+            verified.stdout
+        );
+        assert!(
+            p03.get("drift")
+                .and_then(Json::as_arr)
+                .is_some_and(|rows| rows.is_empty()),
+            "register verification must have zero drift: {}",
             verified.stdout
         );
     });
@@ -1029,12 +1072,27 @@ fn hundred_thousand_entry_book_operates_through_fad() {
             ],
             true,
         );
+        let p12 = verified_regs
+            .last()
+            .get("data")
+            .and_then(|d| d.get("periods"))
+            .and_then(Json::as_arr)
+            .and_then(|periods| {
+                periods
+                    .iter()
+                    .find(|p| p.get("period").and_then(Json::as_str) == Some("FY2026-P12"))
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing FY2026-P12 verification row: {}",
+                    verified_regs.stdout
+                )
+            });
         assert_eq!(
-            verified_regs
-                .last()
-                .get("data")
-                .and_then(|d| d.get("green")),
-            Some(&Json::Bool(true))
+            p12.get("green"),
+            Some(&Json::Bool(true)),
+            "FY2026-P12 register verification must be green: {}",
+            verified_regs.stdout
         );
 
         run_fa(
