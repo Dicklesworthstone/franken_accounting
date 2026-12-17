@@ -5175,7 +5175,8 @@ fn book_controls_do_not_require_or_fabricate_a_posting_period() {
         ))
         .unwrap()
         .unwrap_err();
-    assert_eq!(post_refusal.exit, exit::REFUSAL);
+    assert_eq!(post_refusal.code, fa_journal::refusal::code::PERIOD_LAW);
+    assert_eq!(post_refusal.exit, exit::SAFETY);
     assert_eq!(db.frontier().unwrap(), head_before_post);
 
     // 6. Registry-driven scope admission rejects Book controls with posting
@@ -5314,7 +5315,17 @@ fn book_controls_do_not_require_or_fabricate_a_posting_period() {
         .block_on(db.write(&ctx.commit(), tamper))
         .expect("plant mirror tamper");
     assert!(
-        verify_periods(&db, &book, None).is_err(),
-        "rogue _fa_effective_day mirror on undated v2 period creation must fail verification"
+        fa_journal::period_creation::births_at(&db, &book, db.frontier().unwrap()).is_err(),
+        "rogue _fa_effective_day mirror on undated v2 period creation must fail births_at"
+    );
+    let verification = verify_periods(&db, &book, None).unwrap();
+    assert!(
+        !verification.is_clean()
+            && verification
+                .drift
+                .iter()
+                .any(|d| d.contains("control mirrors disagree")),
+        "rogue _fa_effective_day mirror on undated v2 period creation must fail verify_periods with mirror drift, got: {:?}",
+        verification.drift
     );
 }

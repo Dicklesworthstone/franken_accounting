@@ -627,29 +627,54 @@ class ForensicBook(unittest.TestCase):
 
     def test_rehearsal_checks_each_ordered_leg_even_when_totals_agree(self):
         payload, _, _ = book.proposal(self.scan, [(self.scan["files"][0], "b" * 64)])
+        head = dict(document_oid="b" * 64, doc_commit="c" * 64, role=1)
+        documents = {head["document_oid"]: head}
         first, second = payload["intents"]
         plan = dict(idempotency_key=payload["idempotency_key"].encode().hex(), members=[])
         for index, intent in enumerate((first, second)):
             plan["members"].append(dict(index=index, idempotency_key=intent["idempotency_key"].encode().hex(),
-                                        effective_date=intent["effective_date"], legs=[
+                                        evidence=[head], effective_date=intent["effective_date"], legs=[
                                             dict(leg, ordinal=i) for i, leg in enumerate(intent["legs"])]))
-        book.verify_plan(payload, plan)
+        book.verify_plan(payload, plan, documents)
         a, b = plan["members"]
-        book.verify_plan(first, a)
+        book.verify_plan(first, a, documents)
         debit, credit = a["legs"]
         for replacement in (dict(a, index=True), dict(a, effective_date=b["effective_date"]),
+                            dict(a, evidence=[dict(head, role=True)]), dict(a, evidence=[dict(head, role=2)]),
+                            dict(a, evidence=[dict(head, doc_commit="d" * 64)]),
+                            dict(a, evidence=[dict(head, document_oid="a" * 64)]),
+                            dict(a, evidence=[]), dict(a, evidence=[head, head]), dict(a, evidence=None),
                             dict(a, idempotency_key=b["idempotency_key"]), dict(a, legs=[credit, debit]),
                             dict(a, legs=[debit]), dict(a, legs=[dict(debit, ordinal=False), credit]),
                             dict(a, legs=[dict(debit, account="4000"), dict(credit, account="1000")]),
                             dict(a, legs=[dict(debit, side="credit"), dict(credit, side="debit")]),
                             dict(a, legs=[dict(debit, amount="1.03 USD"), dict(credit, amount="1.03 USD")])):
             with self.subTest(member=replacement), self.assertRaises(book.Refused):
-                book.verify_plan(payload, dict(plan, members=[replacement, b]))
+                book.verify_plan(payload, dict(plan, members=[replacement, b]), documents)
         for members in ([a], [b, a], [a, a], [a, b, b]):
             with self.assertRaises(book.Refused):
-                book.verify_plan(payload, dict(plan, members=members))
+                book.verify_plan(payload, dict(plan, members=members), documents)
         with self.assertRaises(book.Refused):
-            book.verify_plan(second, a)
+            book.verify_plan(second, a, documents)
+
+    def test_only_the_bound_robot_schema_can_enable_draft_citation_readback(self):
+        authority = dict(profile="agent", posture="issued-token", principal="p")
+        shapes = json.loads((Path(book.__file__).resolve().parents[1] / "registries" /
+                             "robot_schema" / "1.jsonl").read_bytes())["data"]["shapes"]
+        draft, = [shape for shape in shapes if shape["name"] == "draft_intent"]
+        envelope = dict(event="robot_schema", v=1, book=None, data=dict(shapes=[draft]), authority=authority)
+        response = subprocess.CompletedProcess([], 0, json.dumps(envelope).encode())
+        rows = book.native_response(response, Path("token"), book.DRAFT_SCHEMA)
+        book.require_citation_readback(rows, authority)
+        with self.assertRaisesRegex(book.Refused, "unexpected native envelope"):
+            book.native_response(response, Path("token"), ("draft", "show", "case1"))
+        old = dict(draft, fields=[f for f in draft["fields"] if f["name"] != "evidence"])
+        for changed in (dict(envelope, data=dict(shapes=[old])), dict(envelope, event="draft_detail"),
+                        dict(envelope, authority=dict(authority, principal="other")), dict(envelope, data={})):
+            with self.assertRaises(book.Refused) as error:
+                book.require_citation_readback([changed], authority)
+            self.assertEqual(error.exception.code, 4)
+            self.assertIn("--fa PATH", error.exception.fix)
 
     def test_source_ledger_never_changes_an_account_selector_or_omits_a_unit(self):
         raw = ("Entry ID,Date,Account,Amount,Currency\n"
@@ -772,6 +797,8 @@ class ForensicBook(unittest.TestCase):
 
     def test_draft_control_covers_original_members_in_order_even_on_retry(self):
         payload, _, _ = book.proposal(self.scan, [(self.scan["files"][0], "b" * 64)])
+        head = dict(document_oid="b" * 64, doc_commit="f" * 64, role=1)
+        documents = {head["document_oid"]: head}
         control, draft, owner = "c" * 32, "d" * 32, "e" * 32
         receipts, rows = [], []
         for i, intent in enumerate(payload["intents"]):
@@ -780,18 +807,22 @@ class ForensicBook(unittest.TestCase):
                                  recorded_at=4, already_recorded=True, plan_digest=None))
             rows.append(dict(record=control, recorded_at=4, entry=vid, principal=owner,
                              idempotency_key=intent["idempotency_key"].encode().hex(),
-                             effective_date=intent["effective_date"], legs=2))
+                             effective_date=intent["effective_date"], legs=2, evidence=[head]))
         first, last = rows
         other = dict(first, record="9" * 32, recorded_at=6, entry="3" * 32, idempotency_key="ab")
         header = dict(name="case1", draft=draft, owner=owner, intents=3)
 
         def check(members, replies=receipts, info=header):
-            return book.verify_control("case1", payload, replies, dict(draft=info, intents=members))
+            return book.verify_control("case1", payload, replies, dict(draft=info, intents=members), documents)
 
         confirmed = check([first, last, other])
         self.assertEqual(confirmed["members"], 2)
         self.assertEqual(confirmed["inspect_argv"], ["draft", "show", "case1", "--json"])
         for changed in (dict(last, entry=first["entry"]), dict(last, recorded_at=6), dict(last, legs=3),
+                        dict(last, evidence=None), dict(last, evidence=[]), dict(last, evidence=[head, head]),
+                        dict(last, evidence=[dict(head, role=2)]), dict(last, evidence=[dict(head, role=True)]),
+                        dict(last, evidence=[dict(head, doc_commit="c" * 64)]),
+                        dict(last, evidence=[dict(head, document_oid="d" * 64)]),
                         dict(last, principal="f"*32), dict(last, effective_date=first["effective_date"]),
                         dict(last, idempotency_key=first["idempotency_key"]), other):
             with self.subTest(row=changed), self.assertRaises(book.Refused):
@@ -1425,6 +1456,18 @@ class ForensicBook(unittest.TestCase):
         history = native("--token", token, *receipt["readback"]["inspect_argv"][:-1])
         self.assertEqual(len(history["intents"]), 104)
         self.assertEqual(list(dict.fromkeys(i["record"] for i in history["intents"])), controls)
+        retained = native("--token", token, "document", "read", oid)
+        self.assertEqual(bytes.fromhex(retained["bytes_hex"]), (package / "legacy.csv").read_bytes())
+        citation = dict(document_oid=oid, doc_commit=retained["doc_commit"], role=1)
+        self.assertEqual([i["evidence"] for i in history["intents"]], [[citation]] * 104)
+        compare = receipt["readback"]["source_ledger"]["compare"]
+        review = run([*compare["argv_prefix"], *access, *compare["all_rows_selector_argv"]])
+        self.assertTrue(review["matched"])
+        self.assertEqual((review["verified_entries"], review["evidence_mismatches"]), (104, 0))
+        references = review["detail"]["entries"]
+        self.assertEqual({r["entry_id"] for r in references}, groups)
+        self.assertEqual({r["entry"] for r in references}, {i["entry"] for i in history["intents"]})
+        self.assertEqual({(r["oid"], r["doc_commit"]) for r in references}, {(oid, retained["doc_commit"])})
         retry = run(first_append)
         self.assertTrue(retry["native"]["already_recorded"])
         self.assertEqual(retry["native"]["control_entry"], controls[0])
@@ -1583,6 +1626,56 @@ class ForensicBook(unittest.TestCase):
         self.assertIn("inventory changed", run(check, 8)["message"])
 
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
+    def test_comparison_rejects_identical_legs_citing_a_different_retained_export(self):
+        run, native, fa, path, token = self.native_session()
+        chart = self.root / "chart.json"
+        chart.write_text(json.dumps({"accounts": [
+            dict(code="1000", name="Cash", type="Asset", unit="USD"),
+            dict(code="4000", name="Sales", type="Revenue", unit="USD")]}))
+        native("chart", "import", chart)
+        native("period", "create", "--fiscal-year", "2026")
+        native("period", "open", "FY2026-P03")
+        other = self.root / "earlier.csv"
+        other.write_bytes(CSV.replace(b"\n", b"\r\n"))
+        previous = self.reviewed_document(native, other)
+        selected = self.retain_and_issue(native, self.source, token)
+        self.assertNotEqual(previous, selected)
+        access = ["--book", path, "--token", token, "--fa", fa]
+
+        def stage(source, document, start):
+            scan = run([sys.executable, "-B", book.intake.__file__, source])
+            preview = run([*scan["rehearsal"]["argv_prefix"], *access, "--document", document,
+                           "--entry-limit", "1", "--entry-offset", str(start)])
+            return run([*preview["append"]["argv_prefix"], *access, "--draft", "case1"])
+
+        stage(other, previous, 0)
+        last = stage(self.source, selected, 1)
+        show = ["--token", token, "draft", "show", "case1"]
+        before = native(*show)
+        check = [*last["readback"]["source_ledger"]["compare"]["argv_prefix"], *access]
+        result = run([*check, "--ledger-all"], 8)
+        self.assertFalse(result["matched"])
+        self.assertEqual((result["missing_entries"], result["extra_entries"], result["entry_mismatches"]),
+                         (0, 0, 0))
+        self.assertEqual((result["verified_entries"], result["evidence_mismatches"]), (1, 1))
+        wrong, right = result["detail"]["entries"]
+        self.assertTrue(right["matched"])
+        self.assertEqual((wrong["entry_id"], wrong["issue"], wrong["oid"]), ("one", "evidence_mismatch", selected))
+        self.assertEqual(result["entry_sample"], [wrong])
+        self.assertEqual(wrong["draft_evidence"], before["intents"][0]["evidence"])
+        self.assertEqual(wrong["draft_evidence"][0]["document_oid"], previous)
+        self.assertEqual(right["doc_commit"], native("--token", token, "document", "read", selected)["doc_commit"])
+        self.assertEqual(native(*show), before)
+        # Preserve the permitted container details without disclosing any citations.
+        for flag, value in [("--branch", before["draft"]["draft"]), ("--redaction", "1")]:
+            with self.subTest(flag=flag):
+                confined = self.root / (flag[2:] + ".token")
+                native("capability", "issue", "--holder", "test-agent", "--profile", "agent", "--op", "read",
+                       flag, value, "--out", confined, "--grant", "issue_capability", "--grant", "read")
+                bounded = native("--token", confined, "draft", "show", "case1")
+                self.assertEqual(bounded["intents"], [dict(i, evidence=None) for i in before["intents"]])
+
+    @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_comparison_detects_same_day_swaps_and_traces_every_mismatched_entry(self):
         run, native, fa, path, token = self.native_session()
         chart = self.root / "chart.json"
@@ -1621,6 +1714,8 @@ class ForensicBook(unittest.TestCase):
         self.assertEqual((summary["missing_entries"], summary["extra_entries"], summary["missing_intents"]),
                          (0, 0, 0))
         self.assertEqual((summary["entry_mismatches"], summary["verified_entries"]), (14, 1))
+        self.assertEqual(summary["evidence_mismatches"], 14)
+        self.assertEqual(summary["entry_sample"][0]["draft_evidence"][0]["document_oid"], old)
         self.assertNotIn("detail", summary)
         self.assertEqual(len(summary["entry_sample"]), 3)
         first = summary["entry_sample"][0]

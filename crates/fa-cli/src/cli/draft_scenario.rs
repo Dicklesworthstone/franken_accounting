@@ -68,7 +68,11 @@ pub(crate) fn draft_json(view: &fa_journal::DraftView) -> Json {
 }
 
 /// One planned intent as robot data: the entry its promotion will create.
-pub(crate) fn draft_intent_json(book: &Book, planned: &fa_journal::PlannedIntent) -> Json {
+pub(crate) fn draft_intent_json(
+    book: &Book,
+    planned: &fa_journal::PlannedIntent,
+    show_evidence: bool,
+) -> Json {
     let p = planned.intent.proposal();
     let entry = fa_model::entry_vid(
         book.context().book_id,
@@ -84,6 +88,14 @@ pub(crate) fn draft_intent_json(book: &Book, planned: &fa_journal::PlannedIntent
         ("idempotency_key", s(hex(&p.idempotency_key))),
         ("legs", Json::Int(p.legs.len() as i128)),
         ("principal", s(format!("{:032x}", p.principal_ref.0))),
+        (
+            "evidence",
+            if show_evidence {
+                super::plan_commit::evidence_heads(p)
+            } else {
+                Json::Null
+            },
+        ),
     ])
 }
 
@@ -270,8 +282,14 @@ pub(super) fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         Some("show") => {
             let name = draft_name(args, "show")?.to_string();
-            let (book, view) = if ctx.authority.is_some() || args.flag("--token").is_some() {
+            let bound = ctx.authority.is_some() || args.flag("--token").is_some();
+            let (book, view, show_evidence) = if bound {
                 let capability = ctx.capability(args, &["read"])?;
+                // The container admits branch-confined readers even when they
+                // cannot observe the whole book. Decide before reading history.
+                let show_evidence = capability.redaction().is_none()
+                    && fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
+                        .is_ok();
                 let mut found = None;
                 let book = ctx.books.open_admitted(args, |book| {
                     found = book.draft_admitted(&capability, &name)??;
@@ -285,7 +303,7 @@ pub(super) fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     )
                     .into());
                 };
-                (book, view)
+                (book, view, show_evidence)
             } else {
                 let book = ctx.books.open(args)?;
                 let Some(view) = book.draft(&name)? else {
@@ -296,13 +314,13 @@ pub(super) fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     )
                     .into());
                 };
-                (book, view)
+                (book, view, true)
             };
             ctx.out.at_book(&book)?;
             let intents: Vec<Json> = view
                 .intents
                 .iter()
-                .map(|i| draft_intent_json(&book, i))
+                .map(|i| draft_intent_json(&book, i, show_evidence))
                 .collect();
             let entries = view
                 .closed

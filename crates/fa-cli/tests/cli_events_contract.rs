@@ -1731,6 +1731,8 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     );
     assert_eq!(code, 0, "{out}");
     let ev = field(&out, "oid").unwrap_or_default().to_string();
+    let source_commit = text(&doc(&out), "doc_commit").to_owned();
+    assert_eq!(source_commit.len(), 64);
     let rent = write(
         &dir,
         "rent.json",
@@ -1802,7 +1804,18 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     assert_eq!(field(&preview, "event"), Some("draft_preview"));
     assert!(preview.contains("\"member_count\":2"), "{preview}");
     assert_eq!(run(true, &["draft", "list"]).0, 0);
-    assert_eq!(run(true, &["draft", "show", "close-03"]).0, 0);
+    let (code, detail) = run(true, &["draft", "show", "close-03"]);
+    assert_eq!(code, 0, "{detail}");
+    let detail = doc(&detail);
+    let intents = arr(&detail, "intents");
+    assert_eq!(intents.len(), 2);
+    for intent in intents {
+        let citations = arr(intent, "evidence");
+        assert_eq!(citations.len(), 1);
+        assert_eq!(text(&citations[0], "document_oid"), ev);
+        assert_eq!(text(&citations[0], "doc_commit"), source_commit);
+        assert_eq!(int(&citations[0], "role"), Some(1));
+    }
     assert_eq!(
         run(
             true,

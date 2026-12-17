@@ -35,6 +35,23 @@ enum CommitPlan {
     Batch(Box<fa::BatchPlan>),
 }
 
+/// Public citation heads only. No document lookup, text or mutable review state.
+pub(super) fn evidence_heads(proposal: &EntryPayload) -> Json {
+    Json::Arr(
+        proposal
+            .evidence
+            .iter()
+            .map(|e| {
+                obj(vec![
+                    ("document_oid", s(hex(&e.document_oid.0))),
+                    ("doc_commit", s(hex(&e.doc_commit))),
+                    ("role", Json::Int(i128::from(e.role))),
+                ])
+            })
+            .collect(),
+    )
+}
+
 fn read_post_plan(files: &Files, path: &str) -> Result<CommitPlan, Fail> {
     let bytes = read_bounded_plan_bytes(
         files,
@@ -784,22 +801,7 @@ pub(crate) fn emit_post_plan(
                         .collect(),
                 ),
             ),
-            (
-                "evidence",
-                Json::Arr(
-                    proposal
-                        .evidence
-                        .iter()
-                        .map(|evidence| {
-                            obj(vec![
-                                ("document_oid", s(hex(&evidence.document_oid.0))),
-                                ("doc_commit", s(hex(&evidence.doc_commit))),
-                                ("role", Json::Int(i128::from(evidence.role))),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
+            ("evidence", evidence_heads(proposal)),
             (
                 "net_effect",
                 net_effect.map_or(Json::Null, |(json, _)| json),
@@ -895,22 +897,7 @@ pub(super) fn emit_replacement_plan(
                         .collect(),
                 ),
             ),
-            (
-                "evidence",
-                Json::Arr(
-                    proposal
-                        .evidence
-                        .iter()
-                        .map(|e| {
-                            obj(vec![
-                                ("document_oid", s(hex(&e.document_oid.0))),
-                                ("doc_commit", s(hex(&e.doc_commit))),
-                                ("role", Json::Int(i128::from(e.role))),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
+            ("evidence", evidence_heads(proposal)),
             ("approvals", Json::Int(member.approvals().len() as i128)),
         ]));
     }

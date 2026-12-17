@@ -3626,8 +3626,8 @@ fields = ["draft:hex", "name:string", "owner:hex", "state:string", "opened_at:se
 
 [[shape]]
 name = "draft_intent"
-doc = "One planned intent: its Plan record and the entry its promotion will create."
-fields = ["record:hex", "recorded_at:seq", "entry:hex", "class:string", "effective_date:date", "idempotency_key:hex", "legs:int", "principal:hex"]
+doc = "One planned intent and its future entry. Evidence lists the retained citations in order. It is null without unredacted whole-book read access."
+fields = ["record:hex", "recorded_at:seq", "entry:hex", "class:string", "effective_date:date", "idempotency_key:hex", "legs:int", "principal:hex", "evidence:[evidence_head]?"]
 
 [[shape]]
 name = "scenario_batch_member"

@@ -3078,12 +3078,20 @@ To inspect just one entry, run `groups[].group_argv` from an `--entry` result
 when present. For smaller batches, follow `smaller_argv` before appending.
 Continue from the accepted batch's `next_argv` so no group is counted twice.
 
+Rehearsal checks each posting's source document ID, commitment and role
+against the original bytes read from the book. Before writing, the helper
+checks that `fa robot-docs schema draft_detail --json` exposes
+`draft_intent.evidence`. It checks the retained citations on append and
+retry. In `fa draft show NAME --json`, a null evidence list means access
+is restricted. An empty list means the intent has no citations.
+
 When the accepted batch has no next group, run
 `readback.source_ledger.compare.argv_prefix` with the same `--book`,
 `--token` and, if needed, `--fa`. This read-only action rechecks the
 retained bytes and covers **all groups** of the selected tables. It joins
-each source journal ID to its draft intent, then uses `close dry-run` at
-the trunk ledger's prefix to find that entry's digest. The first source
+each source journal ID to its draft intent and verifies that the sole
+citation is the selected document with the Source role. It uses
+`close dry-run` at the trunk ledger's prefix to find the entry digest. The first source
 date selects a reporting period for the rehearsal, which returns entry
 references for the entire draft. After subtracting unchanged trunk lines,
 the command checks each ID's ordered dates, accounts, currencies and
@@ -3093,11 +3101,14 @@ can still be recorded.
 
 An `analysis_comparison` with `matched: true` covers the selected accounts,
 currencies and date range. Trunk and draft replay have separate coordinates.
-The comparison cannot certify a snapshot or establish which document
-was attached to each intent. A discrepancy exits 8. Inspect
-`entry_sample` for the first differing leg and physical source row.
+The comparison doesn't check memo text, dimensions, document authenticity
+or snapshot certification. A discrepancy exits 8. Inspect `entry_sample`
+for the first differing leg or citation. `evidence_mismatches` counts entries
+with a different citation even if their amounts match. For these entries,
+compare `oid` and `doc_commit` with `draft_evidence` (up to three citations).
+Use `fa draft show NAME --json` for all `draft_evidence_count` citations.
 `missing_entries` and `extra_entries` count monetary differences separately
-from journal identity checks. Both can be zero on a failed comparison.
+from journal identity and citation checks. Both can be zero on a failed comparison.
 
 Append a `pages[].selector_argv` to the comparison command to inspect
 `entries`, `differences` or `other` draft activity in scope. Continue with

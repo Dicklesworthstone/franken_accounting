@@ -12,8 +12,9 @@ Only use ranges when groups can be reviewed and appended independently.
 Run group_argv or next_argv directly without a shell to read the current or
 next group from the original input. Neither command needs a token or book.
 After the last append run readback.source_ledger.compare.argv_prefix with
-the same book and token. It checks each journal ID against its own draft
-legs using close dry-run at the trunk report prefix. It never appends.
+the same book and token. It checks each journal ID against the retained
+source citation and its own draft legs using close dry-run at the trunk
+report prefix. It never appends.
 Append a pages[].selector_argv to that command to expand the comparison.
 For local processing, add --ledger-all to the original comparison command
 to return all entry references and other activity in a single review.
@@ -169,6 +170,9 @@ def invoke(args, *argv, payload=None):
     return native_response(result, args.token, argv)
 
 
+DRAFT_SCHEMA = ("robot-docs", "schema", "draft_detail")
+
+
 def native_response(result, token, argv=()):
     """Check every native envelope before returning any draft result."""
     try:
@@ -208,12 +212,30 @@ def native_response(result, token, argv=()):
             fix += (". For a table, run smaller_argv from the original group and review the new rehearsal. "
                     "For one CSV use --entry-limit N --entry-offset K. Never split a single entry.")
         raise Refused(redact(message), fix, result.returncode if result.returncode in range(2, 9) else 5)
-    if not rows or any(r.get("v") != 1 or not r.get("book") or not isinstance(r.get("authority"), dict)
+    # Only robot-docs is bookless. Its contract is checked before sending a write.
+    if not rows or any(r.get("v") != 1 or (argv != DRAFT_SCHEMA and not r.get("book"))
+                       or not isinstance(r.get("authority"), dict)
                        or r["authority"].get("profile") != "agent"
                        or r["authority"].get("posture") != "issued-token" for r in rows):
         raise Refused("unexpected native envelope", "Inspect the draft before retrying. Use fa with an issued "
                       "Agent token and a named book.")
     return rows
+
+
+def require_citation_readback(rows, authority):
+    """Refuse an older fa before it can append an unverifiable control."""
+    if (len(rows) == 1 and rows[0].get("event") == "robot_schema"
+            and rows[0].get("authority") == authority and rows[0].get("book") is None):
+        shapes = rows[0]["data"].get("shapes")
+        if isinstance(shapes, list):
+            for shape in shapes:
+                if (isinstance(shape, dict) and shape.get("name") == "draft_intent"
+                        and isinstance(shape.get("fields"), list)
+                        and dict(name="evidence", type="[evidence_head]?") in shape["fields"]):
+                    return
+    raise Refused("fa cannot confirm draft citations",
+                  "Set --fa PATH to a build with draft_intent.evidence in robot-docs schema draft_detail. "
+                  "No append was requested.", 4)
 
 
 CASH_PAGES = ("proposals", "outstanding", "date_suggestions")
@@ -576,7 +598,20 @@ def bank_preview(args, inventory, found):
     return bank_result(args, inventory, item, rows[0], layout)
 
 
-def verify_plan(payload, plan):
+def citations(member):
+    """Read only public evidence heads. A withheld list is different from an empty one."""
+    heads = member.get("evidence")
+    if (not isinstance(heads, list)
+            or any(not isinstance(head, dict) or type(head.get("role")) is not int
+                   or any(not isinstance(head.get(key), str) or not re.fullmatch("[0-9a-f]{64}", head[key])
+                          for key in ("document_oid", "doc_commit")) for head in heads)):
+        raise Refused("missing or invalid native citations",
+                      "Use --fa PATH with draft_intent.evidence and unredacted whole-book read access. Inspect "
+                      "fa draft show NAME --json before retrying. The control may already exist.")
+    return [dict(document_oid=h["document_oid"], doc_commit=h["doc_commit"], role=h["role"]) for h in heads]
+
+
+def verify_plan(payload, plan, documents):
     """A balanced plan of the right size could still post to the wrong accounts."""
     refused = Refused("native plan differs from the selected journal",
                       "Recheck the original rows, units and fa version before appending.")
@@ -591,6 +626,7 @@ def verify_plan(payload, plan):
                 or (batch and (type(member.get("index")) is not int or member["index"] != index))
                 or member.get("idempotency_key") != intent["idempotency_key"].encode().hex()
                 or member.get("effective_date") != intent["effective_date"]
+                or citations(member) != [documents[oid] for oid in intent["evidence"]]
                 or not isinstance(member.get("legs"), list) or len(member["legs"]) != len(intent["legs"])):
             raise refused
         for ordinal, (leg, planned) in enumerate(zip(intent["legs"], member["legs"], strict=True)):
@@ -600,7 +636,7 @@ def verify_plan(payload, plan):
                 raise refused
 
 
-def verify_control(name, payload, receipts, detail):
+def verify_control(name, payload, receipts, detail, documents):
     """Join the exact recorded control, even if a later append has changed the draft tail."""
     refused = Refused("draft readback differs from the acknowledged journal",
                       "The append may already be recorded. Inspect fa draft show NAME --json with the same "
@@ -632,6 +668,7 @@ def verify_control(name, payload, receipts, detail):
                 or row.get("entry") != entry or row.get("principal") != draft["owner"]
                 or row.get("idempotency_key") != intent["idempotency_key"].encode().hex()
                 or row.get("effective_date") != intent["effective_date"]
+                or citations(row) != [documents[oid] for oid in intent["evidence"]]
                 or type(row.get("legs")) is not int or row["legs"] != len(intent["legs"])):
             raise refused
         seen.add(entry)
@@ -837,7 +874,7 @@ def comparison_page(args, scan, result, sections, binding, describe):
     return result
 
 
-def compare_ledger(args, scan, selection, book, authority, commitment):
+def compare_ledger(args, scan, selection, book, authority, commitment, documents):
     """Read the whole selection even if only its last group was rehearsed."""
     pair = source_ledger(args.draft, selection)
     if "fix" in pair:
@@ -882,6 +919,15 @@ def compare_ledger(args, scan, selection, book, authority, commitment):
                 or not isinstance(intent.get("effective_date"), str)):
             raise Refused("draft membership changed", "Inspect draft show before comparing.")
         membership[intent["idempotency_key"]] = intent
+    # Check visibility before replaying an entire book. A missing citation
+    # list is an unusable read, but a visible wrong list is a review finding.
+    wrong_evidence = {}
+    for key, ref in refs.items():
+        intent = membership.get(analysis_key(scan, key).encode().hex())
+        if intent is not None:
+            observed = citations(intent)
+            if observed != [documents[ref["oid"]]]:
+                wrong_evidence[key] = observed
     days, accounts, units = ({leg[i] for legs in source.values() for leg in legs} for i in range(3))
     scope = min(days), max(days), accounts, units, scales
     # Draft reports replay on a scratch book. Its known_at is never a trunk selector.
@@ -916,7 +962,7 @@ def compare_ledger(args, scan, selection, book, authority, commitment):
             mismatches.append(key)
     missing, extra = ledger_difference(source, trunk, added, linked)
     others = sorted(new - set(linked.values()))
-    failed = set(missing_keys) | set(mismatches)
+    failed = set(missing_keys) | set(mismatches) | wrong_evidence.keys()
 
     def describe(section, key):
         if section == "other":
@@ -924,7 +970,8 @@ def compare_ledger(args, scan, selection, book, authority, commitment):
             first = min(legs)
             return dict(entry=by_digest[key], entry_digest=key, scoped_legs=len(legs),
                         first_leg_index=first, first_leg=comparison_leg(legs[first]))
-        row = dict(refs[key], selector_argv=["--entry=" + key], matched=key not in failed)
+        row = dict(refs[key], doc_commit=documents[refs[key]["oid"]]["doc_commit"],
+                   selector_argv=["--entry=" + key], matched=key not in failed)
         if key not in linked:
             return dict(row, issue="missing_intent")
         entry = linked[key]
@@ -932,6 +979,9 @@ def compare_ledger(args, scan, selection, book, authority, commitment):
         if key in failed:
             expected, observed = source[key], added.get(entry, {})
             row["issue"] = "intent_mismatch"
+            if key in wrong_evidence:
+                heads = wrong_evidence[key]
+                row.update(issue="evidence_mismatch", draft_evidence=heads[:3], draft_evidence_count=len(heads))
             for index in sorted(set(range(len(expected))) | observed.keys()):
                 original = expected[index] if index < len(expected) else None
                 if original != observed.get(index):
@@ -945,6 +995,7 @@ def compare_ledger(args, scan, selection, book, authority, commitment):
         return [dict(refs[key], selector_argv=["--entry=" + key]) for key in keys[:3]]
 
     matched = not (missing or extra or failed or others)
+    differences = [k for k in source if k in failed]
     result = dict(v=1, event="analysis_comparison", matched=matched, book=book,
                   manifest_sha256=scan["manifest_sha256"], proposal_sha256=commitment,
                   draft=view["coordinate"], trunk=base["coordinate"], source_entries=len(source),
@@ -954,15 +1005,16 @@ def compare_ledger(args, scan, selection, book, authority, commitment):
                   intent_sample=sample(missing_keys), extra_sample=extra[:3],
                   review=dict(period=period, source_known_at=at, plans=len(intents)),
                   verified_entries=len(source) - len(failed), entry_mismatches=len(mismatches),
-                  entry_sample=[describe("entries", key) for key in mismatches[:3]],
+                  evidence_mismatches=len(wrong_evidence),
+                  entry_sample=[describe("entries", key) for key in differences[:3]],
                   other_entries=len(others),
-                  scope="Journal keys linked through draft review to ordered legs in the selected accounts, "
-                        "units and dates. Separate scratch coordinate. No document or snapshot certification.")
+                  scope="Journal keys, retained source citations and ordered legs in the selected accounts, "
+                        "units and dates. Separate scratch coordinate. No memo, dimension or snapshot certification.")
     if not matched:
         result.update(exit=8, read_argv=intake.read_argv(scan, args.directory),
                       fix="Append a sample's selector_argv to read_argv. Expand differences and other entries "
                           "before taking action.")
-    sections = dict(entries=list(source), differences=[k for k in source if k in failed], other=others)
+    sections = dict(entries=list(source), differences=differences, other=others)
     binding = digest([args.compare_ledger, period, history, digests, trunk, added])
     return comparison_page(args, scan, result, sections, binding, describe)
 
@@ -1036,7 +1088,7 @@ def run(args):
                 raise Refused("ledger table or interpretation changed",
                               "Run tables[].group_argv again and use the returned rehearsal.argv_prefix unchanged.")
             intake.draft_table(found[0], args.table)
-    selection = []
+    selection, documents = [], {}
     book = None
     authority = None
     for oid in oids:
@@ -1045,15 +1097,22 @@ def run(args):
             raise Refused("book or authority changed", "use the same book and token throughout")
         book, authority = doc["book"], doc["authority"]
         item = checked_source(inventory, doc, oid, args.table, args.expect_source)
+        doc_commit = doc["data"].get("doc_commit")
+        if not isinstance(doc_commit, str) or not re.fullmatch("[0-9a-f]{64}", doc_commit):
+            raise Refused("missing document commitment", "Inspect fa document read D:OID --json with the same token.")
+        # Bare evidence OIDs in a native posting use Source (evidence_policy.toml tag 1).
+        documents[oid] = dict(document_oid=oid, doc_commit=doc_commit, role=1)
         selection.append((item, oid))
     payload, sources, gross = proposal(inventory, selection, offset=args.entry_offset or 0, limit=args.entry_limit)
     bind = dict(book=book, sources=sources, manifest_sha256=args.expect_manifest,
                 units_sha256=inventory["units_sha256"], options=inventory["options"])
     commitment = digest(["fa:analysis-proposal:v1", bind, payload])
     if args.compare_ledger is not None:
-        return compare_ledger(args, inventory, selection, book, authority, commitment)
+        return compare_ledger(args, inventory, selection, book, authority, commitment, documents)
     if args.draft and not hmac.compare_digest(commitment.encode(), args.expect_proposal.encode()):
         raise Refused("analysis proposal changed", "rehearse again and inspect the new selection before appending")
+    if args.draft:
+        require_citation_readback(invoke(args, *DRAFT_SCHEMA), authority)
     batch = "intents" in payload
     mode = ["--draft", args.draft] if args.draft else ["--dry-run"]
     result = invoke(args, "batch" if batch else "post", "--intent", "-", *mode, payload=payload)
@@ -1083,7 +1142,8 @@ def run(args):
         if (len(history) != 1 or history[0]["event"] != "draft_detail"
                 or history[0]["book"] != book or history[0]["authority"] != authority):
             raise Refused("draft readback changed book or authority", "inspect draft state before retrying")
-        followups["readback"] = verify_control(args.draft, payload, [r["data"] for r in result], history[0]["data"])
+        followups["readback"] = verify_control(args.draft, payload, [r["data"] for r in result],
+                                               history[0]["data"], documents)
         next_step = "Follow next_argv for the next group. No promotion."
         if followups.get("next_argv") is None:
             pair = source_ledger(args.draft, selection)
@@ -1096,7 +1156,7 @@ def run(args):
                                        all_rows_selector_argv=["--ledger-all"])
                 next_step = "Run readback.source_ledger.compare.argv_prefix with the same book and token. No promotion."
     else:
-        verify_plan(payload, receipt)
+        verify_plan(payload, receipt, documents)
         followups["append"] = dict(argv_prefix=[*prefix, "--expect-proposal", commitment],
                                    required=["--book", "--token", "--draft"], mode="draft-only")
     return dict(v=1, event="analysis_draft" if args.draft else "analysis_rehearsal", **bind, **followups,

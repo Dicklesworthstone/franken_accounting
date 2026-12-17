@@ -435,6 +435,8 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let name = scenario_name(args, "show")?.to_string();
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read"])?;
+    // admit_read below requires whole-book reach.
+    let show_evidence = cap.redaction().is_none();
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
@@ -443,7 +445,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let intents: Vec<Json> = view
         .intents
         .iter()
-        .map(|i| draft_intent_json(&book, i))
+        .map(|i| draft_intent_json(&book, i, show_evidence))
         .collect();
     ctx.out.event(
         "scenario_detail",

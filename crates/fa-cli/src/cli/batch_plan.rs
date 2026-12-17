@@ -432,22 +432,7 @@ pub(crate) fn emit(
                         .collect(),
                 ),
             ),
-            (
-                "evidence",
-                Json::Arr(
-                    proposal
-                        .evidence
-                        .iter()
-                        .map(|evidence| {
-                            obj(vec![
-                                ("document_oid", s(hex(&evidence.document_oid.0))),
-                                ("doc_commit", s(hex(&evidence.doc_commit))),
-                                ("role", Json::Int(i128::from(evidence.role))),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
+            ("evidence", super::plan_commit::evidence_heads(proposal)),
             ("approvals", Json::Int(entry.approvals.len() as i128)),
         ]));
     }
