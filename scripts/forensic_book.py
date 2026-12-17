@@ -12,8 +12,12 @@ Only use ranges when groups can be reviewed and appended independently.
 Run group_argv or next_argv directly without a shell to read the current or
 next group from the original input. Neither command needs a token or book.
 After the last append run readback.source_ledger.compare.argv_prefix with
-the same book and token. It checks all selected groups against the draft
-and trunk at their separate coordinates. It never appends. For
+the same book and token. It checks each journal ID against its own draft
+legs using close dry-run at the trunk report prefix. It never appends.
+Append a pages[].selector_argv to that command to expand the comparison.
+For local processing, add --ledger-all to the original comparison command
+to return all entry references and other activity in a single review.
+Append a source row's selector_argv to read_argv for the original entry. For
 the current native lines use trunk_argv and draft_argv separately with fa.
 
 For a statement use files[].bank_preview.argv_prefix with --book, --token,
@@ -218,8 +222,9 @@ BANK_PAGES = CASH_PAGES + ("draft_entries", "unchanged_exact_lines", "added_exac
 
 def bank_selection(args):
     if not args.bank_preview:
-        if any(v is not None for v in (args.instrument, args.bank_replay, args.bank_page, args.cursor,
-                                       args.bank_entry, args.statement, args.expect_layout)):
+        if any(v is not None for v in (args.instrument, args.bank_replay, args.bank_page,
+                                       args.bank_entry, args.statement, args.expect_layout)) or (
+                args.cursor is not None and args.ledger_page is None):
             raise intake.Usage("bank options require --bank-preview",
                                "Start with files[].bank_preview or files[].bank_layout.")
         return
@@ -722,16 +727,22 @@ def ledger_entries(response, branch, start, end, accounts, units, scales):
     return entries
 
 
-def ledger_difference(source, trunk, draft):
+def ledger_difference(source, trunk, draft, linked=None):
     """Subtract by digest, then compare ordered entry shapes with multiplicity."""
     if any(draft.get(entry) != lines for entry, lines in trunk.items()):
         raise Refused("draft does not preserve trunk lines", "Inspect the two views for other changes.")
+    # Reserve exact matches first. A second sale of the same amount must
+    # never make the correctly identified sale appear in the extra sample.
+    matched = {key: entry for key, entry in (linked or {}).items()
+               if draft.get(entry) == dict(enumerate(source[key]))}
     # A filtered leg can leave an index gap. Never renumber a partial entry.
     actual = {}
-    for entry in sorted(draft.keys() - trunk.keys()):
+    for entry in sorted(draft.keys() - trunk.keys() - set(matched.values())):
         actual.setdefault(tuple(sorted(draft[entry].items())), []).append(entry)
     missing = []
     for key, legs in source.items():
+        if key in matched:
+            continue
         candidates = actual.get(tuple(enumerate(legs)))
         if candidates:
             candidates.pop()
@@ -744,62 +755,196 @@ def comparison_pin(commitment, authority, draft_id):
     return digest(["fa:compare-ledger:v1", commitment, authority, draft_id])
 
 
+def review_period(response, day):
+    """Choose a stock report window from the book. The rehearsal covers all its draft entries."""
+    periods = response["data"].get("periods")
+    if isinstance(periods, list):
+        codes = [p.get("code") for p in periods if isinstance(p, dict) and p.get("kind") == "Normal"
+                 and isinstance(p.get("start"), str) and isinstance(p.get("end"), str)
+                 and intake.day(p["start"], "ISO") == p["start"] and intake.day(p["end"], "ISO") == p["end"]
+                 and p["start"] <= day < p["end"]]
+        if (len(codes) == 1 and isinstance(codes[0], str) and codes[0].isprintable()
+                and codes[0].strip() == codes[0] and not codes[0].startswith("-")):
+            return codes[0]
+    raise Refused("cannot identify one normal review period", "Inspect fa period list for " + day + ".")
+
+
+def draft_digests(review, history, period, at):
+    """Join draft show to the atomic rehearsal by VID, independently of response ordering."""
+    bad = Refused("draft review does not identify the original intents",
+                  "Check draft show and close dry-run for the same draft, period and trunk prefix.")
+    data, coord = review["data"], review.get("coordinate")
+    draft, intents = history["draft"], history["intents"]
+    entries = data.get("entries")
+    if (not isinstance(coord, dict) or coord.get("branch") != "trunk"
+            or coord.get("effective") != "period:" + period or data.get("period") != period
+            or type(coord.get("known_at")) is not int or coord["known_at"] != at
+            or type(data.get("source_known_at")) is not int or data["source_known_at"] != at
+            or type(data.get("rehearsal_known_at")) is not int or data["rehearsal_known_at"] != at + 1
+            or any(data.get(k) != draft[k] for k in ("draft", "owner", "name"))
+            or type(data.get("plans")) is not int or data["plans"] != len(intents)
+            or not isinstance(entries, list) or len(entries) != len(intents)):
+        raise bad
+    refs = {}
+    for row in entries:
+        if (not isinstance(row, dict) or not isinstance(row.get("vid"), str)
+                or not re.fullmatch("[0-9a-f]{32}", row["vid"]) or row["vid"] in refs
+                or not isinstance(row.get("digest"), str) or not re.fullmatch("[0-9a-f]{64}", row["digest"])):
+            raise bad
+        refs[row["vid"]] = row["digest"]
+    if (len(set(refs.values())) != len(entries)
+            or set(refs) != {intent.get("entry") for intent in intents}):
+        raise bad
+    return refs
+
+
+def comparison_leg(leg):
+    if leg is None:
+        return None
+    day, account, unit, value, kind = leg
+    return dict(date=day, account=account, unit=unit, signed_minor=str(value), entry_class=kind)
+
+
+def comparison_page(args, scan, result, sections, binding, describe):
+    # Access events can advance both heads between calls. Bind every identity
+    # and visible line instead of invalidating a cursor on a read-only retry.
+    def selector(name):
+        return ["--ledger-page", name + "." + digest(["fa:ledger-page:v1", binding, name])]
+
+    result["pages"] = [dict(name=name, count=len(keys), selector_argv=selector(name))
+                       for name, keys in sections.items() if keys]
+    if args.ledger_all:
+        # A script can check the entire result against one review without
+        # replaying the book per page. Differences are already in entries.
+        result["detail"] = {name: [describe(name, key) for key in sections[name]]
+                            for name in ("entries", "other")}
+        result["read_argv"] = intake.read_argv(scan, args.directory)
+        return result
+    if args.ledger_page is None:
+        return result
+    name = args.ledger_page.partition(".")[0]
+    if selector(name)[1] != args.ledger_page or not sections.get(name):
+        raise Refused("ledger comparison changed", "Repeat compare.argv_prefix without page or cursor.")
+    keys = sections[name]
+    bounds = intake.page_bounds(scan, args.cursor, ["fa:ledger-page:v1", args.ledger_page], len(keys))
+    if bounds is None:
+        return intake.cursor_mismatch()
+    start, end, marker = bounds
+    result["page"] = dict(name=name, offset=start, count=len(keys),
+                          rows=[describe(name, key) for key in keys[start:end]],
+                          next_selector_argv=[*selector(name), "--cursor", marker] if marker else None)
+    result["read_argv"] = intake.read_argv(scan, args.directory)
+    return result
+
+
 def compare_ledger(args, scan, selection, book, authority, commitment):
     """Read the whole selection even if only its last group was rehearsed."""
     pair = source_ledger(args.draft, selection)
     if "fix" in pair:
         raise Refused("ledger scope unavailable", pair["fix"])
     scales = unit_scales(scan)
-    source, refs = {}, {}
-    for item, oid in selection:
+    source, refs, line_numbers = {}, {}, {}
+    # Use the same canonical document order as proposal(), including on retries.
+    for item, oid in sorted(selection, key=lambda pair: pair[0]["path"]):
         table, = item["tables"]
         for row in table["rows"]:
             key = row["entry_id"]
             if key in refs and refs[key]["oid"] != oid:
                 raise Refused("duplicate journal identities", "Review cross-file entry IDs.")
             refs.setdefault(key, dict(oid=oid, table=table["name"], entry_id=key, first_row=row["row"]))
+            line_numbers.setdefault(key, []).append(row["row"])
             source.setdefault(key, []).append((row["date"], row["account"], row["unit"],
                                                int(row["signed_minor"]), "Original"))
 
-    def read(event, *argv):
-        rows = invoke(args, *argv)
+    def checked(event, rows):
         if (len(rows) != 1 or rows[0]["event"] != event or rows[0]["book"] != book
                 or rows[0]["authority"] != authority or rows[0].get("warnings") != []):
             raise Refused("unexpected comparison response", "Check book, authority and native warnings.")
         return rows[0]
 
-    history = read("draft_detail", "draft", "show", args.draft)["data"]
+    def draft_history():
+        return checked("draft_detail", invoke(args, "draft", "show", args.draft))["data"]
+
+    history = draft_history()
     draft = history.get("draft")
     intents = history.get("intents")
     if (not isinstance(draft, dict) or draft.get("name") != args.draft or draft.get("state") != "open"
+            or not isinstance(draft.get("draft"), str) or not re.fullmatch("[0-9a-f]{32}", draft["draft"])
             or not isinstance(intents, list) or type(draft.get("intents")) is not int
             or draft["intents"] != len(intents) or not draft.get("owner")
             or comparison_pin(commitment, authority, draft.get("draft")) != args.compare_ledger):
         raise Refused("comparison selection or draft changed", "Use compare.argv_prefix from the last accepted group.")
-    membership = Counter()
+    membership = {}
     for intent in intents:
         if (not isinstance(intent, dict) or intent.get("principal") != draft["owner"]
                 or type(intent.get("legs")) is not int or not isinstance(intent.get("idempotency_key"), str)
+                or intent["idempotency_key"] in membership or not isinstance(intent.get("entry"), str)
                 or not isinstance(intent.get("effective_date"), str)):
             raise Refused("draft membership changed", "Inspect draft show before comparing.")
-        membership[intent["idempotency_key"], intent["effective_date"], intent["legs"], intent.get("class")] += 1
-    missing_keys = [key for key, legs in source.items()
-                    if membership[analysis_key(scan, key).encode().hex(), legs[0][0], len(legs), "Original"] != 1]
+        membership[intent["idempotency_key"]] = intent
     days, accounts, units = ({leg[i] for legs in source.values() for leg in legs} for i in range(3))
     scope = min(days), max(days), accounts, units, scales
     # Draft reports replay on a scratch book. Its known_at is never a trunk selector.
-    base = read("general_ledger", *pair["trunk_argv"][:-1])
+    base = checked("general_ledger", invoke(args, *pair["trunk_argv"][:-1]))
     trunk = ledger_entries(base, "trunk", *scope)
-    view = read("general_ledger", *pair["draft_argv"][:-1])
+    at = base["coordinate"]["known_at"]
+    period = review_period(checked("periods", invoke(args, "period", "list")), min(days))
+    review = checked("draft_diff", invoke(args, "close", "dry-run", "--draft", args.draft,
+                                          "--period", period, "--as-known-at", str(at)))
+    digests = draft_digests(review, history, period, at)
+    view = checked("general_ledger", invoke(args, *pair["draft_argv"][:-1]))
     added = ledger_entries(view, "draft:" + args.draft, *scope)
-    if read("draft_detail", "draft", "show", args.draft)["data"] != history:
+    if draft_history() != history:
         raise Refused("draft changed during comparison", "Inspect draft show and repeat the comparison.")
-    missing, extra = ledger_difference(source, trunk, added)
+    by_digest = {value: vid for vid, value in digests.items()}
+    new = added.keys() - trunk.keys()
+    if not new <= by_digest.keys() or trunk.keys() & by_digest.keys():
+        raise Refused("ledger entries disagree with the draft review",
+                      "Check for concurrent trunk changes and repeat the comparison.")
+    linked, missing_keys, mismatches = {}, [], []
+    for key, legs in source.items():
+        intent = membership.get(analysis_key(scan, key).encode().hex())
+        if intent is None:
+            missing_keys.append(key)
+            continue
+        entry = digests[intent["entry"]]
+        linked[key] = entry
+        if (intent["effective_date"] != legs[0][0] or intent["legs"] != len(legs)
+                or intent.get("class") != "Original"):
+            missing_keys.append(key)
+        if added.get(entry) != dict(enumerate(legs)):
+            mismatches.append(key)
+    missing, extra = ledger_difference(source, trunk, added, linked)
+    others = sorted(new - set(linked.values()))
+    failed = set(missing_keys) | set(mismatches)
+
+    def describe(section, key):
+        if section == "other":
+            legs = added[key]
+            first = min(legs)
+            return dict(entry=by_digest[key], entry_digest=key, scoped_legs=len(legs),
+                        first_leg_index=first, first_leg=comparison_leg(legs[first]))
+        row = dict(refs[key], selector_argv=["--entry=" + key], matched=key not in failed)
+        if key not in linked:
+            return dict(row, issue="missing_intent")
+        entry = linked[key]
+        row.update(entry=by_digest[entry], entry_digest=entry)
+        if key in failed:
+            expected, observed = source[key], added.get(entry, {})
+            row["issue"] = "intent_mismatch"
+            for index in sorted(set(range(len(expected))) | observed.keys()):
+                original = expected[index] if index < len(expected) else None
+                if original != observed.get(index):
+                    row.update(issue="leg_mismatch", difference=dict(
+                        leg_index=index, source_row=line_numbers[key][index] if original else None,
+                        source=comparison_leg(original), draft=comparison_leg(observed.get(index))))
+                    break
+        return row
 
     def sample(keys):
         return [dict(refs[key], selector_argv=["--entry=" + key]) for key in keys[:3]]
 
-    matched = not (missing or extra or missing_keys)
+    matched = not (missing or extra or failed or others)
     result = dict(v=1, event="analysis_comparison", matched=matched, book=book,
                   manifest_sha256=scan["manifest_sha256"], proposal_sha256=commitment,
                   draft=view["coordinate"], trunk=base["coordinate"], source_entries=len(source),
@@ -807,17 +952,30 @@ def compare_ledger(args, scan, selection, book, authority, commitment):
                   trunk_lines=len(base["data"]["lines"]), missing_intents=len(missing_keys),
                   missing_entries=len(missing), extra_entries=len(extra), missing_sample=sample(missing),
                   intent_sample=sample(missing_keys), extra_sample=extra[:3],
-                  scope="Separate trunk and scratch coordinates. Selected accounts, units and dates only. "
-                        "Intent membership and ordered monetary legs "
-                        "are checked separately. Equal entries are interchangeable. No evidence certification.")
+                  review=dict(period=period, source_known_at=at, plans=len(intents)),
+                  verified_entries=len(source) - len(failed), entry_mismatches=len(mismatches),
+                  entry_sample=[describe("entries", key) for key in mismatches[:3]],
+                  other_entries=len(others),
+                  scope="Journal keys linked through draft review to ordered legs in the selected accounts, "
+                        "units and dates. Separate scratch coordinate. No document or snapshot certification.")
     if not matched:
         result.update(exit=8, read_argv=intake.read_argv(scan, args.directory),
-                      fix="Append a sample's selector_argv to read_argv. Check omitted groups, draft show "
-                          "and any extra digests in the draft gl detail view before taking action.")
-    return result
+                      fix="Append a sample's selector_argv to read_argv. Expand differences and other entries "
+                          "before taking action.")
+    sections = dict(entries=list(source), differences=[k for k in source if k in failed], other=others)
+    binding = digest([args.compare_ledger, period, history, digests, trunk, added])
+    return comparison_page(args, scan, result, sections, binding, describe)
 
 
 def run(args):
+    if args.ledger_all and (args.compare_ledger is None or args.bank_preview
+                            or args.ledger_page is not None or args.cursor is not None):
+        raise intake.Usage("invalid or unbound --ledger-all",
+                           "Add --ledger-all to compare.argv_prefix without --ledger-page or --cursor.")
+    if args.ledger_page is not None and (args.compare_ledger is None or args.bank_preview
+            or not re.fullmatch(r"(?:entries|differences|other)\.[0-9a-f]{64}", args.ledger_page)):
+        raise intake.Usage("invalid or unbound --ledger-page",
+                           "Append pages[].selector_argv to compare.argv_prefix.")
     bank_selection(args)
     if args.compare_ledger is not None:
         if args.bank_preview or args.expect_proposal is not None or not args.draft or not args.expect_units:
@@ -934,7 +1092,8 @@ def run(args):
             if "draft_argv" in pair:
                 pin = comparison_pin(commitment, authority, receipt["draft"])
                 pair["compare"] = dict(argv_prefix=[*prefix, "--draft=" + args.draft, "--compare-ledger", pin],
-                                       required=["--book", "--token"], mode="read-only")
+                                       required=["--book", "--token"], mode="read-only",
+                                       all_rows_selector_argv=["--ledger-all"])
                 next_step = "Run readback.source_ledger.compare.argv_prefix with the same book and token. No promotion."
     else:
         verify_plan(payload, receipt)
@@ -966,7 +1125,7 @@ def main(argv=None):
     parser.add_argument("--bank-replay", help="pinned native comparison from replay.argv_prefix")
     parser.add_argument("--bank-page", choices=BANK_PAGES, help="section of a pinned statement comparison")
     parser.add_argument("--bank-entry", help="verify and explain the posted cash leg via entry_selector_argv")
-    parser.add_argument("--cursor", help="continue via page.next_selector_argv from the previous statement page")
+    parser.add_argument("--cursor", help="continue via page.next_selector_argv from the previous comparison page")
     parser.add_argument("--entry-offset", type=int, metavar="K", help="zero-based index in order of first journal ID appearance")
     parser.add_argument("--entry-limit", type=int, metavar="N", help="positive count of complete entries from one ledger")
     parser.add_argument("--table", help="exact table supplied by the group's rehearsal.argv_prefix")
@@ -983,6 +1142,9 @@ def main(argv=None):
     parser.add_argument("--date-order", choices=("MDY", "DMY"), type=str.upper, help="order for year-last slash dates")
     parser.add_argument("--draft", help="draft for --bank-preview, --compare-ledger or --expect-proposal")
     parser.add_argument("--compare-ledger", help="read-only comparison pin from readback.source_ledger.compare")
+    parser.add_argument("--ledger-page", help="expand entries, differences or other activity via pages[].selector_argv")
+    parser.add_argument("--ledger-all", action="store_true",
+                        help="include detail.entries and detail.other for local processing in one comparison")
     parser.add_argument("--expect-proposal", help="proposal_sha256 from rehearsal of this exact selection")
     parser.add_argument("--json", action="store_true", help="one JSON object (default)")
     try:

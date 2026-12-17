@@ -3081,21 +3081,32 @@ Continue from the accepted batch's `next_argv` so no group is counted twice.
 When the accepted batch has no next group, run
 `readback.source_ledger.compare.argv_prefix` with the same `--book`,
 `--token` and, if needed, `--fa`. This read-only action rechecks the
-retained bytes and covers **all groups** of the selected tables. It checks
-the draft's journal keys, dates and leg counts separately from the monetary
-comparison. It removes unchanged trunk lines by digest and leg index, then
-compares complete ordered groups of dates, accounts, currencies and exact
-amounts, preserving duplicates. It checks that draft history stayed stable.
-Book access can still be recorded.
+retained bytes and covers **all groups** of the selected tables. It joins
+each source journal ID to its draft intent, then uses `close dry-run` at
+the trunk ledger's prefix to find that entry's digest. The first source
+date selects a reporting period for the rehearsal, which returns entry
+references for the entire draft. After subtracting unchanged trunk lines,
+the command checks each ID's ordered dates, accounts, currencies and
+exact amounts. Swapping amounts between two IDs fails even if all the
+totals agree. It checks draft history again before returning. Book access
+can still be recorded.
 
 An `analysis_comparison` with `matched: true` covers the selected accounts,
 currencies and date range. Trunk and draft replay have separate coordinates.
-The comparison cannot associate identical monetary entries with particular
-documents or certify a snapshot. Other draft activity in scope can produce
-extra entries. A discrepancy exits 8. Append a `missing_sample` or
-`intent_sample` item's `selector_argv` to `read_argv` to inspect the source
-legs and recover the corresponding group. Check `extra_sample` digests
-against the draft lines before taking action.
+The comparison supplies neither a snapshot certificate nor proof of which
+document was attached to each intent. A discrepancy exits 8. Inspect
+`entry_sample` for the first differing leg and physical source row.
+`missing_entries` and `extra_entries` count monetary differences separately
+from journal identity checks. Both can be zero on a failed comparison.
+
+Append a `pages[].selector_argv` to the comparison command to inspect
+`entries`, `differences` or `other` draft activity in scope. Continue with
+`page.next_selector_argv` on the original command. Changed inputs or ledger
+lines invalidate the selector. Append a source item's `selector_argv` to
+`read_argv` to recover the original legs and group. For local processing,
+add `--ledger-all` to the original comparison instead of paging. It returns
+`detail.entries` and `detail.other` in one review. Filter on each entry's
+`matched` field and retain the exit status.
 
 For full current lines run `readback.source_ledger.trunk_argv` and
 `draft_argv` separately with `fa`, the same book and token. Use

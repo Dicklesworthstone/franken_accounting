@@ -126,7 +126,7 @@ class ForensicBook(unittest.TestCase):
 
     def test_refuse_competing_selectors_before_access(self):
         for option in ("--token", "--expect-manifest", "--expect-units", "--book", "--draft", "--expect-proposal",
-                       "--compare-ledger"):
+                       "--compare-ledger", "--ledger-page"):
             output = io.StringIO()
             with redirect_stdout(output):
                 self.assertEqual(book.main([option, "first", option + "=last"]), 2)
@@ -257,6 +257,11 @@ class ForensicBook(unittest.TestCase):
 
         self.assertIn("--fa PATH", run([*prefix, *select], 4))
         self.assertIn("compare.argv_prefix", run([*prefix, *select, "--compare-ledger", "a" * 64], 2))
+        page = ["--ledger-page", "entries." + "1" * 64]
+        self.assertIn("pages[].selector_argv", run([*prefix, *select, *page, "--compare-ledger", "a" * 64], 2))
+        ledger = [*prefix[:4], "--expect-manifest", self.scan["manifest_sha256"], "--document", "a" * 64]
+        self.assertIn("pages[].selector_argv", run([*ledger, *page], 2))
+        self.assertIn("compare.argv_prefix", run([*ledger, "--ledger-all"], 2))
         self.assertIn("--instrument", run(prefix, 2))
         pin = "41." + "a" * 64 + "." + "b" * 64
         selector = book.entry_selector("b" * 64, "proposals", 12)
@@ -685,6 +690,10 @@ class ForensicBook(unittest.TestCase):
         trunk = {"prior": {4: c}}
         draft = dict(trunk, first={1: b, 0: a}, second={0: c, 1: d}, third={0: a, 1: b})
         self.assertEqual(book.ledger_difference(source, trunk, draft), ([], []))
+        # With either digest ordering, only the unlinked sale is extra.
+        for keep, other in (("first", "third"), ("third", "first")):
+            self.assertEqual(book.ledger_difference({"one": [a, b], "two": [c, d]}, trunk, draft,
+                                                    {"one": keep, "two": "second"}), ([], [other]))
         # Swapping both credits preserves every per-account total, and both
         # resulting entries still balance. Missing indices cannot be filled in.
         crossed = dict(draft, first={0: a, 1: d}, second={0: c, 1: b})
@@ -699,6 +708,41 @@ class ForensicBook(unittest.TestCase):
         for stale in ({"prior": {4: a}}, {"absent": {4: c}}):
             with self.assertRaisesRegex(book.Refused, "trunk lines"):
                 book.ledger_difference(source, stale, draft)
+
+    def test_draft_review_binds_every_intent_once_at_the_requested_trunk_prefix(self):
+        period = "FY2026-P03"
+        march = dict(code=period, kind="Normal", start="2026-03-01", end="2026-04-01")
+        feb = dict(march, code="FY2026-P02", start="2026-02-01", end="2026-03-01")
+
+        def choose(*periods):
+            return book.review_period(dict(data=dict(periods=list(periods))), "2026-03-01")
+
+        self.assertEqual(choose(feb, march, dict(march, kind="Adjustment")), period)
+        for periods in ((feb,), (march, march), (dict(march, code="--bad"),), (dict(march, end="2026-04-99"),)):
+            with self.assertRaisesRegex(book.Refused, "normal review period"):
+                choose(*periods)
+
+        first = dict(vid="1" * 32, digest="a" * 64)
+        second = dict(vid="2" * 32, digest="b" * 64)
+        draft = dict(draft="3" * 32, name="case1", owner="reviewer")
+        history = dict(draft=draft, intents=[dict(entry=e["vid"]) for e in (first, second)])
+        data = dict(draft, period=period, plans=2, source_known_at=1, rehearsal_known_at=2,
+                    entries=[second, first])
+        coord = dict(branch="trunk", effective="period:" + period, known_at=1)
+
+        def check(coordinate=coord, **changes):
+            return book.draft_digests(dict(coordinate=coordinate, data=dict(data, **changes)), history, period, 1)
+
+        self.assertEqual(check(), {e["vid"]: e["digest"] for e in (first, second)})
+        for changes in (dict(period="FY2026-P04"), dict(draft="4" * 32), dict(name="changed"),
+                        dict(owner="elsewhere"), dict(source_known_at=True), dict(rehearsal_known_at=3),
+                        dict(coordinate=dict(coord, known_at=2)), dict(coordinate=dict(coord, branch="draft:case1")),
+                        dict(coordinate=dict(coord, effective="all")), dict(plans=1), dict(entries=[first]),
+                        dict(entries=[first, first]), dict(entries=[first, dict(second, vid="4" * 32)]),
+                        dict(entries=[first, dict(second, digest=first["digest"])]),
+                        dict(entries=[first, dict(second, digest="a" * 63)])):
+            with self.subTest(changes=changes), self.assertRaisesRegex(book.Refused, "draft review"):
+                check(**changes)
 
     def test_ledger_read_checks_cells_exact_scale_and_native_leg_references(self):
         start, end = "2026-03-01", "2026-03-31"
@@ -1442,6 +1486,7 @@ class ForensicBook(unittest.TestCase):
         self.assertNotIn(str(token), json.dumps(pair))
         compare = pair["compare"]
         self.assertEqual(compare["required"], ["--book", "--token"])
+        self.assertEqual(compare["all_rows_selector_argv"], ["--ledger-all"])
         self.assertNotIn("--expect-proposal", compare["argv_prefix"])
         check = [*compare["argv_prefix"], *access]
         history = native(*draft)
@@ -1457,6 +1502,15 @@ class ForensicBook(unittest.TestCase):
         self.assertEqual(view["trunk"]["branch"], "trunk")
         self.assertNotIn(str(token), json.dumps(view))
         self.assertNotIn("append", view)
+        self.assertEqual((view["verified_entries"], view["entry_mismatches"], view["other_entries"]), (1, 0, 0))
+        selector, = view["pages"]
+        self.assertEqual(selector["name"], "entries")
+        expanded = run([*check, *selector["selector_argv"]])
+        self.assertNotIn(str(token), json.dumps(expanded))
+        row, = expanded["page"]["rows"]
+        self.assertTrue(row["matched"])
+        self.assertEqual(row["entry"], history["intents"][0]["entry"])
+        self.assertEqual(run([*expanded["read_argv"], *row["selector_argv"]])["event"], "forensic_entry")
         self.assertEqual(run([*check, "--expect-proposal", plan["proposal_sha256"]], 2)["event"], "error")
         changed = list(check)
         changed[changed.index("--compare-ledger") + 1] = "0" * 64
@@ -1471,6 +1525,7 @@ class ForensicBook(unittest.TestCase):
             lines = response["data"]["lines"]
             self.assertEqual(len(lines), count)
             if count:
+                self.assertEqual({line["entry_digest"] for line in lines}, {row["entry_digest"]})
                 self.assertEqual({line["effective_date"] for line in lines}, {"2026-03-01"})
                 self.assertEqual({(line["account"], line["debits"], line["credits"]) for line in lines},
                                  {("1000", "19.46 USD", "0.00 USD"), ("4000", "0.00 USD", "19.46 USD")})
@@ -1512,7 +1567,11 @@ class ForensicBook(unittest.TestCase):
         self.assertEqual(resolved["event"], "forensic_entry")
         self.assertEqual([leg["row"] for leg in resolved["groups"][0]["legs"]], [2, 3])
         self.assertEqual(run(resolved["groups"][0]["group_argv"])["entry_ids"], ["one"])
+        differences = next(p for p in partial["pages"] if p["name"] == "differences")["selector_argv"]
+        missing, = run([*check, *differences], 8)["page"]["rows"]
+        self.assertEqual((missing["entry_id"], missing["issue"]), ("one", "missing_intent"))
         self.assertNotIn("source_ledger", append(0)["readback"])
+        self.assertIn("comparison changed", run([*check, *differences], 8)["message"])
         complete = run(check)
         self.assertTrue(complete["matched"])
         self.assertEqual(complete["source_entries"], 2)
@@ -1522,6 +1581,80 @@ class ForensicBook(unittest.TestCase):
         self.assertEqual(native("--token", token, "draft", "show", "case1")["draft"]["intents"], 2)
         self.source.write_bytes(CSV.replace(b"1.02", b"1.20"))
         self.assertIn("inventory changed", run(check, 8)["message"])
+
+    @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
+    def test_comparison_detects_same_day_swaps_and_traces_every_mismatched_entry(self):
+        run, native, fa, path, token = self.native_session()
+        chart = self.root / "chart.json"
+        chart.write_text(json.dumps({"accounts": [
+            dict(code="1000", name="Cash", type="Asset", unit="USD"),
+            dict(code="4000", name="Sales", type="Revenue", unit="USD")]}))
+        native("chart", "import", chart)
+        native("period", "create", "--fiscal-year", "2026")
+        native("period", "open", "FY2026-P03")
+
+        def journal(amounts):
+            return ("Entry ID,Date,Account,Amount,Currency\n" + "".join(
+                f"sale{i},2026-03-01,1000,{n}.05,USD\nsale{i},2026-03-01,4000,-{n}.05,USD\n"
+                for i, n in enumerate(amounts, 1)))
+
+        crossed = self.root / "different.csv"
+        crossed.write_text(journal([*range(2, 15), 1]))
+        self.source.write_text(journal(range(1, 16)))
+        old = self.reviewed_document(native, crossed)
+        oid = self.retain_and_issue(native, self.source, token)
+        access = ["--book", path, "--token", token, "--fa", fa]
+
+        def stage(source, document, start):
+            scan = run([sys.executable, "-B", book.intake.__file__, source])
+            plan = run([*scan["rehearsal"]["argv_prefix"], *access, "--document", document,
+                        "--entry-offset", str(start), "--entry-limit", "7"])
+            return run([*plan["append"]["argv_prefix"], *access, "--draft", "case1"])
+
+        stage(crossed, old, 0)
+        stage(crossed, old, 7)
+        last = stage(self.source, oid, 14)
+        check = [*last["readback"]["source_ledger"]["compare"]["argv_prefix"], *access]
+        before = native("--token", token, "draft", "show", "case1")
+        summary = run(check, 8)
+        self.assertFalse(summary["matched"])
+        self.assertEqual((summary["missing_entries"], summary["extra_entries"], summary["missing_intents"]),
+                         (0, 0, 0))
+        self.assertEqual((summary["entry_mismatches"], summary["verified_entries"]), (14, 1))
+        self.assertNotIn("detail", summary)
+        self.assertEqual(len(summary["entry_sample"]), 3)
+        first = summary["entry_sample"][0]
+        self.assertEqual((first["entry_id"], first["entry"], first["difference"]["source_row"]),
+                         ("sale1", before["intents"][0]["entry"], 2))
+        self.assertEqual(first["difference"]["source"]["signed_minor"], "105")
+        self.assertEqual(first["difference"]["draft"]["signed_minor"], "205")
+        self.assertEqual(first["difference"]["leg_index"], 0)
+        self.assertEqual(summary["review"]["period"], "FY2026-P03")
+        self.assertEqual(summary["review"]["source_known_at"], summary["trunk"]["known_at"])
+        pages = {page["name"]: page for page in summary["pages"]}
+        self.assertEqual(pages["entries"]["count"], 15)
+        self.assertEqual(pages["differences"]["count"], 14)
+        start = run([*check, *pages["differences"]["selector_argv"]], 8)["page"]
+        self.assertEqual(len(start["rows"]), 12)
+        finish = run([*check, *start["next_selector_argv"]], 8)["page"]
+        self.assertIsNone(finish["next_selector_argv"])
+        rows = start["rows"] + finish["rows"]
+        self.assertEqual([row["entry_id"] for row in rows], [f"sale{i}" for i in range(1, 15)])
+        self.assertEqual(len({row["entry_digest"] for row in rows}), 14)
+        self.assertEqual(rows[:3], summary["entry_sample"])
+        all_rows = last["readback"]["source_ledger"]["compare"]["all_rows_selector_argv"]
+        bulk = run([*check, *all_rows], 8)
+        self.assertEqual(bulk["detail"]["other"], [])
+        self.assertEqual([row for row in bulk["detail"]["entries"] if not row["matched"]], rows)
+        self.assertEqual([row["entry_id"] for row in bulk["detail"]["entries"] if row["matched"]], ["sale15"])
+        self.assertNotIn(str(token), json.dumps(bulk))
+        self.assertIn("--ledger-all", run([*check, *all_rows, *start["next_selector_argv"]], 2)["message"])
+        self.assertNotIn(str(token), json.dumps(summary))
+        detail = run([*summary["read_argv"], *rows[-1]["selector_argv"]])
+        self.assertEqual([leg["row"] for leg in detail["groups"][0]["legs"]], [28, 29])
+        wrong = [*pages["entries"]["selector_argv"], *start["next_selector_argv"][-2:]]
+        self.assertEqual(run([*check, *wrong], 8)["code"], "cursor_mismatch")
+        self.assertEqual(native("--token", token, "draft", "show", "case1"), before)
 
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_comparison_excludes_existing_trunk_and_detects_equal_amount_substitution(self):
@@ -1567,6 +1700,14 @@ class ForensicBook(unittest.TestCase):
         self.assertEqual(extra["missing_intents"], 0)
         self.assertEqual(extra["extra_entries"], 1)
         self.assertRegex(extra["extra_sample"][0], r"^[a-f0-9]{64}$")
+        self.assertEqual((extra["verified_entries"], extra["other_entries"]), (2, 1))
+        selector = next(p for p in extra["pages"] if p["name"] == "other")["selector_argv"]
+        row, = run([*check, *selector], 8)["page"]["rows"]
+        intents = native("--token", token, "draft", "show", "case1")["intents"]
+        self.assertEqual(row["entry"], intents[0]["entry"])
+        self.assertEqual(row["entry_digest"], extra["extra_sample"][0])
+        self.assertEqual((row["scoped_legs"], row["first_leg"]["signed_minor"]), (2, "102"))
+        self.assertEqual(run([*check, "--ledger-all"], 8)["detail"]["other"], [row])
 
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_grouped_csv_rehearsal_pins_format_original_and_draft_readback(self):
