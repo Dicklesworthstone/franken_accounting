@@ -2197,6 +2197,7 @@ fn a_restatement_case_restates_a_locked_periods_posting_under_independent_approv
     // Lock December under its one approval (Appendix C: Closed Lock W(close, 1)).
     let lock = book
         .plan_transition(
+            &close,
             "FY2025-P12",
             PeriodTransition::Lock,
             PRINCIPAL,
@@ -2520,6 +2521,7 @@ fn a_policy_change_retrospective_case_restates_a_locked_periods_posting_under_in
     .unwrap();
     let lock = book
         .plan_transition(
+            &close,
             "FY2025-P12",
             PeriodTransition::Lock,
             PRINCIPAL,

@@ -506,6 +506,7 @@ fn statement_diff_bundle_counts_migration_only_after_finalize_at_each_source_fro
     let lock = fixture
         .book
         .plan_transition(
+            &close,
             opening,
             PeriodTransition::Lock,
             PRINCIPAL,

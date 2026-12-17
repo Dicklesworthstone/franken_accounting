@@ -262,7 +262,10 @@ fn resident_open_item_facade_preserves_admission_and_does_not_wait_for_its_memo(
         .admit_report(&selection, None)
         .unwrap()
         .unwrap();
-    let expected = book.open_items_report(None, Some(at)).unwrap();
+    let expected = book
+        .open_items_report(&reader, None, Some(at))
+        .unwrap()
+        .unwrap();
     assert_eq!(open_item_work(&book).0, Some(at));
     assert_eq!(open_item_work(&book).1.snapshot_reads, 1);
     assert_eq!(book.open_items(None, Some(at)).unwrap(), expected.items);
@@ -270,10 +273,20 @@ fn resident_open_item_facade_preserves_admission_and_does_not_wait_for_its_memo(
     assert_eq!(open_item_work(&book).1.entries_decoded, 0);
 
     let held = with_store!(&book.store, core => core.open_item_history.lock().unwrap());
-    assert_eq!(book.open_items_report(None, Some(at)).unwrap(), expected);
+    assert_eq!(
+        book.open_items_report(&reader, None, Some(at))
+            .unwrap()
+            .unwrap(),
+        expected
+    );
     assert_eq!(book.open_items(None, Some(at)).unwrap(), expected.items);
     drop(held);
-    assert_eq!(book.open_items_report(None, Some(at)).unwrap(), expected);
+    assert_eq!(
+        book.open_items_report(&reader, None, Some(at))
+            .unwrap()
+            .unwrap(),
+        expected
+    );
     assert_eq!(open_item_work(&book).1.snapshot_reads, 0);
     assert_eq!(book.head().unwrap(), at);
 }
@@ -302,7 +315,8 @@ fn resident_effective_open_item_facade_shares_aging_and_keeps_nonblocking_fallba
         ).unwrap()
     });
     let aged = book
-        .effective_date_aging(None, through, Some(at), &buckets)
+        .effective_date_aging(&read_cap, None, through, Some(at), &buckets)
+        .unwrap()
         .unwrap();
     assert_eq!(aged, literal);
     assert_eq!(open_item_work(&book).1.snapshot_reads, 0);
@@ -318,13 +332,15 @@ fn resident_effective_open_item_facade_shares_aging_and_keeps_nonblocking_fallba
         snapshot
     );
     assert_eq!(
-        book.effective_date_aging(None, through, Some(at), &buckets)
+        book.effective_date_aging(&read_cap, None, through, Some(at), &buckets)
+            .unwrap()
             .unwrap(),
         aged
     );
     drop(held);
     assert_eq!(
-        book.effective_date_aging(None, through, Some(at), &buckets)
+        book.effective_date_aging(&read_cap, None, through, Some(at), &buckets)
+            .unwrap()
             .unwrap(),
         aged
     );

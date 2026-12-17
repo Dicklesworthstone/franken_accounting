@@ -119,7 +119,7 @@ fn authenticate_entry(index: usize, leaf: &Leaf, entry: &Entry) -> Outcome<()> {
             .canonical_bytes()
             .map_err(fa_model::EntryError::Encode)?
             != leaf.envelope_bytes
-        || entry.proposal.canonical_bytes()?.len() != leaf.proposal_len
+        || entry.proposal_bytes()?.len() != leaf.proposal_len
     {
         return Ok(Err(refusal(format!(
             "leaf {index} disagrees with its authoritative entry payload"

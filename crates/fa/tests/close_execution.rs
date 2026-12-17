@@ -703,9 +703,11 @@ fn close_run_preflights_transition_inputs_then_returns_a_fresh_unexecuted_plan()
         assert_eq!(fixture.book.head().unwrap(), before);
     }
     for (task, principal) in [("expenses", CLOSER), ("soft-close", OTHER_PLANNER)] {
+        let planner_cap = fa_policy::Capability::embedded(principal, &["close"]).unwrap();
         let plan = fixture
             .book
             .plan_transition(
+                &planner_cap,
                 PERIOD,
                 PeriodTransition::SoftClose,
                 principal,

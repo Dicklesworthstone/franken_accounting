@@ -859,13 +859,28 @@ impl Book {
     }
 
     /// Certify any supported report with the original TimeEvidence frontier
-    /// and tick brackets attached to its resolved historical sequence.
+    /// and tick brackets attached to its resolved historical sequence (Doctrine 8).
     pub fn certify_report_at_instant(
         &self,
+        capability: &fa_policy::Capability,
         selection: crate::ReportSelection,
         requested_utc_ns: u64,
     ) -> Outcome<crate::CertifiedReport> {
-        with_store!(&self.store, core => core.certify_report_at_instant(&self.purposes(), selection, requested_utc_ns))
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let instant = match with_store!(&self.store, core => core.resolve_known_at_instant(&scope.purposes, requested_utc_ns))?
+        {
+            Ok(instant) => instant,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if let Err(refusal) =
+            scope.admit_report(&selection, Some(CommitSeq(instant.resolution.frontier)))?
+        {
+            return Ok(Err(refusal));
+        }
+        with_store!(&self.store, core => core.certify_report_at_instant(&scope.purposes, selection, requested_utc_ns))
     }
 
     /// Replay the report family and exact historical output selected by a

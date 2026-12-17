@@ -616,3 +616,62 @@ fn run_bodies_rejects_foreign_book_body() {
         refused.message
     );
 }
+
+#[test]
+fn complete_balance_proof_authenticates_v2_scope_aware_book_controls() {
+    let mut control_proposal = payload(1, 0, Vec::new());
+    control_proposal.class = EntryClass::SCHEMA_CONTROL;
+    control_proposal.origin = EntryOrigin::Control {
+        control_kind: ControlKind::CHART_INSTALL,
+        spec_body_digest: [0x22; 32],
+    };
+    control_proposal.control = Some(ControlPayload::SchemaChange {
+        kind: 1,
+        canonical_bytes: vec![1, 2, 3],
+    });
+    let v2_control = control_proposal
+        .seal_v2(None, Vec::new(), None)
+        .expect("seal v2 undated book control");
+    assert_eq!(
+        v2_control.schema_major(),
+        fa_model::SCHEMA_MAJOR_SCOPE_AWARE
+    );
+    assert_ne!(
+        v2_control.proposal_bytes().unwrap().len(),
+        v2_control.proposal.canonical_bytes().unwrap().len(),
+        "v2 undated proposal must differ in length from v1 encoding"
+    );
+
+    let journal = Journal::from_records(
+        BOOK,
+        CommitSeq(2),
+        vec![
+            (VId(1), v2_control, CommitSeq(1)),
+            posting(2, 100, VId(10), 1, 500),
+        ],
+    )
+    .expect("journal with v2 book control");
+    let empty = BTreeMap::new();
+    let proof = journal
+        .balance_proof_complete_auto(VId(10), 1, None, &empty)
+        .expect("notary io")
+        .expect("complete v3 balance proof must authenticate v2 undated book control");
+    let verified = fa_verify::verify_balance(&proof, &anchor(&journal))
+        .expect("offline fa-verify must verify v3 balance proof carrying v2 undated book control");
+    assert_eq!((verified.claim.debits, verified.claim.credits), (500, 0));
+
+    // Planted negative: a v2 leaf whose recorded proposal_len is mutated to the
+    // stale v1 length must still be refused by authenticate_entry.
+    let mut tampered = journal.clone();
+    tampered.leaves[0].proposal_len += 3;
+    let err = tampered
+        .balance_proof_complete_auto(VId(10), 1, None, &empty)
+        .expect("notary io")
+        .expect_err("tampered v2 proposal_len must refuse");
+    assert!(
+        err.message
+            .contains("leaf 0 disagrees with its authoritative entry payload"),
+        "unexpected refusal: {}",
+        err.message
+    );
+}

@@ -18,14 +18,27 @@ impl Book {
     }
 
     /// Fold open items together with the account metadata visible at the same
-    /// sequence. The resolved coordinate and optional account filter are part
-    /// of the report, so historical rendering never consults today's chart.
+    /// sequence (Doctrine 8). The resolved coordinate and optional account
+    /// filter are part of the report, so historical rendering never consults
+    /// today's chart.
     pub fn open_items_report(
         &self,
+        capability: &fa_policy::Capability,
         account: Option<VId>,
         known_at: Option<CommitSeq>,
-    ) -> Result<crate::OpenItemsReport, BookError> {
-        with_store!(&self.store, core => core.open_items_report(&self.purposes(), account, known_at))
+    ) -> Outcome<crate::OpenItemsReport> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq =
+            match scope.admit_report(&crate::ReportSelection::OpenItems { account }, known_at)? {
+                Ok(seq) => seq,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        Ok(Ok(
+            with_store!(&self.store, core => core.open_items_report(&scope.purposes, account, Some(seq)))?,
+        ))
     }
 
     /// Fold cost-basis lots and `RELIEVES {quantity, cost}` edges for an `AnyUnit` account (plan §6.5, `fa-2ly`, Doctrine 8).
@@ -380,16 +393,28 @@ impl Book {
         ))?))
     }
 
-    /// Group historical open amounts into explicit age bands by effective date.
+    /// Group historical open amounts into explicit age bands by effective date
+    /// (Doctrine 8).
     pub fn effective_date_aging(
         &self,
+        capability: &fa_policy::Capability,
         account: Option<VId>,
         effective_through: DateDay,
         known_at: Option<CommitSeq>,
         buckets: &crate::AgingBuckets,
-    ) -> Result<crate::EffectiveDateAging, BookError> {
-        with_store!(&self.store, core => core.effective_date_aging(
-            &self.purposes(), account, effective_through, known_at, buckets
+    ) -> Outcome<crate::EffectiveDateAging> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_as_of(effective_through, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.effective_date_aging(
+                &scope.purposes, account, effective_through, Some(seq), buckets
+            ))?,
         ))
     }
 

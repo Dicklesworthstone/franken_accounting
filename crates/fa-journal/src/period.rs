@@ -1657,6 +1657,56 @@ fn admit_transition<V: asupersync::fs::Vfs + Clone>(
     Ok(Ok(calendar_period))
 }
 
+/// Capability and coordinate admission for read-only period transition planning
+/// ([`plan_transition`], Doctrine 8). Admits either direct transition authority
+/// ([`admit_transition`]) or a read-only session authorized for
+/// [`EntryClass::PERIOD_CONTROL`] over `period_code` at the current head before
+/// observing any period payload.
+pub fn admit_transition_plan<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    period_code: &str,
+    transition: PeriodTransition,
+    principal: VId,
+    capability: &Capability,
+) -> Outcome<()> {
+    let steward = policy::steward()?;
+    let name = transition_name(transition);
+    let op = steward.transition_op("PeriodControl", name).ok_or_else(|| {
+        KernelError::Corrupt(format!(
+            "sod_policy.toml registers no PeriodControl {name} rule; the transition is refused, never unconstrained"
+        ))
+    })?;
+    if capability.holds(op) || !capability.holds(fa_policy::Op::Read) {
+        return Ok(
+            admit_transition(db, book, period_code, transition, principal, capability)?.map(|_| ()),
+        );
+    }
+    let calendar_period = policy::calendar_period(book, period_code);
+    let reached = [period_code];
+    let through = calendar_period.as_ref().map(PeriodDef::last_day);
+    if let Err(denial) = fa_policy::admit_read(capability, principal, book.book_id).and_then(|()| {
+        fa_policy::reach_class(
+            capability,
+            &fa_policy::Reach {
+                branch: Some(Id128::TRUNK),
+                observes: fa_policy::Observes::Head,
+                periods: Some(&reached),
+                through,
+                accounts: None,
+            },
+            None,
+            EntryClass::PERIOD_CONTROL,
+        )
+    }) {
+        return Ok(Err(policy::refusal(&denial)));
+    }
+    if let Err(refusal) = policy::current_at(db, book, capability)? {
+        return Ok(Err(refusal));
+    }
+    Ok(Ok(()))
+}
+
 /// Read the selected period version for a transition's generated request key.
 /// Apply the same current authority and reach as the transition before reading
 /// the period row; direct writes additionally require [`fa_policy::admit_direct_write`]

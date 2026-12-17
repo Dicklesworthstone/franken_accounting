@@ -477,8 +477,16 @@ fn generic_certificates_replay_exact_reports_and_retain_each_report_family() {
         ReportOutput::ExplainBalance(Box::new(
             book.explain_balance(cash, "FY2026-P03", Some(at)).unwrap(),
         )),
-        ReportOutput::OpenItems(book.open_items_report(Some(cash), Some(at)).unwrap()),
-        ReportOutput::OpenItems(book.open_items_report(None, Some(at)).unwrap()),
+        ReportOutput::OpenItems(
+            book.open_items_report(&producer, Some(cash), Some(at))
+                .unwrap()
+                .unwrap(),
+        ),
+        ReportOutput::OpenItems(
+            book.open_items_report(&producer, None, Some(at))
+                .unwrap()
+                .unwrap(),
+        ),
     ];
     let selections = [
         ReportSelection::ExplainBalance {
@@ -774,12 +782,18 @@ fn report_replay_keeps_historical_account_metadata_and_status_refuses_rebinding(
             .unwrap();
     let after = book.head().unwrap();
     assert!(after > at);
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     assert_eq!(
-        book.open_items_report(Some(cash), None).unwrap().accounts[&cash].name,
+        book.open_items_report(&read_cap, Some(cash), None)
+            .unwrap()
+            .unwrap()
+            .accounts[&cash]
+            .name,
         "Changed Cash"
     );
     assert_eq!(
-        book.open_items_report(Some(cash), Some(at))
+        book.open_items_report(&read_cap, Some(cash), Some(at))
+            .unwrap()
             .unwrap()
             .accounts[&cash]
             .name,
@@ -934,7 +948,7 @@ fn generic_instant_certificates_preserve_the_original_sequence_and_tick_brackets
         },
     ] {
         let result = book
-            .certify_report_at_instant(selection.clone(), base + 105)
+            .certify_report_at_instant(&producer, selection.clone(), base + 105)
             .unwrap()
             .unwrap();
         let time = result.certificate.time_selection.as_ref().unwrap();

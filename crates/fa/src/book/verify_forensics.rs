@@ -26,14 +26,25 @@ impl Book {
         ))
     }
 
-    /// Compare immutable leg mirrors and topology with canonical entry payloads.
-    /// `None` selects the current head; an explicit sequence checks that prefix.
-    /// Drift is reported without changing the book.
+    /// Compare immutable leg mirrors and topology with canonical entry payloads
+    /// (Doctrine 8). `None` selects the current head; an explicit sequence
+    /// checks that prefix. Drift is reported without changing the book.
     pub fn verify_projections(
         &self,
+        capability: &fa_policy::Capability,
         known_at: Option<CommitSeq>,
-    ) -> Result<fa_journal::ProjectionVerification, BookError> {
-        with_store!(&self.store, core => core.verify_projections(&self.purposes(), known_at))
+    ) -> Outcome<fa_journal::ProjectionVerification> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.verify_projections(&scope.purposes, Some(seq)))?,
+        ))
     }
 
     /// Preview an explicit leg-projection recovery without writing (fa-avx):
@@ -122,9 +133,19 @@ impl Book {
         ))
     }
 
-    /// Compare every posted leg's `applied` mirror with the open-item fold.
-    pub fn verify_open_items(&self) -> Result<OpenItemVerification, BookError> {
-        with_store!(&self.store, core => core.verify_open_items(&self.purposes()))
+    /// Compare every posted leg's `applied` mirror with the open-item fold
+    /// (Doctrine 8).
+    pub fn verify_open_items(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<OpenItemVerification> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.verify_open_items(&scope.purposes))?,
+        ))
     }
 
     /// Refold every limited account's `LimitCell` from the journal and
@@ -388,16 +409,31 @@ impl Book {
 
     /// Run a registered Lantern procedure over the trunk as known at
     /// `known_at` (the head when `None`) and, for the historical folds,
-    /// through `effective_through`: a pure read (plan §11), refused at the
-    /// first charge past `budget` (fa-1tvm).
+    /// through `effective_through`: a pure read (plan §11, Doctrine 8),
+    /// refused at the first charge past `budget` (fa-1tvm).
     pub fn run_procedure(
         &self,
+        capability: &fa_policy::Capability,
         procedure: &dyn fa_lantern::Procedure,
         known_at: Option<CommitSeq>,
         effective_through: Option<fa_time::DateDay>,
         budget: Option<u64>,
-    ) -> Result<fa_lantern::ProcedureRun, BookError> {
-        with_store!(&self.store, core => core.run_procedure(&self.purposes(), procedure, known_at, effective_through, budget))
+    ) -> Outcome<fa_lantern::ProcedureRun> {
+        let scope = match self.read_scope_in(&self.root, capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(with_store!(&self.store, core => core.run_procedure(
+            &scope.purposes,
+            procedure,
+            Some(seq),
+            effective_through,
+            budget,
+        ))?))
     }
 
     /// Keep the supporting calculation, including funded maturity schedules
@@ -414,14 +450,15 @@ impl Book {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        if let Err(refusal) = scope.admit_whole_book(known_at)? {
-            return Ok(Err(refusal));
-        }
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         Ok(Ok(
             with_store!(&self.store, core => core.run_procedure_detailed(
                 &scope.purposes,
                 procedure,
-                known_at,
+                Some(seq),
                 effective_through,
                 budget,
             ))?,

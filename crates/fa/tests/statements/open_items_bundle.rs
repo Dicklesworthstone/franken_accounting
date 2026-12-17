@@ -232,9 +232,10 @@ fn instant_open_item_bundles_keep_the_original_authenticated_time_bucket() {
     let selection = fa::ReportSelection::OpenItems {
         account: Some(account_vid(fixture.book.context().book_id, "1000")),
     };
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let original = fixture
         .book
-        .certify_report_at_instant(selection.clone(), instant + 105)
+        .certify_report_at_instant(&read_cap, selection.clone(), instant + 105)
         .unwrap()
         .unwrap()
         .certificate;
@@ -248,7 +249,7 @@ fn instant_open_item_bundles_keep_the_original_authenticated_time_bucket() {
     tick(&mut fixture.book, instant + 120, true);
     let bounded = fixture
         .book
-        .certify_report_at_instant(selection, instant + 105)
+        .certify_report_at_instant(&read_cap, selection, instant + 105)
         .unwrap()
         .unwrap()
         .certificate;

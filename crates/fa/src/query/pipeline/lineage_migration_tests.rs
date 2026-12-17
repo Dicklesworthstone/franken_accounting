@@ -60,6 +60,7 @@ fn stage(f: &mut Fixture) -> (RunBody, EntryRef, CommitSeq) {
     let lock = f
         .book
         .plan_transition(
+            &closer,
             "FY2026-OPEN",
             PeriodTransition::Lock,
             PRINCIPAL,

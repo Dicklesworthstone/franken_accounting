@@ -2863,3 +2863,372 @@ fn doctrine_8_gates_all_ten_mission_48_migrated_book_reads() {
             .is_ok()
     );
 }
+
+#[test]
+fn doctrine_8_gates_all_seven_mission_49_migrated_book_reads() {
+    let (mut book, _usd, day, _entry_vid) = certified_fixture();
+    let principal = VId(1);
+    let other_principal = VId(2);
+    let cash = account_vid(book.context().book_id, "1000");
+
+    // Record two corroborated TimeEvidence ticks around a post so
+    // `certify_report_at_instant` exercises upper-bracket frontier admission.
+    let base_ns = fa_time::UtcInstant::parse("2026-03-15T00:00:00Z")
+        .unwrap()
+        .unix_ns();
+    let _lower = certificate_tick(&mut book, base_ns + 100, true);
+    let before_upper = book.head().unwrap();
+    let _upper = certificate_tick(&mut book, base_ns + 110, true);
+    let head = book.head().unwrap();
+
+    let no_read_cap = Capability::embedded(principal, &["post"]).unwrap();
+    let read_cap = Capability::embedded(principal, &["read"]).unwrap();
+    let close_cap = Capability::embedded(principal, &["close"]).unwrap();
+    let agent_read_cap = Capability::new(
+        principal,
+        fa_policy::Profile::Agent,
+        &[fa_policy::Op::Read],
+        principal,
+    )
+    .unwrap();
+    let agent_post_cap = Capability::new(
+        principal,
+        fa_policy::Profile::Agent,
+        &[fa_policy::Op::Post],
+        principal,
+    )
+    .unwrap();
+    let account_scoped_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_accounts(&["1000"])
+        .unwrap();
+    let p03_only_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_periods(&["FY2026-P03"])
+        .unwrap();
+    let p04_only_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_periods(&["FY2026-P04"])
+        .unwrap();
+    let p04_close_cap = Capability::embedded(principal, &["close"])
+        .unwrap()
+        .for_periods(&["FY2026-P04"])
+        .unwrap();
+    let original_only_read_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_classes(&[fa_model::EntryClass::ORIGINAL])
+        .unwrap();
+    let capped_seq_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .known_at_most(CommitSeq(head.0.saturating_sub(1)));
+    let before_upper_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .known_at_most(before_upper);
+
+    let buckets = crate::AgingBuckets::thirty_day();
+    let proc = fa_lantern::jet::RoundAmounts::new().unwrap();
+    let explain_p03 = crate::ReportSelection::ExplainBalance {
+        account: cash,
+        period: "FY2026-P03".into(),
+    };
+    let open_items_sel = crate::ReportSelection::OpenItems {
+        account: Some(cash),
+    };
+
+    // 1. Missing required op -> FA-REF-011 before storage observation on all 7 methods.
+    assert_eq!(
+        book.verify_open_items(&no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_projections(&no_read_cap, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.run_procedure(&no_read_cap, &proc, None, None, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.effective_date_aging(&no_read_cap, None, day, None, &buckets)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.open_items_report(&no_read_cap, None, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.certify_report_at_instant(&no_read_cap, explain_p03.clone(), base_ns + 105)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.plan_transition(
+            &no_read_cap,
+            "FY2026-P03",
+            PeriodTransition::SoftClose,
+            principal,
+            1,
+            b"m49-no-op",
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "FA-REF-011"
+    );
+
+    // 2. Scope, class, holder, profile, and frontier caveats -> refused before observation.
+    assert_eq!(
+        book.verify_open_items(&account_scoped_cap)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_projections(&account_scoped_cap, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_projections(&capped_seq_cap, Some(head))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.run_procedure(&account_scoped_cap, &proc, None, None, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.run_procedure(&capped_seq_cap, &proc, Some(head), None, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.effective_date_aging(&p04_only_cap, None, day, None, &buckets)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.effective_date_aging(&capped_seq_cap, None, day, Some(head), &buckets)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.open_items_report(&account_scoped_cap, Some(cash), None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.open_items_report(&capped_seq_cap, None, Some(head))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.certify_report_at_instant(&p04_only_cap, explain_p03.clone(), base_ns + 105)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.certify_report_at_instant(&before_upper_cap, explain_p03.clone(), base_ns + 105)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.certify_report_at_instant(&p03_only_cap, open_items_sel.clone(), base_ns + 105)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.plan_transition(
+            &close_cap,
+            "FY2026-P03",
+            PeriodTransition::SoftClose,
+            other_principal,
+            1,
+            b"m49-wrong-holder",
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.plan_transition(
+            &p04_close_cap,
+            "FY2026-P03",
+            PeriodTransition::SoftClose,
+            principal,
+            1,
+            b"m49-wrong-period",
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.plan_transition(
+            &original_only_read_cap,
+            "FY2026-P03",
+            PeriodTransition::SoftClose,
+            principal,
+            1,
+            b"m49-wrong-class",
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.plan_transition(
+            &capped_seq_cap,
+            "FY2026-P03",
+            PeriodTransition::SoftClose,
+            principal,
+            1,
+            b"m49-capped-head",
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.plan_transition(
+            &agent_post_cap,
+            "FY2026-P03",
+            PeriodTransition::SoftClose,
+            principal,
+            1,
+            b"m49-agent-post",
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "FA-REF-013"
+    );
+
+    // 3. Positive: authorized calls succeed across all 7 methods (including both
+    // direct transition authority and read-only human/agent preview on plan_transition).
+    assert!(
+        book.verify_open_items(&read_cap)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+    assert!(
+        book.verify_projections(&read_cap, Some(head))
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+    assert_eq!(
+        book.run_procedure(&read_cap, &proc, Some(head), None, None)
+            .unwrap()
+            .unwrap()
+            .coordinate
+            .known_at,
+        head
+    );
+    assert_eq!(
+        book.effective_date_aging(&read_cap, None, day, Some(head), &buckets)
+            .unwrap()
+            .unwrap()
+            .known_at,
+        head
+    );
+    assert_eq!(
+        book.open_items_report(&read_cap, Some(cash), Some(head))
+            .unwrap()
+            .unwrap()
+            .known_at,
+        head
+    );
+    assert!(
+        book.certify_report_at_instant(&p03_only_cap, explain_p03, base_ns + 105)
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        book.certify_report_at_instant(&read_cap, open_items_sel, base_ns + 105)
+            .unwrap()
+            .is_ok()
+    );
+    assert!(
+        book.plan_transition(
+            &close_cap,
+            "FY2026-P03",
+            PeriodTransition::SoftClose,
+            principal,
+            1,
+            b"m49-close-ok",
+        )
+        .unwrap()
+        .is_ok()
+    );
+    assert!(
+        book.plan_transition(
+            &p03_only_cap,
+            "FY2026-P03",
+            PeriodTransition::SoftClose,
+            principal,
+            1,
+            b"m49-read-preview-ok",
+        )
+        .unwrap()
+        .is_ok()
+    );
+    assert!(
+        book.plan_transition(
+            &agent_read_cap,
+            "FY2026-P03",
+            PeriodTransition::SoftClose,
+            principal,
+            1,
+            b"m49-agent-read-ok",
+        )
+        .unwrap()
+        .is_ok()
+    );
+}

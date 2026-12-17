@@ -482,11 +482,14 @@ fn observe_month_snapshot(
     let buckets = AgingBuckets::thirty_day();
     let ar_vid = account_vid(book_id, accounts::AR);
     let ap_vid = account_vid(book_id, accounts::FOREIGN_AP);
+    let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
     let ar_report = book
-        .effective_date_aging(Some(ar_vid), month_end, None, &buckets)
+        .effective_date_aging(&read_cap, Some(ar_vid), month_end, None, &buckets)
+        .unwrap()
         .unwrap();
     let ap_report = book
-        .effective_date_aging(Some(ap_vid), month_end, None, &buckets)
+        .effective_date_aging(&read_cap, Some(ap_vid), month_end, None, &buckets)
+        .unwrap()
         .unwrap();
 
     MonthSnapshot {

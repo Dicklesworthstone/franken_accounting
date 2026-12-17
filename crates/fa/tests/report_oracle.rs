@@ -1228,11 +1228,13 @@ fn report_families_match_reference_oracle_across_multiseed_campaign_and_kill_pla
         let ar_vid = account_vid(book_id, "1100");
         let prod_aging = book
             .effective_date_aging(
+                &cap(PRINCIPAL, &["read"]),
                 Some(ar_vid),
                 p2_end_inclusive,
                 Some(head_seq),
                 &aging_buckets,
             )
+            .unwrap()
             .unwrap();
         let prod_recon = book
             .reconcile_effective_date_aging(

@@ -1837,9 +1837,10 @@ fn instant_dimension_bundles_pin_hierarchy_to_resolved_sequence_not_tick_frontie
         "cost_center",
         "TOP",
     );
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let open = fixture
         .book
-        .certify_report_at_instant(selection.clone(), base + 105)
+        .certify_report_at_instant(&read_cap, selection.clone(), base + 105)
         .unwrap()
         .unwrap();
     tick(&mut fixture.book, base + 110, true);
@@ -1854,7 +1855,7 @@ fn instant_dimension_bundles_pin_hierarchy_to_resolved_sequence_not_tick_frontie
     tick(&mut fixture.book, base + 120, true);
     let closed = fixture
         .book
-        .certify_report_at_instant(selection.clone(), base + 105)
+        .certify_report_at_instant(&read_cap, selection.clone(), base + 105)
         .unwrap()
         .unwrap();
     assert_eq!(open.certificate.known_at, closed.certificate.known_at);
@@ -1889,7 +1890,7 @@ fn instant_dimension_bundles_pin_hierarchy_to_resolved_sequence_not_tick_frontie
     }
     let current = fixture
         .book
-        .certify_report_at_instant(selection, base + 120)
+        .certify_report_at_instant(&read_cap, selection, base + 120)
         .unwrap()
         .unwrap();
     let verified = verify_dimension_bundle(

@@ -557,7 +557,8 @@ pub(super) fn run_explain_balance_resolves_the_account_at_the_requested_sequence
         "{refused}"
     );
     assert_eq!(refused.exit(), fa_journal::exit::USAGE);
-    let historical_items = book.open_items_report(Some(cash), Some(before_chart));
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+    let historical_items = book.open_items_report(&read_cap, Some(cash), Some(before_chart));
     assert!(matches!(
         historical_items,
         Err(BookError::Registers(
@@ -581,7 +582,8 @@ pub(super) fn run_explain_balance_resolves_the_account_at_the_requested_sequence
         ));
     }
     let empty_items = book
-        .open_items_report(Some(cash), Some(installed.recorded_at))
+        .open_items_report(&read_cap, Some(cash), Some(installed.recorded_at))
+        .unwrap()
         .unwrap();
     assert_eq!(empty_items.accounts[&cash].name, "Cash");
     assert!(empty_items.items.is_empty());

@@ -63,24 +63,41 @@ impl Book {
         }))
     }
 
-    /// Plan a transition without committing: the book authenticates the
-    /// sealed proposal, period basis and policy epoch. Approvers bind its
-    /// `proposal_digest`; [`Book::transition_planned`] commits that same
-    /// transition under independently checked current authority.
-    /// An Open from this read-only method is proposal-only. Use
-    /// [`Book::plan_open_transition`] to rehearse the scheduled monetary
-    /// effects required before an opening can be published.
+    /// Plan a transition without committing (Doctrine 8): the book admits
+    /// direct transition authority or read-only `PeriodControl` scope before
+    /// reading the period row, then authenticates the sealed proposal, period
+    /// basis and policy epoch. Approvers bind its `proposal_digest`;
+    /// [`Book::transition_planned`] commits that same transition under
+    /// independently checked current authority. An Open from this read-only
+    /// method is proposal-only. Use [`Book::plan_open_transition`] to rehearse
+    /// the scheduled monetary effects required before an opening can be
+    /// published.
     #[allow(clippy::too_many_arguments)]
     pub fn plan_transition(
         &self,
+        capability: &fa_policy::Capability,
         period_code: &str,
         t: PeriodTransition,
         principal: VId,
         reason_code: u16,
         idempotency_key: &[u8],
     ) -> Outcome<fa_journal::TransitionPlan> {
+        let purposes = self.purposes();
+        let admitted = with_store!(&self.store, core => core.query(&purposes, |db, book| {
+            Ok(fa_journal::period::admit_transition_plan(
+                db,
+                book,
+                period_code,
+                t,
+                principal,
+                capability,
+            )?)
+        }))?;
+        if let Err(refusal) = admitted {
+            return Ok(Err(refusal));
+        }
         with_store!(&self.store, core => core.plan_transition(
-            &self.purposes(), period_code, t, principal, reason_code, idempotency_key,
+            &purposes, period_code, t, principal, reason_code, idempotency_key,
         ))
     }
 
