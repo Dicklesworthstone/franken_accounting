@@ -298,8 +298,9 @@ fn leaf<'a>(
 }
 
 /// Both folds are consumed and partitioned once. No per-account journal scan,
-/// and no full source clone per account. Bounds apply even to omitted rows;
-/// omission is never a way to hide malformed source data or bypass a limit.
+/// and no full source clone per account. Structural validation applies even to
+/// omitted rows so omission never hides malformed source data; the detail-row
+/// cap applies to the selected account scope (fa-7mhm).
 fn partition(
     book_id: Id128,
     request: AgingPortfolioRequest,
@@ -322,18 +323,51 @@ fn partition(
             "portfolio sources disagree on book, coordinates or buckets",
         ));
     }
-    let row_count = [
-        aging.items.len(),
-        aging.cells.len(),
-        aging.totals.len(),
-        control.rows.len(),
-    ]
-    .into_iter()
-    .chain(aging.items.iter().map(|row| row.item.applications.len()))
-    .try_fold(0usize, |sum, n| sum.checked_add(n));
-    if row_count.is_none_or(|n| n > MAX_AGING_PORTFOLIO_ROWS) {
-        return Ok(Err(selection_error(
-            "complete portfolio source exceeds 100000 detail rows",
+    let mut selected_rows = 0usize;
+    let mut add_selected = |count: usize| -> Option<()> {
+        selected_rows = selected_rows.checked_add(count)?;
+        Some(())
+    };
+    let within_cap = control
+        .rows
+        .iter()
+        .filter(|row| chosen.contains(&row.account))
+        .try_for_each(|_| add_selected(1))
+        .and_then(|()| {
+            aging
+                .totals
+                .iter()
+                .filter(|row| chosen.contains(&row.account))
+                .try_for_each(|_| add_selected(1))
+        })
+        .and_then(|()| {
+            aging
+                .cells
+                .iter()
+                .filter(|row| chosen.contains(&row.account))
+                .try_for_each(|_| add_selected(1))
+        })
+        .and_then(|()| {
+            aging
+                .items
+                .iter()
+                .filter(|row| chosen.contains(&row.item.account))
+                .try_for_each(|row| {
+                    add_selected(1)?;
+                    add_selected(row.item.applications.len())
+                })
+        })
+        .is_some()
+        && selected_rows <= MAX_AGING_PORTFOLIO_ROWS;
+    if !within_cap {
+        return Ok(Err(Refusal::new(
+            fa_journal::refusal::code::STRUCTURE,
+            exit::USAGE,
+            format!(
+                "selected portfolio scope exceeds MAX_AGING_PORTFOLIO_ROWS ({MAX_AGING_PORTFOLIO_ROWS} detail rows)"
+            ),
+            "plan §5.6–§5.7; fa-7mhm (post-filter portfolio detail row cap)",
+            "narrow AgingAccountScope::Selected to fewer accounts or reconcile accounts individually",
         )));
     }
     let mut parts: BTreeMap<VId, Partition> = chosen

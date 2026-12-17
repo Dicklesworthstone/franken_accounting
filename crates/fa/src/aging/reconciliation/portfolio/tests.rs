@@ -391,3 +391,104 @@ fn allocation_entries_into_ar_and_ap_reconcile_in_single_account_and_portfolio_a
     assert_eq!(ap_recon.rows()[0].open_net, -120);
     assert_eq!(ap_recon.rows()[0].difference, 0);
 }
+
+#[test]
+fn portfolio_row_cap_counts_after_filtering_and_enforces_exact_boundaries() {
+    let mut h = Harness::new();
+    h.post("ar-inv", "2026-03-01", h.usd, ("ar", "sales"), 100, None);
+    h.post("ap-bill", "2026-03-02", h.usd, ("expense", "ap"), 50, None);
+    let (chart, base_aging, base_control) = h.sources();
+    let ar_id = h.id("ar");
+    let ap_id = h.id("ap");
+    let request = normalize(
+        &AgingPortfolioRequest {
+            scope: AgingAccountScope::Selected(vec![ar_id]),
+            ..h.request()
+        },
+        h.head(),
+    )
+    .unwrap();
+    let ids = selected(&chart, &request.scope).unwrap();
+    let dummy_app = fa_registers::Application {
+        entry: VId(9_999),
+        ordinal: 0,
+        amount: 1,
+        recorded_at: CommitSeq(1),
+        live: false,
+    };
+
+    // Base detail rows for selected `ar`: 1 control + 1 total + 1 cell + 1 item = 4.
+    // Unselected `ap` holding > MAX_AGING_PORTFOLIO_ROWS rows must NOT block `Selected([ar])`.
+    let mut unselected_heavy = base_aging.clone();
+    let ap_item = unselected_heavy
+        .items
+        .iter_mut()
+        .find(|item| item.item.account == ap_id)
+        .expect("ap open item");
+    ap_item
+        .item
+        .applications
+        .resize(MAX_AGING_PORTFOLIO_ROWS + 5, dummy_app.clone());
+    let report = partition(
+        h.book.context().book_id,
+        request.clone(),
+        chart.accounts(),
+        &ids,
+        unselected_heavy,
+        base_control.clone(),
+        &h.book.context().units,
+    )
+    .unwrap()
+    .expect("unselected rows above cap must not fail a narrow selection");
+    assert_eq!(report.accounts().len(), 1);
+    assert_eq!(report.accounts()[0].account().code, "ar");
+    assert!(report.is_reconciled());
+
+    // Exact boundary check on selected `ar` at cap-1, cap, and cap+1.
+    let base_selected_rows = 4usize;
+    for (target_rows, expect_ok) in [
+        (MAX_AGING_PORTFOLIO_ROWS - 1, true),
+        (MAX_AGING_PORTFOLIO_ROWS, true),
+        (MAX_AGING_PORTFOLIO_ROWS + 1, false),
+    ] {
+        let mut aging = base_aging.clone();
+        let ar_item = aging
+            .items
+            .iter_mut()
+            .find(|item| item.item.account == ar_id)
+            .expect("ar open item");
+        ar_item
+            .item
+            .applications
+            .resize(target_rows - base_selected_rows, dummy_app.clone());
+        let outcome = partition(
+            h.book.context().book_id,
+            request.clone(),
+            chart.accounts(),
+            &ids,
+            aging,
+            base_control.clone(),
+            &h.book.context().units,
+        )
+        .expect("capacity limit must return typed refusal, never KernelError");
+        if expect_ok {
+            let report = outcome.unwrap_or_else(|r| {
+                panic!("selected detail rows={target_rows} <= cap must be admitted: {r}")
+            });
+            assert!(report.is_reconciled());
+        } else {
+            let refusal = outcome
+                .expect_err("selected detail rows above MAX_AGING_PORTFOLIO_ROWS must refuse");
+            assert_eq!(refusal.code, fa_journal::refusal::code::STRUCTURE);
+            assert_eq!(refusal.exit, fa_journal::refusal::exit::USAGE);
+            assert!(
+                refusal.message.contains("MAX_AGING_PORTFOLIO_ROWS"),
+                "{refusal}"
+            );
+            assert!(
+                refusal.fix.contains("AgingAccountScope::Selected"),
+                "{refusal}"
+            );
+        }
+    }
+}

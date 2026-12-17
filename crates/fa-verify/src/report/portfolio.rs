@@ -228,21 +228,6 @@ pub(super) fn replay(
             "portfolio historical chart exceeds 4096 accounts",
         ));
     }
-    let row_count = [
-        aging.items.len(),
-        aging.cells.len(),
-        aging.totals.len(),
-        control_rows.len(),
-    ]
-    .into_iter()
-    .chain(aging.items.iter().map(|item| item.item.applications.len()))
-    .try_fold(0usize, |sum, n| sum.checked_add(n));
-    if row_count.is_none_or(|n| n > MAX_DETAIL_ROWS) {
-        return Err(failed(
-            "bounded_input",
-            "complete portfolio source exceeds 100000 detail rows",
-        ));
-    }
     let selected: BTreeSet<u128> = match &certificate.scope {
         AgingPortfolioScope::AllPosting => schema
             .accounts
@@ -262,6 +247,14 @@ pub(super) fn replay(
             accounts.iter().copied().collect()
         }
     };
+    if selected_detail_row_count(&selected, &aging, &control_rows)
+        .is_none_or(|n| n > MAX_DETAIL_ROWS)
+    {
+        return Err(failed(
+            "bounded_input",
+            "selected portfolio scope exceeds MAX_DETAIL_ROWS (100000 detail rows)",
+        ));
+    }
     // Partition complete source rows once. Even unselected rows must refer to
     // real posting accounts and registered units; selection is not validation.
     let leaf = |id: u128, unit: u32| -> Result<(), ReportError> {
@@ -424,4 +417,266 @@ fn encode(report: &VerifiedAgingPortfolio) -> Vec<u8> {
         .u8(u8::from(report.is_complete_and_reconciled()))
         .u8(u8::from(report.has_pending_reservations()));
     w.buf
+}
+
+fn selected_detail_row_count(
+    selected: &BTreeSet<u128>,
+    aging: &VerifiedAging,
+    control_rows: &[ReportRow],
+) -> Option<usize> {
+    let mut count = 0usize;
+    let mut add = |n: usize| -> Option<()> {
+        count = count.checked_add(n)?;
+        Some(())
+    };
+    control_rows
+        .iter()
+        .filter(|row| selected.contains(&row.account))
+        .try_for_each(|_| add(1))?;
+    aging
+        .totals
+        .iter()
+        .filter(|row| selected.contains(&row.account))
+        .try_for_each(|_| add(1))?;
+    aging
+        .cells
+        .iter()
+        .filter(|row| selected.contains(&row.account))
+        .try_for_each(|_| add(1))?;
+    aging
+        .items
+        .iter()
+        .filter(|item| selected.contains(&item.item.account))
+        .try_for_each(|item| {
+            add(1)?;
+            add(item.item.applications.len())
+        })?;
+    Some(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::{
+        VerifiedAgedOpenItem, VerifiedAgingBand, VerifiedAgingCell, VerifiedAgingTotal,
+        VerifiedApplication, VerifiedOpenItem,
+    };
+
+    #[test]
+    fn portfolio_row_cap_counts_after_filtering_and_enforces_exact_boundaries() {
+        const AR: u128 = 1001;
+        const AP: u128 = 2001;
+        const USD: u32 = 1;
+        let mut schema = metadata::Schema::default();
+        schema.accounts.insert(
+            AR,
+            metadata::Account {
+                code: "1200".into(),
+                name: "AR".into(),
+                account_type: 1,
+                normal_balance: 0,
+                is_leaf: true,
+                unit_policy: i64::from(USD),
+                limit: None,
+                created_at: 1,
+            },
+        );
+        schema.accounts.insert(
+            AP,
+            metadata::Account {
+                code: "2000".into(),
+                name: "AP".into(),
+                account_type: 2,
+                normal_balance: 1,
+                is_leaf: true,
+                unit_policy: i64::from(USD),
+                limit: None,
+                created_at: 1,
+            },
+        );
+        let dummy_app = VerifiedApplication {
+            entry: 99,
+            ordinal: 0,
+            amount: 1,
+            recorded_at: 2,
+            live: false,
+        };
+        let make_item = |account: u128, debit: bool, apps: usize| VerifiedAgedOpenItem {
+            item: VerifiedOpenItem {
+                entry: account,
+                ordinal: 0,
+                account,
+                unit_id: USD,
+                debit,
+                effective_date: 20_500,
+                recorded_at: 2,
+                original: 100,
+                applied: 0,
+                applied_out: 0,
+                open: 100,
+                applications: vec![dummy_app.clone(); apps],
+            },
+            age_days: 0,
+            bucket: 0,
+        };
+        let make_aging = |ar_apps: usize, ap_apps: usize| VerifiedAging {
+            book_id: [1; 16],
+            known_at: 2,
+            effective_through: 20_500,
+            account_filter: None,
+            source_certificate_digest: [2; 32],
+            bands: vec![VerifiedAgingBand {
+                lower_inclusive: 0,
+                upper_inclusive: None,
+            }],
+            items: vec![make_item(AR, true, ar_apps), make_item(AP, false, ap_apps)],
+            cells: vec![
+                VerifiedAgingCell {
+                    account: AR,
+                    unit_id: USD,
+                    bucket: 0,
+                    amounts: VerifiedAgingAmounts {
+                        debits: 100,
+                        credits: 0,
+                        item_count: 1,
+                    },
+                },
+                VerifiedAgingCell {
+                    account: AP,
+                    unit_id: USD,
+                    bucket: 0,
+                    amounts: VerifiedAgingAmounts {
+                        debits: 0,
+                        credits: 100,
+                        item_count: 1,
+                    },
+                },
+            ],
+            totals: vec![
+                VerifiedAgingTotal {
+                    account: AR,
+                    unit_id: USD,
+                    amounts: VerifiedAgingAmounts {
+                        debits: 100,
+                        credits: 0,
+                        item_count: 1,
+                    },
+                },
+                VerifiedAgingTotal {
+                    account: AP,
+                    unit_id: USD,
+                    amounts: VerifiedAgingAmounts {
+                        debits: 0,
+                        credits: 100,
+                        item_count: 1,
+                    },
+                },
+            ],
+        };
+        let control_rows = vec![
+            ReportRow {
+                account: AR,
+                code: "1200".into(),
+                name: "AR".into(),
+                account_type: 1,
+                unit: USD,
+                debits: 100,
+                credits: 0,
+                debits_pending: 0,
+                credits_pending: 0,
+            },
+            ReportRow {
+                account: AP,
+                code: "2000".into(),
+                name: "AP".into(),
+                account_type: 2,
+                unit: USD,
+                debits: 0,
+                credits: 100,
+                debits_pending: 0,
+                credits_pending: 0,
+            },
+        ];
+        let aging_cert = aging::Certificate {
+            source: &[],
+            effective_through: 20_500,
+            upper_bounds: Vec::new(),
+            output: &[],
+            digest: [3; 32],
+        };
+        let expected_report = VerifiedAgingPortfolio {
+            book_id: [1; 16],
+            scope: AgingPortfolioScope::Selected(vec![AR]),
+            known_at: 2,
+            effective_through: 20_500,
+            upper_bounds: Vec::new(),
+            accounts: vec![VerifiedAgingPortfolioAccount {
+                account: open_items::account(AR, &schema).unwrap(),
+                rows: vec![VerifiedAgingReconciliationRow {
+                    unit_id: USD,
+                    posted_debits: 100,
+                    posted_credits: 0,
+                    pending_debits: 0,
+                    pending_credits: 0,
+                    open_debits: 100,
+                    open_credits: 0,
+                    open_item_count: 1,
+                    posted_net: 100,
+                    open_net: 100,
+                    difference: 0,
+                }],
+            }],
+            uncovered_accounts: vec![open_items::account(AP, &schema).unwrap()],
+            aging_certificate_digest: [3; 32],
+            control_certificate_digest: [4; 32],
+        };
+        let expected_output = encode(&expected_report);
+        let cert = Certificate {
+            scope: AgingPortfolioScope::Selected(vec![AR]),
+            aging: &[],
+            control: &[],
+            output: &expected_output,
+            digest: [5; 32],
+        };
+
+        // Unselected AP holding > MAX_DETAIL_ROWS rows must NOT block Selected([AR]).
+        let (verified, _) = replay(
+            &cert,
+            &aging_cert,
+            [4; 32],
+            &schema,
+            make_aging(0, MAX_DETAIL_ROWS + 5),
+            control_rows.clone(),
+            &[USD],
+        )
+        .expect("unselected rows above cap must pass post-filter verification");
+        assert!(verified.is_reconciled());
+
+        // Exact boundaries on selected AR (4 base rows + ar_apps) at cap-1, cap, cap+1.
+        for (target_rows, expect_ok) in [
+            (MAX_DETAIL_ROWS - 1, true),
+            (MAX_DETAIL_ROWS, true),
+            (MAX_DETAIL_ROWS + 1, false),
+        ] {
+            let result = replay(
+                &cert,
+                &aging_cert,
+                [4; 32],
+                &schema,
+                make_aging(target_rows - 4, 0),
+                control_rows.clone(),
+                &[USD],
+            );
+            if expect_ok {
+                assert!(
+                    result.is_ok(),
+                    "selected rows={target_rows} <= MAX_DETAIL_ROWS must verify: {result:?}"
+                );
+            } else {
+                let err = result.expect_err("selected rows above MAX_DETAIL_ROWS must fail");
+                assert_eq!(err.predicate, "bounded_input");
+                assert!(err.detail.contains("MAX_DETAIL_ROWS"), "{err:?}");
+            }
+        }
+    }
 }
