@@ -1292,6 +1292,7 @@ pub fn init_dir(
         )??;
     }
     let lock_plan = book.plan_transition(
+        &close_cap,
         "FY2026-OPEN",
         PeriodTransition::Lock,
         controller,
@@ -1795,6 +1796,7 @@ pub fn init_dir(
         &close_cap,
     )??;
     let lock_plan = book.plan_transition(
+        &close_cap,
         "FY2026-P02",
         PeriodTransition::Lock,
         controller,
@@ -2527,14 +2529,14 @@ pub fn init_dir(
             )));
         }
     }
-    let proj_ver = book.verify_projections(None)?;
+    let proj_ver = book.verify_projections(&maintain_cap, None)??;
     if !proj_ver.drift.is_empty() {
         return Err(DemoError::Verification(format!(
             "projections drift: {:?}",
             proj_ver.drift
         )));
     }
-    let oi_ver = book.verify_open_items()?;
+    let oi_ver = book.verify_open_items(&maintain_cap)??;
     if !oi_ver.drift.is_empty() {
         return Err(DemoError::Verification(format!(
             "open-items drift: {:?}",

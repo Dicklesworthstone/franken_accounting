@@ -762,7 +762,7 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "verifying leg projections",
                 )
             })?;
-            let v = book.verify_projections(None)?;
+            let v = book.verify_projections(&capability, None)??;
             out.known_at(v.known_at);
             let fields = vec![
                 ("known_at", Json::Int(i128::from(v.known_at.0))),
@@ -854,7 +854,7 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "verifying open items",
                 )
             })?;
-            let v = book.verify_open_items()?;
+            let v = book.verify_open_items(&capability)??;
             let drift: Vec<Json> = v
                 .drift
                 .iter()

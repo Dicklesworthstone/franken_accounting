@@ -169,7 +169,9 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
             book.read_scope(who, &capability)??
                 .admit_report(&selection, known_at)??;
             match requested_utc_ns {
-                Some(instant) => book.certify_report_at_instant(selection, instant)??,
+                Some(instant) => {
+                    book.certify_report_at_instant(&capability, selection, instant)??
+                }
                 None => {
                     book.certify_report_with_history(who, &capability, selection, known_at)??
                 }

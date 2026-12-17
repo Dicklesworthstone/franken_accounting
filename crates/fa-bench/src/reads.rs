@@ -264,6 +264,7 @@ pub struct LanternScan {
 /// A posted book ready for deterministic Lantern Benford + JET sampling.
 pub struct LanternBook {
     ledger: Ledger,
+    read_cap: Capability,
     benford: FirstTwoDigits,
     round_amounts: RoundAmounts,
     expected_digests: ([u8; 32], [u8; 32]),
@@ -288,18 +289,22 @@ pub fn build_lantern(legs: u64, seed: u64) -> Result<LanternBook, BenchError> {
     .map_err(exec)?;
     let mut ledger = Ledger::prepare(book, book_id, usd, seed)?;
     post_entries(&mut ledger, "lan", 0, legs / 2)?;
+    let read_cap = Capability::embedded(principal_vid("bench"), &["read"]).map_err(exec)?;
     let benford = FirstTwoDigits::new().map_err(exec)?;
     let round_amounts = RoundAmounts::new().map_err(exec)?;
     let b_run = ledger
         .book
-        .run_procedure(&benford, None, None, None)
-        .map_err(exec)?;
+        .run_procedure(&read_cap, &benford, None, None, None)
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
     let r_run = ledger
         .book
-        .run_procedure(&round_amounts, None, None, None)
-        .map_err(exec)?;
+        .run_procedure(&read_cap, &round_amounts, None, None, None)
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
     Ok(LanternBook {
         ledger,
+        read_cap,
         benford,
         round_amounts,
         expected_digests: (b_run.findings_digest, r_run.findings_digest),
@@ -316,13 +321,15 @@ impl LanternBook {
         let b_run = self
             .ledger
             .book
-            .run_procedure(&self.benford, None, None, None)
-            .map_err(exec)?;
+            .run_procedure(&self.read_cap, &self.benford, None, None, None)
+            .map_err(exec)?
+            .map_err(|r| exec(r.message))?;
         let r_run = self
             .ledger
             .book
-            .run_procedure(&self.round_amounts, None, None, None)
-            .map_err(exec)?;
+            .run_procedure(&self.read_cap, &self.round_amounts, None, None, None)
+            .map_err(exec)?
+            .map_err(|r| exec(r.message))?;
         let elapsed_us = u64::try_from(start.elapsed().as_micros()).map_err(exec)?;
         if (b_run.findings_digest, r_run.findings_digest) != self.expected_digests {
             return Err(BenchError::Execution(

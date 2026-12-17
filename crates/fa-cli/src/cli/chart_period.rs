@@ -930,7 +930,14 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 {
                     book.plan_open_transition(code, who, given_reason()?, &key, &capability)??
                 } else {
-                    book.plan_transition(code, transition, who, given_reason()?, &key)??
+                    book.plan_transition(
+                        &capability,
+                        code,
+                        transition,
+                        who,
+                        given_reason()?,
+                        &key,
+                    )??
                 };
                 let digest = book.plan_digest(&plan)??;
                 let bytes = plan
@@ -1009,7 +1016,14 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 let plan = if matches!(transition, PeriodTransition::Open) {
                     book.plan_open_transition(code, who, given_reason()?, &key, &capability)??
                 } else {
-                    book.plan_transition(code, transition, who, given_reason()?, &key)??
+                    book.plan_transition(
+                        &capability,
+                        code,
+                        transition,
+                        who,
+                        given_reason()?,
+                        &key,
+                    )??
                 };
                 let digest = book.plan_digest(&plan)??;
                 let bytes = plan

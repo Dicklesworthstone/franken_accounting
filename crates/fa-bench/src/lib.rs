@@ -1077,15 +1077,19 @@ pub fn measure_kernel_op_witness(op_id: &str) -> Result<OpCount, BenchError> {
         }
         "query_procedure" => {
             let proc = RoundAmounts::new().map_err(|e| BenchError::Execution(e.to_string()))?;
+            let read_cap = Capability::embedded(operator, &["read"])
+                .map_err(|e| BenchError::Execution(e.to_string()))?;
             let (_, live) = book
                 .measure_with_op_witness(|b| {
                     b.run_procedure(
+                        &read_cap,
                         &proc,
                         None,
                         Some(DateDay::from_ymd(2026, 1, 31).unwrap()),
                         None,
                     )
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string())?
+                    .map_err(|r| r.message)
                 })
                 .map_err(BenchError::Execution)?;
             Ok(op_count_from_live_witness(live))
@@ -2445,15 +2449,18 @@ mod tests {
 
                 // 9. query_procedure
                 let proc = RoundAmounts::new().expect("proc");
+                let read_cap = Capability::embedded(operator, &["read"]).expect("read cap");
                 let (_, live_proc, raw_proc) = book
                     .measure_with_op_witness_raw(|b| {
                         b.run_procedure(
+                            &read_cap,
                             &proc,
                             None,
                             Some(DateDay::from_ymd(2026, 1, 31).unwrap()),
                             None,
                         )
-                        .map_err(|e| e.to_string())
+                        .map_err(|e| e.to_string())?
+                        .map_err(|r| r.message)
                     })
                     .expect("query_procedure witness");
                 out.push((

@@ -103,14 +103,18 @@ fn all_scenarios_initialize_verify_and_trigger_planted_lantern_findings() {
                 Box::new(fa_lantern::cutoff::PeriodBoundary::new().expect("period_boundary"))
             }
         };
+        let read_cap =
+            fa_journal::Capability::embedded(fgdb_types::VId(1), &["read"]).expect("read cap");
         let run = book
             .run_procedure(
+                &read_cap,
                 proc.as_ref(),
                 None,
                 Some(fa_time::DateDay::from_ymd(2026, 3, 31).expect("date")),
                 None,
             )
-            .unwrap_or_else(|e| panic!("{scenario}/{}: {e}", proc.id()));
+            .unwrap_or_else(|e| panic!("{scenario}/{}: {e}", proc.id()))
+            .unwrap_or_else(|r| panic!("{scenario}/{}: {}", proc.id(), r.message));
         assert!(
             !run.findings.is_empty(),
             "{scenario}: expected planted finding from `{}`",
@@ -144,8 +148,11 @@ fn role_selected_and_party_procedures_run_on_demo_books() {
             p = p.set(name, *value).expect("param");
         }
         let procedure = catalog::build(id, p, catalog::Inputs::default()).expect("build");
-        book.run_procedure(procedure.as_ref(), None, through, None)
+        let read_cap =
+            fa_journal::Capability::embedded(fgdb_types::VId(1), &["read"]).expect("read cap");
+        book.run_procedure(&read_cap, procedure.as_ref(), None, through, None)
             .unwrap_or_else(|e| panic!("{id}: {e}"))
+            .unwrap_or_else(|r| panic!("{id}: {}", r.message))
     };
 
     // Every role these procedures read is in the us-gaap-smb template; a book

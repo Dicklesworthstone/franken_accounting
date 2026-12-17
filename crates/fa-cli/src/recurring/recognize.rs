@@ -256,7 +256,7 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     book.prepare_report_history(who, &cap, Some(at))??;
     let account = account_vid(book.context().book_id, code);
-    let funding = book.open_items_report(Some(account), Some(at))?;
+    let funding = book.open_items_report(&cap, Some(account), Some(at))??;
     let leaf = funding
         .accounts
         .get(&account)

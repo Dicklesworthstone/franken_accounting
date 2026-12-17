@@ -793,7 +793,7 @@ pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.read_scope(who, &cap)??
             .admit_report(&report_selection, known_at)??;
         let certified = match requested_utc_ns {
-            Some(instant) => book.certify_report_at_instant(report_selection, instant)??,
+            Some(instant) => book.certify_report_at_instant(&cap, report_selection, instant)??,
             None => book.certify_report(report_selection, known_at)??,
         };
         ctx.out

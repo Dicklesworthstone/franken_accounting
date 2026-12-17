@@ -424,8 +424,8 @@ fn derived_state(
     }));
     // Leg mirrors and projection edges at HEAD (FA-INV-16). The repair is a
     // previewed, confirmed recovery from the journal, never this check's.
-    checks.push(match book.verify_projections(None) {
-        Ok(v) if v.is_green() => Check::ok(
+    checks.push(match book.verify_projections(capability, None) {
+        Ok(Ok(v)) if v.is_green() => Check::ok(
             "projections",
             Class::Verification,
             format!(
@@ -433,7 +433,7 @@ fn derived_state(
                 v.legs_checked, v.edges_checked
             ),
         ),
-        Ok(v) => Check::not_ok(
+        Ok(Ok(v)) => Check::not_ok(
             "projections",
             Class::Verification,
             Status::Fail,
@@ -444,6 +444,13 @@ fn derived_state(
             "fa verify projections --json lists them; fa recover projections --dry-run --json previews the repair from the journal",
         )
         .with_command("fa recover projections --dry-run --json"),
+        Ok(Err(r)) => Check::not_ok(
+            "projections",
+            Class::Verification,
+            Status::Fail,
+            format!("{}: {}", r.code, r.message),
+            "fa verify projections --json",
+        ),
         Err(e) => Check::not_ok(
             "projections",
             Class::Verification,

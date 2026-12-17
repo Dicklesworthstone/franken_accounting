@@ -1840,7 +1840,7 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     (certified.report, Some((artifact, request)))
                 } else {
                     (
-                        book.effective_date_aging(account, day, known_at, &buckets)?,
+                        book.effective_date_aging(&capability, account, day, known_at, &buckets)??,
                         None,
                     )
                 };

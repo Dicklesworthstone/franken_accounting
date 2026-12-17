@@ -346,7 +346,7 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     },
                     requested,
                 )??;
-                let report = book.open_items_report(Some(account), requested)?;
+                let report = book.open_items_report(&capability, Some(account), requested)??;
                 ctx.out.at_prefix(&book, report.known_at);
                 (report.known_at, report.items)
             }

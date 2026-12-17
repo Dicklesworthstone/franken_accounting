@@ -1615,7 +1615,7 @@ fn explain_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             period: period.to_string(),
         };
         let certified = match requested_utc_ns {
-            Some(instant) => book.certify_report_at_instant(selection, instant),
+            Some(instant) => book.certify_report_at_instant(&read_cap, selection, instant),
             None => book.certify_report(selection, known_at),
         }
         .map_err(explain_error)??;

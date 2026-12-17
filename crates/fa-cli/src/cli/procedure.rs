@@ -1017,7 +1017,13 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     (run, detail, None)
                 } else {
                     (
-                        book.run_procedure(built.as_ref(), known_at, effective_through, budget)?,
+                        book.run_procedure(
+                            &read_cap,
+                            built.as_ref(),
+                            known_at,
+                            effective_through,
+                            budget,
+                        )??,
                         fa_lantern::ProcedureDetail::None,
                         None,
                     )

@@ -1498,9 +1498,20 @@ fn projection_verification_case(plant: &str) -> std::io::Result<()> {
         damaged_at,
         "red verification published nothing"
     );
-    assert!(!handle.verify_projections(None).unwrap().is_green());
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert!(
-        handle.verify_projections(Some(prefix)).unwrap().is_green(),
+        !handle
+            .verify_projections(&read_cap, None)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+    assert!(
+        handle
+            .verify_projections(&read_cap, Some(prefix))
+            .unwrap()
+            .unwrap()
+            .is_green(),
         "the earlier committed projection remains independently verifiable"
     );
     drop(handle);
@@ -1671,9 +1682,11 @@ fn projection_verification_case(plant: &str) -> std::io::Result<()> {
         );
         drop(db);
         let handle = Book::open_dir(&book, keys.clone(), Entropy::deterministic(91)).unwrap();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         assert!(
             !handle
-                .verify_projections(Some(damaged_at))
+                .verify_projections(&read_cap, Some(damaged_at))
+                .unwrap()
                 .unwrap()
                 .is_green(),
             "the damaged prefix stays on the record"

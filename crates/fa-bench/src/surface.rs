@@ -243,6 +243,7 @@ impl BulkMigrationBench {
         }
         let lock = book
             .plan_transition(
+                &close,
                 opening,
                 PeriodTransition::Lock,
                 controller,
@@ -483,6 +484,7 @@ pub struct GraphTraceSample {
 
 pub struct GraphTraceBook {
     book: Book,
+    read_cap: Capability,
     layering: Layering,
     libr: Trace,
     effective_through: DateDay,
@@ -648,14 +650,18 @@ pub fn build_graph_trace(entries: u64, seed: u64) -> Result<GraphTraceBook, Benc
     let effective_through = DateDay::from_ymd(2026, 12, 31).map_err(|e| exec(format!("{e:?}")))?;
     let layering = Layering::new().map_err(exec)?;
     let libr = Trace::new(Law::Libr, account_vid(book_id, "1010"), source_entry).map_err(exec)?;
+    let read_cap = Capability::embedded(operator, &["read"]).map_err(exec)?;
     let l_run = book
-        .run_procedure(&layering, None, Some(effective_through), None)
-        .map_err(exec)?;
+        .run_procedure(&read_cap, &layering, None, Some(effective_through), None)
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
     let t_run = book
-        .run_procedure(&libr, None, Some(effective_through), None)
-        .map_err(exec)?;
+        .run_procedure(&read_cap, &libr, None, Some(effective_through), None)
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
     Ok(GraphTraceBook {
         book,
+        read_cap,
         layering,
         libr,
         effective_through,
@@ -669,12 +675,26 @@ impl GraphTraceBook {
         let start = Instant::now();
         let l_run = self
             .book
-            .run_procedure(&self.layering, None, Some(self.effective_through), None)
-            .map_err(exec)?;
+            .run_procedure(
+                &self.read_cap,
+                &self.layering,
+                None,
+                Some(self.effective_through),
+                None,
+            )
+            .map_err(exec)?
+            .map_err(|r| exec(r.message))?;
         let t_run = self
             .book
-            .run_procedure(&self.libr, None, Some(self.effective_through), None)
-            .map_err(exec)?;
+            .run_procedure(
+                &self.read_cap,
+                &self.libr,
+                None,
+                Some(self.effective_through),
+                None,
+            )
+            .map_err(exec)?
+            .map_err(|r| exec(r.message))?;
         let elapsed_us = micros(start)?;
         if (l_run.findings_digest, t_run.findings_digest) != self.expected_digests {
             return Err(BenchError::Execution(

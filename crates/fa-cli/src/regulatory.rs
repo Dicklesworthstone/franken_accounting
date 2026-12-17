@@ -165,7 +165,7 @@ pub(crate) fn statement_regulatory(ctx: &mut Ctx<'_>, args: &Args) -> Result<(),
     }
     let (statement, certificate) = if certify {
         let certified = match requested_utc_ns {
-            Some(instant) => book.certify_report_at_instant(reach, instant)??,
+            Some(instant) => book.certify_report_at_instant(&capability, reach, instant)??,
             None => book.certify_report(reach, known_at)??,
         };
         ctx.out.at_prefix(&book, certified.certificate.known_at);

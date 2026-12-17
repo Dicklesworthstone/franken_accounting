@@ -138,6 +138,7 @@ impl Fixture {
         }
         let lock = book
             .plan_transition(
+                &capability(&["close"]),
                 OPENING,
                 PeriodTransition::Lock,
                 PREPARER,

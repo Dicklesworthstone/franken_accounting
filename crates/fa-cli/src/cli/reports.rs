@@ -1733,7 +1733,7 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
         book.read_scope(who, &read_cap)??
             .admit_report(&selection, known_at)??;
         let certified = match requested_utc_ns {
-            Some(instant) => book.certify_report_at_instant(selection, instant)??,
+            Some(instant) => book.certify_report_at_instant(&read_cap, selection, instant)??,
             None => book.certify_report(selection, known_at)??,
         };
         out.time_selection(certified.certificate.time_selection.as_ref());
@@ -1747,7 +1747,7 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
         // Open items reach the whole book (doctrine 8, fa-0x0).
         book.read_scope(who, &read_cap)??
             .admit_report(&ReportSelection::OpenItems { account }, known_at)??;
-        (book.open_items_report(account, known_at)?, None)
+        (book.open_items_report(&read_cap, account, known_at)??, None)
     };
     validate_open_items_report(&report, &book.context().units)?;
     let rendering = render_req
