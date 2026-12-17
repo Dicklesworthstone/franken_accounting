@@ -1064,7 +1064,8 @@ fn substrate_row_storage_and_txn_budget_errors_return_catalog_refusals_never_exi
     assert_eq!(direct_refusal.exit, fa_journal::exit::USAGE);
     assert!(direct_refusal.message.contains("single-row storage limit"));
 
-    // Transaction budget limits map to FA-REF-201 (exit 3), never exit 5.
+    // Transaction budget limits map to FA-REF-201 (exit 3), never exit 5 —
+    // including when wrapped inside `RegisterError::Kernel` or `LanternError`.
     let txn_cases = [
         WriteTxnError::SavepointLimit { limit: 8 },
         WriteTxnError::OrderedWriteBudgetExceeded {
@@ -1073,21 +1074,314 @@ fn substrate_row_storage_and_txn_budget_errors_return_catalog_refusals_never_exi
         },
     ];
     for case in txn_cases {
-        let err = BookError::Kernel(fa_journal::KernelError::Txn(case));
-        assert_eq!(err.exit(), fa_journal::exit::REFUSAL);
-        let refusal = err
+        let direct = BookError::Kernel(fa_journal::KernelError::Txn(case));
+        assert_eq!(direct.exit(), fa_journal::exit::REFUSAL);
+        let refusal = direct
             .refusal()
             .expect("substrate txn budget limit must return catalog refusal");
         assert_eq!(refusal.code, fa_journal::refusal::code::BATCH_BYTE_BUDGET);
         assert_eq!(refusal.exit, fa_journal::exit::REFUSAL);
     }
 
-    // Planted negative controls: genuine corruption or empty-batch errors stay exit 5.
+    // Nested RegisterError / LanternError wrappers must preserve typed capacity
+    // refusals and usage exits instead of leaking exit 5 (FOUNDATION).
+    let nested_budget_cases = [
+        BookError::Registers(fa_registers::RegisterError::Kernel(
+            fa_journal::KernelError::Txn(WriteTxnError::SavepointLimit { limit: 4 }),
+        )),
+        BookError::Lantern(fa_lantern::LanternError::Kernel(
+            fa_journal::KernelError::Txn(WriteTxnError::OrderedWriteBudgetExceeded {
+                limit: 10,
+                required: 11,
+            }),
+        )),
+        BookError::Lantern(fa_lantern::LanternError::Register(
+            fa_registers::RegisterError::Kernel(fa_journal::KernelError::Txn(
+                WriteTxnError::SavepointLimit { limit: 4 },
+            )),
+        )),
+    ];
+    for nested in nested_budget_cases {
+        assert_eq!(nested.exit(), fa_journal::exit::REFUSAL);
+        let refusal = nested
+            .refusal()
+            .expect("nested substrate budget limit must return catalog refusal");
+        assert_eq!(refusal.code, fa_journal::refusal::code::BATCH_BYTE_BUDGET);
+        assert_eq!(refusal.exit, fa_journal::exit::REFUSAL);
+    }
+
+    let lantern_reg_capacity = BookError::Lantern(fa_lantern::LanternError::Register(
+        fa_registers::RegisterError::Capacity(Box::new(fa_registers::RegisterCapacity {
+            account: VId(1),
+            unit_id: 1,
+            functional: false,
+            pending: false,
+            side: fa_money::Side::Debit,
+            periods: vec!["2026-01".into()],
+            effective_through: None,
+            by_entity: false,
+            entity: None,
+            source: fa_model::EntryRef {
+                vid: VId(2),
+                entry_digest: [0x11; 32],
+            },
+            recorded_at: CommitSeq(3),
+            known_at: CommitSeq(4),
+            accumulated: i128::MAX,
+            incoming: 1,
+        })),
+    ));
+    assert_eq!(lantern_reg_capacity.exit(), fa_journal::exit::REFUSAL);
+    let cap_refusal = lantern_reg_capacity
+        .refusal()
+        .expect("Lantern-wrapped RegisterError::Capacity must return catalog refusal");
+    assert_eq!(cap_refusal.code, fa_registers::REGISTER_CAPACITY);
+    assert_eq!(cap_refusal.exit, fa_journal::exit::REFUSAL);
+
+    let lantern_invalid_sel = BookError::Lantern(fa_lantern::LanternError::Register(
+        fa_registers::RegisterError::InvalidSelection("bad period".into()),
+    ));
+    assert_eq!(lantern_invalid_sel.exit(), fa_journal::exit::USAGE);
+
+    // Planted negative controls: genuine corruption or empty-batch errors stay exit 5
+    // across direct, Registers, and Lantern wrappers.
     for genuine in [
         BookError::Kernel(fa_journal::KernelError::Corrupt("damaged row".into())),
         BookError::Kernel(fa_journal::KernelError::Write(WriteError::EmptyBatch)),
+        BookError::Registers(fa_registers::RegisterError::Kernel(
+            fa_journal::KernelError::Corrupt("damaged register row".into()),
+        )),
+        BookError::Lantern(fa_lantern::LanternError::Kernel(
+            fa_journal::KernelError::Corrupt("damaged lantern row".into()),
+        )),
+        BookError::Lantern(fa_lantern::LanternError::Register(
+            fa_registers::RegisterError::Kernel(fa_journal::KernelError::Corrupt(
+                "damaged nested row".into(),
+            )),
+        )),
     ] {
         assert_eq!(genuine.exit(), fa_journal::exit::FOUNDATION);
         assert!(genuine.refusal().is_none());
     }
+}
+
+#[test]
+fn query_and_replay_preserve_cancellation_and_nested_read_errors_without_false_tamper_or_profile_refusal()
+ {
+    use fgdb::{GqlError, NativeReadClass, QueryError, ReplayRefusal};
+    use fgdb_gql::{
+        GqlBudgetDimension, GqlBudgetExceeded, GqlParameters, GqlQueryError, GraphAggregateError,
+        GraphSetExecutionError,
+    };
+
+    let mut h = Harness::new(SymbolTable::compiled().digest().0);
+    h.populate();
+    let cx = h.cx();
+    let at = h.head();
+    let context = h.book.context().clone();
+
+    let cancelled_root = h.runtime.request_cx_with_budget(Budget::INFINITE);
+    cancelled_root.set_cancel_requested(true);
+    let cancelled = PurposeContexts::narrow_runtime_root(&cancelled_root);
+
+    let cancel_err = || {
+        cancelled
+            .query()
+            .checkpoint()
+            .expect_err("cancelled query context must return Cancel")
+    };
+
+    // Direct and Refused-wrapped GqlQueryError::Interrupted must classify as
+    // BookError::Context, never FA-REF-188 (user query syntax refusal).
+    let direct_cancel = crate::query::classify_query_error(
+        "MATCH (a:Account) RETURN a.code",
+        QueryError::Pattern(GqlQueryError::Interrupted(cancel_err())),
+    );
+    assert!(
+        matches!(direct_cancel, Err(BookError::Context(_))),
+        "expected BookError::Context for direct Interrupted, got {direct_cancel:?}"
+    );
+    let refused_cancel = crate::query::classify_query_error(
+        "MATCH (a:Account) RETURN a.code",
+        QueryError::Refused {
+            facade: NativeReadClass::TemporalPattern,
+            source: Box::new(QueryError::Set(GqlQueryError::Interrupted(cancel_err()))),
+        },
+    );
+    assert!(
+        matches!(refused_cancel, Err(BookError::Context(_))),
+        "expected BookError::Context for Refused-wrapped Interrupted, got {refused_cancel:?}"
+    );
+
+    // Nested ReadError through Aggregate -> InputRelation -> Source and
+    // Set -> Aggregate -> Source must propagate as BookError::CertifiedRead(Read),
+    // never FA-REF-188.
+    let nested_agg_read = crate::query::classify_query_error(
+        "MATCH (a:Account) RETURN COUNT(*) AS c",
+        QueryError::Aggregate(GqlQueryError::Source(GraphAggregateError::InputRelation(
+            GraphSetExecutionError::Source(GqlError::Read(ReadError::BeyondFrontier {
+                asked: CommitSeq(9),
+                frontier: CommitSeq(2),
+            })),
+        ))),
+    );
+    assert!(
+        matches!(
+            nested_agg_read,
+            Err(BookError::CertifiedRead(QueryError::Read(
+                ReadError::BeyondFrontier {
+                    asked: CommitSeq(9),
+                    frontier: CommitSeq(2),
+                }
+            )))
+        ),
+        "expected BookError::CertifiedRead(Read) for nested Aggregate ReadError, got {nested_agg_read:?}"
+    );
+    let nested_set_read = crate::query::classify_query_error(
+        "MATCH (a:Account) RETURN a.code",
+        QueryError::Set(GqlQueryError::Source(GraphSetExecutionError::Aggregate(
+            Box::new(GraphAggregateError::Source(GqlError::Read(
+                ReadError::BeyondFrontier {
+                    asked: CommitSeq(12),
+                    frontier: CommitSeq(2),
+                },
+            ))),
+        ))),
+    );
+    assert!(
+        matches!(
+            nested_set_read,
+            Err(BookError::CertifiedRead(QueryError::Read(
+                ReadError::BeyondFrontier {
+                    asked: CommitSeq(12),
+                    frontier: CommitSeq(2),
+                }
+            )))
+        ),
+        "expected BookError::CertifiedRead(Read) for nested Set ReadError, got {nested_set_read:?}"
+    );
+
+    // Planted negative control: genuine row-budget overflow stays a typed FA-REF-188 refusal.
+    let budget_refusal = crate::query::classify_query_error(
+        "MATCH (a:Account) RETURN a.code",
+        QueryError::Pattern(GqlQueryError::Rows(GqlBudgetExceeded {
+            dimension: GqlBudgetDimension::ResultRows,
+            limit: 10,
+            observed: 11,
+        })),
+    )
+    .expect("row budget overflow must stay a typed query refusal");
+    assert_eq!(budget_refusal.code, crate::query::code::QUERY_PROFILE);
+    assert_eq!(budget_refusal.exit, fa_journal::exit::REFUSAL);
+
+    // Live book end-to-end: cancellation during certified native read, native
+    // query, report replay, and query replay must surface BookError::Context
+    // instead of FA-REF-188 or false FA-REF-150 (exit 8) tamper alerts.
+    let statement = "MATCH (a:Account) RETURN a.code ORDER BY a.code";
+    let query_cert = h
+        .book
+        .certify_query(&cx, PRINCIPAL, &cap(&["read", "produce"]), statement)
+        .unwrap()
+        .unwrap();
+    let tb_cert = super::certify_selected_with_policy(
+        &h.book.db,
+        &cx,
+        &context,
+        super::TrialBalanceSelection::AsOf(day()).into(),
+        Some(at),
+        None,
+        super::certified_read_policy(),
+    )
+    .unwrap()
+    .unwrap();
+
+    // Baseline positive: uncancelled replays succeed.
+    assert_eq!(
+        h.book
+            .replay_query(&cx, PRINCIPAL, &cap(&["read"]), &query_cert.certificate)
+            .unwrap()
+            .unwrap(),
+        query_cert.rows,
+    );
+    assert!(
+        super::replay_report(&h.book.db, &cx, &context, &tb_cert.certificate)
+            .unwrap()
+            .is_ok()
+    );
+
+    let cancelled_bounded = super::execute_certified_bounded(
+        &h.book.db,
+        &cancelled.query(),
+        &context,
+        &format!(
+            "MATCH (n:Account) FOR SYSTEM_TIME AS OF SEQ {} RETURN n ORDER BY n",
+            at.0
+        ),
+        super::certified_read_policy(),
+    );
+    assert!(
+        matches!(cancelled_bounded, Err(BookError::Context(_))),
+        "cancelled execute_certified_bounded must return BookError::Context, got {cancelled_bounded:?}"
+    );
+
+    let fa_query::Selection::Native(native) = fa_query::rewrite(statement).unwrap().selection
+    else {
+        panic!("expected native query selection");
+    };
+    let cancelled_query =
+        h.book
+            .query_native_for(&cancelled, PRINCIPAL, &cap(&["read"]), &native, at, None);
+    assert!(
+        matches!(cancelled_query, Err(BookError::Context(_))),
+        "cancelled query_native_for must return BookError::Context, got {cancelled_query:?}"
+    );
+
+    let cancelled_native_replay = super::replay_native(
+        &h.book.db,
+        &cancelled.query(),
+        query_cert.certificate.native(),
+        &GqlParameters::new(),
+        context.symbols.clone(),
+        super::certified_read_policy(),
+    );
+    assert!(
+        matches!(cancelled_native_replay, Err(BookError::Context(_))),
+        "cancelled replay_native must return BookError::Context, got {cancelled_native_replay:?}"
+    );
+
+    let cancelled_report_replay =
+        super::replay_report(&h.book.db, &cancelled, &context, &tb_cert.certificate);
+    assert!(
+        matches!(cancelled_report_replay, Err(BookError::Context(_))),
+        "cancelled replay_report must return BookError::Context, never FA-REF-150 tamper, got {cancelled_report_replay:?}"
+    );
+
+    let cancelled_query_replay = h.book.replay_query(
+        &cancelled,
+        PRINCIPAL,
+        &cap(&["read"]),
+        &query_cert.certificate,
+    );
+    assert!(
+        matches!(cancelled_query_replay, Err(BookError::Context(_))),
+        "cancelled replay_query must return BookError::Context, never FA-REF-150 tamper, got {cancelled_query_replay:?}"
+    );
+
+    // Planted negative tamper control (uncancelled): corrupted native result
+    // digest still triggers ReplayRefusal::ResultMismatch (not swallowed).
+    let mut tampered = query_cert.certificate.native().clone();
+    tampered.result_digest.0[0] ^= 0xff;
+    let tamper_outcome = super::replay_native(
+        &h.book.db,
+        &cx.query(),
+        &tampered,
+        &GqlParameters::new(),
+        context.symbols.clone(),
+        super::certified_read_policy(),
+    )
+    .expect("uncancelled tampered replay must return Ok(Err(ReplayRefusal))");
+    assert!(
+        matches!(tamper_outcome, Err(ReplayRefusal::ResultMismatch { .. })),
+        "expected ReplayRefusal::ResultMismatch on tampered digest, got {tamper_outcome:?}"
+    );
 }

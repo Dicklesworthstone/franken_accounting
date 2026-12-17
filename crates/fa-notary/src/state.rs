@@ -325,11 +325,64 @@ pub struct StoredCheckpoint {
     pub bytes: Vec<u8>,
 }
 
+const CHAIN_COMMITMENT_READ: &str =
+    "MATCH (n:Book) FOR SYSTEM_TIME AS OF SEQ $at WHERE n.base_unit = 0 RETURN n LIMIT 1";
+
+const fn chain_commitment_policy() -> GqlQueryPolicy {
+    // The indexed equality predicate on `Book.base_unit` resolves via
+    // `fgdb`'s persistent property index in O(log P) touching at most the
+    // single Book root vertex, independent of journal size.
+    GqlQueryPolicy::new(1 << 16, 1, 1 << 22, 1 << 20)
+}
+
+fn chain_commitment_error(at: CommitSeq, error: QueryError) -> KernelError {
+    use fgdb::GqlError;
+    use fgdb_gql::{GqlQueryError, GraphAggregateError};
+
+    match error {
+        QueryError::Refused { source, .. } => chain_commitment_error(at, *source),
+        QueryError::Read(e)
+        | QueryError::Pattern(GqlQueryError::Source(GqlError::Read(e)))
+        | QueryError::Aggregate(GqlQueryError::Source(GraphAggregateError::Source(
+            GqlError::Read(e),
+        ))) => KernelError::Read(e),
+        QueryError::Pattern(GqlQueryError::Interrupted(cancel))
+        | QueryError::Aggregate(GqlQueryError::Interrupted(cancel))
+        | QueryError::Set(GqlQueryError::Interrupted(cancel)) => {
+            KernelError::Txn(WriteTxnError::Interrupted(cancel))
+        }
+        other => KernelError::Corrupt(format!("the chain-commitment read at {}: {other:?}", at.0)),
+    }
+}
+
+fn chain_commitment_certified_with_policy<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    at: CommitSeq,
+    policy: GqlQueryPolicy,
+) -> Result<Digest, KernelError> {
+    let params = GqlParameters::new().with_uint64("at", at.0).map_err(|e| {
+        KernelError::Corrupt(format!("the chain-commitment read at {}: {e:?}", at.0))
+    })?;
+    match db.execute_certified(
+        &ctx.query(),
+        CHAIN_COMMITMENT_READ,
+        &params,
+        book.symbols.clone(),
+        policy,
+    ) {
+        Ok((_, certificate)) => Ok(certificate.snapshot_identity.0),
+        Err(error) => Err(chain_commitment_error(at, error)),
+    }
+}
+
 /// The substrate's chain commitment at `at`: the Chronicle marker-chain
 /// hash a certified read at that sequence names (`snapshot_identity`).
 /// Chronicle assigns that chain hash as the committed marker's object ID.
-/// Read the exact retained marker without running a graph aggregate. Origin
-/// and unloaded/retired windows still use the native certified snapshot.
+/// Read the exact retained marker without running a graph scan. Origin
+/// and unloaded/retired windows fall back to an indexed certified read
+/// whose work stays constant regardless of book size.
 fn chain_commitment<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     ctx: &PurposeContexts,
@@ -344,19 +397,7 @@ fn chain_commitment<V: asupersync::fs::Vfs + Clone>(
         Ok(None) | Err(KernelError::Read(fgdb::ReadError::DeltaCursorRetired { .. })) => {}
         Err(error) => return Err(error),
     }
-    const READ: &str = "MATCH (n:Entry) FOR SYSTEM_TIME AS OF SEQ $at RETURN COUNT(*) AS c";
-    let refused = |what: String| {
-        KernelError::Corrupt(format!("the chain-commitment read at {}: {what}", at.0))
-    };
-    let params = GqlParameters::new()
-        .with_uint64("at", at.0)
-        .map_err(|e| refused(format!("{e:?}")))?;
-    let policy = GqlQueryPolicy::new(1 << 24, 1, 1 << 26, 1 << 20);
-    match db.execute_certified(&ctx.query(), READ, &params, book.symbols.clone(), policy) {
-        Ok((_, certificate)) => Ok(certificate.snapshot_identity.0),
-        Err(QueryError::Read(e)) => Err(KernelError::Read(e)),
-        Err(e) => Err(refused(format!("{e:?}"))),
-    }
+    chain_commitment_certified_with_policy(db, ctx, book, at, chain_commitment_policy())
 }
 
 /// Derived facts about the verified leaves of the last publication. Reuse
@@ -2636,6 +2677,188 @@ mod tests {
         assert!(
             verify_accumulator(&db, &ctx, &book, &signer)
                 .expect("verify")
+                .is_green()
+        );
+    }
+
+    #[test]
+    fn chain_commitment_fallback_is_indexed_constant_work_and_matches_entry_oracle() {
+        let runtime = asupersync::runtime::RuntimeBuilder::new()
+            .build()
+            .expect("runtime");
+        let root = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        let ctx = PurposeContexts::narrow_runtime_root(&root);
+        let vfs = fgdb::MemVfs::new().expect("mem vfs");
+        let keys = fgdb::DatabaseKeys::new(
+            [0x61; 32],
+            fgdb_types::ids::DatabaseSecurityNamespaceId([0x62; 32]),
+            [0x63; 32],
+        );
+        let mut db = runtime
+            .block_on(Database::create_with_vfs(
+                &ctx.commit(),
+                vfs.clone(),
+                vfs.database_dir(),
+                keys.clone(),
+            ))
+            .expect("db");
+        let units = fa_money::UnitRegistry::with_defaults();
+        let usd = units.lookup("USD").expect("USD");
+        let calendar = fa_time::FiscalCalendar::monthly("cal", 1, 1).expect("cal");
+        let book_id = Id128([0x64; 16]);
+        let spec = fa_journal::genesis::BookSpec {
+            book_id,
+            name: "Chain Commitment Indexed Test".into(),
+            base_unit: usd,
+            calendar: calendar.clone(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: None,
+        };
+        let symbols = fa_model::SymbolTable::compiled();
+        runtime
+            .block_on(fa_journal::create_book(
+                &mut db, &ctx, &spec, &units, &symbols,
+            ))
+            .expect("create_book");
+        let book = BookContext {
+            book_id,
+            calendar,
+            units,
+            seal_key: fa_model::SealKey([0x65; 32]),
+            symbols,
+        };
+        let signer = crate::sign::SigningKey::from_seed(&[0x66; 32]);
+
+        // Populate 40 vertices so an unindexed full-DB scan exceeds a 4-record cap.
+        for i in 0u64..40 {
+            let mut batch = WriteBatch::new(relation::IN_BOOK);
+            batch.create_vertex(
+                VId(10_000 + u128::from(i)),
+                vec![label::DOCUMENT],
+                vec![(
+                    property::NAME,
+                    CanonicalScalar::Int(i64::try_from(i).unwrap()),
+                )],
+            );
+            runtime
+                .block_on(db.write(&ctx.commit(), batch))
+                .expect("write extra vertex");
+        }
+        let cp = runtime
+            .block_on(checkpoint(&mut db, &ctx, &book, &signer))
+            .expect("checkpoint kernel")
+            .expect("checkpoint admitted");
+        let frontier = db.frontier().expect("frontier");
+
+        // Tight record budget (4 << 40+ vertices): the indexed Book fallback must
+        // succeed at origin, genesis, and frontier, matching both `marker_at` and
+        // the legacy unindexed Entry-count oracle byte-for-byte.
+        let tight = GqlQueryPolicy::new(4, 1, 1 << 20, 1 << 20);
+        let wide = GqlQueryPolicy::new(1 << 20, 1, 1 << 24, 1 << 20);
+        const LEGACY_ORACLE: &str =
+            "MATCH (n:Entry) FOR SYSTEM_TIME AS OF SEQ $at RETURN COUNT(*) AS c";
+        for at in [
+            CommitSeq(0),
+            CommitSeq(1),
+            cp.stored.state.through_seq,
+            frontier,
+        ] {
+            let indexed = chain_commitment_certified_with_policy(&db, &ctx, &book, at, tight)
+                .expect("indexed Book fallback must stay within 4 snapshot records");
+            let params = GqlParameters::new().with_uint64("at", at.0).unwrap();
+            let (_, oracle_cert) = db
+                .execute_certified(
+                    &ctx.query(),
+                    LEGACY_ORACLE,
+                    &params,
+                    book.symbols.clone(),
+                    wide,
+                )
+                .expect("legacy oracle");
+            assert_eq!(indexed, oracle_cert.snapshot_identity.0, "seq {}", at.0);
+            if at.0 > 0 {
+                let marker = fa_journal::rows::marker_at(&db, at)
+                    .expect("marker read")
+                    .expect("retained marker");
+                assert_eq!(indexed, marker.marker_oid.0, "marker seq {}", at.0);
+            }
+        }
+
+        // Planted negative control 1: the legacy unindexed Entry scan blows past the
+        // exact same 4-record budget, proving our test catches an O(|V|) regression.
+        let params = GqlParameters::new().with_uint64("at", frontier.0).unwrap();
+        let legacy_err = db
+            .execute_certified(
+                &ctx.query(),
+                LEGACY_ORACLE,
+                &params,
+                book.symbols.clone(),
+                tight,
+            )
+            .expect_err("unindexed Entry scan must exceed 4-record cap on 40+ vertices");
+        assert!(
+            matches!(
+                legacy_err,
+                QueryError::Aggregate(fgdb_gql::GqlQueryError::Rows(_))
+            ),
+            "expected row/record budget error from legacy scan, got {legacy_err:?}"
+        );
+
+        // Planted negative control 2: a sequence beyond the frontier maps to
+        // `KernelError::Read`, never `KernelError::Corrupt`.
+        let future = CommitSeq(frontier.0 + 1);
+        let future_err = chain_commitment_certified_with_policy(&db, &ctx, &book, future, tight)
+            .expect_err("future sequence must fail");
+        assert!(
+            matches!(future_err, KernelError::Read(_)),
+            "future sequence must preserve KernelError::Read, got {future_err:?}"
+        );
+
+        // Planted negative control 3: mid-query cancellation through a real
+        // cancelled QueryCx maps to `KernelError::Txn(WriteTxnError::Interrupted(_))`,
+        // never `KernelError::Corrupt`.
+        let cancel_root = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        cancel_root.set_cancel_requested(true);
+        let cancel_ctx = PurposeContexts::narrow_runtime_root(&cancel_root);
+        let cancelled =
+            chain_commitment_certified_with_policy(&db, &cancel_ctx, &book, frontier, tight)
+                .expect_err("cancelled QueryCx must fail");
+        assert!(
+            matches!(cancelled, KernelError::Txn(WriteTxnError::Interrupted(_))),
+            "cancellation must not be reported as Corrupt, got {cancelled:?}"
+        );
+
+        // End-to-end retired-delta fallback on reopen: `marker_at` returns
+        // `DeltaCursorRetired`, so `chain_commitment` and `verify_accumulator`
+        // must both succeed via the indexed fallback with identical commitment.
+        let expected_before_reopen =
+            chain_commitment(&db, &ctx, &book, cp.stored.state.through_seq)
+                .expect("commitment before reopen");
+        drop(db);
+        let reopened = runtime
+            .block_on(Database::open_with_vfs(
+                &ctx.commit(),
+                vfs.clone(),
+                vfs.database_dir(),
+                keys,
+            ))
+            .expect("reopen db");
+        assert!(
+            matches!(
+                fa_journal::rows::marker_at(&reopened, cp.stored.state.through_seq),
+                Err(KernelError::Read(
+                    fgdb::ReadError::DeltaCursorRetired { .. }
+                ))
+            ),
+            "reopened book must exercise DeltaCursorRetired fallback"
+        );
+        let after_reopen = chain_commitment(&reopened, &ctx, &book, cp.stored.state.through_seq)
+            .expect("reopened chain commitment");
+        assert_eq!(after_reopen, expected_before_reopen);
+        assert!(
+            verify_accumulator(&reopened, &ctx, &book, &signer)
+                .expect("verify reopened")
                 .is_green()
         );
     }

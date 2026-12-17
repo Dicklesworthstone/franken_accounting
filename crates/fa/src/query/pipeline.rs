@@ -418,10 +418,7 @@ pub(super) fn execute<V: Vfs + Clone>(
         policy(MAX_QUERY_ROWS),
     ) {
         Ok(executed) => executed,
-        Err(QueryError::Read(error)) => {
-            return Err(BookError::CertifiedRead(QueryError::Read(error)));
-        }
-        Err(error) => return Ok(Err(native_refusal(&source, &error))),
+        Err(error) => return Ok(Err(classify_query_error(&source, error)?)),
     };
     let QueryResult::Rows { rows, .. } = result else {
         return Ok(Err(invalid("the pipeline source is not a native read")));
@@ -439,10 +436,7 @@ pub(super) fn execute<V: Vfs + Clone>(
         budget(native),
     ) {
         Ok(executed) => executed,
-        Err(QueryError::Read(error)) => {
-            return Err(BookError::CertifiedRead(QueryError::Read(error)));
-        }
-        Err(error) => return Ok(Err(native_refusal(&statement, &error))),
+        Err(error) => return Ok(Err(classify_query_error(&statement, error)?)),
     };
     Ok(
         finish(native, procedure, book, seq, result, &certificate).map(|rows| ExecutedQuery {
@@ -473,13 +467,14 @@ pub(super) fn replay<V: Vfs + Clone>(
             "pipeline evidence needs a per-row accounting procedure",
         )));
     };
-    let result = match db.replay(
+    let result = match crate::certificate::replay_native(
+        db,
         cx,
         &evidence.source,
         &GqlParameters::new(),
         book.symbols.clone(),
         policy(MAX_QUERY_ROWS),
-    ) {
+    )? {
         Ok(result) => result,
         Err(error) => {
             return Ok(Err(invalid(format!(
@@ -502,13 +497,14 @@ pub(super) fn replay<V: Vfs + Clone>(
             procedure.name()
         ))));
     }
-    let result = match db.replay(
+    let result = match crate::certificate::replay_native(
+        db,
         cx,
         continuation,
         &parameters,
         book.symbols.clone(),
         budget(native),
-    ) {
+    )? {
         Ok(result) => result,
         Err(error) => {
             return Ok(Err(invalid(format!(

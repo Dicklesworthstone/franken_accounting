@@ -699,13 +699,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     refusal.message
                 ))));
             }
-            let result = match db.replay(
+            let result = match crate::certificate::replay_native(
+                db,
                 &cx.query(),
                 &certificate.native,
                 &GqlParameters::new(),
                 book.symbols.clone(),
                 budget(&native),
-            ) {
+            )? {
                 Ok(result) => result,
                 Err(error) => {
                     return Ok(Err(invalid(format!(

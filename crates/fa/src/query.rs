@@ -277,7 +277,29 @@ pub fn profile_refusal(refusal: &fa_query::Refusal) -> Refusal {
 fn policy(rows: u64) -> GqlQueryPolicy {
     // Bounded native execution: exceeding a budget is a typed refusal,
     // never a truncated result.
-    GqlQueryPolicy::new(10_000_000, rows, 256 * 1024 * 1024, 256 * 1024 * 1024)
+    GqlQueryPolicy::new(
+        crate::certificate::CERTIFIED_READ_MAX_RECORDS,
+        rows,
+        crate::certificate::CERTIFIED_READ_MAX_WORK_UNITS,
+        crate::certificate::CERTIFIED_READ_MAX_SCRATCH_ENTRIES,
+    )
+}
+
+pub(crate) fn classify_query_error(
+    statement: &str,
+    error: QueryError,
+) -> Result<Refusal, BookError> {
+    match crate::certificate::classify_certified_query_error(error) {
+        crate::certificate::CertifiedQueryFailure::Interrupted(cancel) => {
+            Err(BookError::Context(cancel))
+        }
+        crate::certificate::CertifiedQueryFailure::Read(read) => {
+            Err(BookError::CertifiedRead(QueryError::Read(read)))
+        }
+        crate::certificate::CertifiedQueryFailure::Other(error) => {
+            Ok(native_refusal(statement, &error))
+        }
+    }
 }
 
 fn native_refusal(statement: &str, error: &QueryError) -> Refusal {
@@ -449,10 +471,7 @@ fn execute<V: Vfs + Clone>(
         budget(native),
     ) {
         Ok(executed) => executed,
-        Err(QueryError::Read(error)) => {
-            return Err(BookError::CertifiedRead(QueryError::Read(error)));
-        }
-        Err(error) => return Ok(Err(native_refusal(&statement, &error))),
+        Err(error) => return Ok(Err(classify_query_error(&statement, error)?)),
     };
     Ok(
         result_of(native, book, seq, result, &certificate).map(|rows| ExecutedQuery {

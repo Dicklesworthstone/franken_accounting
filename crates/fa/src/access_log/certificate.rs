@@ -541,13 +541,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Err(refusal) => return Ok(Err(refusal)),
         };
         self.query(cx, |db, book| {
-            if let Err(error) = db.replay(
+            if let Err(error) = crate::certificate::replay_native(
+                db,
                 &cx.query(),
                 &certificate.native,
                 &GqlParameters::new(),
                 book.symbols.clone(),
                 policy(),
-            ) {
+            )? {
                 return Ok(Err(invalid(format!(
                     "access-log population does not replay: {error}"
                 ))));

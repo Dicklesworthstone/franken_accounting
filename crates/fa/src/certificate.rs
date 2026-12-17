@@ -1684,6 +1684,97 @@ pub(crate) const fn certified_read_policy() -> GqlQueryPolicy {
     )
 }
 
+/// Unwrapped outcome of classifying a substrate [`fgdb::QueryError`] across
+/// certified native reads and `fa query` executions.
+pub(crate) enum CertifiedQueryFailure {
+    Interrupted(Box<asupersync::error::Error>),
+    Read(fgdb::ReadError),
+    Other(fgdb::QueryError),
+}
+
+fn aggregate_read_error(
+    error: fgdb_gql::GraphAggregateError<fgdb::GqlError>,
+) -> Result<fgdb::ReadError, fgdb_gql::GraphAggregateError<fgdb::GqlError>> {
+    match error {
+        fgdb_gql::GraphAggregateError::Source(fgdb::GqlError::Read(read)) => Ok(read),
+        fgdb_gql::GraphAggregateError::InputRelation(set) => {
+            set_read_error(set).map_err(fgdb_gql::GraphAggregateError::InputRelation)
+        }
+        other => Err(other),
+    }
+}
+
+fn set_read_error(
+    error: fgdb_gql::GraphSetExecutionError<fgdb::GqlError>,
+) -> Result<fgdb::ReadError, fgdb_gql::GraphSetExecutionError<fgdb::GqlError>> {
+    match error {
+        fgdb_gql::GraphSetExecutionError::Source(fgdb::GqlError::Read(read)) => Ok(read),
+        fgdb_gql::GraphSetExecutionError::Aggregate(agg) => aggregate_read_error(*agg)
+            .map_err(|agg| fgdb_gql::GraphSetExecutionError::Aggregate(Box::new(agg))),
+        other => Err(other),
+    }
+}
+
+/// Separate context cancellation (`Interrupted`) and substrate read/frontier
+/// failures (`ReadError`, even when nested under `Refused`, `Pattern`,
+/// `Aggregate`, or `Set`) from syntax/budget refusals so cancellation never
+/// poses as a user query error (`FA-REF-188`) or opaque certified-read failure
+/// (`fa-7mhm`, `fa-vdc`, `fa-5c1`).
+pub(crate) fn classify_certified_query_error(error: fgdb::QueryError) -> CertifiedQueryFailure {
+    use fgdb::QueryError;
+    use fgdb_gql::GqlQueryError;
+
+    match error {
+        QueryError::Refused { facade, source } => match classify_certified_query_error(*source) {
+            CertifiedQueryFailure::Other(inner) => {
+                CertifiedQueryFailure::Other(QueryError::Refused {
+                    facade,
+                    source: Box::new(inner),
+                })
+            }
+            classified => classified,
+        },
+        QueryError::Read(read) => CertifiedQueryFailure::Read(read),
+        QueryError::Pattern(GqlQueryError::Interrupted(cancel))
+        | QueryError::Aggregate(GqlQueryError::Interrupted(cancel))
+        | QueryError::Set(GqlQueryError::Interrupted(cancel))
+        | QueryError::Stream(GqlQueryError::Interrupted(cancel))
+        | QueryError::EdgeStream(GqlQueryError::Interrupted(cancel))
+        | QueryError::AggregateStream(GqlQueryError::Interrupted(cancel))
+        | QueryError::EdgeAggregateStream(GqlQueryError::Interrupted(cancel)) => {
+            CertifiedQueryFailure::Interrupted(cancel)
+        }
+        QueryError::TransactionPattern(inner) => match *inner {
+            GqlQueryError::Interrupted(cancel) => CertifiedQueryFailure::Interrupted(cancel),
+            other => CertifiedQueryFailure::Other(QueryError::TransactionPattern(Box::new(other))),
+        },
+        QueryError::TransactionAggregate(inner) => match *inner {
+            GqlQueryError::Interrupted(cancel) => CertifiedQueryFailure::Interrupted(cancel),
+            other => {
+                CertifiedQueryFailure::Other(QueryError::TransactionAggregate(Box::new(other)))
+            }
+        },
+        QueryError::TransactionSet(inner) => match *inner {
+            GqlQueryError::Interrupted(cancel) => CertifiedQueryFailure::Interrupted(cancel),
+            other => CertifiedQueryFailure::Other(QueryError::TransactionSet(Box::new(other))),
+        },
+        QueryError::Pattern(GqlQueryError::Source(fgdb::GqlError::Read(read))) => {
+            CertifiedQueryFailure::Read(read)
+        }
+        QueryError::Aggregate(GqlQueryError::Source(agg)) => match aggregate_read_error(agg) {
+            Ok(read) => CertifiedQueryFailure::Read(read),
+            Err(agg) => {
+                CertifiedQueryFailure::Other(QueryError::Aggregate(GqlQueryError::Source(agg)))
+            }
+        },
+        QueryError::Set(GqlQueryError::Source(set)) => match set_read_error(set) {
+            Ok(read) => CertifiedQueryFailure::Read(read),
+            Err(set) => CertifiedQueryFailure::Other(QueryError::Set(GqlQueryError::Source(set))),
+        },
+        other => CertifiedQueryFailure::Other(other),
+    }
+}
+
 pub(crate) fn execute_certified_bounded<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &QueryCx,
@@ -1699,10 +1790,41 @@ pub(crate) fn execute_certified_bounded<V: Vfs + Clone>(
         query_policy,
     ) {
         Ok((_, certificate)) => Ok(Ok(certificate)),
-        Err(error) => match crate::book::certified_read_budget_refusal(&error) {
-            Some(refusal) => Ok(Err(refusal)),
-            None => Err(BookError::CertifiedRead(error)),
-        },
+        Err(error) => {
+            if let Some(refusal) = crate::book::certified_read_budget_refusal(&error) {
+                return Ok(Err(refusal));
+            }
+            match classify_certified_query_error(error) {
+                CertifiedQueryFailure::Interrupted(cancel) => Err(BookError::Context(cancel)),
+                CertifiedQueryFailure::Read(read) => {
+                    Err(BookError::CertifiedRead(fgdb::QueryError::Read(read)))
+                }
+                CertifiedQueryFailure::Other(error) => Err(BookError::CertifiedRead(error)),
+            }
+        }
+    }
+}
+
+/// Replay a certified native read while preserving cooperative cancellation.
+/// Because `fgdb::Database::replay` flattens execution errors (including
+/// `GqlQueryError::Interrupted`) into `ReplayRefusal::Execution { reason }`,
+/// checking `cx.checkpoint()` before and on error ensures a cancelled replay
+/// surfaces `BookError::Context` instead of a false `FA-REF-150` tamper alert.
+pub(crate) fn replay_native<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    certificate: &NativeResultCertificate,
+    params: &GqlParameters,
+    symbols: impl fgdb_gql::GraphSymbolResolver,
+    budget: GqlQueryPolicy,
+) -> Result<Result<fgdb::QueryResult, fgdb::ReplayRefusal>, BookError> {
+    cx.checkpoint().map_err(BookError::Context)?;
+    match db.replay(cx, certificate, params, symbols, budget) {
+        Ok(result) => Ok(Ok(result)),
+        Err(error) => {
+            cx.checkpoint().map_err(BookError::Context)?;
+            Ok(Err(error))
+        }
     }
 }
 
@@ -2608,13 +2730,14 @@ pub(crate) fn replay_report<V: Vfs + Clone>(
         }
     }
     for (index, input) in certificate.inputs.iter().enumerate() {
-        if let Err(error) = db.replay(
+        if let Err(error) = replay_native(
+            db,
             &query,
             input,
             &GqlParameters::new(),
             book.symbols.clone(),
             policy(),
-        ) {
+        )? {
             let extra = if certificate.selection.bound_dimension().is_some() {
                 "dimension values"
             } else {

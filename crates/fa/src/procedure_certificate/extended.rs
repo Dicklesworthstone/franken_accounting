@@ -251,14 +251,14 @@ pub(super) fn replay<V: Vfs + Clone>(
     certificate: &ProcedureCertificate,
 ) -> Outcome<()> {
     for native in &certificate.extended_inputs {
-        cx.query().checkpoint().map_err(BookError::Context)?;
-        if let Err(e) = db.replay(
+        if let Err(e) = crate::certificate::replay_native(
+            db,
             &cx.query(),
             native,
             &GqlParameters::new(),
             book.symbols.clone(),
             policy(),
-        ) {
+        )? {
             return Ok(Err(invalid(format!(
                 "extended native input does not replay: {e}"
             ))));

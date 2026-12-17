@@ -2542,13 +2542,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             if let Err(r) = crate::certificate::replay_report(db, cx, book, &certificate.source)? {
                 return Ok(Err(r));
             }
-            if let Err(e) = db.replay(
+            if let Err(e) = crate::certificate::replay_native(
+                db,
                 &cx.query(),
                 &certificate.approvals,
                 &GqlParameters::new(),
                 book.symbols.clone(),
                 policy(),
-            ) {
+            )? {
                 return Ok(Err(invalid(format!(
                     "native approval read does not replay: {e}"
                 ))));

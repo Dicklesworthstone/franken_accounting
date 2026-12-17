@@ -571,14 +571,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     Err(r) => return Ok(Err(r)),
                 };
             for native in &certificate.inputs {
-                cx.query().checkpoint().map_err(BookError::Context)?;
-                if let Err(error) = db.replay(
+                if let Err(error) = crate::certificate::replay_native(
+                    db,
                     &cx.query(),
                     native,
                     &GqlParameters::new(),
                     book.symbols.clone(),
                     policy(),
-                ) {
+                )? {
                     return Ok(Err(invalid(format!(
                         "external native source does not replay: {error}"
                     ))));

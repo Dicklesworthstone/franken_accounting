@@ -467,12 +467,27 @@ impl BookError {
             return refusal.exit;
         }
         match self {
-            Self::Kernel(KernelError::EngagementSourceChanged { .. }) => fa_journal::exit::REFUSAL,
-            Self::Registers(fa_registers::RegisterError::Capacity(_)) => fa_journal::exit::REFUSAL,
+            Self::Kernel(KernelError::EngagementSourceChanged { .. })
+            | Self::Registers(fa_registers::RegisterError::Kernel(
+                KernelError::EngagementSourceChanged { .. },
+            ))
+            | Self::Lantern(
+                fa_lantern::LanternError::Kernel(KernelError::EngagementSourceChanged { .. })
+                | fa_lantern::LanternError::Register(fa_registers::RegisterError::Kernel(
+                    KernelError::EngagementSourceChanged { .. },
+                )),
+            ) => fa_journal::exit::REFUSAL,
+            Self::Registers(fa_registers::RegisterError::Capacity(_))
+            | Self::Lantern(fa_lantern::LanternError::Register(
+                fa_registers::RegisterError::Capacity(_),
+            )) => fa_journal::exit::REFUSAL,
             Self::Registers(fa_registers::RegisterError::InvalidSelection(_))
             | Self::Lantern(
                 fa_lantern::LanternError::Unregistered { .. }
-                | fa_lantern::LanternError::Parameter { .. },
+                | fa_lantern::LanternError::Parameter { .. }
+                | fa_lantern::LanternError::Register(fa_registers::RegisterError::InvalidSelection(
+                    _,
+                )),
             ) => fa_journal::exit::USAGE,
             Self::Lantern(
                 fa_lantern::LanternError::Overflow(_)
@@ -503,27 +518,17 @@ impl BookError {
     #[must_use]
     pub fn refusal(&self) -> Option<Refusal> {
         match self {
-            Self::Kernel(KernelError::EngagementSourceChanged {
-                engagement,
-                prior,
-                detail,
-            }) => Some(Refusal::new(
-                fa_journal::refusal::code::CARRY_FORWARD,
-                fa_journal::exit::REFUSAL,
-                format!(
-                    "engagement `{engagement}` cannot resolve its carry-forward dispositions against the current ancestry from {:032x}: {detail}",
-                    prior.0
-                ),
-                "plan §11.12 (audit.sud source identity and current carry-forward ancestry)",
-                format!(
-                    "review `fa engagement show {engagement:?} --json`; refresh affected carry-forwards oldest ancestor first with `fa engagement carry-forward {engagement:?} --from <reviewed prior engagement code> [--turned-around-source <source engagement>:N]... [--corrected-source <source engagement>:N]... --key <fresh key>`"
-                ),
-            )),
-            Self::Kernel(error) => substrate_capacity_refusal(error),
+            Self::Kernel(error)
+            | Self::Registers(fa_registers::RegisterError::Kernel(error))
+            | Self::Lantern(
+                fa_lantern::LanternError::Kernel(error)
+                | fa_lantern::LanternError::Register(fa_registers::RegisterError::Kernel(error)),
+            ) => kernel_refusal(error),
             Self::CertifiedRead(error) => certified_read_budget_refusal(error),
-            Self::Registers(fa_registers::RegisterError::Capacity(diagnosis)) => {
-                Some(diagnosis.refusal())
-            }
+            Self::Registers(fa_registers::RegisterError::Capacity(diagnosis))
+            | Self::Lantern(fa_lantern::LanternError::Register(
+                fa_registers::RegisterError::Capacity(diagnosis),
+            )) => Some(diagnosis.refusal()),
             Self::KeyFilePermissions {
                 path,
                 mode,
@@ -620,6 +625,33 @@ pub(crate) fn certified_read_budget_refusal(error: &fgdb::QueryError) -> Option<
             crate::certificate::CERTIFIED_READ_MAX_ROWS,
         ),
     ))
+}
+
+/// Classify kernel errors that correspond to a typed catalog refusal
+/// (`FA-REF-176` engagement carry-forward ancestry change, or substrate
+/// row-storage / transaction-budget limits under `fa-7mhm`), whether surfaced
+/// directly or wrapped inside `fa-registers` or `fa-lantern`.
+fn kernel_refusal(error: &KernelError) -> Option<Refusal> {
+    if let KernelError::EngagementSourceChanged {
+        engagement,
+        prior,
+        detail,
+    } = error
+    {
+        return Some(Refusal::new(
+            fa_journal::refusal::code::CARRY_FORWARD,
+            fa_journal::exit::REFUSAL,
+            format!(
+                "engagement `{engagement}` cannot resolve its carry-forward dispositions against the current ancestry from {:032x}: {detail}",
+                prior.0
+            ),
+            "plan §11.12 (audit.sud source identity and current carry-forward ancestry)",
+            format!(
+                "review `fa engagement show {engagement:?} --json`; refresh affected carry-forwards oldest ancestor first with `fa engagement carry-forward {engagement:?} --from <reviewed prior engagement code> [--turned-around-source <source engagement>:N]... [--corrected-source <source engagement>:N]... --key <fresh key>`"
+            ),
+        ));
+    }
+    substrate_capacity_refusal(error)
 }
 
 /// Classify substrate row-storage and transaction-budget limits as typed

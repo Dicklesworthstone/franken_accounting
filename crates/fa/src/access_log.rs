@@ -179,9 +179,10 @@ pub(crate) fn log_at<V: Vfs + Clone>(
     let plan = db
         .prepare_gql_plan(statement, &bind)
         .map_err(|e| KernelError::Corrupt(format!("access log query: {e}")))?;
-    let vids = db
-        .execute_prepared_gql_at(&plan, at)
-        .map_err(|e| KernelError::Corrupt(format!("access log query: {e}")))?;
+    let vids = db.execute_prepared_gql_at(&plan, at).map_err(|e| match e {
+        fgdb::GqlError::Read(read) => KernelError::Read(read),
+        other => KernelError::Corrupt(format!("access log query: {other}")),
+    })?;
     let mut out = Vec::new();
     for vid in vids {
         let row = db
