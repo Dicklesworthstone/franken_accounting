@@ -1086,6 +1086,14 @@ mod tests {
                     "live_checker = \"sweep::record_tick\"",
                     1,
                 ),
+                "malformed `live_checker` `sweep::record_tick`",
+            ),
+            (
+                ENTRY_CLASSES.replacen(
+                    "live_checker = \"crates/fa-journal/src/sweep.rs::record_tick\"",
+                    "live_checker = \"record_tick\"",
+                    1,
+                ),
                 "`live_checker` must be `<path>.rs::<symbol>`",
             ),
         ] {
