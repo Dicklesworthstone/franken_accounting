@@ -11,10 +11,10 @@ each journal ID. Use --entry-offset K to start at a later complete entry.
 Only use ranges when groups can be reviewed and appended independently.
 Run group_argv or next_argv directly without a shell to read the current or
 next group from the original input. Neither command needs a token or book.
-After the last append, readback.source_ledger offers optional native
-gl detail arguments. Pass trunk_argv and draft_argv separately to fa with
-the same book and token. They cover the selected tables' full date range.
-Compare the coordinates and all lines, including other entries in scope.
+After the last append run readback.source_ledger.compare.argv_prefix with
+the same book and token. It checks all selected groups against the draft
+and trunk at their separate coordinates. It never appends. For
+the current native lines use trunk_argv and draft_argv separately with fa.
 
 For a statement use files[].bank_preview.argv_prefix with --book, --token,
 --instrument and --draft. This calls bank match on the supplied bytes only.
@@ -84,12 +84,20 @@ def amount(minor, scale, unit):
     return (f"{whole}.{fraction:0{scale}d}" if scale else str(whole)) + f" {unit}"
 
 
-def proposal(scan, selection, *, offset=0, limit=None):
-    """Project cited ledger rows, never inferred bank matches, into native intents."""
+def analysis_key(scan, entry_id):
+    return digest(["fa:analysis-entry:v1", scan["options"]["source_system"], entry_id])
+
+
+def unit_scales(scan):
     registry = intake.UNIT_REGISTRY.read_bytes()
     if hashlib.sha256(registry).hexdigest() != scan["units_sha256"]:
         raise Refused("units changed after scan", "rescan with the current unit registry")
-    scales = {r["code"]: r["scale"] for r in tomllib.loads(registry.decode())["unit"]}
+    return {r["code"]: r["scale"] for r in tomllib.loads(registry.decode())["unit"]}
+
+
+def proposal(scan, selection, *, offset=0, limit=None):
+    """Project cited ledger rows, never inferred bank matches, into native intents."""
+    scales = unit_scales(scan)
     intents, sources, totals = [], [], {}
     if offset < 0 or (limit is not None and limit < 1) or (offset and limit is None):
         raise intake.Usage("invalid entry range", "Start with --entry-offset 0 --entry-limit 1 to select one entry.")
@@ -116,7 +124,7 @@ def proposal(scan, selection, *, offset=0, limit=None):
             if key not in group:
                 group[key] = dict(
                     effective_date=row["date"], evidence=[oid],
-                    idempotency_key=digest(["fa:analysis-entry:v1", scan["options"]["source_system"], key]),
+                    idempotency_key=analysis_key(scan, key),
                     description=key, legs=[])
             value, unit = int(row["signed_minor"]), row["unit"]
             if not value or group[key]["effective_date"] != row["date"]:
@@ -647,10 +655,177 @@ def source_ledger(name, selection):
                       "The last group does not establish completeness or certify either view.")
 
 
+def ledger_entries(response, branch, start, end, accounts, units, scales):
+    """Keep native entry and leg identity. Check reported cell totals before subtracting trunk."""
+    bad = Refused("inconsistent general ledger read", "Inspect both gl detail views and their coordinates.")
+    coord = response.get("coordinate")
+    data = response["data"]
+    if (not isinstance(coord, dict) or coord.get("branch") != branch
+            or coord.get("effective") != f"between:{start}..{end}"
+            or type(coord.get("known_at")) is not int or coord["known_at"] < 0
+            or type(data.get("known_at")) is not int or data["known_at"] != coord["known_at"]
+            or data.get("effective_from") != start or data.get("effective_through") != end
+            or not isinstance(data.get("lines"), list) or not isinstance(data.get("cells"), list)):
+        raise bad
+    entries, totals = {}, {}
+    for line in data["lines"]:
+        if not isinstance(line, dict):
+            raise bad
+        entry, index = line.get("entry_digest"), line.get("leg_index")
+        account, unit, day = line.get("account"), line.get("unit"), line.get("effective_date")
+        if (not isinstance(entry, str) or not re.fullmatch("[0-9a-f]{64}", entry)
+                or type(index) is not int or index < 0
+                or not isinstance(account, str) or account not in accounts
+                or not isinstance(unit, str) or unit not in units or not isinstance(day, str)
+                or not start <= day <= end or type(line.get("recorded_at")) is not int
+                or not 0 <= line["recorded_at"] <= coord["known_at"] or not isinstance(line.get("class"), str)):
+            raise bad
+        legs = entries.setdefault(entry, {})
+        if index in legs or intake.day(day, "ISO") != day:
+            raise bad
+        amounts = []
+        for side in ("debits", "credits"):
+            text = line.get(side)
+            if not isinstance(text, str):
+                raise bad
+            try:
+                n = intake.minor(text.partition(" ")[0], scales[unit])
+            except ValueError as exc:
+                raise bad from exc
+            if n < 0 or text != amount(n, scales[unit], unit):
+                raise bad
+            amounts.append(n)
+        debit, credit = amounts
+        if bool(debit) == bool(credit):
+            raise bad
+        legs[index] = (day, account, unit, debit - credit, line["class"])
+        sums = totals.setdefault((account, unit), [0, 0, 0])
+        sums[0] += 1
+        sums[1] += debit
+        sums[2] += credit
+    expected = {(a, u) for a in accounts for u in units}
+    for cell in data["cells"]:
+        if not isinstance(cell, dict):
+            raise bad
+        key = cell.get("account"), cell.get("unit")
+        if not all(isinstance(code, str) for code in key) or key not in expected:
+            raise bad
+        expected.remove(key)
+        count, debit, credit = totals.get(key, (0, 0, 0))
+        unit = key[1]
+        if (type(cell.get("line_count")) is not int or cell["line_count"] != count
+                or cell.get("debits") != amount(debit, scales[unit], unit)
+                or cell.get("credits") != amount(credit, scales[unit], unit)):
+            raise bad
+    if expected:
+        raise bad
+    return entries
+
+
+def ledger_difference(source, trunk, draft):
+    """Subtract by digest, then compare ordered entry shapes with multiplicity."""
+    if any(draft.get(entry) != lines for entry, lines in trunk.items()):
+        raise Refused("draft does not preserve trunk lines", "Inspect the two views for other changes.")
+    # A filtered leg can leave an index gap. Never renumber a partial entry.
+    actual = {}
+    for entry in sorted(draft.keys() - trunk.keys()):
+        actual.setdefault(tuple(sorted(draft[entry].items())), []).append(entry)
+    missing = []
+    for key, legs in source.items():
+        candidates = actual.get(tuple(enumerate(legs)))
+        if candidates:
+            candidates.pop()
+        else:
+            missing.append(key)
+    return missing, [entry for entries in actual.values() for entry in entries]
+
+
+def comparison_pin(commitment, authority, draft_id):
+    return digest(["fa:compare-ledger:v1", commitment, authority, draft_id])
+
+
+def compare_ledger(args, scan, selection, book, authority, commitment):
+    """Read the whole selection even if only its last group was rehearsed."""
+    pair = source_ledger(args.draft, selection)
+    if "fix" in pair:
+        raise Refused("ledger scope unavailable", pair["fix"])
+    scales = unit_scales(scan)
+    source, refs = {}, {}
+    for item, oid in selection:
+        table, = item["tables"]
+        for row in table["rows"]:
+            key = row["entry_id"]
+            if key in refs and refs[key]["oid"] != oid:
+                raise Refused("duplicate journal identities", "Review cross-file entry IDs.")
+            refs.setdefault(key, dict(oid=oid, table=table["name"], entry_id=key, first_row=row["row"]))
+            source.setdefault(key, []).append((row["date"], row["account"], row["unit"],
+                                               int(row["signed_minor"]), "Original"))
+
+    def read(event, *argv):
+        rows = invoke(args, *argv)
+        if (len(rows) != 1 or rows[0]["event"] != event or rows[0]["book"] != book
+                or rows[0]["authority"] != authority or rows[0].get("warnings") != []):
+            raise Refused("unexpected comparison response", "Check book, authority and native warnings.")
+        return rows[0]
+
+    history = read("draft_detail", "draft", "show", args.draft)["data"]
+    draft = history.get("draft")
+    intents = history.get("intents")
+    if (not isinstance(draft, dict) or draft.get("name") != args.draft or draft.get("state") != "open"
+            or not isinstance(intents, list) or type(draft.get("intents")) is not int
+            or draft["intents"] != len(intents) or not draft.get("owner")
+            or comparison_pin(commitment, authority, draft.get("draft")) != args.compare_ledger):
+        raise Refused("comparison selection or draft changed", "Use compare.argv_prefix from the last accepted group.")
+    membership = Counter()
+    for intent in intents:
+        if (not isinstance(intent, dict) or intent.get("principal") != draft["owner"]
+                or type(intent.get("legs")) is not int or not isinstance(intent.get("idempotency_key"), str)
+                or not isinstance(intent.get("effective_date"), str)):
+            raise Refused("draft membership changed", "Inspect draft show before comparing.")
+        membership[intent["idempotency_key"], intent["effective_date"], intent["legs"], intent.get("class")] += 1
+    missing_keys = [key for key, legs in source.items()
+                    if membership[analysis_key(scan, key).encode().hex(), legs[0][0], len(legs), "Original"] != 1]
+    days, accounts, units = ({leg[i] for legs in source.values() for leg in legs} for i in range(3))
+    scope = min(days), max(days), accounts, units, scales
+    # Draft reports replay on a scratch book. Its known_at is never a trunk selector.
+    base = read("general_ledger", *pair["trunk_argv"][:-1])
+    trunk = ledger_entries(base, "trunk", *scope)
+    view = read("general_ledger", *pair["draft_argv"][:-1])
+    added = ledger_entries(view, "draft:" + args.draft, *scope)
+    if read("draft_detail", "draft", "show", args.draft)["data"] != history:
+        raise Refused("draft changed during comparison", "Inspect draft show and repeat the comparison.")
+    missing, extra = ledger_difference(source, trunk, added)
+
+    def sample(keys):
+        return [dict(refs[key], selector_argv=["--entry=" + key]) for key in keys[:3]]
+
+    matched = not (missing or extra or missing_keys)
+    result = dict(v=1, event="analysis_comparison", matched=matched, book=book,
+                  manifest_sha256=scan["manifest_sha256"], proposal_sha256=commitment,
+                  draft=view["coordinate"], trunk=base["coordinate"], source_entries=len(source),
+                  source_rows=pair["source_rows"], draft_lines=len(view["data"]["lines"]),
+                  trunk_lines=len(base["data"]["lines"]), missing_intents=len(missing_keys),
+                  missing_entries=len(missing), extra_entries=len(extra), missing_sample=sample(missing),
+                  intent_sample=sample(missing_keys), extra_sample=extra[:3],
+                  scope="Separate trunk and scratch coordinates. Selected accounts, units and dates only. "
+                        "Intent membership and ordered monetary legs "
+                        "are checked separately. Equal entries are interchangeable. No evidence certification.")
+    if not matched:
+        result.update(exit=8, read_argv=intake.read_argv(scan, args.directory),
+                      fix="Append a sample's selector_argv to read_argv. Check omitted groups, draft show "
+                          "and any extra digests in the draft gl detail view before taking action.")
+    return result
+
+
 def run(args):
     bank_selection(args)
-    if not args.bank_preview and (bool(args.draft) != bool(args.expect_proposal)
-                                  or args.draft == "" or args.expect_proposal == ""):
+    if args.compare_ledger is not None:
+        if args.bank_preview or args.expect_proposal is not None or not args.draft or not args.expect_units:
+            raise intake.Usage("ledger comparison requires a draft and excludes append or bank preview",
+                               "Use the returned compare.argv_prefix with --book and --token only.")
+        intake.check_digest("--compare-ledger", args.compare_ledger, "comparison action")
+    elif not args.bank_preview and (bool(args.draft) != bool(args.expect_proposal)
+                                    or args.draft == "" or args.expect_proposal == ""):
         raise intake.Usage("incomplete draft selection",
                            "Omit both --draft and --expect-proposal for rehearsal. To append, pair --draft NAME "
                            "with --expect-proposal from that exact rehearsal's proposal_sha256.")
@@ -717,6 +892,8 @@ def run(args):
     bind = dict(book=book, sources=sources, manifest_sha256=args.expect_manifest,
                 units_sha256=inventory["units_sha256"], options=inventory["options"])
     commitment = digest(["fa:analysis-proposal:v1", bind, payload])
+    if args.compare_ledger is not None:
+        return compare_ledger(args, inventory, selection, book, authority, commitment)
     if args.draft and not hmac.compare_digest(commitment.encode(), args.expect_proposal.encode()):
         raise Refused("analysis proposal changed", "rehearse again and inspect the new selection before appending")
     batch = "intents" in payload
@@ -733,6 +910,11 @@ def run(args):
         source, = sources
         followups = intake.group_actions(inventory, args.directory, source["path"], source["entry_offset"],
                                          args.entry_limit, source["next_offset"], args.table)
+    prefix = intake.book_argv(inventory, args.directory, source=args.expect_source,
+                              offset=args.entry_offset or 0, limit=args.entry_limit,
+                              table=args.table, marker=args.expect_group)
+    for source in sources:
+        prefix.extend(["--document", "D:" + source["oid"]])
     if args.draft:
         try:
             history = invoke(args, "draft", "show", args.draft)
@@ -746,15 +928,16 @@ def run(args):
         followups["readback"] = verify_control(args.draft, payload, [r["data"] for r in result], history[0]["data"])
         next_step = "Follow next_argv for the next group. No promotion."
         if followups.get("next_argv") is None:
-            followups["readback"]["source_ledger"] = source_ledger(args.draft, selection)
-            next_step = "Review readback.source_ledger with fa and the same book and token. No promotion."
+            pair = source_ledger(args.draft, selection)
+            followups["readback"]["source_ledger"] = pair
+            next_step = "Review readback.source_ledger.fix and inspect the draft. No promotion."
+            if "draft_argv" in pair:
+                pin = comparison_pin(commitment, authority, receipt["draft"])
+                pair["compare"] = dict(argv_prefix=[*prefix, "--draft=" + args.draft, "--compare-ledger", pin],
+                                       required=["--book", "--token"], mode="read-only")
+                next_step = "Run readback.source_ledger.compare.argv_prefix with the same book and token. No promotion."
     else:
         verify_plan(payload, receipt)
-        prefix = intake.book_argv(inventory, args.directory, source=args.expect_source,
-                                  offset=args.entry_offset or 0, limit=args.entry_limit,
-                                  table=args.table, marker=args.expect_group)
-        for source in sources:
-            prefix.extend(["--document", "D:" + source["oid"]])
         followups["append"] = dict(argv_prefix=[*prefix, "--expect-proposal", commitment],
                                    required=["--book", "--token", "--draft"], mode="draft-only")
     return dict(v=1, event="analysis_draft" if args.draft else "analysis_rehearsal", **bind, **followups,
@@ -798,7 +981,8 @@ def main(argv=None):
     parser.add_argument("--bank-positive", choices=("credit", "debit"), help="credit means cash inflow, debit outflow")
     parser.add_argument("--bank-decimal", choices=("dot", "comma"), help="ordinary bank download decimal mark")
     parser.add_argument("--date-order", choices=("MDY", "DMY"), type=str.upper, help="order for year-last slash dates")
-    parser.add_argument("--draft", help="compare with this draft for --bank-preview, or append with --expect-proposal")
+    parser.add_argument("--draft", help="draft for --bank-preview, --compare-ledger or --expect-proposal")
+    parser.add_argument("--compare-ledger", help="read-only comparison pin from readback.source_ledger.compare")
     parser.add_argument("--expect-proposal", help="proposal_sha256 from rehearsal of this exact selection")
     parser.add_argument("--json", action="store_true", help="one JSON object (default)")
     try:

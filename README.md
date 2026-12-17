@@ -3078,17 +3078,29 @@ To inspect just one entry, run `groups[].group_argv` from an `--entry` result
 when present. For smaller batches, follow `smaller_argv` before appending.
 Continue from the accepted batch's `next_argv` so no group is counted twice.
 
-When the accepted batch has no next group, look for
-`readback.source_ledger`. Run its `trunk_argv` and `draft_argv` separately
-with `fa`, the same book and token. Each `gl detail` read spans all selected
-source groups, using the accounts, currencies and earliest through latest
-effective dates in those tables. Compare both branch coordinates. Group
-each view's lines by entry digest, check leg indices and compare dates,
-accounts, units and amounts against the original rows before aggregating
-by month. These are current views. Other entries may fall in the same range,
-and earlier batches may still be missing. Use `readback.inspect_argv`
-for the draft history. If a selector would change an account code or
-exceed the size bound, the receipt returns a `fix` instead of partial commands.
+When the accepted batch has no next group, run
+`readback.source_ledger.compare.argv_prefix` with the same `--book`,
+`--token` and, if needed, `--fa`. This read-only action rechecks the
+retained bytes and covers **all groups** of the selected tables. It checks
+the draft's journal keys, dates and leg counts separately from the monetary
+comparison. It removes unchanged trunk lines by digest and leg index, then
+compares complete ordered groups of dates, accounts, currencies and exact
+amounts, preserving duplicates. It checks that draft history stayed stable.
+Book access can still be recorded.
+
+An `analysis_comparison` with `matched: true` covers the selected accounts,
+currencies and date range. Trunk and draft replay have separate coordinates.
+The comparison cannot associate identical monetary entries with particular
+documents or certify a snapshot. Other draft activity in scope can produce
+extra entries. A discrepancy exits 8. Append a `missing_sample` or
+`intent_sample` item's `selector_argv` to `read_argv` to inspect the source
+legs and recover the corresponding group. Check `extra_sample` digests
+against the draft lines before taking action.
+
+For full current lines run `readback.source_ledger.trunk_argv` and
+`draft_argv` separately with `fa`, the same book and token. Use
+`readback.inspect_argv` for draft history. If a selector would change an
+account code or exceed the size bound, the receipt returns a `fix`.
 For a single period use `fa tb --period PERIOD --branch draft:NAME --json`.
 
 For cash review, supply `--cash-account CODE` and declare the sign of signed
