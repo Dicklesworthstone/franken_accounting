@@ -301,6 +301,8 @@ pub struct BitemporalProjectionIndex {
     staged_migrations: BTreeMap<VId, Vec<StagedMigrationChunk>>,
     /// Migration runs already finalized at `<= watermark`.
     finalized_migrations: BTreeSet<VId>,
+    /// Migration runs already abandoned at `<= watermark` (`FA-INV-07`).
+    abandoned_migrations: BTreeSet<VId>,
     /// Pending commits in the active partial chunk (`< FENWICK_CHUNK_SIZE`).
     /// Indices `completed_chunks * FENWICK_CHUNK_SIZE .. commits.len()`.
     total_rebuilds: u64,
@@ -320,6 +322,7 @@ impl BitemporalProjectionIndex {
             completed_chunks: 0,
             staged_migrations: BTreeMap::new(),
             finalized_migrations: BTreeSet::new(),
+            abandoned_migrations: BTreeSet::new(),
             total_rebuilds: 0,
             last_advance_commits: 0,
             last_advance_entries: 0,
@@ -457,7 +460,24 @@ impl BitemporalProjectionIndex {
         let mut entries_decoded = 0u64;
         let mut cursor = self.watermark;
 
-        let batches = db.delta_since(self.watermark)?;
+        let batches = match db.delta_since(self.watermark) {
+            Ok(batches) => batches,
+            Err(fgdb::ReadError::DeltaCursorRetired { .. }) => {
+                // Derived state is disposable (FA-INV-04): when the resident
+                // delta window no longer covers `self.watermark` (for example
+                // after compaction or reopen), rebuild deterministically from
+                // the immutable journal snapshot through `basis` and advance
+                // incrementally from there.
+                let prior_rebuilds = self.total_rebuilds;
+                let mut rebuilt = Self::rebuild_from_db(db, book, Some(basis))?;
+                rebuilt.total_rebuilds = prior_rebuilds
+                    .checked_add(1)
+                    .ok_or(RegisterError::Overflow)?;
+                *self = rebuilt;
+                return Ok(self.last_maintenance_work());
+            }
+            Err(error) => return Err(error.into()),
+        };
         for batch in batches.take_while(|b| b.commit_seq() <= basis) {
             let seq = batch.commit_seq();
             if cursor.0.checked_add(1) != Some(seq.0) {
@@ -527,6 +547,9 @@ impl BitemporalProjectionIndex {
                         )
                         .into());
                     }
+                    if self.abandoned_migrations.contains(run_ref) {
+                        continue;
+                    }
                     self.staged_migrations.entry(*run_ref).or_default().push(
                         StagedMigrationChunk {
                             vid,
@@ -542,6 +565,13 @@ impl BitemporalProjectionIndex {
                 {
                     match *kind {
                         fa_journal::migration::kind::FINALIZE => {
+                            if self.abandoned_migrations.contains(run_ref) {
+                                return Err(KernelError::Corrupt(
+                                    "zset projection saw finalization for an abandoned migration"
+                                        .into(),
+                                )
+                                .into());
+                            }
                             if !self.finalized_migrations.insert(*run_ref) {
                                 return Err(KernelError::Corrupt(
                                     "duplicate migration finalization".into(),
@@ -551,6 +581,7 @@ impl BitemporalProjectionIndex {
                             finalized_here.push(*run_ref);
                         }
                         fa_journal::migration::kind::ABANDON => {
+                            self.abandoned_migrations.insert(*run_ref);
                             self.staged_migrations.remove(run_ref);
                         }
                         _ => {}
@@ -680,6 +711,7 @@ impl BitemporalProjectionIndex {
         let mut index = Self::new(book.book_id);
         index.staged_migrations = staged;
         index.finalized_migrations = activated.keys().copied().collect();
+        index.abandoned_migrations = abandoned;
         for (commit_seq, mut list) in by_seq {
             list.sort_by_key(|(vid, _, _)| *vid);
             let mut delta = ZSet::new();
@@ -1278,5 +1310,275 @@ mod tests {
             index.query_at(trunk, CommitSeq(513), None, None),
             Err(RegisterError::ProjectionDrift(_))
         ));
+    }
+
+    #[test]
+    fn advance_from_db_rebuilds_cleanly_on_retired_delta_window_and_resumes_incremental_advance() {
+        use asupersync::Budget;
+        use asupersync::runtime::RuntimeBuilder;
+        use fa_journal::rows::scalar_bytes;
+        use fa_model::symbols::{property, relation};
+        use fa_model::{EntryPayload, Erasable, LegPayload, Oid, SealKey, SymbolTable};
+        use fa_money::{Amount, UnitRegistry};
+        use fa_time::FiscalCalendar;
+        use fgdb::{DatabaseKeys, MemVfs, WriteBatch};
+        use fgdb_types::context::PurposeContexts;
+        use fgdb_types::ids::DatabaseSecurityNamespaceId;
+
+        let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+        let root = runtime.request_cx_with_budget(Budget::INFINITE);
+        let cx = PurposeContexts::narrow_runtime_root(&root);
+        let vfs = MemVfs::new().expect("mem vfs");
+        let keys = DatabaseKeys::new(
+            [0x91; 32],
+            DatabaseSecurityNamespaceId([0x92; 32]),
+            [0x93; 32],
+        );
+        let mut db = runtime
+            .block_on(Database::create_with_vfs(
+                &cx.commit(),
+                vfs.clone(),
+                vfs.database_dir(),
+                keys.clone(),
+            ))
+            .expect("create db");
+        let book = BookContext {
+            book_id: Id128([0x94; 16]),
+            calendar: FiscalCalendar::monthly("zset-reopen", 1, 1).expect("cal"),
+            units: UnitRegistry::with_defaults(),
+            seal_key: SealKey([0x95; 32]),
+            symbols: SymbolTable::compiled(),
+        };
+        let usd = book.units.lookup("USD").expect("USD");
+        let make_entry = |key: &str, day: i32, cents: i128, origin: EntryOrigin| -> Entry {
+            let legs = vec![
+                LegPayload::simple(Side::Debit, VId(100), Amount::new(usd, cents)),
+                LegPayload::simple(Side::Credit, VId(200), Amount::new(usd, cents)),
+            ];
+            EntryPayload {
+                schema_minor: fa_model::entry::SCHEMA_MINOR,
+                book_id: book.book_id,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::ORIGINAL,
+                effective_date: DateDay(day),
+                document_date: None,
+                description: Erasable::seal(
+                    &key.to_string(),
+                    None,
+                    &book.seal_key,
+                    [0x96; 32],
+                    [0x97; 24],
+                ),
+                effective_period: None,
+                unit_totals: EntryPayload::fold_unit_totals(&legs).expect("unit totals"),
+                legs,
+                control: None,
+                base_totals: None,
+                idempotency_key: key.as_bytes().to_vec(),
+                origin,
+                principal_ref: VId(300),
+                session_ref: None,
+                evidence: Vec::new(),
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                tags: Vec::new(),
+                extensions: Vec::new(),
+            }
+            .seal(Vec::new(), None)
+            .expect("seal entry")
+        };
+        let make_abandon = |key: &str, run_ref: VId| -> Entry {
+            EntryPayload {
+                schema_minor: fa_model::entry::SCHEMA_MINOR,
+                book_id: book.book_id,
+                branch_id: Id128::TRUNK,
+                class: EntryClass::MIGRATION_CONTROL,
+                effective_date: DateDay(20_000),
+                document_date: None,
+                description: Erasable::seal(
+                    &key.to_string(),
+                    None,
+                    &book.seal_key,
+                    [0x96; 32],
+                    [0x97; 24],
+                ),
+                effective_period: None,
+                unit_totals: Vec::new(),
+                legs: Vec::new(),
+                control: Some(ControlPayload::MigrationControl {
+                    run_ref,
+                    kind: fa_journal::migration::kind::ABANDON,
+                    tie_out_digest: [0xA1; 32],
+                }),
+                base_totals: None,
+                idempotency_key: key.as_bytes().to_vec(),
+                origin: EntryOrigin::Intent {
+                    intent_oid: Oid([0x98; 32]),
+                    intent_kind: 1,
+                },
+                principal_ref: VId(300),
+                session_ref: None,
+                evidence: Vec::new(),
+                supersession: Vec::new(),
+                pending: None,
+                external_ids: Vec::new(),
+                tags: Vec::new(),
+                extensions: Vec::new(),
+            }
+            .seal(Vec::new(), None)
+            .expect("seal abandon")
+        };
+        let intent_origin = EntryOrigin::Intent {
+            intent_oid: Oid([0x98; 32]),
+            intent_kind: 1,
+        };
+        let write_entry =
+            |target_db: &mut Database<MemVfs>, vid: VId, entry: &Entry| -> CommitSeq {
+                let mut batch = WriteBatch::new(relation::IN_BOOK);
+                batch.create_vertex(
+                    vid,
+                    vec![label::ENTRY],
+                    vec![
+                        (
+                            property::BOOK_ID,
+                            scalar_bytes("entry.book", book.book_id.0.to_vec())
+                                .expect("book scalar"),
+                        ),
+                        (
+                            property::FA_PAYLOAD,
+                            scalar_bytes("entry.payload", entry.encode().expect("encode"))
+                                .expect("payload scalar"),
+                        ),
+                    ],
+                );
+                runtime
+                    .block_on(target_db.write(&cx.commit(), batch))
+                    .expect("write entry")
+            };
+
+        let e1 = make_entry("zset-reopen-1", 20_001, 1_000, intent_origin.clone());
+        let seq1 = write_entry(&mut db, VId(1), &e1);
+        let mut stale_warm = BitemporalProjectionIndex::new(book.book_id);
+        let warm_work = stale_warm
+            .advance_from_db(&db, &book, None)
+            .expect("warm incremental advance");
+        assert_eq!(stale_warm.watermark(), seq1);
+        assert_eq!(warm_work.full_rebuilds, 0);
+
+        let e2 = make_entry("zset-reopen-2", 20_002, 2_500, intent_origin.clone());
+        let seq2 = write_entry(&mut db, VId(2), &e2);
+        drop(db);
+
+        // Reopen retires delta_since(0) and delta_since(seq1): retained_after == seq2.
+        let mut reopened = runtime
+            .block_on(Database::open_with_vfs(
+                &cx.commit(),
+                vfs.clone(),
+                vfs.database_dir(),
+                keys,
+            ))
+            .expect("reopen db");
+        assert!(matches!(
+            reopened.delta_since(CommitSeq(0)),
+            Err(fgdb::ReadError::DeltaCursorRetired { .. })
+        ));
+        assert!(matches!(
+            reopened.delta_since(seq1),
+            Err(fgdb::ReadError::DeltaCursorRetired { .. })
+        ));
+
+        // 1. Fresh index at watermark 0 recovers cleanly via rebuild fallback.
+        let mut fresh = BitemporalProjectionIndex::new(book.book_id);
+        let fresh_work = fresh
+            .advance_from_db(&reopened, &book, None)
+            .expect("fresh index must fall back cleanly on retired delta window");
+        assert_eq!(fresh.watermark(), seq2);
+        assert_eq!(fresh_work.full_rebuilds, 1);
+
+        // 2. Stale warm index from seq1 recovers cleanly via rebuild fallback.
+        let stale_work = stale_warm
+            .advance_from_db(&reopened, &book, None)
+            .expect("stale warm index must fall back cleanly on retired delta window");
+        assert_eq!(stale_warm.watermark(), seq2);
+        assert_eq!(stale_work.full_rebuilds, 1);
+
+        // 3. Commit after reopen (including an ABANDON + late chunk for that
+        //    abandoned run) resumes incremental delta_since advance without a
+        //    second rebuild and agrees with rebuild_from_db bit-for-bit.
+        let abandoned_run = VId(9_900);
+        let abandon = make_abandon("zset-abandon-run", abandoned_run);
+        let _seq_abandon = write_entry(&mut reopened, VId(3), &abandon);
+        let late_chunk = make_entry(
+            "zset-abandoned-chunk",
+            20_003,
+            9_999,
+            EntryOrigin::Migration {
+                run_ref: abandoned_run,
+                source_system: "LegacyERP".into(),
+                source_id: Erasable::seal(
+                    &"ABANDONED-CHUNK-1".to_string(),
+                    None,
+                    &book.seal_key,
+                    [0x99; 32],
+                    [0x9A; 24],
+                ),
+                source_recorded_at_ns: None,
+                source_entered_by: None,
+                source_approved_by: None,
+                batch_oid: Oid([0x9B; 32]),
+            },
+        );
+        let _seq_late = write_entry(&mut reopened, VId(4), &late_chunk);
+        let e3 = make_entry("zset-reopen-3", 20_003, 700, intent_origin);
+        let seq3 = write_entry(&mut reopened, VId(5), &e3);
+
+        let resumed_work = stale_warm
+            .advance_from_db(&reopened, &book, None)
+            .expect("post-reopen incremental advance must succeed");
+        assert_eq!(stale_warm.watermark(), seq3);
+        assert_eq!(
+            resumed_work.full_rebuilds, 1,
+            "post-reopen advance must stay incremental without triggering another rebuild"
+        );
+        assert_eq!(resumed_work.delta_commits_ingested, 3);
+        assert!(
+            !stale_warm.staged_migrations.contains_key(&abandoned_run),
+            "late migration chunk for an abandoned run must not be staged"
+        );
+
+        let oracle = BitemporalProjectionIndex::rebuild_from_db(&reopened, &book, None)
+            .expect("oracle rebuild");
+        for at in [seq1, seq2, seq3] {
+            let actual = stale_warm
+                .query_at(Id128::TRUNK, at, None, None)
+                .expect("stale_warm query");
+            let expected = oracle
+                .query_at(Id128::TRUNK, at, None, None)
+                .expect("oracle query");
+            assert_eq!(
+                actual.digest, expected.digest,
+                "digest mismatch at {}",
+                at.0
+            );
+            assert_eq!(actual.zset, expected.zset, "zset mismatch at {}", at.0);
+        }
+
+        // Planted negative controls: beyond-frontier and backward targets must
+        // refuse without mutating watermark or triggering a spurious rebuild.
+        let future = CommitSeq(seq3.0.saturating_add(5));
+        let future_err = stale_warm
+            .advance_from_db(&reopened, &book, Some(future))
+            .expect_err("beyond-frontier target must fail");
+        assert!(
+            matches!(future_err, RegisterError::InvalidSelection(_)),
+            "expected InvalidSelection for beyond-frontier target, got {future_err:?}"
+        );
+        let backward_err = stale_warm
+            .advance_from_db(&reopened, &book, Some(seq1))
+            .expect_err("backward target must fail");
+        assert!(matches!(backward_err, RegisterError::ProjectionDrift(_)));
+        assert_eq!(stale_warm.watermark(), seq3);
+        assert_eq!(stale_warm.last_maintenance_work().full_rebuilds, 1);
     }
 }
