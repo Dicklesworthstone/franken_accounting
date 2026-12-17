@@ -287,17 +287,7 @@ impl Book {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let reach = crate::ReportSelection::ExplainBalance {
-            account,
-            period: period_code.to_string(),
-        };
-        let seq = match scope.admit_report(&reach, known_at)? {
-            Ok(seq) => seq,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        Ok(Ok(
-            with_store!(&self.store, core => core.explain_balance(&scope.purposes, account, period_code, Some(seq)))?,
-        ))
+        scope.explain_balance(account, period_code, known_at)
     }
 
     /// Rank the entries visible at `known_at` (the head when `None`) whose

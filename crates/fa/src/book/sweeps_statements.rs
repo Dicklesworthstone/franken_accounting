@@ -71,13 +71,11 @@ impl Book {
         capability: &fa_policy::Capability,
         entry_vid: VId,
     ) -> Outcome<Option<fa_journal::EvidenceExplanation>> {
-        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+        let scope = match self.read_scope(capability.holder(), capability)? {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        Ok(Ok(
-            with_store!(&self.store, core => core.explain_entry_evidence(&scope.purposes, entry_vid))?,
-        ))
+        scope.explain_entry_evidence(entry_vid)
     }
 
     /// Explain the complete `SUPERSEDES` lineage component containing `entry_vid`
@@ -92,13 +90,7 @@ impl Book {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let seq = match scope.admit_whole_book(known_at)? {
-            Ok(seq) => seq,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        Ok(Ok(
-            with_store!(&self.store, core => core.explain_entry_lineage(&scope.purposes, entry_vid, Some(seq)))?,
-        ))
+        scope.explain_entry_lineage(entry_vid, known_at)
     }
 
     /// Every period of the book in calendar order, with its current state.
@@ -116,12 +108,7 @@ impl Book {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        if let Err(refusal) = scope.admit_periods(&[period_code], None)? {
-            return Ok(Err(refusal));
-        }
-        Ok(Ok(
-            with_store!(&self.store, core => core.period_transitions(&scope.purposes, period_code))?,
-        ))
+        scope.period_transitions(period_code)
     }
 
     /// The committed journal at `(known_at, effective_through)` in the

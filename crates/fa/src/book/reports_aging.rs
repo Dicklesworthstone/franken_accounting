@@ -31,14 +31,7 @@ impl Book {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let seq =
-            match scope.admit_report(&crate::ReportSelection::OpenItems { account }, known_at)? {
-                Ok(seq) => seq,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-        Ok(Ok(
-            with_store!(&self.store, core => core.open_items_report(&scope.purposes, account, Some(seq)))?,
-        ))
+        scope.open_items_report(account, known_at)
     }
 
     /// Fold cost-basis lots and `RELIEVES {quantity, cost}` edges for an `AnyUnit` account (plan §6.5, `fa-2ly`, Doctrine 8).
@@ -53,13 +46,7 @@ impl Book {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let seq = match scope.admit_whole_book(known_at)? {
-            Ok(seq) => seq,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        Ok(Ok(
-            with_store!(&self.store, core => core.lots(&scope.purposes, account, effective_through, Some(seq)))?,
-        ))
+        scope.lots(account, effective_through, known_at)
     }
 
     /// Read complete selected general-ledger detail at one retained prefix.
@@ -384,13 +371,7 @@ impl Book {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let seq = match scope.admit_as_of(effective_through, known_at)? {
-            Ok(seq) => seq,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        Ok(Ok(with_store!(&self.store, core => core.open_items_as_of(
-            &scope.purposes, account, effective_through, Some(seq)
-        ))?))
+        scope.open_items_as_of(account, effective_through, known_at)
     }
 
     /// Group historical open amounts into explicit age bands by effective date
@@ -407,15 +388,7 @@ impl Book {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let seq = match scope.admit_as_of(effective_through, known_at)? {
-            Ok(seq) => seq,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        Ok(Ok(
-            with_store!(&self.store, core => core.effective_date_aging(
-                &scope.purposes, account, effective_through, Some(seq), buckets
-            ))?,
-        ))
+        scope.effective_date_aging(account, effective_through, known_at, buckets)
     }
 
     /// Group historical open amounts by days past their journaled due dates
@@ -432,13 +405,7 @@ impl Book {
             Ok(scope) => scope,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let seq = match scope.admit_as_of(effective_through, known_at)? {
-            Ok(seq) => seq,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
-        Ok(Ok(with_store!(&self.store, core => core.due_date_aging(
-            &scope.purposes, account, effective_through, Some(seq), buckets
-        ))?))
+        scope.due_date_aging(account, effective_through, known_at, buckets)
     }
 
     /// Certify contractual due-date aging under current read+produce authority.

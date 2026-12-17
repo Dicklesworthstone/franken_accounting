@@ -299,6 +299,162 @@ impl BookRef<'_> {
         }
         Book::general_ledger(self, principal, capability, request)
     }
+
+    pub(super) fn explain_balance(
+        &self,
+        capability: &Capability,
+        account: VId,
+        period_code: &str,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<fa_registers::BalanceExplanation> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.explain_balance(account, period_code, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::explain_balance(self, capability, account, period_code, known_at)
+    }
+
+    pub(super) fn open_items_report(
+        &self,
+        capability: &Capability,
+        account: Option<VId>,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<fa::OpenItemsReport> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.open_items_report(account, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::open_items_report(self, capability, account, known_at)
+    }
+
+    pub(super) fn open_items_as_of(
+        &self,
+        capability: &Capability,
+        account: Option<VId>,
+        effective_through: DateDay,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<fa::OpenItemSnapshot> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.open_items_as_of(account, effective_through, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::open_items_as_of(self, capability, account, effective_through, known_at)
+    }
+
+    pub(super) fn effective_date_aging(
+        &self,
+        capability: &Capability,
+        account: Option<VId>,
+        effective_through: DateDay,
+        known_at: Option<CommitSeq>,
+        buckets: &fa::AgingBuckets,
+    ) -> fa::Outcome<fa::EffectiveDateAging> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => {
+                    scope.effective_date_aging(account, effective_through, known_at, buckets)
+                }
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::effective_date_aging(
+            self,
+            capability,
+            account,
+            effective_through,
+            known_at,
+            buckets,
+        )
+    }
+
+    pub(super) fn due_date_aging(
+        &self,
+        capability: &Capability,
+        account: Option<VId>,
+        effective_through: DateDay,
+        known_at: Option<CommitSeq>,
+        buckets: &fa::AgingBuckets,
+    ) -> fa::Outcome<fa::DueDateAging> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.due_date_aging(account, effective_through, known_at, buckets),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::due_date_aging(
+            self,
+            capability,
+            account,
+            effective_through,
+            known_at,
+            buckets,
+        )
+    }
+
+    pub(super) fn lots(
+        &self,
+        capability: &Capability,
+        account: VId,
+        effective_through: Option<DateDay>,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<fa_registers::LotsReport> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.lots(account, effective_through, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::lots(self, capability, account, effective_through, known_at)
+    }
+
+    pub(super) fn period_transitions(
+        &self,
+        capability: &Capability,
+        period_code: &str,
+    ) -> fa::Outcome<Vec<fa_journal::PeriodTransitionRecord>> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.period_transitions(period_code),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::period_transitions(self, capability, period_code)
+    }
+
+    pub(super) fn explain_entry_lineage(
+        &self,
+        capability: &Capability,
+        entry_vid: VId,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<Option<fa_journal::LineageReport>> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.explain_entry_lineage(entry_vid, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::explain_entry_lineage(self, capability, entry_vid, known_at)
+    }
+
+    pub(super) fn explain_entry_evidence(
+        &self,
+        capability: &Capability,
+        entry_vid: VId,
+    ) -> fa::Outcome<Option<fa_journal::EvidenceExplanation>> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.explain_entry_evidence(entry_vid),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::explain_entry_evidence(self, capability, entry_vid)
+    }
 }
 
 /// Helpers that resolve a report's defaults must keep the authorization

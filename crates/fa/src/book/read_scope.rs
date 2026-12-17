@@ -1031,6 +1031,153 @@ impl ReadScope<'_> {
         ))
     }
 
+    /// [`Book::open_items_report`] under the scope caveats: open items reach
+    /// the whole book up to the admitted recorded frontier.
+    pub fn open_items_report(
+        &self,
+        account: Option<VId>,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::OpenItemsReport> {
+        self.checkpoint()?;
+        let seq =
+            match self.admit_report(&crate::ReportSelection::OpenItems { account }, known_at)? {
+                Ok(seq) => seq,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.open_items_report(&self.purposes, account, Some(seq)))?,
+        ))
+    }
+
+    /// [`Book::open_items_as_of`] under the scope caveats: reaches every period
+    /// starting on or before `effective_through` at the admitted frontier.
+    pub fn open_items_as_of(
+        &self,
+        account: Option<VId>,
+        effective_through: DateDay,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::OpenItemSnapshot> {
+        self.checkpoint()?;
+        let seq = match self.admit_as_of(effective_through, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.open_items_as_of(
+                &self.purposes, account, effective_through, Some(seq)
+            ))?,
+        ))
+    }
+
+    /// [`Book::effective_date_aging`] under the scope caveats.
+    pub fn effective_date_aging(
+        &self,
+        account: Option<VId>,
+        effective_through: DateDay,
+        known_at: Option<CommitSeq>,
+        buckets: &crate::AgingBuckets,
+    ) -> Outcome<crate::EffectiveDateAging> {
+        self.checkpoint()?;
+        let seq = match self.admit_as_of(effective_through, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.effective_date_aging(
+                &self.purposes, account, effective_through, Some(seq), buckets
+            ))?,
+        ))
+    }
+
+    /// [`Book::due_date_aging`] under the scope caveats.
+    pub fn due_date_aging(
+        &self,
+        account: Option<VId>,
+        effective_through: DateDay,
+        known_at: Option<CommitSeq>,
+        buckets: &crate::AgingBuckets,
+    ) -> Outcome<crate::DueDateAging> {
+        self.checkpoint()?;
+        let seq = match self.admit_as_of(effective_through, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.due_date_aging(
+                &self.purposes, account, effective_through, Some(seq), buckets
+            ))?,
+        ))
+    }
+
+    /// [`Book::lots`] under the scope caveats: whole-book reach at the
+    /// admitted recorded frontier.
+    pub fn lots(
+        &self,
+        account: VId,
+        effective_through: Option<DateDay>,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<fa_registers::LotsReport> {
+        self.checkpoint()?;
+        let seq = match self.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.lots(&self.purposes, account, effective_through, Some(seq)))?,
+        ))
+    }
+
+    /// [`Book::period_transitions`] under the scope caveats: reaches its one
+    /// period at head.
+    pub fn period_transitions(
+        &self,
+        period_code: &str,
+    ) -> Outcome<Vec<fa_journal::PeriodTransitionRecord>> {
+        self.checkpoint()?;
+        if let Err(refusal) = self.admit_periods(&[period_code], None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.period_transitions(&self.purposes, period_code))?,
+        ))
+    }
+
+    /// [`Book::explain_entry_lineage`] under the scope caveats: whole-book
+    /// reach at the admitted recorded frontier.
+    pub fn explain_entry_lineage(
+        &self,
+        entry_vid: VId,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<Option<fa_journal::LineageReport>> {
+        self.checkpoint()?;
+        let seq = match self.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.explain_entry_lineage(
+                &self.purposes, entry_vid, Some(seq)
+            ))?,
+        ))
+    }
+
+    /// [`Book::explain_entry_evidence`] under the scope caveats: whole-book
+    /// reach at head.
+    pub fn explain_entry_evidence(
+        &self,
+        entry_vid: VId,
+    ) -> Outcome<Option<fa_journal::EvidenceExplanation>> {
+        self.checkpoint()?;
+        if let Err(refusal) = self.admit_whole_book(None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.explain_entry_evidence(
+                &self.purposes, entry_vid
+            ))?,
+        ))
+    }
+
     /// The authorized head trial balance and its actual serving basis.
     /// Admission precedes the maintained read; the scope's immutable book
     /// borrow prevents a publication between those operations. This reads
