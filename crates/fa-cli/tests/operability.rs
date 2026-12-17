@@ -22,7 +22,7 @@ use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use fa::{Book, BookKeys, Entropy};
 use fa_cli::cli::{Stdin, run_for_daemon_with_witness};
@@ -177,11 +177,8 @@ fn check_resident_post_work_bound(small: &WorkWitness, large: &WorkWitness) -> R
 }
 
 struct StepResult {
-    exit: i32,
     stdout: String,
-    stderr: String,
     lines: Vec<Json>,
-    elapsed: Duration,
 }
 
 impl StepResult {
@@ -260,13 +257,7 @@ fn run_fa(step: &str, args: &[&str], with_witness: bool) -> StepResult {
         exit, 0,
         "step={step} argv={args:?} failed (exit={exit})\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    StepResult {
-        exit,
-        stdout,
-        stderr,
-        lines,
-        elapsed,
-    }
+    StepResult { stdout, lines }
 }
 
 /// Serve a real persisted `fa::Book` in resident posture over its book-local
@@ -280,7 +271,7 @@ fn serve_resident_book<R>(book_dir: &Path, files_root: &Path, body: impl FnOnce(
     let lease = Lease::acquire(
         book_dir,
         &daemon_cfg.lease,
-        &format!("resident-operability pid={}", std::process::id()),
+        &format!("fad pid={}", std::process::id()),
     )
     .expect("acquire writer lease");
     let keys = BookKeys::load(&book_dir.join("book.keys")).expect("load book.keys");
@@ -494,11 +485,11 @@ fn build_batch_json(
         let date = format!("2026-{month:02}-{day:02}");
         // Include both round-dollar entries (so jet.round_amounts finds real
         // targets) and varied 2-to-4-leg entries.
-        let entry = if i % 50 == 0 {
+        let entry = if i.is_multiple_of(50) {
             format!(
                 r#"{{"effective_date":"{date}","idempotency_key":"op-entry-{i}","evidence":["{oid}"],"legs":[{{"side":"debit","account":"6000","amount":"1000.00 USD"}},{{"side":"credit","account":"1000","amount":"1000.00 USD"}}]}}"#
             )
-        } else if i % 5 == 0 {
+        } else if i.is_multiple_of(5) {
             let a = (i % 90) + 11;
             let b = (i % 40) + 7;
             let total = a + b;
