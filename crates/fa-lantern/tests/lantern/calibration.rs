@@ -15,9 +15,12 @@ use fa_gen::{GenConfig, ScenarioKind, generate};
 use fa_lantern::conformal::wilson_interval_95_bps;
 use fa_registry::evidence_artifacts::{
     ArtifactWitness, CalibrationWitness, EvidenceArtifacts, ProcedureConfusionWitness,
+    verify_claim_artifact_cross_refs,
 };
+use fa_registry::g0::{EvidenceRegistry, Formats, OperationCosts, ProofLanes, SloRegistry};
+use fa_registry::invariants::Invariants;
 use fa_registry::lantern_calibration::{CalibrationRow, LanternCalibration};
-use fa_registry::procedures::Procedures;
+use fa_registry::procedures::{Calibration, Procedures};
 
 #[derive(Default)]
 struct Tally {
@@ -417,7 +420,26 @@ fn planted_label_requires_artifact() {
     let calibration = LanternCalibration::embedded().expect("lantern_calibration.toml");
     let ledger = EvidenceArtifacts::embedded().expect("evidence_artifacts.toml");
 
-    // Positive: lantern_calibration.toml binds a live calibration artifact in evidence_artifacts.toml.
+    // Positive: lantern_calibration.toml binds a live calibration artifact in evidence_artifacts.toml,
+    // and the embedded cross-reference validator passes cleanly.
+    let op_costs = OperationCosts::embedded().expect("operation_costs.toml");
+    let slo = SloRegistry::embedded(&op_costs).expect("slo.toml");
+    let invariants = Invariants::embedded().expect("invariants.toml");
+    let lanes = ProofLanes::embedded(&invariants).expect("proof_lanes.toml");
+    let formats = Formats::embedded().expect("formats.toml");
+    let evidence = EvidenceRegistry::embedded().expect("evidence.toml");
+    verify_claim_artifact_cross_refs(
+        &ledger,
+        &slo,
+        &invariants,
+        &lanes,
+        &formats,
+        &evidence,
+        &procedures,
+        &calibration,
+    )
+    .expect("embedded claim/artifact cross-references must pass");
+
     let artifact_id = calibration
         .artifact
         .as_deref()
@@ -444,19 +466,77 @@ fn planted_label_requires_artifact() {
         "unexpected error: {err}"
     );
 
-    // Planted negative 2: claiming a calibration="planted" procedure in lantern_calibration.toml must refuse.
-    let planted_proc = procedures
+    // Planted negative 2a: a procedure marked calibration="planted" without a
+    // calibration artifact must fail registry-check cross-reference validation.
+    let last_calibrated_id = calibration
         .rows
-        .iter()
-        .find(|p| p.calibration == fa_registry::procedures::Calibration::Planted)
-        .expect("at least one planted procedure");
-    let bogus_planted = format!(
-        "{raw}\n[[procedure]]\nid = \"{}\"\nevidence = \"{}\"\ntrue_positives = 10\nfalse_positives = 0\nfalse_negatives = 0\nprecision_bps = 10000\nprecision_lower_bps = 7225\nprecision_upper_bps = 10000\nrecall_bps = 10000\nrecall_lower_bps = 7225\nrecall_upper_bps = 10000\nclean_entries = 100\nclean_flagged = 0\nclean_rate_bps = 0\nclean_rate_upper_bps = 370\n",
-        planted_proc.id, planted_proc.evidence
+        .last()
+        .map(|row| row.id.as_str())
+        .expect("at least one calibrated row");
+    let mut planted_without_artifact = procedures.clone();
+    let planted_row = planted_without_artifact
+        .rows
+        .iter_mut()
+        .find(|p| p.calibration == Calibration::Uncalibrated && p.id.as_str() > last_calibrated_id)
+        .expect("at least one uncalibrated procedure sorting after the last calibrated row");
+    let planted_id = planted_row.id.clone();
+    let planted_evid = planted_row.evidence.clone();
+    planted_row.calibration = Calibration::Planted;
+    planted_row.artifact = None;
+    let err = verify_claim_artifact_cross_refs(
+        &ledger,
+        &slo,
+        &invariants,
+        &lanes,
+        &formats,
+        &evidence,
+        &planted_without_artifact,
+        &calibration,
+    )
+    .expect_err("calibration=\"planted\" without an artifact must fail registry-check");
+    assert!(
+        err.to_string().contains("cites no calibration"),
+        "unexpected error: {err}"
+    );
+
+    // Planted negative 2b: even citing an existing calibration artifact fails if
+    // the artifact has no confusion counts (TP + FN >= 1) for that procedure.
+    let mut planted_without_confusion = planted_without_artifact.clone();
+    planted_without_confusion
+        .rows
+        .iter_mut()
+        .find(|p| p.id == planted_id)
+        .expect("planted row")
+        .artifact = Some(artifact_id.to_string());
+    let err = verify_claim_artifact_cross_refs(
+        &ledger,
+        &slo,
+        &invariants,
+        &lanes,
+        &formats,
+        &evidence,
+        &planted_without_confusion,
+        &calibration,
+    )
+    .expect_err(
+        "calibration=\"planted\" citing an artifact without its confusion counts must fail",
     );
     assert!(
-        LanternCalibration::from_text(&bogus_planted, &procedures).is_err(),
-        "a planted-only procedure must not be admitted as corpus-calibrated"
+        err.to_string().contains("missing confusion counts"),
+        "unexpected error: {err}"
+    );
+
+    // Planted negative 2c: claiming a calibration="planted" procedure in
+    // lantern_calibration.toml must also refuse.
+    let bogus_planted = format!(
+        "{raw}\n[[procedure]]\nid = \"{planted_id}\"\nevidence = \"{planted_evid}\"\ntrue_positives = 10\nfalse_positives = 0\nfalse_negatives = 0\nprecision_bps = 10000\nprecision_lower_bps = 7225\nprecision_upper_bps = 10000\nrecall_bps = 10000\nrecall_lower_bps = 7225\nrecall_upper_bps = 10000\nclean_entries = 100\nclean_flagged = 0\nclean_rate_bps = 0\nclean_rate_upper_bps = 370\n"
+    );
+    let err = LanternCalibration::from_text(&bogus_planted, &planted_without_artifact)
+        .expect_err("a planted-only procedure must not be admitted as corpus-calibrated");
+    assert!(
+        err.to_string()
+            .contains("does not say calibration = \"corpus\""),
+        "unexpected error: {err}"
     );
 
     // Planted negative 3: fewer than 30 seeds must refuse.
