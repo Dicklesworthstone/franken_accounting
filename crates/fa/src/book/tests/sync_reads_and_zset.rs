@@ -2150,3 +2150,340 @@ fn zset_bitemporal_projection_honors_migration_activation_abandonment_and_window
         verified.digest
     );
 }
+
+/// `fa-zc5w` Doctrine 8 regression covering all 13 newly capability-gated
+/// `Book` read methods removed from `LEGACY_UNSCOPED_BOOK_READS`: missing
+/// `Op::Read` (`FA-REF-011`), account-scoped caveats (`FA-REF-023`), and
+/// `known_at` ceiling caveats on coordinate-aware reads are refused before
+/// observing book state, while full `Op::Read` succeeds on every method.
+#[test]
+fn doctrine_8_gates_all_thirteen_migrated_book_reads() {
+    let (book, _unit, _day, entry_vid) = certified_fixture();
+    let head = book.head().unwrap();
+    assert!(head > CommitSeq(1));
+    let principal = VId(71);
+    let read_cap = Capability::embedded(principal, &["read"]).unwrap();
+    let no_read_cap = Capability::embedded(principal, &["post"]).unwrap();
+    let scoped_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .for_accounts(&["1000"])
+        .unwrap();
+    let capped_seq_cap = Capability::embedded(principal, &["read"])
+        .unwrap()
+        .known_at_most(CommitSeq(1));
+
+    let cash = account_vid(book.context().book_id, "1000");
+    let event_vid = fa_model::event_vid(book.context().book_id, "EV-NONE");
+    let zero_commitment = [0u8; 32];
+    let clean_scores = [10i128, 20, 30, 40, 50, 60, 70, 80, 90, 100];
+    let labeled = [(10i128, false), (120, true)];
+    let candidates = [50i128, 100];
+
+    // 1. Missing Op::Read -> FA-REF-011 before storage observation on all 13 methods.
+    assert_eq!(
+        book.issued_capabilities(&no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.issued_capability(&no_read_cap, &zero_commitment)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.drafts(&no_read_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.calibrate_procedure_threshold(
+            &no_read_cap,
+            "jet.round_amounts",
+            "round_power",
+            &clean_scores,
+            &labeled,
+            &candidates,
+            1000,
+            500,
+            None,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_retention_policies(&no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_registers_each(&no_read_cap, &["FY2026-P03"])
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_entities(&no_read_cap, "FY2026-P03")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.read_event(&no_read_cap, event_vid, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.superseded_by(&no_read_cap, entry_vid)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.explain_entry_evidence(&no_read_cap, entry_vid)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_availability(&no_read_cap)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_search(&no_read_cap, None, &[])
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.flow_of_funds_exhibit(&no_read_cap, cash, entry_vid, None, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+
+    // 2. Account-scoped caveat -> FA-REF-011 (OutOfScope) before storage observation on all 13 methods.
+    assert_eq!(
+        book.issued_capabilities(&scoped_cap)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.issued_capability(&scoped_cap, &zero_commitment)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.drafts(&scoped_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.calibrate_procedure_threshold(
+            &scoped_cap,
+            "jet.round_amounts",
+            "round_power",
+            &clean_scores,
+            &labeled,
+            &candidates,
+            1000,
+            500,
+            None,
+        )
+        .unwrap()
+        .unwrap_err()
+        .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_retention_policies(&scoped_cap)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_registers_each(&scoped_cap, &["FY2026-P03"])
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_entities(&scoped_cap, "FY2026-P03")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.read_event(&scoped_cap, event_vid, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.superseded_by(&scoped_cap, entry_vid)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.explain_entry_evidence(&scoped_cap, entry_vid)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_availability(&scoped_cap)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_search(&scoped_cap, None, &[])
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.flow_of_funds_exhibit(&scoped_cap, cash, entry_vid, None, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+
+    // 3. known_at ceiling caveat on coordinate-aware reads -> FA-REF-011 (OutOfScope).
+    assert_eq!(
+        book.read_event(&capped_seq_cap, event_vid, Some(head))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.verify_search(&capped_seq_cap, Some(head), &[])
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.flow_of_funds_exhibit(&capped_seq_cap, cash, entry_vid, Some(head), None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+
+    // 4. Positive: whole-book Op::Read succeeds on all 13 methods.
+    assert!(
+        book.issued_capabilities(&read_cap)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        book.issued_capability(&read_cap, &zero_commitment)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert!(book.drafts(&read_cap).unwrap().unwrap().is_empty());
+    let cal = book
+        .calibrate_procedure_threshold(
+            &read_cap,
+            "jet.round_amounts",
+            "round_power",
+            &clean_scores,
+            &labeled,
+            &candidates,
+            1000,
+            500,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(cal.procedure_id, "jet.round_amounts");
+    assert!(
+        book.verify_retention_policies(&read_cap)
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+    let regs = book
+        .verify_registers_each(&read_cap, &["FY2026-P03"])
+        .unwrap()
+        .unwrap();
+    assert_eq!(regs.len(), 1);
+    assert!(regs[0].as_ref().unwrap().is_green());
+    assert!(
+        book.verify_entities(&read_cap, "FY2026-P03")
+            .unwrap()
+            .unwrap()
+            .is_green()
+    );
+    assert!(
+        book.read_event(&read_cap, event_vid, Some(head))
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        book.superseded_by(&read_cap, entry_vid)
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        book.explain_entry_evidence(&read_cap, entry_vid)
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        book.verify_availability(&read_cap)
+            .unwrap()
+            .unwrap()
+            .drift
+            .is_empty()
+    );
+    assert!(
+        book.verify_search(&read_cap, Some(head), &[])
+            .unwrap()
+            .unwrap()
+            .entries
+            >= 1
+    );
+    let exhibit = book
+        .flow_of_funds_exhibit(&read_cap, cash, entry_vid, Some(head), None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(exhibit.known_at, head.0);
+}

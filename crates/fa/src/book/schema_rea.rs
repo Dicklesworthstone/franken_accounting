@@ -1080,12 +1080,23 @@ impl Book {
         ))
     }
 
-    /// Read a committed REA economic event by `vid` at `known_at` (`None` = head).
+    /// Read a committed REA economic event by `vid` at `known_at` (`None` = head, Doctrine 8).
     pub fn read_event(
         &self,
+        capability: &fa_policy::Capability,
         vid: VId,
         known_at: Option<CommitSeq>,
-    ) -> Result<Option<fa_journal::EventRow>, BookError> {
-        with_store!(&self.store, core => core.read_event(&self.purposes(), vid, known_at))
+    ) -> Outcome<Option<fa_journal::EventRow>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.read_event(&scope.purposes, vid, Some(seq)))?,
+        ))
     }
 }

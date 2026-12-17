@@ -219,7 +219,7 @@ pub(super) fn verify_search(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
         ctx.out.at_book(&book)?;
     }
     let records = gather_search_records(&mut book, who, &capability, known_at, |_| true)?;
-    let v = book.verify_search(known_at, &records)?;
+    let v = book.verify_search(&capability, known_at, &records)??;
     ctx.out.at_prefix(&book, v.known_at);
     ctx.out.event(
         "search_verified",
@@ -267,7 +267,7 @@ pub(super) fn verify_retention(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fai
     })?;
     let ev_policy = fa_registry::evidence_policy::EvidencePolicy::embedded()
         .map_err(|e| Fail::Internal(format!("the embedded evidence policy: {e}")))?;
-    let verified = book.verify_retention_policies()?;
+    let verified = book.verify_retention_policies(&capability)??;
     let policies_json: Vec<Json> = verified
         .active_policies
         .iter()

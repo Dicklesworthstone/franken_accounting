@@ -441,17 +441,33 @@ impl Book {
         )))
     }
 
-    /// Every capability this book issued, with its revocation state.
-    pub fn issued_capabilities(&self) -> Result<Vec<fa_journal::IssuedCapability>, BookError> {
-        with_store!(&self.store, core => core.issued_capabilities(&self.purposes()))
+    /// Every capability this book issued, with its revocation state (Doctrine 8).
+    pub fn issued_capabilities(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Vec<fa_journal::IssuedCapability>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.issued_capabilities(&scope.purposes))?,
+        ))
     }
 
-    /// The capability issued at `commitment`, from the journal.
+    /// The capability issued at `commitment`, from the journal (Doctrine 8).
     pub fn issued_capability(
         &self,
+        capability: &fa_policy::Capability,
         commitment: &[u8; 32],
-    ) -> Result<Option<fa_journal::IssuedCapability>, BookError> {
-        with_store!(&self.store, core => core.issued_capability(&self.purposes(), commitment))
+    ) -> Outcome<Option<fa_journal::IssuedCapability>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.issued_capability(&scope.purposes, commitment))?,
+        ))
     }
 
     pub(crate) fn start_reviewed_close_run(
@@ -867,9 +883,12 @@ impl Book {
         with_store!(&self.store, core => core.draft(&self.purposes(), name))
     }
 
-    /// Every draft of the book.
-    pub fn drafts(&self) -> Result<Vec<fa_journal::DraftView>, BookError> {
-        with_store!(&self.store, core => core.drafts(&self.purposes()))
+    /// Every draft of the book visible to `capability` (Doctrine 8).
+    pub fn drafts(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Vec<fa_journal::DraftView>> {
+        self.drafts_admitted(capability)
     }
 
     /// Admit `capability` for statement issuance (`IssuanceControl::Issue`)

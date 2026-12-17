@@ -372,7 +372,11 @@ mod tests {
         assert_eq!(all.hits[0].id, SearchRecordId::Document(Oid([0x11; 32])));
 
         // verify_search per-kind counts must match the indexed corpus and sum to records.
-        let verified = book.verify_search(None, &records).unwrap();
+        let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
+        let verified = book
+            .verify_search(&read_cap, None, &records)
+            .unwrap()
+            .unwrap();
         assert_eq!(verified.entries, 0);
         assert_eq!(verified.documents, 1);
         assert_eq!(verified.findings, 0);

@@ -376,7 +376,7 @@ pub(super) fn registers_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             // (verbs.toml [[dangerous]]): every period is checked, and the
             // whole command refused, before anything is written.
             let codes: Vec<&str> = periods.iter().map(String::as_str).collect();
-            for v in book.verify_registers_each(&codes)? {
+            for v in book.verify_registers_each(&capability, &codes)?? {
                 let v = match v {
                     Ok(v) => v,
                     Err(BookError::Registers(fa_registers::RegisterError::ProjectionDrift(_)))

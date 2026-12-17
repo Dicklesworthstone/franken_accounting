@@ -796,12 +796,15 @@ fn planted_full_scan_regression_fails_the_work_bound() {
             WorkWitness::from_envelope(&parsed).expect("work witness present")
         } else {
             // Planted O(book) regression: re-enable a full-book capacity scan
-            // (`book.verify_availability()`, which executes `op_witness::vertices_at`)
+            // (`book.verify_availability(&read_cap)`, which executes `op_witness::vertices_at`)
             // inside the exact same post witness scope.
+            let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"])
+                .expect("read capability");
             let guard = fa_journal::op_witness::begin();
             let _ = book
-                .verify_availability()
-                .expect("planted full-book capacity scan");
+                .verify_availability(&read_cap)
+                .expect("planted full-book capacity scan")
+                .expect("planted full-book capacity scan admitted");
             let (exit, captured) = run_for_daemon_with_witness(
                 &argv,
                 book,

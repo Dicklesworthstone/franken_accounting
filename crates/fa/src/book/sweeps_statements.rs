@@ -50,17 +50,34 @@ impl Book {
         ))
     }
 
-    /// Every committed entry in this book that supersedes `vid`, in recorded order.
-    pub fn superseded_by(&self, vid: VId) -> Result<Vec<fa_model::Supersession>, BookError> {
-        with_store!(&self.store, core => core.superseded_by(&self.purposes(), vid))
+    /// Every committed entry in this book that supersedes `vid`, in recorded order (Doctrine 8).
+    pub fn superseded_by(
+        &self,
+        capability: &fa_policy::Capability,
+        vid: VId,
+    ) -> Outcome<Vec<fa_model::Supersession>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.superseded_by(&scope.purposes, vid))?,
+        ))
     }
 
-    /// Explain the evidence closure for an entry without reading document payload bytes.
+    /// Explain the evidence closure for an entry without reading document payload bytes (Doctrine 8).
     pub fn explain_entry_evidence(
         &self,
+        capability: &fa_policy::Capability,
         entry_vid: VId,
-    ) -> Result<Option<fa_journal::EvidenceExplanation>, BookError> {
-        with_store!(&self.store, core => core.explain_entry_evidence(&self.purposes(), entry_vid))
+    ) -> Outcome<Option<fa_journal::EvidenceExplanation>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.explain_entry_evidence(&scope.purposes, entry_vid))?,
+        ))
     }
 
     /// Explain the complete `SUPERSEDES` lineage component containing `entry_vid`

@@ -335,7 +335,19 @@ fn derived_state(
         let mut lagging: Vec<(String, usize)> = Vec::new();
         let periods = book.periods()?;
         let codes: Vec<&str> = periods.iter().map(|p| p.code.as_str()).collect();
-        for (p, v) in periods.iter().zip(book.verify_registers_each(&codes)?) {
+        let verifications = match book.verify_registers_each(capability, &codes)? {
+            Ok(verifications) => verifications,
+            Err(r) => {
+                return Ok(Check::not_ok(
+                    "registers",
+                    Class::Verification,
+                    Status::Fail,
+                    format!("{}: {}", r.code, r.message),
+                    "fa verify registers --json",
+                ));
+            }
+        };
+        for (p, v) in periods.iter().zip(verifications) {
             let v = v?;
             let materialized = v.stored_digest.is_some()
                 || v.drift
@@ -440,8 +452,8 @@ fn derived_state(
             "fa verify projections --json",
         ),
     });
-    checks.push(match book.verify_availability() {
-        Ok(v) if v.drift.is_empty() => Check::ok(
+    checks.push(match book.verify_availability(capability) {
+        Ok(Ok(v)) if v.drift.is_empty() => Check::ok(
             "availability",
             Class::Verification,
             format!(
@@ -449,7 +461,7 @@ fn derived_state(
                 v.accounts_checked, v.cells_checked
             ),
         ),
-        Ok(v) => Check::not_ok(
+        Ok(Ok(v)) => Check::not_ok(
             "availability",
             Class::Verification,
             Status::Fail,
@@ -457,6 +469,13 @@ fn derived_state(
             "fa verify availability --json lists them",
         )
         .with_command("fa verify availability --json"),
+        Ok(Err(r)) => Check::not_ok(
+            "availability",
+            Class::Verification,
+            Status::Fail,
+            format!("{}: {}", r.code, r.message),
+            "fa verify availability --json",
+        ),
         Err(e) => Check::not_ok(
             "availability",
             Class::Verification,
@@ -793,7 +812,7 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
     // draft with planned intents is work awaiting promotion by an approver
     // who is not its owner (plan §15.2). No other approval is persisted
     // before its commit: a plan is portable bytes until it is committed.
-    let drafts = book.drafts()?;
+    let drafts = book.drafts(&capability)??;
     let open_drafts: Vec<_> = drafts
         .iter()
         .filter(|d| d.state == fa_journal::DraftState::Open)

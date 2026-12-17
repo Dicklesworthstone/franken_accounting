@@ -40,22 +40,36 @@ impl Book {
 
     /// [`Book::verify_registers`] for each period, in order, reading the
     /// book once for all of them; the results stop after the first error,
-    /// as a loop over the periods stops.
+    /// as a loop over the periods stops (Doctrine 8).
     pub fn verify_registers_each(
         &self,
+        capability: &fa_policy::Capability,
         period_codes: &[&str],
-    ) -> Result<Vec<Result<Verification, BookError>>, BookError> {
-        with_store!(&self.store, core => core.verify_registers_each(&self.purposes(), period_codes))
+    ) -> Outcome<Vec<Result<Verification, BookError>>> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.verify_registers_each(&scope.purposes, period_codes))?,
+        ))
     }
 
     /// Prove one period's per-legal-entity register against the journal
     /// at the head (FA-INV-01 `per-entity`; see
-    /// [`fa_registers::verify_entities`]).
+    /// [`fa_registers::verify_entities`], Doctrine 8).
     pub fn verify_entities(
         &self,
+        capability: &fa_policy::Capability,
         period_code: &str,
-    ) -> Result<fa_registers::EntityVerification, BookError> {
-        with_store!(&self.store, core => core.verify_entities(&self.purposes(), period_code))
+    ) -> Outcome<fa_registers::EntityVerification> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.verify_entities(&scope.purposes, period_code))?,
+        ))
     }
 
     /// Incrementally maintain native posted/pending period registers from

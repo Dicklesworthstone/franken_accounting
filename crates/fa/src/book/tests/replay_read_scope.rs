@@ -111,13 +111,15 @@ fn postfork_holder_bound_reader_reads_only_replay_data_without_importing_authori
     let reader_commitment = f.reader.commitment().unwrap();
     assert!(
         f.source
-            .issued_capability(&reader_commitment)
+            .issued_capability(&f.issuer, &reader_commitment)
+            .unwrap()
             .unwrap()
             .is_some()
     );
     assert!(
         f.replay
-            .issued_capability(&reader_commitment)
+            .issued_capability(&f.issuer, &reader_commitment)
+            .unwrap()
             .unwrap()
             .is_none()
     );
@@ -224,7 +226,8 @@ fn postfork_holder_bound_reader_reads_only_replay_data_without_importing_authori
     assert_eq!(f.replay.head().unwrap(), before_replay);
     assert!(
         f.replay
-            .issued_capability(&reader_commitment)
+            .issued_capability(&f.issuer, &reader_commitment)
+            .unwrap()
             .unwrap()
             .is_none()
     );
@@ -405,7 +408,8 @@ fn a_new_replay_scope_observes_leaf_and_issuer_revocation_on_current_source() {
     );
     assert!(
         f.replay
-            .issued_capability(&sibling.commitment().unwrap())
+            .issued_capability(&f.issuer, &sibling.commitment().unwrap())
+            .unwrap()
             .unwrap()
             .is_none()
     );

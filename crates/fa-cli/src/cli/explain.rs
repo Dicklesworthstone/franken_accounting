@@ -619,12 +619,14 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.read_scope(who, &read_cap)??.admit_whole_book(None)??;
         Ok(())
     })?;
-    let ex = book.explain_entry_evidence(vid)?.ok_or_else(|| {
-        usage(
-            format!("no entry {:032x} in this book", vid.0),
-            "pass a committed entry vid from `fa post` or `fa explain balance`",
-        )
-    })?;
+    let ex = book
+        .explain_entry_evidence(&read_cap, vid)??
+        .ok_or_else(|| {
+            usage(
+                format!("no entry {:032x} in this book", vid.0),
+                "pass a committed entry vid from `fa post` or `fa explain balance`",
+            )
+        })?;
     // The closure includes reviews and supplements at HEAD. The posting
     // sequence belongs in data.recorded_at, not the observation coordinate.
     let policy = fa_registry::evidence_policy::EvidencePolicy::embedded()

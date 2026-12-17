@@ -535,7 +535,7 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let mut details = Vec::new();
             let mut findings = Vec::new();
             for p in &periods {
-                let v = book.verify_entities(p)?;
+                let v = book.verify_entities(&capability, p)??;
                 findings.extend(v.findings.iter().map(|f| format!("{p}: {f}")));
                 details.push(obj(vec![
                     ("period", s(p)),
@@ -592,7 +592,10 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let mut failing: Vec<&str> = Vec::new();
             let mut maintenance: Vec<&str> = Vec::new();
             let codes: Vec<&str> = periods.iter().map(String::as_str).collect();
-            for (p, v) in periods.iter().zip(book.verify_registers_each(&codes)?) {
+            for (p, v) in periods
+                .iter()
+                .zip(book.verify_registers_each(&capability, &codes)??)
+            {
                 let v = match v {
                     Ok(v) => v,
                     Err(BookError::Registers(fa_registers::RegisterError::ProjectionDrift(
@@ -802,7 +805,7 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "verifying availability",
                 )
             })?;
-            let v = book.verify_availability()?;
+            let v = book.verify_availability(&capability)??;
             let units = &book.context().units;
             let unit_of: std::collections::BTreeMap<String, fa_money::UnitId> = book
                 .accounts()?

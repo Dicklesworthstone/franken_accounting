@@ -877,7 +877,12 @@ fn a_rule_derived_entry_posts_only_what_its_active_version_reproduces() -> std::
         .unwrap()
         .rule;
     let event = lib
-        .read_event(fa_model::event_vid(lib.context().book_id, "EV-9"), None)
+        .read_event(
+            &cap,
+            fa_model::event_vid(lib.context().book_id, "EV-9"),
+            None,
+        )
+        .unwrap()
         .unwrap()
         .unwrap();
     let inputs = fa::rule::Inputs::new();
@@ -1146,7 +1151,12 @@ fn an_adjusting_rule_derives_into_a_soft_closed_period() -> std::io::Result<()> 
         .unwrap()
         .rule;
     let event = lib
-        .read_event(fa_model::event_vid(lib.context().book_id, "EV-RENT"), None)
+        .read_event(
+            &cap,
+            fa_model::event_vid(lib.context().book_id, "EV-RENT"),
+            None,
+        )
+        .unwrap()
         .unwrap()
         .unwrap();
     let mut inputs = fa::rule::Inputs::new();
@@ -5912,7 +5922,12 @@ fn accrue_and_defer_derive_reviewed_adjustments_from_recorded_events() -> std::i
             text(preview_origin, "event"),
             format!("{:032x}", event_vid.0)
         );
-        let retained_event = open().read_event(event_vid, None).unwrap().unwrap();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        let retained_event = open()
+            .read_event(&read_cap, event_vid, None)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(proposal.evidence, retained_event.spec.evidence);
         assert_eq!(proposal.effective_date, retained_event.spec.occurred_on);
         let inputs = proposal

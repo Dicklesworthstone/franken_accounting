@@ -647,10 +647,11 @@ impl Book {
 
     /// Calibrate a registered Lantern procedure's threshold parameter on clean
     /// nonconformity scores and labeled evaluation items under this book's
-    /// current security policy epoch (plan §11.9, bead fa-4psc).
+    /// current security policy epoch (plan §11.9, bead fa-4psc, Doctrine 8).
     #[allow(clippy::too_many_arguments)]
     pub fn calibrate_procedure_threshold(
         &self,
+        capability: &fa_policy::Capability,
         procedure_id: &str,
         parameter_name: &str,
         clean_calibration_scores: &[i128],
@@ -659,17 +660,23 @@ impl Book {
         target_alpha_bps: u32,
         delta_bps: u32,
         requested_policy_epoch: Option<[u8; 32]>,
-    ) -> Result<fa_lantern::DetectorThresholdCard, BookError> {
-        with_store!(&self.store, core => core.calibrate_procedure_threshold(
-            &self.purposes(),
-            procedure_id,
-            parameter_name,
-            clean_calibration_scores,
-            labeled_eval_items,
-            candidate_thresholds,
-            target_alpha_bps,
-            delta_bps,
-            requested_policy_epoch,
+    ) -> Outcome<fa_lantern::DetectorThresholdCard> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.calibrate_procedure_threshold(
+                &scope.purposes,
+                procedure_id,
+                parameter_name,
+                clean_calibration_scores,
+                labeled_eval_items,
+                candidate_thresholds,
+                target_alpha_bps,
+                delta_bps,
+                requested_policy_epoch,
+            ))?,
         ))
     }
 
@@ -698,11 +705,19 @@ impl Book {
     }
 
     /// Verify all retention policies recorded in this book against their
-    /// `PolicyControl` entries, canonical policy bodies, and authority documents.
+    /// `PolicyControl` entries, canonical policy bodies, and authority documents
+    /// (Doctrine 8).
     pub fn verify_retention_policies(
         &self,
-    ) -> Result<fa_journal::RetentionVerification, BookError> {
-        with_store!(&self.store, core => core.verify_retention_policies(&self.purposes()))
+        capability: &fa_policy::Capability,
+    ) -> Outcome<fa_journal::RetentionVerification> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.verify_retention_policies(&scope.purposes))?,
+        ))
     }
 
     /// Seal a binary tag payload using this book's explicitly supplied entropy capability.

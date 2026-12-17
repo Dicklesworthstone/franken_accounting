@@ -129,9 +129,18 @@ impl Book {
 
     /// Refold every limited account's `LimitCell` from the journal and
     /// compare it with the stored cell (`fa verify availability`, plan
-    /// §5.4–5.5). Drift is a finding, never a repair.
-    pub fn verify_availability(&self) -> Result<AvailabilityVerification, BookError> {
-        with_store!(&self.store, core => core.verify_availability(&self.purposes()))
+    /// §5.4–5.5, Doctrine 8). Drift is a finding, never a repair.
+    pub fn verify_availability(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<AvailabilityVerification> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.verify_availability(&scope.purposes))?,
+        ))
     }
 
     /// Compare every `Schedule` vertex and `SCHEDULED_BY` mirror with the
@@ -271,13 +280,24 @@ impl Book {
     /// Rebuild the search index at `known_at` (the head when `None`) over
     /// every visible entry and the caller's `documents_and_findings`, and
     /// verify its corpus hash and manifest digest (`fa verify search`; see
-    /// [`crate::search`]).
+    /// [`crate::search`], Doctrine 8).
     pub fn verify_search(
         &self,
+        capability: &fa_policy::Capability,
         known_at: Option<CommitSeq>,
         documents_and_findings: &[crate::SearchIndexableRecord],
-    ) -> Result<crate::SearchVerification, BookError> {
-        with_store!(&self.store, core => core.verify_search(&self.purposes(), known_at, documents_and_findings))
+    ) -> Outcome<crate::SearchVerification> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.verify_search(&scope.purposes, Some(seq), documents_and_findings))?,
+        ))
     }
 
     /// `selection` at `from` and at `to` (the head when `None`), what
@@ -481,15 +501,26 @@ impl Book {
     }
 
     /// Build a deterministic flow-of-funds exhibit over the money-flow projection
-    /// anchored at `account` and `source` (`fa-cet`, `fa-949`).
+    /// anchored at `account` and `source` (`fa-cet`, `fa-949`, Doctrine 8).
     pub fn flow_of_funds_exhibit(
         &self,
+        capability: &fa_policy::Capability,
         account: VId,
         source: VId,
         known_at: Option<CommitSeq>,
         effective_through: Option<fa_time::DateDay>,
-    ) -> Result<fa_statements::render::FlowOfFundsExhibit, BookError> {
-        with_store!(&self.store, core => core.flow_of_funds_exhibit(&self.purposes(), account, source, known_at, effective_through))
+    ) -> Outcome<fa_statements::render::FlowOfFundsExhibit> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.flow_of_funds_exhibit(&scope.purposes, account, source, Some(seq), effective_through))?,
+        ))
     }
 
     /// Admit explicit current procedure scope before loading its native history.

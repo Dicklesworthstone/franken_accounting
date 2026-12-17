@@ -167,7 +167,7 @@ pub(super) fn capability_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
             let book = ctx.books.open_admitted(args, |book| {
                 admit_whole_book_read(book, &capability, &[], "listing issued capabilities")
             })?;
-            let issued = book.issued_capabilities()?;
+            let issued = book.issued_capabilities(&capability)??;
             ctx.out.at_book(&book)?;
             let rows: Vec<Json> = issued.iter().map(issued_json).collect();
             let human = if issued.is_empty() {
@@ -210,7 +210,7 @@ pub(super) fn capability_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
             let book = ctx.books.open_admitted(args, |book| {
                 admit_whole_book_read(book, &capability, &[], "showing an issued capability")
             })?;
-            let Some(issued) = book.issued_capability(&commitment)? else {
+            let Some(issued) = book.issued_capability(&capability, &commitment)?? else {
                 return Err(Refusal::new(
                     fa_journal::refusal::code::CAPABILITY_NOT_ISSUED,
                     exit::SAFETY,

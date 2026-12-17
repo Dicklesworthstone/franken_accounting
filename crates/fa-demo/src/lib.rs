@@ -2540,7 +2540,7 @@ pub fn init_dir(
             oi_ver.drift
         )));
     }
-    let avail_ver = book.verify_availability()?;
+    let avail_ver = book.verify_availability(&maintain_cap)??;
     if !avail_ver.drift.is_empty() {
         return Err(DemoError::Verification(format!(
             "availability drift: {:?}",

@@ -388,7 +388,7 @@ pub(crate) fn branch_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| crate::rea::admit_read(book, who, &cap))?;
-    let drafts = book.drafts()?;
+    let drafts = book.drafts(&cap)??;
     let scenarios = book.scenarios(&cap)??;
     ctx.out.at_book(&book)?;
     let mut human: Vec<String> = drafts

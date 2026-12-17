@@ -310,10 +310,12 @@ fn attachment_groups_preserve_order_native_identities_and_durable_evidence() {
     drop(book);
     let reopened = fixture.open();
     assert_eq!(reopened.head().unwrap().0, before + 2);
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     for (index, (entry, digest)) in fixture.entries.iter().enumerate() {
         assert_eq!(reopened.read_entry(vid(entry)).unwrap(), original[index]);
         let explanation = reopened
-            .explain_entry_evidence(vid(entry))
+            .explain_entry_evidence(&read_cap, vid(entry))
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(hex(&explanation.entry_digest), *digest);
@@ -751,9 +753,11 @@ fn attachment_groups_record_and_retry_1091_targets_with_one_held_book() {
     drop(book);
     let reopened = fixture.open();
     assert_eq!(reopened.head().unwrap().0, before + 1091);
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     for index in [0, 1090] {
         let retained = reopened
-            .explain_entry_evidence(vid(&fixture.entries[index].0))
+            .explain_entry_evidence(&read_cap, vid(&fixture.entries[index].0))
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(retained.supplements.len(), 1);

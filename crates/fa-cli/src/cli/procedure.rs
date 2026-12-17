@@ -392,8 +392,13 @@ pub(super) fn trace_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             })?;
             let known_at = resolved_known_at.flatten();
             let account = account_vid(book.context().book_id, account_code);
-            let exhibit: fa::FlowOfFundsExhibit =
-                book.flow_of_funds_exhibit(account, source_vid, known_at, effective_through)?;
+            let exhibit: fa::FlowOfFundsExhibit = book.flow_of_funds_exhibit(
+                &read_cap,
+                account,
+                source_vid,
+                known_at,
+                effective_through,
+            )??;
             let (bytes, tick) = match request.format {
                 fa::StatementRenderFormat::Markdown => (exhibit.markdown.as_bytes().to_vec(), None),
                 fa::StatementRenderFormat::Svg => {
@@ -1320,6 +1325,7 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 ebh_hypotheses = Some(parsed);
             }
             let card = book.calibrate_procedure_threshold(
+                &capability,
                 id,
                 param_name,
                 &clean_scores,
@@ -1328,7 +1334,7 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 alpha_bps,
                 delta_bps,
                 requested_epoch,
-            )?;
+            )??;
             let ebh_card = match ebh_hypotheses.as_deref() {
                 Some(hypotheses) => Some(book.calibrate_findings_ebh(
                     &capability,

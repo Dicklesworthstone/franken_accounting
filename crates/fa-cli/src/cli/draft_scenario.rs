@@ -241,21 +241,13 @@ pub(super) fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             plan_document_into_draft(ctx, args, name, None, &doc)
         }
         Some("list") => {
-            let drafts = if ctx.authority.is_some() || args.flag("--token").is_some() {
-                let capability = ctx.capability(args, &["read"])?;
-                let mut result = Vec::new();
-                let book = ctx.books.open_admitted(args, |book| {
-                    result = book.drafts_admitted(&capability)??;
-                    Ok(())
-                })?;
-                ctx.out.at_book(&book)?;
-                result
-            } else {
-                let book = ctx.books.open(args)?;
-                let drafts = book.drafts()?;
-                ctx.out.at_book(&book)?;
-                drafts
-            };
+            let capability = ctx.capability(args, &["read"])?;
+            let mut drafts = Vec::new();
+            let book = ctx.books.open_admitted(args, |book| {
+                drafts = book.drafts(&capability)??;
+                Ok(())
+            })?;
+            ctx.out.at_book(&book)?;
             let human = if drafts.is_empty() {
                 "no drafts in this book".to_string()
             } else {
