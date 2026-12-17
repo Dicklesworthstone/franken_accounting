@@ -163,11 +163,13 @@ trust from an incoming package. Exit 2 indicates usage, 4 environment and
         command.epilog = ("For all changes use --compact --limit 512. Pair columns with each array in changes. "
                           "Follow selector_argv.next_page until absent. For full detail use selector_argv.account, "
                           "then next_page or next_changed_account. Use --row ROW_ID to inspect any change. "
+                          "On a row, follow previous_row, previous_change or next_change within its account. "
                           "Replace all selectors (--account, --row, --offset, --compact, --limit) with one argument "
                           "array. Keep the original command, source and trust inputs.")
         select = command.add_mutually_exclusive_group()
         select.add_argument("--account", help="select one source account (eight changes per page unless compact)")
-        select.add_argument("--row", help="explain one exact source row ID, including zero-movement rows")
+        select.add_argument("--row", help="explain the cumulative difference and its change on one source row, "
+                            "including zero-movement rows")
         command.add_argument("--compact", action="store_true",
                              help="page changes ordered by account then exhibit row, in USD cents")
         command.add_argument("--limit", default=DEFAULT_LIMIT,
@@ -367,12 +369,19 @@ def findings(accounts: dict, account: str | None = None, offset: int = 0, *,
 def explain_row(rows: list[dict], target: str, legs: list[dict] | None = None) -> dict:
     """Bind the source handle to the already verified recording order, never to an amount match."""
     balances = Counter()
+    previous = {}
+    last_change = {}
     entries = iter(sorted((leg for leg in legs if leg["line_no"] == "1"),
                           key=lambda leg: int(leg["recorded_seq"]))) if legs is not None else None
-    for row in rows:
+    observations = iter(rows)
+    for row in observations:
+        account = row["account"]
         movement = row["principal_movement_cents"]
-        before = balances[row["account"]]
-        balances[row["account"]] += movement
+        before = balances[account]
+        balances[account] += movement
+        prior = previous.get(account)
+        prior_gap = before - prior["printed_balance_cents"] if prior else 0
+        gap = balances[account] - row["printed_balance_cents"]
         leg = next(entries, None) if movement and entries is not None else None
         ledger.require(not movement or entries is None or leg is not None, "missing verified principal leg")
         if row["row_id"] == target:
@@ -383,12 +392,31 @@ def explain_row(rows: list[dict], target: str, legs: list[dict] | None = None) -
                         "reported_marker", "marker_source_line"):
                 if key in row:
                     result[key] = row[key]
-            result.update(before_cents=before, after_cents=before + movement,
-                          difference_cents=before + movement - row["printed_balance_cents"])
+            result.update(before_cents=before, principal_movement_cents=movement, after_cents=balances[account],
+                          previous_printed_balance_cents=prior["printed_balance_cents"] if prior else None,
+                          previous_difference_cents=prior_gap, difference_cents=gap,
+                          difference_change_cents=gap - prior_gap)
             if entries is not None:
                 result["journal"] = ({"entry": "E:" + leg["entry_id"], "recorded_seq": int(leg["recorded_seq"])}
                                      if leg else None)
-            return {"row": result, "selector_argv": {"account": ["--account", row["account"]]}}
+            selectors = {"account": ["--account", account]}
+            if prior:
+                selectors["previous_row"] = ["--row", prior["row_id"]]
+            if account in last_change:
+                selectors["previous_change"] = ["--row", last_change[account]]
+            # A change can occur on an unposted observation. Navigate by
+            # source order without consuming or inventing any journal identity.
+            running = balances[account]
+            for later in observations:
+                if later["account"] == account:
+                    running += later["principal_movement_cents"]
+                    if running - later["printed_balance_cents"] != gap:
+                        selectors["next_change"] = ["--row", later["row_id"]]
+                        break
+            return {"row": result, "selector_argv": selectors}
+        previous[account] = row
+        if gap != prior_gap:
+            last_change[account] = row["row_id"]
     example = f" Example from the first observation: --row {rows[0]['row_id']}." if rows else ""
     raise UsageError("unknown row ID", code="unknown_row",
                      fix="Use the exact source row_id. --compact lists changed observations only." + example)

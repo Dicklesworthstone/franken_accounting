@@ -3120,6 +3120,13 @@ For a reproducible offline case, set
 `changes`. Append `selector_argv.row` to the original scan to cite the first change.
 This checks retained rows only. Original-PDF verification requires separate evidence.
 
+On a case row, `difference_cents` is cumulative computed principal minus the
+printed balance. `difference_change_cents` isolates this observation’s
+contribution. A zero change can carry an earlier difference forward. Follow
+`selector_argv.previous_row` for the preceding observation in the same account,
+or `previous_change` and `next_change` to jump between changes. Replace the
+row selector and keep the original source and verification arguments.
+
 Source IDs and native journal VIDs are distinct. Preserve the original options.
 On the native balance, keep the book, account, period, `known_at` and `fold_digest`.
 Follow `next_offset` until null. Each page repeats whole cells. Append only

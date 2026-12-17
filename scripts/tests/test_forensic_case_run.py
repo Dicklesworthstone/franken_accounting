@@ -205,6 +205,45 @@ class CaseRunTests(unittest.TestCase):
                 self.assertEqual(actual, expected)
                 self.assertEqual(len({item["row_id"] for item in actual}), count)
 
+    def test_row_distinguishes_an_inherited_gap_from_its_start_and_clearance(self):
+        module = case.square.source
+        start = "SRC-BLM-005:1FR048:p60:l17"
+        carried = "SRC-BLM-005:1FR048:p60:l18"
+        cleared = "SRC-BLM-005:1FR048:p60:l19"
+        middle = self.scan_event(module, "--row", carried)
+        links = middle["selector_argv"]
+        self.assertEqual(links["previous_row"], ["--row", start])
+        self.assertEqual(links["previous_change"], ["--row", start])
+        self.assertEqual(links["next_change"], ["--row", cleared])
+        first = self.scan_event(module, *links["previous_change"])
+        last = self.scan_event(module, *links["next_change"])
+        self.assertNotIn("previous_change", first["selector_argv"])
+        self.assertEqual(last["selector_argv"]["previous_row"], ["--row", carried])
+        self.assertEqual(last["selector_argv"]["previous_change"], ["--row", start])
+        self.assertEqual(middle["row"]["previous_printed_balance_cents"], 199995300)
+        for result, expected in [(first, (0, -100, -100)), (middle, (-100, -100, 0)), (last, (-100, 0, 100))]:
+            row = result["row"]
+            self.assertEqual((row["previous_difference_cents"], row["difference_cents"],
+                              row["difference_change_cents"]), expected)
+            self.assertEqual(row["previous_printed_balance_cents"] + row["principal_movement_cents"]
+                             - row["printed_balance_cents"], expected[-1])
+            self.assertNotIn("journal", row)
+
+    def test_zero_movement_can_change_a_printed_difference_without_a_journal_entry(self):
+        rows, _ = case.magnify.source.load_fixture()
+        row_id = "SRC-BLM-006:1FN037:p143:l29"
+        identifiers = [{"line_no": "1", "entry_id": str(n), "recorded_seq": str(n)}
+                       for n, r in enumerate(rows, 1) if r["principal_movement_cents"]]
+        result = case.explain_row(rows, row_id, identifiers)
+        row = result["row"]
+        self.assertIsNone(row["journal"])
+        self.assertEqual(row["principal_movement_cents"], 0)
+        self.assertEqual((row["previous_difference_cents"], row["difference_cents"],
+                          row["difference_change_cents"]), (1500, 1600, 100))
+        self.assertEqual(result["selector_argv"]["previous_row"], ["--row", "SRC-BLM-006:1FN037:p143:l28"])
+        self.assertEqual(self.scan_event(case.magnify.source, "--row", row_id)["selector_argv"],
+                         result["selector_argv"])
+
     def test_compact_pages_cross_account_boundaries_and_respect_narrow_selections(self):
         module = case.magnify.source
         whole = self.scan_event(module, "--compact", "--limit=512")
@@ -354,6 +393,10 @@ class CaseRunTests(unittest.TestCase):
         self.assertEqual(folded[account]["difference_changes"], [])
         self.assertEqual(case.findings(folded)["selector_argv"], {"account": ["--account", account]})
         self.assertEqual(case.findings(folded, account)["selector_argv"], {})
+        first = case.explain_row(rows, rows[0]["row_id"])
+        self.assertEqual(first["selector_argv"], {"account": ["--account", account]})
+        self.assertIsNone(first["row"]["previous_printed_balance_cents"])
+        self.assertEqual(first["row"]["previous_difference_cents"], 0)
 
     def test_magnify_reaches_all_changed_accounts_without_repeating_flat_ones(self):
         rows, _ = case.magnify.source.load_fixture()
