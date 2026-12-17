@@ -2289,6 +2289,7 @@ impl Cut {
                 .map(|(d, v, _)| (d.clone(), *v))
                 .collect(),
             approvals: None,
+            closures: None,
         };
         self.md = fa_verify::bundle::manifest_md(manifest, &summary).into_bytes();
         self

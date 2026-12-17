@@ -166,6 +166,92 @@ pub enum ControlPayload {
 }
 
 impl ControlPayload {
+    /// Every registered wire discriminant: `(wire_tag, variant_name)`.
+    /// Cross-checked against `registries/entry_classes.toml` `[[control_payload]]`
+    /// by `code_control_kinds_match_registry` (`fa-0hs4.18`).
+    pub const ALL_VARIANTS: &'static [(u8, &'static str)] = &[
+        (0, "PeriodTransition"),
+        (1, "SchemaChange"),
+        (2, "PolicyActivation"),
+        (3, "LifecycleTransition"),
+        (4, "TimeTick"),
+        (5, "SweepCursor"),
+        (6, "ScheduleCancelled"),
+        (7, "CapabilityEvent"),
+        (8, "HoldEvent"),
+        (9, "ErasureCut"),
+        (10, "MigrationControl"),
+        (11, "ReservationRelease"),
+        (13, "ImportRun"),
+    ];
+
+    /// Canonical wire discriminant tag of this control payload.
+    #[must_use]
+    pub const fn tag(&self) -> u8 {
+        match self {
+            Self::PeriodTransition { .. } => 0,
+            Self::SchemaChange { .. } => 1,
+            Self::PolicyActivation { .. } => 2,
+            Self::LifecycleTransition { .. } => 3,
+            Self::TimeTick { .. } => 4,
+            Self::SweepCursor { .. } => 5,
+            Self::ScheduleCancelled { .. } => 6,
+            Self::CapabilityEvent { .. } => 7,
+            Self::HoldEvent { .. } => 8,
+            Self::ErasureCut { .. } => 9,
+            Self::MigrationControl { .. } => 10,
+            Self::ReservationRelease => 11,
+            Self::ImportRun { .. } => 13,
+        }
+    }
+
+    /// Canonical variant name matching `registries/entry_classes.toml` `[[control_payload]]`.
+    #[must_use]
+    pub const fn variant_name(&self) -> &'static str {
+        match self {
+            Self::PeriodTransition { .. } => "PeriodTransition",
+            Self::SchemaChange { .. } => "SchemaChange",
+            Self::PolicyActivation { .. } => "PolicyActivation",
+            Self::LifecycleTransition { .. } => "LifecycleTransition",
+            Self::TimeTick { .. } => "TimeTick",
+            Self::SweepCursor { .. } => "SweepCursor",
+            Self::ScheduleCancelled { .. } => "ScheduleCancelled",
+            Self::CapabilityEvent { .. } => "CapabilityEvent",
+            Self::HoldEvent { .. } => "HoldEvent",
+            Self::ErasureCut { .. } => "ErasureCut",
+            Self::MigrationControl { .. } => "MigrationControl",
+            Self::ReservationRelease => "ReservationRelease",
+            Self::ImportRun { .. } => "ImportRun",
+        }
+    }
+
+    /// Registered scope of this control payload (plan §7.1, `registries/entry_classes.toml`).
+    #[must_use]
+    pub const fn scope(&self) -> fa_registry::ControlScope {
+        match self {
+            Self::PeriodTransition { .. } => fa_registry::ControlScope::Period,
+            Self::ReservationRelease => fa_registry::ControlScope::DispositionDependent,
+            Self::SchemaChange { .. }
+            | Self::PolicyActivation { .. }
+            | Self::LifecycleTransition { .. }
+            | Self::TimeTick { .. }
+            | Self::SweepCursor { .. }
+            | Self::ScheduleCancelled { .. }
+            | Self::CapabilityEvent { .. }
+            | Self::HoldEvent { .. }
+            | Self::ErasureCut { .. }
+            | Self::MigrationControl { .. }
+            | Self::ImportRun { .. } => fa_registry::ControlScope::Book,
+        }
+    }
+
+    /// Whether this control payload discriminant is supported for publication by
+    /// the current kernel (`ErasureCut` is a registered absence under R-ERASE).
+    #[must_use]
+    pub const fn is_supported(&self) -> bool {
+        !matches!(self, Self::ErasureCut { .. })
+    }
+
     pub(super) fn encode(&self, w: &mut Writer) {
         match self {
             Self::PeriodTransition {

@@ -147,8 +147,9 @@ fn application_terms_refuse_old_minor_unsupported_origin_class_and_unbound_legs(
     assert!(adjusting.validate_for_write().is_ok());
 }
 
-/// fa-g23: the code's kinds are exactly the registry's rows (ids, names,
-/// classes); the reserved ids have no constant until their class lands.
+/// fa-g23 & fa-0hs4.18: the code's control kinds and control payloads match
+/// the registry row for row (ids/tags, names, classes, scopes, support flags);
+/// reserved ids/tags have no active constant until they land.
 #[test]
 fn code_control_kinds_match_registry() {
     let classes = fa_registry::EntryClasses::embedded().unwrap();
@@ -163,9 +164,104 @@ fn code_control_kinds_match_registry() {
             "{}",
             row.name
         );
+        assert_eq!(k.scope(), row.scope, "{}", row.name);
     }
     for r in &reg.reserved {
         assert_eq!(ControlKind::from_id(r.id), None, "{} is reserved", r.name);
+    }
+
+    let payloads = fa_registry::ControlPayloads::embedded(&classes).unwrap();
+    let registry_variants: Vec<(u8, &str)> = payloads
+        .rows
+        .iter()
+        .map(|r| (r.tag, r.name.as_str()))
+        .collect();
+    assert_eq!(registry_variants.as_slice(), ControlPayload::ALL_VARIANTS);
+
+    let samples: Vec<ControlPayload> = vec![
+        ControlPayload::PeriodTransition {
+            period_ref: PeriodRef {
+                calendar: "FY".into(),
+                code: "2026-01".into(),
+            },
+            from: 0,
+            to: 1,
+            reason_code: 0,
+            case_ref: None,
+        },
+        ControlPayload::SchemaChange {
+            kind: 1,
+            canonical_bytes: Vec::new(),
+        },
+        ControlPayload::PolicyActivation {
+            policy_oid: Oid([1; 32]),
+            effective_from: DateDay(1),
+            effective_to: DateDay(2),
+        },
+        ControlPayload::LifecycleTransition {
+            object_ref: VId(1),
+            from: 0,
+            to: 1,
+            proof_refs: Vec::new(),
+            reason_code: 0,
+        },
+        ControlPayload::TimeTick {
+            observed_utc_ns: 1,
+            source: 0,
+            monotonic_ok: true,
+        },
+        ControlPayload::SweepCursor {
+            sweep_kind: 1,
+            last_pending_vid: VId(1),
+            tick_ref: VId(2),
+        },
+        ControlPayload::ScheduleCancelled {
+            schedule_ref: VId(1),
+            cause_ref: VId(2),
+        },
+        ControlPayload::CapabilityEvent {
+            commitment: [1; 32],
+            kind: 0,
+            caveats_digest: [2; 32],
+        },
+        ControlPayload::HoldEvent {
+            scope_digest: [1; 32],
+            authority_oid: Oid([2; 32]),
+            kind: 0,
+        },
+        ControlPayload::ErasureCut {
+            subject_ref: VId(1),
+            field_digests: Vec::new(),
+        },
+        ControlPayload::MigrationControl {
+            run_ref: VId(1),
+            kind: 0,
+            tie_out_digest: [0; 32],
+        },
+        ControlPayload::ReservationRelease,
+        ControlPayload::ImportRun {
+            source: IntakeSource::Upload { principal: VId(1) },
+            document_count: 1,
+            byte_count: 1,
+            oids_root: [0; 32],
+            receipt_hash: [0; 32],
+        },
+    ];
+    assert_eq!(samples.len(), payloads.rows.len());
+    for (sample, row) in samples.iter().zip(&payloads.rows) {
+        assert_eq!(sample.tag(), row.tag, "{}", row.name);
+        assert_eq!(sample.variant_name(), row.name, "{}", row.name);
+        assert_eq!(sample.scope(), row.scope, "{}", row.name);
+        assert_eq!(sample.is_supported(), row.supported, "{}", row.name);
+    }
+    for reserved in &payloads.reserved {
+        assert!(
+            ControlPayload::ALL_VARIANTS
+                .iter()
+                .all(|(tag, _)| *tag != reserved.tag),
+            "reserved tag {} must not be an active variant",
+            reserved.tag
+        );
     }
 }
 

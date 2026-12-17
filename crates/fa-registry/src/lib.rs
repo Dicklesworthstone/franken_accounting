@@ -13,6 +13,7 @@ pub mod admissibility_plan;
 pub mod capability_caveats;
 pub mod disclosure_policies;
 pub mod document_stores;
+pub mod entry_classes;
 pub mod evidence_artifacts;
 pub mod evidence_policy;
 pub mod foundations;
@@ -35,6 +36,11 @@ pub mod unwired_modules;
 
 pub use admissibility_plan::{ALL_KINDS, DispositionFamily, PlanAdmissibility};
 pub use capability_caveats::CapabilityCaveats;
+pub use entry_classes::{
+    ClassKind, ControlApplicability, ControlArity, ControlExtractRule, ControlKindRow,
+    ControlKinds, ControlPayloadRow, ControlPayloads, ControlScope, EntryClass, EntryClasses,
+    ReservedControlKind, ReservedControlPayload,
+};
 pub use foundations::{FoundationPin, FoundationStack, RegistryEpoch};
 pub use g0::{
     ApplicationDifferenceKindRow, ConversionLawRow, ConversionLaws, FormatRow, Formats, FxLawRow,
@@ -51,7 +57,7 @@ use fa_time::{PeriodKind, PeriodState};
 use crate::toml::{Document, Table, TomlError, Value};
 
 const EXIT_CODES: &str = include_str!("../../../registries/exit_codes.toml");
-const ENTRY_CLASSES: &str = include_str!("../../../registries/entry_classes.toml");
+pub(crate) const ENTRY_CLASSES: &str = include_str!("../../../registries/entry_classes.toml");
 const INTENTS: &str = include_str!("../../../registries/intents.toml");
 const ADMISSIBILITY: &str = include_str!("../../../registries/admissibility.toml");
 const UNITS: &str = include_str!("../../../registries/units.toml");
@@ -199,112 +205,6 @@ impl ExitCodes {
 }
 
 // ---------------------------------------------------------------------------
-// Entry classes
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ClassKind {
-    Posting,
-    Control,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EntryClass {
-    pub tag: u16,
-    pub name: String,
-    pub kind: ClassKind,
-    pub supersession: String,
-    pub carries_open_items: bool,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct EntryClasses {
-    pub rows: Vec<EntryClass>,
-}
-
-impl EntryClasses {
-    pub(crate) fn embedded_ref() -> Result<&'static Self, RegistryError> {
-        static CACHE: OnceLock<Result<EntryClasses, RegistryError>> = OnceLock::new();
-        CACHE
-            .get_or_init(|| Self::parse(ENTRY_CLASSES))
-            .as_ref()
-            .map_err(Clone::clone)
-    }
-
-    pub fn embedded() -> Result<Self, RegistryError> {
-        Self::embedded_ref().cloned()
-    }
-
-    pub fn parse(text: &str) -> Result<Self, RegistryError> {
-        const R: &str = "entry_classes.toml";
-        let doc = load(R, text)?;
-        let mut rows = Vec::new();
-        for t in doc.arrays.get("class").unwrap_or(&Vec::new()) {
-            let tag = req_int(R, t, "tag")?;
-            let name = req_str(R, t, "name")?.to_string();
-            let kind = match req_str(R, t, "kind")? {
-                "posting" => ClassKind::Posting,
-                "control" => ClassKind::Control,
-                other => return Err(invalid(R, format!("unknown class kind `{other}`"))),
-            };
-            let carries_open_items = match kind {
-                ClassKind::Posting => t
-                    .get("carries_open_items")
-                    .and_then(Value::as_bool)
-                    .ok_or_else(|| {
-                        invalid(
-                            R,
-                            format!(
-                                "posting class `{name}` must declare boolean `carries_open_items`"
-                            ),
-                        )
-                    })?,
-                ClassKind::Control => {
-                    if t.get("carries_open_items").and_then(Value::as_bool) == Some(true) {
-                        return Err(invalid(
-                            R,
-                            format!("control class `{name}` cannot carry open items"),
-                        ));
-                    }
-                    false
-                }
-            };
-            rows.push(EntryClass {
-                tag: u16::try_from(tag)
-                    .map_err(|_| invalid(R, format!("tag {tag} out of range")))?,
-                name,
-                kind,
-                supersession: req_str(R, t, "supersession")?.to_string(),
-                carries_open_items,
-            });
-        }
-        let mut tags = std::collections::BTreeSet::new();
-        let mut names = std::collections::BTreeSet::new();
-        for r in &rows {
-            if !tags.insert(r.tag) {
-                return Err(invalid(R, format!("duplicate tag {}", r.tag)));
-            }
-            if !names.insert(r.name.clone()) {
-                return Err(invalid(R, format!("duplicate class `{}`", r.name)));
-            }
-        }
-        Ok(Self { rows })
-    }
-
-    pub fn by_name(&self, name: &str) -> Option<&EntryClass> {
-        self.rows.iter().find(|r| r.name == name)
-    }
-
-    pub fn by_tag(&self, tag: u16) -> Option<&EntryClass> {
-        self.rows.iter().find(|r| r.tag == tag)
-    }
-
-    pub fn posting(&self) -> impl Iterator<Item = &EntryClass> {
-        self.rows.iter().filter(|r| r.kind == ClassKind::Posting)
-    }
-}
-
-// ---------------------------------------------------------------------------
 // Intent dependencies (plan §5.10)
 // ---------------------------------------------------------------------------
 
@@ -393,140 +293,6 @@ impl IntentDependencies {
                     format!("missing dependency_class for `{intent}`/{entry_class:?}"),
                 )
             })
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Control kinds (fa-g23)
-// ---------------------------------------------------------------------------
-
-/// One registered `EntryOrigin::Control.control_kind`: the act that mints a
-/// control record of `class`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ControlKindRow {
-    pub id: u16,
-    pub name: String,
-    pub class: String,
-    pub minted_by: String,
-}
-
-/// An id held for a control class that has not landed yet.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReservedControlKind {
-    pub id: u16,
-    pub name: String,
-    pub holder: String,
-}
-
-/// The `[[control_kind]]` table of `entry_classes.toml`.
-#[derive(Clone, Debug, Default)]
-pub struct ControlKinds {
-    pub rows: Vec<ControlKindRow>,
-    pub reserved: Vec<ReservedControlKind>,
-}
-
-impl ControlKinds {
-    pub fn embedded(classes: &EntryClasses) -> Result<Self, RegistryError> {
-        if EntryClasses::embedded_ref().is_ok_and(|embedded| embedded == classes) {
-            static CACHE: OnceLock<Result<ControlKinds, RegistryError>> = OnceLock::new();
-            return CACHE
-                .get_or_init(|| Self::parse(EntryClasses::embedded_ref()?, ENTRY_CLASSES))
-                .clone();
-        }
-        Self::parse(classes, ENTRY_CLASSES)
-    }
-
-    /// The laws: ids (rows and reservations together) are unique and dense
-    /// from 1; names are unique; every row names a registered control class
-    /// and the code that mints it.
-    pub fn parse(classes: &EntryClasses, text: &str) -> Result<Self, RegistryError> {
-        const R: &str = "entry_classes.toml";
-        let doc = load(R, text)?;
-        let id_of = |t: &Table| -> Result<u16, RegistryError> {
-            let id = req_int(R, t, "id")?;
-            u16::try_from(id).map_err(|_| invalid(R, format!("control kind id {id} out of range")))
-        };
-        let mut rows = Vec::new();
-        for t in doc.arrays.get("control_kind").unwrap_or(&Vec::new()) {
-            let row = ControlKindRow {
-                id: id_of(t)?,
-                name: req_str(R, t, "name")?.to_string(),
-                class: req_str(R, t, "class")?.to_string(),
-                minted_by: req_str(R, t, "minted_by")?.to_string(),
-            };
-            match classes.by_name(&row.class) {
-                Some(c) if c.kind == ClassKind::Control => {}
-                Some(_) => {
-                    return Err(invalid(
-                        R,
-                        format!(
-                            "control kind `{}` names `{}`, a posting class",
-                            row.name, row.class
-                        ),
-                    ));
-                }
-                None => {
-                    return Err(invalid(
-                        R,
-                        format!(
-                            "control kind `{}` names unregistered class `{}`",
-                            row.name, row.class
-                        ),
-                    ));
-                }
-            }
-            if row.minted_by.trim().is_empty() {
-                return Err(invalid(
-                    R,
-                    format!("control kind `{}` names no minting code", row.name),
-                ));
-            }
-            rows.push(row);
-        }
-        let mut reserved = Vec::new();
-        for t in doc
-            .arrays
-            .get("reserved_control_kind")
-            .unwrap_or(&Vec::new())
-        {
-            reserved.push(ReservedControlKind {
-                id: id_of(t)?,
-                name: req_str(R, t, "name")?.to_string(),
-                holder: req_str(R, t, "holder")?.to_string(),
-            });
-        }
-        if rows.is_empty() {
-            return Err(invalid(R, "no control kinds"));
-        }
-        let mut ids = std::collections::BTreeSet::new();
-        let mut names = std::collections::BTreeSet::new();
-        for (id, name) in rows
-            .iter()
-            .map(|r| (r.id, r.name.as_str()))
-            .chain(reserved.iter().map(|r| (r.id, r.name.as_str())))
-        {
-            if !ids.insert(id) {
-                return Err(invalid(R, format!("duplicate control kind id {id}")));
-            }
-            if !names.insert(name) {
-                return Err(invalid(R, format!("duplicate control kind `{name}`")));
-            }
-        }
-        if let Some((missing, _)) = (1u16..).zip(&ids).find(|(want, got)| want != *got) {
-            return Err(invalid(
-                R,
-                format!("control kind ids are not dense from 1: {missing} is missing"),
-            ));
-        }
-        Ok(Self { rows, reserved })
-    }
-
-    pub fn by_id(&self, id: u16) -> Option<&ControlKindRow> {
-        self.rows.iter().find(|r| r.id == id)
-    }
-
-    pub fn by_name(&self, name: &str) -> Option<&ControlKindRow> {
-        self.rows.iter().find(|r| r.name == name)
     }
 }
 
@@ -1396,6 +1162,7 @@ pub struct Registries {
     pub entry_classes: EntryClasses,
     pub intent_dependencies: IntentDependencies,
     pub control_kinds: ControlKinds,
+    pub control_payloads: ControlPayloads,
     pub admissibility: Admissibility,
     pub units: Vec<UnitRow>,
     pub rounding_laws: Vec<RoundingLawRow>,
@@ -1407,12 +1174,14 @@ impl Registries {
         let entry_classes = EntryClasses::embedded()?;
         let intent_dependencies = IntentDependencies::embedded()?;
         let control_kinds = ControlKinds::embedded(&entry_classes)?;
+        let control_payloads = ControlPayloads::embedded(&entry_classes)?;
         let admissibility = Admissibility::embedded(&entry_classes)?;
         Ok(Self {
             exit_codes: ExitCodes::embedded()?,
             entry_classes,
             intent_dependencies,
             control_kinds,
+            control_payloads,
             admissibility,
             units: units_embedded()?,
             rounding_laws: rounding_laws_embedded()?,
@@ -1574,8 +1343,13 @@ mod tests {
             Some("TimeControl")
         );
         let row = |id: u16, name: &str, class: &str| {
+            let scope = if class == "PeriodControl" {
+                "period"
+            } else {
+                "book"
+            };
             format!(
-                "[[control_kind]]\nid = {id}\nname = \"{name}\"\nclass = \"{class}\"\nminted_by = \"test\"\n"
+                "[[control_kind]]\nid = {id}\nname = \"{name}\"\nclass = \"{class}\"\nminted_by = \"test\"\nscope = \"{scope}\"\npayloads = [\"TimeTick\"]\nrequired_ops = [\"witness\"]\nsod_rules = [\"time-tick\"]\napplicability = \"known_at_prefix_state\"\nextract_rule = \"all_time_or_explicit_control\"\nsupported = true\nlive_checker = \"crates/fa-journal/src/sweep.rs::record_tick\"\n"
             )
         };
         let cases = [

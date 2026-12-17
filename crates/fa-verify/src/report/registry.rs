@@ -198,6 +198,58 @@ fn rows<'a>(doc: &'a Document, table: &str) -> Result<&'a [Table], ReportError> 
         .map(Vec::as_slice)
         .ok_or_else(|| invalid(format!("registry omits {table} definitions")))
 }
+fn string_array<'a>(row: &'a Table, key: &str) -> Result<Vec<&'a str>, ReportError> {
+    let Some(Value::Array(items)) = row.get(key) else {
+        return Err(invalid(format!("registry field {key} must be an array")));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    let mut seen = BTreeSet::new();
+    for item in items {
+        let Value::Text(s) = item else {
+            return Err(invalid(format!(
+                "registry field {key} must contain only text"
+            )));
+        };
+        if s.trim().is_empty() || !seen.insert(s.as_str()) {
+            return Err(invalid(format!(
+                "registry field {key} contains empty or duplicate item"
+            )));
+        }
+        out.push(s.as_str());
+    }
+    Ok(out)
+}
+fn valid_control_applicability(value: &str) -> bool {
+    matches!(
+        value,
+        "period_state_machine"
+            | "known_at_prefix_state"
+            | "payload_effective_interval"
+            | "object_lifecycle_lineage"
+            | "monotonic_tick_sequence"
+            | "sweep_cursor_epoch"
+            | "schedule_lineage_cancellation"
+            | "capability_authority_chain"
+            | "hold_scope_lineage"
+            | "migration_run_visibility"
+            | "pending_target_period_law"
+            | "unsupported_refused"
+    )
+}
+fn valid_control_extract_rule(value: &str) -> bool {
+    matches!(
+        value,
+        "period_or_control_extract"
+            | "all_time_or_explicit_control"
+            | "posting_period_filter"
+            | "unsupported_refused"
+    )
+}
+fn valid_live_checker(value: &str) -> bool {
+    value.split_once("::").is_some_and(|(file, sym)| {
+        file.starts_with("crates/") && file.ends_with(".rs") && !sym.trim().is_empty()
+    })
+}
 fn account_types(doc: &Document) -> Result<(), ReportError> {
     let expected = [
         (1, "Asset", "stock", 0),
@@ -268,11 +320,20 @@ fn entry_classes(doc: &Document) -> Result<u16, ReportError> {
     let values = rows(doc, "class")?;
     // Class 31 is an additive book-scoped control. Historical thirty-class
     // registries keep their original semantics and remain verifiable.
-    if !matches!(values.len(), 30 | 31)
-        || doc.root.len() != 1
-        || doc.named_tables != 0
-        || doc.arrays.len() != 2
-    {
+    // Extended scope-aware registries (fa-0hs4.18) add closed
+    // `control_payload` and `reserved_control_payload` tables (4 arrays total)
+    // alongside legacy 2-array registries.
+    let scope_aware = match doc.arrays.len() {
+        2 => false,
+        4 if values.len() == 31
+            && doc.arrays.contains_key("control_payload")
+            && doc.arrays.contains_key("reserved_control_payload") =>
+        {
+            true
+        }
+        _ => return Err(invalid("unsupported entry-class registry vocabulary")),
+    };
+    if !matches!(values.len(), 30 | 31) || doc.root.len() != 1 || doc.named_tables != 0 {
         return Err(invalid("unsupported entry-class registry vocabulary"));
     }
     for (i, (row, name)) in values.iter().zip(names).enumerate() {
@@ -301,6 +362,109 @@ fn entry_classes(doc: &Document) -> Result<u16, ReportError> {
             ));
         }
     }
+    // Validate `control_payload` and `reserved_control_payload` first when
+    // present so `control_kind` rows can be cross-checked against them.
+    let mut payload_index: BTreeMap<&str, (bool, &str, Vec<&str>)> = BTreeMap::new();
+    if scope_aware {
+        const CANONICAL_PAYLOADS: [(i128, &str, bool, &str, &str); 13] = [
+            (0, "PeriodTransition", true, "period", "control_zero_legs"),
+            (1, "SchemaChange", true, "book", "control_zero_legs"),
+            (2, "PolicyActivation", true, "book", "control_zero_legs"),
+            (3, "LifecycleTransition", true, "book", "control_zero_legs"),
+            (4, "TimeTick", true, "book", "control_zero_legs"),
+            (5, "SweepCursor", true, "book", "control_zero_legs"),
+            (6, "ScheduleCancelled", true, "book", "control_zero_legs"),
+            (7, "CapabilityEvent", true, "book", "control_zero_legs"),
+            (8, "HoldEvent", true, "book", "control_zero_legs"),
+            (9, "ErasureCut", false, "book", "control_zero_legs"),
+            (10, "MigrationControl", true, "book", "control_zero_legs"),
+            (
+                11,
+                "ReservationRelease",
+                true,
+                "disposition_dependent",
+                "resolution_release_zero_legs",
+            ),
+            (13, "ImportRun", true, "book", "control_zero_legs"),
+        ];
+        let payload_rows = rows(doc, "control_payload")?;
+        let reserved_rows = rows(doc, "reserved_control_payload")?;
+        if payload_rows.len() != CANONICAL_PAYLOADS.len() || reserved_rows.len() != 1 {
+            return Err(invalid(
+                "control-payload registry differs from supported semantics",
+            ));
+        }
+        let mut seen_tags = BTreeSet::new();
+        for (row, (want_tag, want_name, want_supported, want_scope, want_arity)) in
+            payload_rows.iter().zip(CANONICAL_PAYLOADS)
+        {
+            let tag = integer(row, "tag")?;
+            let name = string(row, "name")?;
+            let supported = boolean(row, "supported")?;
+            let scope = string(row, "scope")?;
+            let arity = string(row, "arity")?;
+            let allowed_classes = string_array(row, "allowed_classes")?;
+            let required_ops = string_array(row, "required_ops")?;
+            let sod_rules = string_array(row, "sod_rules")?;
+            let absence = match row.get("sod_absence_reason") {
+                None => None,
+                Some(Value::Text(s)) if !s.trim().is_empty() => Some(s.as_str()),
+                Some(_) => {
+                    return Err(invalid("control-payload sod_absence_reason must be text"));
+                }
+            };
+            let applicability = string(row, "applicability")?;
+            let extract_rule = string(row, "extract_rule")?;
+            let live_checker = string(row, "live_checker")?;
+            let expected_len = if absence.is_some() { 12 } else { 11 };
+            let sod_ok = sod_rules.is_empty() == absence.is_some();
+            let support_ok = if supported {
+                applicability != "unsupported_refused" && extract_rule != "unsupported_refused"
+            } else {
+                applicability == "unsupported_refused"
+                    && extract_rule == "unsupported_refused"
+                    && sod_rules.is_empty()
+            };
+            let classes_ok = !allowed_classes.is_empty()
+                && allowed_classes.iter().all(|c| match arity {
+                    "control_zero_legs" => names[15..values.len()].contains(c),
+                    "resolution_release_zero_legs" => *c == "Resolution",
+                    _ => false,
+                });
+            if row.len() != expected_len
+                || tag != want_tag
+                || name != want_name
+                || supported != want_supported
+                || scope != want_scope
+                || arity != want_arity
+                || !seen_tags.insert(tag)
+                || !classes_ok
+                || required_ops.is_empty()
+                || !sod_ok
+                || !support_ok
+                || !valid_control_applicability(applicability)
+                || !valid_control_extract_rule(extract_rule)
+                || !valid_live_checker(live_checker)
+            {
+                return Err(invalid(
+                    "control-payload registry differs from supported semantics",
+                ));
+            }
+            payload_index.insert(name, (supported, scope, allowed_classes));
+        }
+        let reserved = &reserved_rows[0];
+        let reserved_tag = integer(reserved, "tag")?;
+        if reserved.len() != 3
+            || reserved_tag != 12
+            || !seen_tags.insert(reserved_tag)
+            || string(reserved, "name")?.is_empty()
+            || string(reserved, "reason")?.is_empty()
+        {
+            return Err(invalid(
+                "reserved control-payload registry differs from supported semantics",
+            ));
+        }
+    }
     // These are the control origins that supply chart/period metadata and
     // migration visibility. Their numeric identities cannot be reinterpreted.
     let controls = rows(doc, "control_kind")?;
@@ -309,13 +473,68 @@ fn entry_classes(doc: &Document) -> Result<u16, ReportError> {
     for row in controls {
         let id = integer(row, "id")?;
         let name = string(row, "name")?;
-        if row.len() != 4
-            || !(1..=u16::MAX as i128).contains(&id)
-            || name.is_empty()
-            || !ids.insert(id)
-            || !control_names.insert(name)
-            || !names[15..values.len()].contains(&string(row, "class")?)
-            || string(row, "minted_by")?.is_empty()
+        let class = string(row, "class")?;
+        let minted_by = string(row, "minted_by")?;
+        let base_ok = (1..=u16::MAX as i128).contains(&id)
+            && !name.is_empty()
+            && ids.insert(id)
+            && control_names.insert(name)
+            && names[15..values.len()].contains(&class)
+            && !minted_by.is_empty();
+        if !base_ok {
+            return Err(invalid("ambiguous or unsupported control-kind registry"));
+        }
+        if !scope_aware {
+            if row.len() != 4 {
+                return Err(invalid("ambiguous or unsupported control-kind registry"));
+            }
+            continue;
+        }
+        let scope = string(row, "scope")?;
+        let payloads = string_array(row, "payloads")?;
+        let required_ops = string_array(row, "required_ops")?;
+        let sod_rules = string_array(row, "sod_rules")?;
+        let absence = match row.get("sod_absence_reason") {
+            None => None,
+            Some(Value::Text(s)) if !s.trim().is_empty() => Some(s.as_str()),
+            Some(_) => {
+                return Err(invalid("ambiguous or unsupported control-kind registry"));
+            }
+        };
+        let applicability = string(row, "applicability")?;
+        let extract_rule = string(row, "extract_rule")?;
+        let supported = boolean(row, "supported")?;
+        let live_checker = string(row, "live_checker")?;
+        let expected_len = if absence.is_some() { 13 } else { 12 };
+        let scope_ok = (class == "PeriodControl" && scope == "period")
+            || (class != "PeriodControl" && scope == "book");
+        let sod_ok = sod_rules.is_empty() == absence.is_some();
+        let support_ok = if supported {
+            applicability != "unsupported_refused" && extract_rule != "unsupported_refused"
+        } else {
+            applicability == "unsupported_refused"
+                && extract_rule == "unsupported_refused"
+                && sod_rules.is_empty()
+        };
+        let payloads_ok = !payloads.is_empty()
+            && payloads.iter().all(|p| {
+                payload_index
+                    .get(p)
+                    .is_some_and(|(p_supported, p_scope, p_classes)| {
+                        (!supported || *p_supported)
+                            && *p_scope == scope
+                            && p_classes.contains(&class)
+                    })
+            });
+        if row.len() != expected_len
+            || !scope_ok
+            || !payloads_ok
+            || required_ops.is_empty()
+            || !sod_ok
+            || !support_ok
+            || !valid_control_applicability(applicability)
+            || !valid_control_extract_rule(extract_rule)
+            || !valid_live_checker(live_checker)
         {
             return Err(invalid("ambiguous or unsupported control-kind registry"));
         }
@@ -1690,3 +1909,349 @@ pub(super) fn verify_consolidation(
 
 #[cfg(test)]
 mod procedure_tests;
+
+#[cfg(test)]
+#[test]
+fn scope_aware_entry_classes_validate_and_reject_planted_mutations() {
+    let class_names = [
+        ("Original", "posting", "none", Some(true)),
+        ("Pending", "posting", "none", Some(false)),
+        ("Resolution", "posting", "resolves", Some(true)),
+        ("Reversal", "posting", "reverses", Some(false)),
+        ("Replacement", "posting", "replaces", Some(true)),
+        ("Reclassification", "posting", "reclassifies", Some(true)),
+        ("Adjusting", "posting", "optional", Some(true)),
+        ("Closing", "posting", "none", Some(true)),
+        ("Allocation", "posting", "none", Some(true)),
+        ("Revaluation", "posting", "none", Some(true)),
+        ("Elimination", "posting", "none", Some(true)),
+        ("Migration", "posting", "none", Some(true)),
+        ("Revision", "posting", "revises", Some(true)),
+        ("Restatement", "posting", "restates", Some(true)),
+        ("PriorPeriodAdjustment", "posting", "none", Some(true)),
+        ("PeriodControl", "control", "none", None),
+        ("SchemaControl", "control", "none", None),
+        ("PolicyControl", "control", "none", None),
+        ("TimeControl", "control", "none", None),
+        ("SweepControl", "control", "none", None),
+        ("ScheduleControl", "control", "none", None),
+        ("MigrationControl", "control", "none", None),
+        ("ImportControl", "control", "none", None),
+        ("HoldControl", "control", "none", None),
+        ("DraftControl", "control", "none", None),
+        ("ScenarioControl", "control", "none", None),
+        ("ProductionControl", "control", "none", None),
+        ("IssuanceControl", "control", "none", None),
+        ("EngagementControl", "control", "none", None),
+        ("CaseControl", "control", "none", None),
+        ("CloseControl", "control", "none", None),
+    ];
+    let classes: Vec<Table> = class_names
+        .iter()
+        .enumerate()
+        .map(|(i, (name, kind, supersession, open_items))| {
+            let mut t = BTreeMap::from([
+                ("tag".into(), Value::Int((i + 1) as i128)),
+                ("name".into(), Value::Text((*name).into())),
+                ("kind".into(), Value::Text((*kind).into())),
+                ("supersession".into(), Value::Text((*supersession).into())),
+            ]);
+            if let Some(open) = open_items {
+                t.insert("carries_open_items".into(), Value::Bool(*open));
+            }
+            t
+        })
+        .collect();
+    let texts = |xs: &[&str]| Value::Array(xs.iter().map(|s| Value::Text((*s).into())).collect());
+    let payload_row = |tag: i128,
+                       name: &str,
+                       supported: bool,
+                       scope: &str,
+                       allowed: &[&str],
+                       arity: &str,
+                       ops: &[&str],
+                       sod: &[&str],
+                       absence: Option<&str>,
+                       app: &str,
+                       ext: &str| {
+        let mut t = BTreeMap::from([
+            ("tag".into(), Value::Int(tag)),
+            ("name".into(), Value::Text(name.into())),
+            ("supported".into(), Value::Bool(supported)),
+            ("scope".into(), Value::Text(scope.into())),
+            ("allowed_classes".into(), texts(allowed)),
+            ("arity".into(), Value::Text(arity.into())),
+            ("required_ops".into(), texts(ops)),
+            ("sod_rules".into(), texts(sod)),
+            ("applicability".into(), Value::Text(app.into())),
+            ("extract_rule".into(), Value::Text(ext.into())),
+            (
+                "live_checker".into(),
+                Value::Text("crates/fa-journal/src/genesis.rs::install_chart".into()),
+            ),
+        ]);
+        if let Some(reason) = absence {
+            t.insert("sod_absence_reason".into(), Value::Text(reason.into()));
+        }
+        t
+    };
+    let control_payload = vec![
+        payload_row(
+            0,
+            "PeriodTransition",
+            true,
+            "period",
+            &["PeriodControl"],
+            "control_zero_legs",
+            &["close"],
+            &["period-open"],
+            None,
+            "period_state_machine",
+            "period_or_control_extract",
+        ),
+        payload_row(
+            1,
+            "SchemaChange",
+            true,
+            "book",
+            &["SchemaControl", "PolicyControl"],
+            "control_zero_legs",
+            &["schema_change"],
+            &["schema-chart-install"],
+            None,
+            "known_at_prefix_state",
+            "all_time_or_explicit_control",
+        ),
+        payload_row(
+            2,
+            "PolicyActivation",
+            true,
+            "book",
+            &["PolicyControl"],
+            "control_zero_legs",
+            &["rule_change"],
+            &["policy-activate"],
+            None,
+            "payload_effective_interval",
+            "all_time_or_explicit_control",
+        ),
+        payload_row(
+            3,
+            "LifecycleTransition",
+            true,
+            "book",
+            &["CloseControl"],
+            "control_zero_legs",
+            &["close"],
+            &["close-run-open"],
+            None,
+            "object_lifecycle_lineage",
+            "all_time_or_explicit_control",
+        ),
+        payload_row(
+            4,
+            "TimeTick",
+            true,
+            "book",
+            &["TimeControl"],
+            "control_zero_legs",
+            &["witness"],
+            &["time-tick"],
+            None,
+            "monotonic_tick_sequence",
+            "all_time_or_explicit_control",
+        ),
+        payload_row(
+            5,
+            "SweepCursor",
+            true,
+            "book",
+            &["SweepControl"],
+            "control_zero_legs",
+            &["post"],
+            &["expiry-sweep"],
+            None,
+            "sweep_cursor_epoch",
+            "all_time_or_explicit_control",
+        ),
+        payload_row(
+            6,
+            "ScheduleCancelled",
+            true,
+            "book",
+            &["ScheduleControl"],
+            "control_zero_legs",
+            &["post"],
+            &["schedule-cancel"],
+            None,
+            "schedule_lineage_cancellation",
+            "all_time_or_explicit_control",
+        ),
+        payload_row(
+            7,
+            "CapabilityEvent",
+            true,
+            "book",
+            &["PolicyControl"],
+            "control_zero_legs",
+            &["issue_capability"],
+            &["capability-issue"],
+            None,
+            "capability_authority_chain",
+            "all_time_or_explicit_control",
+        ),
+        payload_row(
+            8,
+            "HoldEvent",
+            true,
+            "book",
+            &["HoldControl"],
+            "control_zero_legs",
+            &["hold"],
+            &["legal-hold-place"],
+            None,
+            "hold_scope_lineage",
+            "all_time_or_explicit_control",
+        ),
+        payload_row(
+            9,
+            "ErasureCut",
+            false,
+            "book",
+            &["PolicyControl"],
+            "control_zero_legs",
+            &["erase"],
+            &[],
+            Some("unsupported_registered_absence_r_erase"),
+            "unsupported_refused",
+            "unsupported_refused",
+        ),
+        payload_row(
+            10,
+            "MigrationControl",
+            true,
+            "book",
+            &["MigrationControl"],
+            "control_zero_legs",
+            &["migrate"],
+            &["migration-run-open"],
+            None,
+            "migration_run_visibility",
+            "all_time_or_explicit_control",
+        ),
+        payload_row(
+            11,
+            "ReservationRelease",
+            true,
+            "disposition_dependent",
+            &["Resolution"],
+            "resolution_release_zero_legs",
+            &["post"],
+            &[],
+            Some("admissibility_matrix_disposition_release"),
+            "pending_target_period_law",
+            "posting_period_filter",
+        ),
+        payload_row(
+            13,
+            "ImportRun",
+            true,
+            "book",
+            &["ImportControl"],
+            "control_zero_legs",
+            &["post"],
+            &["import-run"],
+            None,
+            "known_at_prefix_state",
+            "all_time_or_explicit_control",
+        ),
+    ];
+    let kind_row = |id: i128, name: &str, class: &str, scope: &str, payload: &str| {
+        BTreeMap::from([
+            ("id".into(), Value::Int(id)),
+            ("name".into(), Value::Text(name.into())),
+            ("class".into(), Value::Text(class.into())),
+            ("minted_by".into(), Value::Text("test".into())),
+            ("scope".into(), Value::Text(scope.into())),
+            ("payloads".into(), texts(&[payload])),
+            ("required_ops".into(), texts(&["close"])),
+            ("sod_rules".into(), texts(&["period-open"])),
+            (
+                "applicability".into(),
+                Value::Text("known_at_prefix_state".into()),
+            ),
+            (
+                "extract_rule".into(),
+                Value::Text("all_time_or_explicit_control".into()),
+            ),
+            ("supported".into(), Value::Bool(true)),
+            (
+                "live_checker".into(),
+                Value::Text("crates/fa-journal/src/genesis.rs::install_chart".into()),
+            ),
+        ])
+    };
+    let mut doc = Document {
+        root: BTreeMap::from([("schema_version".into(), Value::Int(1))]),
+        named_tables: 0,
+        tables: BTreeMap::new(),
+        arrays: BTreeMap::from([
+            ("class".into(), classes),
+            (
+                "control_kind".into(),
+                vec![
+                    kind_row(1, "chart_install", "SchemaControl", "book", "SchemaChange"),
+                    kind_row(
+                        9,
+                        "migration_run",
+                        "MigrationControl",
+                        "book",
+                        "MigrationControl",
+                    ),
+                    kind_row(
+                        13,
+                        "period_creation",
+                        "SchemaControl",
+                        "book",
+                        "SchemaChange",
+                    ),
+                    kind_row(
+                        21,
+                        "close_transition",
+                        "CloseControl",
+                        "book",
+                        "LifecycleTransition",
+                    ),
+                ],
+            ),
+            ("control_payload".into(), control_payload),
+            (
+                "reserved_control_payload".into(),
+                vec![BTreeMap::from([
+                    ("tag".into(), Value::Int(12)),
+                    ("name".into(), Value::Text("reserved_tag_12".into())),
+                    ("reason".into(), Value::Text("skipped tag".into())),
+                ])],
+            ),
+        ]),
+    };
+    assert_eq!(entry_classes(&doc).unwrap(), 31);
+
+    // Planted negative 1: flipping ErasureCut supported -> true must fail.
+    doc.arrays.get_mut("control_payload").unwrap()[9].insert("supported".into(), Value::Bool(true));
+    assert!(entry_classes(&doc).is_err());
+    doc.arrays.get_mut("control_payload").unwrap()[9]
+        .insert("supported".into(), Value::Bool(false));
+
+    // Planted negative 2: stripping sod_absence_reason when sod_rules is empty must fail.
+    let saved = doc.arrays.get_mut("control_payload").unwrap()[11]
+        .remove("sod_absence_reason")
+        .unwrap();
+    assert!(entry_classes(&doc).is_err());
+    doc.arrays.get_mut("control_payload").unwrap()[11].insert("sod_absence_reason".into(), saved);
+
+    // Planted negative 3: flipping PeriodTransition scope -> book must fail.
+    doc.arrays.get_mut("control_payload").unwrap()[0]
+        .insert("scope".into(), Value::Text("book".into()));
+    assert!(entry_classes(&doc).is_err());
+}

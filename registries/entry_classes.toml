@@ -280,18 +280,21 @@ name = "CloseControl"
 kind = "control"
 supersession = "none"
 
-# ---- Control kinds (fa-g23) ---------------------------------------------------
+# ---- Control kinds (fa-g23, fa-0hs4.18) ---------------------------------------
 # `EntryOrigin::Control.control_kind`: the act that minted a control record. It
 # is durable in every control record's origin, so it is registered here rather
 # than chosen per module (two modules once both minted 4). Each kind names the
-# one control class it mints and the code that mints it. An origin naming an
-# unregistered kind is unencodable (fa-model decode), and the kernel's staging
-# cross-check (fa-model `entry_mirrors`) refuses a record whose kind mints
-# another class. Ids are unique and dense from 1 over rows and reservations
-# together; a reservation holds an id for a class that has not landed, and its
-# row replaces it. Consumers: fa-model `ControlKind` (gate
-# `code_control_kinds_match_registry`), fa-registry `ControlKinds`, the
-# fa-reference mirror.
+# one control class it mints, its Book/Period scope, allowed ControlPayload
+# discriminants, required capability ops, SoD rules (or explicit
+# `sod_absence_reason` when intentionally governed outside `sod_policy.toml`),
+# historical applicability rule, extract-selection rule, support posture, and
+# live checker. An origin naming an unregistered kind is unencodable (fa-model
+# decode), and the kernel's staging cross-check (fa-model `entry_mirrors`)
+# refuses a record whose kind mints another class. Ids are unique and dense
+# from 1 over rows and reservations together; a reservation holds an id for a
+# class that has not landed, and its row replaces it. Consumers: fa-model
+# `ControlKind` (gate `code_control_kinds_match_registry`), fa-registry
+# `ControlKinds`, `registry-check`, `fa-verify`, the fa-reference mirror.
 # Additive-only: an id is never renumbered or reused.
 
 [[control_kind]]
@@ -299,123 +302,478 @@ id = 1
 name = "chart_install"
 class = "SchemaControl"
 minted_by = "fa-journal genesis::install_chart"
+scope = "book"
+payloads = ["SchemaChange"]
+required_ops = ["schema_change"]
+sod_rules = ["schema-chart-install", "schema-change-lot-policy"]
+applicability = "known_at_prefix_state"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/genesis.rs::install_chart"
 
 [[control_kind]]
 id = 2
 name = "period_transition"
 class = "PeriodControl"
 minted_by = "fa-journal period::transition_proposal"
+scope = "period"
+payloads = ["PeriodTransition"]
+required_ops = ["close", "reopen"]
+sod_rules = ["period-open", "period-softclose", "period-close-open", "period-close-softclosed", "period-reopen-softclosed", "period-lock", "period-reopen-closed", "period-reopen-locked"]
+applicability = "period_state_machine"
+extract_rule = "period_or_control_extract"
+supported = true
+live_checker = "crates/fa-journal/src/period.rs::transition_period"
 
 [[control_kind]]
 id = 3
 name = "policy_activation"
 class = "PolicyControl"
 minted_by = "fa-journal policy::activation_proposal"
+scope = "book"
+payloads = ["PolicyActivation", "LifecycleTransition", "SchemaChange"]
+required_ops = ["rule_change", "issue_capability"]
+sod_rules = ["policy-activate", "statement-activate", "capability-issue"]
+applicability = "payload_effective_interval"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/policy.rs::activate_policy"
 
 [[control_kind]]
 id = 4
 name = "time_tick"
 class = "TimeControl"
 minted_by = "fa-journal sweep::tick_proposal"
+scope = "book"
+payloads = ["TimeTick"]
+required_ops = ["witness"]
+sod_rules = ["time-tick"]
+applicability = "monotonic_tick_sequence"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/sweep.rs::record_tick"
 
 [[control_kind]]
 id = 5
 name = "schedule_cancel"
 class = "ScheduleControl"
 minted_by = "fa-journal schedule::cancellation"
+scope = "book"
+payloads = ["ScheduleCancelled"]
+required_ops = ["post"]
+sod_rules = ["schedule-cancel"]
+applicability = "schedule_lineage_cancellation"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/schedule.rs::cancellation"
 
 [[control_kind]]
 id = 6
 name = "import_run"
 class = "ImportControl"
 minted_by = "fa-journal import::import_run"
+scope = "book"
+payloads = ["ImportRun"]
+required_ops = ["post"]
+sod_rules = ["import-run"]
+applicability = "known_at_prefix_state"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/import.rs::import_run"
 
 [[control_kind]]
 id = 7
 name = "legal_hold"
 class = "HoldControl"
 minted_by = "fa-journal legal_hold::place_legal_hold and release_legal_hold"
+scope = "book"
+payloads = ["HoldEvent"]
+required_ops = ["hold"]
+sod_rules = ["legal-hold-place", "legal-hold-release"]
+applicability = "hold_scope_lineage"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/legal_hold.rs::place_legal_hold"
 
 [[control_kind]]
 id = 8
 name = "capability_revocation"
 class = "PolicyControl"
 minted_by = "fa-journal policy::revoke_capability"
+scope = "book"
+payloads = ["CapabilityEvent"]
+required_ops = ["issue_capability"]
+sod_rules = ["capability-revoke"]
+applicability = "capability_authority_chain"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/policy.rs::revoke_capability"
 
 [[control_kind]]
 id = 9
 name = "migration_run"
 class = "MigrationControl"
 minted_by = "fa-journal migration::open_proposal, migration::plan_run_transition"
+scope = "book"
+payloads = ["MigrationControl"]
+required_ops = ["migrate"]
+sod_rules = ["migration-run-open", "migration-run-bind-source", "migration-run-finalize", "migration-run-abandon"]
+applicability = "migration_run_visibility"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/migration.rs::plan_run_transition"
 
 [[control_kind]]
 id = 10
 name = "capability_issuance"
 class = "PolicyControl"
 minted_by = "fa-journal policy::issue_capability"
+scope = "book"
+payloads = ["CapabilityEvent"]
+required_ops = ["issue_capability"]
+sod_rules = ["capability-issue", "capability-issue-restate"]
+applicability = "capability_authority_chain"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/policy.rs::issue_capability"
 
 [[control_kind]]
 id = 11
 name = "draft_transition"
 class = "DraftControl"
 minted_by = "fa-journal draft::open_draft, draft::plan_into_draft, draft::promote_draft, draft::discard_draft"
+scope = "book"
+payloads = ["LifecycleTransition"]
+required_ops = ["post", "approve"]
+sod_rules = ["draft-open", "draft-plan", "draft-discard", "draft-promote"]
+applicability = "object_lifecycle_lineage"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/draft.rs::open_draft"
 
 [[control_kind]]
 id = 12
 name = "scenario_transition"
 class = "ScenarioControl"
 minted_by = "fa-journal scenario::open_scenario, scenario::plan_into_scenario, scenario::discard_scenario"
+scope = "book"
+payloads = ["LifecycleTransition"]
+required_ops = ["post"]
+sod_rules = ["scenario-open", "scenario-plan", "scenario-discard"]
+applicability = "object_lifecycle_lineage"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/scenario.rs::open_scenario"
 
 [[control_kind]]
 id = 13
 name = "period_creation"
 class = "SchemaControl"
 minted_by = "fa-journal period_creation::create_periods (SchemaChange kind 13; Book scope; schema-period-create SoD rule)"
+scope = "book"
+payloads = ["SchemaChange"]
+required_ops = ["schema_change"]
+sod_rules = ["schema-period-create"]
+applicability = "known_at_prefix_state"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/period_creation.rs::create_periods"
 
 [[control_kind]]
 id = 14
 name = "production_transition"
 class = "ProductionControl"
 minted_by = "fa-journal production::open_production, production::produce"
+scope = "book"
+payloads = ["LifecycleTransition"]
+required_ops = ["produce"]
+sod_rules = ["production-open", "production-produce"]
+applicability = "object_lifecycle_lineage"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/production.rs::open_production"
 
 [[control_kind]]
 id = 15
 name = "statement_issuance"
 class = "IssuanceControl"
 minted_by = "fa-journal issuance::issue_statements"
+scope = "book"
+payloads = ["LifecycleTransition"]
+required_ops = ["close"]
+sod_rules = ["statement-issuance"]
+applicability = "object_lifecycle_lineage"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/issuance.rs::issue_statements"
 
 [[control_kind]]
 id = 16
 name = "engagement_transition"
 class = "EngagementControl"
 minted_by = "fa-journal engagement::open_engagement, engagement::propose_adjustment, engagement::decide_adjustment"
+scope = "book"
+payloads = ["LifecycleTransition"]
+required_ops = ["produce"]
+sod_rules = ["engagement-open", "engagement-propose", "engagement-book", "engagement-pass", "engagement-file", "engagement-complete", "engagement-carry-forward"]
+applicability = "object_lifecycle_lineage"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/engagement.rs::open_engagement"
 
 [[control_kind]]
 id = 17
 name = "case_transition"
 class = "CaseControl"
 minted_by = "fa-journal case::open_case, case::determine_case"
+scope = "book"
+payloads = ["LifecycleTransition"]
+required_ops = ["restate"]
+sod_rules = ["case-open", "case-determine", "case-rehearse", "case-approve", "case-post", "case-disclose", "case-close"]
+applicability = "object_lifecycle_lineage"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/case.rs::open_case"
 
 [[control_kind]]
 id = 18
 name = "recurring_schedule"
 class = "ScheduleControl"
 minted_by = "fa-journal recurring::create_recurring and cancel_recurring"
+scope = "book"
+payloads = ["LifecycleTransition", "ScheduleCancelled"]
+required_ops = ["post"]
+sod_rules = ["recurring-create", "recurring-cancel"]
+applicability = "object_lifecycle_lineage"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/recurring.rs::create_recurring"
 
 [[control_kind]]
 id = 19
 name = "rule_activation"
 class = "PolicyControl"
 minted_by = "fa-journal rule::activate_rule_version"
+scope = "book"
+payloads = ["LifecycleTransition"]
+required_ops = ["rule_change"]
+sod_rules = ["rule-activate"]
+applicability = "payload_effective_interval"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/rule.rs::activate_rule_version"
 
 [[control_kind]]
 id = 20
 name = "principal_key"
 class = "PolicyControl"
 minted_by = "fa-journal policy::register_principal_key"
+scope = "book"
+payloads = ["SchemaChange"]
+required_ops = ["approve"]
+sod_rules = []
+sod_absence_reason = "principal_key_proof_of_possession_and_chain_endorsement"
+applicability = "known_at_prefix_state"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/principal_key.rs::register_principal_key"
 
 [[control_kind]]
 id = 21
 name = "close_transition"
 class = "CloseControl"
 minted_by = "fa-journal close_run::open_close_run and native task completion"
+scope = "book"
+payloads = ["LifecycleTransition"]
+required_ops = ["close"]
+sod_rules = ["close-run-open", "close-run-complete-task", "close-run-complete"]
+applicability = "object_lifecycle_lineage"
+extract_rule = "all_time_or_explicit_control"
+supported = true
+live_checker = "crates/fa-journal/src/close_run.rs::open_close_run"
+
+# ---- Control payloads (plan §§4.2, 7.1, 8.1, Appendix A; fa-0hs4.18) ---------
+# Closed discriminant registry for `fa_model::ControlPayload`. Every wire tag
+# from 0 through the highest tag is accounted for across `[[control_payload]]`
+# and `[[reserved_control_payload]]`. Unknown or unclassified discriminants are
+# refused. Empty `sod_rules` is valid only with an explicit `sod_absence_reason`,
+# distinguishing intentional absence from an omitted SoD rule. Unsupported
+# discriminants (`supported = false`, e.g. `ErasureCut` under R-ERASE) must
+# declare `applicability = "unsupported_refused"` and
+# `extract_rule = "unsupported_refused"`.
+
+[[control_payload]]
+tag = 0
+name = "PeriodTransition"
+supported = true
+scope = "period"
+allowed_classes = ["PeriodControl"]
+arity = "control_zero_legs"
+required_ops = ["close", "reopen"]
+sod_rules = ["period-open", "period-softclose", "period-close-open", "period-close-softclosed", "period-reopen-softclosed", "period-lock", "period-reopen-closed", "period-reopen-locked"]
+applicability = "period_state_machine"
+extract_rule = "period_or_control_extract"
+live_checker = "crates/fa-journal/src/period.rs::transition_period"
+
+[[control_payload]]
+tag = 1
+name = "SchemaChange"
+supported = true
+scope = "book"
+allowed_classes = ["SchemaControl", "PolicyControl"]
+arity = "control_zero_legs"
+required_ops = ["schema_change", "rule_change", "issue_capability", "approve"]
+sod_rules = ["schema-chart-install", "schema-period-create", "schema-change-lot-policy", "policy-activate", "capability-issue"]
+applicability = "known_at_prefix_state"
+extract_rule = "all_time_or_explicit_control"
+live_checker = "crates/fa-journal/src/genesis.rs::install_chart"
+
+[[control_payload]]
+tag = 2
+name = "PolicyActivation"
+supported = true
+scope = "book"
+allowed_classes = ["PolicyControl"]
+arity = "control_zero_legs"
+required_ops = ["rule_change"]
+sod_rules = ["policy-activate"]
+applicability = "payload_effective_interval"
+extract_rule = "all_time_or_explicit_control"
+live_checker = "crates/fa-journal/src/policy.rs::activate_policy"
+
+[[control_payload]]
+tag = 3
+name = "LifecycleTransition"
+supported = true
+scope = "book"
+allowed_classes = ["PolicyControl", "ScheduleControl", "DraftControl", "ScenarioControl", "ProductionControl", "IssuanceControl", "EngagementControl", "CaseControl", "CloseControl"]
+arity = "control_zero_legs"
+required_ops = ["rule_change", "post", "approve", "produce", "close", "restate"]
+sod_rules = ["policy-activate", "rule-activate", "statement-activate", "recurring-create", "draft-open", "draft-plan", "draft-discard", "draft-promote", "scenario-open", "scenario-plan", "scenario-discard", "production-open", "production-produce", "statement-issuance", "engagement-open", "engagement-propose", "engagement-book", "engagement-pass", "engagement-file", "engagement-complete", "engagement-carry-forward", "case-open", "case-determine", "case-rehearse", "case-approve", "case-post", "case-disclose", "case-close", "close-run-open", "close-run-complete-task", "close-run-complete"]
+applicability = "object_lifecycle_lineage"
+extract_rule = "all_time_or_explicit_control"
+live_checker = "crates/fa-journal/src/outcome.rs::is_statement_activation"
+
+[[control_payload]]
+tag = 4
+name = "TimeTick"
+supported = true
+scope = "book"
+allowed_classes = ["TimeControl"]
+arity = "control_zero_legs"
+required_ops = ["witness"]
+sod_rules = ["time-tick"]
+applicability = "monotonic_tick_sequence"
+extract_rule = "all_time_or_explicit_control"
+live_checker = "crates/fa-journal/src/sweep.rs::record_tick"
+
+[[control_payload]]
+tag = 5
+name = "SweepCursor"
+supported = true
+scope = "book"
+allowed_classes = ["SweepControl"]
+arity = "control_zero_legs"
+required_ops = ["post"]
+sod_rules = ["expiry-sweep", "reversal-sweep", "recurring-sweep"]
+applicability = "sweep_cursor_epoch"
+extract_rule = "all_time_or_explicit_control"
+live_checker = "crates/fa-journal/src/sweep.rs::sweep_batch"
+
+[[control_payload]]
+tag = 6
+name = "ScheduleCancelled"
+supported = true
+scope = "book"
+allowed_classes = ["ScheduleControl"]
+arity = "control_zero_legs"
+required_ops = ["post"]
+sod_rules = ["schedule-cancel", "recurring-cancel"]
+applicability = "schedule_lineage_cancellation"
+extract_rule = "all_time_or_explicit_control"
+live_checker = "crates/fa-journal/src/schedule.rs::cancellation"
+
+[[control_payload]]
+tag = 7
+name = "CapabilityEvent"
+supported = true
+scope = "book"
+allowed_classes = ["PolicyControl"]
+arity = "control_zero_legs"
+required_ops = ["issue_capability"]
+sod_rules = ["capability-issue", "capability-issue-restate", "capability-revoke"]
+applicability = "capability_authority_chain"
+extract_rule = "all_time_or_explicit_control"
+live_checker = "crates/fa-journal/src/policy.rs::issue_capability"
+
+[[control_payload]]
+tag = 8
+name = "HoldEvent"
+supported = true
+scope = "book"
+allowed_classes = ["HoldControl"]
+arity = "control_zero_legs"
+required_ops = ["hold"]
+sod_rules = ["legal-hold-place", "legal-hold-release"]
+applicability = "hold_scope_lineage"
+extract_rule = "all_time_or_explicit_control"
+live_checker = "crates/fa-journal/src/legal_hold.rs::place_legal_hold"
+
+[[control_payload]]
+tag = 9
+name = "ErasureCut"
+supported = false
+scope = "book"
+allowed_classes = ["PolicyControl"]
+arity = "control_zero_legs"
+required_ops = ["erase"]
+sod_rules = []
+sod_absence_reason = "unsupported_registered_absence_r_erase"
+applicability = "unsupported_refused"
+extract_rule = "unsupported_refused"
+live_checker = "crates/fa-journal/src/evidence.rs::erasure_cut"
+
+[[control_payload]]
+tag = 10
+name = "MigrationControl"
+supported = true
+scope = "book"
+allowed_classes = ["MigrationControl"]
+arity = "control_zero_legs"
+required_ops = ["migrate"]
+sod_rules = ["migration-run-open", "migration-run-bind-source", "migration-run-finalize", "migration-run-abandon"]
+applicability = "migration_run_visibility"
+extract_rule = "all_time_or_explicit_control"
+live_checker = "crates/fa-journal/src/migration.rs::plan_run_transition"
+
+[[control_payload]]
+tag = 11
+name = "ReservationRelease"
+supported = true
+scope = "disposition_dependent"
+allowed_classes = ["Resolution"]
+arity = "resolution_release_zero_legs"
+required_ops = ["post"]
+sod_rules = []
+sod_absence_reason = "admissibility_matrix_disposition_release"
+applicability = "pending_target_period_law"
+extract_rule = "posting_period_filter"
+live_checker = "crates/fa-journal/src/sweep.rs::sweep_batch"
+
+[[reserved_control_payload]]
+tag = 12
+name = "reserved_tag_12"
+reason = "wire tag skipped before ImportRun (tag 13); permanently reserved for canonical wire stability"
+
+[[control_payload]]
+tag = 13
+name = "ImportRun"
+supported = true
+scope = "book"
+allowed_classes = ["ImportControl"]
+arity = "control_zero_legs"
+required_ops = ["post"]
+sod_rules = ["import-run"]
+applicability = "known_at_prefix_state"
+extract_rule = "all_time_or_explicit_control"
+live_checker = "crates/fa-journal/src/import.rs::import_run"

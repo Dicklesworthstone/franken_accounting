@@ -490,6 +490,27 @@ impl EntryClass {
             .find(|(_, n, _)| *n == name)
             .map(|(t, _, _)| Self(*t))
     }
+
+    /// Registered scope for control classes (`Period` for `PeriodControl`,
+    /// `Book` for all other registered control classes, `None` for posting or
+    /// unregistered classes; plan §7.1, `fa-0hs4.18`).
+    #[must_use]
+    pub fn control_scope(self) -> Option<fa_registry::ControlScope> {
+        if !self.is_control() {
+            return None;
+        }
+        if self == Self::PERIOD_CONTROL {
+            Some(fa_registry::ControlScope::Period)
+        } else {
+            Some(fa_registry::ControlScope::Book)
+        }
+    }
+
+    /// Whether this class is a registered Book-scoped control class.
+    #[must_use]
+    pub fn is_book_scoped_control(self) -> bool {
+        self.control_scope() == Some(fa_registry::ControlScope::Book)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -658,6 +679,15 @@ impl ControlKind {
             .iter()
             .find(|(k, _, _)| *k == self)
             .map(|(_, _, c)| *c)
+    }
+
+    /// Registered Book/Period scope of this control kind (`fa-0hs4.18`).
+    #[must_use]
+    pub fn scope(self) -> fa_registry::ControlScope {
+        match self.class().and_then(EntryClass::control_scope) {
+            Some(scope) => scope,
+            None => fa_registry::ControlScope::Book,
+        }
     }
 }
 

@@ -47,7 +47,8 @@ use fa_registry::toml::{self, Table, Value};
 use fa_registry::topology::Topology;
 use fa_registry::unwired_modules::UnwiredModules;
 use fa_registry::{
-    Admissibility, CapabilityCaveats, ControlKinds, EntryClasses, ExitCodes, IntentDependencies,
+    Admissibility, CapabilityCaveats, ControlApplicability, ControlArity, ControlExtractRule,
+    ControlKinds, ControlPayloads, ControlScope, EntryClasses, ExitCodes, IntentDependencies,
     Symbols, parse_units, rounding_laws_embedded,
 };
 
@@ -226,6 +227,7 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
     let classes = EntryClasses::embedded().map_err(|e| e.to_string())?;
     let _intents = IntentDependencies::embedded().map_err(|e| e.to_string())?;
     let _control_kinds = ControlKinds::embedded(&classes).map_err(|e| e.to_string())?;
+    let _control_payloads = ControlPayloads::embedded(&classes).map_err(|e| e.to_string())?;
     let _rounding = rounding_laws_embedded().map_err(|e| e.to_string())?;
     let _symbols = Symbols::embedded().map_err(|e| e.to_string())?;
     let _disclosure_policies = DisclosurePolicies::embedded().map_err(|e| e.to_string())?;
@@ -257,13 +259,76 @@ pub fn check_workspace_registries(root: &Path) -> Result<CheckSummary, String> {
             "capability_caveats.toml: [[op]] list {cap_ops:?} disagrees with REGISTERED_OPS {REGISTERED_OPS:?}"
         ));
     }
-    let classes = EntryClasses::parse(&read("entry_classes.toml")?).map_err(|e| e.to_string())?;
+    let entry_classes_text = read("entry_classes.toml")?;
+    let classes = EntryClasses::parse(&entry_classes_text).map_err(|e| e.to_string())?;
+    let disk_control_kinds =
+        ControlKinds::parse(&classes, &entry_classes_text).map_err(|e| e.to_string())?;
+    let disk_control_payloads =
+        ControlPayloads::parse(&classes, &entry_classes_text).map_err(|e| e.to_string())?;
     let _intents =
         IntentDependencies::parse(&classes, &read("intents.toml")?).map_err(|e| e.to_string())?;
     let matrix =
         Admissibility::parse(&classes, &read("admissibility.toml")?).map_err(|e| e.to_string())?;
-    let _sod = SodPolicy::parse(&read("sod_policy.toml")?, &classes, &matrix)
+    let sod = SodPolicy::parse(&read("sod_policy.toml")?, &classes, &matrix)
         .map_err(|e| e.to_string())?;
+    disk_control_payloads
+        .validate_cross_refs(&classes, &sod, REGISTERED_OPS)
+        .map_err(|e| e.to_string())?;
+    disk_control_kinds
+        .validate_cross_refs(&disk_control_payloads, &sod, REGISTERED_OPS)
+        .map_err(|e| e.to_string())?;
+    for row in &disk_control_payloads.rows {
+        if !row.supported
+            && (row.applicability != ControlApplicability::UnsupportedRefused
+                || row.extract_rule != ControlExtractRule::UnsupportedRefused)
+        {
+            return Err(format!(
+                "entry_classes.toml: unsupported control_payload `{}` must declare unsupported_refused",
+                row.name
+            ));
+        }
+        if row.scope == ControlScope::DispositionDependent
+            && row.arity != ControlArity::ResolutionReleaseZeroLegs
+        {
+            return Err(format!(
+                "entry_classes.toml: disposition_dependent control_payload `{}` requires resolution_release_zero_legs",
+                row.name
+            ));
+        }
+    }
+    if root.join("crates").is_dir() {
+        for (owner, checker) in disk_control_kinds
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    format!("control_kind `{}`", r.name),
+                    r.live_checker.as_str(),
+                )
+            })
+            .chain(disk_control_payloads.rows.iter().map(|r| {
+                (
+                    format!("control_payload `{}`", r.name),
+                    r.live_checker.as_str(),
+                )
+            }))
+        {
+            let Some((rel_path, symbol)) = checker.split_once("::") else {
+                return Err(format!(
+                    "entry_classes.toml: {owner} has malformed live_checker `{checker}`"
+                ));
+            };
+            let source = fs::read_to_string(root.join(rel_path)).map_err(|err| {
+                format!("entry_classes.toml: {owner} live_checker file `{rel_path}`: {err}")
+            })?;
+            let needle = format!("fn {symbol}");
+            if !source.contains(&needle) {
+                return Err(format!(
+                    "entry_classes.toml: {owner} live_checker `{checker}` not found (`{needle}` absent in `{rel_path}`)"
+                ));
+            }
+        }
+    }
     let _units = parse_units(&read("units.toml")?).map_err(|e| e.to_string())?;
     let foundations =
         Ledger::parse(&read("foundation_dependencies.toml")?).map_err(|e| e.to_string())?;

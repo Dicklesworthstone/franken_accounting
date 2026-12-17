@@ -114,26 +114,13 @@ pub struct LeafEnvelope {
     pub unit_ids: Vec<u32>,
 }
 
-/// The book-scoped control classes carry no effective day (plan §7.1).
+/// The book-scoped control classes whose v1 `LeafEnvelope` carries no
+/// effective day (plan §7.1). `MigrationControl` is Book-scoped in
+/// `entry_classes.toml` but retains its v1 envelope date for archived
+/// migration-balance accumulator prefixes until v2 scope-aware envelopes land.
 #[must_use]
 pub fn is_undated(class: EntryClass) -> bool {
-    matches!(
-        class,
-        EntryClass::SCHEMA_CONTROL
-            | EntryClass::POLICY_CONTROL
-            | EntryClass::TIME_CONTROL
-            | EntryClass::SWEEP_CONTROL
-            | EntryClass::SCHEDULE_CONTROL
-            | EntryClass::IMPORT_CONTROL
-            | EntryClass::HOLD_CONTROL
-            | EntryClass::DRAFT_CONTROL
-            | EntryClass::SCENARIO_CONTROL
-            | EntryClass::PRODUCTION_CONTROL
-            | EntryClass::ISSUANCE_CONTROL
-            | EntryClass::ENGAGEMENT_CONTROL
-            | EntryClass::CASE_CONTROL
-            | EntryClass::CLOSE_CONTROL
-    )
+    class.is_book_scoped_control() && class != EntryClass::MIGRATION_CONTROL
 }
 
 impl LeafEnvelope {
