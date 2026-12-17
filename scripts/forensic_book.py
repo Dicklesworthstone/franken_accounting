@@ -11,6 +11,10 @@ each journal ID. Use --entry-offset K to start at a later complete entry.
 Only use ranges when groups can be reviewed and appended independently.
 Run group_argv or next_argv directly without a shell to read the current or
 next group from the original input. Neither command needs a token or book.
+After the last append, readback.source_ledger offers optional native
+gl detail arguments. Pass trunk_argv and draft_argv separately to fa with
+the same book and token. They cover the selected tables' full date range.
+Compare the coordinates and all lines, including other entries in scope.
 
 For a statement use files[].bank_preview.argv_prefix with --book, --token,
 --instrument and --draft. This calls bank match on the supplied bytes only.
@@ -622,6 +626,27 @@ def verify_control(name, payload, receipts, detail):
                 inspect_argv=["draft", "show", name, "--json"])
 
 
+def source_ledger(name, selection):
+    """Offer current-head reads for the checked tables, without opening either branch."""
+    rows = [row for item, _ in selection for table in item["tables"] for row in table["rows"]]
+    accounts = sorted({r["account"] for r in rows})
+    units = sorted({r["unit"] for r in rows})
+    # Native gl splits comma lists and trims each code. Never change the
+    # selection or truncate it to make an argument fit.
+    if any(not code or code.startswith("-") or "," in code or code.strip() != code
+           or not code.isprintable() for code in accounts + units):
+        return dict(fix="Use readback.inspect_argv. The ledger selector cannot preserve every code literally.")
+    if len(accounts) * len(units) > 65_536 or sum(len(c.encode()) + 1 for c in accounts + units) > 32_768:
+        return dict(fix="Use readback.inspect_argv and split gl detail by account and unit for this large selection.")
+    common = ["gl", "detail", "--account", ",".join(accounts), "--unit", ",".join(units),
+              "--from", min(r["date"] for r in rows), "--to", max(r["date"] for r in rows)]
+    return dict(source_rows=len(rows), trunk_argv=[*common, "--branch", "trunk", "--json"],
+                draft_argv=[*common, "--branch", "draft:" + name, "--json"],
+                scope="Current heads across all selected source groups. May include other entries in the same "
+                      "accounts, units and date range. Check both coordinates and every leg. "
+                      "The last group does not establish completeness or certify either view.")
+
+
 def run(args):
     bank_selection(args)
     if not args.bank_preview and (bool(args.draft) != bool(args.expect_proposal)
@@ -719,6 +744,10 @@ def run(args):
                 or history[0]["book"] != book or history[0]["authority"] != authority):
             raise Refused("draft readback changed book or authority", "inspect draft state before retrying")
         followups["readback"] = verify_control(args.draft, payload, [r["data"] for r in result], history[0]["data"])
+        next_step = "Follow next_argv for the next group. No promotion."
+        if followups.get("next_argv") is None:
+            followups["readback"]["source_ledger"] = source_ledger(args.draft, selection)
+            next_step = "Review readback.source_ledger with fa and the same book and token. No promotion."
     else:
         verify_plan(payload, receipt)
         prefix = intake.book_argv(inventory, args.directory, source=args.expect_source,
@@ -733,8 +762,7 @@ def run(args):
                 excluded_files=len(inventory["files"]) - len(sources), issues=inventory["counts"]["issues"],
                 native={k: receipt[k] for k in ("plan_digest", "snapshot_seq", "draft", "control_entry",
                                                 "recorded_at", "already_recorded") if k in receipt},
-                next=("Read fa tb --period PERIOD --branch draft:NAME --json with the same token. No promotion."
-                      if args.draft else "Planning does not check draft storage size. For independent groups use "
+                next=(next_step if args.draft else "Planning does not check draft storage size. For independent groups use "
                       "--entry-limit N --entry-offset K before approval. After review, supply --book, --token and "
                       "--draft NAME to append.argv_prefix for an existing agent draft."))
 

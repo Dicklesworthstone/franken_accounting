@@ -3078,6 +3078,19 @@ To inspect just one entry, run `groups[].group_argv` from an `--entry` result
 when present. For smaller batches, follow `smaller_argv` before appending.
 Continue from the accepted batch's `next_argv` so no group is counted twice.
 
+When the accepted batch has no next group, look for
+`readback.source_ledger`. Run its `trunk_argv` and `draft_argv` separately
+with `fa`, the same book and token. Each `gl detail` read spans all selected
+source groups, using the accounts, currencies and earliest through latest
+effective dates in those tables. Compare both branch coordinates. Group
+each view's lines by entry digest, check leg indices and compare dates,
+accounts, units and amounts against the original rows before aggregating
+by month. These are current views. Other entries may fall in the same range,
+and earlier batches may still be missing. Use `readback.inspect_argv`
+for the draft history. If a selector would change an account code or
+exceed the size bound, the receipt returns a `fix` instead of partial commands.
+For a single period use `fa tb --period PERIOD --branch draft:NAME --json`.
+
 For cash review, supply `--cash-account CODE` and declare the sign of signed
 statement amounts with `--bank-positive credit` (inflow) or `debit` (outflow).
 When conventions differ across files, use one `--columns` declaration per

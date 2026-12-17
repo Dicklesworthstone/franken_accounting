@@ -644,6 +644,36 @@ class ForensicBook(unittest.TestCase):
         with self.assertRaises(book.Refused):
             book.verify_plan(second, a)
 
+    def test_source_ledger_never_changes_an_account_selector_or_omits_a_unit(self):
+        raw = ("Entry ID,Date,Account,Amount,Currency\n"
+               "j1,2026-08-18,B,1.01,USD\nj1,2026-08-18,A,-1.01,USD\n"
+               "j2,2025-04-10,A,1.001,KWD\nj2,2025-04-10,C,-1.001,KWD\n")
+        source = self.root / "multi.csv"
+
+        def actions(data):
+            source.write_text(data)
+            item, = book.intake.scan(source, detail=True)["files"]
+            return book.source_ledger("case1", [(item, "b" * 64)])
+
+        pair = actions(raw)
+        expected = ["gl", "detail", "--account", "A,B,C", "--unit", "KWD,USD",
+                    "--from", "2025-04-10", "--to", "2026-08-18"]
+        self.assertEqual(pair["source_rows"], 4)
+        self.assertEqual(pair["draft_argv"], [*expected, "--branch", "draft:case1", "--json"])
+        self.assertEqual(pair["trunk_argv"], [*expected, "--branch", "trunk", "--json"])
+        self.assertIn("other entries", pair["scope"])
+        for account in ('"A,B"', '--book', '"A\nB"'):
+            withheld = actions(raw.replace(",C,", f",{account},"))
+            self.assertNotIn("draft_argv", withheld)
+            self.assertNotIn("trunk_argv", withheld)
+            self.assertIn("inspect_argv", withheld["fix"])
+        wide = raw.splitlines()[0] + "\n" + "".join(
+            f"J{i},2026-08-18,{i:04}{'a' * 94},1.00,USD\nJ{i},2026-08-18,A,-1.00,USD\n"
+            for i in range(350))
+        limited = actions(wide)
+        self.assertEqual(set(limited), {"fix"})
+        self.assertIn("split gl detail", limited["fix"])
+
     def test_draft_control_covers_original_members_in_order_even_on_retry(self):
         payload, _, _ = book.proposal(self.scan, [(self.scan["files"][0], "b" * 64)])
         control, draft, owner = "c" * 32, "d" * 32, "e" * 32
@@ -1118,6 +1148,10 @@ class ForensicBook(unittest.TestCase):
             self.assertEqual(accepted["sources"], [source])
             self.assertEqual(accepted["next_argv"], group["next_argv"])
             self.assertEqual(accepted["readback"]["members"], len(group["entry_ids"]))
+            if group["next_argv"]:
+                self.assertNotIn("source_ledger", accepted["readback"])
+            else:
+                self.assertEqual(accepted["readback"]["source_ledger"]["source_rows"], source["source_rows"])
             if group is first:
                 original_readback = accepted["readback"]
         # A retry of the first control must not select the most recent draft entries.
@@ -1338,6 +1372,7 @@ class ForensicBook(unittest.TestCase):
         self.assertEqual([leg["row"] for leg in group["rows"]], [4, 5])
         plan = run([*group["rehearsal"]["argv_prefix"], *access, "--document", oid])
         self.assertEqual(plan["gross_each_side"], {"USD": "19.46 USD"})
+        self.assertNotIn("readback", plan)
         reviewed, = plan["sources"]
         self.assertEqual((reviewed["header_row"], reviewed["header_reviewed"]), (3, True))
         self.assertEqual(reviewed["sha256"], hashlib.sha256(raw).hexdigest())
@@ -1351,6 +1386,20 @@ class ForensicBook(unittest.TestCase):
         accepted = run(append)
         self.assertEqual(accepted["readback"]["members"], 1)
         self.assertEqual(run(append)["readback"], accepted["readback"])
+        pair = accepted["readback"]["source_ledger"]
+        self.assertNotIn(str(token), json.dumps(pair))
+        for branch, count in (("draft", 2), ("trunk", 0)):
+            command = pair[branch + "_argv"]
+            self.assertEqual(command[:2], ["gl", "detail"])
+            response = run([fa, "--book", path, "--token", token, *command])
+            self.assertEqual(response["event"], "general_ledger")
+            self.assertEqual(response["coordinate"]["branch"], "draft:case1" if count else "trunk")
+            lines = response["data"]["lines"]
+            self.assertEqual(len(lines), count)
+            if count:
+                self.assertEqual({line["effective_date"] for line in lines}, {"2026-03-01"})
+                self.assertEqual({(line["account"], line["debits"], line["credits"]) for line in lines},
+                                 {("1000", "19.46 USD", "0.00 USD"), ("4000", "0.00 USD", "19.46 USD")})
         tb = ["--token", token, "tb", "--period", "FY2026-P03"]
         self.assertIn("19.46 USD", json.dumps(native(*tb, "--branch", "draft:case1")["rows"]))
         self.assertNotIn("19.46 USD", json.dumps(native(*tb)["rows"]))
