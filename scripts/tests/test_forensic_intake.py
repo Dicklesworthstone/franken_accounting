@@ -565,6 +565,12 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(leg["dimensions"], [{"dimension": 1, "value": a}, {"dimension": 12, "value": party}])
         self.assertEqual((leg["cash_review"]["status"], leg["party_vid"]), ("unresolved_identity", party))
         self.assertNotIn("party", leg)
+        page = self.run_cli("--cash-account=1000", "--issues=unresolved_identity")
+        issue, = page["issues"]
+        self.assertEqual(issue["comparison"], {"party": dict(bank="P1", ledger_field="party_vid", ledger=party)})
+        disputed = self.follow_intake(page["read_argv"] + issue["selector_argv"])
+        self.assertEqual(disputed["entry_id"], "E1")
+        self.assertEqual(disputed["match_candidates"], [])
         # Each damaged export still nets to zero in USD.
         for i, (replacement, code) in enumerate(((f"1:{b}", "unbalanced_entry"),
                                                   ("", "unresolved_native_entity"),
@@ -611,10 +617,46 @@ class IntakeTests(unittest.TestCase):
         conflict = self.run_cli("--cash-account", "1000")
         self.assertEqual(conflict["counts"]["issues"], {"statement_discontinuity": 3})
         self.assertEqual(conflict["counts"]["match_candidates"], 0)
+        duplicate = self.run_cli("--cash-account=1000", "--issues=statement_discontinuity")
+        for problem in duplicate["issues"]:
+            self.assertEqual(problem["reasons"], ["duplicate_sequence"])
+            self.assertNotIn("difference_minor", problem)
+            self.assertEqual({problem["previous_path"], problem["next_path"]}, {"a.csv", "alternate.csv"})
         self.add("second.csv", later.replace("CHECKING", "SAVINGS"))
         mixed = self.run_cli("--cash-account", "1000")
         self.assertEqual(mixed["counts"]["issues"]["competing_instruments"], 4)
+        self.assertEqual(mixed["counts"]["issues"]["statement_discontinuity"], 3)
         self.assertEqual(mixed["counts"]["match_candidates"], 0)
+
+    def test_discontinuities_explain_every_break_without_subtracting_unrelated_balances(self):
+        # Reverse path order. The first discontinuity must not mask the later ones.
+        self.add("z.csv", STATEMENT)
+        self.add("y.csv", STATEMENT.replace("7,CHECKING", "10,CHECKING"))
+        self.add("x.csv", STATEMENT.replace("7,CHECKING", "11,CHECKING").replace("03-31", "03-30")
+                 .replace("200.00", "214.47").replace("214.46", "228.93"))
+        self.add("a.csv", STATEMENT.replace("7,CHECKING,USD", "12,CHECKING,EUR"))
+        inventory = self.run_cli("--cash-account=1000", "--triage")
+        self.assertEqual(inventory["reconciliation"]["excluded"], {"bank_candidate_tables": 4})
+        self.assertEqual(inventory["reconciliation"]["movements"], 0)
+        self.assertFalse(any("preview" in f for f in inventory["files"]))
+        page = self.follow_intake(inventory["read_argv"] + ["--issues=statement_discontinuity"])
+        self.assertEqual(page["total"], 4)
+        problems = {p["path"]: p for p in page["issues"]}
+        missing = problems["y.csv"]
+        self.assertEqual(missing["reasons"], ["missing_sequences"])
+        self.assertEqual(missing["missing_sequences"], "2")
+        self.assertNotIn("difference_minor", missing)
+        gap = problems["x.csv"]
+        self.assertEqual((gap["previous_path"], gap["next_path"]), ("y.csv", "x.csv"))
+        self.assertEqual(gap["reasons"], ["date_regression", "opening_balance"])
+        self.assertEqual(gap["previous"], dict(sequence_number="10", statement_date="2025-03-31",
+                                               unit="USD", closing_minor="21446"))
+        self.assertEqual(gap["following"], dict(sequence_number="11", statement_date="2025-03-30",
+                                                unit="USD", opening_minor="21447"))
+        self.assertEqual(gap["difference_minor"], "1")
+        self.assertEqual(problems["a.csv"]["reasons"], ["unit_change"])
+        self.assertNotIn("difference_minor", problems["a.csv"])
+        self.assertEqual(set(page["sources"]), set(problems))
 
     def test_cash_review_accounts_for_both_sides_even_when_net_gap_is_zero(self):
         ledger = "Journal ID,Date,Account,Amount,Currency,Reference,Party\n"
@@ -657,6 +699,17 @@ class IntakeTests(unittest.TestCase):
         conflict = next(r for r in page["movements"] if r["side"] == "bank" and r["row"] == 4)
         self.assertEqual(conflict["cash_review"]["status"], "conflict")
         self.assertEqual(self.follow_intake(page["read_argv"] + conflict["cash_review"]["selector_argv"]), entry)
+        issues = self.run_cli(*opts, "--issues=conflicting_match")
+        problem, = issues["issues"]
+        self.assertEqual(problem["movement"], dict(date="2026-01-02", unit="USD", signed_minor="300"))
+        self.assertEqual(problem["comparison"], {"party": dict(bank="OTHER", ledger_field="party", ledger="P")})
+        self.assertEqual(self.follow_intake(issues["read_argv"] + problem["selector_argv"]), entry)
+        self.assertEqual(issues["sources"], entry["sources"])
+        unpaired = self.run_cli(*opts, "--issues=unmatched_bank_line")["issues"]
+        self.assertEqual([p["movement"] for p in unpaired], [
+            dict(date="2026-01-06", unit="USD", signed_minor="101"),
+            dict(date="2026-01-05", unit="EUR", signed_minor="-700")])
+        self.assertFalse(any("selector_argv" in p or "comparison" in p for p in unpaired))
         for row in page["movements"]:
             if row["cash_review"]["status"] == "ambiguous":
                 self.assertNotIn("selector_argv", row["cash_review"])
@@ -875,6 +928,7 @@ class IntakeTests(unittest.TestCase):
         issues = self.run_cli(*opts, "--issues=ambiguous_match")
         marker = issues["issues"][0]["group_selector_argv"]
         self.assertEqual(issues["total"], 20)
+        self.assertEqual(issues["issues"][0]["movement"], dict(date="2025-03-01", unit="USD", signed_minor="1946"))
         self.assertEqual(len(marker), 1)
         self.assertRegex(marker[0], r"^--cash-group=[0-9a-f]{64}$")
         page = self.follow_intake(issues["read_argv"] + marker)
@@ -1343,11 +1397,52 @@ class IntakeTests(unittest.TestCase):
         gap = self.run_cli(*opts, "--issues=balance_gap")
         problem, = gap["issues"]
         self.assertEqual((problem["previous_row"], problem["row"], problem["difference_minor"]), (4, 2, "-1"))
+        self.assertEqual(problem["balance_check"], dict(
+            basis="running", order="newest_first", scale=2, previous_date="2025-03-01", date="2025-03-03",
+            previous_minor="20012", signed_minor="-500", expected_minor="19512", observed_minor="19511"))
         self.assertEqual(gap["counts"]["match_candidates"], 0)
         path.write_text(header + rows.replace("2025-02-28", "2025-03-07"))
         mixed = self.run_cli(*opts)
         self.assertEqual(mixed["counts"]["issues"]["inconsistent_balance_order"], 1)
         self.assertEqual(mixed["match_candidates"], [])
+
+    def test_balance_evidence_obeys_local_sign_decimal_and_physical_rows_across_pages(self):
+        path = self.add("--bank.csv", 'sep=;\nDate;Amount;Balance;Memo\n2025-03-01;1,00;100,00;"private\nmemo"\n'
+                        + "".join(f"2025-03-01;1,01;{100-i},00;secret-{i}\n" for i in range(1, 14)))
+        source = hashlib.sha256(path.read_bytes()).hexdigest()
+        choice = dict(sha256=source, table="delimited", fields={},
+                      options=dict(bank_positive="debit", bank_decimal="comma", unit="EUR"))
+        args = ["--cash-account=1000", "--bank-positive=credit", "--unit=USD", "--columns", json.dumps(choice)]
+        inventory = self.run_cli(*args, "--triage")
+        self.assertEqual(inventory["counts"]["issues"], {"balance_gap": 13})
+        self.assertEqual(inventory["reconciliation"]["movements"], 0)
+        first = self.follow_intake(inventory["read_argv"] + ["--issues=balance_gap"])
+        last = self.follow_intake(first["next_argv"])
+        self.assertIsNone(last["next_argv"])
+        self.assertEqual([len(p["issues"]) for p in (first, last)], [12, 1])
+        for page in (first, last):
+            self.assertEqual(page["sources"], {"--bank.csv": source})
+            self.assertNotIn("private", json.dumps(page))
+            self.assertNotIn("secret-", json.dumps(page))
+        for i, problem in enumerate(first["issues"] + last["issues"], 1):
+            self.assertEqual((problem["previous_row"], problem["row"]), (3 if i == 1 else i+3, i+4))
+            self.assertEqual((problem["unit"], problem["difference_minor"]), ("EUR", "1"))
+            self.assertEqual(problem["balance_check"], dict(
+                basis="running", order="source_order", scale=2, previous_date="2025-03-01", date="2025-03-01",
+                previous_minor=str(10100-100*i), signed_minor="-101", expected_minor=str(9999-100*i),
+                observed_minor=str(10000-100*i)))
+
+    def test_statement_gap_reports_gross_sides_and_physical_span_without_private_details(self):
+        self.add("incorrect.csv", STATEMENT.replace("214.46", "214.45").replace("P1", '"private\nparty"'))
+        gap = self.run_cli("--issues=balance_gap", "--bank-positive=debit")
+        problem, = gap["issues"]
+        self.assertEqual(problem["difference_minor"], "-1")
+        self.assertEqual(problem["balance_check"], dict(
+            basis="statement", scale=2, first_row=2, last_row=4, movements=2, opening_minor="20000",
+            inflows_minor="1946", outflows_minor="500", signed_minor="1446",
+            expected_minor="21446", observed_minor="21445"))
+        self.assertNotIn("private", json.dumps(gap))
+        self.assertNotIn("Bank, Inc.", json.dumps(gap))
 
     def follow_intake(self, argv, status=0):
         self.assertEqual(argv[:4], [sys.executable, "-B", str(Path(intake.__file__).resolve()), str(self.root)])

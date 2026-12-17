@@ -3085,6 +3085,22 @@ For twelve-column bank CSVs, the explicit side determines the sign. Intake
 checks opening and closing balances and the sequence across statements.
 Multiple instrument IDs under a single cash account block those proposals.
 
+Append one selector to the inventory's `read_argv` to investigate a discrepancy.
+
+* `--issues=balance_gap` returns `balance_check` with the previous balance and
+  signed movement, or the opening balance and gross inflows and outflows
+  for a whole statement. `difference_minor` is observed minus expected at
+  the cited currency scale. Running balances cite physical source rows.
+* `--issues=statement_discontinuity` cites both files and the failed controls.
+  Follow `next_argv` for every break. Counts cover excluded statements.
+  Group by `previous_path` and `next_path` to count broken pairs. A statement
+  marked `affected_only` belongs to the blocked instrument outside that pair.
+  Only consecutive, unambiguous statements in one currency yield an opening
+  balance difference.
+* `--issues=conflicting_match` and `--issues=unresolved_identity` show the
+  disputed fields. Append the issue's `selector_argv` to `read_argv` for the
+  cited journal entry. A bank label alone cannot establish a native party ID.
+
 You can also inspect an existing `fa` CSV GL export directly. Entry and group
 reads carry the declared book coordinate and each leg's recorded sequence
 and ordinal. These reads check the export structure. They leave certificate
