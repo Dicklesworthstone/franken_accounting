@@ -3101,6 +3101,21 @@ For twelve-column bank CSVs, the explicit side determines the sign. Intake
 checks opening and closing balances and the sequence across statements.
 Multiple instrument IDs under a single cash account block those proposals.
 
+For split deposits, reversals or settlement delays, append a movement's
+`cash_review.reference_selector_argv` to `read_argv`. Bank issues and local
+CSV preview rows also expose `reference_selector_argv` on the issue or
+under `local_cash_review`. The result follows one exact, nonblank reference
+across eligible statement lines and cash legs. `group.by_unit` compares
+gross inflows, outflows, nets and date ranges across all pages. Inspect
+`group.distinct_identities` for reused labels and check
+`reconciliation.excluded` for omissions. A zero difference can hide
+reversals or unrelated parties. No match decision changes.
+
+Follow `next_argv` for the remaining rows. Append `group.invoice_selector_argv`
+when present to `read_argv` for the bills, or use one of the
+`pdf_search.selectors` to look for the reference in a source PDF. An invoice
+group links back to cash through `group.reference_selector_argv` when available.
+
 Append one selector to the inventory's `read_argv` to investigate a discrepancy.
 
 * `--issues=balance_gap` returns `balance_check` with the previous balance and

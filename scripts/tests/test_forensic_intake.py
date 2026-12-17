@@ -119,7 +119,7 @@ class IntakeTests(unittest.TestCase):
                 self.assertEqual(set(event["mutually_exclusive"][1]["flags"]),
                                  {"--accounts", "--account", "--cell", "--reconcile", "--cash-group", "--issues",
                                   "--invoices", "--invoice", "--invoice-group", "--pdf-text", "--import-fields",
-                                  "--triage"})
+                                  "--triage", "--cash-reference"})
                 self.assertTrue(event["flags"]["--columns"]["repeatable"])
                 self.assertIn("--expect-text", event["flags"])
                 self.assertEqual(event["flags"]["--invoices"]["choices"], ["unresolved", "all"])
@@ -1002,6 +1002,98 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(expanded["group"]["movements"], 4)
         self.assertIsNone(expanded["next_argv"])
         self.assertEqual(expanded["movements"], report["movements"])
+
+    def test_cash_reference_follows_a_split_deposit_without_pairing_it(self):
+        opts = ["--cash-account=1000", "--bank-positive=credit"]
+        self.add("bank.csv", "Date,Amount,Currency,Reference,Party\n"
+                 "2026-01-04,100,USD,--inv=5,P\n2026-01-05,9,USD,,P\n")
+        self.add("gl.csv", "Journal ID,Date,Account,Amount,Currency,Reference,Party\n"
+                 "A,2026-01-01,1000,60,USD,--inv=5,P\nA,2026-01-01,4000,-60,USD,--inv=5,P\n"
+                 "B,2026-01-03,1000,40,USD,--inv=5,Q\nB,2026-01-03,4000,-40,USD,--inv=5,Q\n")
+        self.add("invoices.csv", "Invoice ID,Invoice Date,Customer,Invoice Total,Currency\n"
+                 "--inv=5,2026-01-01,P,100,USD\n")
+        self.add("copy.pdf", b"%PDF-1.4\n")
+        issues = self.run_cli(*opts, "--issues=unmatched_bank_line")
+        first, blank = issues["issues"]
+        self.assertNotIn("reference_selector_argv", blank)
+        self.assertNotIn("--inv=5", json.dumps(first))
+        selector = first["reference_selector_argv"]
+        self.assertRegex(selector[0], r"^--cash-reference=[0-9a-f]{64}$")
+        page = self.follow_intake(issues["read_argv"] + selector)
+        self.assertEqual(page["event"], "forensic_cash_reference")
+        self.assertIsNone(page["next_argv"])
+        self.assertEqual(page["reconciliation"]["unresolved"], 4)
+        self.assertEqual(page["reconciliation"]["by_unit"]["USD"]["bank_minus_ledger_minor"], "900")
+        group = page["group"]
+        self.assertEqual((group["reference"], group["movements"], group["cash_account"]), ("--inv=5", 3, "1000"))
+        self.assertEqual(group["distinct_identities"]["party"], 2)
+        self.assertEqual(group["by_unit"], {"USD": dict(
+            scale=2, bank_minus_ledger_minor="0",
+            bank=dict(count=1, first_date="2026-01-04", last_date="2026-01-04",
+                      inflows_minor="10000", outflows_minor="0", net_minor="10000"),
+            ledger=dict(count=2, first_date="2026-01-01", last_date="2026-01-03",
+                        inflows_minor="10000", outflows_minor="0", net_minor="10000"))})
+        self.assertEqual([(r["path"], r["row"], r["cash_review"]["status"]) for r in page["movements"]],
+                         [("bank.csv", 2, "bank_only"), ("gl.csv", 2, "ledger_only"), ("gl.csv", 4, "ledger_only")])
+        for row in page["movements"]:
+            self.assertEqual(row["cash_review"]["reference_selector_argv"], selector)
+            self.assertNotIn("counterpart", row["cash_review"])
+        entry = self.follow_intake(page["read_argv"] + page["movements"][2]["selector_argv"])
+        self.assertEqual((entry["entry_id"], entry["match_candidates"]), ("B", []))
+        self.assertEqual(entry["groups"][0]["legs"][0]["cash_review"]["reference_selector_argv"], selector)
+        invoice = self.follow_intake(page["read_argv"] + group["invoice_selector_argv"])
+        self.assertEqual((invoice["event"], invoice["total"]), ("forensic_invoice_group", 5))
+        self.assertEqual(invoice["group"]["reference_selector_argv"], selector)
+        self.assertEqual(page["pdf_search"]["selectors"], [["--pdf-text=copy.pdf", "--find=--inv=5"]])
+        self.assertEqual(page["pdf_search"], invoice["pdf_search"])
+
+    def test_cash_reference_pages_keep_offsets_units_and_interpretations_separate(self):
+        opts = ["--cash-account=1000", "--bank-positive=credit"]
+        header = "Date,Amount,Currency,Reference\n"
+        self.add("bank.csv", header + "".join(f"2026-02-{i:02d},1.01,USD,R\n" for i in range(1, 13))
+                 + "2026-02-13,-2.12,USD,R\n2026-02-14,7,JPY,R\n2026-02-15,8,JPY,r\n")
+        self.add("duplicates.csv", header + "2026-02-16,5,USD,R\n" * 2)
+        self.add("ledger.csv", "Journal ID,Date,Account,Amount,Currency,Reference\n"
+                 "A,2026-02-01,1000,10,USD,R\nA,2026-02-01,4000,-10,USD,R\n"
+                 "B,2026-02-01,1000,-0.007,KWD,R\nB,2026-02-01,4000,0.007,KWD,R\n")
+        review = self.run_cli(*opts, "--reconcile=all")
+        selector = review["movements"][0]["cash_review"]["reference_selector_argv"]
+        page = self.follow_intake(review["read_argv"] + selector)
+        self.assertEqual(page["reconciliation"], review["reconciliation"])
+        self.assertEqual(page["reconciliation"]["excluded"]["bank_candidate_tables"], 1)
+        self.assertNotIn("invoice_selector_argv", page["group"])
+        self.assertEqual(page["group"]["movements"], 16)
+        by_unit = page["group"]["by_unit"]
+        self.assertEqual({k: (v["scale"], v["bank_minus_ledger_minor"]) for k, v in by_unit.items()},
+                         {"USD": (2, "0"), "JPY": (0, "7"), "KWD": (3, "7")})
+        self.assertEqual(by_unit["USD"]["bank"]["inflows_minor"], "1212")
+        self.assertEqual(by_unit["USD"]["bank"]["outflows_minor"], "212")
+        self.assertEqual(by_unit["USD"]["ledger"]["outflows_minor"], "0")
+        self.assertEqual(by_unit["KWD"]["ledger"]["net_minor"], "-7")
+        self.assertEqual(by_unit["JPY"]["ledger"]["count"], 0)
+        self.assertIsNone(by_unit["JPY"]["ledger"]["first_date"])
+        end = self.follow_intake(page["next_argv"])
+        self.assertEqual(end["group"], page["group"])
+        self.assertIsNone(end["next_argv"])
+        self.assertEqual([(r["path"], r["row"]) for r in page["movements"] + end["movements"]],
+                         [("bank.csv", i) for i in range(2, 16)] + [("ledger.csv", 2), ("ledger.csv", 4)])
+        for source in ("bank.csv", "ledger.csv"):
+            self.assertEqual(end["sources"][source], hashlib.sha256((self.root / source).read_bytes()).hexdigest())
+        self.assertEqual(self.run_cli(*opts, *selector, "--cursor", review["next_cursor"], exit_code=8)["code"],
+                         "cursor_mismatch")
+        for override in ("--cash-account=4000", "--bank-positive=debit", "--date-order=MDY"):
+            changed = [o for o in opts if o.split("=")[0] != override.split("=")[0]]
+            self.assertEqual(self.run_cli(*changed, override, *selector, exit_code=8)["code"], "cash_reference_mismatch")
+        self.run_cli(*selector, exit_code=2)
+        self.run_cli(*opts, "--cash-reference=", exit_code=2)
+        self.run_cli(*opts, *selector, "--entry=A", exit_code=2)
+        conflict = self.run_cli(*opts, *selector, "--invoice=private-value", exit_code=2)
+        self.assertIn("--invoice", conflict["fix"])
+        self.assertIn("--cash-reference", conflict["fix"])
+        self.assertNotIn("private-value", json.dumps(conflict))
+        self.add("new.csv", header + "2026-02-17,3,USD,R\n")
+        self.assertEqual(self.follow_intake(page["next_argv"], 8)["code"], "manifest_mismatch")
+        self.assertEqual(self.run_cli(*opts, *selector, exit_code=8)["code"], "cash_reference_mismatch")
 
     def test_cash_group_pages_include_all_and_only_the_tied_movements(self):
         opts = ["--cash-account=1000", "--bank-positive=credit"]

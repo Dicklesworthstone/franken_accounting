@@ -1099,6 +1099,59 @@ class ForensicBook(unittest.TestCase):
                          {"1000": ("20.48 USD", "0.03 USD"), "4000": ("0.03 USD", "20.48 USD")})
         self.assertEqual({f.name: f.read_bytes() for f in sources.iterdir()}, original)
 
+    def test_bank_preview_cash_reference_opens_local_split_without_changing_native_decisions(self):
+        # Exercise projection and follow the actual local action. The issued-token
+        # bank integration test runs the native parser on a conflicting proposal.
+        sources = self.root / "originals"
+        sources.mkdir()
+        (sources / "bank.csv").write_text(
+            "sequence_number,instrument_id,currency,statement_date,opening_balance,closing_balance,"
+            "booking_date,value_date,side,amount,counterparty,reference\n"
+            "1,BANK,USD,2026-03-31,0.00,100.00,2026-03-05,2026-03-05,CRDT,100.00,,SPLIT\n")
+        (sources / "ledger.csv").write_text(
+            "Entry ID,Date,Account,Amount,Currency,Reference\n"
+            "a,2026-03-01,1000,60,USD,SPLIT\na,2026-03-01,4000,-60,USD,SPLIT\n"
+            "b,2026-03-02,1000,40,USD,SPLIT\nb,2026-03-02,4000,-40,USD,SPLIT\n")
+        inventory = book.intake.scan(sources, detail=True, cash_account="1000")
+        item = inventory["files"][0]
+        original = book.digest(item["tables"][0]["rows"])
+        args = SimpleNamespace(draft="march", instrument="OPERATING", directory=sources, cash_account="1000",
+                               bank_page=None, bank_replay=None, bank_entry=None, cursor=None)
+        line = dict(line_ordinal=1, booking_date="2026-03-05", value_date="2026-03-05", direction="inflow",
+                    amount="100.00 USD", counterparty=None, reference={"untrusted_content": "SPLIT"},
+                    status="unmatched", ambiguous=False, entry_ref=None, leg_ordinal=None, confirmation_command=None)
+        data = dict(continuity="unretained_preview", draft_source=None, confirmed=False, manifest_oid="2" * 64,
+                    name="march", instrument="OPERATING", account="1000", known_at=41,
+                    unit="USD", statement_closing_balance="100.00 USD", statement_date="2026-03-31",
+                    line_count=1, proposed_count=0, unmatched_count=1, occupied_count=0, confirmed_count=0,
+                    outstanding_count=0, ambiguous_count=0, proposals=[line], outstanding=[], date_suggestions=[],
+                    draft_entries=[], unchanged_exact_lines=[], added_exact_lines=[], lost_exact_lines=[])
+        native = dict(book="review", event="bank_draft_matches_proposed", data=data,
+                      coordinate=dict(branch="trunk", known_at=41))
+        summary = book.bank_result(args, inventory, item, native)
+        args.bank_replay = summary["replay"]["argv_prefix"][-1]
+        args.bank_page = "proposals"
+        page = book.bank_result(args, inventory, item, native)
+        self.assertEqual(page["review_sha256"], summary["review_sha256"])
+        proposal, = page["page"]["rows"]
+        self.assertEqual((proposal["source_row"], proposal["status"], proposal["confirmation_command"]),
+                         (2, "unmatched", None))
+        local = proposal["local_cash_review"]
+        self.assertEqual(local["status"], "bank_only")
+        self.assertNotIn("selector_argv", local)
+        driver = str(Path(book.intake.__file__).resolve())
+        self.assertEqual(page["read_argv"][:4], [sys.executable, "-B", driver, str(sources)])
+        selector, = local["reference_selector_argv"]
+        self.assertRegex(selector, r"^--cash-reference=[0-9a-f]{64}$")
+        cash = json.loads(subprocess.check_output(
+            [sys.executable, "-B", driver, sources, *page["read_argv"][4:], selector], timeout=15))
+        self.assertEqual(cash["group"]["by_unit"]["USD"]["bank_minus_ledger_minor"], "0")
+        self.assertEqual([r.get("entry_id") for r in cash["movements"]], [None, "a", "b"])
+        self.assertEqual(cash["sources"]["bank.csv"], summary["source"]["sha256"])
+        self.assertEqual(book.digest(item["tables"][0]["rows"]), original)
+        args.bank_page = None
+        self.assertEqual(book.bank_result(args, inventory, item, native), summary)
+
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_bank_demo_export_pages_agree_with_the_native_trial_balance(self):
         run, native, _, _, _ = self.native_session(create=False)

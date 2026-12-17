@@ -759,7 +759,11 @@ mod bank_draft {
                 "SECOND,2026-03-05,1000,125.00,USD,WIRE-125\n",
                 "SECOND,2026-03-05,4000,-125.00,USD,WIRE-125\n",
                 "FEE,2026-03-07,1000,-5.00,USD,DIFFERENT\n",
-                "FEE,2026-03-07,5000,5.00,USD,DIFFERENT\n"
+                "FEE,2026-03-07,5000,5.00,USD,DIFFERENT\n",
+                "PART-A,2026-03-06,1000,-3.00,USD,OTHER\n",
+                "PART-A,2026-03-06,5000,3.00,USD,OTHER\n",
+                "PART-B,2026-03-08,1000,-2.00,USD,OTHER\n",
+                "PART-B,2026-03-08,5000,2.00,USD,OTHER\n"
             ),
         );
         let inventory = invoke(
@@ -940,6 +944,26 @@ mod bank_draft {
         assert_eq!(peers.len(), 3);
         assert_eq!(text(&peers[1], "entry_id"), "SALE");
         assert_eq!(text(&peers[2], "entry_id"), "SECOND");
+        // The native proposal, same-day local conflict and exact reference
+        // lead to three different results. None authorizes confirmation.
+        let split = read(local, "reference_selector_argv");
+        assert_eq!(text(&split, "event"), "forensic_cash_reference");
+        assert_eq!(split.get("read_argv"), page.get("read_argv"));
+        let parts = rows(&split, "movements");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(integer(&parts[0], "row"), 4);
+        assert_eq!(text(&parts[1], "entry_id"), "PART-A");
+        assert_eq!(text(&parts[2], "entry_id"), "PART-B");
+        let group = split.get("group").unwrap();
+        assert_eq!(text(group, "reference"), "OTHER");
+        let usd = group.get("by_unit").unwrap().get("USD").unwrap();
+        assert_eq!(text(usd, "bank_minus_ledger_minor"), "0");
+        assert_eq!(text(usd.get("ledger").unwrap(), "outflows_minor"), "500");
+        assert_eq!(
+            text(split.get("sources").unwrap(), "bank.csv"),
+            text(input, "sha256")
+        );
+        assert_eq!(proposals[1].get("confirmation_command"), Some(&Json::Null));
         let entry = read(local, "selector_argv");
         assert_eq!(text(&entry, "entry_id"), "FEE");
         assert_eq!(rows(&rows(&entry, "groups")[0], "legs").len(), 2);

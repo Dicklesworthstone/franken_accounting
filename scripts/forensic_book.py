@@ -518,8 +518,9 @@ def bank_result(args, inventory, item, native, layout=None):
             if args.cash_account:
                 result["read_argv"] = intake.read_argv(inventory, args.directory)
                 result["next"] += (" Local cash comparisons use inventory files only. Append a "
-                                   "local_cash_review.selector_argv to read_argv for the ledger entry or "
-                                   "group_selector_argv for all tied records, when present.")
+                                   "local_cash_review.selector_argv to read_argv for the ledger entry, "
+                                   "group_selector_argv for ties or reference_selector_argv to compare "
+                                   "the same reference across dates and amounts, when present.")
         if args.bank_page in CASH_PAGES:
             projected = result["page"]["rows"]
             for i, row in enumerate(projected):
