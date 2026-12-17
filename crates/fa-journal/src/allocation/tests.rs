@@ -443,3 +443,439 @@ fn journal_turnover_overflow_is_refused_even_when_signed_allocation_conserves() 
     ));
     // proposal() uses this same checked fold before returning any EntryPayload.
 }
+
+#[test]
+fn balance_source_contribution_cap_counts_after_dimension_filtering_and_preserves_corruption_checks()
+ {
+    use crate::rows::{scalar_bytes, scalar_text};
+    use asupersync::Budget;
+    use asupersync::runtime::RuntimeBuilder;
+    use fa_model::symbols::{property, relation};
+    use fa_model::{EntryOrigin, Erasable, Oid};
+    use fa_time::{DateDay, PeriodKind, PeriodState};
+    use fgdb::{MemVfs, WriteBatch};
+    use fgdb_types::{CanonicalScalar, PurposeContexts};
+
+    let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+    let root_cx = runtime.request_cx_with_budget(Budget::INFINITE);
+    let ctx = PurposeContexts::narrow_runtime_root(&root_cx);
+    let vfs = MemVfs::new().expect("mem vfs");
+    let keys = fgdb::DatabaseKeys::new(
+        [0x61; 32],
+        fgdb_types::ids::DatabaseSecurityNamespaceId([0x62; 32]),
+        [0x63; 32],
+    );
+    let mut db = runtime
+        .block_on(Database::create_with_vfs(
+            &ctx.commit(),
+            vfs.clone(),
+            vfs.database_dir(),
+            keys,
+        ))
+        .expect("create db");
+
+    let units = fa_money::UnitRegistry::with_defaults();
+    let usd = units.lookup("USD").expect("USD");
+    let calendar = fa_time::FiscalCalendar::monthly("cal", 1, 1).expect("cal");
+    let period_code = "FY2026-P01";
+    let day = DateDay::from_ymd(2026, 1, 15).expect("day");
+    let period_def = calendar
+        .periods_for_year(2026)
+        .expect("2026 periods")
+        .into_iter()
+        .find(|p| p.code == period_code)
+        .expect("FY2026-P01");
+
+    let book_id = Id128([0x64; 16]);
+    let spec = crate::genesis::BookSpec {
+        book_id,
+        name: "Allocation Cap Test".into(),
+        base_unit: usd,
+        calendar: calendar.clone(),
+        time_zone_policy: None,
+        entities: Vec::new(),
+        opening_date: None,
+    };
+    let symbols = fa_model::SymbolTable::compiled();
+    runtime
+        .block_on(crate::create_book(&mut db, &ctx, &spec, &units, &symbols))
+        .expect("create book");
+    let book = BookContext {
+        book_id,
+        calendar,
+        units,
+        seal_key: fa_model::SealKey([0x65; 32]),
+        symbols,
+    };
+
+    let source_account = fa_model::account_vid(book_id, "5000");
+    let offset_account = fa_model::account_vid(book_id, "1000");
+    let pvid = period_vid(&book.calendar.id, period_code);
+    {
+        let mut batch = WriteBatch::new(relation::IN_BOOK);
+        let mut p_props = vec![
+            (
+                property::CALENDAR_ID,
+                scalar_text("period.calendar_id", &book.calendar.id).expect("cal"),
+            ),
+            (
+                property::CODE,
+                scalar_text("period.code", period_code).expect("code"),
+            ),
+            (
+                property::FISCAL_YEAR,
+                CanonicalScalar::Int(i64::from(period_def.fiscal_year)),
+            ),
+            (
+                property::ORDINAL,
+                CanonicalScalar::Int(i64::from(period_def.ordinal)),
+            ),
+            (
+                property::PERIOD_KIND,
+                CanonicalScalar::Int(crate::rows::kind_tag(PeriodKind::Normal)),
+            ),
+            (
+                property::PERIOD_START,
+                CanonicalScalar::Int(i64::from(period_def.start.0)),
+            ),
+            (
+                property::PERIOD_END,
+                CanonicalScalar::Int(i64::from(period_def.end.0)),
+            ),
+            (
+                property::STATE,
+                CanonicalScalar::Int(i64::from(PeriodState::Open.tag())),
+            ),
+        ];
+        p_props.sort_by_key(|(k, _)| k.0);
+        batch.create_vertex(pvid, vec![label::PERIOD], p_props);
+
+        let mut a_props = vec![
+            (
+                property::CODE,
+                scalar_text("account.code", "5000").expect("code"),
+            ),
+            (
+                property::NAME,
+                scalar_text("account.name", "Overhead").expect("name"),
+            ),
+            (property::ACCOUNT_TYPE, CanonicalScalar::Int(5)),
+            (property::NORMAL_BALANCE, CanonicalScalar::Int(0)),
+            (property::POSTING, CanonicalScalar::Int(1)),
+            (
+                property::UNIT_POLICY,
+                CanonicalScalar::Int(crate::UnitPolicy::AnyCurrency.mirror()),
+            ),
+        ];
+        a_props.sort_by_key(|(k, _)| k.0);
+        batch.create_vertex(source_account, vec![label::ACCOUNT], a_props);
+        runtime
+            .block_on(db.write(&ctx.commit(), batch))
+            .expect("create period and account");
+    }
+
+    let write_entry = |db: &mut Database<MemVfs>,
+                       id_num: u128,
+                       mantissa: i128,
+                       dimensions: Vec<(u32, VId)>,
+                       origin: EntryOrigin|
+     -> CommitSeq {
+        let legs = vec![
+            LegPayload {
+                account_ref: source_account,
+                side: Side::Debit,
+                amount: Amount::new(usd, mantissa),
+                base_amount: None,
+                dimension_set: dimensions.clone(),
+                settles: Vec::new(),
+                memo: None,
+            },
+            LegPayload {
+                account_ref: offset_account,
+                side: Side::Credit,
+                amount: Amount::new(usd, mantissa),
+                base_amount: None,
+                dimension_set: dimensions,
+                settles: Vec::new(),
+                memo: None,
+            },
+        ];
+        let unit_totals = EntryPayload::fold_unit_totals(&legs).expect("unit totals");
+        let entry = EntryPayload {
+            schema_minor: fa_model::entry::SCHEMA_MINOR,
+            book_id: book.book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::ORIGINAL,
+            effective_date: day,
+            document_date: None,
+            description: Erasable::seal(
+                &format!("alloc-src-{id_num}"),
+                None,
+                &book.seal_key,
+                [0x66; 32],
+                [0x67; 24],
+            ),
+            effective_period: None,
+            unit_totals,
+            legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: format!("alloc-cap-{id_num}").into_bytes(),
+            origin,
+            principal_ref: VId(300),
+            session_ref: None,
+            evidence: Vec::new(),
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            tags: Vec::new(),
+            extensions: Vec::new(),
+        }
+        .seal(Vec::new(), None)
+        .expect("seal entry");
+        let mut batch = WriteBatch::new(relation::IN_BOOK);
+        batch.create_vertex(
+            VId(0xA100 + id_num),
+            vec![label::ENTRY],
+            vec![
+                (
+                    property::BOOK_ID,
+                    scalar_bytes("entry.book", book.book_id.0.to_vec()).expect("book"),
+                ),
+                (
+                    property::FA_PAYLOAD,
+                    scalar_bytes("entry.payload", entry.encode().expect("encode"))
+                        .expect("payload"),
+                ),
+            ],
+        );
+        runtime
+            .block_on(db.write(&ctx.commit(), batch))
+            .expect("commit entry")
+    };
+
+    let dim_target = vec![(1, VId(101))];
+    let dim_other = vec![(1, VId(202))];
+    let cap = 4usize;
+    let cap_read = Capability::embedded(VId(300), &["read"]).expect("read cap");
+    let intent_origin = || EntryOrigin::Intent {
+        intent_oid: Oid([0x68; 32]),
+        intent_kind: 1,
+    };
+
+    // 12 unselected-dimension legs (3x cap) + 3 selected legs (cap - 1).
+    for i in 1..=12u128 {
+        write_entry(&mut db, i, 50, dim_other.clone(), intent_origin());
+    }
+    for i in 13..=15u128 {
+        write_entry(&mut db, i, 100, dim_target.clone(), intent_origin());
+    }
+    let at_below = db.frontier().expect("frontier below");
+    let selector = BalanceSourceSelector {
+        account: source_account,
+        period: period_code,
+        unit: usd,
+        dimensions: &dim_target,
+    };
+    let below = observe_balance_source_with_cap(
+        &db,
+        &ctx.query(),
+        &book,
+        &cap_read,
+        at_below,
+        BalanceSourceSelector {
+            account: selector.account,
+            period: selector.period,
+            unit: selector.unit,
+            dimensions: selector.dimensions,
+        },
+        cap,
+    )
+    .expect("kernel ok")
+    .expect("cap-1 selected with 3x cap unselected must succeed");
+    let below_default = observe_balance_source(
+        &db,
+        &ctx.query(),
+        &book,
+        &cap_read,
+        at_below,
+        BalanceSourceSelector {
+            account: selector.account,
+            period: selector.period,
+            unit: selector.unit,
+            dimensions: selector.dimensions,
+        },
+    )
+    .expect("kernel ok")
+    .expect("default cap succeeds");
+    assert_eq!(below.contributions, cap - 1);
+    assert_eq!(below.debits, 300);
+    assert_eq!(below.credits, 0);
+    assert_eq!(below.digest, below_default.digest);
+
+    // Exact cap (4 selected + 12 unselected = 16 total): admitted.
+    let at_exact = write_entry(&mut db, 16, 100, dim_target.clone(), intent_origin());
+    let exact = observe_balance_source_with_cap(
+        &db,
+        &ctx.query(),
+        &book,
+        &cap_read,
+        at_exact,
+        BalanceSourceSelector {
+            account: selector.account,
+            period: selector.period,
+            unit: selector.unit,
+            dimensions: selector.dimensions,
+        },
+        cap,
+    )
+    .expect("kernel ok")
+    .expect("exact cap must succeed");
+    let exact_default = observe_balance_source(
+        &db,
+        &ctx.query(),
+        &book,
+        &cap_read,
+        at_exact,
+        BalanceSourceSelector {
+            account: selector.account,
+            period: selector.period,
+            unit: selector.unit,
+            dimensions: selector.dimensions,
+        },
+    )
+    .expect("kernel ok")
+    .expect("default cap succeeds");
+    assert_eq!(exact.contributions, cap);
+    assert_eq!(exact.debits, 400);
+    assert_eq!(exact.credits, 0);
+    assert_eq!(exact.digest, exact_default.digest);
+
+    // cap + 1 (5 selected): refused with typed FA-REF-100 (exit 2), never exit 5.
+    let at_over = write_entry(&mut db, 17, 100, dim_target.clone(), intent_origin());
+    let refusal = observe_balance_source_with_cap(
+        &db,
+        &ctx.query(),
+        &book,
+        &cap_read,
+        at_over,
+        BalanceSourceSelector {
+            account: selector.account,
+            period: selector.period,
+            unit: selector.unit,
+            dimensions: selector.dimensions,
+        },
+        cap,
+    )
+    .expect("kernel ok")
+    .expect_err("cap+1 selected must refuse");
+    assert_eq!(refusal.code, code::STRUCTURE);
+    assert_eq!(refusal.exit, exit::USAGE);
+    assert!(refusal.message.contains("contribution bound (4)"));
+    assert!(refusal.fix.contains("MAX_BALANCE_ALLOCATION_CONTRIBUTIONS"));
+    let over_default = observe_balance_source(
+        &db,
+        &ctx.query(),
+        &book,
+        &cap_read,
+        at_over,
+        BalanceSourceSelector {
+            account: selector.account,
+            period: selector.period,
+            unit: selector.unit,
+            dimensions: selector.dimensions,
+        },
+    )
+    .expect("kernel ok")
+    .expect("default cap admits 5");
+    assert_eq!(over_default.contributions, cap + 1);
+    assert_eq!(over_default.debits, 500);
+
+    // Planted negative control: a visible migrated entry on an UNSELECTED
+    // dimension whose MigrationRun lacks a later MigrationControl::FINALIZE
+    // entry must still fail with KernelError::Corrupt rather than being
+    // silently ignored by post-filter cap accounting.
+    let run_body = crate::migration::RunBody {
+        book_id: book.book_id,
+        run_key: "alloc-unselected-mig".into(),
+        source_system: "LegacyERP".into(),
+        mode: crate::migration::RunMode::OpeningOnly,
+        trial_balance: Oid([0x69; 32]),
+        opening_date: day,
+        lines: Vec::new(),
+        periods: Vec::new(),
+        detail_base: Vec::new(),
+        sole_opening_source: false,
+    };
+    let run_vid = run_body.vid();
+    {
+        let mut batch = WriteBatch::new(relation::IN_BOOK);
+        let mut props = vec![
+            (
+                property::BOOK_ID,
+                scalar_bytes("run.book", book.book_id.0.to_vec()).expect("book"),
+            ),
+            (
+                property::FA_PAYLOAD,
+                scalar_bytes("run.payload", run_body.canonical_bytes().expect("body"))
+                    .expect("payload"),
+            ),
+            (
+                property::FA_DIGEST,
+                scalar_bytes("run.digest", run_body.digest().expect("digest").to_vec())
+                    .expect("digest"),
+            ),
+            (
+                property::CODE,
+                scalar_text("run.code", &run_body.run_key).expect("code"),
+            ),
+            (
+                property::STATE,
+                CanonicalScalar::Int(i64::from(crate::migration::RunState::Finalized.tag())),
+            ),
+        ];
+        props.sort_by_key(|(k, _)| k.0);
+        batch.create_vertex(run_vid, vec![label::MIGRATION_RUN], props);
+        runtime
+            .block_on(db.write(&ctx.commit(), batch))
+            .expect("write finalized migration run without finalize control");
+    }
+    let at_corrupt = write_entry(
+        &mut db,
+        18,
+        50,
+        dim_other,
+        EntryOrigin::Migration {
+            run_ref: run_vid,
+            source_system: "LegacyERP".into(),
+            source_id: Erasable::seal(
+                &"ALLOC-UNSELECTED-MIG-1".to_string(),
+                None,
+                &book.seal_key,
+                [0x6A; 32],
+                [0x6B; 24],
+            ),
+            source_recorded_at_ns: None,
+            source_entered_by: None,
+            source_approved_by: None,
+            batch_oid: Oid([0x6C; 32]),
+        },
+    );
+    let corrupt_err = observe_balance_source_with_cap(
+        &db,
+        &ctx.query(),
+        &book,
+        &cap_read,
+        at_corrupt,
+        selector,
+        cap + 2,
+    )
+    .expect_err("corrupt unselected migrated leg without finalization must fail with Corrupt");
+    assert!(
+        matches!(
+            &corrupt_err,
+            KernelError::Corrupt(msg) if msg.contains("lacks a later finalization")
+        ),
+        "expected Corrupt(lacks a later finalization), got {corrupt_err:?}"
+    );
+}

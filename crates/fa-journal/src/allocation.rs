@@ -45,7 +45,7 @@ pub const ALLOCATION_DOCUMENT_KIND: u8 = 21; // Workpaper
 pub const ALLOCATION_EVIDENCE_ROLE: u8 = 1; // Source
 /// This posting format also has to fit the existing 64 KiB extension bound.
 pub const MAX_POSTING_TARGETS: usize = 1024;
-/// Bound candidate posted contributions before filtering exact dimensions.
+/// Bound selected posted contributions retained in the source witness.
 pub const MAX_BALANCE_ALLOCATION_CONTRIBUTIONS: usize = 65_536;
 pub(crate) const MAX_SOURCE_PERIOD_BYTES: usize = 256;
 const BASIS_MAGIC: &[u8; 15] = b"FA-ALLOC-BASIS\0";
@@ -67,6 +67,7 @@ pub struct BalanceSource {
     pub digest: [u8; 32],
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BalanceSourceObservation {
     pub digest: [u8; 32],
     pub debits: i128,
@@ -82,7 +83,6 @@ struct SourceLeg {
     migration: Option<VId>,
     side: Side,
     mantissa: i128,
-    selected: bool,
 }
 
 impl BalanceSourceObservation {
@@ -113,6 +113,26 @@ pub fn observe_balance_source<V: Vfs + Clone>(
     capability: &Capability,
     at: CommitSeq,
     source: BalanceSourceSelector<'_>,
+) -> Outcome<BalanceSourceObservation> {
+    observe_balance_source_with_cap(
+        db,
+        query,
+        book,
+        capability,
+        at,
+        source,
+        MAX_BALANCE_ALLOCATION_CONTRIBUTIONS,
+    )
+}
+
+fn observe_balance_source_with_cap<V: Vfs + Clone>(
+    db: &Database<V>,
+    query: &QueryCx,
+    book: &BookContext,
+    capability: &Capability,
+    at: CommitSeq,
+    source: BalanceSourceSelector<'_>,
+    max_contributions: usize,
 ) -> Outcome<BalanceSourceObservation> {
     query
         .checkpoint()
@@ -161,6 +181,8 @@ pub fn observe_balance_source<V: Vfs + Clone>(
         let mut legs = Vec::new();
         let mut runs = BTreeMap::new();
         let mut activations = BTreeMap::new();
+        let mut unselected_migrations: BTreeMap<VId, CommitSeq> = BTreeMap::new();
+        let mut unselected_nonpositive = false;
         for row in crate::op_witness::vertices_at(db, at)? {
             query
                 .checkpoint()
@@ -216,8 +238,9 @@ pub fn observe_balance_source<V: Vfs + Clone>(
                 EntryOrigin::Migration { run_ref, .. } => Some(*run_ref),
                 _ => None,
             };
-            // The contribution bound limits retained witness data even when an
-            // entry has large unrelated legs, evidence or extensions.
+            // The contribution bound limits retained witness data for the
+            // selected dimension slice after filtering; unselected legs on
+            // other dimensions still undergo structural/corruption checks.
             for (ordinal, leg) in entry.proposal.legs.iter().enumerate() {
                 query
                     .checkpoint()
@@ -225,24 +248,62 @@ pub fn observe_balance_source<V: Vfs + Clone>(
                 if leg.account_ref != source.account || leg.amount.unit != source.unit {
                     continue;
                 }
-                if legs.len() == MAX_BALANCE_ALLOCATION_CONTRIBUTIONS {
-                    return Ok(Err(structure(
-                        "source exceeds the contribution bound; select a smaller source period",
+                let ordinal = u16::try_from(ordinal).map_err(|_| {
+                    KernelError::Corrupt("allocation source leg ordinal exceeds u16".into())
+                })?;
+                if leg.dimension_set != source.dimensions {
+                    if let Some(run_ref) = migration {
+                        unselected_migrations
+                            .entry(run_ref)
+                            .and_modify(|seen| *seen = (*seen).max(row.created_at))
+                            .or_insert(row.created_at);
+                    }
+                    if leg.amount.mantissa <= 0 {
+                        unselected_nonpositive = true;
+                    }
+                    continue;
+                }
+                if legs.len() == max_contributions {
+                    return Ok(Err(Refusal::new(
+                        code::STRUCTURE,
+                        exit::USAGE,
+                        format!(
+                            "allocation: selected source exceeds the contribution bound ({max_contributions})"
+                        ),
+                        "plan §6.3, fa:balance-allocation-source:v1",
+                        "select a smaller source period or narrower dimension set so selected contributions stay within MAX_BALANCE_ALLOCATION_CONTRIBUTIONS",
                     )));
                 }
                 legs.push(SourceLeg {
                     entry: row.vid,
                     entry_digest: entry.entry_digest,
-                    ordinal: u16::try_from(ordinal).map_err(|_| {
-                        KernelError::Corrupt("allocation source leg ordinal exceeds u16".into())
-                    })?,
+                    ordinal,
                     recorded_at: row.created_at,
                     migration,
                     side: leg.side,
                     mantissa: leg.amount.mantissa,
-                    selected: leg.dimension_set == source.dimensions,
                 });
             }
+        }
+        for (run_ref, max_recorded_at) in unselected_migrations {
+            query
+                .checkpoint()
+                .map_err(fgdb::WriteTxnError::Interrupted)?;
+            if activations
+                .get(&run_ref)
+                .copied()
+                .filter(|seq| *seq > max_recorded_at)
+                .is_none()
+            {
+                return Err(KernelError::Corrupt(
+                    "visible migration chunk lacks a later finalization".into(),
+                ));
+            }
+        }
+        if unselected_nonpositive {
+            return Err(KernelError::Corrupt(
+                "allocation source has a nonpositive leg".into(),
+            ));
         }
         legs.sort_unstable_by_key(|leg| (leg.recorded_at, leg.entry, leg.ordinal));
         let mut witnesses = Writer::new();
@@ -276,9 +337,6 @@ pub fn observe_balance_source<V: Vfs + Clone>(
                 return Err(KernelError::Corrupt(
                     "allocation source has a nonpositive leg".into(),
                 ));
-            }
-            if !leg.selected {
-                continue;
             }
             contributions += 1;
             let sum = match leg.side {
