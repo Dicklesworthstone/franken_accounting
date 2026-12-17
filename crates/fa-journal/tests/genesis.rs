@@ -5320,7 +5320,7 @@ fn book_controls_do_not_require_or_fabricate_a_posting_period() {
     );
     let verification = verify_periods(&db, &book, None).unwrap();
     assert!(
-        !verification.is_clean()
+        !verification.drift.is_empty()
             && verification
                 .drift
                 .iter()
