@@ -1865,13 +1865,21 @@ def explain(result, entry, directory):
             "invoice_candidates": links, "match_candidates": matches}
 
 
+def source_view(item):
+    """Isolate containers decorated by source_selectors. Share the read-only rows."""
+    view = dict(item, tables=[dict(table) for table in item["tables"]])
+    if "bank_layout" in item:
+        view["bank_layout"] = dict(item["bank_layout"])
+    return view
+
+
 def single_source(result, target):
     """Select after cross-file reconciliation. Never treat a filtered source as the population."""
-    matches = [item for item in result["files"] if item["path"] == target]
+    matches = [source_view(item) for item in result["files"] if item["path"] == target]
     if not matches:
         raise Usage("unknown --file in this inventory",
                     "Copy --file=PATH from files[].path, relative to the original input. Follow next_argv for more files.")
-    result.update(event="forensic_source", files=matches)
+    result = dict(result, event="forensic_source", files=matches)
     result["match_candidates"] = [link for link in result["match_candidates"]
                                   if target in (link["ledger"]["path"], link["bank"]["path"])]
     result["invoice_candidates"] = [link for link in result["invoice_candidates"]
@@ -2075,7 +2083,7 @@ def entry_group(result, directory, path, marker, table_name=None):
             "options": result["options"], "scope": result["scope"], "source_entries": len(ids),
             "entry_offset": offset, "entry_limit": limit, "entry_ids": ids[offset:end], "rows": rows,
             **source_context(item),
-            **{key: [link for link in result[key] if link["entry_id"] in entry_ids]
+            **{key: [link for link in selected[key] if link["entry_id"] in entry_ids]
                for key in ("match_candidates", "invoice_candidates")}, **actions}
 
 
@@ -2686,9 +2694,10 @@ def inventory_page(result, directory, cursor, *, triage=False):
     if bounds is None:
         return cursor_mismatch()
     start, end, marker = bounds
+    result = dict(result)
     if any(t.get("movement_candidate") for item in result["files"] for t in item["tables"]):
         result["accounts_argv"] = [*read_argv(result, directory), "--accounts"]
-    result.update(files=result["files"][start:end], offset=start, next_cursor=marker,
+    result.update(files=[source_view(item) for item in result["files"][start:end]], offset=start, next_cursor=marker,
                   read_argv=read_argv(result, directory),
                   counts_scope="whole inventory, including sources outside this page")
     for item in result["files"]:

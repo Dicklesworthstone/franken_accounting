@@ -1047,6 +1047,46 @@ class IntakeTests(unittest.TestCase):
         self.assertEqual(page["pdf_search"]["selectors"], [["--pdf-text=copy.pdf", "--find=--inv=5"]])
         self.assertEqual(page["pdf_search"], invoice["pdf_search"])
 
+    def test_cash_reference_views_preserve_whole_scan_across_repeated_reads(self):
+        self.add("bank.csv", "Date,Amount,Currency,Reference\n2026-01-02,10,USD,ONE\n")
+        self.add("bills.csv", "Invoice ID,Invoice Date,Customer,Invoice Total,Currency\nONE,2026-01-02,P,10,USD\n")
+        self.add("ledger.csv", "Entry ID,Date,Account,Amount,Currency,Reference,Party\n"
+                 "A,2026-01-02,1000,10,USD,ONE,P\nA,2026-01-02,4000,-10,USD,ONE,P\n")
+        for n in range(11):
+            self.add(f"doc{n}.txt", f"source {n}")
+        scan = intake.scan(self.root, detail=True, cash_account="1000", bank_positive="credit")
+        snapshot = intake.encoded(scan)
+        self.assertEqual(len(scan["match_candidates"]), 1)
+        self.assertEqual(len(scan["invoice_candidates"]), 1)
+        bank = intake.single_source(scan, "bank.csv")
+        self.assertEqual(len(bank["files"]), 1)
+        self.assertEqual(bank["invoice_candidates"], [])
+        self.assertEqual(len(bank["match_candidates"]), 1)
+        self.assertEqual(intake.encoded(scan), snapshot)
+        with self.assertRaises(intake.Usage):
+            intake.pdf_text_page(scan, self.root, "bills.csv", None, None, None, None)
+        self.assertEqual(intake.encoded(scan), snapshot)
+        triage = intake.inventory_page(scan, self.root, None, triage=True)
+        self.assertEqual(intake.inventory_page(scan, self.root, triage["next_cursor"])["code"], "cursor_mismatch")
+        first = intake.inventory_page(scan, self.root, None)
+        last = intake.inventory_page(scan, self.root, first["next_cursor"])
+        self.assertEqual([f["path"] for f in first["files"] + last["files"]],
+                         [f["path"] for f in scan["files"]])
+        self.assertEqual(last["files"][-1]["path"], "ledger.csv")
+        self.assertEqual(intake.encoded(scan), snapshot)
+        mapping = intake.migration_fields(scan, self.root, "ledger.csv")
+        self.assertEqual(mapping["entries"], 1)
+        marker = last["files"][-1]["group_argv"][-1]
+        group = intake.entry_group(scan, self.root, "ledger.csv", marker)
+        self.assertEqual(group["match_candidates"], scan["match_candidates"])
+        self.assertEqual(group["invoice_candidates"], scan["invoice_candidates"])
+        self.assertEqual(intake.encoded(scan), snapshot)
+        invoice = intake.invoice_page(scan, self.root, None, None, "ONE", None)
+        marker, = invoice["group"]["reference_selector_argv"]
+        cash = intake.reconciliation_page(scan, self.root, None, None, reference_id=marker.partition("=")[2])
+        self.assertEqual([(m["path"], m["row"]) for m in cash["movements"]], [("bank.csv", 2), ("ledger.csv", 2)])
+        self.assertEqual(intake.encoded(scan), snapshot)
+
     def test_cash_reference_pages_keep_offsets_units_and_interpretations_separate(self):
         opts = ["--cash-account=1000", "--bank-positive=credit"]
         header = "Date,Amount,Currency,Reference\n"
