@@ -13,6 +13,11 @@ title cells without loading transactions. Confirm header_row with
 Use --accounts or --account CODE for exact source movements. Append a cell's
 selector_argv to read_argv for the contributing legs, then a leg's selector_argv
 to read_argv for the full entry and any proposed matches.
+Add --dates YYYY-MM-DD..YYYY-MM-DD for one inclusive activity period.
+For independent gross activity checks append --controls PATH and
+--expect-controls SHA256 to read_argv. Supply one external UTF-8 CSV
+row per nonempty account cell. Dates are inclusive and periods within
+one source table must be identical or disjoint. Differences exit 8.
 Declare --cash-account to compare both sides. Use --reconcile unresolved
 for exceptions or --reconcile all for every cited movement.
 Use --reconcile references for totals by exact reference or
@@ -2213,7 +2218,7 @@ def cursor_mismatch():
                 fix="Use the previous next_argv unchanged or restart with the original options and compare manifests.")
 
 
-def movement_cells(files):
+def movement_cells(files, *, split_months=True):
     """Keep independent source populations separate, even when account labels agree."""
     coverage = Counter()
     cells = []
@@ -2232,14 +2237,14 @@ def movement_cells(files):
             grouped = defaultdict(list)
             for row in table["rows"]:
                 # OMES reports month-end activity. Preserve its published period boundaries.
-                period_end = row["date"] if "activity" in item else None
+                period_end = row["date"] if split_months and "activity" in item else None
                 key = (period_end, row["account"], row["unit"], row.get("legal_entity"), row.get("legal_entity_vid"))
                 grouped[key].append(row)
             cells.extend((item, table, rows) for rows in grouped.values())
     return cells, dict(coverage)
 
 
-def movement_summary(result, index, group):
+def movement_summary(result, index, group, dates=None):
     item, table, rows = group
     first = rows[0]
     debits, credits = gross_amounts(rows)
@@ -2252,7 +2257,9 @@ def movement_summary(result, index, group):
         cell["worksheet"] = table["worksheet"]
     if "legal_entity_vid" in first:
         cell["legal_entity_vid"] = first["legal_entity_vid"]
-    if "activity" in item:
+    if dates:
+        cell.update(start=dates[0], end=dates[1])
+    elif "activity" in item:
         cell["period_end"] = first["date"]
     # The index is only a locator. Recheck the complete cited population, including
     # both sides of a zero net, against the original interpretation on every read.
@@ -2262,20 +2269,37 @@ def movement_summary(result, index, group):
     for row in rows:
         digest.update(encoded(row).encode())
     cell["selector_argv"] = [f"--cell={index}.{digest.hexdigest()}"]
+    if dates:
+        cell["selector_argv"].append("--dates=" + "..".join(dates))
     return cell
 
 
-def account_page(result, directory, account, marker, cursor):
-    cells, coverage = movement_cells(result["files"])
+def valid_interval(start, end):
+    return start <= end and day(start, "ISO") == start and day(end, "ISO") == end
+
+
+def account_page(result, directory, account, marker, cursor, dates=None):
+    cells, coverage = movement_cells(result["files"], split_months=not dates)
+    # Keep whole-source admission and the original account index. A period
+    # selects rows only after validation, including for off-page accounts.
+    if dates:
+        cells = [(item, table, [r for r in rows if dates[0] <= r["date"] <= dates[1]])
+                 for item, table, rows in cells]
+        coverage["selected_legs"] = sum(len(rows) for _, _, rows in cells)
     base = read_argv(result, directory)
     page = dict(v=1, manifest_sha256=result["manifest_sha256"], units_sha256=result["units_sha256"],
                 options=result["options"], read_argv=base, coverage=coverage, counts=result["counts"],
                 scope="Source movements only, debit minus credit in minor units. Each table stands alone. "
                       "Period activity groups reconstruct monthly totals. Counts and coverage span the inventory. "
                       "Review exclusions before drawing conclusions. No book balances certified.")
+    date_args = []
+    if dates:
+        page.update(start=dates[0], end=dates[1])
+        date_args = ["--dates=" + "..".join(dates)]
     if marker is None:
-        indices = [i for i, (_, _, rows) in enumerate(cells) if account is None or rows[0]["account"] == account]
-        bounds = page_bounds(result, cursor, ["fa:accounts:v1", account], len(indices))
+        indices = [i for i, (_, _, rows) in enumerate(cells)
+                   if rows and (account is None or rows[0]["account"] == account)]
+        bounds = page_bounds(result, cursor, ["fa:accounts:v1", account, *date_args], len(indices))
         if bounds is None:
             return cursor_mismatch()
         start, end, more = bounds
@@ -2283,9 +2307,11 @@ def account_page(result, directory, account, marker, cursor):
         sources = {cells[i][0]["path"]: cells[i][0] for i in selected}
         view = "--accounts" if account is None else "--account=" + account
         page.update(event="forensic_accounts", account=account, total_cells=len(indices),
-                    cells=[movement_summary(result, i, cells[i]) for i in selected],
+                    cells=[movement_summary(result, i, cells[i], dates) for i in selected],
                     sources={path: item["sha256"] for path, item in sources.items()},
-                    next="Append one cells[].selector_argv to read_argv for the contributing legs.")
+                    next="Append one cells[].selector_argv to read_argv for the contributing legs. "
+                         "For independent activity checks append --controls PATH --expect-controls SHA256 "
+                         "to read_argv. See --help --json for the CSV header.")
         coordinates = {path: item["native_export"]["declared_coordinate"]
                        for path, item in sources.items() if "native_export" in item}
         if coordinates:
@@ -2294,9 +2320,10 @@ def account_page(result, directory, account, marker, cursor):
             page["next"] = "Use --accounts for all eligible codes. Review inventory issues for excluded sources."
     else:
         index = int(marker.partition(".")[0])
-        cell = movement_summary(result, index, cells[index]) if index < len(cells) else None
+        cell = (movement_summary(result, index, cells[index], dates)
+                if index < len(cells) and cells[index][2] else None)
         view = "--cell=" + marker
-        if cell is None or cell["selector_argv"] != [view]:
+        if cell is None or cell["selector_argv"] != [view, *date_args]:
             return dict(v=1, event="error", exit=8, code="cell_mismatch",
                         message="source movement or interpretation changed",
                         fix="Use read_argv and cells[].selector_argv unchanged or restart with --accounts.")
@@ -2310,8 +2337,155 @@ def account_page(result, directory, account, marker, cursor):
                     legs=[dict(cash_links(result, r), selector_argv=["--entry=" + r["entry_id"]])
                           for r in rows[start:end]],
                     next="Append one legs[].selector_argv to read_argv for the complete entry and proposed matches.")
-    page.update(offset=start, next_cursor=more, next_argv=[*base, view, "--cursor", more] if more else None)
+    page.update(offset=start, next_cursor=more, next_argv=[*base, view, *date_args, "--cursor", more] if more else None)
     return page
+
+
+CONTROL_COLUMNS = ("path", "table", "start", "end", "account", "legal_entity", "legal_entity_vid",
+                   "unit", "postings", "debit_minor", "credit_minor")
+
+
+def activity_controls(data):
+    """Load sparse gross activity. Each source table has its own fiscal calendar."""
+    expected = {}
+    intervals = defaultdict(set)
+    try:
+        reader = csv.reader(io.StringIO(data.decode("utf-8-sig"), newline=""), strict=True)
+        if tuple(next(reader, ())) != CONTROL_COLUMNS:
+            raise Usage("invalid activity control header", "Use UTF-8 CSV with header " + ",".join(CONTROL_COLUMNS))
+        for row in reader:
+            if len(expected) >= MAX_ROWS:
+                raise Usage("too many control cells", "Split the complete source and controls into smaller batches.")
+            if (len(row) != len(CONTROL_COLUMNS) or any("\0" in field for field in row)
+                    or not all(row[i].strip() for i in (0, 1, 4, 7))
+                    or not valid_interval(row[2], row[3]) or (row[5] and row[6])
+                    or (row[6] and not re.fullmatch("[0-9a-f]{32}", row[6]))
+                    or not re.fullmatch("[1-9][0-9]{0,5}", row[8]) or int(row[8]) > MAX_ROWS
+                    or any(not re.fullmatch("0|[1-9][0-9]{0,43}", field) for field in row[9:])
+                    or row[9:] == ["0", "0"]):
+                raise Usage(f"invalid activity control ending on line {reader.line_num}",
+                            "Use one nonempty cell, inclusive YYYY-MM-DD dates, at most one entity identifier, "
+                            "positive posting count and unsigned integer gross amounts in minor units.")
+            key = tuple(row[:8])
+            if key in expected:
+                raise Usage(f"duplicate activity control ending on line {reader.line_num}",
+                            "Supply one independently totaled row per source, period, account, entity and unit.")
+            expected[key] = (tuple(map(int, row[8:])), reader.line_num)
+            intervals[key[:2]].add((key[3], key[2]))
+    except (UnicodeError, csv.Error):
+        raise Usage("unreadable activity controls", "Supply a well-formed UTF-8 CSV with one header.") from None
+    if not expected:
+        raise Usage("empty activity controls", "Supply independent gross totals for every nonempty ledger cell.")
+    calendars = {}
+    for source, periods in intervals.items():
+        ordered = sorted(periods)
+        if any(a[0] >= b[1] for a, b in zip(ordered, ordered[1:])):
+            raise Usage("overlapping activity periods", "Use disjoint inclusive periods within each source table.")
+        calendars[source] = ordered
+    return expected, calendars
+
+
+def observed_activity(files, calendars):
+    # Use the same unsplit indices as --dates. Never rescan a table for each period.
+    cells, coverage = movement_cells(files, split_months=False)
+    for item in files:
+        if "activity" in item:
+            for table in item["tables"]:
+                for end, start in calendars.get((item["path"], table["name"]), ()):
+                    last = date.fromisoformat(end)
+                    if not start.endswith("-01") or last.day != calendar.monthrange(last.year, last.month)[1]:
+                        raise Usage("activity controls split a monthly aggregate",
+                                    "Use complete calendar months for monthly totals or supply dated transactions.")
+    observed = {}
+    for index, (item, table, rows) in enumerate(cells):
+        source = (item["path"], table["name"])
+        periods = calendars.get(source, ())
+        grouped = defaultdict(list)
+        for row in rows:
+            when = row["date"]
+            i = bisect_left(periods, (when,))
+            # A gap in the supplied calendar must still show up as extra activity.
+            if i < len(periods) and periods[i][1] <= when:
+                end, start = periods[i]
+            else:
+                start, end = (when[:8] + "01" if "activity" in item else when), when
+            grouped[start, end].append(row)
+        first = rows[0]
+        for interval, legs in grouped.items():
+            key = (*source, *interval, first["account"], first.get("legal_entity", ""),
+                   first.get("legal_entity_vid", ""), first["unit"])
+            observed[key] = ((len(legs), *gross_amounts(legs)), index, (item, table, legs))
+    return observed, coverage
+
+
+def activity_amounts(values):
+    postings, debit, credit = values
+    return dict(postings=postings, debit_minor=str(debit), credit_minor=str(credit), net_minor=str(debit - credit))
+
+
+def control_page(result, directory, path, pin, cursor):
+    try:
+        if not stat.S_ISREG(path.lstat().st_mode):
+            raise ValueError
+        (_, data), = sources(path)
+    except (OSError, ValueError):
+        raise Usage("unreadable activity controls", "Use a regular external CSV file of at most 64 MiB.") from None
+    if hashlib.sha256(data).hexdigest() != pin:
+        return dict(v=1, event="error", exit=8, code="controls_mismatch", message="activity control bytes changed",
+                    fix="Verify the original control file and its independently retained --expect-controls SHA-256.")
+    if any(item["sha256"] == pin for item in result["files"]):
+        raise Usage("activity controls included in evidence",
+                    "Keep the independent controls outside the evidence inventory and rescan.")
+    expected, calendars = activity_controls(data)
+    observed, coverage = observed_activity(result["files"], calendars)
+    differences = []
+    totals = dict(expected=len(expected), observed=len(observed), matched=0, changed=0, missing=0, extra=0)
+    for key in sorted(expected.keys() | observed.keys()):
+        if key in expected and key in observed and expected[key][0] == observed[key][0]:
+            totals["matched"] += 1
+            continue
+        status = "missing" if key not in observed else "extra" if key not in expected else "changed"
+        totals[status] += 1
+        differences.append((key, status))
+    bounds = page_bounds(result, cursor, ["fa:activity-controls:v1", pin], len(differences))
+    if bounds is None:
+        return cursor_mismatch()
+    offset, end, more = bounds
+    selected = []
+    for key, status in differences[offset:end]:
+        record = dict(zip(CONTROL_COLUMNS[:8], key, strict=True), status=status, expected=None, observed=None)
+        wanted = actual = (0, 0, 0)
+        if key in expected:
+            wanted, line = expected[key]
+            record.update(expected=activity_amounts(wanted), control_line_end=line)
+        if key in observed:
+            actual, index, group = observed[key]
+            cell = movement_summary(result, index, group, key[2:4])
+            record.update(observed=activity_amounts(actual), sha256=group[0]["sha256"], scale=cell["scale"],
+                          selector_argv=cell["selector_argv"])
+        record["delta"] = activity_amounts([a - b for a, b in zip(actual, wanted)])
+        selected.append(record)
+    base = read_argv(result, directory)
+    if (result["counts"]["issues"].get("unreadable_table") or coverage.get("excluded_ledger_tables")
+            or coverage.get("unresolved_tables")):
+        status = "incomplete"
+        action = "Append --issues=all to read_argv to resolve excluded or unreadable tables first."
+    elif differences:
+        status = "mismatch"
+        action = ("Follow next_argv and append a difference's selector_argv to read_argv for its legs. "
+                  "Check missing cells against the cited control lines.")
+    else:
+        status = "matched"
+        action = "Review inventory coverage and independent control provenance before using these totals."
+    return dict(v=1, event="forensic_controls", status=status, exit=0 if status == "matched" else 8,
+                manifest_sha256=result["manifest_sha256"], units_sha256=result["units_sha256"],
+                controls_sha256=pin, options=result["options"], read_argv=base, counts=result["counts"],
+                coverage=coverage, totals=totals, differences=selected, offset=offset, next_cursor=more,
+                next_argv=[*base, "--controls", str(path.absolute()), "--expect-controls", pin,
+                           "--cursor", more] if more else None,
+                scope="Nonempty ledger activity only. Deltas are observed minus expected. Dates are inclusive. "
+                      "Monthly rows represent aggregates. No verification of control authority or book balances.",
+                next=action)
 
 
 def cash_group_id(result, row):
@@ -2882,7 +3056,8 @@ def inventory_page(result, directory, cursor, *, triage=False):
                       "--issues=CODE to read_argv. Append files[].selector_argv.file or one "
                       "files[].tables[].selector_argv.entries[] to read_argv. Run group_argv for eight complete "
                       "entries. For workbooks and delimited ledgers use tables[].group_argv. "
-                      "Use accounts_argv for source movements, invoices_argv for invoice review, "
+                      "Use accounts_argv for source movements or append --controls PATH --expect-controls SHA256 "
+                      "to read_argv for independent period checks. Use invoices_argv for invoice review, "
                       "bank_preview for a statement against a draft, "
                       "bank_layout for a download with independent statement controls, "
                       "text_argv for local PDF text, or scan_argv for a public exhibit. Pass arrays without a shell.")
@@ -3011,6 +3186,12 @@ def main(argv=None):
     pages.add_argument("--accounts", action="store_true", help="page debits, credits and net by source and account")
     pages.add_argument("--account", help="same as --accounts for one exact account code, across entities and units")
     pages.add_argument("--cell", help="read a source movement's legs via read_argv + cells[].selector_argv")
+    pages.add_argument("--controls", type=Path, metavar="PATH",
+                       help="compare independent activity via read_argv and --expect-controls SHA256. "
+                            "Supply a UTF-8 CSV outside the inventory with header " + ",".join(CONTROL_COLUMNS))
+    parser.add_argument("--expect-controls", metavar="SHA256", help="pin independent activity control bytes")
+    parser.add_argument("--dates", metavar="START..END",
+                        help="inclusive ISO dates for --accounts, --account or --cell, e.g. 2025-01-26..2025-02-22")
     pages.add_argument("--issues", help="page --issues=all or a code from counts.issues, including balance_gap "
                        "for arithmetic and statement_discontinuity for sequence breaks")
     pages.add_argument("--import-fields", metavar="PATH", help="inspect one proposed CSV mapping via import_fields_argv")
@@ -3068,6 +3249,21 @@ def main(argv=None):
         movements = args.pop("accounts") or account is not None or cell is not None
         group = args.pop("group")
         table = args.pop("table")
+        dates = args.pop("dates")
+        if dates is not None:
+            dates = dates.split("..")
+            if not movements or len(dates) != 2 or not valid_interval(*dates):
+                raise Usage("invalid --dates selection",
+                            "Use --dates YYYY-MM-DD..YYYY-MM-DD with --accounts, --account or --cell.")
+        controls = args.pop("controls")
+        control_pin = args.pop("expect_controls")
+        check_digest("--expect-controls", control_pin, "activity control SHA-256")
+        if controls is not None or control_pin is not None:
+            if (controls is None or not control_pin or not expected or not args["expect_units"]
+                    or entry is not None or target is not None or args["detail"] or group is not None):
+                raise Usage("activity comparison requires pinned sources, units and controls in a separate view",
+                            "Append --controls PATH --expect-controls SHA256 to the original inventory read_argv.")
+            args["detail"] = True
         if invoice_group is not None:
             check_digest("--invoice-group", invoice_group, "invoice_review.group_selector_argv")
         if reference is not None and (not reference.strip() or len(reference) > 512):
@@ -3109,8 +3305,10 @@ def main(argv=None):
             result = pdf_text_page(result, args["directory"], pdf, query, page, expected_text, cursor)
         elif issues is not None:
             result = issue_page(result, args["directory"], issues, cursor)
+        elif controls is not None:
+            result = control_page(result, args["directory"], controls, control_pin, cursor)
         elif movements:
-            result = account_page(result, args["directory"], account, cell, cursor)
+            result = account_page(result, args["directory"], account, cell, cursor, dates)
         elif cash_view:
             result = reconciliation_page(result, args["directory"], review, cursor, cash_group, cash_reference)
         elif billing:

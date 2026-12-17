@@ -3046,6 +3046,37 @@ complete entry. Follow `next_argv` for more cells or legs. Check `coverage`
 and `counts.issues` for exclusions. Exports can overlap. These movements
 alone cannot establish a book balance.
 
+Add `--dates=2025-01-26..2025-02-22` to `--accounts` or `--account=CODE`
+to inspect an inclusive date range. The selector preserves the dates across
+leg pages. Monthly aggregates use their derived month end. Intake checks
+the entire source for errors before selecting rows.
+
+To compare against independent gross activity, append
+`--controls PATH --expect-controls SHA256` to the inventory’s `read_argv`.
+Use the retained digest of a separate UTF-8 CSV outside the evidence directory.
+For example, a two-leg sale has these controls.
+
+```csv
+path,table,start,end,account,legal_entity,legal_entity_vid,unit,postings,debit_minor,credit_minor
+journal.csv,csv,2025-01-26,2025-02-22,1000,,,USD,1,1946,0
+journal.csv,csv,2025-01-26,2025-02-22,4000,,,USD,1,0,1946
+```
+
+Use the relative source path and table name from intake. Supply one row
+per nonempty cell, including cells with zero net activity. Use the source
+entity code or native entity VID when present. Amounts are unsigned integers
+at the pinned currency scale. Use disjoint inclusive periods within each
+source table and whole calendar months for monthly exports.
+
+`forensic_controls` compares all eligible ledger tables. Exit 8 means a
+failed pin, incomplete coverage or a difference. Inspect `status`, `totals`
+and `counts.issues`. Follow `next_argv` until null even on exit 8. Deltas
+are observed minus expected. Append a difference’s `selector_argv` to
+`read_argv` for its source legs. Missing activity points to the control
+record’s final line. A match establishes agreement on these cells only.
+The reviewer still needs to establish the source population, control
+authority and any findings.
+
 For invoices, run `invoices_argv` for exceptions first or append
 `--invoice=NUMBER` to `read_argv` for an exact reference. Follow a row's
 `invoice_review.group_selector_argv` with `read_argv` to see competing

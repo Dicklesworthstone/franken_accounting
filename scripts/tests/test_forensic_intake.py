@@ -11,6 +11,7 @@ import tempfile
 import tomllib
 import unittest
 import zipfile
+from decimal import Decimal
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -119,7 +120,9 @@ class IntakeTests(unittest.TestCase):
                 self.assertEqual(set(event["mutually_exclusive"][1]["flags"]),
                                  {"--accounts", "--account", "--cell", "--reconcile", "--cash-group", "--issues",
                                   "--invoices", "--invoice", "--invoice-group", "--pdf-text", "--import-fields",
-                                  "--triage", "--cash-reference"})
+                                  "--triage", "--cash-reference", "--controls"})
+                self.assertIn("--expect-controls", event["flags"]["--controls"]["help"])
+                self.assertIn("--dates", event["flags"])
                 self.assertTrue(event["flags"]["--columns"]["repeatable"])
                 self.assertIn("--expect-text", event["flags"])
                 self.assertEqual(event["flags"]["--invoices"]["choices"], ["unresolved", "all"])
@@ -844,6 +847,173 @@ class IntakeTests(unittest.TestCase):
         zero, = [c for c in result["cells"] if c["net_minor"] == "0"]
         self.assertEqual((zero["first_date"], zero["last_date"], zero["entries"]), ("2025-01-01", "2025-01-02", 2))
         self.assertEqual(self.run_cli("--account=CASH")["cells"], [])
+
+    def control_args(self, rows):
+        # The reviewer supplies an independent file outside the evidence inventory.
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        control = folder / "trial activity.csv"
+        with control.open("x", encoding="utf-8", newline="") as out:
+            writer = csv.writer(out)
+            writer.writerow("path table start end account legal_entity legal_entity_vid unit postings "
+                            "debit_minor credit_minor".split())
+            writer.writerows(rows)
+        return ["--controls", str(control), "--expect-controls", hashlib.sha256(control.read_bytes()).hexdigest()]
+
+    def test_irregular_period_controls_detect_balanced_date_shift_and_drill_to_exact_entry(self):
+        self.add("journal.csv", "Journal ID,Posting Date,Account,Amount,Currency\n"
+                 "A,2025-01-25,cash,1.00,USD\nA,2025-01-25,sales,-1.00,USD\n"
+                 "B,2025-01-26,cash,2.00,USD\nB,2025-01-26,sales,-2.00,USD\n"
+                 "C,2025-02-15,cash,4.00,USD\nC,2025-02-15,sales,-4.00,USD\n")
+        first, second = ("2024-12-29", "2025-01-25"), ("2025-01-26", "2025-02-22")
+        controls = [["journal.csv", "csv", *period, code, "", "", "USD", count, debit, credit]
+                    for period, count, cents in ((first, 2, 300), (second, 1, 400))
+                    for code, debit, credit in (("cash", cents, 0), ("sales", 0, cents))]
+        whole = self.run_cli("--accounts")
+        self.assertEqual([c["net_minor"] for c in whole["cells"]], ["700", "-700"])
+        args = self.control_args(controls)
+        report = self.follow_intake(whole["read_argv"] + args, 8)
+        self.assertEqual((report["event"], report["status"], report["controls_sha256"]),
+                         ("forensic_controls", "mismatch", args[-1]))
+        self.assertEqual(report["totals"], dict(expected=4, observed=4, matched=0, changed=4, missing=0, extra=0))
+        cash, = [c for c in report["differences"] if c["account"] == "cash" and c["start"] == second[0]]
+        self.assertEqual(cash["delta"], dict(postings=1, debit_minor="200", credit_minor="0", net_minor="200"))
+        detail = self.follow_intake(report["read_argv"] + cash["selector_argv"])
+        self.assertEqual([leg["entry_id"] for leg in detail["legs"]], ["B", "C"])
+        self.assertEqual(detail["cell"]["debit_minor"], "600")
+        entry = self.follow_intake(detail["read_argv"] + detail["legs"][0]["selector_argv"])
+        self.assertEqual([r["row"] for r in entry["groups"][0]["legs"]], [4, 5])
+        period = self.run_cli("--dates=" + "..".join(second), "--account=cash")
+        self.assertEqual(period["cells"], [detail["cell"]])
+        # Even changing only a boundary that leaves membership unchanged invalidates the citation.
+        drift = [a.replace(second[1], "2025-02-23") for a in cash["selector_argv"]]
+        self.assertEqual(self.follow_intake(report["read_argv"] + drift, 8)["code"], "cell_mismatch")
+
+    def test_omes_controls_from_original_columns_and_paged_source_record_recovery(self):
+        # Independent of the native preparer's grouping, date and money functions.
+        source = intake.oklahoma_gl.DATA_DIR / "source.csv"
+        self.add("agency.csv", source.read_bytes())
+        periods = {"10": ("2024-04-01", "2024-04-30"), "11": ("2024-05-01", "2024-05-31"),
+                   "12": ("2024-06-01", "2024-06-30")}
+        expected = {}
+        with source.open(encoding="cp1252", newline="") as stream:
+            for number, row in enumerate(csv.DictReader(stream), 1):
+                cents = Decimal(row["SUM(L.POSTED_TOTAL_AMT)"]) * 100
+                self.assertEqual(cents, int(cents))
+                if cents:
+                    expected.setdefault((row["ACCOUNTING_PERIOD"], row["ACCOUNT"]), {})[number] = int(cents)
+        controls = [["agency.csv", "monthly_activity", *periods[period], account, "", "", "USD", len(amounts),
+                     sum(max(x, 0) for x in amounts.values()), sum(max(-x, 0) for x in amounts.values())]
+                    for (period, account), amounts in sorted(expected.items())]
+        base = self.run_cli("--triage")["read_argv"]
+        match = self.follow_intake(base + self.control_args(controls))
+        self.assertEqual((match["status"], match["totals"]["matched"], match["differences"]), ("matched", 12, []))
+        self.assertEqual((match["counts"]["rows"], match["coverage"]["included_legs"]), (312, 306))
+        self.assertEqual(controls[0][4:], ["101000", "", "", "USD", 68, 734751321, 1558520183])
+        controls[0][-2] += 1
+        report = self.follow_intake(base + self.control_args(controls), 8)
+        self.assertEqual(report["totals"]["matched"], 11)
+        diff, = report["differences"]
+        self.assertEqual((diff["delta"]["debit_minor"], diff["control_line_end"]), ("-1", 2))
+        # Recover every contributing record from a fresh process using only the receipt.
+        recovered = {}
+        argv = report["read_argv"] + diff["selector_argv"]
+        while argv:
+            page = self.follow_intake(argv)
+            self.assertEqual(page["offset"], len(recovered))
+            self.assertEqual((page["start"], page["end"]), periods["10"])
+            for leg in page["legs"]:
+                record = leg["source"]["selected_record"]
+                self.assertNotIn(record, recovered)
+                self.assertEqual(record + 1, leg["row"])
+                recovered[record] = int(leg["signed_minor"])
+            argv = page["next_argv"]
+        self.assertEqual(recovered, expected["10", "101000"])
+        for row in controls:
+            if row[2] == "2024-04-01":
+                row[2] = "2024-04-02"
+        partial = self.follow_intake(base + self.control_args(controls), 2)
+        self.assertIn("complete calendar months", partial["fix"])
+
+    def test_control_coverage_cannot_net_opposite_errors_across_sources_or_ignore_unresolved_tables(self):
+        self.add("a.csv", LEDGER)
+        self.add("b.csv", LEDGER.replace("J1,", "J2,").replace("19.46", "19.47"))
+        rows = [[path, "csv", "2025-03-01", "2025-03-31", code, "", "", "USD", 1, debit, credit]
+                for path, amount in (("a.csv", 1946), ("b.csv", 1947))
+                for code, debit, credit in (("1000", amount, 0), ("4000", 0, amount))]
+        base = self.run_cli()["read_argv"]
+        swapped = [["b.csv" if r[0] == "a.csv" else "a.csv", *r[1:]] for r in rows]
+        wrong = self.follow_intake(base + self.control_args(swapped), 8)
+        self.assertEqual([d["delta"]["net_minor"] for d in wrong["differences"]], ["-1", "1", "1", "-1"])
+        pin = self.control_args(rows)
+        self.assertEqual(self.follow_intake(base + pin)["status"], "matched")
+        self.add("unknown.csv", "Account,Missing Column\n900,x\n")
+        incomplete = self.follow_intake(self.run_cli()["read_argv"] + pin, 8)
+        self.assertEqual((incomplete["status"], incomplete["differences"]), ("incomplete", []))
+        self.assertEqual(incomplete["coverage"]["unresolved_tables"], 1)
+
+    def test_control_union_keeps_zero_net_count_only_missing_extra_and_excluded_sources(self):
+        self.add("first.csv", "Entry ID,Date,Account,Entity,Amount,Currency\n"
+                 "A,2025-02-01,a,X,90071992547409.93,USD\nA,2025-02-01,b,X,-90071992547409.93,USD\n"
+                 "B,2025-02-02,b,X,90071992547409.93,USD\nB,2025-02-02,a,X,-90071992547409.93,USD\n"
+                 "C,2025-03-01,a,Y,0.100,KWD\nC,2025-03-01,b,Y,-0.100,KWD\n")
+        common = ["first.csv", "csv", "2025-02-01", "2025-02-28"]
+        amount = 9007199254740993
+        args = self.control_args([[*common, "a", "X", "", "USD", 2, amount - 1, amount - 1],
+                                  [*common, "b", "X", "", "USD", 3, amount, amount],
+                                  [*common, "b", "Y", "", "KWD", 1, 0, 100]])
+        result = self.follow_intake(self.run_cli()["read_argv"] + args, 8)
+        self.assertEqual(result["totals"], dict(expected=3, observed=4, matched=0, changed=2, missing=1, extra=2))
+        gross, count, missing, *extras = result["differences"]
+        self.assertEqual(gross["delta"], dict(postings=0, debit_minor="1", credit_minor="1", net_minor="0"))
+        self.assertEqual(count["delta"], dict(postings=-1, debit_minor="0", credit_minor="0", net_minor="0"))
+        self.assertIsNone(missing["observed"])
+        self.assertNotIn("selector_argv", missing)
+        self.assertEqual([(c["start"], c["end"], c["expected"], c["unit"]) for c in extras],
+                         [("2025-03-01", "2025-03-01", None, "KWD")] * 2)
+        self.add("broken.csv", LEDGER.splitlines()[0] + "\nJ2,2025-03-01,1000,19.46,,USD,P1,no credit\n")
+        blocked = self.follow_intake(self.run_cli()["read_argv"] + args, 8)
+        self.assertEqual((blocked["status"], blocked["coverage"]["excluded_ledger_tables"]), ("incomplete", 1))
+        self.assertIn("--issues", blocked["next"])
+
+    def test_control_pages_bind_all_inputs_and_never_drop_a_balanced_missing_entry(self):
+        ledger = self.add("book.csv", LEDGER)
+        good = [["book.csv", "csv", "2025-03-01", "2025-03-31", account, "", "", "USD", 1, d, c]
+                for account, d, c in (("1000", 1946, 0), ("4000", 0, 1946))]
+        base = self.run_cli()["read_argv"]
+        self.assertEqual(self.follow_intake(base + self.control_args(good))["status"], "matched")
+        absent = [[*row[:4], f"missing{i}-{row[4]}", *row[5:]] for i in range(7) for row in good]
+        args = self.control_args(good + absent)
+        report = self.follow_intake(base + args, 8)
+        self.assertEqual((len(report["differences"]), report["totals"]["missing"]), (12, 14))
+        more = self.follow_intake(report["next_argv"], 8)
+        self.assertEqual((more["offset"], more["next_argv"], more["totals"]), (12, None, report["totals"]))
+        self.assertEqual({r["account"] for r in report["differences"] + more["differences"]},
+                         {r[4] for r in absent})
+        cursor = ["--cursor", report["next_cursor"]]
+        changed = self.control_args(good + absent[::-1])
+        for command in (base + changed + cursor, base + args + ["--unit=USD"] + cursor, base + ["--accounts"] + cursor):
+            self.assertEqual(self.follow_intake(command, 8)["code"], "cursor_mismatch")
+        self.assertEqual(self.follow_intake(base + args[:-1] + ["0" * 64], 8)["code"], "controls_mismatch")
+        with ledger.open("a") as out:
+            out.write("J2,2025-04-01,1000,1,,USD,P2,z\nJ2,2025-04-01,4000,,1,USD,P2,z\n")
+        self.assertEqual(self.follow_intake(report["next_argv"], 8)["code"], "manifest_mismatch")
+
+    def test_activity_controls_refuse_malformed_or_unpinned_comparisons(self):
+        self.add("book.csv", LEDGER)
+        base = self.run_cli()["read_argv"]
+        row = ["book.csv", "csv", "2025-03-01", "2025-03-31", "1000", "", "", "USD", 1, 1946, 0]
+        for rows in ([], [row, row], [row[:-1]], [row + ["surplus"]], [[*row[:-1], "0.0"]],
+                     [[*row[:-2], "-1", 0]], [[*row[:-3], 0, 10, 0]], [[*row[:-2], 0, 0]],
+                     [[*row[:2], "2025-02-29", *row[3:]]],
+                     [row, [*row[:2], "2025-03-31", "2025-04-30", *row[4:]]]):
+            error = self.follow_intake(base + self.control_args(rows), 2)
+            self.assertIn("activit", error["message"])
+            self.assertTrue(error["fix"])
+        args = self.control_args([row])
+        for command in (args[:2], args[2:], [*args, "--detail"], [*args, "--dates=2025-03-01..2025-03-31"],
+                        ["--account=1000", "--dates=2025-03-31..2025-03-01"]):
+            self.assertEqual(self.follow_intake(base + command, 2)["event"], "error")
+        self.assertIn("read_argv", self.run_cli(*args, exit_code=2)["fix"])
 
     def test_account_pagination_binds_scope_and_drills_interleaved_legs_to_whole_entries(self):
         # Same two accounts appear in 13 legs each. Other codes require a second index page.
