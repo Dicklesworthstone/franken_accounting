@@ -1206,32 +1206,70 @@ fn substrate_row_storage_and_txn_budget_errors_return_catalog_refusals_never_exi
         assert_eq!(refusal.code, expected_code);
         assert_eq!(refusal.exit, expected_exit);
         assert!(!refusal.fix.is_empty());
+        assert_eq!(err.fix_hint().as_deref(), Some(refusal.fix.as_str()));
     }
-    assert_eq!(
-        BookError::Registers(fa_registers::RegisterError::Overflow).exit(),
-        fa_journal::exit::REFUSAL
-    );
-    assert_eq!(
-        BookError::Lantern(fa_lantern::LanternError::Register(
-            fa_registers::RegisterError::Overflow
-        ))
-        .exit(),
-        fa_journal::exit::REFUSAL
-    );
-    assert_eq!(
-        BookError::Registers(fa_registers::RegisterError::StaleFold).exit(),
-        fa_journal::exit::CONFLICT
-    );
-    assert_eq!(
-        BookError::Lantern(fa_lantern::LanternError::Register(
-            fa_registers::RegisterError::StaleFold
-        ))
-        .exit(),
-        fa_journal::exit::CONFLICT
-    );
+    for (err, expected_exit, expected_hint) in [
+        (
+            BookError::NoBook,
+            fa_journal::exit::ENVIRONMENT,
+            "fa book create",
+        ),
+        (
+            BookError::KeyFile("missing key file".into()),
+            fa_journal::exit::ENVIRONMENT,
+            "--keys",
+        ),
+        (
+            BookError::Registers(fa_registers::RegisterError::Overflow),
+            fa_journal::exit::REFUSAL,
+            "i128",
+        ),
+        (
+            BookError::Lantern(fa_lantern::LanternError::Register(
+                fa_registers::RegisterError::Overflow,
+            )),
+            fa_journal::exit::REFUSAL,
+            "i128",
+        ),
+        (
+            BookError::Registers(fa_registers::RegisterError::StaleFold),
+            fa_journal::exit::CONFLICT,
+            "--known-at",
+        ),
+        (
+            BookError::Lantern(fa_lantern::LanternError::Register(
+                fa_registers::RegisterError::StaleFold,
+            )),
+            fa_journal::exit::CONFLICT,
+            "--known-at",
+        ),
+        (
+            BookError::Registers(fa_registers::RegisterError::InvalidSelection(
+                "unknown period".into(),
+            )),
+            fa_journal::exit::USAGE,
+            "fa period list",
+        ),
+        (
+            BookError::Lantern(fa_lantern::LanternError::Unregistered {
+                procedure: "nope.proc".into(),
+            }),
+            fa_journal::exit::USAGE,
+            "fa procedure list",
+        ),
+    ] {
+        assert_eq!(err.exit(), expected_exit, "{err}");
+        let hint = err
+            .fix_hint()
+            .unwrap_or_else(|| panic!("expected actionable fix_hint for {err}"));
+        assert!(
+            hint.contains(expected_hint),
+            "expected `{expected_hint}` in fix_hint `{hint}` for {err}"
+        );
+    }
 
     // Planted negative controls: genuine corruption or empty-batch errors stay exit 5
-    // across direct, Registers, and Lantern wrappers.
+    // with no fabricated fix hint across direct, Registers, and Lantern wrappers.
     for genuine in [
         BookError::Kernel(fa_journal::KernelError::Corrupt("damaged row".into())),
         BookError::Kernel(fa_journal::KernelError::Write(WriteError::EmptyBatch)),
@@ -1250,6 +1288,10 @@ fn substrate_row_storage_and_txn_budget_errors_return_catalog_refusals_never_exi
     ] {
         assert_eq!(genuine.exit(), fa_journal::exit::FOUNDATION);
         assert!(genuine.refusal().is_none());
+        assert!(
+            genuine.fix_hint().is_none(),
+            "must not fabricate fix for {genuine}"
+        );
     }
 }
 

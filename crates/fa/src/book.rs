@@ -594,6 +594,53 @@ impl BookError {
             _ => None,
         }
     }
+
+    /// Actionable recovery hint for CLI, daemon, and MCP surfaces (plan §15.3,
+    /// `A6` "errors that name the fix"). Returns `None` for genuine storage,
+    /// corruption, or runtime failures where guessing a fix would be misleading.
+    #[must_use]
+    pub fn fix_hint(&self) -> Option<String> {
+        if let Some(refusal) = self.refusal() {
+            return Some(refusal.fix);
+        }
+        match self {
+            Self::NoBook => Some(
+                "run `fa book create --book <dir> --name <name> --base-unit <unit>` first, or pass `--book <existing-dir>`"
+                    .into(),
+            ),
+            Self::KeyFile(_) => Some(
+                "verify `--keys <path>` exists, is readable (mode 0600), and contains a valid key file"
+                    .into(),
+            ),
+            Self::Registers(fa_registers::RegisterError::StaleFold)
+            | Self::Lantern(fa_lantern::LanternError::Register(
+                fa_registers::RegisterError::StaleFold,
+            )) => Some(
+                "retry against the current book frontier, or pass an explicit `--known-at <seq>`"
+                    .into(),
+            ),
+            Self::Registers(fa_registers::RegisterError::InvalidSelection(_))
+            | Self::Lantern(fa_lantern::LanternError::Register(
+                fa_registers::RegisterError::InvalidSelection(_),
+            )) => Some(
+                "check the requested period, account, unit, or `--known-at` sequence with `fa book info --json` and `fa period list --json`"
+                    .into(),
+            ),
+            Self::Registers(fa_registers::RegisterError::Overflow)
+            | Self::Lantern(fa_lantern::LanternError::Register(
+                fa_registers::RegisterError::Overflow,
+            )) => Some(
+                "narrow the query scope (period, account, or `--known-at` sequence) so aggregated totals stay within exact i128 range"
+                    .into(),
+            ),
+            Self::Context(_) => Some(
+                "retry the command or raise the operation timeout if the request was cancelled"
+                    .into(),
+            ),
+            Self::Lantern(le) => le.fix_hint(),
+            _ => None,
+        }
+    }
 }
 
 fn query_budget_detail(error: &fgdb::QueryError) -> Option<String> {

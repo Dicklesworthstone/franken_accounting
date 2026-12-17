@@ -453,3 +453,106 @@ fn statement_render_and_demo_verification_failures_preserve_exit_classes() {
         Fail::Book(BookError::NoBook)
     ));
 }
+
+#[test]
+fn book_error_surfaces_actionable_fix_hints_and_withholds_them_on_corruption() {
+    let argv = vec!["book".to_string(), "info".to_string(), "--json".to_string()];
+    let runtime = asupersync::runtime::RuntimeBuilder::new()
+        .build()
+        .expect("runtime");
+    let cancelled_root = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+    cancelled_root.set_cancel_requested(true);
+    let cancelled_err = cancelled_root
+        .checkpoint()
+        .expect_err("cancelled context must fail checkpoint");
+
+    for (error, expected_exit, expected_fix_fragment) in [
+        (BookError::NoBook, exit::ENVIRONMENT, "fa book create"),
+        (
+            BookError::KeyFile("permission denied".into()),
+            exit::ENVIRONMENT,
+            "--keys",
+        ),
+        (
+            BookError::Registers(fa_registers::RegisterError::StaleFold),
+            exit::CONFLICT,
+            "--known-at",
+        ),
+        (
+            BookError::Registers(fa_registers::RegisterError::InvalidSelection(
+                "unknown period FY2099-P01".into(),
+            )),
+            exit::USAGE,
+            "fa period list",
+        ),
+        (
+            BookError::Registers(fa_registers::RegisterError::Overflow),
+            exit::REFUSAL,
+            "i128",
+        ),
+        (
+            BookError::Lantern(fa_lantern::LanternError::Unregistered {
+                procedure: "nope.proc".into(),
+            }),
+            exit::USAGE,
+            "fa procedure list",
+        ),
+        (
+            BookError::Context(Box::new(cancelled_err)),
+            exit::FOUNDATION,
+            "retry",
+        ),
+    ] {
+        let (code, captured) = book_error(&argv, error, true);
+        assert_eq!(code, expected_exit);
+        let line = captured
+            .stdout
+            .lines()
+            .next()
+            .expect("robot error NDJSON line");
+        assert!(
+            line.contains("\"event\":\"error\""),
+            "expected robot error event: {line}"
+        );
+        assert!(
+            line.contains(expected_fix_fragment),
+            "expected fix fragment `{expected_fix_fragment}` in {line}"
+        );
+        assert!(
+            !line.contains("\"fix\":null"),
+            "expected non-null fix in {line}"
+        );
+    }
+
+    // Planted negative controls: genuine corruption / drift / runtime failures must emit `"fix":null`.
+    for (error, expected_exit) in [
+        (
+            BookError::Registers(fa_registers::RegisterError::ProjectionDrift(
+                "corrupted register cell".into(),
+            )),
+            exit::FOUNDATION,
+        ),
+        (
+            BookError::Kernel(fa_journal::KernelError::Corrupt(
+                "invalid stored entry".into(),
+            )),
+            exit::FOUNDATION,
+        ),
+        (
+            BookError::Runtime("worker thread panicked".into()),
+            exit::ENVIRONMENT,
+        ),
+    ] {
+        let (code, captured) = book_error(&argv, error, true);
+        assert_eq!(code, expected_exit);
+        let line = captured
+            .stdout
+            .lines()
+            .next()
+            .expect("robot error NDJSON line");
+        assert!(
+            line.contains("\"fix\":null"),
+            "corruption/runtime error must not invent a fix hint: {line}"
+        );
+    }
+}

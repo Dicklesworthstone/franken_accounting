@@ -1827,10 +1827,7 @@ fn finish(out: &Out, result: Result<(), Fail>) -> u8 {
                 }
             } else {
                 let code = e.exit();
-                let fix = match &e {
-                    BookError::Lantern(le) => le.fix_hint(),
-                    _ => None,
-                };
+                let fix = e.fix_hint();
                 Failure {
                     exit: code,
                     refusal_id: None,
