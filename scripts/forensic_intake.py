@@ -38,6 +38,8 @@ to return to the automatic interpretation.
 For mixed exports, columns_template.options can override unit, date_order,
 bank_positive or bank_decimal for that file and table only. Confirm any
 direction_check against the original statement before using its proposal.
+For grouped CSV or delimited amounts, review number_formats and set
+options.number_format to 1,234.56 or 1.234,56. Parentheses mean negative.
 For unsigned amounts review columns_template.side and confirm both markers.
 Use files[].import_fields_argv for a compact migration proposal. A recognized
 CSV layout may also offer native_fields_argv for a specific source system.
@@ -266,11 +268,17 @@ COLUMNS_HELP = ('Reviewed header choices, repeat once per source and table. '
                 'JSON {"sha256":"<file sha256>","table":"<table name>","fields":{"entry_id":"Journal Key"}}. '
                 'For mixed sources use "fields":{} and local "options" with unit, date_order (MDY or DMY), '
                 'bank_positive (credit or debit) or bank_decimal (dot or comma). '
+                'For CSV or delimited amounts, number_format (1,234.56 or 1.234,56) '
+                'allows thousands groups and parentheses for negatives. Omit bank_decimal with it. '
                 'For an unsigned ledger amount map fields.amount and add '
                 '"side":{"column":"Dr/Cr","debit":"Dr","credit":"Cr"}. '
                 'For aggregates use monthly_template after filling in monthly.year_end_month. '
                 'Roles: ' + ", ".join(ALIASES))
 SIDE_LABELS = ("side", "dc", "drcr", "debitcredit", "debitcreditindicator")
+NUMBER_FORMATS = {
+    "1,234.56": (",", ".", re.compile(r"[+-]?(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+)(?:\.[0-9]+)?")),
+    "1.234,56": (".", ",", re.compile(r"[+-]?(?:[0-9]+|[0-9]{1,3}(?:\.[0-9]{3})+)(?:,[0-9]+)?")),
+}
 
 # Match the native legacy/erp_csv.rs and legacy/sage.rs column contracts as
 # groups. An isolated "Reference", "Internal ID" or "Gross" has no such meaning.
@@ -324,11 +332,13 @@ def column_choices(declarations):
             if "options" in item:
                 local = item["options"]
                 if (not isinstance(local, dict) or not local or "monthly" in item
-                        or not local.keys() <= {"date_order", "unit", "bank_positive", "bank_decimal"}
+                        or not local.keys() <= {"date_order", "unit", "bank_positive", "bank_decimal", "number_format"}
                         or any(not isinstance(v, str) or not v for v in local.values())
                         or local.get("date_order", "MDY") not in ("MDY", "DMY")
                         or local.get("bank_positive", "credit") not in ("credit", "debit")
-                        or local.get("bank_decimal", "dot") not in ("dot", "comma")):
+                        or local.get("bank_decimal", "dot") not in ("dot", "comma")
+                        or "number_format" in local and (local["number_format"] not in NUMBER_FORMATS
+                            or table not in ("csv", "delimited") or "bank_decimal" in local)):
                     raise ValueError
             if (not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{64}", sha)
                     or not isinstance(table, str) or not 0 < len(table) <= 512
@@ -561,8 +571,17 @@ def day(value, order):
     return None
 
 
-def minor(value, scale, separator="."):
+def minor(value, scale, separator=".", number_format=None):
     token = value.strip()
+    if number_format:
+        group, separator, pattern = NUMBER_FORMATS[number_format]
+        if token.startswith("(") and token.endswith(")"):
+            token = "-" + token[1:-1]
+        # Validate before removing even one separator. A misplaced mark can
+        # change the magnitude by orders of magnitude and still balance a book.
+        if len(token) > 68 or not pattern.fullmatch(token):
+            raise ValueError(f"check signs, groups of three and decimal mark against number_format {number_format}")
+        token = token.replace(group, "")
     if separator == ",":
         if "." in token:
             raise ValueError("expected a comma decimal without grouping, check --bank-decimal")
@@ -578,10 +597,11 @@ def minor(value, scale, separator="."):
     return -value if token.startswith("-") else value
 
 
-def movement(values, scale, bank, bank_positive, separator=".", side=None):
+def movement(values, scale, bank, bank_positive, separator=".", side=None, number_format=None):
     amount = None
     if values.get("debit", "").strip() or values.get("credit", "").strip():
-        debit, credit = (minor(values[key].strip() or "0", scale, separator) for key in ("debit", "credit"))
+        debit, credit = (minor(values[key].strip() or "0", scale, separator, number_format)
+                         for key in ("debit", "credit"))
         if min(debit, credit) != 0 or max(debit, credit) <= 0:
             raise ValueError("supply exactly one positive debit or credit")
         amount = credit - debit if bank else debit - credit
@@ -589,7 +609,7 @@ def movement(values, scale, bank, bank_positive, separator=".", side=None):
         marker = values["side"].strip()
         if not marker.isascii() or marker.lower() not in (side["debit"].lower(), side["credit"].lower()):
             raise ValueError("verify the debit or credit marker against --columns side")
-        magnitude = minor(values["amount"], scale)
+        magnitude = minor(values["amount"], scale, separator, number_format)
         if magnitude <= 0:
             raise ValueError("a side indicator requires a strictly positive unsigned amount")
         signed = magnitude if marker.lower() == side["debit"].lower() else -magnitude
@@ -597,7 +617,7 @@ def movement(values, scale, bank, bank_positive, separator=".", side=None):
             raise ValueError("reconcile the side and amount with the debit/credit columns")
         return signed
     if values.get("amount", "").strip():
-        signed = minor(values["amount"], scale, separator)
+        signed = minor(values["amount"], scale, separator, number_format)
         if bank and bank_positive == "debit":
             signed = -signed
         if amount is not None and signed != amount:
@@ -665,7 +685,45 @@ def check_running_balances(table):
                       previous_row=previous["row"], row=current["row"], unit=code, difference_minor=str(gap))
 
 
-def direction_check(records, mapping, scales, unit, order, decimal):
+def suggest_number_formats(table, records, mapping, scales, unit, bank_decimal):
+    """Offer only whole-table readings. Never use the proposal to admit a row."""
+    bank = table["role"] == "bank_candidate"
+    roles = [k for k in ("amount", "debit", "credit", "balance") if k in mapping and (bank or k != "balance")]
+    choices = list(NUMBER_FORMATS)
+    example = None
+    punctuation = set()
+    for number, row in records:
+        code = (row[mapping["unit"]].strip() if "unit" in mapping else "") or unit
+        if code not in scales:
+            return
+        for role in roles:
+            cell = row[mapping[role]]
+            if not cell.strip() and (role in ("debit", "credit") or role == "amount" and "debit" in mapping):
+                continue
+            punctuation.update(mark for mark in "(,." if mark in cell)
+            readings = {}
+            for fmt in choices:
+                try:
+                    readings[fmt] = str(minor(cell, scales[code], number_format=fmt))
+                except ValueError:
+                    continue
+            if not readings:
+                return
+            choices = list(readings)
+            if example is None and len(set(readings.values())) > 1:
+                example = dict(row=number, field=role, unit=code, scale=scales[code], minor=readings)
+    # Keep ordinary bank downloads on the native decimal-only path. A sign
+    # check cannot disambiguate two scales that both balance exactly.
+    plain = "(" not in punctuation and any(
+        NUMBER_FORMATS[fmt][0] not in punctuation and (bank or NUMBER_FORMATS[fmt][1] == ".")
+        for fmt in choices)
+    if not plain or (example and len(choices) > 1 and bank and bank_decimal is None):
+        table["number_formats"] = choices
+        if example and len(choices) > 1:
+            table["number_example"] = example
+
+
+def direction_check(records, mapping, scales, unit, order, decimal, number_format=None):
     """Compare both signs against every adjacent pair of post-movement balances."""
     if len(records) < 2 or "balance" not in mapping or "debit" in mapping:
         return None
@@ -676,7 +734,7 @@ def direction_check(records, mapping, scales, unit, order, decimal):
 
     descending = date_of(records[0][1]) > date_of(records[-1][1])
     stream = reversed(records) if descending else iter(records)
-    if decimal is None:
+    if decimal is None and not number_format:
         # Whole numbers alone cannot distinguish the two decimal conventions.
         for _, row in records:
             if any("," in row[mapping[k]] for k in ("amount", "balance")):
@@ -692,8 +750,8 @@ def direction_check(records, mapping, scales, unit, order, decimal):
         if code not in scales:
             return None
         try:
-            amount = minor(row[mapping["amount"]], scales[code], separator)
-            balance = minor(row[mapping["balance"]], scales[code], separator)
+            amount = minor(row[mapping["amount"]], scales[code], separator, number_format)
+            balance = minor(row[mapping["balance"]], scales[code], separator, number_format)
         except ValueError:
             return None
         current = date_of(row)
@@ -712,7 +770,9 @@ def direction_check(records, mapping, scales, unit, order, decimal):
                                order="newest_first" if descending else "oldest_first",
                                transitions=len(records) - 1, previous_row=prior_row, row=number,
                                amount_minor=str(amount), balance_change_minor=str(delta))
-                if decimal:
+                if number_format:
+                    witness["number_format"] = number_format
+                elif decimal:
                     witness["bank_decimal"] = decimal
         previous = number, current, code, balance
     return witness
@@ -744,6 +804,7 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
     date_order = local.get("date_order", date_order)
     bank_positive = local.get("bank_positive", bank_positive)
     bank_decimal = local.get("bank_decimal", bank_decimal)
+    number_format = local.get("number_format")
     table = {"name": name, "row_count": len(records), "issues": [], "role": "unresolved",
              "columns": {}, "rows": [], "default_unit": unit}
     if not records:
@@ -875,11 +936,17 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
         issue(table, "ambiguous_dates", "confirm --date-order MDY or DMY against a source control",
               choices=sorted(candidates))
     if table["issues"]:
-        if (name in ("csv", "delimited") and len(table["issues"]) == 1
-                and table["issues"][0]["code"] == "unknown_direction"):
-            check = direction_check(records, mapping, scales, unit, next(iter(candidates)), bank_decimal)
-            if check:
-                table["direction_check"] = check
+        if name in ("csv", "delimited") and len(table["issues"]) == 1:
+            problem = table["issues"][0]["code"]
+            if (problem in ("unknown_direction", "unknown_side") and not number_format
+                    and "bank_decimal" not in local):
+                suggest_number_formats(table, records, mapping, scales, unit, bank_decimal)
+            formats = table.get("number_formats", [])
+            if problem == "unknown_direction" and len(formats) <= 1:
+                proposed = formats[0] if formats else number_format
+                check = direction_check(records, mapping, scales, unit, next(iter(candidates)), bank_decimal, proposed)
+                if check:
+                    table["direction_check"] = check
         return table
     order = table["date_order"] = candidates.pop()
     # Named parsers assume month first for year-last slash dates. Custom
@@ -913,13 +980,13 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
             issue(table, "padded_identity", "confirm exact identity codes without surrounding whitespace", row=number)
             continue
         try:
-            value = movement(source, scales[code], bank, bank_positive, separator, side)
+            value = movement(source, scales[code], bank, bank_positive, separator, side, number_format)
             if bank and "balance" in source:
-                balance = minor(source["balance"], scales[code], separator)
+                balance = minor(source["balance"], scales[code], separator, number_format)
         except ValueError as error:
             roles = ("amount", "debit", "credit", "side") + (("balance",) if bank else ())
             hint = (" Check --bank-decimal dot or comma against the export."
-                    if bank and name in ("csv", "delimited") else "")
+                    if bank and not number_format and name in ("csv", "delimited") else "")
             issue(table, "invalid_amount", str(error) + hint, row=number, unit=code, scale=scales[code],
                   **evidence(number, values, roles))
             continue
@@ -937,6 +1004,14 @@ def analyze(name, header, records, scales, *, unit, date_order, bank_positive, b
         if not bank and not invoice:
             entries[row["entry_id"]].append((row, source))
 
+    if (name in ("csv", "delimited") and not number_format and "bank_decimal" not in local
+            and any(i["code"] == "invalid_amount" for i in table["issues"])):
+        suggest_number_formats(table, records, mapping, scales, unit, bank_decimal)
+        if "number_formats" in table:
+            for problem in table["issues"]:
+                if problem["code"] == "invalid_amount":
+                    problem["fix"] = ("Review number_formats in --triage and confirm "
+                                      "columns_template.options.number_format against the original before using --columns.")
     table["units"] = sorted({r["unit"] for r in table["rows"]})
     table["parties"] = sorted({r["party"] for r in table["rows"] if "party" in r})
     if bank and "balance" in mapping:
@@ -1216,7 +1291,7 @@ def bank_layout(table, header, records, delimiter, options):
     """Project only the subset the native bank_csv_layout_v1 reader can replay verbatim."""
     options = {**options, **table.get("declared_options", {})}
     formats = {"ISO": "YYYY-MM-DD", "MDY": "MM/DD/YYYY", "DMY": "DD/MM/YYYY"}
-    if (table["role"] != "bank_candidate" or table["issues"] or len(table["units"]) != 1
+    if (table["role"] != "bank_candidate" or "number_format" in options or table["issues"] or len(table["units"]) != 1
             or delimiter not in (",", ";", "\t") or table["date_order"] not in formats
             or records[0][0] != 2 or len(records) > 1022 or len(header) > 32
             or any(len(h.encode()) > 128 or re.search(r"[\x00-\x1f\x7f-\x9f]", h) for h in header)):
@@ -1694,10 +1769,11 @@ def scan(directory: Path, *, unit=None, date_order=None, cash_account=None,
     for item in files:
         counts.update(i["code"] for i in item["issues"])
         for table in item["tables"]:
-            if table["role"] == "ledger" and item["kind"] in ("workbook", "delimited"):
+            if table["role"] == "ledger" and (item["kind"] in ("workbook", "delimited")
+                                               or "number_format" in table.get("declared_options", {})):
                 # A draft cites the original bytes. Native CSV migration has a separate contract.
                 table["draft_candidate"] = not table["issues"] and not item["issues"]
-                issue(table, "requires_export", "Native migration requires a reviewed UTF-8 CSV. "
+                issue(table, "requires_export", "Native migration requires a reviewed UTF-8 CSV with plain decimals. "
                       "For a draft with the original bytes, use this table's group_argv if present.")
             eligible = item["kind"] == "csv" and table["role"] == "ledger" and not table["issues"] and not item["issues"]
             if eligible:
@@ -1856,6 +1932,8 @@ def source_selectors(result, directory, item):
                     *read_argv(result, directory, source_system=table["native_format"]), selector]
         codes = {i["code"] for i in table["issues"]}
         local = dict(table.get("declared_options", {}))
+        if formats := table.get("number_formats"):
+            local["number_format"] = formats[0] if len(formats) == 1 else None
         if "unknown_direction" in codes:
             check = table.get("direction_check", {})
             local["bank_positive"] = check.get("bank_positive")
@@ -1870,7 +1948,7 @@ def source_selectors(result, directory, item):
         if table["role"] == "bank_candidate" and table["name"] in ("csv", "delimited"):
             if "balance_gap" in codes and "amount" in table["columns"]:
                 local.setdefault("bank_positive", None)
-            if "invalid_amount" in codes:
+            if "invalid_amount" in codes and "number_format" not in local:
                 local.setdefault("bank_decimal", None)
         if "unknown_unit" in codes and "unit" not in table["columns"]:
             local["unit"] = None
@@ -1940,6 +2018,7 @@ def draft_table(item, name):
 
 def table_context(item, table):
     return {"table": table["name"], "excluded_tables": len(item["tables"]) - 1,
+            **{k: v for k, v in table.get("declared_options", {}).items() if k == "number_format"},
             **{key: item[key] for key in ("encoding", "delimiter", "delimiter_source") if key in item},
             **({"worksheet": table["worksheet"]} if "worksheet" in table else {})}
 
@@ -2342,6 +2421,8 @@ def issue_page(result, directory, code, cursor):
         full = issue_summary(problem)
         if origin is not item:
             full.update(table_context(item, origin))
+            if full["code"] == "invalid_amount" and "number_formats" in origin:
+                full["number_formats"] = origin["number_formats"]
         full["path"] = item["path"]
         paths.add(item["path"])
         paths.update(full[key] for key in ("other", "other_path", "previous_path", "next_path") if key in full)
@@ -2502,7 +2583,8 @@ def triage_page(result):
         for table in item["tables"]:
             summary = {k: table[k] for k in ("name", "worksheet", "role", "row_count", "entry_count",
                                               "sample_entry_ids", "columns_template", "monthly_template",
-                                              "direction_check", "ledger_profile") if k in table}
+                                              "direction_check", "ledger_profile", "number_formats",
+                                              "number_example") if k in table}
             for key in ("import_candidate", "draft_candidate", "movement_candidate"):
                 if table.get(key):
                     summary[key] = True

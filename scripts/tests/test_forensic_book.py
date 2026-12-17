@@ -1228,6 +1228,46 @@ class ForensicBook(unittest.TestCase):
         self.assertEqual(observed, expected)
 
     @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
+    def test_grouped_csv_rehearsal_pins_format_original_and_draft_readback(self):
+        run, native, fa, path, token = self.native_session()
+        chart = self.root / "chart.json"
+        chart.write_text(json.dumps({"accounts": [
+            dict(code="1000", name="Cash", type="Asset", unit="USD"),
+            dict(code="4000", name="Sales", type="Revenue", unit="USD")]}))
+        native("chart", "import", chart)
+        native("period", "create", "--fiscal-year", "2026")
+        native("period", "open", "FY2026-P03")
+        source = self.root / "receipts.csv"
+        raw = (b'Entry ID,Date,Account,Amount,Currency\n'
+               b'one,2026-03-01,1000,"1.234,56",USD\none,2026-03-01,4000,"(1.234,56)",USD\n')
+        source.write_bytes(raw)
+        oid = self.retain_and_issue(native, source, token)
+        access = ["--fa", fa, "--book", path, "--token", token]
+        scan = run([sys.executable, "-B", book.intake.__file__, source, "--triage"])
+        choice = scan["files"][0]["tables"][0]["columns_template"]
+        self.assertEqual(choice["options"], {"number_format": "1.234,56"})
+        inventory = run([*scan["read_argv"], "--columns", json.dumps(choice)])
+        self.assertNotIn("rehearsal", inventory)
+        group = run(inventory["files"][0]["tables"][0]["group_argv"])
+        plan = run([*group["rehearsal"]["argv_prefix"], *access, "--document", oid])
+        self.assertEqual(plan["gross_each_side"], {"USD": "1234.56 USD"})
+        self.assertEqual(plan["sources"][0]["number_format"], "1.234,56")
+        self.assertEqual(plan["sources"][0]["sha256"], hashlib.sha256(raw).hexdigest())
+        append = [*plan["append"]["argv_prefix"], *access, "--draft", "case1"]
+        draft = ["--token", token, "draft", "show", "case1"]
+        before = native(*draft)
+        crossed = [v.replace("1.234,56", "1,234.56") if str(v).startswith("--columns=") else v for v in append]
+        self.assertEqual(run(crossed, 8)["message"], "ledger table or interpretation changed")
+        self.assertEqual(native(*draft), before)
+        accepted = run(append)
+        self.assertEqual(accepted["readback"]["members"], 1)
+        self.assertEqual(run(append)["readback"], accepted["readback"])
+        tb = ["--token", token, "tb", "--period", "FY2026-P03"]
+        self.assertIn("1234.56 USD", json.dumps(native(*tb, "--branch", "draft:case1")["rows"]))
+        self.assertNotIn("1234.56 USD", json.dumps(native(*tb)["rows"]))
+        self.assertEqual(source.read_bytes(), raw)
+
+    @unittest.skipUnless(os.getenv("FA_FORENSIC_NATIVE") == "1", "set FA_FORENSIC_NATIVE=1 after building fa")
     def test_columns_survive_native_rehearsal_and_changed_choice_cannot_append(self):
         run, native, fa, path, token = self.native_session()
         chart = self.root / "chart.json"

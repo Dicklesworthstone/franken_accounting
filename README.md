@@ -3068,6 +3068,22 @@ Use `"fields":{}` to retain automatic headers. Local choices override global
 defaults. An explicit source currency always wins. Fill or omit each null
 option. Replace an earlier declaration for that table when replaying `read_argv`.
 
+For grouped amounts in a ledger, invoice or bank download, inspect `--triage`
+and `--issues=invalid_amount`. The table lists `number_formats` that fit every
+monetary column, including the running balance. Confirm `options.number_format`
+as `"1,234.56"` or `"1.234,56"` in the returned `columns_template`. Each accepts
+ungrouped digits, groups of three, and parentheses for negatives. For example,
+`(1.234,56)` means `-123456` minor units at scale two under the second format.
+If both fit, the choice stays null. When the readings differ, `number_example`
+shows both minor amounts and the source row. Check the original before passing
+`--columns`. A balancing statement alone can agree with both readings.
+
+Use this option only for CSV or delimited text. Omit `bank_decimal` from that
+declaration. Plain bank decimals still support `--bank-decimal`. Grouped amounts
+support investigation and matching. For a balanced ledger follow the table’s
+`group_argv` to rehearse a draft against the original bytes. Native CSV import
+and bank layout previews require plain amounts.
+
 To investigate an unknown sign, omit `bank_positive` and `--bank-positive`.
 After dates and units are clear, `direction_check` can propose a sign from
 running balances in a delimited download. It cites the first chronological

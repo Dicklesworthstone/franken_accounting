@@ -1701,6 +1701,133 @@ class IntakeTests(unittest.TestCase):
         eu.write_text(eu.read_text().replace("58,00", "58,01"))
         self.assertEqual(self.run_cli(*reviewed, exit_code=8)["code"], "columns_mismatch")
 
+    def test_grouped_amounts_require_review_then_link_ledger_invoice_and_bank(self):
+        ledger = self.add("ledger.csv", 'Entry ID,Date,Account,Amount,Currency,Party,Invoice Number\n'
+                          'J1,2026-01-07,1100,"1,234.56",USD,P1,Inv1\n'
+                          'J1,2026-01-07,4000,"(1,234.56)",USD,P1,Inv1\n')
+        self.add("invoice.csv", "Invoice ID;Invoice Date;Customer;Invoice Total;Currency\n"
+                 "Inv1;2026-01-07;P1;1.234,56;USD\n")
+        self.add("bank.csv", "Date;Amount;Balance;Currency;Reference;Party\n"
+                 "2026-01-07;1.234,56;2.000,00;USD;Inv1;P1\n"
+                 "2026-01-08;(1.000,09);999,91;USD;Inv2;P2\n")
+        cold = self.run_cli("--triage", "--cash-account=1100")
+        self.assertEqual(cold["counts"]["issues"], {"unknown_direction": 1, "invalid_amount": 3})
+        self.assertEqual(cold["counts"]["match_candidates"], 0)
+        declarations = []
+        for item in cold["files"]:
+            table, = item["tables"]
+            fmt = "1,234.56" if item["path"] == "ledger.csv" else "1.234,56"
+            self.assertEqual(table["number_formats"], [fmt])
+            choice = table["columns_template"]
+            self.assertEqual(choice["options"]["number_format"], fmt)
+            if item["path"] == "bank.csv":
+                self.assertEqual(choice["options"]["bank_positive"], "credit")
+                self.assertEqual(table["direction_check"]["balance_change_minor"], "-100009")
+                self.assertNotIn("bank_decimal", choice["options"])
+            declarations.append("--columns=" + json.dumps(choice))
+        reviewed = self.follow_intake(cold["read_argv"] + declarations)
+        self.assertEqual(reviewed["manifest_sha256"], cold["manifest_sha256"])
+        self.assertEqual(reviewed["counts"]["import_candidates"], 0)
+        self.assertEqual(reviewed["counts"]["issues"], {"requires_export": 1, "unmatched_bank_line": 1})
+        bank, _, book = reviewed["files"]
+        self.assertNotIn("bank_layout", bank)
+        self.assertNotIn("bank_preview", bank)
+        self.assertNotIn("import_fields_argv", book)
+        group = self.follow_intake(book["tables"][0]["group_argv"])
+        self.assertEqual(group["number_format"], "1,234.56")
+        self.assertEqual([r["signed_minor"] for r in group["rows"]], ["123456", "-123456"])
+        self.assertEqual(group["match_candidates"][0]["bank"]["row"], 2)
+        self.assertEqual(group["invoice_candidates"][0]["entry_id"], "J1")
+        page = self.follow_intake(reviewed["read_argv"] + ["--reconcile=all"])
+        self.assertEqual([(m["signed_minor"], m["balance_minor"]) for m in page["movements"]
+                          if m["side"] == "bank"], [("123456", "200000"), ("-100009", "99991")])
+        self.assertEqual(cold, self.run_cli("--triage", "--cash-account=1100"))
+        ledger.write_bytes(ledger.read_bytes() + b"\n")
+        self.assertEqual(self.run_cli(*declarations, exit_code=8)["code"], "columns_mismatch")
+
+    def test_grouped_ambiguous_scale_requires_choice_and_binds_group(self):
+        self.add("book.csv", 'Entry ID,Date,Account,Debit,Credit,Currency\n'
+                 'J,2026-03-01,1000,"1,234",,KWD\nJ,2026-03-01,4000,,"1,234",KWD\n')
+        table = self.run_cli("--triage")["files"][0]["tables"][0]
+        self.assertEqual(table["number_formats"], ["1,234.56", "1.234,56"])
+        self.assertEqual(table["number_example"], dict(row=2, field="debit", unit="KWD", scale=3,
+                                                      minor={"1,234.56": "1234000", "1.234,56": "1234"}))
+        choice = table["columns_template"]
+        self.assertIsNone(choice["options"]["number_format"])
+        self.run_cli("--columns", json.dumps(choice), exit_code=2)
+        for fmt, amount in (("1,234.56", "1234000"), ("1.234,56", "1234")):
+            choice["options"]["number_format"] = fmt
+            item, = self.run_cli("--columns", json.dumps(choice))["files"]
+            group = item["tables"][0]["group_argv"]
+            self.assertEqual([r["signed_minor"] for r in self.follow_intake(group)["rows"]], [amount, "-" + amount])
+            other = "1.234,56" if fmt == "1,234.56" else "1,234.56"
+            changed = [v.replace(fmt, other) if v.startswith("--columns=") else v for v in group]
+            self.assertEqual(self.follow_intake(changed, 8)["code"], "group_mismatch")
+
+    def test_grouped_amounts_fail_closed_on_malformed_cells_and_conflicting_choices(self):
+        bad = ["(-1)", "(+1)", "+(1)", "((1))", "(1", "1)", "1,23", "1,,234", "1234,567",
+               "1,234.567", "1.23,456", "1.234,56", "$1,234", "1e3", "1 000", "١,٢٣٤", "9" * 39]
+        source = self.add("bank.csv", "Date;Amount;Balance;Currency\n2026-01-01;1,000.00;2,000.00;USD\n" +
+                          "".join(f"2026-01-02;{v};1,000.00;USD\n" for v in bad) +
+                          "2026-01-03;1,000.00;2,00.00;USD\n")
+        table = self.run_cli("--bank-positive=credit")["files"][0]["tables"][0]
+        self.assertNotIn("number_formats", table)
+        choice = dict(sha256=hashlib.sha256(source.read_bytes()).hexdigest(), table="delimited", fields={},
+                      options=dict(number_format="1,234.56", bank_positive="credit"))
+        result = self.run_cli("--columns", json.dumps(choice))
+        self.assertEqual(result["counts"]["issues"], {"invalid_amount": len(bad) + 1})
+        self.assertNotIn("bank_layout", result["files"][0])
+        self.assertEqual(result["files"][0]["tables"][0]["columns_template"], choice)
+        page = self.follow_intake(result["read_argv"] + ["--issues=invalid_amount"])
+        errors = page["issues"] + self.follow_intake(page["next_argv"])["issues"]
+        self.assertEqual([e["cells"]["amount"]["untrusted_content"] for e in errors[:-1]], bad)
+        self.assertEqual(errors[-1]["cells"]["balance"]["untrusted_content"], "2,00.00")
+        for options in (dict(number_format="auto"), dict(number_format="1,234.56", bank_decimal="dot")):
+            self.run_cli("--columns", json.dumps(dict(choice, options=options)), exit_code=2)
+        self.run_cli("--columns", json.dumps(dict(choice, table="xl/worksheets/sheet1.xml")), exit_code=2)
+
+    def test_grouped_bank_scale_cannot_be_set_by_a_balancing_sign_check(self):
+        path = self.add("ambiguous.csv", "Date;Amount;Balance;Currency\n"
+                        "2026-01-01;1,234;2,468;KWD\n2026-01-02;1,234;3,702;KWD\n")
+        table = self.run_cli("--triage")["files"][0]["tables"][0]
+        self.assertNotIn("direction_check", table)
+        self.assertEqual(table["columns_template"]["options"], dict(bank_positive=None, number_format=None))
+        self.assertEqual(table["number_example"]["minor"], {"1,234.56": "1234000", "1.234,56": "1234"})
+        for fmt, amount in (("1,234.56", "1234000"), ("1.234,56", "1234")):
+            choice = dict(table["columns_template"], options=dict(number_format=fmt))
+            check = self.run_cli("--columns", json.dumps(choice))["files"][0]["tables"][0]["direction_check"]
+            self.assertEqual((check["bank_positive"], check["amount_minor"], check["number_format"]),
+                             ("credit", amount, fmt))
+        path.write_text(path.read_text().replace("KWD", "USD"))
+        only = self.run_cli("--triage")["files"][0]["tables"][0]
+        self.assertEqual(only["columns_template"]["options"], dict(number_format="1,234.56", bank_positive="credit"))
+        self.assertEqual(only["direction_check"]["amount_minor"], "123400")
+        issue = self.run_cli("--bank-positive=credit", "--issues=invalid_amount")["issues"][0]
+        self.assertEqual(issue["number_formats"], ["1,234.56"])
+        self.assertEqual(issue["cells"]["amount"]["untrusted_content"], "1,234")
+        # A plain comma-decimal download retains the existing native preview.
+        path.write_text("Date;Amount;Balance;Currency\n2026-01-01;1,23;2,46;USD\n2026-01-02;1,23;3,69;USD\n")
+        item, = self.run_cli("--bank-positive=credit")["files"]
+        self.assertNotIn("number_formats", item["tables"][0])
+        self.assertIn("bank_layout", self.run_cli("--bank-positive=credit", "--bank-decimal=comma")["files"][0])
+
+    def test_grouped_unsigned_sides_still_require_agreement_and_positive_magnitudes(self):
+        raw = ("Journal ID;Date;Account;Debit;Credit;Amount;Dr/Cr;Currency\n"
+               "J;2026-02-03;1000;1.023,45;;1.023,45;D;USD\n"
+               "J;2026-02-03;4000;;1.023,45;1.023,45;C;USD\n")
+        path = self.add("sides.csv", raw)
+        choice = self.run_cli("--triage")["files"][0]["tables"][0]["columns_template"]
+        self.assertEqual(choice["options"]["number_format"], "1.234,56")
+        item, = self.run_cli("--columns", json.dumps(choice))["files"]
+        group = self.follow_intake(item["tables"][0]["group_argv"])
+        self.assertEqual([r["signed_minor"] for r in group["rows"]], ["102345", "-102345"])
+        for bad in ("(1.023,45)", "1.023,44", "0"):
+            path.write_text(raw.replace("1.023,45;C;", bad + ";C;"))
+            choice["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            bad_table = self.run_cli("--columns", json.dumps(choice))["files"][0]["tables"][0]
+            self.assertIn("invalid_amount", {i["code"] for i in bad_table["issues"]})
+            self.assertNotIn("group_argv", bad_table)
+
     def test_direction_check_refuses_insufficient_or_contradictory_balances(self):
         header = "Date,Amount,Currency,Balance\n"
         one = "2026-03-01,10,USD,110\n"
