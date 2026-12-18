@@ -606,6 +606,7 @@ impl Book {
             };
         let periods = vec![period.to_string()];
         let certified = match self.certify_report(
+            capability,
             ReportSelection::TrialBalance(TrialBalanceSelection::Periods(periods.clone())),
             Some(known_at),
         )? {
@@ -674,7 +675,7 @@ impl Book {
             Ok(rehearsal) => rehearsal,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let trunk = match self.replay_report(&certificate.trunk)? {
+        let trunk = match self.replay_report(capability, &certificate.trunk)? {
             Ok(ReportOutput::TrialBalance(trunk)) => trunk,
             Ok(_) => return Ok(Err(invalid("draft source replay is not a trial balance"))),
             Err(refusal) => return Ok(Err(refusal)),

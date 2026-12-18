@@ -67,7 +67,7 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
             .wrote
     );
     let certificate = book
-        .certify_trial_balance(crate::TrialBalanceSelection::AsOf(day), None)
+        .certify_trial_balance(&producer, crate::TrialBalanceSelection::AsOf(day), None)
         .unwrap()
         .unwrap()
         .certificate;
@@ -151,8 +151,15 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
     assert_eq!(replayed_root.birth_ordinal, original_root.birth_ordinal);
     assert_eq!(replayed_root.props, source_root_at_prefix.props);
     assert_eq!(
-        historical.fold_period(&march).unwrap().cells,
-        book.fold_period(&march).unwrap().cells
+        historical
+            .fold_period(&replay_reader, &march)
+            .unwrap()
+            .unwrap()
+            .cells,
+        book.fold_period(&replay_reader, &march)
+            .unwrap()
+            .unwrap()
+            .cells
     );
 
     let before_genesis = book
@@ -219,8 +226,12 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
         "the source retains its original certificate"
     );
     assert_eq!(
-        scratch.fold_period(&march).unwrap().cells,
-        book.fold_period(&march).unwrap().cells
+        scratch
+            .fold_period(&read_cap, &march)
+            .unwrap()
+            .unwrap()
+            .cells,
+        book.fold_period(&read_cap, &march).unwrap().unwrap().cells
     );
     let scratch_rows = scratch.purposes().query().with_restriction(|| {
             with_store!(&scratch.store, core => core.db.vertices_at(core.db.frontier().unwrap()))
@@ -245,8 +256,12 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
         "the source never sees a scenario"
     );
     assert_ne!(
-        scratch.fold_period(&march).unwrap().cells,
-        book.fold_period(&march).unwrap().cells
+        scratch
+            .fold_period(&read_cap, &march)
+            .unwrap()
+            .unwrap()
+            .cells,
+        book.fold_period(&read_cap, &march).unwrap().unwrap().cells
     );
     // The map still describes the replayed prefix; a removed pair does not.
     assert!(
@@ -576,7 +591,7 @@ pub(super) fn run_explain_balance_resolves_the_account_at_the_requested_sequence
         },
     ] {
         assert!(matches!(
-            book.certify_report(selection, Some(before_chart)),
+            book.certify_report(&read_cap, selection, Some(before_chart)),
             Err(BookError::Registers(
                 fa_registers::RegisterError::InvalidSelection(_)
             ))
@@ -1258,7 +1273,7 @@ fn directory_book_persists_across_reopen() {
             .expect("admitted")
             .entry_ref();
         certified_report = book
-            .certify_trial_balance(crate::TrialBalanceSelection::AsOf(day), None)
+            .certify_trial_balance(&producer, crate::TrialBalanceSelection::AsOf(day), None)
             .unwrap()
             .unwrap();
         retained_certificate = book
@@ -1310,7 +1325,10 @@ fn directory_book_persists_across_reopen() {
         .expect("maintenance I/O")
         .expect("advance after reopen");
     assert_eq!(advanced.entries_decoded, 1);
-    assert_eq!(advanced.fold, book.fold_period(&march).unwrap());
+    assert_eq!(
+        advanced.fold,
+        book.fold_period(&read_cap, &march).unwrap().unwrap()
+    );
     let reader = Capability::embedded(principal, &["read"]).unwrap();
     assert!(
         book.verify_registers(&reader, &march)

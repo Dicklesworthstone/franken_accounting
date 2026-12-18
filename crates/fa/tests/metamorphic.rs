@@ -429,9 +429,17 @@ fn metamorphic_fold_invariance_under_commutative_reorder() {
                 .expect("post b ok");
         }
 
-        let fold_a = f_a.book.fold_period(&f_a.march).expect("fold a");
-        let fold_b = f_b.book.fold_period(&f_b.march).expect("fold b");
         let read_cap = Capability::embedded(f_a.principal, &["read"]).expect("read cap");
+        let fold_a = f_a
+            .book
+            .fold_period(&read_cap, &f_a.march)
+            .expect("fold a io")
+            .expect("fold a ok");
+        let fold_b = f_b
+            .book
+            .fold_period(&read_cap, &f_b.march)
+            .expect("fold b io")
+            .expect("fold b ok");
         let tb_a = f_a
             .book
             .trial_balance(&read_cap, std::slice::from_ref(&f_a.march))
@@ -455,22 +463,22 @@ fn metamorphic_fold_invariance_under_commutative_reorder() {
         };
         let bs_a = f_a
             .book
-            .statement(bs_sel.clone(), None)
+            .statement(&read_cap, bs_sel.clone(), None)
             .expect("bs a io")
             .expect("bs a ok");
         let bs_b = f_b
             .book
-            .statement(bs_sel, None)
+            .statement(&read_cap, bs_sel, None)
             .expect("bs b io")
             .expect("bs b ok");
         let is_a = f_a
             .book
-            .statement(is_sel.clone(), None)
+            .statement(&read_cap, is_sel.clone(), None)
             .expect("is a io")
             .expect("is a ok");
         let is_b = f_b
             .book
-            .statement(is_sel, None)
+            .statement(&read_cap, is_sel, None)
             .expect("is b io")
             .expect("is b ok");
 
@@ -665,11 +673,17 @@ fn metamorphic_reverse_then_replace_equals_direct_replacement() {
                 .expect("right ok");
         }
 
-        let fold_rr = f_rr.book.fold_period(&f_rr.march).expect("fold rr");
+        let read_cap = Capability::embedded(f_rr.principal, &["read"]).expect("read cap");
+        let fold_rr = f_rr
+            .book
+            .fold_period(&read_cap, &f_rr.march)
+            .expect("fold rr io")
+            .expect("fold rr ok");
         let fold_direct = f_direct
             .book
-            .fold_period(&f_direct.march)
-            .expect("fold direct");
+            .fold_period(&read_cap, &f_direct.march)
+            .expect("fold direct io")
+            .expect("fold direct ok");
 
         let bs_sel = StatementSelection {
             definition: StatementDefinition::embedded("balance-sheet").expect("balance-sheet"),
@@ -684,22 +698,22 @@ fn metamorphic_reverse_then_replace_equals_direct_replacement() {
         };
         let bs_rr = f_rr
             .book
-            .statement(bs_sel.clone(), None)
+            .statement(&read_cap, bs_sel.clone(), None)
             .expect("bs rr io")
             .expect("bs rr ok");
         let bs_direct = f_direct
             .book
-            .statement(bs_sel, None)
+            .statement(&read_cap, bs_sel, None)
             .expect("bs direct io")
             .expect("bs direct ok");
         let is_rr = f_rr
             .book
-            .statement(is_sel.clone(), None)
+            .statement(&read_cap, is_sel.clone(), None)
             .expect("is rr io")
             .expect("is rr ok");
         let is_direct = f_direct
             .book
-            .statement(is_sel, None)
+            .statement(&read_cap, is_sel, None)
             .expect("is direct io")
             .expect("is direct ok");
 
@@ -751,11 +765,17 @@ fn metamorphic_plan_then_commit_equals_direct_post() {
                 .expect("post direct ok");
         }
 
-        let fold_plan = f_plan.book.fold_period(&f_plan.march).expect("fold plan");
+        let read_cap = Capability::embedded(f_plan.principal, &["read"]).expect("read cap");
+        let fold_plan = f_plan
+            .book
+            .fold_period(&read_cap, &f_plan.march)
+            .expect("fold plan io")
+            .expect("fold plan ok");
         let fold_direct = f_direct
             .book
-            .fold_period(&f_direct.march)
-            .expect("fold direct");
+            .fold_period(&read_cap, &f_direct.march)
+            .expect("fold direct io")
+            .expect("fold direct ok");
         assert_eq!(
             fold_plan,
             fold_direct,
@@ -817,13 +837,20 @@ fn metamorphic_scratch_replay_preserves_folds_and_reports() {
             )
         );
 
-        let src_fold = f.book.fold_period(&f.march).expect("src fold");
-        let scr_fold = scratch.fold_period(&f.march).expect("scratch fold");
+        let read_cap = Capability::embedded(f.principal, &["read"]).expect("read cap");
+        let src_fold = f
+            .book
+            .fold_period(&read_cap, &f.march)
+            .expect("src fold io")
+            .expect("src fold ok");
+        let scr_fold = scratch
+            .fold_period(&read_cap, &f.march)
+            .expect("scratch fold io")
+            .expect("scratch fold ok");
         assert_eq!(src_fold.cells, scr_fold.cells);
         assert_eq!(src_fold.pending, scr_fold.pending);
         assert_eq!(src_fold.entries, scr_fold.entries);
 
-        let read_cap = Capability::embedded(f.principal, &["read"]).expect("read cap");
         let src_tb = f
             .book
             .trial_balance(&read_cap, std::slice::from_ref(&f.march))
@@ -1007,7 +1034,11 @@ fn metamorphic_rebuild_registers_equals_incrementally_maintained_registers() {
             .expect("maintenance I/O")
             .expect("rebuild")
             .fold;
-        let refolded = f.book.fold_period(&f.march).expect("fold_period");
+        let refolded = f
+            .book
+            .fold_period(&read_cap, &f.march)
+            .expect("fold_period io")
+            .expect("fold_period ok");
         let verify_after = f
             .book
             .verify_registers(&read_cap, &f.march)
@@ -1063,7 +1094,11 @@ fn metamorphic_bundle_idempotence_and_redaction_preserves_certified_results() {
         let priv_cap =
             Capability::embedded(f.principal, &["privileged", "witness", "produce", "read"])
                 .expect("priv cap");
-        let fold_before = f.book.fold_period(&f.march).expect("fold before");
+        let fold_before = f
+            .book
+            .fold_period(&priv_cap, &f.march)
+            .expect("fold before io")
+            .expect("fold before ok");
         let tb_before = f
             .book
             .trial_balance(&priv_cap, std::slice::from_ref(&f.march))
@@ -1111,7 +1146,11 @@ fn metamorphic_bundle_idempotence_and_redaction_preserves_certified_results() {
             .expect("derive_redacted_view io")
             .expect("derive_redacted_view ok");
 
-        let fold_after = f.book.fold_period(&f.march).expect("fold after");
+        let fold_after = f
+            .book
+            .fold_period(&priv_cap, &f.march)
+            .expect("fold after io")
+            .expect("fold after ok");
         let tb_after = f
             .book
             .trial_balance(&priv_cap, std::slice::from_ref(&f.march))
@@ -1249,7 +1288,11 @@ fn promote_through_draft(
 /// balance sheet and income statement.
 fn period_reports(f: &FixtureBook) -> (Fold, TrialBalance, Statement, Statement) {
     let read_cap = Capability::embedded(f.principal, &["read"]).expect("read cap");
-    let fold = f.book.fold_period(&f.march).expect("fold");
+    let fold = f
+        .book
+        .fold_period(&read_cap, &f.march)
+        .expect("fold io")
+        .expect("fold ok");
     let tb = f
         .book
         .trial_balance(&read_cap, std::slice::from_ref(&f.march))
@@ -1262,12 +1305,12 @@ fn period_reports(f: &FixtureBook) -> (Fold, TrialBalance, Statement, Statement)
     };
     let bs = f
         .book
-        .statement(selection("balance-sheet"), None)
+        .statement(&read_cap, selection("balance-sheet"), None)
         .expect("balance sheet io")
         .expect("balance sheet ok");
     let is = f
         .book
-        .statement(selection("income-statement"), None)
+        .statement(&read_cap, selection("income-statement"), None)
         .expect("income statement io")
         .expect("income statement ok");
     (fold, tb, bs, is)
@@ -1986,17 +2029,18 @@ fn certify_period_reports(
         periods: vec![f.march.clone()],
         comparative: Vec::new(),
     }));
+    let read_cap = Capability::embedded(f.principal, &["read"]).expect("read cap");
     [
         f.book
-            .certify_report(tb_sel, known_at)
+            .certify_report(&read_cap, tb_sel, known_at)
             .expect("certify tb io")
             .expect("certify tb ok"),
         f.book
-            .certify_report(bs_sel, known_at)
+            .certify_report(&read_cap, bs_sel, known_at)
             .expect("certify bs io")
             .expect("certify bs ok"),
         f.book
-            .certify_report(is_sel, known_at)
+            .certify_report(&read_cap, is_sel, known_at)
             .expect("certify is io")
             .expect("certify is ok"),
     ]
@@ -2130,29 +2174,29 @@ fn retention_cut_preserves_certified_results() {
             let after_head = certify_period_reports(&f, Some(head_seq));
             let replayed_mid = [
                 f.book
-                    .replay_report(&before_mid[0].certificate)
+                    .replay_report(&read_cap, &before_mid[0].certificate)
                     .expect("replay mid tb io")
                     .expect("replay mid tb ok"),
                 f.book
-                    .replay_report(&before_mid[1].certificate)
+                    .replay_report(&read_cap, &before_mid[1].certificate)
                     .expect("replay mid bs io")
                     .expect("replay mid bs ok"),
                 f.book
-                    .replay_report(&before_mid[2].certificate)
+                    .replay_report(&read_cap, &before_mid[2].certificate)
                     .expect("replay mid is io")
                     .expect("replay mid is ok"),
             ];
             let replayed_head = [
                 f.book
-                    .replay_report(&before_head[0].certificate)
+                    .replay_report(&read_cap, &before_head[0].certificate)
                     .expect("replay head tb io")
                     .expect("replay head tb ok"),
                 f.book
-                    .replay_report(&before_head[1].certificate)
+                    .replay_report(&read_cap, &before_head[1].certificate)
                     .expect("replay head bs io")
                     .expect("replay head bs ok"),
                 f.book
-                    .replay_report(&before_head[2].certificate)
+                    .replay_report(&read_cap, &before_head[2].certificate)
                     .expect("replay head is io")
                     .expect("replay head is ok"),
             ];
@@ -2203,15 +2247,15 @@ fn retention_cut_preserves_certified_results() {
             let after_head = certify_period_reports(&f, Some(head_seq));
             let replayed_head = [
                 f.book
-                    .replay_report(&before_head[0].certificate)
+                    .replay_report(&read_cap, &before_head[0].certificate)
                     .expect("replay head tb io")
                     .expect("replay head tb ok"),
                 f.book
-                    .replay_report(&before_head[1].certificate)
+                    .replay_report(&read_cap, &before_head[1].certificate)
                     .expect("replay head bs io")
                     .expect("replay head bs ok"),
                 f.book
-                    .replay_report(&before_head[2].certificate)
+                    .replay_report(&read_cap, &before_head[2].certificate)
                     .expect("replay head is io")
                     .expect("replay head is ok"),
             ];
@@ -2513,7 +2557,11 @@ fn planted_breaks_are_caught_for_every_metamorphic_relation() {
     }
 
     let read_cap = Capability::embedded(f.principal, &["read"]).expect("read cap");
-    let fold = f.book.fold_period(&f.march).expect("fold");
+    let fold = f
+        .book
+        .fold_period(&read_cap, &f.march)
+        .expect("fold io")
+        .expect("fold ok");
     let tb = f
         .book
         .trial_balance(&read_cap, std::slice::from_ref(&f.march))
@@ -2522,6 +2570,7 @@ fn planted_breaks_are_caught_for_every_metamorphic_relation() {
     let bs = f
         .book
         .statement(
+            &read_cap,
             StatementSelection {
                 definition: StatementDefinition::embedded("balance-sheet").expect("balance-sheet"),
                 periods: vec![f.march.clone()],
@@ -2534,6 +2583,7 @@ fn planted_breaks_are_caught_for_every_metamorphic_relation() {
     let is = f
         .book
         .statement(
+            &read_cap,
             StatementSelection {
                 definition: StatementDefinition::embedded("income-statement")
                     .expect("income-statement"),

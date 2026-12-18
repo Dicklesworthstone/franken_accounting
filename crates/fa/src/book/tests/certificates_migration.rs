@@ -11,7 +11,7 @@ fn restored_certificate_bytes_do_not_hide_a_later_record_version() {
 
     let (mut book, _, day, _) = certified_fixture();
     let certified = book
-        .certify_trial_balance(TrialBalanceSelection::AsOf(day), None)
+        .certify_trial_balance(&producer, TrialBalanceSelection::AsOf(day), None)
         .unwrap()
         .unwrap();
     let certificate = certified.certificate;
@@ -112,7 +112,7 @@ fn retained_certificate_rewrites_and_retirements_are_refused_without_repairing_h
     for mutation in 0..5 {
         let (mut book, _, day, _) = certified_fixture();
         let certificate = book
-            .certify_trial_balance(TrialBalanceSelection::AsOf(day), None)
+            .certify_trial_balance(&producer, TrialBalanceSelection::AsOf(day), None)
             .unwrap()
             .unwrap()
             .certificate;
@@ -178,7 +178,7 @@ fn retained_certificate_cannot_be_rebound_from_an_earlier_unrelated_record() {
 
     let (mut book, _, day, _) = certified_fixture();
     let certificate = book
-        .certify_trial_balance(TrialBalanceSelection::AsOf(day), None)
+        .certify_trial_balance(&producer, TrialBalanceSelection::AsOf(day), None)
         .unwrap()
         .unwrap()
         .certificate;
@@ -230,13 +230,15 @@ fn retained_certificate_cannot_be_rebound_from_an_earlier_unrelated_record() {
 fn certificate_binds_selectors_registry_native_inputs_and_exact_amounts() {
     use crate::{ReportCertificate, TrialBalanceSelection};
     let (book, _, day, _) = certified_fixture();
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let certified = book
-        .certify_trial_balance(TrialBalanceSelection::AsOf(day), None)
+        .certify_trial_balance(&read_cap, TrialBalanceSelection::AsOf(day), None)
         .unwrap()
         .unwrap();
     let original = certified.certificate;
     let activity = book
         .certify_trial_balance(
+            &read_cap,
             TrialBalanceSelection::Activity(vec!["FY2026-P03".into()]),
             None,
         )
@@ -302,16 +304,22 @@ pub(super) fn run_replay_takes_the_retained_raw_text_closure_and_names_an_unavai
     let hex = |bytes: &[u8; 32]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
     let (book, _, day, _) = certified_fixture();
     let cash = account_vid(book.context().book_id, "1000");
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let trial = book
-        .certify_trial_balance(TrialBalanceSelection::AsOf(day), None)
+        .certify_trial_balance(&read_cap, TrialBalanceSelection::AsOf(day), None)
         .unwrap()
         .unwrap();
     let open_items = book
-        .certify_report(ReportSelection::OpenItems { account: None }, None)
+        .certify_report(
+            &read_cap,
+            ReportSelection::OpenItems { account: None },
+            None,
+        )
         .unwrap()
         .unwrap();
     let explain = book
         .certify_report(
+            &read_cap,
             ReportSelection::ExplainBalance {
                 account: cash,
                 period: "FY2026-P03".into(),
@@ -362,7 +370,7 @@ pub(super) fn run_replay_takes_the_retained_raw_text_closure_and_names_an_unavai
             certified.certificate.registry_digest
         );
         assert_eq!(
-            book.replay_report(&legacy).unwrap().unwrap(),
+            book.replay_report(&read_cap, &legacy).unwrap().unwrap(),
             certified.report
         );
     }
@@ -373,7 +381,10 @@ pub(super) fn run_replay_takes_the_retained_raw_text_closure_and_names_an_unavai
         (&explain.certificate, "foundations, reason_codes is"),
     ] {
         let foreign = certificate.resealed_under([7; 32]);
-        let refusal = book.replay_report(&foreign).unwrap().unwrap_err();
+        let refusal = book
+            .replay_report(&read_cap, &foreign)
+            .unwrap()
+            .unwrap_err();
         assert_eq!(
             refusal.code,
             crate::certificate::code::CERTIFICATE_REGISTRY_UNAVAILABLE
@@ -395,8 +406,9 @@ fn certificate_replay_detects_rewrites_and_retirements_after_its_snapshot() {
     use fa_model::symbols::{property, relation};
     for retire in [false, true] {
         let (mut book, _, day, target) = certified_fixture();
+        let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
         let certificate = book
-            .certify_trial_balance(TrialBalanceSelection::AsOf(day), None)
+            .certify_trial_balance(&read_cap, TrialBalanceSelection::AsOf(day), None)
             .unwrap()
             .unwrap()
             .certificate;
@@ -682,7 +694,7 @@ fn certificate_status_tracks_migration_activation_not_staging_or_abandonment() {
         let (mut book, usd, evidence, body) = certificate_migration_fixture(false);
         let selection = TrialBalanceSelection::AsOf(body.opening_date);
         let before_run = book
-            .certify_trial_balance(selection.clone(), None)
+            .certify_trial_balance(&reader, selection.clone(), None)
             .unwrap()
             .unwrap();
         let run = certificate_open_run(&mut book, evidence, &body);
@@ -704,7 +716,7 @@ fn certificate_status_tracks_migration_activation_not_staging_or_abandonment() {
             "staging is invisible until the run finalizes"
         );
         let staged = book
-            .certify_trial_balance(selection, None)
+            .certify_trial_balance(&reader, selection, None)
             .unwrap()
             .unwrap();
         assert!(staged.report.rows.is_empty());
@@ -1027,10 +1039,11 @@ fn certificate_status_excludes_full_detail_summarized_by_opening_balances() {
         TrialBalanceSelection::AsOf(prior_day),
         TrialBalanceSelection::Activity(vec!["FY2025-P12".into()]),
     ];
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let mut excluded = Vec::new();
     for selection in &selections {
         excluded.push(
-            book.certify_trial_balance(selection.clone(), None)
+            book.certify_trial_balance(&read_cap, selection.clone(), None)
                 .unwrap()
                 .unwrap(),
         );
@@ -1040,20 +1053,20 @@ fn certificate_status_excludes_full_detail_summarized_by_opening_balances() {
     certificate_stage_chunk(&mut book, evidence, &body, "FY2025-P12", prior_day);
     for selection in &selections {
         excluded.push(
-            book.certify_trial_balance(selection.clone(), None)
+            book.certify_trial_balance(&read_cap, selection.clone(), None)
                 .unwrap()
                 .unwrap(),
         );
     }
     let opening = book
         .certify_trial_balance(
+            &read_cap,
             TrialBalanceSelection::Activity(vec!["FY2026-OPEN".into()]),
             None,
         )
         .unwrap()
         .unwrap();
     let control = certificate_transition_run(&mut book, run, fa_journal::migration::kind::FINALIZE);
-    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     for certified in &excluded {
         assert!(certified.report.rows.is_empty());
         assert!(
@@ -1161,7 +1174,7 @@ fn certificate_status_ignores_period_controls_but_tracks_later_reservation_relea
         TrialBalanceSelection::Activity(vec!["FY2026-P03".into()]),
     ] {
         let certified = book
-            .certify_trial_balance(selection, None)
+            .certify_trial_balance(&read, selection, None)
             .unwrap()
             .unwrap();
         assert_eq!(

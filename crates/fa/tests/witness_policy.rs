@@ -1041,6 +1041,7 @@ fn witness_policy_rotation_verifies_dual_quorum_handoff_and_offline_report_bundl
     //    SCHEMA_CHANGE_WITNESS_POLICY (kind 31) control entries!
     let cert_tb = book
         .certify_trial_balance(
+            &owner,
             TrialBalanceSelection::Activity(vec!["FY2026-P03".into()]),
             None,
         )

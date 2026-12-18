@@ -794,7 +794,7 @@ pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .admit_report(&report_selection, known_at)??;
         let certified = match requested_utc_ns {
             Some(instant) => book.certify_report_at_instant(&cap, report_selection, instant)??,
-            None => book.certify_report(report_selection, known_at)??,
+            None => book.certify_report(&cap, report_selection, known_at)??,
         };
         ctx.out
             .time_selection(certified.certificate.time_selection.as_ref());

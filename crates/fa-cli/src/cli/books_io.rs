@@ -499,6 +499,21 @@ impl BookRef<'_> {
         }
         Book::verify_registers(self, capability, period_code)
     }
+
+    pub(super) fn statement(
+        &self,
+        capability: &Capability,
+        selection: StatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<Statement> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.statement(selection, known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::statement(self, capability, selection, known_at)
+    }
 }
 
 /// Helpers that resolve a report's defaults must keep the authorization

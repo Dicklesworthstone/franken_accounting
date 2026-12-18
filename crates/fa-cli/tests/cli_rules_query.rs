@@ -3028,11 +3028,15 @@ fn assert_consolidation_certificate_replay_laws(path: &Path, bytes: &[u8]) {
         .unwrap();
     assert_eq!(replayed.family, fa::ReportArtifactFamily::Native);
     assert_eq!(replayed.output, certificate.output);
-    let historical = book.replay_report(&certificate).unwrap().unwrap();
+    let historical = book.replay_report(&reader, &certificate).unwrap().unwrap();
     assert!(matches!(historical, ReportOutput::Consolidation(_)));
     assert_eq!(historical.canonical_bytes().unwrap(), certificate.output);
     let repeated = book
-        .certify_report(certificate.selection.clone(), Some(certificate.known_at))
+        .certify_report(
+            &reader,
+            certificate.selection.clone(),
+            Some(certificate.known_at),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(repeated.report, historical);
@@ -3044,6 +3048,7 @@ fn assert_consolidation_certificate_replay_laws(path: &Path, bytes: &[u8]) {
     // with it while the selected algorithm and certificate identity differ.
     let legacy = book
         .certify_report(
+            &reader,
             ReportSelection::Consolidation {
                 period: "FY2026-P03".to_string(),
             },
@@ -3056,7 +3061,7 @@ fn assert_consolidation_certificate_replay_laws(path: &Path, bytes: &[u8]) {
     assert_ne!(legacy_bytes, bytes);
     assert_eq!(legacy.certificate.output, certificate.output);
     assert_eq!(
-        book.replay_report(&ReportCertificate::decode(&legacy_bytes).unwrap())
+        book.replay_report(&reader, &ReportCertificate::decode(&legacy_bytes).unwrap())
             .unwrap()
             .unwrap()
             .canonical_bytes()

@@ -125,11 +125,12 @@ fn native_open_item_bundles_recompute_applications_and_reversal_parity_at_each_f
         ("1000", "4000"),
         900,
     );
+    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     for (at, first_open, application_live) in frontiers {
         for account in [None, Some(cash), Some(unused)] {
             let certified = fixture
                 .book
-                .certify_report(fa::ReportSelection::OpenItems { account }, Some(at))
+                .certify_report(&read, fa::ReportSelection::OpenItems { account }, Some(at))
                 .unwrap()
                 .unwrap();
             fixture
@@ -299,6 +300,7 @@ fn resealed_open_item_amount_history_and_account_forgeries_are_refused() {
     let certified = fixture
         .book
         .certify_report(
+            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
             fa::ReportSelection::OpenItems {
                 account: Some(cash),
             },
@@ -356,7 +358,11 @@ fn open_item_bundle_production_requires_current_read_and_produce_authority() {
     let mut fixture = Fixture::new(0x84);
     let certificate = fixture
         .book
-        .certify_report(fa::ReportSelection::OpenItems { account: None }, None)
+        .certify_report(
+            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+            fa::ReportSelection::OpenItems { account: None },
+            None,
+        )
         .unwrap()
         .unwrap()
         .certificate;

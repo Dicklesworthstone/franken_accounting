@@ -1120,7 +1120,7 @@ fn retired_delta_preserves_original_consolidation_and_rejects_wrong_prefix() {
                 original.canonical_bytes().unwrap()
             );
             assert_eq!(
-                book.replay_report(original)
+                book.replay_report(&producer, original)
                     .unwrap()
                     .unwrap()
                     .canonical_bytes()
@@ -1129,7 +1129,13 @@ fn retired_delta_preserves_original_consolidation_and_rejects_wrong_prefix() {
             );
             let mut wrong = original.clone();
             wrong.known_at = CommitSeq(at.0 - 1);
-            assert_eq!(book.replay_report(&wrong).unwrap().unwrap_err().exit, 8);
+            assert_eq!(
+                book.replay_report(&producer, &wrong)
+                    .unwrap()
+                    .unwrap_err()
+                    .exit,
+                8
+            );
             if cycle == 1 {
                 let latest = book
                     .certify_report_with_history(who, &producer, original.selection.clone(), None)
@@ -1276,12 +1282,12 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
             let bytes = legacy.certificate.canonical_bytes().unwrap();
             assert!(bytes.starts_with(format));
             let resident = book
-                .certify_report(selection, Some(known_at))
+                .certify_report(&producer, selection, Some(known_at))
                 .unwrap()
                 .unwrap();
             assert_eq!(resident.certificate.canonical_bytes().unwrap(), bytes);
             assert_eq!(
-                book.replay_report(&fa::ReportCertificate::decode(&bytes).unwrap())
+                book.replay_report(&producer, &fa::ReportCertificate::decode(&bytes).unwrap())
                     .unwrap()
                     .unwrap()
                     .canonical_bytes()

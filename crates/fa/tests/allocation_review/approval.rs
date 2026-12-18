@@ -563,7 +563,8 @@ fn synchronous_book_completes_the_same_review_approval_and_native_plan_workflow(
     assert_eq!(retry.entry_ref(), posted.entry_ref());
     assert!(matches!(retry, Posted::AlreadyRecorded { .. }));
     assert_eq!(book.head().unwrap(), at);
-    let fold = book.fold_period("FY2026-P03").unwrap();
+    let read_cap = Capability::embedded(AUTHOR, &["read"]).unwrap();
+    let fold = book.fold_period(&read_cap, "FY2026-P03").unwrap().unwrap();
     assert_eq!(fold.entries, 1);
     assert_eq!(
         fold.cells

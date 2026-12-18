@@ -510,9 +510,17 @@ fn build_fixture_book_vectors() -> BookVectorDigests {
         .expect("post ok");
     }
 
-    let fold = book.fold_period(&march).expect("fold_period");
+    let read_cap = Capability::embedded(principal, &["read"]).expect("read cap");
+    let fold = book
+        .fold_period(&read_cap, &march)
+        .expect("fold_period io")
+        .expect("fold_period ok");
     let certified_tb = book
-        .certify_trial_balance(TrialBalanceSelection::Periods(vec![march.clone()]), None)
+        .certify_trial_balance(
+            &read_cap,
+            TrialBalanceSelection::Periods(vec![march.clone()]),
+            None,
+        )
         .expect("certify_trial_balance io")
         .expect("certify_trial_balance ok");
     let tb_bytes = certified_tb
@@ -529,7 +537,6 @@ fn build_fixture_book_vectors() -> BookVectorDigests {
         periods: vec![march.clone()],
         comparative: Vec::new(),
     };
-    let read_cap = Capability::embedded(principal, &["read"]).expect("read cap");
     let certified_bs = book
         .certify_statement(&read_cap, bs_sel, None)
         .expect("certify_statement bs io")

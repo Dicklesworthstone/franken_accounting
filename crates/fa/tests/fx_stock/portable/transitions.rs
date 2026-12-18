@@ -10,7 +10,11 @@ fn verified_transition(
     certificate: &ReportCertificate,
     rate: Oid,
 ) -> fa_verify::report::VerifiedFunctionalTrialBalance {
-    let replayed = fixture.book.replay_report(certificate).unwrap().unwrap();
+    let replayed = fixture
+        .book
+        .replay_report(&cap(&["read"]), certificate)
+        .unwrap()
+        .unwrap();
     assert_eq!(replayed.canonical_bytes().unwrap(), certificate.output);
     let produced = produce(fixture, state, certificate);
     assert_eq!(produced.documents, [rate]);

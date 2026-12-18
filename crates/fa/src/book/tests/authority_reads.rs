@@ -415,7 +415,8 @@ fn register_maintenance_with_caller_context_preserves_cancellation_and_exact_fol
     let capability = maintenance_capability(principal);
     let period = "FY2026-P03";
     let (runtime, root) = Book::runtime_and_root().unwrap();
-    let expected = book.fold_period(period).unwrap();
+    let reader = Capability::embedded(principal, &["read"]).unwrap();
+    let expected = book.fold_period(&reader, period).unwrap().unwrap();
     assert_eq!(expected.entries, 1);
     assert_eq!(expected.cells.len(), 2);
     let first = runtime
@@ -424,7 +425,6 @@ fn register_maintenance_with_caller_context_preserves_cancellation_and_exact_fol
         .unwrap();
     assert!(first.wrote);
     assert_eq!(first.fold, expected);
-    let reader = Capability::embedded(principal, &["read"]).unwrap();
     assert!(
         book.verify_registers(&reader, period)
             .unwrap()
@@ -442,7 +442,7 @@ fn register_maintenance_with_caller_context_preserves_cancellation_and_exact_fol
     )
     .unwrap()
     .unwrap();
-    let expected = book.fold_period(period).unwrap();
+    let expected = book.fold_period(&reader, period).unwrap().unwrap();
     assert_eq!(expected.entries, 2);
     let before = book.head().unwrap();
     let lagged = book.verify_registers(&reader, period).unwrap().unwrap();
@@ -460,7 +460,10 @@ fn register_maintenance_with_caller_context_preserves_cancellation_and_exact_fol
         book.verify_registers(&reader, period).unwrap().unwrap(),
         lagged
     );
-    assert_eq!(book.fold_period(period).unwrap(), expected);
+    assert_eq!(
+        book.fold_period(&reader, period).unwrap().unwrap(),
+        expected
+    );
 
     let resumed = runtime
         .block_on(book.advance_registers_with(&root, principal, &capability, period))
@@ -531,7 +534,8 @@ fn register_maintenance_requires_explicit_current_whole_book_authority() {
         .unwrap()
         .unwrap();
         let before = book.head().unwrap();
-        let expected = book.fold_period(period).unwrap();
+        let reader = Capability::embedded(principal, &["read", "verify"]).unwrap();
+        let expected = book.fold_period(&reader, period).unwrap().unwrap();
         assert_eq!(expected.entries, 1, "{name}");
         assert_eq!(expected.cells.len(), 2, "{name}");
         assert!(expected.cells.iter().all(|cell| cell.key.unit_id == usd.0));
@@ -596,7 +600,7 @@ fn register_maintenance_requires_explicit_current_whole_book_authority() {
             let result = write(&mut book, actor, &capability, period).unwrap();
             assert_eq!(book.head().unwrap(), before, "{name}: {case}");
             assert_eq!(
-                book.fold_period(period).unwrap(),
+                book.fold_period(&reader, period).unwrap().unwrap(),
                 expected,
                 "{name}: {case}"
             );
@@ -613,7 +617,6 @@ fn register_maintenance_requires_explicit_current_whole_book_authority() {
         assert_eq!(maintained, expected, "{name}");
         let published_at = book.head().unwrap();
         assert!(published_at > before, "{name}: real publication");
-        let reader = Capability::embedded(principal, &["read", "verify"]).unwrap();
         assert!(
             book.verify_registers(&reader, period)
                 .unwrap()
@@ -1767,7 +1770,7 @@ fn portable_trial_balance_replays_across_principal_key_retirement() {
 
     let selection = crate::TrialBalanceSelection::AsOf(day);
     let before = book
-        .certify_trial_balance(selection.clone(), None)
+        .certify_trial_balance(&producer, selection.clone(), None)
         .unwrap()
         .unwrap();
     let retired = book
@@ -1781,7 +1784,7 @@ fn portable_trial_balance_replays_across_principal_key_retirement() {
         .unwrap()
         .unwrap();
     let after = book
-        .certify_trial_balance(selection, None)
+        .certify_trial_balance(&producer, selection, None)
         .unwrap()
         .unwrap();
     assert_eq!(after.certificate.known_at, retired.recorded_at);

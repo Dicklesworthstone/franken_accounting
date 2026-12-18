@@ -256,7 +256,13 @@ fn amounts<'a>(statement: &'a Statement, line: &str, unit: UnitId) -> &'a [i128]
 }
 
 fn replay(book: &Book, certificate: &ReportCertificate) -> Statement {
-    let output = book.replay_report(certificate).unwrap().unwrap();
+    let output = book
+        .replay_report(
+            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+            certificate,
+        )
+        .unwrap()
+        .unwrap();
     assert_eq!(output.canonical_bytes().unwrap(), certificate.output);
     match output {
         ReportOutput::Statement(statement) => *statement,
@@ -292,14 +298,23 @@ fn historical_stock_carries_prior_year_earnings_while_income_selects_period_acti
         fixture.transfer(day(2026, 1, 15), key, unit, accounts, amount);
     }
     let at = fixture.book.head().unwrap();
+    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let stock = fixture
         .book
-        .statement(selection("balance-sheet", JANUARY, DECEMBER), Some(at))
+        .statement(
+            &read,
+            selection("balance-sheet", JANUARY, DECEMBER),
+            Some(at),
+        )
         .unwrap()
         .unwrap();
     let income = fixture
         .book
-        .statement(selection("income-statement", JANUARY, DECEMBER), Some(at))
+        .statement(
+            &read,
+            selection("income-statement", JANUARY, DECEMBER),
+            Some(at),
+        )
         .unwrap()
         .unwrap();
 
@@ -381,14 +396,18 @@ fn retained_comparatives_replay_after_later_and_backdated_postings() {
         assert_eq!(
             fixture
                 .book
-                .certify_report(chosen.clone().into(), Some(at))
+                .certify_report(&read, chosen.clone().into(), Some(at))
                 .unwrap()
                 .unwrap()
                 .certificate,
             certified.certificate
         );
         assert_eq!(
-            fixture.book.statement(chosen, Some(at)).unwrap().unwrap(),
+            fixture
+                .book
+                .statement(&read, chosen, Some(at))
+                .unwrap()
+                .unwrap(),
             certified.statement
         );
         let bytes = certified.certificate.canonical_bytes().unwrap();
@@ -497,7 +516,11 @@ fn retained_comparatives_replay_after_later_and_backdated_postings() {
                 .certificate,
             loaded
         );
-        let current = fixture.book.statement(chosen, Some(head)).unwrap().unwrap();
+        let current = fixture
+            .book
+            .statement(&read, chosen, Some(head))
+            .unwrap()
+            .unwrap();
         if current.definition_name == "balance-sheet" {
             assert_eq!(amounts(&certified.statement, "assets", usd), [760, 300]);
             assert_eq!(amounts(&current, "assets", usd), [785, 325]);
@@ -673,6 +696,7 @@ fn reservations_do_not_change_statements_and_resolution_posts_use_their_own_peri
         let current = fixture
             .book
             .statement(
+                &read_cap,
                 selection(&certified.statement.definition_name, FEBRUARY, JANUARY),
                 Some(held_at),
             )
@@ -743,6 +767,7 @@ fn reservations_do_not_change_statements_and_resolution_posts_use_their_own_peri
         let current = fixture
             .book
             .statement(
+                &read_cap,
                 selection(&certified.statement.definition_name, FEBRUARY, JANUARY),
                 Some(head),
             )
@@ -837,7 +862,7 @@ fn historical_zero_leaf_mappings_survive_a_later_covered_chart_extension() {
         .unwrap();
     let current = fixture
         .book
-        .statement(chosen.clone(), Some(added.recorded_at))
+        .statement(&read_cap, chosen.clone(), Some(added.recorded_at))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -874,7 +899,7 @@ fn historical_zero_leaf_mappings_survive_a_later_covered_chart_extension() {
     assert_eq!(
         fixture
             .book
-            .statement(chosen.clone(), Some(at))
+            .statement(&read_cap, chosen.clone(), Some(at))
             .unwrap()
             .unwrap(),
         certified.statement
@@ -905,9 +930,10 @@ fn invalid_plain_and_certified_selections_refuse_without_changing_the_book() {
     fixture.transfer(day(2026, 1, 15), b"sale", usd, ("1000", "4000"), 120);
     let at = fixture.book.head().unwrap();
     let valid = selection("income-statement", JANUARY, DECEMBER);
+    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let before = fixture
         .book
-        .statement(valid.clone(), Some(at))
+        .statement(&read, valid.clone(), Some(at))
         .unwrap()
         .unwrap();
     let mut empty = valid.clone();
@@ -919,16 +945,12 @@ fn invalid_plain_and_certified_selections_refuse_without_changing_the_book() {
     ] {
         let plain = fixture
             .book
-            .statement(chosen.clone(), known_at)
+            .statement(&read, chosen.clone(), known_at)
             .unwrap()
             .unwrap_err();
         let certified = fixture
             .book
-            .certify_statement(
-                &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
-                chosen,
-                known_at,
-            )
+            .certify_statement(&read, chosen, known_at)
             .unwrap()
             .unwrap_err();
         for refusal in [plain, certified] {
@@ -942,7 +964,7 @@ fn invalid_plain_and_certified_selections_refuse_without_changing_the_book() {
         );
     }
     assert_eq!(
-        fixture.book.statement(valid, None).unwrap().unwrap(),
+        fixture.book.statement(&read, valid, None).unwrap().unwrap(),
         before
     );
 }
@@ -1163,7 +1185,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
     assert!(matches!(&reported.basis, ReportedBasis::Issuance(first) if **first == issued.record));
     let original = fixture
         .book
-        .statement(chosen.clone(), Some(reported.known_at))
+        .statement(&reader, chosen.clone(), Some(reported.known_at))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -1172,7 +1194,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
     );
     let current = fixture
         .book
-        .statement(chosen.clone(), None)
+        .statement(&reader, chosen.clone(), None)
         .unwrap()
         .unwrap();
     assert_eq!(amounts(&original, "net_income", usd), [500]);
@@ -1376,6 +1398,7 @@ fn a_restatement_view_never_answers_from_an_unreported_coordinate() {
     let tb = fixture
         .book
         .certify_report(
+            &reader,
             fa::TrialBalanceSelection::Periods(vec![FEBRUARY.into()]).into(),
             None,
         )
@@ -1628,7 +1651,7 @@ fn functional_income_preserves_actual_closing_source_reversals_and_closing_perio
         assert_eq!(
             fixture
                 .book
-                .replay_report(&certified.certificate)
+                .replay_report(&read, &certified.certificate)
                 .unwrap()
                 .unwrap(),
             ReportOutput::FunctionalStatement(Box::new(certified.statement.clone()))
@@ -1669,7 +1692,7 @@ fn functional_income_preserves_actual_closing_source_reversals_and_closing_perio
     assert_eq!(
         fixture
             .book
-            .replay_report(&certified.certificate)
+            .replay_report(&read, &certified.certificate)
             .unwrap()
             .unwrap(),
         ReportOutput::FunctionalStatement(Box::new(certified.statement))

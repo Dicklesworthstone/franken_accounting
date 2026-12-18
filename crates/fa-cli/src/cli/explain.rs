@@ -1623,7 +1623,7 @@ fn explain_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         };
         let certified = match requested_utc_ns {
             Some(instant) => book.certify_report_at_instant(&read_cap, selection, instant),
-            None => book.certify_report(selection, known_at),
+            None => book.certify_report(&read_cap, selection, known_at),
         }
         .map_err(explain_error)??;
         out.time_selection(certified.certificate.time_selection.as_ref());

@@ -427,7 +427,7 @@ fn functional_statements_combine_retained_rates_and_replay_comparatives_after_ba
     let balance_selection = statement_selection("balance-sheet", true);
     let native = f
         .book
-        .statement(balance_selection.clone(), Some(pin))
+        .statement(&cap(&["read"]), balance_selection.clone(), Some(pin))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -492,7 +492,7 @@ fn functional_statements_combine_retained_rates_and_replay_comparatives_after_ba
         .unwrap();
     assert_ne!(native_income.certificate.digest, saved.digest);
     assert_ne!(native_income.certificate.output, saved.output);
-    let replay = f.book.replay_report(&saved).unwrap().unwrap();
+    let replay = f.book.replay_report(&read_cap, &saved).unwrap().unwrap();
     assert_eq!(
         replay,
         fa::ReportOutput::FunctionalStatement(Box::new(income.statement.clone()))
@@ -528,7 +528,10 @@ fn functional_statements_combine_retained_rates_and_replay_comparatives_after_ba
         matches!(f.book.certificate_status(&cap(&["read"]), &saved).unwrap().unwrap(),
         fa::CertificateStatus::SupersededBy { later_entries, .. } if later_entries.contains(&later.vid))
     );
-    assert_eq!(f.book.replay_report(&saved).unwrap().unwrap(), replay);
+    assert_eq!(
+        f.book.replay_report(&read_cap, &saved).unwrap().unwrap(),
+        replay
+    );
     let historical = f
         .book
         .functional_statement(

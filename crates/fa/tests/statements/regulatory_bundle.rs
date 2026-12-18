@@ -160,7 +160,11 @@ fn regulatory_bundles_recompute_all_shipped_schedules_without_the_source_book() 
         let before = fixture.book.head().unwrap();
         let certified = fixture
             .book
-            .certify_report(selection(schedule), None)
+            .certify_report(
+                &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+                selection(schedule),
+                None,
+            )
             .unwrap()
             .unwrap();
         assert_eq!(fixture.book.head().unwrap(), before);
@@ -213,15 +217,16 @@ fn retained_regulatory_bundles_reopen_and_ignore_later_backdated_postings() {
     ));
     let mut fixture = Fixture::at(seed, Some(&directory));
     post_comparatives(&mut fixture);
+    let producer = Capability::embedded(PRINCIPAL, &["read", "produce"]).unwrap();
     let certified = fixture
         .book
         .certify_report(
+            &producer,
             selection(fa::RegulatoryScheduleDefinition::ffiec_041_schedule_rc_2026q1()),
             None,
         )
         .unwrap()
         .unwrap();
-    let producer = Capability::embedded(PRINCIPAL, &["read", "produce"]).unwrap();
     let retained = fixture
         .book
         .retain_certificate(PRINCIPAL, &producer, &certified.certificate)
@@ -276,6 +281,7 @@ fn regulatory_export_checks_authority_before_inspecting_certificate_or_checkpoin
     let certified = fixture
         .book
         .certify_report(
+            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
             selection(fa::RegulatoryScheduleDefinition::ffiec_041_schedule_ri_2026q1()),
             None,
         )

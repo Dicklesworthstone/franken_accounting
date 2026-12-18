@@ -824,7 +824,7 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Some(instant) => {
                 book.certify_trial_balance_at_instant(capability, selection.clone(), instant)??
             }
-            None => book.certify_trial_balance(selection.clone(), known_at)??,
+            None => book.certify_trial_balance(capability, selection.clone(), known_at)??,
         };
         out.time_selection(certified.certificate.time_selection.as_ref());
         (certified.report, Some(certified.certificate), None)
@@ -1739,7 +1739,7 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
             .admit_report(&selection, known_at)??;
         let certified = match requested_utc_ns {
             Some(instant) => book.certify_report_at_instant(&read_cap, selection, instant)??,
-            None => book.certify_report(selection, known_at)??,
+            None => book.certify_report(&read_cap, selection, known_at)??,
         };
         out.time_selection(certified.certificate.time_selection.as_ref());
         let ReportOutput::OpenItems(report) = certified.report else {

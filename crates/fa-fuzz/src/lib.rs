@@ -988,8 +988,10 @@ fn build_golden_seeds() -> GoldenSeeds {
     .expect("post 2")
     .expect("post 2 admitted");
 
+    let read_cap = Capability::embedded(who, &["read"]).expect("read cap");
     let cert_tb = book
         .certify_trial_balance(
+            &read_cap,
             TrialBalanceSelection::Periods(vec!["FY2026-P03".to_string()]),
             None,
         )

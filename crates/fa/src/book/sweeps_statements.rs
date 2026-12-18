@@ -490,9 +490,17 @@ impl Book {
         Ok(crate::statements::lint(definition, &chart))
     }
 
-    /// The register fold of one period (plan §5.3).
-    pub fn fold_period(&self, period_code: &str) -> Result<Fold, BookError> {
-        with_store!(&self.store, core => core.fold_period(&self.purposes(), period_code))
+    /// The register fold of one period (plan §5.3, Doctrine 8).
+    pub fn fold_period(
+        &self,
+        capability: &fa_policy::Capability,
+        period_code: &str,
+    ) -> Outcome<Fold> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.fold_period(period_code)
     }
 
     /// The register fold of each period, in order, from one read of the
@@ -514,26 +522,38 @@ impl Book {
         ))
     }
 
-    /// Certify a trial balance without writing to the book. Retain the returned
-    /// canonical certificate bytes to replay the exact historical report.
+    /// Certify a trial balance without writing to the book (Doctrine 8).
+    /// Retain the returned canonical certificate bytes to replay the exact
+    /// historical report.
     pub fn certify_trial_balance(
         &self,
+        capability: &fa_policy::Capability,
         selection: crate::TrialBalanceSelection,
         known_at: Option<CommitSeq>,
     ) -> Outcome<crate::CertifiedTrialBalance> {
-        with_store!(&self.store, core => core.certify_trial_balance(&self.purposes(), selection, known_at))
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.certify_trial_balance(selection, known_at)
     }
 
     /// Certify a trial balance, balance explanation or open-item report at one
-    /// retained sequence. Creating the certificate does not write to the book.
-    /// This requires resident history. After reopening a directory use
-    /// [`Self::certify_report_with_history`] for historical or functional reports.
+    /// retained sequence (Doctrine 8). Creating the certificate does not write
+    /// to the book. This requires resident history. After reopening a directory
+    /// use [`Self::certify_report_with_history`] for historical or functional
+    /// reports.
     pub fn certify_report(
         &self,
+        capability: &fa_policy::Capability,
         selection: crate::ReportSelection,
         known_at: Option<CommitSeq>,
     ) -> Outcome<crate::CertifiedReport> {
-        with_store!(&self.store, core => core.certify_report(&self.purposes(), selection, known_at))
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.certify_report(selection, known_at)
     }
 
     /// Authenticate and load retained sources before certifying at the
@@ -553,13 +573,18 @@ impl Book {
     }
 
     /// Evaluate an exact financial statement and optional comparative from
-    /// authoritative journal payloads, without publishing any object.
+    /// authoritative journal payloads, without publishing any object (Doctrine 8).
     pub fn statement(
         &self,
+        capability: &fa_policy::Capability,
         selection: crate::StatementSelection,
         known_at: Option<CommitSeq>,
     ) -> Outcome<crate::Statement> {
-        with_store!(&self.store, core => core.statement(&self.purposes(), selection, known_at))
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.statement(selection, known_at)
     }
 
     /// Prepare a company layout for two independent approvers. The review
@@ -907,12 +932,18 @@ impl Book {
     }
 
     /// Replay the report family and exact historical output selected by a
-    /// certificate, including its account metadata and any time resolution.
+    /// certificate, including its account metadata and any time resolution
+    /// (Doctrine 8).
     pub fn replay_report(
         &self,
+        capability: &fa_policy::Capability,
         certificate: &crate::ReportCertificate,
     ) -> Outcome<crate::ReportOutput> {
-        with_store!(&self.store, core => core.replay_report(&self.purposes(), certificate))
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.replay_report(certificate)
     }
 
     /// Reproduce the report at the certificate's fixed known-at sequence,

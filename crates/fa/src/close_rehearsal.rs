@@ -1807,13 +1807,18 @@ impl Book {
                         "a native-only close contains a different statement basis",
                     )));
                 };
-                let before = match self.statement(selection.clone(), Some(source_at))? {
+                let before = match self.statement(capability, selection.clone(), Some(source_at))? {
                     Ok(statement) => statement,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
                 let after = match scratch.as_ref() {
                     Some(scratch) => {
-                        match scratch.statement(selection.clone(), Some(rehearsal_at))? {
+                        let scope =
+                            match self.read_scope_for_replay(scratch, principal, capability)? {
+                                Ok(scope) => scope,
+                                Err(refusal) => return Ok(Err(refusal)),
+                            };
+                        match scope.statement(selection.clone(), Some(rehearsal_at))? {
                             Ok(statement) => statement,
                             Err(refusal) => return Ok(Err(refusal)),
                         }
@@ -2028,6 +2033,7 @@ impl Book {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let certified = match self.certify_report(
+            capability,
             ReportSelection::TrialBalance(TrialBalanceSelection::Periods(vec![
                 view.body.period.clone(),
             ])),
@@ -2143,7 +2149,7 @@ impl Book {
                 "the original close graph differs from the certified source",
             )));
         }
-        let trunk = match self.replay_report(&certificate.trunk)? {
+        let trunk = match self.replay_report(capability, &certificate.trunk)? {
             Ok(ReportOutput::TrialBalance(trunk)) => trunk,
             Ok(_) => {
                 return Ok(Err(invalid(
@@ -2260,9 +2266,11 @@ impl Book {
         // Reconstructing this historical certificate is a read; it retains
         // nothing and requires only the already-admitted reviewer's scope.
         for selection in &selections {
-            let statement = match self
-                .certify_report(selection.report_selection(), Some(certificate.known_at()))?
-            {
+            let statement = match self.certify_report(
+                capability,
+                selection.report_selection(),
+                Some(certificate.known_at()),
+            )? {
                 Ok(statement) => statement,
                 Err(refusal) => return Ok(Err(refusal)),
             };

@@ -404,6 +404,7 @@ impl Book {
             TrialBalanceSelection::Periods(periods.clone())
         };
         let certified = match self.certify_report(
+            capability,
             ReportSelection::TrialBalance(selection),
             Some(view.body.fork_at),
         )? {
@@ -468,7 +469,7 @@ impl Book {
             Ok(selection) => selection,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let trunk = match self.replay_report(&certificate.trunk)? {
+        let trunk = match self.replay_report(capability, &certificate.trunk)? {
             Ok(ReportOutput::TrialBalance(trunk)) => trunk,
             Ok(_) => {
                 return Ok(Err(invalid(

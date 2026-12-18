@@ -547,7 +547,7 @@ fn carrying_close_facade_preserves_zero_native_loss_and_historical_functional_ce
         .unwrap();
     assert_eq!(net_income(&current), 300);
     assert_eq!(
-        book.replay_report(&retained).unwrap().unwrap(),
+        book.replay_report(&reader, &retained).unwrap().unwrap(),
         fa::ReportOutput::FunctionalStatement(Box::new(certified.statement))
     );
 

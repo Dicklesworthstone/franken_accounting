@@ -1537,7 +1537,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         "freshness and attribution never write"
     );
     assert_eq!(
-        book.replay_report(&statement_before)
+        book.replay_report(&read, &statement_before)
             .unwrap()
             .unwrap()
             .canonical_bytes()

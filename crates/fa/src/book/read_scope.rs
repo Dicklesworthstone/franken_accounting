@@ -1273,6 +1273,85 @@ impl ReadScope<'_> {
         ))
     }
 
+    /// [`Book::fold_period`] under the scope caveats: reaches its one period at
+    /// head.
+    pub fn fold_period(&self, period_code: &str) -> Outcome<fa_registers::Fold> {
+        self.checkpoint()?;
+        if let Err(refusal) = self.admit_periods(&[period_code], None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.fold_period(&self.purposes, period_code))?,
+        ))
+    }
+
+    /// [`Book::statement`] under the scope caveats: stock statements reach from
+    /// inception through the latest selected period; activity statements reach
+    /// only their selected periods.
+    pub fn statement(
+        &self,
+        selection: crate::StatementSelection,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::Statement> {
+        self.checkpoint()?;
+        let reach = crate::ReportSelection::Statement(selection.clone());
+        let seq = match self.admit_report(&reach, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.book.store, core => core.statement(&self.purposes, selection, Some(seq)))
+    }
+
+    /// [`Book::certify_trial_balance`] under the scope caveats.
+    pub fn certify_trial_balance(
+        &self,
+        selection: crate::TrialBalanceSelection,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::CertifiedTrialBalance> {
+        self.checkpoint()?;
+        let reach = crate::ReportSelection::TrialBalance(selection.clone());
+        let seq = match self.admit_report(&reach, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.book.store, core => core.certify_trial_balance(
+            &self.purposes, selection, Some(seq)
+        ))
+    }
+
+    /// [`Book::certify_report`] under the scope caveats.
+    pub fn certify_report(
+        &self,
+        selection: crate::ReportSelection,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<crate::CertifiedReport> {
+        self.checkpoint()?;
+        let seq = match self.admit_report(&selection, known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.book.store, core => core.certify_report(&self.purposes, selection, Some(seq)))
+    }
+
+    /// [`Book::replay_report`] under the scope caveats: observes both the
+    /// certificate's `known_at` and any retained `time_selection` frontier.
+    pub fn replay_report(
+        &self,
+        certificate: &crate::ReportCertificate,
+    ) -> Outcome<crate::ReportOutput> {
+        self.checkpoint()?;
+        let observed_seq = certificate
+            .time_selection
+            .as_ref()
+            .map_or(certificate.known_at, |t| {
+                certificate.known_at.max(CommitSeq(t.resolution.frontier))
+            });
+        if let Err(refusal) = self.admit_report(&certificate.selection, Some(observed_seq))? {
+            return Ok(Err(refusal));
+        }
+        with_store!(&self.book.store, core => core.replay_report(&self.purposes, certificate))
+    }
+
     /// The authorized head trial balance and its actual serving basis.
     /// Admission precedes the maintained read; the scope's immutable book
     /// borrow prevents a publication between those operations. This reads

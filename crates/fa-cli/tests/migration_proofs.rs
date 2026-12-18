@@ -437,7 +437,10 @@ fn verified(bytes: &[u8], state: &StoredState, expected: i128) -> Balance {
 }
 
 fn literal_cash(book: &Book) -> i128 {
-    let fold = book.fold_period(OPENING).unwrap();
+    let fold = book
+        .fold_period(&capability(&["read"]), OPENING)
+        .unwrap()
+        .unwrap();
     fold.cells
         .iter()
         .find(|cell| cell.key.account == account_vid(BOOK_ID, "1000"))

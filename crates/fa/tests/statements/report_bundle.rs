@@ -27,6 +27,7 @@ fn report_bundles_admit_head_before_certificate_and_checkpoint_selection() {
     let certificate = fixture
         .book
         .certify_trial_balance(
+            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
             fa::TrialBalanceSelection::Periods(vec![JANUARY.into()]),
             None,
         )
@@ -755,8 +756,13 @@ fn atomic_pending_resolutions_export_and_replay_as_one_accounting_frontier() {
     assert_eq!(posted.recorded_at.0, before.0 + 1);
     assert_eq!(posted.entries.len(), 4);
     let known_at = posted.recorded_at;
+    let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     for period in [JANUARY, FEBRUARY] {
-        let literal = fixture.book.fold_period(period).unwrap();
+        let literal = fixture
+            .book
+            .fold_period(&read_cap, period)
+            .unwrap()
+            .unwrap();
         let maintained = fixture
             .book
             .advance_registers(PRINCIPAL, &maintain, period)
@@ -771,6 +777,7 @@ fn atomic_pending_resolutions_export_and_replay_as_one_accounting_frontier() {
         let certified = fixture
             .book
             .certify_trial_balance(
+                &read_cap,
                 fa::TrialBalanceSelection::Periods(vec![FEBRUARY.into()]),
                 Some(at),
             )
@@ -789,7 +796,6 @@ fn atomic_pending_resolutions_export_and_replay_as_one_accounting_frontier() {
         )
         .unwrap();
         assert_eq!(verified.output, certified.certificate.output);
-        let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
         for name in ["balance-sheet", "income-statement"] {
             let certified = fixture
                 .book
@@ -1458,6 +1464,7 @@ fn produced_report_bundles_recompute_every_certified_report_across_seeded_histor
         ("6100", "2000"),
     ];
     let periods = [JANUARY, FEBRUARY, MARCH];
+    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let mut checked = 0usize;
     for seed in 0..4u8 {
         let mut fixture = Fixture::new(0xb0 + seed);
@@ -1490,7 +1497,7 @@ fn produced_report_bundles_recompute_every_certified_report_across_seeded_histor
                 let what = format!("seed {seed} at {} {selection:?}", at.0);
                 let certificate = fixture
                     .book
-                    .certify_report(selection, Some(at))
+                    .certify_report(&read, selection, Some(at))
                     .unwrap()
                     .unwrap()
                     .certificate;
@@ -1724,6 +1731,7 @@ fn dimension_bundles_fold_descendant_legs_and_cross_period_pending_resolutions()
 
     // Resolution releases the whole original hold at known_at, regardless
     // of its February effective date; only the posted sub-vector moves there.
+    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     for (selection, at, posted, pending) in [
         (Periods(vec![FEBRUARY.into()]), held_at, 150, 70),
         (Periods(vec![FEBRUARY.into()]), resolved_at, 180, 0),
@@ -1735,6 +1743,7 @@ fn dimension_bundles_fold_descendant_legs_and_cross_period_pending_resolutions()
         let certified = fixture
             .book
             .certify_report(
+                &read,
                 portable_dimension_selection(selection, "cost_center", "TOP"),
                 Some(at),
             )
@@ -1752,6 +1761,7 @@ fn dimension_bundles_fold_descendant_legs_and_cross_period_pending_resolutions()
         let certified = fixture
             .book
             .certify_report(
+                &read,
                 portable_dimension_selection(AsOf(day(2026, 1, 31)), dimension, value),
                 Some(resolved_at),
             )
@@ -1778,9 +1788,10 @@ fn historical_dimension_bundles_do_not_adopt_later_descendants_or_activity() {
         "cost_center",
         "TOP",
     );
+    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let historical = fixture
         .book
-        .certify_report(selection.clone(), None)
+        .certify_report(&read, selection.clone(), None)
         .unwrap()
         .unwrap();
     declare_report_dimension(&mut fixture, "cost_center", "CC11", Some("CC10"));
@@ -1793,7 +1804,7 @@ fn historical_dimension_bundles_do_not_adopt_later_descendants_or_activity() {
     fixture.commit(later);
     let current = fixture
         .book
-        .certify_report(selection.clone(), None)
+        .certify_report(&read, selection.clone(), None)
         .unwrap()
         .unwrap();
     // Closing a value governs future posting admission. It must not erase the
@@ -1815,7 +1826,7 @@ fn historical_dimension_bundles_do_not_adopt_later_descendants_or_activity() {
         .unwrap();
     let after_close = fixture
         .book
-        .certify_report(selection, None)
+        .certify_report(&read, selection, None)
         .unwrap()
         .unwrap();
     verify_dimension_bundle(&mut fixture.book, &historical, &["CC10", "TOP"], 100, 0);

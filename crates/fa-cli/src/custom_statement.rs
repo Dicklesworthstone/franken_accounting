@@ -590,7 +590,7 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Some(&source.digest),
             fa::ReportArtifactExpectation::AsSupplied,
         )??;
-        let fa::ReportOutput::CustomStatement(report) = book.replay_report(&source)?? else {
+        let fa::ReportOutput::CustomStatement(report) = book.replay_report(&cap, &source)?? else {
             return Err(Fail::Internal(
                 "reported custom statement returned another family".into(),
             ));

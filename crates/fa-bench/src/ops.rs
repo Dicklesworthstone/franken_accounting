@@ -486,6 +486,7 @@ pub fn build_close_dry_run(entries: u64, seed: u64) -> Result<CloseDryRunBook, B
     let bs = ledger
         .book
         .statement(
+            &close_cap,
             StatementSelection {
                 definition: bs_def.clone(),
                 periods: ledger.periods.clone(),
@@ -498,6 +499,7 @@ pub fn build_close_dry_run(entries: u64, seed: u64) -> Result<CloseDryRunBook, B
     let is_stmt = ledger
         .book
         .statement(
+            &close_cap,
             StatementSelection {
                 definition: is_def.clone(),
                 periods: ledger.periods.clone(),
@@ -555,6 +557,7 @@ impl CloseDryRunBook {
             .ledger
             .book
             .statement(
+                &self.close_cap,
                 StatementSelection {
                     definition: self.bs_def.clone(),
                     periods: self.ledger.periods.clone(),
@@ -568,6 +571,7 @@ impl CloseDryRunBook {
             .ledger
             .book
             .statement(
+                &self.close_cap,
                 StatementSelection {
                     definition: self.is_def.clone(),
                     periods: self.ledger.periods.clone(),

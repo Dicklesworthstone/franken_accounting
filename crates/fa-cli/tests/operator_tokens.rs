@@ -680,16 +680,17 @@ fn required_rehearsal_refuses_draft_and_scenario_publications() {
 fn required_rehearsal_refuses_native_certificate_and_report_artifact_retention() {
     for artifact in [false, true] {
         let mut f = Fixture::new(if artifact { 0xbf } else { 0xbe });
+        let ordinary = Capability::embedded(principal_vid(ISSUER), &["read", "produce"]).unwrap();
         let certified = f
             .book
             .certify_trial_balance(
+                &ordinary,
                 fa::TrialBalanceSelection::Periods(vec![PERIOD.to_string()]),
                 None,
             )
             .unwrap()
             .unwrap();
         let certificate = certified.certificate;
-        let ordinary = Capability::embedded(principal_vid(ISSUER), &["read", "produce"]).unwrap();
         let restricted = ordinary.clone().with_requires_dry_run();
         let report = fa::ReportArtifact::try_from(&certificate).unwrap();
         let bytes = report.canonical_bytes().unwrap();

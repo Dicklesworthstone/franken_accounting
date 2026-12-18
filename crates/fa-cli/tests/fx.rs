@@ -2165,8 +2165,10 @@ fn functional_consolidation_replays_exact_valuations_and_refuses_unvalued_or_rew
     {
         let keys = BookKeys::load(&f.book.join("book.keys")).unwrap();
         let book = Book::open_dir(&f.book, keys, Entropy::production()).unwrap();
+        let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
         let legacy = book
             .certify_report(
+                &read_cap,
                 fa::ReportSelection::FunctionalConsolidation {
                     period: "FY2026-P03".to_string(),
                 },
@@ -2181,11 +2183,14 @@ fn functional_consolidation_replays_exact_valuations_and_refuses_unvalued_or_rew
         assert_ne!(legacy_bytes, bytes);
         assert_eq!(legacy.certificate.output, decoded.output);
         assert_eq!(
-            book.replay_report(&fa::ReportCertificate::decode(&legacy_bytes).unwrap())
-                .unwrap()
-                .unwrap()
-                .canonical_bytes()
-                .unwrap(),
+            book.replay_report(
+                &read_cap,
+                &fa::ReportCertificate::decode(&legacy_bytes).unwrap(),
+            )
+            .unwrap()
+            .unwrap()
+            .canonical_bytes()
+            .unwrap(),
             legacy.certificate.output
         );
         std::fs::write(&legacy_file, legacy_bytes).unwrap();

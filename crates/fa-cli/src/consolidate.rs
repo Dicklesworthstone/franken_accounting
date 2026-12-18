@@ -1399,7 +1399,11 @@ fn replay_parent_chain(
                 let at = fgdb_types::CommitSeq(parent_known_at);
                 ancestor.prepare_report_history(capability.holder(), capability, Some(at))??;
                 let ancestor_certificate = ancestor
-                    .certify_trial_balance(fa::TrialBalanceSelection::AsOf(through), Some(at))??
+                    .certify_trial_balance(
+                        capability,
+                        fa::TrialBalanceSelection::AsOf(through),
+                        Some(at),
+                    )??
                     .certificate;
                 layers.push((current, current_certificate));
                 current = ancestor;
@@ -1870,7 +1874,7 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 // This read-only certificate is an internal replay input. It is
                 // neither published nor exported under the caller's Read authority.
                 parent
-                    .certify_trial_balance(selection, Some(parent_seq))??
+                    .certify_trial_balance(&capability, selection, Some(parent_seq))??
                     .certificate
             };
             replay_parent_chain(

@@ -48,10 +48,11 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
         .advance_registers(PRINCIPAL, &maintain, JANUARY)
         .unwrap()
         .unwrap();
+    let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let selector = fa::TrialBalanceSelection::Periods(vec![JANUARY.into()]);
     let original = fixture
         .book
-        .certify_trial_balance(selector.clone(), None)
+        .certify_trial_balance(&read_cap, selector.clone(), None)
         .unwrap()
         .unwrap();
     let before = fixture.book.head().unwrap();
@@ -115,7 +116,7 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
 
     let certified = fixture
         .book
-        .certify_trial_balance(selector, Some(recorded_at))
+        .certify_trial_balance(&read_cap, selector, Some(recorded_at))
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -142,7 +143,7 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
     assert_eq!(
         fixture
             .book
-            .replay_report(&original.certificate)
+            .replay_report(&read_cap, &original.certificate)
             .unwrap()
             .unwrap()
             .canonical_bytes()
@@ -152,7 +153,7 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
     assert_eq!(
         fixture
             .book
-            .replay_report(&certified.certificate)
+            .replay_report(&read_cap, &certified.certificate)
             .unwrap()
             .unwrap()
             .canonical_bytes()
@@ -166,14 +167,24 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
     omitted.inputs.pop();
     reseal_trial_balance(&mut omitted);
     let omitted = ReportCertificate::decode(&omitted.canonical_bytes().unwrap()).unwrap();
-    assert!(fixture.book.replay_report(&omitted).unwrap().is_err());
+    assert!(
+        fixture
+            .book
+            .replay_report(&read_cap, &omitted)
+            .unwrap()
+            .is_err()
+    );
     let mut reordered = certified.certificate.clone();
     let last = reordered.inputs.len() - 1;
     reordered.inputs.swap(0, last);
     reseal_trial_balance(&mut reordered);
     assert!(ReportCertificate::decode(&reordered.canonical_bytes().unwrap()).is_err());
 
-    let literal = fixture.book.fold_period(JANUARY).unwrap();
+    let literal = fixture
+        .book
+        .fold_period(&read_cap, JANUARY)
+        .unwrap()
+        .unwrap();
     let maintained = fixture
         .book
         .advance_registers(PRINCIPAL, &maintain, JANUARY)
@@ -187,7 +198,6 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
         .unwrap()
         .unwrap();
     assert_eq!(rebuilt.fold, literal);
-    let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     assert!(
         fixture
             .book
@@ -240,7 +250,7 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
     assert_eq!(loaded, certified.certificate);
     for certificate in [&original.certificate, &loaded] {
         assert_eq!(
-            book.replay_report(certificate)
+            book.replay_report(&read_cap, certificate)
                 .unwrap()
                 .unwrap()
                 .canonical_bytes()

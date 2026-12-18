@@ -602,7 +602,9 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             Some(&source.digest),
             fa::ReportArtifactExpectation::AsSupplied,
         )??;
-        let fa::ReportOutput::FunctionalStatement(statement) = book.replay_report(&source)?? else {
+        let fa::ReportOutput::FunctionalStatement(statement) =
+            book.replay_report(&capability, &source)??
+        else {
             return Err(Fail::Internal(
                 "reported functional statement returned another family".into(),
             ));
@@ -635,7 +637,7 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             .time_selection(certified.certificate.time_selection.as_ref());
         (certified.statement, Some(certified.certificate))
     } else {
-        (book.statement(selection, known_at)??, None)
+        (book.statement(&capability, selection, known_at)??, None)
     };
     // Render every amount, column and mapping before retaining a certificate
     // or emitting a success. Missing units never become printable fallbacks.

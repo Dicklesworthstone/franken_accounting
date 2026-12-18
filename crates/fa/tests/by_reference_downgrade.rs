@@ -342,6 +342,7 @@ fn attested_by_reference_policy_downgrades_dependent_certificates_and_preserves_
 
     let tb_p01_before = book
         .certify_trial_balance(
+            &read_cap,
             TrialBalanceSelection::Periods(vec!["FY2026-P01".into()]),
             None,
         )
@@ -413,6 +414,7 @@ fn attested_by_reference_policy_downgrades_dependent_certificates_and_preserves_
     // survive canonical encode/decode, ReportArtifact decode, retention & replay!
     let tb_p02 = book
         .certify_trial_balance(
+            &read_cap,
             TrialBalanceSelection::Activity(vec!["FY2026-P02".into()]),
             None,
         )
@@ -497,7 +499,7 @@ fn attested_by_reference_policy_downgrades_dependent_certificates_and_preserves_
         comparative: Vec::new(),
     };
     let certified_stmt = book
-        .certify_report(ReportSelection::from(stmt_sel), None)
+        .certify_report(&read_cap, ReportSelection::from(stmt_sel), None)
         .unwrap()
         .expect("certify P02 income statement");
     assert_eq!(
@@ -515,13 +517,14 @@ fn attested_by_reference_policy_downgrades_dependent_certificates_and_preserves_
         ReportCertificate::decode(&stmt_wire).unwrap(),
         certified_stmt.certificate
     );
-    book.replay_report(&certified_stmt.certificate)
+    book.replay_report(&read_cap, &certified_stmt.certificate)
         .unwrap()
         .expect("replay downgraded v16 statement");
 
     // 6. P01 certified AFTER ByReferenceOnly is active ALSO downgrades for its external doc.
     let tb_p01_after = book
         .certify_trial_balance(
+            &read_cap,
             TrialBalanceSelection::Periods(vec!["FY2026-P01".into()]),
             None,
         )
@@ -562,6 +565,7 @@ fn attested_by_reference_policy_downgrades_dependent_certificates_and_preserves_
     );
     let tb_p03 = book
         .certify_trial_balance(
+            &read_cap,
             TrialBalanceSelection::Activity(vec!["FY2026-P03".into()]),
             None,
         )
@@ -593,6 +597,7 @@ fn attested_by_reference_policy_downgrades_dependent_certificates_and_preserves_
     assert_eq!(gen1.mode, ExternalEvidenceMode::RetainCanonicalBytes);
     let tb_p02_after_restore = book
         .certify_trial_balance(
+            &read_cap,
             TrialBalanceSelection::Activity(vec!["FY2026-P02".into()]),
             None,
         )
@@ -885,8 +890,10 @@ fn forged_full_grade_or_tampered_dependency_list_on_downgraded_certificate_is_re
         b"p02-ref2",
     );
 
+    let read_cap = full_human(PREPARER);
     let genuine = book
         .certify_trial_balance(
+            &read_cap,
             TrialBalanceSelection::Activity(vec!["FY2026-P02".into()]),
             None,
         )
@@ -910,7 +917,7 @@ fn forged_full_grade_or_tampered_dependency_list_on_downgraded_certificate_is_re
     let decoded_forged_full = ReportCertificate::decode(&forged_full_bytes)
         .expect("forged v1 is syntactically self-consistent");
     let err = book
-        .replay_report(&decoded_forged_full)
+        .replay_report(&read_cap, &decoded_forged_full)
         .unwrap()
         .unwrap_err();
     assert_eq!(
@@ -930,7 +937,10 @@ fn forged_full_grade_or_tampered_dependency_list_on_downgraded_certificate_is_re
         *accepted_by = OUTSIDER;
     }
     reseal_digest(&mut forged_acceptor);
-    let err = book.replay_report(&forged_acceptor).unwrap().unwrap_err();
+    let err = book
+        .replay_report(&read_cap, &forged_acceptor)
+        .unwrap()
+        .unwrap_err();
     assert_eq!(
         (err.code, err.exit),
         (CERTIFICATE_INVALID, exit::VERIFICATION)
@@ -945,7 +955,10 @@ fn forged_full_grade_or_tampered_dependency_list_on_downgraded_certificate_is_re
         external_documents.pop();
     }
     reseal_digest(&mut forged_omit);
-    let err = book.replay_report(&forged_omit).unwrap().unwrap_err();
+    let err = book
+        .replay_report(&read_cap, &forged_omit)
+        .unwrap()
+        .unwrap_err();
     assert_eq!(
         (err.code, err.exit),
         (CERTIFICATE_INVALID, exit::VERIFICATION)
@@ -971,6 +984,7 @@ fn forged_full_grade_or_tampered_dependency_list_on_downgraded_certificate_is_re
     );
     let mut spurious_downgrade = book
         .certify_trial_balance(
+            &read_cap,
             TrialBalanceSelection::Activity(vec!["FY2026-P03".into()]),
             None,
         )
@@ -993,7 +1007,7 @@ fn forged_full_grade_or_tampered_dependency_list_on_downgraded_certificate_is_re
     };
     reseal_digest(&mut spurious_downgrade);
     let err = book
-        .replay_report(&spurious_downgrade)
+        .replay_report(&read_cap, &spurious_downgrade)
         .unwrap()
         .unwrap_err();
     assert_eq!(

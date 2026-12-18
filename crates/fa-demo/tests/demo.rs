@@ -82,8 +82,11 @@ fn all_scenarios_initialize_verify_and_trigger_planted_lantern_findings() {
 
         let keys = BookKeys::load(&keys_path).expect("load keys");
         let book = Book::open_dir(&dir, keys, Entropy::deterministic(7)).expect("open_dir");
+        let read_cap =
+            fa::Capability::embedded(fgdb_types::VId(1), &["read"]).expect("read capability");
         let tb = book
             .certify_trial_balance(
+                &read_cap,
                 TrialBalanceSelection::Periods(vec!["FY2026-P03".into()]),
                 None,
             )

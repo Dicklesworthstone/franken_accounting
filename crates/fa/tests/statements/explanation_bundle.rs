@@ -152,7 +152,7 @@ fn historical_explanations_recompute_whole_period_digest_released_holds_lineage_
     ] {
         let certified = fixture
             .book
-            .certify_report(chosen(&fixture.book, "1000"), Some(at))
+            .certify_report(&read_cap, chosen(&fixture.book, "1000"), Some(at))
             .unwrap()
             .unwrap();
         let ReportOutput::ExplainBalance(native) = &certified.report else {
@@ -233,7 +233,7 @@ fn historical_explanations_recompute_whole_period_digest_released_holds_lineage_
     // commitment, with no invented zero cells or contribution/history rows.
     let empty = fixture
         .book
-        .certify_report(chosen(&fixture.book, "6100"), Some(reversed_at))
+        .certify_report(&read_cap, chosen(&fixture.book, "6100"), Some(reversed_at))
         .unwrap()
         .unwrap();
     let ReportOutput::ExplainBalance(native) = &empty.report else {
@@ -269,7 +269,11 @@ fn resealed_explanation_history_evidence_metadata_and_whole_period_forgery_are_r
     );
     let certified = fixture
         .book
-        .certify_report(chosen(&fixture.book, "1000"), None)
+        .certify_report(
+            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+            chosen(&fixture.book, "1000"),
+            None,
+        )
         .unwrap()
         .unwrap();
     let ReportOutput::ExplainBalance(original) = certified.report else {
@@ -325,7 +329,11 @@ fn explanation_export_requires_current_authority_and_the_original_retained_reaso
     let mut fixture = Fixture::new(0x87);
     let certificate = fixture
         .book
-        .certify_report(chosen(&fixture.book, "1000"), None)
+        .certify_report(
+            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+            chosen(&fixture.book, "1000"),
+            None,
+        )
         .unwrap()
         .unwrap()
         .certificate;

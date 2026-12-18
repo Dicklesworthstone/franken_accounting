@@ -1537,7 +1537,7 @@ fn certified_close_statements_use_native_stock_and_activity_folds_and_replay_aft
         assert_eq!(
             statement.before,
             f.book
-                .statement(statement.selection.clone(), Some(head))
+                .statement(&producer(), statement.selection.clone(), Some(head))
                 .unwrap()
                 .unwrap()
         );
@@ -1582,7 +1582,7 @@ fn certified_close_statements_use_native_stock_and_activity_folds_and_replay_aft
     for statement in &certified.report.statements {
         let mut actual = f
             .book
-            .statement(statement.selection.clone(), None)
+            .statement(&producer(), statement.selection.clone(), None)
             .unwrap()
             .unwrap();
         actual.known_at = statement.after.known_at;
@@ -1656,7 +1656,11 @@ fn close_statement_comparative_currentness_is_checked_beyond_the_primary_balance
     );
     let statement = f
         .book
-        .statement(statement_request("income-statement", &["FY2026-P02"]), None)
+        .statement(
+            &reader,
+            statement_request("income-statement", &["FY2026-P02"]),
+            None,
+        )
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -2030,7 +2034,10 @@ fn combined_functional_and_company_previews_preserve_original_fx_and_execute_exa
     for preview in &certified.report.financial_statements {
         let mut actual = match &preview.selection {
             CloseStatementSelection::Native(selection) => ReportOutput::Statement(Box::new(
-                f.book.statement(selection.clone(), None).unwrap().unwrap(),
+                f.book
+                    .statement(&producer(), selection.clone(), None)
+                    .unwrap()
+                    .unwrap(),
             )),
             CloseStatementSelection::Functional(selection) => {
                 ReportOutput::FunctionalStatement(Box::new(

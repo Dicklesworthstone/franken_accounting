@@ -1461,7 +1461,7 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // Resolve typed reports before an output file or success event is emitted.
     // A generic receipt always identifies the original family's exact bytes.
     let native = if artifact.family() == ReportArtifactFamily::Native {
-        Some(book.replay_report(artifact.source_certificate())??)
+        Some(book.replay_report(&capability, artifact.source_certificate())??)
     } else {
         None
     };

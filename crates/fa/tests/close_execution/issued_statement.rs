@@ -734,7 +734,9 @@ fn issued_statement_close_requires_retained_review_and_resumes_after_reopen() {
         basis,
     );
     assert_eq!(
-        book.replay_report(&report_certificate).unwrap().unwrap(),
+        book.replay_report(&producer, &report_certificate)
+            .unwrap()
+            .unwrap(),
         ReportOutput::Statement(Box::new(statement)),
     );
     assert_eq!(
@@ -1003,7 +1005,10 @@ fn fully_completed_issuance_task_remains_rehearsable_after_later_monetary_activi
         now.report,
     );
     assert_eq!(
-        f.book.replay_report(&certificate).unwrap().unwrap(),
+        f.book
+            .replay_report(&producer, &certificate)
+            .unwrap()
+            .unwrap(),
         ReportOutput::Statement(Box::new(statement)),
     );
     let retry = f

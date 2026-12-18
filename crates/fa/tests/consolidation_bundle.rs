@@ -688,6 +688,7 @@ fn native_and_functional_group_bundles_recompute_old_prefix_after_later_activity
     let native = group
         .book
         .certify_report(
+            &producer,
             ReportSelection::Consolidation {
                 period: PERIOD.into(),
             },
@@ -943,6 +944,7 @@ fn group_production_checks_current_whole_book_authority_before_certificate_or_ch
     let certificate = group
         .book
         .certify_report(
+            &capability(&["read"]),
             ReportSelection::Consolidation {
                 period: PERIOD.into(),
             },
@@ -994,6 +996,7 @@ fn tiered_group_native_and_functional_reports_replay_and_verify_offline_after_so
     let native = group
         .book
         .certify_report(
+            &producer,
             ReportSelection::Consolidation {
                 period: PERIOD.into(),
             },
@@ -1112,7 +1115,11 @@ fn tiered_group_native_and_functional_reports_replay_and_verify_offline_after_so
     );
     group.checkpoint();
     for certificate in [&native.certificate, &functional.certificate] {
-        let replayed = group.book.replay_report(certificate).unwrap().unwrap();
+        let replayed = group
+            .book
+            .replay_report(&producer, certificate)
+            .unwrap()
+            .unwrap();
         assert_eq!(replayed.canonical_bytes().unwrap(), certificate.output);
         let produced = group
             .book
@@ -1149,7 +1156,10 @@ fn tiered_group_native_and_functional_reports_replay_and_verify_offline_after_so
 }
 
 fn assert_declared_portable(book: &mut Book, certificate: &ReportCertificate) {
-    let replayed = book.replay_report(certificate).unwrap().unwrap();
+    let replayed = book
+        .replay_report(&capability(&["read"]), certificate)
+        .unwrap()
+        .unwrap();
     assert_eq!(replayed.canonical_bytes().unwrap(), certificate.output);
     let before = book.head().unwrap();
     let produced = book
@@ -1209,6 +1219,7 @@ fn declared_group_pairs_share_ordinary_accounts_and_leave_role_residuals_once() 
     let certified = group
         .book
         .certify_report(
+            &reader,
             ReportSelection::DeclaredConsolidation {
                 period: PERIOD.into(),
             },
@@ -1256,6 +1267,7 @@ fn declared_group_pairs_share_ordinary_accounts_and_leave_role_residuals_once() 
     let legacy = group
         .book
         .certify_report(
+            &reader,
             ReportSelection::Consolidation {
                 period: PERIOD.into(),
             },
@@ -1312,6 +1324,7 @@ fn declared_group_pairs_share_ordinary_accounts_and_leave_role_residuals_once() 
     let legacy_functional = group
         .book
         .certify_report(
+            &reader,
             ReportSelection::FunctionalConsolidation {
                 period: PERIOD.into(),
             },
@@ -1353,6 +1366,7 @@ fn declared_income_reversal_keeps_january_history_and_february_activity() {
     let january = group
         .book
         .certify_report(
+            &reader,
             ReportSelection::DeclaredConsolidation {
                 period: PERIOD.into(),
             },
@@ -1397,6 +1411,7 @@ fn declared_income_reversal_keeps_january_history_and_february_activity() {
     let february = group
         .book
         .certify_report(
+            &reader,
             ReportSelection::DeclaredConsolidation {
                 period: "FY2026-P02".into(),
             },
@@ -1484,9 +1499,11 @@ fn unsupported_pair_categories_refuse_only_when_the_declaration_is_effective() {
         false,
         DateDay::from_ymd(2026, 2, 15).unwrap(),
     );
+    let reader = capability(&["read"]);
     let january = group
         .book
         .certify_report(
+            &reader,
             ReportSelection::DeclaredConsolidation {
                 period: PERIOD.into(),
             },
@@ -1509,7 +1526,7 @@ fn unsupported_pair_categories_refuse_only_when_the_declaration_is_effective() {
         assert_eq!(
             group
                 .book
-                .certify_report(selection, None)
+                .certify_report(&reader, selection, None)
                 .unwrap()
                 .unwrap_err()
                 .code,

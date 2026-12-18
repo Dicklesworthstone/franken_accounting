@@ -365,7 +365,7 @@ fn closed_period_scenario_reversal_keeps_agent_preparer_approval_requirement() {
         .with_operator_kind(fa_policy::OperatorKind::Agent)
         .unwrap();
     assert_eq!(agent.sod_profile(), fa_policy::Profile::Agent);
-    let original_fold = f.book.fold_period(JAN).unwrap();
+    let original_fold = f.book.fold_period(&cap(&["read"]), JAN).unwrap().unwrap();
     for (name, planner) in [("human-reversal", human.clone()), (NAME, agent.clone())] {
         f.book
             .open_scenario(
@@ -400,7 +400,14 @@ fn closed_period_scenario_reversal_keeps_agent_preparer_approval_requirement() {
             .intents
             .is_empty()
     );
-    assert_eq!(f.book.fold_period(JAN).unwrap().cells, original_fold.cells);
+    assert_eq!(
+        f.book
+            .fold_period(&cap(&["read"]), JAN)
+            .unwrap()
+            .unwrap()
+            .cells,
+        original_fold.cells
+    );
 
     // The registered Closed reversal rule permits a Human's own posting,
     // while an AI-prepared posting needs the independent Human approval.
@@ -417,7 +424,14 @@ fn closed_period_scenario_reversal_keeps_agent_preparer_approval_requirement() {
         .unwrap()
         .unwrap();
     assert!(agent_run.rehearsed.is_some());
-    assert_eq!(f.book.fold_period(JAN).unwrap().cells, original_fold.cells);
+    assert_eq!(
+        f.book
+            .fold_period(&cap(&["read"]), JAN)
+            .unwrap()
+            .unwrap()
+            .cells,
+        original_fold.cells
+    );
     let certified = f.certify(false);
     let replayed = f
         .book
@@ -593,7 +607,12 @@ fn signed_additive_scenario_replays_all_gross_columns_units_and_pinned_plans_wit
 fn atomic_scenario_group_replays_and_verifies_complete_assumptions_offline() {
     let mut f = Fixture::new();
     f.open();
-    let before = f.book.fold_period(JAN).unwrap().cells;
+    let before = f
+        .book
+        .fold_period(&cap(&["read"]), JAN)
+        .unwrap()
+        .unwrap()
+        .cells;
     let members = [
         f.proposal("group-sale", day(1, 15), "1000", "4000", f.usd, 500),
         f.proposal("group-cost", day(1, 15), "6000", "1000", f.usd, 120),
@@ -610,7 +629,14 @@ fn atomic_scenario_group_replays_and_verifies_complete_assumptions_offline() {
     assert_eq!(run.ordinal, 1);
     assert_eq!(run.rehearsed.len(), 2);
     assert!(!run.recorded.already_recorded);
-    assert_eq!(f.book.fold_period(JAN).unwrap().cells, before);
+    assert_eq!(
+        f.book
+            .fold_period(&cap(&["read"]), JAN)
+            .unwrap()
+            .unwrap()
+            .cells,
+        before
+    );
     let view = f
         .book
         .scenario(&cap(&["read"]), NAME)

@@ -237,7 +237,11 @@ fn activated_layer_survives_evidence_custody_transfer_and_portable_report_replay
     );
     let certificate = f
         .book
-        .certify_trial_balance(fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)), None)
+        .certify_trial_balance(
+            &read,
+            fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)),
+            None,
+        )
         .unwrap()
         .unwrap()
         .certificate;
@@ -398,17 +402,19 @@ fn replayed_parent(
     parent: &Fixture,
     known_at: Option<CommitSeq>,
 ) -> fa::consolidation::ReplayedParentTrialBalance {
+    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let certified = parent
         .book
-        .certify_trial_balance(fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)), known_at)
+        .certify_trial_balance(
+            &read,
+            fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)),
+            known_at,
+        )
         .unwrap()
         .unwrap();
     parent
         .book
-        .replay_parent_trial_balance(
-            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
-            &certified.certificate,
-        )
+        .replay_parent_trial_balance(&read, &certified.certificate)
         .unwrap()
         .unwrap()
 }
@@ -449,7 +455,11 @@ fn reconcile_replayed_parent(
 fn native_stock_certificate(fixture: &Fixture, at: Option<CommitSeq>) -> ReportCertificate {
     fixture
         .book
-        .certify_trial_balance(fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)), at)
+        .certify_trial_balance(
+            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+            fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)),
+            at,
+        )
         .unwrap()
         .unwrap()
         .certificate
@@ -958,10 +968,15 @@ fn native_parent_replay_refuses_nested_layers_instead_of_omitting_inherited_stoc
         ),
         (1_000, 100, 1_100)
     );
+    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let own_only = f
         .layer
         .book
-        .certify_trial_balance(fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)), None)
+        .certify_trial_balance(
+            &read,
+            fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)),
+            None,
+        )
         .unwrap()
         .unwrap();
     let expense = own_only
@@ -975,10 +990,7 @@ fn native_parent_replay_refuses_nested_layers_instead_of_omitting_inherited_stoc
     let refused = f
         .layer
         .book
-        .replay_parent_trial_balance(
-            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
-            &own_only.certificate,
-        )
+        .replay_parent_trial_balance(&read, &own_only.certificate)
         .unwrap()
         .unwrap_err();
     assert!(
@@ -1007,21 +1019,26 @@ fn native_parent_replay_checks_historical_book_kind_after_current_read_admission
         ("6000", "1000"),
         500,
     );
+    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let before = parent
         .book
-        .certify_trial_balance(fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)), None)
+        .certify_trial_balance(
+            &read,
+            fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)),
+            None,
+        )
         .unwrap()
         .unwrap();
     let activation = anchor_replayed_parent(&mut parent, &ancestor);
     let after = parent
         .book
         .certify_trial_balance(
+            &read,
             fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)),
             Some(activation),
         )
         .unwrap()
         .unwrap();
-    let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let historical = parent
         .book
         .replay_parent_trial_balance(&read, &before.certificate)
@@ -1070,7 +1087,11 @@ fn native_parent_replay_rejects_a_valid_certificate_from_a_different_same_id_his
     let genuine = f
         .parent
         .book
-        .certify_trial_balance(fa::TrialBalanceSelection::AsOf(through), Some(f.parent_at))
+        .certify_trial_balance(
+            &read,
+            fa::TrialBalanceSelection::AsOf(through),
+            Some(f.parent_at),
+        )
         .unwrap()
         .unwrap();
     let source = f
@@ -1103,7 +1124,7 @@ fn native_parent_replay_rejects_a_valid_certificate_from_a_different_same_id_his
     );
     let substituted = alternate
         .book
-        .certify_trial_balance(fa::TrialBalanceSelection::AsOf(through), None)
+        .certify_trial_balance(&read, fa::TrialBalanceSelection::AsOf(through), None)
         .unwrap()
         .unwrap();
     assert_eq!(substituted.certificate.book_id, genuine.certificate.book_id);
@@ -1158,6 +1179,7 @@ fn native_parent_source_keeps_its_actual_civil_cutoff_and_refuses_activity() {
         .parent
         .book
         .certify_trial_balance(
+            &read,
             fa::TrialBalanceSelection::AsOf(day(2026, 2, 28)),
             Some(f.parent_at),
         )
@@ -1187,6 +1209,7 @@ fn native_parent_source_keeps_its_actual_civil_cutoff_and_refuses_activity() {
         .parent
         .book
         .certify_trial_balance(
+            &read,
             fa::TrialBalanceSelection::Activity(vec![JANUARY.into()]),
             Some(f.parent_at),
         )
@@ -1395,6 +1418,7 @@ fn portable_parent_bundle_reconciles_identically_and_rejects_untrusted_or_incomp
         .parent
         .book
         .certify_trial_balance(
+            &produce,
             fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)),
             Some(f.parent_at),
         )
@@ -1514,6 +1538,7 @@ fn portable_parent_bundle_reconciles_identically_and_rejects_untrusted_or_incomp
         .parent
         .book
         .certify_trial_balance(
+            &produce,
             fa::TrialBalanceSelection::Activity(vec![JANUARY.into()]),
             Some(f.parent_at),
         )
@@ -1547,7 +1572,11 @@ fn portable_parent_bundle_reconciles_identically_and_rejects_untrusted_or_incomp
     let layer_cert = f
         .layer
         .book
-        .certify_trial_balance(fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)), None)
+        .certify_trial_balance(
+            &produce,
+            fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)),
+            None,
+        )
         .unwrap()
         .unwrap()
         .certificate;
@@ -1607,7 +1636,11 @@ fn portable_parent_bundle_reconciles_identically_and_rejects_untrusted_or_incomp
     let advanced_cert = f
         .parent
         .book
-        .certify_trial_balance(fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)), None)
+        .certify_trial_balance(
+            &produce,
+            fa::TrialBalanceSelection::AsOf(day(2026, 1, 31)),
+            None,
+        )
         .unwrap()
         .unwrap()
         .certificate;

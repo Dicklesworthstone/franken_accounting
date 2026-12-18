@@ -202,7 +202,7 @@ fn production_adapter_preserves_caller_cancellation_before_native_maintenance() 
     let before = book.head().unwrap();
     let uninitialized = book.verify_registers(&capability, period).unwrap().unwrap();
     assert_eq!(uninitialized.verified_through, None);
-    let expected = book.fold_period(period).unwrap();
+    let expected = book.fold_period(&capability, period).unwrap().unwrap();
     let runtime = RuntimeBuilder::new().build().unwrap();
     let cancelled = runtime.request_cx_with_budget(Budget::INFINITE);
     cancelled.cancel_with(
@@ -246,7 +246,10 @@ fn production_adapter_preserves_caller_cancellation_before_native_maintenance() 
         verified.verified_through.map(|seq| seq.0),
         Some(publication.through)
     );
-    assert_eq!(book.fold_period(period).unwrap(), expected);
+    assert_eq!(
+        book.fold_period(&capability, period).unwrap().unwrap(),
+        expected
+    );
     assert!(book.latest_tick(&capability).unwrap().unwrap().is_none());
 }
 
