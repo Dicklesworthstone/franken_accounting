@@ -21,9 +21,10 @@ use crate::json::{Json, obj, s};
 use crate::verbs::Condition;
 
 use super::{
-    Ctx, Fail, Files, OPERATOR_PLAN_GUIDANCE, Out, Stdin, batch_plan, commit_grants, gate, hex,
-    lineage_json, operator_command, plan_dimensions_json, plan_dimensions_text, quoted_argument,
-    registered_unit_code, render_amount, side_name, usage,
+    Ctx, Fail, Files, OPERATOR_PLAN_GUIDANCE, Out, Stdin, batch_plan, commit_grants,
+    confirm_plan_digest, gate, hex, lineage_json, operator_command, plan_dimensions_json,
+    plan_dimensions_text, quoted_argument, registered_unit_code, render_amount, side_name, usage,
+    verify_confirm_plan,
 };
 
 /// A plan is portable canonical bytes, never an authority token supplied by
@@ -1027,6 +1028,7 @@ fn commit_replacement_cmd(
     };
     let plan_digest = hex(&plan.digest().map_err(encode)?);
     let certificate_digest = hex(&plan.certificate_digest().map_err(encode)?);
+    verify_confirm_plan(args, &certificate_digest, "replacement plan")?;
     let capability = ctx.capability(args, &["post"])?;
     let mut book = ctx.books.open_admitted(args, |book| {
         fa_policy::admit_for_post(
@@ -1085,6 +1087,7 @@ pub(super) fn commit_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ));
     }
     let path = args.require("--plan", "the exact reviewed plan file, or - for stdin")?;
+    let _ = confirm_plan_digest(args)?;
     let preflight_cap = ctx.capability(args, &["post"])?;
     fa_policy::require(&preflight_cap, fa_policy::Op::Post, "committing a plan")
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
@@ -1136,6 +1139,7 @@ pub(super) fn commit_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &Condition::Always,
         )?;
     }
+    verify_confirm_plan(args, &certificate_digest, "post plan")?;
     let capability = ctx.capability(args, &["post"])?;
     let mut book = ctx.books.open_admitted(args, |book| {
         fa_policy::admit_for_post(

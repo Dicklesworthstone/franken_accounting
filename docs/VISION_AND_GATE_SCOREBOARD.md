@@ -58,14 +58,14 @@
 
 > **Gate rule:** Gate met only when every row is `works`.
 
-- **Plan §19 transcription BLAKE3:** `1b846fd2e9fead56d46bc81eec807e23aec956c64c17ac57097916189078568a` (55 verbatim clauses: `works`: **41**, `refused`: **2**, `absent`: **12**)
+- **Plan §19 transcription BLAKE3:** `1b846fd2e9fead56d46bc81eec807e23aec956c64c17ac57097916189078568a` (55 verbatim clauses: `works`: **42**, `refused`: **2**, `absent`: **11**)
 
 | Gate | Works | Lawful Refusal | Absent | Total | Gate Status |
 |---|---:|---:|---:|---:|---|
 | `G0` | 13 | 0 | 0 | 13 | **MET** |
 | `Genesis` | 9 | 2 | 0 | 11 | **UNMET** |
 | `G1` | 7 | 0 | 0 | 7 | **MET** |
-| `G2` | 7 | 0 | 3 | 10 | **UNMET** |
+| `G2` | 8 | 0 | 2 | 10 | **UNMET** |
 | `G3` | 5 | 0 | 3 | 8 | **UNMET** |
 | `G4` | 0 | 0 | 6 | 6 | **UNMET** |
 
@@ -113,7 +113,7 @@
 | `G2-07` | `G2` | `registry` | `registry` | `—` | `absent` | `2` | `error` | `fa-0x0` | FA-INV-03/07/08/10/14 live |
 | `G2-08` | `G2` | `external-oracle` | `external-oracle` | `—` | `absent` | `2` | `error` | `fa-sa4w` | the Beancount/hledger differential green on all fixtures |
 | `G2-09` | `G2` | `differential` | `differential` | `—` | `works` | `0` | `differential_ok` | `—` | Canon rules with golden corpora and backtests |
-| `G2-10` | `G2` | `cli` | `cli` | `—` | `absent` | `2` | `error` | `fa-we7` | dry-run plans with `confirm_plan` |
+| `G2-10` | `G2` | `cli` | `cli` | `—` | `works` | `0` | `dry_run_confirm_plan_ok` | `—` | dry-run plans with `confirm_plan` |
 | `G3-01` | `G3` | `registry` | `registry` | `—` | `absent` | `2` | `error` | `fa-z5u` | the full verb registry across CLI/daemon/MCP with the parity gate green |
 | `G3-02` | `G3` | `agent-campaign` | `agent-campaign` | `—` | `absent` | `2` | `error` | `fa-y6eu` | fresh-context simulated agents complete every §15.6 workflow with zero `useless_error` outcomes in the intent corpus |
 | `G3-03` | `G3` | `registry` | `registry` | `—` | `works` | `0` | `registry_ok` | `—` | SoD and caveats enforced at commit (FA-INV-10 full) |

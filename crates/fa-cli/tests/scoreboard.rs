@@ -45,6 +45,8 @@ mod canon;
 mod differential;
 #[path = "scoreboard/genesis.rs"]
 mod genesis;
+#[path = "scoreboard/plans_confirm.rs"]
+mod plans_confirm;
 #[path = "scoreboard/recipient.rs"]
 mod recipient;
 #[path = "scoreboard/statements_consolidation.rs"]
@@ -1033,6 +1035,7 @@ fn run_typed_probe(
             "g2_witnessed_extension" => recipient::witnessed_extension(),
             "g1_polish_bar_suite" => polish_bar_suite(&argv[1..]),
             "g2_restatement_cases_with_diff_certificates" => restatement_cases_suite(),
+            "g2_dry_run_confirm_plan" => plans_confirm::g2_dry_run_confirm_plan(),
             "g3_statements_and_consolidation_certified" => {
                 statements_consolidation::g3_statements_and_consolidation_certified()
             }

@@ -2908,6 +2908,10 @@ mod tests {
             .expect("commit tool");
         let schema = commit.input_schema(&mcp, reg);
         assert_eq!(schema["properties"]["plan"]["type"], json!("string"));
+        assert_eq!(
+            schema["properties"]["confirm_plan"]["type"],
+            json!("string")
+        );
         assert!(schema["properties"].get("plan_file").is_none());
         assert_eq!(schema["required"], json!(["plan"]));
         let inline = commit
@@ -2915,6 +2919,15 @@ mod tests {
             .expect("hex plan stdin");
         assert_eq!(inline.argv, vec!["commit", "--plan", "-", "--json"]);
         assert_eq!(inline.stdin, Some(b"abcd".to_vec()));
+        let digest = "a".repeat(64);
+        let confirmed = commit
+            .invocation(&mcp, reg, &json!({"plan": "abcd", "confirm_plan": digest}))
+            .expect("hex plan with confirm_plan");
+        assert_eq!(
+            confirmed.argv,
+            vec!["commit", "--plan", "-", "--confirm-plan", &digest, "--json"]
+        );
+        assert_eq!(confirmed.stdin, Some(b"abcd".to_vec()));
         let file = commit
             .invocation(&mcp, reg, &json!({"plan_file": "saved.plan"}))
             .expect_err("host file refused");

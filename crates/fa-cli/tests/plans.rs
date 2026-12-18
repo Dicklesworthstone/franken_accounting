@@ -3378,3 +3378,262 @@ fn no_truncating_output_writes_in_surface_or_facade_crates() {
         violations.join("\n")
     );
 }
+
+#[test]
+fn confirm_plan_verifies_exact_certificate_digest_for_post_replacement_batch_and_period() {
+    let f = Fixture::new();
+    let wrong_digest = "0".repeat(64);
+    let malformed = "not-a-64-hex-digest";
+
+    // 1. PostPlan: malformed -> exit 2; wrong digest -> exit 7 FA-REF-007 zero writes;
+    //    exact digest -> commits plan_committed.
+    let sale_intent = f.intent("confirm-sale", "15.00");
+    let sale_plan = f.plan(&sale_intent);
+    let sale_bytes = text(&sale_plan, "bytes").to_string();
+    let sale_cert = text(&sale_plan, "certificate_digest").to_string();
+    let before = head(&f.book);
+
+    let (code, bad_fmt) = run(
+        &f.book,
+        &["commit", "--plan", "-", "--confirm-plan", malformed],
+        Some(sale_bytes.as_bytes()),
+    );
+    assert_eq!(code, 2, "{}", bad_fmt.render());
+    assert_eq!(head(&f.book), before);
+
+    let (code, mismatch) = run(
+        &f.book,
+        &["commit", "--plan", "-", "--confirm-plan", &wrong_digest],
+        Some(sale_bytes.as_bytes()),
+    );
+    assert_eq!(code, 7, "{}", mismatch.render());
+    assert_eq!(text(&mismatch, "refusal_id"), "FA-REF-007");
+    assert_eq!(head(&f.book), before);
+
+    let (code, committed) = run(
+        &f.book,
+        &["commit", "--plan", "-", "--confirm-plan", &sale_cert],
+        Some(sale_bytes.as_bytes()),
+    );
+    assert_eq!(code, 0, "{}", committed.render());
+    assert_eq!(text(&committed, "event"), "plan_committed");
+    assert_eq!(text(&committed, "certificate_digest"), sale_cert);
+    let sale_vid = text(&committed, "vid").to_string();
+
+    // 2. ReplacementPlan: wrong digest -> exit 7 FA-REF-007 zero writes;
+    //    exact digest -> commits replacement_plan_committed.
+    let rep_intent = f.intent("confirm-sale-rep", "17.50");
+    let rep_plan = ok(
+        &f.book,
+        &[
+            "reverse",
+            &sale_vid,
+            "--reason",
+            "WrongAmount",
+            "--replace-with",
+            &rep_intent,
+            "--evidence",
+            &f.evidence,
+            "--dry-run",
+        ],
+    );
+    let rep_bytes = text(&rep_plan, "bytes").to_string();
+    let rep_cert = text(&rep_plan, "certificate_digest").to_string();
+    let before_rep = head(&f.book);
+
+    let (code, rep_mismatch) = run(
+        &f.book,
+        &["commit", "--plan", "-", "--confirm-plan", &wrong_digest],
+        Some(rep_bytes.as_bytes()),
+    );
+    assert_eq!(code, 7, "{}", rep_mismatch.render());
+    assert_eq!(text(&rep_mismatch, "refusal_id"), "FA-REF-007");
+    assert_eq!(head(&f.book), before_rep);
+
+    let (code, rep_ok) = run(
+        &f.book,
+        &["commit", "--plan", "-", "--confirm-plan", &rep_cert],
+        Some(rep_bytes.as_bytes()),
+    );
+    assert_eq!(code, 0, "{}", rep_ok.render());
+    assert_eq!(text(&rep_ok, "event"), "replacement_plan_committed");
+    assert_eq!(text(&rep_ok, "certificate_digest"), rep_cert);
+
+    // 3. BatchPlan: wrong digest -> exit 7 FA-REF-007 zero writes;
+    //    exact digest -> commits batch_plan_committed.
+    let batch_file = write(
+        &f.dir,
+        "confirm-batch.json",
+        &format!(
+            r#"{{"idempotency_key":"confirm-batch","intents":[{{"effective_date":"2026-03-14","idempotency_key":"confirm-batch-1","evidence":["{ev}"],"legs":[{{"side":"debit","account":"1000","amount":"3.00 USD"}},{{"side":"credit","account":"4000","amount":"3.00 USD"}}]}},{{"effective_date":"2026-03-15","idempotency_key":"confirm-batch-2","evidence":["{ev}"],"legs":[{{"side":"debit","account":"1000","amount":"4.00 USD"}},{{"side":"credit","account":"4000","amount":"4.00 USD"}}]}}]}}"#,
+            ev = f.evidence
+        ),
+    );
+    let batch_plan = ok(&f.book, &["post", "--intent", &batch_file, "--dry-run"]);
+    let batch_bytes = text(&batch_plan, "bytes").to_string();
+    let batch_cert = text(&batch_plan, "certificate_digest").to_string();
+    let before_batch = head(&f.book);
+
+    let (code, batch_mismatch) = run(
+        &f.book,
+        &["commit", "--plan", "-", "--confirm-plan", &wrong_digest],
+        Some(batch_bytes.as_bytes()),
+    );
+    assert_eq!(code, 7, "{}", batch_mismatch.render());
+    assert_eq!(text(&batch_mismatch, "refusal_id"), "FA-REF-007");
+    assert_eq!(head(&f.book), before_batch);
+
+    let (code, batch_ok) = run(
+        &f.book,
+        &["commit", "--plan", "-", "--confirm-plan", &batch_cert],
+        Some(batch_bytes.as_bytes()),
+    );
+    assert_eq!(code, 0, "{}", batch_ok.render());
+    assert_eq!(text(&batch_ok, "event"), "batch_plan_committed");
+    assert_eq!(text(&batch_ok, "certificate_digest"), batch_cert);
+
+    // 4. Bound MCP session (can_confirm == false):
+    //    - non-dangerous PostPlan with wrong confirm_plan -> FA-REF-007 zero writes;
+    //    - non-dangerous PostPlan with matching confirm_plan -> plan_committed;
+    //    - dangerous voids PostPlan with matching confirm_plan -> STILL FA-REF-007 (fa-23r).
+    let authority = LaunchAuthority::new(
+        f.book.clone(),
+        None,
+        "operator",
+        LaunchProfile::Preparer,
+        &["post"],
+    )
+    .expect("launch authority");
+    let bound_plan = f.plan(&f.intent("bound-confirm", "6.00"));
+    let bound_bytes = text(&bound_plan, "bytes").to_string();
+    let bound_cert = text(&bound_plan, "certificate_digest").to_string();
+    let before_bound = head(&f.book);
+
+    let run_bound_confirm = |bytes: &str, digest: &str| {
+        let argv =
+            ["commit", "--plan", "-", "--confirm-plan", digest, "--json"].map(str::to_string);
+        let (code, out) = fa_with_authority(
+            &argv,
+            Files {
+                cwd: None,
+                stdin: Stdin::Forwarded(bytes.as_bytes().to_vec()),
+            },
+            &authority,
+            true,
+        );
+        let line = json::parse(out.stdout.trim()).expect("bound confirm robot line");
+        (code, line)
+    };
+
+    let (code, bound_bad) = run_bound_confirm(&bound_bytes, &wrong_digest);
+    assert_eq!(code, 7, "{}", bound_bad.render());
+    assert_eq!(text(&bound_bad, "refusal_id"), "FA-REF-007");
+    assert_eq!(head(&f.book), before_bound);
+
+    let (code, bound_good) = run_bound_confirm(&bound_bytes, &bound_cert);
+    assert_eq!(code, 0, "{}", bound_good.render());
+    assert_eq!(text(&bound_good, "event"), "plan_committed");
+    assert_eq!(head(&f.book), before_bound + 1);
+
+    let held = ok(
+        &f.book,
+        &[
+            "reserve",
+            "--intent",
+            &f.intent("bound-hold", "8.00"),
+            "--evidence",
+            &f.evidence,
+        ],
+    );
+    let void_file = write(
+        &f.dir,
+        "bound-void.json",
+        &format!(
+            r#"{{"effective_date":"2026-03-16","idempotency_key":"bound-void","resolves":"{}","disposition":"voids"}}"#,
+            text(&held, "vid"),
+        ),
+    );
+    let void_plan = ok(&f.book, &["resolve", "--intent", &void_file, "--dry-run"]);
+    let void_bytes = text(&void_plan, "bytes").to_string();
+    let void_cert = text(&void_plan, "certificate_digest").to_string();
+    let before_void = head(&f.book);
+
+    let (code, bound_void_refused) = run_bound_confirm(&void_bytes, &void_cert);
+    assert_eq!(code, 7, "{}", bound_void_refused.render());
+    assert_eq!(text(&bound_void_refused, "refusal_id"), "FA-REF-007");
+    assert_eq!(head(&f.book), before_void);
+
+    // Local owner CLI commits the same void plan with matching --confirm-plan.
+    let (code, owner_void_ok) = run(
+        &f.book,
+        &["commit", "--plan", "-", "--confirm-plan", &void_cert],
+        Some(void_bytes.as_bytes()),
+    );
+    assert_eq!(code, 0, "{}", owner_void_ok.render());
+    assert_eq!(text(&owner_void_ok, "event"), "plan_committed");
+
+    // 5. TransitionPlan (`fa period close`): --confirm-plan without --plan -> exit 2;
+    //    wrong digest -> FA-REF-007 zero writes; matching digest -> period_transitioned.
+    let period_plan = ok(
+        &f.book,
+        &[
+            "period",
+            "close",
+            "FY2026-P03",
+            "--reason",
+            "Scheduled",
+            "--dry-run",
+        ],
+    );
+    let period_bytes = text(&period_plan, "bytes").to_string();
+    let period_digest = text(&period_plan, "proposal_digest").to_string();
+    let before_period = head(&f.book);
+
+    let (code, no_plan) = run(
+        &f.book,
+        &[
+            "period",
+            "soft-close",
+            "FY2026-P03",
+            "--confirm-plan",
+            &period_digest,
+        ],
+        None,
+    );
+    assert_eq!(code, 2, "{}", no_plan.render());
+    assert_eq!(head(&f.book), before_period);
+
+    let (code, period_mismatch) = run(
+        &f.book,
+        &[
+            "period",
+            "close",
+            "FY2026-P03",
+            "--plan",
+            "-",
+            "--confirm-plan",
+            &wrong_digest,
+        ],
+        Some(period_bytes.as_bytes()),
+    );
+    assert_eq!(code, 7, "{}", period_mismatch.render());
+    assert_eq!(text(&period_mismatch, "refusal_id"), "FA-REF-007");
+    assert_eq!(head(&f.book), before_period);
+
+    let (code, period_ok) = run(
+        &f.book,
+        &[
+            "period",
+            "close",
+            "FY2026-P03",
+            "--plan",
+            "-",
+            "--confirm-plan",
+            &period_digest,
+        ],
+        Some(period_bytes.as_bytes()),
+    );
+    assert_eq!(code, 0, "{}", period_ok.render());
+    assert_eq!(text(&period_ok, "event"), "period_transitioned");
+    assert_eq!(head(&f.book), before_period + 1);
+}

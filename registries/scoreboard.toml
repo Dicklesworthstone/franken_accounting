@@ -911,10 +911,9 @@ criterion = "dry-run plans with `confirm_plan`"
 evidence_class = "cli"
 probe_kind = "cli"
 argv = ["g2_dry_run_confirm_plan"]
-expected = "absent"
-expected_exit = 2
-expected_event = "error"
-bead = "fa-we7"
+expected = "works"
+expected_exit = 0
+expected_event = "dry_run_confirm_plan_ok"
 
 # ---- Gate G3 (8 clauses) ----------------------------------------------------
 

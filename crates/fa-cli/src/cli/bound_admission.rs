@@ -25,6 +25,7 @@ pub(super) fn period_plan_only(verb: &str, args: &Args) -> bool {
         )
         && (args.flag("--plan-out").is_some() || args.switch("--dry-run"))
         && args.flag("--plan").is_none()
+        && args.flag("--confirm-plan").is_none()
         && args.flag_all("--approval").is_empty()
 }
 
@@ -35,6 +36,7 @@ pub(super) fn close_task_plan_only(verb: &str, args: &Args) -> bool {
         && args.positional.get(1).map(String::as_str) == Some("step")
         && (args.flag("--plan-out").is_some() || args.switch("--dry-run"))
         && args.flag("--plan").is_none()
+        && args.flag("--confirm-plan").is_none()
         && args.flag_all("--approval").is_empty()
 }
 
@@ -967,6 +969,58 @@ pub(crate) fn confirmed(args: &Args) -> bool {
     args.switch("--yes") || args.flag("--plan").is_some()
 }
 
+/// Validate `--confirm-plan <64-lowercase-hex>` syntax from argv alone
+/// (zero storage observation). Returns `Ok(None)` when omitted.
+pub(crate) fn confirm_plan_digest(args: &Args) -> Result<Option<&str>, Fail> {
+    let values = args.flag_all("--confirm-plan");
+    if values.len() > 1 {
+        return Err(usage(
+            "--confirm-plan may be supplied only once",
+            "pass one 64-character lowercase hex certificate digest from a successful --dry-run",
+        ));
+    }
+    let Some(&digest) = values.first() else {
+        return Ok(None);
+    };
+    if digest.len() != 64
+        || !digest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(usage(
+            "--confirm-plan must be a 64-character lowercase hex certificate digest",
+            "pass data.certificate_digest (or data.proposal_digest for a period plan) from a successful --dry-run",
+        ));
+    }
+    Ok(Some(digest))
+}
+
+/// Enforce optional `--confirm-plan <digest>` against the decoded plan's
+/// authenticated digest before any book write (plan §15.3, Appendix B/D
+/// FA-REF-007, `fa-we7`). Mismatch refuses `FA-REF-007` (exit 7) with zero
+/// writes.
+pub(crate) fn verify_confirm_plan(
+    args: &Args,
+    actual_digest: &str,
+    what: &str,
+) -> Result<(), Fail> {
+    let Some(expected) = confirm_plan_digest(args)? else {
+        return Ok(());
+    };
+    if expected == actual_digest {
+        return Ok(());
+    }
+    Err(Fail::Refusal(Refusal::new(
+        CONFIRMATION_REQUIRED,
+        exit::SAFETY,
+        format!(
+            "--confirm-plan `{expected}` does not match this {what}'s certificate digest `{actual_digest}`; nothing was written"
+        ),
+        "plan §15.3 (typed confirmation plans) · Appendix B/D FA-REF-007 · fa-we7",
+        "rerun with --dry-run to inspect the current plan and pass its exact certificate_digest to --confirm-plan",
+    )))
+}
+
 pub(super) fn quoted_argument(word: &str) -> String {
     format!("'{}'", word.replace('\'', "'\\''"))
 }
@@ -1084,6 +1138,8 @@ pub(super) fn gate_from_argv(
     } else {
         args.positional.get(1).map(String::as_str)
     };
+    // Pure argv syntax check for `--confirm-plan` before opening any book.
+    let _ = confirm_plan_digest(args)?;
     let mut rows = reg.dangerous_for(&verb.name, sub).peekable();
     // Planning commits nothing: the commit from the plan is what confirms.
     if period_plan_only(&verb.name, args)

@@ -11,7 +11,7 @@ use fgdb_types::VId;
 
 use super::{
     Args, Book, Condition, Ctx, Fail, Files, Json, Out, ReasonCodes, gate, hex, lineage_json, obj,
-    parse_vid, render_amount, s, side_name, usage, write_post_plan,
+    parse_vid, render_amount, s, side_name, usage, verify_confirm_plan, write_post_plan,
 };
 
 pub(super) type PriorEntries = BTreeMap<VId, Entry>;
@@ -595,6 +595,7 @@ pub(super) fn commit(ctx: &mut Ctx<'_>, args: &Args, plan: BatchPlan) -> Result<
     };
     let plan_digest = hex(&plan.digest().map_err(encode)?);
     let certificate_digest = hex(&plan.certificate_digest().map_err(encode)?);
+    verify_confirm_plan(args, &certificate_digest, "batch plan")?;
     let classes: Vec<_> = plan
         .prepared_entries()
         .iter()

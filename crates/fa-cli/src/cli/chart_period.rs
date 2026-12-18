@@ -16,10 +16,11 @@ use crate::json::{self, Json, obj, s};
 use crate::templates;
 
 use super::{
-    Ctx, Fail, Files, OPERATOR_PLAN_GUIDANCE, Out, Stdin, approve_any_review_bytes, date_flag, hex,
-    kind_name, operator_command, parse_digest, parse_json, parse_vid, period_plan_only,
-    quoted_argument, read_plan_bytes, read_review_bytes, registered_unit_code, render_amount,
-    req_str, unhandled, usage, write_post_plan,
+    Ctx, Fail, Files, OPERATOR_PLAN_GUIDANCE, Out, Stdin, approve_any_review_bytes,
+    confirm_plan_digest, date_flag, hex, kind_name, operator_command, parse_digest, parse_json,
+    parse_vid, period_plan_only, quoted_argument, read_plan_bytes, read_review_bytes,
+    registered_unit_code, render_amount, req_str, unhandled, usage, verify_confirm_plan,
+    write_post_plan,
 };
 
 /// `fa chart open|close|promote` (plan §4.3, §5.6): an account's life cycle
@@ -700,6 +701,29 @@ fn opening_preview(
 pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let sub = args.positional.get(1).map(String::as_str);
+    if confirm_plan_digest(args)?.is_some() {
+        if !matches!(
+            sub,
+            Some("open" | "soft-close" | "close" | "lock" | "reopen")
+        ) {
+            return Err(usage(
+                "--confirm-plan applies only to a planned period transition",
+                "fa period <transition> <code> --plan <file|-> --confirm-plan <proposal_digest> --json",
+            ));
+        }
+        if args.switch("--dry-run") || args.flag("--plan-out").is_some() {
+            return Err(usage(
+                "--confirm-plan commits a planned proposal and cannot be combined with --dry-run or --plan-out",
+                "prepare with --dry-run or --plan-out first, then commit with --plan <file|-> --confirm-plan <proposal_digest>",
+            ));
+        }
+        if args.flag("--plan").is_none() {
+            return Err(usage(
+                "--confirm-plan requires --plan <file|-> from a prior --dry-run or --plan-out",
+                "prepare with --dry-run first, then commit with --plan - --confirm-plan <proposal_digest>",
+            ));
+        }
+    }
     if args.switch("--dry-run") {
         if !matches!(
             sub,
@@ -1090,6 +1114,7 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         ));
                     }
                     let digest = book.plan_digest(&plan)??;
+                    verify_confirm_plan(args, &hex(&digest), "period transition plan")?;
                     let approvals = approval_flags
                         .iter()
                         .map(|v| {

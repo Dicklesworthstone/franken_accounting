@@ -79,7 +79,9 @@ use bound_admission::{
     post_plan_only, quoted_argument,
 };
 pub use bound_admission::{bound_command_admissible, bound_command_ops};
-pub(crate) use bound_admission::{bound_command_rule, gate, unhandled};
+pub(crate) use bound_admission::{
+    bound_command_rule, confirm_plan_digest, gate, unhandled, verify_confirm_plan,
+};
 mod calendar;
 use calendar::{calendar_cmd, kind_name};
 mod capability;
