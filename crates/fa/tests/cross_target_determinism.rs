@@ -917,9 +917,30 @@ fn supported_target_is_little_endian_and_pins_canonical_vector_digests() {
     // f4749b6a512432da620d940dd090de2da8aecca2d159b19316beefb5237e0516
     // da2b4248297b57f06adddaa4d0bc9f8773a6a338003309fece4aa8201869937f
     // See docs/NEGATIVE_EVIDENCE.md.
+    // GOLDEN-CHANGE: between c0f0907e and f2223c9e, four landed schema/bundle
+    // evolutions moved only the three report certificate digests and the `.fab`
+    // evidence bundle digest while leaving `fold`, `tb_bytes`, `bs_bytes`,
+    // `is_bytes`, all four arithmetic/allocation/FX corpus pins, and the
+    // planted encoding negative byte-identical:
+    //   1. `c7fabeb5` (fa-0hs4.18 Slice 1): expanded `registries/entry_classes.toml`
+    //      (+376 lines, hashed by `REPORT_REGISTRIES`).
+    //   2. `2ff80477` + `2bbf461c` (fa-0hs4.18 Slices 2-6): durable Entry v2
+    //      with undated Book-scoped controls (`SchemaControl`, `PeriodCreation`,
+    //      `ChartInstall`, `DocumentReceipt`).
+    //   3. `fbe98b2a` (fa-qtfd): `CheckpointBody.witness_policy_oid`.
+    //   4. `a43c5c8a`: format 1.3 evidence bundles with per-entry provenance
+    //      closures (verified offline by `fa_verify::verify_bundle` above).
+    // Prior fixture blob: 29d8a1a8c6de22dbb06e0a9062971c6f6488ebbb.
+    // Prior c0f0907e tb_cert / bs_cert / is_cert / bundle:
+    // f8839001fa8dee9d21b9bfe6ccf6543da965da060c76dd165f8318cda1b29a61
+    // 073caec76f34def0aaf81ab4a162bc4667cd7b7e8d23a4f54f9e3c1538ba96f4
+    // d141b5b9c7e0ea232c472236a3144f59342c4cad3819423c68dc612308efb92d
+    // 3d8306edbc4ff638ab39a4052a306277f8ba7b08cc33f9f999aca0cf7e0392b5
+    // Measured live on x86_64 (`vmi1264463`, `j-30158497307952673`); aarch64
+    // cross-target qualification remains separate. See docs/NEGATIVE_EVIDENCE.md.
     assert_eq!(
         hex32(&book_run_1.tb_cert_digest),
-        "f8839001fa8dee9d21b9bfe6ccf6543da965da060c76dd165f8318cda1b29a61",
+        "a363576ef9441e404ab4db3fe925e95b095df04d0d25ffb17b410f4f2b04b535",
         "trial balance certificate digest drifted on {}",
         std::env::consts::ARCH
     );
@@ -931,7 +952,7 @@ fn supported_target_is_little_endian_and_pins_canonical_vector_digests() {
     );
     assert_eq!(
         hex32(&book_run_1.bs_cert_digest),
-        "073caec76f34def0aaf81ab4a162bc4667cd7b7e8d23a4f54f9e3c1538ba96f4",
+        "c946f01f030a9fcda35a530aaf114614662f875bb0219b2a9325cca794c09f68",
         "balance sheet certificate digest drifted on {}",
         std::env::consts::ARCH
     );
@@ -943,13 +964,13 @@ fn supported_target_is_little_endian_and_pins_canonical_vector_digests() {
     );
     assert_eq!(
         hex32(&book_run_1.is_cert_digest),
-        "d141b5b9c7e0ea232c472236a3144f59342c4cad3819423c68dc612308efb92d",
+        "04dca3a73cef17a13cf117bf317eb83dbec261d504360cb687e64e974fc847cf",
         "income statement certificate digest drifted on {}",
         std::env::consts::ARCH
     );
     assert_eq!(
         hex32(&book_run_1.bundle_digest),
-        "3d8306edbc4ff638ab39a4052a306277f8ba7b08cc33f9f999aca0cf7e0392b5",
+        "cd6632191d4a7fca9d3f103de84404e4b35257debe62828dd693754f13996b9f",
         "evidence bundle (.fab) digest drifted on {}",
         std::env::consts::ARCH
     );

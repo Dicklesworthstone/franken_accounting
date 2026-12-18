@@ -33,9 +33,9 @@ schema_version = 1
 id = "FA-ART-CAL-01"
 kind = "calibration"
 manifest_path = "evidence/calibration/lantern_corpus_v1.toml"
-manifest_blake3 = "8554ba911b287c899de2d5f4d74844841b6af668384004dba4a778667d8d80dd"
+manifest_blake3 = "c0e0beb037d72247a06aa2d208fa45f276d89d45f9a0e93cf57dedfd8ddcb053"
 produced_by = "cargo test -p fa-lantern --test lantern calibration_tests::labeled_procedures_measure_what_the_calibration_registry_pins"
-git_commit = "c0f0907ee3507aa941ca96dfc6e7e3a9022cbd44"
+git_commit = "f2223c9eef5b25b842f52325400e23567d031600"
 summary = "Calibration of the labeled Lantern procedures (fa-4psc) over seeds 1..=30 of every fa-gen scenario (210 corpora): per-procedure confusion as measured (a flag on the clean retailer is a false positive; its unflagged entries are the true negatives), recomputed by the producing test on every run."
 corpus_manifest_sha256 = "21d4863acf468d5092eb513ea04942adc6a23166a32a708a6e00e97e87381a17"
 case_count = 210
@@ -45,9 +45,9 @@ per_procedure_confusion = ["cutoff.period_boundary:90:0:0:1200", "duplicates.sam
 id = "FA-ART-LAB-01"
 kind = "lab-campaign"
 manifest_path = "evidence/lab_campaign/post_vs_close_witness_race.toml"
-manifest_blake3 = "2531702dacc7e1109f331192408768c6b10dd3c22cb1d82969e64eda8a36200e"
+manifest_blake3 = "01e0c8adb7e36d5b07c45dd856c71582b953d823f447c12916bd3b7d5d6a8719"
 produced_by = "cargo test -p fa --lib book::tests::prepared_post_and_close_preserve_witnesses_under_dpor_guided_exploration"
-git_commit = "c0f0907ee3507aa941ca96dfc6e7e3a9022cbd44"
+git_commit = "f2223c9eef5b25b842f52325400e23567d031600"
 summary = "DPOR-guided exploration (asupersync DporExplorer, base seed 0, budget 32) of the prepared post-vs-close race: 13 runs, 2 Foata classes, no violation, both outcomes reached (the post wins; the close wins); one BLAKE3 digest per run of its seed, winner, head and March fold, recomputed by the producing test on every run."
 # GOLDEN-CHANGE: substrate/control-lookup changes in cb423209 (fgdb b323bd17->1f854205 +
 # indexed historical controls), 47a8b993 (current_at revocation checks), and 59b0bdb0
@@ -65,9 +65,9 @@ certificate_hashes_blake3 = ["d58907e901ab4df7f25cdd2c317e66177b35249b813e421572
 id = "FA-ART-LAB-02"
 kind = "lab-campaign"
 manifest_path = "evidence/lab_campaign/all_barriers_crash_recover.toml"
-manifest_blake3 = "11e8b4c3c3e79c1a484096b7f9e38da749924a9cd264238f4df7dcac3eda24b3"
+manifest_blake3 = "c159a4bca0f9b8d1123afa2321cb6f756839e41c9674588e3efdeb399cf40559"
 produced_by = "cargo test -p fa --lib book::tests::every_barrier_crashed_at_every_commit_point_recovers_as_fa_art_lab_02"
-git_commit = "c0f0907ee3507aa941ca96dfc6e7e3a9022cbd44"
+git_commit = "f2223c9eef5b25b842f52325400e23567d031600"
 summary = "Crash at every barrier and recover (fa-0fl, plan §19 Genesis): the post, the atomic batch and the soft close crash at each of the substrate's seven commit crash points (between plan and commit before the commit marker, between commit and ack after it), and the register maintainer's publication crashes between consuming the journal's delta and its watermark; the fault VFS loses every unsynced byte and the book reopens. 32 runs over 32 distinct (barrier, crash case) cells, each recovering whole-or-absent with registers, projections and periods verified; every barrier both lost and kept a crashed publication. One BLAKE3 digest per run of its barrier, case, seed, outcome, head and March fold, recomputed by the producing test on every run."
 seed_manifest_sha256 = "afd84aebd1bbab58e08c44f8fd9ec41b06522ddab213e53b027e55c4d4f067ab"
 schedule_count = 32
@@ -78,9 +78,9 @@ certificate_hashes_blake3 = ["fcdb60b596adcae25c5754c5e1f2064a3c7323a7b5f5bb97fc
 id = "FA-ART-LAB-03"
 kind = "lab-campaign"
 manifest_path = "evidence/lab_campaign/two_phase_expiry_sweep.toml"
-manifest_blake3 = "a5e346be0f24a5b2289b9f113de7376d0aa3604218259e22e13d284ffa4cea4a"
+manifest_blake3 = "0c525170943c99f9b0f0b8fcd12ef1861644ec310e2dbabc590d3106d077db78"
 produced_by = "cargo test -p fa --lib book::tests::two_phase_holds_expire_exactly_once_under_lab_as_fa_art_lab_03"
-git_commit = "c0f0907ee3507aa941ca96dfc6e7e3a9022cbd44"
+git_commit = "f2223c9eef5b25b842f52325400e23567d031600"
 summary = "Two-phase holds under the expiry sweep (fa-0fl, plan §5.4, scoreboard G2-04), in the lab runtime and fault VFS: three due timed holds whose one sweep batch publication crashes at each of the substrate's seven commit crash points (all three expired or none after the reopen; a rerun expires exactly the remainder), and a prepared manual void racing the sweep in both commit orders (a void that commits first is skipped by the sweep; a stale void plan is refused FA-REF-030 and its re-plan FA-REF-062). 10 runs over 10 distinct (barrier, case) cells; every hold ends resolved exactly once, with registers, projections and periods verified. One BLAKE3 digest per run of its barrier, case, seed, outcome, head and March fold, recomputed by the producing test on every run."
 seed_manifest_sha256 = "c061741713793df541d93d3c1d3cc0ab55493f88c1acd24797349ce3f5c1f8be"
 schedule_count = 10
@@ -91,9 +91,9 @@ certificate_hashes_blake3 = ["d86cd8fc79cbd55738511b4885f321358435d7df4dc6085b47
 id = "FA-ART-LAB-04"
 kind = "lab-campaign"
 manifest_path = "evidence/lab_campaign/genesis_lab_and_live.toml"
-manifest_blake3 = "ea618368b45d8a3dbdec74c994031e5f1b486a1b67d93a98e9fb06d8afc00a18"
+manifest_blake3 = "e4e1b6a63ea8763a8b2b6e4c5c27f42b76722249522fba2aa5901f6a3b3ee60e"
 produced_by = "cargo test -p fa --lib book::tests::genesis_slice_is_green_under_lab_and_live_as_fa_art_lab_04"
-git_commit = "c0f0907ee3507aa941ca96dfc6e7e3a9022cbd44"
+git_commit = "f2223c9eef5b25b842f52325400e23567d031600"
 summary = "The Genesis slice green under lab and live (fa-0fl, plan §19 G1, scoreboard G1-01): every Genesis row (GEN-01 … GEN-11) runs through the facade. The book is created, the chart and calendar installed, a balanced two-leg entry posted, projections verified, and registers advanced with balance = fold. An unbalanced proposal is refused FA-REF-001 with its one-cent per-unit gap, and an Original into a Closed period FA-REF-010 with its matrix cell; neither writes. The trial balance is certified and registers verified. After a crash and reopen the entry is whole and its retry AlreadyRecorded, and the certificate replays to the same trial balance bytes. Lab: 32 seeds under the lab runtime over a fault VFS (seeded sync latency; the crash loses every unfenced directory entry); a rerun seed is the same run. Live: seeds 1-4 on the production runtime over the host filesystem, with a process restart in place of the crash; each equals its lab seed in head, trial balance bytes, certificate bytes and March fold. 36 runs. The slice is one sequential single-writer task, so the lab saw one schedule class (explored_interleavings = 1); races are FA-ART-LAB-01's evidence. One BLAKE3 digest per run of its mode, seed, head, trial balance, certificate and fold, recomputed by the producing test on every run."
 seed_manifest_sha256 = "9dcccc323c290076c041a9ce37f4de1cb8e052f47c5e901a6cc26bf4cded606a"
 schedule_count = 36
@@ -117,15 +117,24 @@ explored_interleavings = 1
 # schedule_count=36, explored_interleavings=1, and 4/4 live-vs-lab equalities remain
 # byte-identical. Prior registry blob: 24968c2f2dbdbf4259c13c6e6452ea0c9e1070d9;
 # prior manifest blob: 9c9644d32f7bf4e3b873068e500aae021911983d.
-certificate_hashes_blake3 = ["f9a724ff355f580f3ed3ea47ea042ad4a6de2bfcf547edd083967f29bf6a7c64", "2ace82d578173c1c65782e1212c596a1c8caf86aff14d56897baf77079584703", "577651181410bc1004c7e59d975cd906dbbfbcd4125cf7d76e915f7b8f7203a4", "29ea108b09b6539b0677d0aa3d05ad73524a434ae7972e6ad5923e74bb388136", "9c1a7d49a2ce947bfa3c68ae21e995548348dd3f1282cdbda6b27254d86dd40b", "590a4a364bfc7ba2404a7088400d8fc36eaa6d4fce4737056dd2b33972a31c3d", "4a87e8a0edecca9f2e6988628f8b911614a1c03a30ee0a823d0d577a1149438f", "dc7435954e552a4c1a425241a8bd5a377ab7e749992073026bed6f6e41c87a5c", "f20693d5cfc63d5f0f267269df7252aa345b6a0132b43e699cd457808c9ce1cf", "d3934339e2ec869e93a2dce695efebd85a711189785c8664f6def24cb539cfba", "9d0cf641ef642fc42564b32c630f83e6c0c95834084a316461827fba032d4084", "69284252d7942d2b925f93418e41d75d05990c4103624b61e8faf253c8816f62", "b5c7875a1437897f785188d1cf86fc86600952cfde2dcadad9da3c48b1b0ed1e", "ec656012f2380bcb727928c518bdfb55144e946687bbdc67c3898cb8deb8aca9", "e72e3ad1484d28534fe3343b33df660ebcb5b3ce0721212318f650e29de9d200", "1a8ceaa07e4942c611485ad27dac9145800ddf779b600c80e7e12f4da7029875", "349ffeadcfd271557b9d4ff37613640fe67867719d6876001de96c3a7dca8a29", "3531e98d45f008dc750f68a92b6e9da14ae894e9efb271c24df9afdb6d57d7c4", "295ff8851f0d198f12128f9d6cac1aab34b9d262e08b09d3e8ca927dfdb21c7d", "f9938d99868bdd4e546adb2f148a62e663997c7ba3b7e824b2292b1444b8f39d", "11fa1f23cdb9e8d612468cb67296a01160833588b24673ca7391abad5da7acc4", "bb482b454cfc33a493bd0b4338d3b2ab140a90729fa20755f38669c2bfd53090", "293cfc5f8b979849480461cb93824237131162ec34da0c014c2e30053f42268c", "b0d678a377ad78b122aa4a5125e341222511c9a8017a50733d352d5c3da52251", "7cc454f168fac7ceb3ea9794e79419583f712c60c2093f52cfc91879d16bd174", "50dd5705f418d8b6a18536da5d8c650cb7e484bbac39fd37569c08bdb87ded90", "b2ca3a3846ce4672fd438cb25a7d5815cb9d71256a29711cc082f97275532e1c", "545f1581299c28f89232ee263beab13d8aa8a0a4b92c891a5bf098a645333a95", "fcbfe96734b2b5d4810b21b117c8c5d9702c2ee179eeaa77bf790d5e7e886803", "85356fbebe5588717d8867ba4be649da21967b0a2aa3dd47cf4a306ef3ae49c5", "3b885de59025f003ca3236d790daddcba9268aeca6705b3328308074e8269edd", "597241e04e3fb9bfe6455f6b8d348f47cf005b2234a2979a922ba8e8d90115c9", "40b38ff5dc5fcc080a81d391457c4d8eaf9594546be1365b88467644d4ed07e7", "83a7f9d26924501b2346b3c57ed083661b0cf458d5a1b63ee2212b99934896ed", "fcfd730f2802fc607002bb807664c14f51180c0e8cd04339f6c6478a42276862", "dcc6a1281a7ab9d07ebbb7420ff332b76b85624b151b8b6477c45132861d6408"]
+# GOLDEN-CHANGE: commit c7fabeb5 (fa-0hs4.18 Slice 1) expanded registries/entry_classes.toml
+# with the closed scope-aware control contract (+376 lines, hashed into REPORT_REGISTRIES),
+# and 2ff80477/2bbf461c (fa-0hs4.18 Slices 2-6) introduced durable Entry v2 omitting synthetic
+# posting dates on Book-scoped controls (SchemaControl, PeriodCreation, ChartInstall,
+# DocumentReceipt). Every financial fold (3f81b988...), trial balance bytes (12f6deb3...),
+# seed manifest (9dcccc32...), schedule_count=36, explored_interleavings=1, and 4/4
+# live-vs-lab equalities remain byte-identical; only certificate digests moved.
+# Prior registry blob: 244a65d8573bd5cee3f124c46056e3044c5a54a4;
+# prior manifest blob: 5b860b4639df848177c078fe59a0b4cfbf349635. See NEGATIVE_EVIDENCE.
+certificate_hashes_blake3 = ["252e2224ac49fb66137fbbdec54471737f4291e23a8011ce6b59facb8aab40dd", "ca27d4838fb4dcc3de9ff11cdb83d4a80abe97f5930c35d31f562c50f6c0560e", "2ecedadb80bf9e24c103a49f22387609b9e49ee171c771bbcdbb5ca5dcea5204", "2ed49818e98c773e9c4eedd29a7be66fd4e595b643747b8f4d0baf8c9795f932", "396632b237de93d26681659bdd46dc142f7797ac04e6ca9efdc59dc50fe7df59", "50da28d8d3da33a8fc63f3d5536eef0eebd6e45b8706dcec561a4fcc9e7d43d1", "27162da9071526eb5900693fbed54084aecdb04e5973c27984c4ed283181adde", "98b2b5d0e29a2b91545ed9aa0ef5204f9ffde7c899890b60b019bb2c6989a4b8", "c6b0eb406f190a0a1106265447794f0481deca3e486b71efa0621dba8d48b70d", "bcfefc8c5cd960c616d0c4e1fb0ab1f98b2905a80f5c6c110869c5805df88be0", "21ba4a1c958ad77de44c6a0d5f376a6f2a6a796b67bb76997ee71bc577e89331", "10d93ab95e5deb743550631f3b46cb071fe37ad6bf520a111d47dff5a561f333", "cfb62b693be221dcd668fa180dbec92e987841fc301debe3ef92b428f7126053", "81d793d92fe75c8ae14cc247bb5e5c469a9f65caa62c306197358f9011f04a26", "39f1d68db54b4ee749722d453648639e8a0ae22d74926e2e55facb2e024c9c66", "29259c0a5d483d848fd3bee488a1f86be011bd158ac89cad34d1f7d5884d1874", "7155943f1f0e9e99b9bab9608f0215a89768856970eee34254f321a5138f6591", "548549b934abf9f09debeccb6d00d22d76a4806956f6c8743cfe922075f39559", "1dcdacc8f2e2a95421a5a92e15ac6d9294d72a3d5c902903a4a3061384e24867", "8a69302b8511264b98b21980bdfd9eea1d68e48a23014b6e0cd214616ae2f2bb", "534e5dcd0e3e0f8676a3c98365cd92676cefaf389430da4d7770d5022c98db74", "ea2bfece62faa1ca673fcc59d9ad0025d7841190cb3ea37b18d5a90e6afbea0e", "13b9f92209b98407cecbb246a5e2355919b8271ef04b374016f1c1d86495ba23", "6d0979d33edc52f2698a3c5d8a76c9f985fdb37b41a06b27dba841a1ecca7d36", "36588d49f73582b3235267a668dde45bd72cf9ff57717272018b0ffcd13ac192", "325baf9cda981a2d923e749f7ca5dcaf928902e2984a710f68b9717feabc8780", "6c1c43d250b629273e6920a8d077dd6f40bfb5e0e884a424735e57641022089d", "11cb9e15bb9610e44149bb005211ee2e96e8a9d164e60cc11791925632fd63bc", "d014817ceb314ff5395b21a8d27ed3a8da031310bff291f793af3faed1aebfb4", "dab15778844d7a8d80831adf3ca8764b7b7aa052d181463d75533155ca49545b", "6ca7aee62d82c76551d990e90e94826d8caf74f17b6d3d2c9706af93b4775e94", "aedca2614c56c0a0225e587d807f5bc1d25d541f07baab66aec1ffd97d41c66a", "1f63f760d59cbf1bae6396b2961913252c6b360c8c10fd977892ad894e60dd47", "adbc045c8cddfdfabb07c6fe3427b3b171425d709f27154871e64d7fd90a0c4c", "b2709ba99b1ecf4fb6765123dcee918debf0ce62202978f9d2bcc9402068967c", "a75925f8aa30a43cc13ab83927c615c019a4f98ef964b1d9bdaaf80fe04a8e03"]
 
 [[artifact]]
 id = "FA-ART-LAB-05"
 kind = "lab-campaign"
 manifest_path = "evidence/lab_campaign/idempotency_and_batches_under_crash.toml"
-manifest_blake3 = "b15efdd12471b4e7ff3f9d74946c169ae635d61843d576caae0c7e3ccb5a0926"
+manifest_blake3 = "943810b7df21254ff4923563d525bb16b7200081e2a0d160ee321ae01c7bed2c"
 produced_by = "cargo test -p fa --lib book::tests::lab_holds_genesis::idempotency_and_batches_under_crash_as_fa_art_lab_05"
-git_commit = "38edf4e549c52e28489af9e0ab020aa0f2c94512"
+git_commit = "f2223c9eef5b25b842f52325400e23567d031600"
 summary = "Idempotency and batches under crash (fa-nl7, plan §5.8-5.9, scoreboard G1-04): single posts, 3-member atomic batches, and admitted durable refusal outcomes each crash at every substrate commit crash point (7 crash points + no-crash control = 24 distinct (barrier, case) cells) under the asupersync lab runtime and FaultVfs. After losing unsynced bytes and reopening, each barrier recovers whole-or-absent (both lost and kept outcomes observed for all 3 barriers) with exact idempotency retry, FA-REF-032 conflict exclusion on mutated retry without disclosure, zero-write non-durable refusal enforcement, and verified registers and journal. One BLAKE3 digest per run, recomputed by the producing test on every run."
 seed_manifest_sha256 = "1e6f35fd7caa72ba08393e2febdd977d85a7f28e12d2a5403d0c0fa771fd21f6"
 schedule_count = 24
@@ -136,9 +145,9 @@ certificate_hashes_blake3 = ["bd17c50411239de0c59060da6e7ad12da847180b39e4704538
 id = "FA-ART-LEAN-01"
 kind = "lean"
 manifest_path = "evidence/lean/franken_accounting_v1.toml"
-manifest_blake3 = "ee9153df781d011697988c222d075d9dcc026464dffaa3e3b6dc13df2755e6db"
+manifest_blake3 = "71fb06a17fa2b1d3273cc95ba070d5a6ddfa23774bd2b80ae1c72acd2a176a3e"
 produced_by = "cargo test -p fa-money --test formal_anchors theorem_inventory_matches_proof_lanes"
-git_commit = "c0f0907ee3507aa941ca96dfc6e7e3a9022cbd44"
+git_commit = "f2223c9eef5b25b842f52325400e23567d031600"
 summary = "Lean 4.12.0 constructive kernel build (fa-09q8, plan §6.7/§16.7): 42 theorems across all 7 FrankenAccounting modules (Amount, RoundingLaws, Allocation, Supersession, Period, Bitemporal, Escrow) covering Euclidean half-ULP and directed-ULP rounding bounds for all 9 registry-generated laws, list-based largest-remainder total conservation and per-share unit bounds, registry-generated inductive period reachability proving no Locked->Open path without case-bound Reopen, supersession balance/netting/involution laws, bitemporal monotonicity, and escrow bounds. Every theorem verified via `#print axioms` with 0 sorry and 0 Classical.choice, plus live Lean kernel rejection of a planted non-case-bound Locked->Open transition."
 lean_version = "Lean (version 4.12.0, arm64-apple-darwin23.6.0, commit dc2533473114, Release)"
 lake_manifest_sha256 = "bccf2ec97bfceba331be4ca59898588780a8cb81f654159e57b92d2fbf6fada8"

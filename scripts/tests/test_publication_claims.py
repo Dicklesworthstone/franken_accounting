@@ -84,12 +84,18 @@ class PublicationClaimsAcceptanceTests(unittest.TestCase):
             clean = _make_isolated_repo_copy(base / "clean")
             self.assertTrue(pc.validate_publications(clean).ok)
 
+            ctx = pc.load_registries(ROOT)
+            lean_blake3 = ctx.artifacts["FA-ART-LEAN-01"]["manifest_blake3"]
+            lean_commit = ctx.artifacts["FA-ART-LEAN-01"]["git_commit"]
+
             # Negative 1: stale/tampered BLAKE3 hash in report ledger is refused.
             neg1 = _make_isolated_repo_copy(base / "neg_stale_blake3")
             p1 = neg1 / "docs/reports/palimpsest-ledger.md"
+            p1_orig = p1.read_text(encoding="utf-8")
+            self.assertIn(lean_blake3, p1_orig)
             p1.write_text(
-                p1.read_text(encoding="utf-8").replace(
-                    "ee9153df781d011697988c222d075d9dcc026464dffaa3e3b6dc13df2755e6db",
+                p1_orig.replace(
+                    lean_blake3,
                     "0000000000000000000000000000000000000000000000000000000000000000",
                     1,
                 ),
@@ -102,9 +108,11 @@ class PublicationClaimsAcceptanceTests(unittest.TestCase):
             # Negative 2: stale git commit cut in report ledger is refused.
             neg2 = _make_isolated_repo_copy(base / "neg_stale_commit")
             p2 = neg2 / "docs/reports/balance-equals-fold.md"
+            p2_orig = p2.read_text(encoding="utf-8")
+            self.assertIn(lean_commit, p2_orig)
             p2.write_text(
-                p2.read_text(encoding="utf-8").replace(
-                    "c0f0907ee3507aa941ca96dfc6e7e3a9022cbd44",
+                p2_orig.replace(
+                    lean_commit,
                     "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
                     1,
                 ),

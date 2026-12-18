@@ -5,7 +5,7 @@ schema_version = 1
 artifact_id = "FA-ART-LAB-01"
 kind = "lab-campaign"
 produced_by = "cargo test -p fa --lib book::tests::prepared_post_and_close_preserve_witnesses_under_dpor_guided_exploration"
-git_commit = "c0f0907ee3507aa941ca96dfc6e7e3a9022cbd44"
+git_commit = "f2223c9eef5b25b842f52325400e23567d031600"
 # GOLDEN-CHANGE: fgdb bump b323bd17->1f854205 + indexed controls (cb423209),
 # current_at revocation checks (47a8b993), and 8 resource units at genesis
 # (59b0bdb0) shifted DPOR's derived backtracking seeds on runs 1..11; run 0

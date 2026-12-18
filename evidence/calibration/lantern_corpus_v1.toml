@@ -5,7 +5,7 @@ schema_version = 1
 artifact_id = "FA-ART-CAL-01"
 kind = "calibration"
 produced_by = "cargo test -p fa-lantern --test lantern calibration_tests::labeled_procedures_measure_what_the_calibration_registry_pins"
-git_commit = "c0f0907ee3507aa941ca96dfc6e7e3a9022cbd44"
+git_commit = "f2223c9eef5b25b842f52325400e23567d031600"
 corpus_manifest_sha256 = "21d4863acf468d5092eb513ea04942adc6a23166a32a708a6e00e97e87381a17"
 case_count = 210
 

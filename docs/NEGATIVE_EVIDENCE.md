@@ -4503,3 +4503,41 @@ negative controls. Prior git blobs retained for attribution:
 - `evidence/lab_campaign/genesis_lab_and_live.toml`: `9c9644d32f7bf4e3b873068e500aae021911983d`
 - `registries/evidence_artifacts.toml`: `24968c2f2dbdbf4259c13c6e6452ea0c9e1070d9`
 - `crates/fa/tests/cross_target_determinism.rs`: `32a5c2c3abe116622a334ad6ada79824d74b151b`
+
+## 2026-12-18 — live refresh of FA-ART-CAL/LAB/LEAN uncovered Entry v2 and entry_classes.toml certificate/bundle drift (fa-r8zg.14)
+
+Executing all seven stale evidence-artifact producers (`FA-ART-LEAN-01`, `FA-ART-CAL-01`,
+`FA-ART-LAB-01..05` — 278–374 commits behind `HEAD`) and `cross_target_determinism` live
+against `f2223c9e` (local macOS Lean 4.12.0, `ovh-a` `j-30158497307952513`, and
+`vmi1264463` `j-30158497307952625` / `j-30158497307952673`) confirmed six byte-identical
+witnesses (`FA-ART-LEAN-01`, `FA-ART-CAL-01`, `FA-ART-LAB-01`, `FA-ART-LAB-02`,
+`FA-ART-LAB-03`, `FA-ART-LAB-05`) and uncovered silent golden drift on `FA-ART-LAB-04`
+and `crates/fa/tests/cross_target_determinism.rs`:
+
+1. **`c7fabeb5` (`fa-0hs4.18` Slice 1):** expanded `registries/entry_classes.toml` by
+   376 lines (closed scope-aware control contract for `ControlPayload`/`ControlKind`),
+   which `REPORT_REGISTRIES` hashes into every report certificate.
+2. **`2ff80477` + `2bbf461c` (`fa-0hs4.18` Slices 2–6):** introduced durable `Entry` v2
+   where undated Book-scoped controls (`SchemaControl`, `PeriodCreation`, `ChartInstall`,
+   `DocumentReceipt`) omit synthetic posting dates, shifting canonical control-entry
+   bytes in certificate closures and checkpoint accumulator roots.
+3. **`fbe98b2a` (`fa-qtfd`) and `a43c5c8a`:** bound `CheckpointBody.witness_policy_oid`
+   and upgraded `.fab` evidence bundles to format 1.3 with per-entry provenance closures
+   (verified offline by `fa_verify::verify_bundle`).
+
+Every financial fold and report-byte pin remained 100% byte-identical:
+- `FA-ART-LAB-04`: `seed_manifest_sha256` (`9dcccc32...`), `schedule_count = 36`,
+  `explored_interleavings = 1`, all 4/4 live-vs-lab equalities, and crash/certificate
+  replay checks unchanged; only the 36 `certificate_hashes_blake3` digests moved.
+- `cross_target_determinism`: `amount_rounding`, `allocation`, `two_key_allocation`,
+  `fx_valuation`, `fold` (`3f81b988...`), `tb_bytes` (`12f6deb3...`), `bs_bytes`
+  (`3a28105c...`), `is_bytes` (`a5997eea...`), and the planted encoding negative
+  remained byte-identical; only `tb_cert`, `bs_cert`, `is_cert`, and `bundle` moved.
+
+All seven manifests, `registries/evidence_artifacts.toml`, `docs/reports/*.md`, and
+`crates/fa/tests/cross_target_determinism.rs` are refreshed from live `f2223c9e` runs,
+bringing all 11/11 artifacts within the 100-commit `--release-freshness 100` gate.
+Prior git blobs retained for attribution:
+- `evidence/lab_campaign/genesis_lab_and_live.toml`: `5b860b4639df848177c078fe59a0b4cfbf349635`
+- `registries/evidence_artifacts.toml`: `244a65d8573bd5cee3f124c46056e3044c5a54a4`
+- `crates/fa/tests/cross_target_determinism.rs`: `29d8a1a8c6de22dbb06e0a9062971c6f6488ebbb`
