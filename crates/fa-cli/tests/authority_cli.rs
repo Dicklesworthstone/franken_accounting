@@ -2904,7 +2904,7 @@ mod source_draft_tests {
             text(field(&retry, "data"), "control_entry"),
             text(field(&planned, "data"), "control_entry")
         );
-        let retained = f.book.draft(&cap, name).unwrap().unwrap().unwrap();
+        let retained = f.book.draft(&read_cap, name).unwrap().unwrap().unwrap();
         let duplicate = payment.replace("new-draft-fx-payment", "second-relief-of-new-invoice");
         let (exit, refused) = f.bound(
             &authority,
@@ -2917,7 +2917,7 @@ mod source_draft_tests {
             fa_journal::refusal::code::SETTLE_SHAPE
         );
         assert_eq!(
-            f.book.draft(&cap, name).unwrap().unwrap().unwrap(),
+            f.book.draft(&read_cap, name).unwrap().unwrap().unwrap(),
             retained
         );
         assert_eq!(f.book.draft_entries(&cap, name).unwrap().unwrap(), reviewed);

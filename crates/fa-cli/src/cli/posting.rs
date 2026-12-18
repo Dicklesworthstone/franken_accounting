@@ -79,7 +79,9 @@ fn parse_settles(
         let what = format!("{what}.settles[{j}]");
         let vid = parse_vid(req_str(item, "entry", &what)?, &format!("{what}.entry"))?;
         let target = match carrying_draft {
-            Some((capability, name)) => book.draft_source_entry_ref(capability, name, vid)??,
+            Some((capability, name)) => book
+                .draft_source_entry_ref(capability, name, vid)??
+                .or_else(|| earlier.get(&vid).map(|entry| entry.entry_ref(vid))),
             None => batch_plan::target_entry(book, capability, earlier, vid)?
                 .map(|entry| entry.entry_ref(vid)),
         };
@@ -1326,7 +1328,7 @@ pub(super) fn build_post_request_with_prior(
     }
     let ctx = book.context().clone();
     let carrying_draft = draft
-        .filter(|_| capability.branch().is_some() && crate::fx::is_carrying_settlement(doc))
+        .filter(|_| capability.branch().is_some())
         .map(|name| (&capability, name));
     let class_name = match doc.get("class") {
         None => match forced {
