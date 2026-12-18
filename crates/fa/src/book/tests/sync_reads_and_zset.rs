@@ -4233,7 +4233,7 @@ fn doctrine_8_gates_mission_54_read_entry() {
     .unwrap();
     let admin = Capability::embedded(
         principal,
-        &["schema_change", "close", "reopen", "post", "read", "draft"],
+        &["schema_change", "close", "reopen", "post", "read"],
     )
     .unwrap();
     book.install_chart(
