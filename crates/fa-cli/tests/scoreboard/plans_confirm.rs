@@ -9,7 +9,7 @@
 //!    refused `FA-REF-007` (period stays `Open`) -> matching `--confirm-plan`
 //!    commits `period_transitioned` (period now `Closed`).
 //! 3. Stale plan invalidation: intervening write invalidates an earlier plan
-//!    with `FA-REF-030` (exit 6, `detail.fresh_plan` returned, zero writes),
+//!    with `FA-REF-034` (exit 6, `detail.fresh_plan` returned, zero writes),
 //!    and committing `detail.fresh_plan` with its fresh `certificate_digest`
 //!    succeeds.
 //! 4. Launch-bound MCP containment (`fa-23r`): a dangerous `voids` hold plan
@@ -300,15 +300,15 @@ fn check_g2_dry_run_confirm_plan() -> Result<(), String> {
         return Err(format!("expected period_transitioned: {}", closed.render()));
     }
 
-    // Now the earlier P04 plan is stale and must return FA-REF-030 (exit 6) with fresh_plan.
+    // Now the earlier P04 plan is stale and must return FA-REF-034 (exit 6) with fresh_plan.
     let (code, invalidated) = run_fa(
         &book,
         &["commit", "--plan", "-", "--confirm-plan", &stale_cert],
         Some(stale_bytes.as_bytes()),
     )?;
-    if code != 6 || str_field(&invalidated, "refusal_id")? != "FA-REF-030" {
+    if code != 6 || str_field(&invalidated, "refusal_id")? != "FA-REF-034" {
         return Err(format!(
-            "stale plan expected exit 6 / FA-REF-030, got {code}: {}",
+            "stale plan expected exit 6 / FA-REF-034, got {code}: {}",
             invalidated.render()
         ));
     }
