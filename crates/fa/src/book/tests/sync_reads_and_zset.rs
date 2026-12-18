@@ -4210,7 +4210,7 @@ fn doctrine_8_gates_all_five_mission_53_migrated_book_reads() {
 
 #[test]
 fn doctrine_8_gates_mission_54_read_entry() {
-    let units = UnitRegistry::embedded().unwrap();
+    let units = fa_money::UnitRegistry::embedded().unwrap();
     let usd = units.lookup("USD").unwrap();
     let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
     let book_id = Id128([0x54; 16]);
