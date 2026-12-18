@@ -327,7 +327,20 @@ pub(crate) fn emit_post_plan(
     let bytes = plan.canonical_bytes().map_err(encode_error)?;
     let plan_digest = hex(&plan.digest().map_err(encode_error)?);
     let certificate_digest = hex(&certificate.digest().map_err(encode_error)?);
-    let accounts: std::collections::BTreeMap<_, _> = match book.accounts(capability)? {
+    // Display-only chart lookups, reclassification net-effect preview, and
+    // duplicate-scan warnings read other book objects. A launch-bound session's
+    // own token decides whether it may; the embedded posture's operator acts
+    // with the owner's authority, so it reads as the planning principal without
+    // widening the plan's committed capability.
+    let embedded_reader;
+    let reader = if out.is_bound() {
+        capability
+    } else {
+        embedded_reader = Capability::embedded(capability.holder(), &["read"])
+            .map_err(|e| Fail::Internal(format!("the embedded read capability: {e}")))?;
+        &embedded_reader
+    };
+    let accounts: std::collections::BTreeMap<_, _> = match book.accounts(reader)? {
         Ok(rows) => rows.into_iter().map(|a| (a.vid, a)).collect(),
         Err(_) if capability.holds(fa_policy::Op::Post) => std::collections::BTreeMap::new(),
         Err(refusal) => return Err(refusal.into()),
@@ -432,18 +445,6 @@ pub(crate) fn emit_post_plan(
         ])
     } else {
         Json::Null
-    };
-    // The duplicate scan and reclassification net-effect preview read other
-    // entries. A launch-bound session's own token decides whether it may; the
-    // embedded posture's operator acts with the owner's authority, so it reads
-    // as the planning principal.
-    let embedded_reader;
-    let reader = if out.is_bound() {
-        capability
-    } else {
-        embedded_reader = Capability::embedded(capability.holder(), &["read"])
-            .map_err(|e| Fail::Internal(format!("the embedded read capability: {e}")))?;
-        &embedded_reader
     };
     let net_effect = reclass_net_effect(book, reader, proposal, &accounts)?;
     let (application, application_lines) = crate::application::review(proposal)?;
@@ -846,7 +847,15 @@ pub(super) fn emit_replacement_plan(
     let certificate_digest = hex(&plan.certificate_digest().map_err(encode)?);
     let certificate = plan.replacement().certificate();
     let target = plan.reversal().proposal().supersession[0].target;
-    let accounts: std::collections::BTreeMap<_, _> = match book.accounts(capability)? {
+    let embedded_reader;
+    let reader = if out.is_bound() {
+        capability
+    } else {
+        embedded_reader = Capability::embedded(capability.holder(), &["read"])
+            .map_err(|e| Fail::Internal(format!("the embedded read capability: {e}")))?;
+        &embedded_reader
+    };
+    let accounts: std::collections::BTreeMap<_, _> = match book.accounts(reader)? {
         Ok(rows) => rows.into_iter().map(|a| (a.vid, a)).collect(),
         Err(_) if capability.holds(fa_policy::Op::Post) => std::collections::BTreeMap::new(),
         Err(refusal) => return Err(refusal.into()),

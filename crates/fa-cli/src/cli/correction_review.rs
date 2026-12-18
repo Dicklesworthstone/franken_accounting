@@ -290,7 +290,15 @@ fn emit(
     let encode = |error| Fail::Internal(format!("correction review: {error}"));
     let bytes = review.canonical_bytes().map_err(encode)?;
     let digest = review.digest().map_err(encode)?;
-    let accounts: std::collections::BTreeMap<_, _> = match book.accounts(capability)? {
+    let embedded_reader;
+    let reader = if out.is_bound() {
+        capability
+    } else {
+        embedded_reader = Capability::embedded(capability.holder(), &["read"])
+            .map_err(|e| Fail::Internal(format!("the embedded read capability: {e}")))?;
+        &embedded_reader
+    };
+    let accounts: std::collections::BTreeMap<_, _> = match book.accounts(reader)? {
         Ok(rows) => rows
             .into_iter()
             .map(|account| (account.vid, account.code))

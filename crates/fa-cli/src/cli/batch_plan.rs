@@ -279,7 +279,15 @@ pub(crate) fn emit(
     let certificate_digest = hex(&plan.certificate_digest().map_err(encode)?);
     let certificate = plan.certificate();
     let automatic = plan.batch().automatic_event();
-    let accounts: BTreeMap<_, _> = match book.accounts(capability)? {
+    let embedded_reader;
+    let reader = if out.is_bound() {
+        capability
+    } else {
+        embedded_reader = Capability::embedded(capability.holder(), &["read"])
+            .map_err(|e| Fail::Internal(format!("the embedded read capability: {e}")))?;
+        &embedded_reader
+    };
+    let accounts: BTreeMap<_, _> = match book.accounts(reader)? {
         Ok(rows) => rows.into_iter().map(|a| (a.vid, a)).collect(),
         Err(_) if capability.holds(fa_policy::Op::Post) => BTreeMap::new(),
         Err(refusal) => return Err(refusal.into()),

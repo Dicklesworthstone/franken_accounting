@@ -715,21 +715,7 @@ pub(super) fn post_batch_document(
         ));
     };
     let who = ctx.principal(args);
-    let implied = if args.switch("--dry-run")
-        || args.switch("--review-only")
-        || args.flag("--review-out").is_some()
-        || args.flag("--event").is_some()
-        || doc.get("event").is_some()
-        || doc
-            .get("intents")
-            .and_then(Json::as_arr)
-            .is_some_and(|items| items.iter().any(|item| item.get("event").is_some()))
-    {
-        &["read", "post"][..]
-    } else {
-        crate::fx::posting_ops(doc)
-    };
-    let capability = ctx.capability(args, implied)?;
+    let capability = ctx.capability(args, crate::fx::posting_ops(doc))?;
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| match draft {
         Some(name) => crate::fx::admit_draft_intent_sources(book, &capability, doc, name),
@@ -2149,7 +2135,15 @@ pub(super) fn build_post_request_with_prior(
     }
     proposal.evidence.sort_unstable();
     if let Some(ev_arg) = event_arg {
-        let rea = book.rea_snapshot(&capability, None)??;
+        let embedded_reader;
+        let reader = if out.is_bound() {
+            &capability
+        } else {
+            embedded_reader = Capability::embedded(capability.holder(), &["read"])
+                .map_err(|e| Fail::Internal(format!("the embedded read capability: {e}")))?;
+            &embedded_reader
+        };
+        let rea = book.rea_snapshot(reader, None)??;
         let stripped = ev_arg.strip_prefix("EV:").unwrap_or(ev_arg);
         let matched = if stripped.len() == 32
             && stripped.bytes().all(|b| b.is_ascii_hexdigit())
@@ -2478,17 +2472,7 @@ pub(crate) fn post_document(
     }
     check_post_planning_options(args)?;
     let who = ctx.principal(args);
-    let implied = if args.switch("--dry-run")
-        || args.switch("--review-only")
-        || args.flag("--review-out").is_some()
-        || args.flag("--event").is_some()
-        || doc.get("event").is_some()
-    {
-        &["read", "post"][..]
-    } else {
-        crate::fx::posting_ops(&doc)
-    };
-    let capability = ctx.capability(args, implied)?;
+    let capability = ctx.capability(args, crate::fx::posting_ops(&doc))?;
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         crate::fx::admit_intent_sources(book, &capability, &doc)
@@ -2733,12 +2717,7 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // The capability `fa commit --plan` acts under, so a plan made here
     // commits unchanged. Admit static authority and current token status
     // before reading `--review` or opening the book (doctrine 8).
-    let implied = if args.switch("--dry-run") {
-        &["read", "post"][..]
-    } else {
-        &["post"][..]
-    };
-    let capability = ctx.capability(args, implied)?;
+    let capability = ctx.capability(args, &["post"])?;
     fa_policy::require(
         &capability,
         fa_policy::Op::Post,
