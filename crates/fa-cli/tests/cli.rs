@@ -11,6 +11,11 @@
 mod cli_support;
 use cli_support::*;
 
+fn book_head(book: &fa::Book) -> fgdb_types::CommitSeq {
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&read_cap).unwrap().unwrap()
+}
+
 #[test]
 fn closed_pipes_preserve_refusals_and_report_incomplete_successes() -> std::io::Result<()> {
     let invalid = ["no-such-command", "--json"];
@@ -307,7 +312,7 @@ fn a_reopened_period_can_soft_close_again_with_its_default_key() -> std::io::Res
         int(&doc(&reopened), "recorded_at")
     );
     let handle = Book::open_dir(&book, keys, Entropy::deterministic(95)).unwrap();
-    assert_eq!(handle.head().unwrap(), damaged_at);
+    assert_eq!(book_head(&handle), damaged_at);
     drop(handle);
     let direct = ok(&["period", "soft-close", other_open_period]);
     assert_eq!(field(&direct, "event"), Some("period_transitioned"));
@@ -665,7 +670,7 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
             "post",
         ]);
     }
-    let mut before = open().head().unwrap();
+    let mut before = book_head(&open());
     let plan_path = dir.join("batch.plan").display().to_string();
     let review_path = dir.join("fx-group.review").display().to_string();
     let mut review_digest = String::new();
@@ -687,7 +692,7 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
         );
         assert_eq!(code, 7, "{out}\n{err}");
         assert!(!Path::new(&review_path).exists());
-        assert_eq!(open().head().unwrap(), before);
+        assert_eq!(book_head(&open()), before);
         let reviewed = doc(&ok(&[
             "settle",
             "--intent",
@@ -700,7 +705,7 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
             "post",
         ]));
         assert_eq!(text(&reviewed, "kind"), "group");
-        assert_eq!(open().head().unwrap(), before);
+        assert_eq!(book_head(&open()), before);
         review_digest = text(&reviewed, "review_digest").to_string();
         let review = fa::SettlementGroupReview::decode(&std::fs::read(&review_path)?).unwrap();
         assert_eq!(review.known_at(), before);
@@ -732,8 +737,8 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
             "approve",
         ]));
         approval_vid = text(&approved, "approval_vid").to_string();
-        assert_eq!(open().head().unwrap().0, before.0 + 1);
-        before = open().head().unwrap();
+        assert_eq!(book_head(&open()).0, before.0 + 1);
+        before = book_head(&open());
         sealed_review = Some(review);
         doc(&ok(&[
             "settle",
@@ -778,7 +783,7 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
         assert_eq!(arr(&planned, "members").len(), 2);
     }
     assert_eq!(int(&planned, "snapshot_seq"), Some(i128::from(before.0)));
-    assert_eq!(open().head().unwrap(), before);
+    assert_eq!(book_head(&open()), before);
 
     // Both faults leave the saved good plan's source prefix untouched.
     for (name, member_key, later_target, later_cash) in [
@@ -811,7 +816,7 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
         if let Some(bytes) = review_bytes {
             assert_eq!(std::fs::read(&review_path)?, bytes);
         }
-        assert_eq!(open().head().unwrap(), before);
+        assert_eq!(book_head(&open()), before);
     }
     if reviewed_group {
         // An unused target is still validated; a retained revenue leg cannot
@@ -836,13 +841,13 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
         assert_eq!(code, 2, "{out}\n{err}");
         assert_eq!(field(&out, "code"), Some("FA-REF-100"));
         assert_eq!(std::fs::read(&review_path)?, original);
-        assert_eq!(open().head().unwrap(), before);
+        assert_eq!(book_head(&open()), before);
     }
     let committed = doc(&ok(&[
         "commit", "--plan", &plan_path, "--grant", "read", "--grant", "post",
     ]));
     assert_eq!(committed.get("already_recorded"), Some(&Json::Bool(false)));
-    let after = open().head().unwrap();
+    let after = book_head(&open());
     assert_eq!(after.0, before.0 + 1);
     assert_eq!(int(&committed, "recorded_at"), Some(i128::from(after.0)));
     {
@@ -899,7 +904,7 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
         );
         assert_eq!(code, 2, "{out}\n{err}");
         assert_eq!(field(&out, "code"), Some("FA-REF-100"));
-        assert_eq!(open().head().unwrap(), after);
+        assert_eq!(book_head(&open()), after);
         let (code, out, err) = fa(
             Some(&book),
             &[
@@ -920,7 +925,7 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
         );
         assert_eq!(code, 6, "{out}\n{err}");
         assert_eq!(field(&out, "code"), Some("FA-REF-034"));
-        assert_eq!(open().head().unwrap(), after);
+        assert_eq!(book_head(&open()), after);
         String::new()
     } else {
         ok(&[
@@ -946,7 +951,7 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
     ok(&["verify", "fx-conversion"]);
     ok(&["verify", "open-items"]);
     ok(&["tb", "--functional", "--period", "FY2026-P03"]);
-    assert_eq!(open().head().unwrap(), after);
+    assert_eq!(book_head(&open()), after);
     if group {
         let entry = text(&direct, "vid");
         let reversed = doc(&ok(&["reverse", entry, "--reason", "WrongAccount"]));
@@ -977,7 +982,7 @@ fn retained_fx_cli_workflow(flow: RetainedFxFlow) -> std::io::Result<()> {
         drop(observed);
         ok(&["verify", "fx-conversion"]);
         ok(&["verify", "open-items"]);
-        assert_eq!(open().head().unwrap().0, after.0 + 1);
+        assert_eq!(book_head(&open()).0, after.0 + 1);
     }
     Ok(())
 }
@@ -1025,7 +1030,7 @@ fn an_atomic_batch_plan_rehearses_in_order_and_commits_its_saved_bytes_once() ->
         &format!(r#"{{"idempotency_key":"invoice-and-receipt","intents":[{invoice},{receipt}]}}"#),
     );
     let plan_path = dir.join("invoice-and-receipt.plan").display().to_string();
-    let before = open().head().unwrap();
+    let before = book_head(&open());
     let before_balance = doc(&ok(&["tb", "--period", "FY2026-P03", "--json"]));
     let planned = ok(&[
         "post",
@@ -1066,7 +1071,7 @@ fn an_atomic_batch_plan_rehearses_in_order_and_commits_its_saved_bytes_once() ->
             .vid,
         invoice_vid
     );
-    assert_eq!(open().head().unwrap(), before, "planning never publishes");
+    assert_eq!(book_head(&open()), before, "planning never publishes");
     let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert!(
         open()
@@ -1114,7 +1119,7 @@ fn an_atomic_batch_plan_rehearses_in_order_and_commits_its_saved_bytes_once() ->
         "{failed}"
     );
     assert!(!Path::new(&refused_plan).exists());
-    assert_eq!(open().head().unwrap(), before);
+    assert_eq!(book_head(&open()), before);
     assert!(
         open()
             .read_entry(&read_cap, invoice_vid)
@@ -1155,7 +1160,7 @@ fn an_atomic_batch_plan_rehearses_in_order_and_commits_its_saved_bytes_once() ->
         );
         assert_eq!(text(committed, "period"), "FY2026-P03");
     }
-    let posted_head = open().head().unwrap();
+    let posted_head = book_head(&open());
     assert_eq!(posted_head.0, before.0 + 1, "all effects share one commit");
     let open_items = doc(&ok(&["open-items", "--account", "1200", "--json"]));
     let invoice_item = arr(&open_items, "items")
@@ -1181,11 +1186,7 @@ fn an_atomic_batch_plan_rehearses_in_order_and_commits_its_saved_bytes_once() ->
             "{key}: {retry}"
         );
     }
-    assert_eq!(
-        open().head().unwrap(),
-        posted_head,
-        "retry never republishes"
-    );
+    assert_eq!(book_head(&open()), posted_head, "retry never republishes");
     Ok(())
 }
 
@@ -1490,12 +1491,7 @@ fn certified_explanations_and_open_items_replay_before_settlements_and_reversals
     };
     ok(&["book", "create", "--name", "Historical Reports", "--json"]);
     let keys = BookKeys::load(&book.join("book.keys")).unwrap();
-    let head = || {
-        Book::open_dir(&book, keys.clone(), Entropy::production())
-            .unwrap()
-            .head()
-            .unwrap()
-    };
+    let head = || book_head(&Book::open_dir(&book, keys.clone(), Entropy::production()).unwrap());
     ok(&["period", "create", "--fiscal-year", "2026", "--json"]);
     ok(&["period", "open", "FY2026-P03", "--json"]);
     let before_chart = head().0.to_string();
@@ -2934,15 +2930,15 @@ fn authorized_head_reports_disclose_their_basis_and_keep_restricted_fallback_pin
     let keys = BookKeys::load(&book.join("book.keys")).unwrap();
     let head = {
         let mut handle = Book::open_dir(&book, keys.clone(), Entropy::production()).unwrap();
-        let head = handle.head().unwrap();
+        let head = book_head(&handle);
         assert!(cursor < head);
         handle.compact_storage().unwrap();
-        assert_eq!(handle.head().unwrap(), head);
+        assert_eq!(book_head(&handle), head);
         head
     };
     let reopened = Book::open_dir(&book, keys, Entropy::production()).unwrap();
     let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
-    assert_eq!(reopened.head().unwrap(), head);
+    assert_eq!(book_head(&reopened), head);
     assert!(
         !reopened
             .has_delta_since(&read_cap, cursor)
@@ -3200,7 +3196,7 @@ fn register_advance_consumes_only_new_entries_and_refuses_damaged_cache() -> std
     let reopened = Book::open_dir(&book, keys.clone(), Entropy::deterministic(57)).unwrap();
     let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert_eq!(
-        reopened.head().unwrap(),
+        book_head(&reopened),
         damaged_at,
         "refusal published nothing"
     );
@@ -3267,7 +3263,7 @@ fn register_advance_consumes_only_new_entries_and_refuses_damaged_cache() -> std
     );
     let reopened = Book::open_dir(&book, keys, Entropy::deterministic(57)).unwrap();
     assert_eq!(
-        Some(i128::from(reopened.head().unwrap().0)),
+        Some(i128::from(book_head(&reopened).0)),
         last_published,
         "the failing March period published nothing after February"
     );

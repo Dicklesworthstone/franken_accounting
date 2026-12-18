@@ -10,6 +10,12 @@ use fgdb_types::VId;
 
 const PRINCIPAL: VId = VId(148);
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 #[test]
 fn closing_routes_and_account_names_share_the_explicit_authorized_prefix() {
     let units = UnitRegistry::embedded().unwrap();
@@ -75,7 +81,7 @@ fn closing_routes_and_account_names_share_the_explicit_authorized_prefix() {
         .known_at_most(pin)
         .on_branch(Id128::TRUNK)
         .unwrap();
-    assert_eq!(book.head().unwrap(), pin);
+    assert_eq!(book_head(&book), pin);
     let routes = book
         .closing_routes_at(day, Some(pin), &reader)
         .unwrap()
@@ -120,7 +126,7 @@ fn closing_routes_and_account_names_share_the_explicit_authorized_prefix() {
     )
     .unwrap()
     .unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     assert!(head > pin);
     let retained = book
         .closing_routes_at(day, Some(pin), &reader)
@@ -160,7 +166,7 @@ fn closing_routes_and_account_names_share_the_explicit_authorized_prefix() {
             "FA-REF-011",
         );
     }
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
 
     book.revoke_capability(
         Capability::embedded(PRINCIPAL, &["issue_capability"]).unwrap(),
@@ -171,7 +177,7 @@ fn closing_routes_and_account_names_share_the_explicit_authorized_prefix() {
     )
     .unwrap()
     .unwrap();
-    let revoked_at = book.head().unwrap();
+    let revoked_at = book_head(&book);
     assert_eq!(
         book.accounts_at(pin, &reader).unwrap().unwrap_err().code,
         "FA-REF-023",
@@ -183,7 +189,7 @@ fn closing_routes_and_account_names_share_the_explicit_authorized_prefix() {
             .code,
         "FA-REF-023",
     );
-    assert_eq!(book.head().unwrap(), revoked_at);
+    assert_eq!(book_head(&book), revoked_at);
 }
 
 fn carrying_proposal(
@@ -391,7 +397,7 @@ fn carrying_close_facade_preserves_zero_native_loss_and_historical_functional_ce
         closing_period: "FY2026-CLOSE".into(),
     };
     let closing = cap(&["read", "post", "close"]);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     for denied in [
         cap(&["read"]),
         closing.clone().for_accounts(&["4000"]).unwrap(),
@@ -405,7 +411,7 @@ fn carrying_close_facade_preserves_zero_native_loss_and_historical_functional_ce
             7
         );
     }
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     let prepared = book
         .prepare_year_end_close(&request, &closing)
         .unwrap()
@@ -437,7 +443,7 @@ fn carrying_close_facade_preserves_zero_native_loss_and_historical_functional_ce
     let intent = fa::PostIntent::new(prepared.proposal(template).unwrap(), Vec::new()).unwrap();
     let plan = book.plan(intent, &closing).unwrap().unwrap();
     book.commit_plan(plan, &closing).unwrap().unwrap();
-    let closed_at = book.head().unwrap();
+    let closed_at = book_head(&book);
     let reader = cap(&["read"]);
     let verified = book
         .verify_year_end_close(2026, None, &reader)
@@ -561,7 +567,7 @@ fn carrying_close_facade_preserves_zero_native_loss_and_historical_functional_ce
         .checkpoint
         .body
         .state_oid;
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     for (kind, certificate) in portable_certificates {
         let produced = book
             .produce_report_bundle(PRINCIPAL, &producer, Some(state), &certificate)
@@ -612,5 +618,5 @@ fn carrying_close_facade_preserves_zero_native_loss_and_historical_functional_ce
             assert_eq!(line.amounts, vec![-1_000], "{kind}: {line_code}");
         }
     }
-    assert_eq!(book.head().unwrap(), head, "portable export is read-only");
+    assert_eq!(book_head(&book), head, "portable export is read-only");
 }

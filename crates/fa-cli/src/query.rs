@@ -242,13 +242,22 @@ pub(crate) fn query_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         if is_trunk {
             match &profiled.known_at {
                 QueryKnownAt::Seq(seq) => {
-                    let head = book.head()?;
-                    if *seq > head.0 {
-                        return Err(Fail::Book(fa::BookError::Registers(
-                            fa_registers::RegisterError::InvalidSelection(format!(
+                    if let crate::cli::RecordedSeqCheck::BeyondHead(head) =
+                        crate::cli::check_recorded_seq_not_future(
+                            book,
+                            &capability,
+                            CommitSeq(*seq),
+                        )?
+                    {
+                        let msg = match head {
+                            Some(head) => format!(
                                 "known-at sequence {} is beyond book head {}",
                                 seq, head.0
-                            )),
+                            ),
+                            None => format!("known-at sequence {} is beyond book head", seq),
+                        };
+                        return Err(Fail::Book(fa::BookError::Registers(
+                            fa_registers::RegisterError::InvalidSelection(msg),
                         )));
                     }
                     resolved_selector = Some((CommitSeq(*seq), None));
@@ -306,7 +315,7 @@ pub(crate) fn query_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             }
             seq
         }
-        None => book.head()?,
+        None => book.head(&capability)??,
     };
     ctx.out.at_prefix(&book, known_at);
     if certify {

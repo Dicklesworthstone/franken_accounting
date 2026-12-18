@@ -17,6 +17,12 @@ use fgdb_types::VId;
 const BOOK_ID: Id128 = Id128([0x63; 16]);
 const IMPORTER: u128 = 210;
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn spec() -> BookSpec {
     let units = UnitRegistry::embedded().unwrap();
     BookSpec {
@@ -136,14 +142,14 @@ fn memory_book_imports_inline_and_large_evidence_in_one_publication() {
     )
     .unwrap();
     let docs = documents();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let result = import(&mut book, docs.clone(), b"memory-batch");
     assert_eq!(result.recorded, expected_oids(&docs));
     assert!(result.already_held.is_empty());
     assert_eq!(result.receipt.document_count, 3);
     assert_eq!(result.receipt.recorded_at.0, before.0 + 1);
     read_back(&mut book, &docs, &result);
-    assert_eq!(book.head().unwrap(), result.receipt.recorded_at);
+    assert_eq!(book_head(&book), result.receipt.recorded_at);
 }
 
 #[test]
@@ -153,7 +159,7 @@ fn directory_imports_reopen_with_their_original_receipt_and_retry_without_writes
     let docs = documents();
     let mut book =
         Book::create_dir(&dir, keys.clone(), spec(), Entropy::deterministic(640)).unwrap();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let result = import(&mut book, docs.clone(), b"directory-batch");
     assert_eq!(result.receipt.recorded_at.0, before.0 + 1);
     for doc in &docs[1..] {
@@ -164,7 +170,7 @@ fn directory_imports_reopen_with_their_original_receipt_and_retry_without_writes
     drop(book);
     let mut book = Book::open_dir(&dir, keys, Entropy::deterministic(641)).unwrap();
     read_back(&mut book, &docs, &result);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let mut reversed = docs.clone();
     reversed.reverse();
     // A new sealing entropy stream and supplied ordering cannot manufacture
@@ -172,7 +178,7 @@ fn directory_imports_reopen_with_their_original_receipt_and_retry_without_writes
     let retry = import(&mut book, reversed, b"directory-batch");
     assert!(retry.already_recorded);
     assert_eq!(retry.receipt, result.receipt);
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     read_back(&mut book, &docs, &result);
 }
 
@@ -186,7 +192,7 @@ fn scratch_imports_share_blob_storage_but_never_publish_into_the_source_journal(
         Entropy::deterministic(650),
     )
     .unwrap();
-    let before = source.head().unwrap();
+    let before = book_head(&source);
     let replay_reader = Capability::embedded(VId(1), &["read"]).unwrap();
     let (mut scratch, map) = source
         .replay_into_scratch(
@@ -222,7 +228,7 @@ fn scratch_imports_share_blob_storage_but_never_publish_into_the_source_journal(
                 .is_empty()
         );
     }
-    assert_eq!(source.head().unwrap(), before);
+    assert_eq!(book_head(&source), before);
     // An explicit source import is a distinct publication. Existing blob
     // bytes do not cause it to mistake absent document rows for an old run.
     let recorded = import(&mut source, docs.clone(), b"source-batch");

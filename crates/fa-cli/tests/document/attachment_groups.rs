@@ -56,6 +56,11 @@ fn hex(value: &[u8]) -> String {
     value.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+fn book_head(book: &Book) -> CommitSeq {
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+    book.head(&read_cap).unwrap().unwrap()
+}
+
 struct Fixture {
     dir: PathBuf,
     path: PathBuf,
@@ -237,7 +242,7 @@ fn attachment_groups_preserve_order_native_identities_and_durable_evidence() {
         .iter()
         .map(|entry| book.read_entry(&read_cap, vid(entry)).unwrap().unwrap())
         .collect::<Vec<_>>();
-    let before = book.head().unwrap().0;
+    let before = book_head(&book).0;
     let targets = vec![
         format!("E:{}", fixture.entries[1].0.to_uppercase()),
         fixture.entries[0].0.clone(),
@@ -246,7 +251,7 @@ fn attachment_groups_preserve_order_native_identities_and_durable_evidence() {
     let (status, first) = fixture.attach(&mut book, input.clone(), &fixture.refs());
     assert_eq!(status, 0, "{first:?}");
     assert_eq!(first.len(), 2);
-    assert_eq!(book.head().unwrap().0, before + 2);
+    assert_eq!(book_head(&book).0, before + 2);
     for (index, receipt) in first.iter().enumerate() {
         assert_eq!(text(receipt, "event"), "evidence_attached");
         assert_eq!(text(data(receipt), "entry"), fixture.entries[1 - index].0);
@@ -278,7 +283,7 @@ fn attachment_groups_preserve_order_native_identities_and_durable_evidence() {
     let (status, retry) = fixture.attach(&mut book, input, &fixture.refs());
     assert_eq!(status, 0, "{retry:?}");
     assert_eq!(retry.len(), first.len());
-    assert_eq!(book.head().unwrap().0, before + 2);
+    assert_eq!(book_head(&book).0, before + 2);
     for (old, repeated) in first.iter().zip(&retry) {
         for key in [
             "supplement_vid",
@@ -310,7 +315,7 @@ fn attachment_groups_preserve_order_native_identities_and_durable_evidence() {
     assert_eq!(data(&legacy[0]), data(&retry[1]));
     drop(book);
     let reopened = fixture.open();
-    assert_eq!(reopened.head().unwrap().0, before + 2);
+    assert_eq!(book_head(&reopened).0, before + 2);
     for (index, (entry, digest)) in fixture.entries.iter().enumerate() {
         assert_eq!(
             reopened.read_entry(&read_cap, vid(entry)).unwrap().unwrap(),
@@ -347,7 +352,7 @@ fn attachment_groups_preserve_order_native_identities_and_durable_evidence() {
 fn attachment_groups_prevalidate_every_target_and_shared_citation_before_writing() {
     let fixture = Fixture::new(2);
     let mut book = fixture.open();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let valid = s(&fixture.entries[0].0).render();
     let alias = s(format!("E:{}", fixture.entries[0].0.to_uppercase())).render();
     let cases = vec![
@@ -366,7 +371,7 @@ fn attachment_groups_prevalidate_every_target_and_shared_citation_before_writing
         assert_eq!(status, 2, "{output:?}");
         assert_eq!(output.len(), 1);
         assert_eq!(text(&output[0], "event"), "error");
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
     }
     let input = array(&fixture.targets());
     for refs in [
@@ -385,7 +390,7 @@ fn attachment_groups_prevalidate_every_target_and_shared_citation_before_writing
         let (status, output) = fixture.attach(&mut book, input.clone(), &refs);
         assert_eq!(status, 2, "{output:?}");
         assert_eq!(output.len(), 1);
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
     }
     let mut refs = fixture.refs();
     refs.push(format!("{}:Contract", fixture.documents[0].0));
@@ -396,7 +401,7 @@ fn attachment_groups_prevalidate_every_target_and_shared_citation_before_writing
         output[0].render().contains("16384"),
         "product must be bounded before targets are observed"
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     for extra in [
         vec!["--entries".into(), "[]".into()],
         vec![fixture.entries[0].0.clone()],
@@ -406,24 +411,24 @@ fn attachment_groups_prevalidate_every_target_and_shared_citation_before_writing
         let (status, output) = fixture.invoke(&mut book, &args, Stdin::Forwarded(input.clone()));
         assert_eq!(status, 2, "{output:?}");
         assert_eq!(output.len(), 1);
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
     }
     let (status, output) =
         fixture.invoke(&mut book, &Fixture::args(&fixture.refs()), Stdin::Missing);
     assert_eq!(status, 2, "{output:?}");
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     // A syntactically valid unknown document reaches the ordinary native law.
     let (status, output) = fixture.attach(&mut book, input, &["ab".repeat(32)]);
     assert_eq!(status, 3, "{output:?}");
     assert_eq!(text(data(&output[0]), "refusal_id"), "FA-REF-081");
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }
 
 #[test]
 fn attachment_groups_retain_a_native_prefix_and_retry_it_without_new_history() {
     let fixture = Fixture::new(1);
     let mut book = fixture.open();
-    let before = book.head().unwrap().0;
+    let before = book_head(&book).0;
     let input = array(&[fixture.entries[0].0.clone(), "ff".repeat(16)]);
     let (status, first) = fixture.attach(&mut book, input.clone(), &fixture.refs());
     assert_eq!(status, 2, "{first:?}");
@@ -431,7 +436,7 @@ fn attachment_groups_retain_a_native_prefix_and_retry_it_without_new_history() {
     assert_eq!(text(&first[0], "event"), "evidence_attached");
     assert_eq!(text(data(&first[0]), "entry"), fixture.entries[0].0);
     assert_eq!(text(&first[1], "event"), "error");
-    assert_eq!(book.head().unwrap().0, before + 1);
+    assert_eq!(book_head(&book).0, before + 1);
     let (status, repeated) = fixture.attach(&mut book, input, &fixture.refs());
     assert_eq!(status, 2, "{repeated:?}");
     assert_eq!(repeated.len(), 2);
@@ -443,7 +448,7 @@ fn attachment_groups_retain_a_native_prefix_and_retry_it_without_new_history() {
         Some(&Json::Bool(true))
     );
     assert_eq!(text(&repeated[1], "event"), "error");
-    assert_eq!(book.head().unwrap().0, before + 1);
+    assert_eq!(book_head(&book).0, before + 1);
 }
 
 #[test]
@@ -455,7 +460,7 @@ fn attachment_groups_recheck_expiry_before_target_existence_and_exact_retry() {
         &["issue_capability", "read", "post"],
     )
     .unwrap();
-    let before_issue = book.head().unwrap();
+    let before_issue = book_head(&book);
     let secret = [0x71; 32];
     let capability = Capability::new(
         fa_model::principal_vid("attachment-expiry"),
@@ -508,7 +513,7 @@ fn attachment_groups_recheck_expiry_before_target_existence_and_exact_retry() {
         let output = events(&captured.stdout);
         assert_eq!(status, 2, "{output:?}");
         assert_eq!(output.len(), 1);
-        assert_eq!(fixture.open().head().unwrap().0, before_issue.0 + 1);
+        assert_eq!(book_head(&fixture.open()).0, before_issue.0 + 1);
     }
     let mut args = Fixture::args(&fixture.refs());
     args.push("--json".into());
@@ -531,7 +536,7 @@ fn attachment_groups_recheck_expiry_before_target_existence_and_exact_retry() {
     assert_eq!(text(&first[0], "event"), "evidence_attached");
     assert_eq!(text(data(&first[0]), "entry"), fixture.entries[0].0);
     assert_eq!(text(data(&first[1]), "refusal_id"), "FA-REF-014");
-    assert_eq!(fixture.open().head().unwrap().0, before_issue.0 + 3);
+    assert_eq!(book_head(&fixture.open()).0, before_issue.0 + 3);
     // Both existing and nonexistent targets, and a committed exact retry,
     // receive the same authority refusal before revealing an identity receipt.
     for target in [
@@ -543,7 +548,7 @@ fn attachment_groups_recheck_expiry_before_target_existence_and_exact_retry() {
         assert_eq!(status, 7, "{output:?}");
         assert_eq!(output.len(), 1);
         assert_eq!(text(data(&output[0]), "refusal_id"), "FA-REF-014");
-        assert_eq!(fixture.open().head().unwrap().0, before_issue.0 + 3);
+        assert_eq!(book_head(&fixture.open()).0, before_issue.0 + 3);
     }
 
     // The direct token route must admit expiry before reading real process
@@ -582,7 +587,7 @@ fn attachment_groups_recheck_expiry_before_target_existence_and_exact_retry() {
     assert_eq!(text(&process_events[0], "event"), "error");
     assert_eq!(text(data(&process_events[0]), "refusal_id"), "FA-REF-014");
     assert_eq!(
-        fixture.open().head().unwrap().0,
+        book_head(&fixture.open()).0,
         before_issue.0 + 3,
         "process-input refusal publishes neither an AccessEvent nor evidence"
     );
@@ -615,7 +620,7 @@ fn attachment_groups_recheck_expiry_before_target_existence_and_exact_retry() {
     .unwrap();
     let token = CapabilityToken::new("attachment-expiry", capability, secret).unwrap();
     let renewed = LaunchAuthority::from_operator_token(fixture.path.clone(), None, &token).unwrap();
-    let before_retry = book.head().unwrap().0;
+    let before_retry = book_head(&book).0;
     drop(book);
     let (status, captured) = fa_with_authority(
         &args,
@@ -643,7 +648,7 @@ fn attachment_groups_recheck_expiry_before_target_existence_and_exact_retry() {
         assert_eq!(data(&repeated[0]).get(key), data(&first[0]).get(key));
     }
     assert_eq!(
-        fixture.open().head().unwrap().0,
+        book_head(&fixture.open()).0,
         before_retry + 1,
         "only the ordinary AccessEvent is new"
     );
@@ -652,7 +657,7 @@ fn attachment_groups_recheck_expiry_before_target_existence_and_exact_retry() {
 #[test]
 fn attachment_groups_read_real_stdin_at_the_exact_limit_and_keep_roles_distinct() {
     let fixture = Fixture::new(2);
-    let before = fixture.open().head().unwrap().0;
+    let before = book_head(&fixture.open()).0;
     let oid = &fixture.documents[0].0;
     let contract = format!("{oid}:Contract");
     let mut input = array(&fixture.targets());
@@ -708,19 +713,19 @@ fn attachment_groups_read_real_stdin_at_the_exact_limit_and_keep_roles_distinct(
             assert_eq!(text(reference, "doc_commit"), fixture.documents[0].1);
         }
     }
-    assert_eq!(fixture.open().head().unwrap().0, before + 2);
+    assert_eq!(book_head(&fixture.open()).0, before + 2);
 }
 
 #[test]
 fn attachment_groups_record_and_retry_1091_targets_with_one_held_book() {
     let fixture = Fixture::new(1091);
     let mut book = fixture.open();
-    let before = book.head().unwrap().0;
+    let before = book_head(&book).0;
     let input = array(&fixture.targets());
     let (status, first) = fixture.attach(&mut book, input.clone(), &fixture.refs());
     assert_eq!(status, 0, "attachment group failed: {:?}", first.last());
     assert_eq!(first.len(), 1091);
-    assert_eq!(book.head().unwrap().0, before + 1091);
+    assert_eq!(book_head(&book).0, before + 1091);
     let mut supplements = BTreeSet::new();
     for (index, (receipt, (entry, digest))) in first.iter().zip(&fixture.entries).enumerate() {
         assert_eq!(text(receipt, "event"), "evidence_attached");
@@ -739,7 +744,7 @@ fn attachment_groups_record_and_retry_1091_targets_with_one_held_book() {
     let (status, repeated) = fixture.attach(&mut book, input, &fixture.refs());
     assert_eq!(status, 0, "{:?}", repeated.last());
     assert_eq!(repeated.len(), 1091);
-    assert_eq!(book.head().unwrap().0, before + 1091);
+    assert_eq!(book_head(&book).0, before + 1091);
     for (old, retry) in first.iter().zip(&repeated) {
         for key in [
             "supplement_vid",
@@ -755,7 +760,7 @@ fn attachment_groups_record_and_retry_1091_targets_with_one_held_book() {
     }
     drop(book);
     let reopened = fixture.open();
-    assert_eq!(reopened.head().unwrap().0, before + 1091);
+    assert_eq!(book_head(&reopened).0, before + 1091);
     let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     for index in [0, 1090] {
         let retained = reopened

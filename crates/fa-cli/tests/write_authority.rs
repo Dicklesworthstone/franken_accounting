@@ -48,6 +48,12 @@ const HOLDER: &str = "matrix-holder";
 const DAY: &str = "2026-03-14";
 const ZERO_DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 /// What a command with exactly its operations must do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Admitted {
@@ -283,7 +289,7 @@ impl Matrix {
     /// Run `row` under `authority` and require the named refusal with an
     /// unchanged head and no host output.
     fn refused(&mut self, authority: &LaunchAuthority, row: &Row, want: &str, case: &str) {
-        let before = self.book.head().expect("head");
+        let before = book_head(&self.book);
         let (exit, out) = self.bound(authority, &row.argv);
         assert_eq!(exit, 7, "{case} {:?}: {out:?}", row.argv);
         let event = parse_line(&out);
@@ -295,7 +301,7 @@ impl Matrix {
             row.argv
         );
         assert_eq!(
-            self.book.head().expect("head"),
+            book_head(&self.book),
             before,
             "{case} {:?} moved the book",
             row.argv
@@ -1803,7 +1809,7 @@ fn every_bound_writing_command_is_admitted_on_exactly_its_operations() {
 
     // Tokens: one that expires at the next commit, one revoked, one from
     // another book, then every missing-op and exact-op token.
-    let head = m.book.head().expect("head");
+    let head = book_head(&m.book);
     let (_, expired) = m.issue(&all, Some(CommitSeq(head.0 + 2)));
     let (revoked_cap, revoked) = m.issue(&all, None);
     m.book
@@ -1857,10 +1863,7 @@ fn every_bound_writing_command_is_admitted_on_exactly_its_operations() {
         }
         m.authority(&by_ops[&key])
     };
-    assert!(
-        m.book.head().expect("head").0 >= head.0 + 2,
-        "the expiry has passed"
-    );
+    assert!(book_head(&m.book).0 >= head.0 + 2, "the expiry has passed");
 
     // No session binds a token beyond the ceiling, so these rows are the
     // operator's even though the table names their operations.
@@ -1900,14 +1903,14 @@ fn every_bound_writing_command_is_admitted_on_exactly_its_operations() {
             // refusal separate so the valid row reaches its operation guard.
             let mut with_confirmation = row.argv.clone();
             with_confirmation.push("--yes".into());
-            let before = m.book.head().expect("head");
+            let before = book_head(&m.book);
             let (exit, out) = m.bound(&authority, &with_confirmation);
             assert_eq!(exit, 2, "{with_confirmation:?}: {out:?}");
             assert!(
                 out.stdout
                     .contains("--yes cannot override launch-bound authority")
             );
-            assert_eq!(m.book.head().expect("head"), before);
+            assert_eq!(book_head(&m.book), before);
         }
         let (exit, out) = m.bound(&authority, &row.argv);
         match row.admitted {
@@ -2046,7 +2049,7 @@ fn requires_dry_run_operator_tokens_refuse_control_and_metadata_writes_but_allow
             panic!("the journal population query must be native");
         };
         let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
-        book.query_native(&read_cap, &query, book.head().unwrap(), None)
+        book.query_native(&read_cap, &query, book_head(book), None)
             .unwrap()
             .unwrap()
             .rows
@@ -2074,14 +2077,14 @@ fn requires_dry_run_operator_tokens_refuse_control_and_metadata_writes_but_allow
         ]),
     ];
     for words in &writes {
-        let before = m.book.head().unwrap();
+        let before = book_head(&m.book);
         let (exit, out) = m.bound(&authorities[0], words);
         assert_eq!(exit, 7, "{words:?}: {out:?}");
         assert!(
             out.stdout.contains("requires_dry_run"),
             "{words:?}: {out:?}"
         );
-        assert_eq!(m.book.head().unwrap(), before, "{words:?} published");
+        assert_eq!(book_head(&m.book), before, "{words:?} published");
     }
     assert!(
         !m.dir.join("unrehearsed.cert").exists(),
@@ -2106,7 +2109,7 @@ fn requires_dry_run_operator_tokens_refuse_control_and_metadata_writes_but_allow
             Some("period close"),
         ),
     ] {
-        let before = m.book.head().unwrap();
+        let before = book_head(&m.book);
         let entries = journal(&m.book);
         let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         let periods = m.book.periods(&read_cap).unwrap().unwrap();
@@ -2133,7 +2136,7 @@ fn requires_dry_run_operator_tokens_refuse_control_and_metadata_writes_but_allow
             assert_eq!(access.observed_at, before);
             assert_eq!(access.recorded_at.0, before.0 + 1);
             assert_eq!(
-                m.book.head().unwrap(),
+                book_head(&m.book),
                 access.recorded_at,
                 "{words:?} publishes only its access receipt"
             );
@@ -2142,7 +2145,7 @@ fn requires_dry_run_operator_tokens_refuse_control_and_metadata_writes_but_allow
                 access.is_empty(),
                 "{words:?} is a nonpublishing recovery preview"
             );
-            assert_eq!(m.book.head().unwrap(), before, "{words:?} published");
+            assert_eq!(book_head(&m.book), before, "{words:?} published");
         }
         assert_eq!(
             journal(&m.book),
@@ -2155,7 +2158,7 @@ fn requires_dry_run_operator_tokens_refuse_control_and_metadata_writes_but_allow
             "{words:?} changed periods"
         );
     }
-    let before = m.book.head().unwrap();
+    let before = book_head(&m.book);
     let recovery = argv(&[
         "recover",
         "outcomes",
@@ -2169,7 +2172,7 @@ fn requires_dry_run_operator_tokens_refuse_control_and_metadata_writes_but_allow
         out.stdout.contains("requires_dry_run"),
         "{recovery:?}: {out:?}"
     );
-    assert_eq!(m.book.head().unwrap(), before, "{recovery:?} published");
+    assert_eq!(book_head(&m.book), before, "{recovery:?} published");
     let (exit, out) = m.bound(&authorities[1], &recovery);
     assert_eq!(exit, 0, "unrestricted {recovery:?}: {out:?}");
     for words in &writes {

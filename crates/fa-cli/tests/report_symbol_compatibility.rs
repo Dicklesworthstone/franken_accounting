@@ -128,7 +128,13 @@ fn create_historical_book(parent: &Path, book: &Path) -> [u8; 32] {
         Entropy::deterministic(u64::from(SEED)),
     )
     .unwrap();
-    assert_eq!(template.head().unwrap(), CommitSeq(1));
+    assert_eq!(
+        template
+            .head(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+            .unwrap()
+            .unwrap(),
+        CommitSeq(1)
+    );
     drop(template);
 
     let runtime = RuntimeBuilder::new().build().unwrap();
@@ -328,7 +334,8 @@ impl Fixture {
             Entropy::deterministic(183),
         )
         .unwrap()
-        .head()
+        .head(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+        .unwrap()
         .unwrap()
     }
 

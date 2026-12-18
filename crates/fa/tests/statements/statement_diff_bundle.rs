@@ -33,7 +33,7 @@ fn comparison(fixture: &mut Fixture, definition: &str) -> CertifiedStatementDiff
         ("1000", "4000"),
         1_000,
     );
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     fixture.transfer(
         day(2026, 1, 15),
         b"diff-late-income",
@@ -69,7 +69,7 @@ fn comparison(fixture: &mut Fixture, definition: &str) -> CertifiedStatementDiff
             &StatementDiffRequest {
                 selection: selection(definition, JANUARY, DECEMBER),
                 before,
-                after: Some(fixture.book.head().unwrap()),
+                after: Some(book_head(&fixture.book)),
             },
         )
         .unwrap()
@@ -124,7 +124,7 @@ fn statement_diff_bundle_recomputes_both_frontiers_comparatives_and_zero_mapping
             999,
         );
         let state = checkpoint(&mut fixture.book);
-        let head = fixture.book.head().unwrap();
+        let head = book_head(&fixture.book);
         let produced = fixture
             .book
             .produce_statement_diff_bundle(PRINCIPAL, &capability(), Some(state), certificate)
@@ -139,7 +139,7 @@ fn statement_diff_bundle_recomputes_both_frontiers_comparatives_and_zero_mapping
             .unwrap();
         assert_eq!(produced.bundle.bytes, again.bundle.bytes);
         assert_eq!(produced.receipt, again.receipt);
-        assert_eq!(fixture.book.head().unwrap(), head);
+        assert_eq!(book_head(&fixture.book), head);
         let key = fixture.book.checkpoint_public_key();
         let trusted = fa_verify::verify_checkpoint(&produced.checkpoint.bytes, &[key]).unwrap();
         let verified = fa_verify::report::verify_report_expected(
@@ -212,7 +212,7 @@ fn statement_diff_bundle_refuses_resealed_bridge_and_incomplete_checkpoint() {
         .unwrap()
         .unwrap()
         .unwrap();
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     assert!(fixture.book.produce_statement_diff_bundle(
         PRINCIPAL, &capability(), Some(early_state), certificate,
     ).unwrap().is_err());
@@ -258,7 +258,7 @@ fn statement_diff_bundle_refuses_resealed_bridge_and_incomplete_checkpoint() {
         .is_err(),
         "even a supplied digest cannot make false bridge arithmetic true"
     );
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 }
 
 #[test]
@@ -266,7 +266,7 @@ fn statement_diff_bundle_requires_current_whole_book_authority() {
     let mut fixture = Fixture::new(0xa4);
     let certified = comparison(&mut fixture, "income-statement");
     let state = checkpoint(&mut fixture.book);
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     for denied in [
         Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
         capability().for_accounts(&["1000"]).unwrap(),
@@ -287,7 +287,7 @@ fn statement_diff_bundle_requires_current_whole_book_authority() {
                 .is_err()
         );
     }
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 }
 
 #[test]
@@ -305,7 +305,7 @@ fn functional_statement_diff_does_not_borrow_the_native_portable_profile() {
         .unwrap();
     assert!(functional.certificate.uses_functional_valuations());
     let state = checkpoint(&mut fixture.book);
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     let produced = fixture
         .book
         .produce_statement_diff_bundle(
@@ -348,7 +348,7 @@ fn functional_statement_diff_does_not_borrow_the_native_portable_profile() {
         "supported_report",
         "functional comparisons cannot borrow the native profile"
     );
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 }
 
 #[test]
@@ -371,7 +371,7 @@ fn cold_head_functional_producers_hydrate_before_resolving_checkpoint_availabili
         ("1000", "4000"),
         1_100,
     );
-    let at = fixture.book.head().unwrap();
+    let at = book_head(&fixture.book);
     let trace = fixture
         .book
         .certify_functional_statement_trace(
@@ -403,7 +403,7 @@ fn cold_head_functional_producers_hydrate_before_resolving_checkpoint_availabili
             Entropy::deterministic(u64::from(seed)),
         )
         .unwrap();
-        assert_eq!(book.head().unwrap(), at);
+        assert_eq!(book_head(&book), at);
         let read_cap = capability();
         assert!(
             !book
@@ -435,7 +435,7 @@ fn cold_head_functional_producers_hydrate_before_resolving_checkpoint_availabili
                 .unwrap()
                 .unwrap()
         );
-        assert_eq!(book.head().unwrap(), at, "hydration never publishes");
+        assert_eq!(book_head(&book), at, "hydration never publishes");
         if !trace_family {
             hydrated = Some(book);
         }
@@ -443,7 +443,7 @@ fn cold_head_functional_producers_hydrate_before_resolving_checkpoint_availabili
 
     let mut book = hydrated.unwrap();
     let state = checkpoint(&mut book);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     assert!(
         head > at,
         "the covering checkpoint is published after its prefix"
@@ -479,7 +479,7 @@ fn cold_head_functional_producers_hydrate_before_resolving_checkpoint_availabili
     .unwrap();
     assert_eq!(verified.output, source.output);
     assert!(verified.functional_statement.is_some());
-    assert_eq!(book.head().unwrap(), head, "both exports are read-only");
+    assert_eq!(book_head(&book), head, "both exports are read-only");
 }
 
 #[test]
@@ -564,7 +564,7 @@ fn statement_diff_bundle_counts_migration_only_after_finalize_at_each_source_fro
         sole_opening_source: false,
     };
     let migration = Capability::embedded(PRINCIPAL, &["post", "migrate"]).unwrap();
-    let before_open = fixture.book.head().unwrap();
+    let before_open = book_head(&fixture.book);
     let proposal = fixture
         .book
         .open_migration_proposal(
@@ -634,7 +634,7 @@ fn statement_diff_bundle_counts_migration_only_after_finalize_at_each_source_fro
         })
         .unwrap()
         .unwrap();
-    let staged = fixture.book.head().unwrap();
+    let staged = book_head(&fixture.book);
     let mig_cap = fa_policy::Capability::embedded(PRINCIPAL, &["read", "migrate"]).unwrap();
     let proposal = fixture
         .book
@@ -663,7 +663,7 @@ fn statement_diff_bundle_counts_migration_only_after_finalize_at_each_source_fro
         .unwrap()
         .recorded_at;
     let state = checkpoint(&mut fixture.book);
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     // The shared closure needs this run body for AFTER. BEFORE needs no body
     // before Open or before the first chunk, and needs the body but excludes
     // its amounts while staged. Finalize must never rewrite those old views.
@@ -832,5 +832,5 @@ fn statement_diff_bundle_counts_migration_only_after_finalize_at_each_source_fro
             );
         }
     }
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 }

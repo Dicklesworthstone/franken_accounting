@@ -103,7 +103,7 @@ fn foreign_draft_review_preserves_carrying_reports_and_original_trunk() {
             .advance_registers(PRINCIPAL, &cap(&["read", "verify", "maintain"]), PERIOD)
             .unwrap()
             .unwrap();
-        let before = fixture.book.head().unwrap();
+        let before = book_head(&fixture.book);
         let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         let original_draft = fixture
             .book
@@ -186,7 +186,7 @@ fn foreign_draft_review_preserves_carrying_reports_and_original_trunk() {
                 .collect::<BTreeMap<_, _>>(),
             expected_deltas
         );
-        assert_eq!(fixture.book.head().unwrap(), before);
+        assert_eq!(book_head(&fixture.book), before);
         assert_eq!(
             fixture
                 .book
@@ -243,7 +243,7 @@ fn foreign_draft_review_preserves_carrying_reports_and_original_trunk() {
                 .unwrap(),
             certified.report
         );
-        assert_eq!(fixture.book.head().unwrap(), promoted.recorded_at);
+        assert_eq!(book_head(&fixture.book), promoted.recorded_at);
 
         // The promoted effects also remain readable by the independent,
         // dependency-free verifier from their retained functional report.
@@ -289,7 +289,7 @@ fn foreign_draft_review_refuses_current_drift_but_replays_the_certified_prefix()
                 .unwrap()
                 .unwrap();
         }
-        let before = fixture.book.head().unwrap();
+        let before = book_head(&fixture.book);
         let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         let original = fixture
             .book
@@ -310,7 +310,7 @@ fn foreign_draft_review_refuses_current_drift_but_replays_the_certified_prefix()
                 "FA-REF-023"
             }
         );
-        assert_eq!(fixture.book.head().unwrap(), before);
+        assert_eq!(book_head(&fixture.book), before);
         assert_eq!(
             fixture
                 .book
@@ -338,6 +338,6 @@ fn foreign_draft_review_refuses_current_drift_but_replays_the_certified_prefix()
                 .unwrap(),
             certified.report
         );
-        assert_eq!(fixture.book.head().unwrap(), before);
+        assert_eq!(book_head(&fixture.book), before);
     }
 }

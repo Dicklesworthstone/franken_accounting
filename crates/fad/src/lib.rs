@@ -863,11 +863,17 @@ impl Server<'_> {
                 // The launch-selected daemon maintainer observes only its
                 // local committed frontier, not client-selected payloads.
                 // Do not add observations when maintenance is disabled.
+                let fad_cap =
+                    fa::Capability::embedded(fa_model::principal_vid("fad"), &["read"]).ok();
                 let before = self
                     .timed
                     .as_ref()
                     .filter(|work| work.register_maintenance().is_some())
-                    .and_then(|_| self.book.head().ok());
+                    .and_then(|_| {
+                        fad_cap
+                            .as_ref()
+                            .and_then(|cap| self.book.head(cap).ok().and_then(Result::ok))
+                    });
                 let work_witness = request.work_witness || cli::env_work_witness();
                 let (exit, out) = match &bound {
                     None => cli::run_for_daemon_with_witness(
@@ -893,7 +899,13 @@ impl Server<'_> {
                     ),
                 };
                 if let Some(before) = before
-                    && self.book.head().is_ok_and(|after| after > before)
+                    && fad_cap.as_ref().is_some_and(|cap| {
+                        self.book
+                            .head(cap)
+                            .ok()
+                            .and_then(Result::ok)
+                            .is_some_and(|after| after > before)
+                    })
                     && let Some(work) = self.timed.as_mut()
                 {
                     // A command may commit before reporting a later error;
@@ -1011,12 +1023,17 @@ impl Server<'_> {
     /// lines about it (null when the head cannot be read).
     #[must_use]
     pub fn at(&self) -> Option<cli::At> {
-        self.book.head().ok().map(|known_at| cli::At {
-            book: self.book.context().book_id.to_hex(),
-            branch: "trunk".into(),
-            known_at,
-            effective: "all".into(),
-        })
+        let cap = fa::Capability::embedded(fa_model::principal_vid("fad"), &["read"]).ok()?;
+        self.book
+            .head(&cap)
+            .ok()
+            .and_then(Result::ok)
+            .map(|known_at| cli::At {
+                book: self.book.context().book_id.to_hex(),
+                branch: "trunk".into(),
+                known_at,
+                effective: "all".into(),
+            })
     }
 
     /// `fad_status` data for a serving daemon.

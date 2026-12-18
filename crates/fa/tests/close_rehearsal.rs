@@ -32,6 +32,12 @@ const FIRST: &str = "january-rent";
 const SECOND: &str = "january-fees";
 const FEBRUARY: &str = "FY2026-P02";
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 #[test]
 fn recurring_close_rehearsal_reports_the_draft_effects_without_a_due_schedule() {
     let mut f = Fixture::new(None);
@@ -40,7 +46,7 @@ fn recurring_close_rehearsal_reports_the_draft_effects_without_a_due_schedule() 
         .unwrap()
         .unwrap();
     f.plan(FIRST, 450, b"posted-close-preview");
-    let known_at = f.book.head().unwrap();
+    let known_at = book_head(&f.book);
     let observer = cap(REVIEWER, &["read"]).known_at_most(known_at);
     let report = f
         .book
@@ -59,7 +65,7 @@ fn recurring_close_rehearsal_reports_the_draft_effects_without_a_due_schedule() 
         report.trial_balance.unit_totals.get(&f.usd.0),
         Some(&(450, 450))
     );
-    assert_eq!(f.book.head().unwrap(), known_at);
+    assert_eq!(book_head(&f.book), known_at);
 }
 
 fn day() -> DateDay {
@@ -189,7 +195,7 @@ fn close_run_checks_the_recurring_planners_earliest_execution_basis() {
         open_month(&mut f.book, FEBRUARY);
         // Approval, schedule creation and the clock tick establish the source.
         // Opening and review retention advance it by two more publications.
-        let latest_start = CommitSeq(f.book.head().unwrap().0 + 3);
+        let latest_start = CommitSeq(book_head(&f.book).0 + 3);
         let expiry = CommitSeq(latest_start.0 + 2 + u64::from(can_execute));
         let authority = cap(ADMIN, &["read", "post"]).expiring_at(expiry);
         create_recurring_lease(
@@ -200,7 +206,7 @@ fn close_run_checks_the_recurring_planners_earliest_execution_basis() {
             DateDay::parse("2026-02-15").unwrap(),
         );
         close_tick(&mut f.book, "2026-02-28");
-        let source = f.book.head().unwrap();
+        let source = book_head(&f.book);
         assert_eq!(source, latest_start);
         let forecast = f
             .book
@@ -223,7 +229,7 @@ fn close_run_checks_the_recurring_planners_earliest_execution_basis() {
             let refusal = opened.unwrap_err();
             assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
             assert!(refusal.message.contains("expires before"));
-            assert_eq!(f.book.head().unwrap(), source);
+            assert_eq!(book_head(&f.book), source);
             assert!(
                 f.book
                     .close_run_status(RUN, &executor())
@@ -236,7 +242,7 @@ fn close_run_checks_the_recurring_planners_earliest_execution_basis() {
 
         assert_eq!(opened.unwrap().opened_at, CommitSeq(source.0 + 1));
         let reviewed = retain_run_review(&mut f.book);
-        assert_eq!(f.book.head().unwrap(), CommitSeq(expiry.0 - 1));
+        assert_eq!(book_head(&f.book), CommitSeq(expiry.0 - 1));
         let system = recurring_executor(&f.book);
         let posted = f
             .book
@@ -252,7 +258,7 @@ fn close_run_checks_the_recurring_planners_earliest_execution_basis() {
             .unwrap()
             .unwrap();
         assert_eq!(posted.receipt.recorded_at, expiry);
-        assert_eq!(f.book.head().unwrap(), expiry);
+        assert_eq!(book_head(&f.book), expiry);
         assert_eq!(
             f.book.recurring_schedules(&producer()).unwrap().unwrap()[0].next_index,
             2
@@ -269,7 +275,7 @@ fn close_run_checks_the_recurring_planners_earliest_execution_basis() {
             .unwrap()
             .unwrap();
         assert_eq!(retry.tasks[0].completion, Some(posted.receipt));
-        assert_eq!(f.book.head().unwrap(), expiry);
+        assert_eq!(book_head(&f.book), expiry);
     }
 }
 
@@ -284,7 +290,7 @@ fn close_preflight_counts_only_unretained_draft_reviews_before_open() {
         f.plan(FIRST, 25, b"fees-with-pending-close-review");
 
         // Schedule approval, creation and TimeEvidence precede the preflight.
-        let source = CommitSeq(f.book.head().unwrap().0 + 3);
+        let source = CommitSeq(book_head(&f.book).0 + 3);
         let expiry = CommitSeq(source.0 + 3 + u64::from(has_time_to_retain));
         let authority = cap(ADMIN, &["read", "post"]).expiring_at(expiry);
         create_recurring_lease(&mut f, "lease", &authority, day(), day());
@@ -294,7 +300,7 @@ fn close_preflight_counts_only_unretained_draft_reviews_before_open() {
             .certify_draft_diff(REVIEWER, &producer(), FIRST, PERIOD)
             .unwrap()
             .unwrap();
-        assert_eq!(f.book.head().unwrap(), source);
+        assert_eq!(book_head(&f.book), source);
         let tasks = vec![
             recurring_task(source),
             ReviewedCloseTask {
@@ -319,11 +325,11 @@ fn close_preflight_counts_only_unretained_draft_reviews_before_open() {
             let expiring = executor().expiring_at(CommitSeq(source.0 + 1));
             let refusal = preflight(&mut f.book, &expiring).unwrap_err();
             assert_eq!(refusal.code, fa_policy::denial::code::EXPIRED);
-            assert_eq!(f.book.head().unwrap(), source);
+            assert_eq!(book_head(&f.book), source);
         }
         let controller = executor().expiring_at(CommitSeq(source.0 + 2));
         let result = preflight(&mut f.book, &controller);
-        assert_eq!(f.book.head().unwrap(), source);
+        assert_eq!(book_head(&f.book), source);
         if !has_time_to_retain {
             let refusal = result.unwrap_err();
             assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
@@ -337,7 +343,7 @@ fn close_preflight_counts_only_unretained_draft_reviews_before_open() {
             .unwrap();
         let retained_at = CommitSeq(source.0 + 1);
         preflight(&mut f.book, &controller).unwrap();
-        assert_eq!(f.book.head().unwrap(), retained_at);
+        assert_eq!(book_head(&f.book), retained_at);
         let opened = f
             .book
             .start_close_run(controller, RUN, PERIOD, tasks, "January close")
@@ -354,7 +360,7 @@ fn close_run_replays_recurring_batch_at_one_capability_basis() {
         open_month(&mut f.book, &format!("FY2026-P{month:02}"));
     }
     let period = "FY2026-P08";
-    let expiry = CommitSeq(f.book.head().unwrap().0 + 8);
+    let expiry = CommitSeq(book_head(&f.book).0 + 8);
     let planner = cap(ADMIN, &["read", "post"]).expiring_at(expiry);
     create_recurring_lease(
         &mut f,
@@ -364,7 +370,7 @@ fn close_run_replays_recurring_batch_at_one_capability_basis() {
         DateDay::parse("2026-08-15").unwrap(),
     );
     close_tick(&mut f.book, "2026-08-31");
-    let source = f.book.head().unwrap();
+    let source = book_head(&f.book);
     assert!(source < expiry && CommitSeq(source.0 + 7) >= expiry);
     let forecast = f
         .book
@@ -377,7 +383,7 @@ fn close_run_replays_recurring_batch_at_one_capability_basis() {
         forecast.trial_balance.unit_totals.get(&f.usd.0),
         Some(&(800, 800))
     );
-    assert_eq!(f.book.head().unwrap(), source);
+    assert_eq!(book_head(&f.book), source);
 
     f.book
         .start_close_run(
@@ -403,7 +409,7 @@ fn close_run_replays_recurring_batch_at_one_capability_basis() {
     };
     assert_eq!(*entries, forecast.recurring.entries);
     let system = recurring_executor(&f.book);
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert!(before < expiry);
     let recorded = f
         .book
@@ -420,7 +426,7 @@ fn close_run_replays_recurring_batch_at_one_capability_basis() {
         .unwrap();
     assert_eq!(recorded.receipt.effect, *batch_outcome);
     assert_eq!(recorded.receipt.recorded_at, CommitSeq(before.0 + 1));
-    assert_eq!(f.book.head().unwrap(), recorded.receipt.recorded_at);
+    assert_eq!(book_head(&f.book), recorded.receipt.recorded_at);
     assert_eq!(
         f.book.recurring_schedules(&producer()).unwrap().unwrap()[0].next_index,
         8
@@ -433,7 +439,7 @@ fn close_run_executes_exact_reviewed_recurring_occurrences_and_resumes_without_d
     open_month(&mut f.book, FEBRUARY);
     recurring_lease(&mut f, "lease");
     close_tick(&mut f.book, "2026-02-28");
-    let source = f.book.head().unwrap();
+    let source = book_head(&f.book);
     let original = f
         .book
         .rehearse_recurring_close(&producer(), FEBRUARY, source)
@@ -507,7 +513,7 @@ fn close_run_executes_exact_reviewed_recurring_occurrences_and_resumes_without_d
 
     close_tick(&mut f.book, "2026-03-01");
     let system = recurring_executor(&f.book);
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let denied = f
         .book
         .execute_reviewed_close_task(
@@ -522,7 +528,7 @@ fn close_run_executes_exact_reviewed_recurring_occurrences_and_resumes_without_d
         .unwrap()
         .unwrap_err();
     assert_eq!(denied.code, fa_journal::refusal::code::CAPABILITY);
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 
     let first = f
         .book
@@ -577,7 +583,7 @@ fn close_run_executes_exact_reviewed_recurring_occurrences_and_resumes_without_d
         .unwrap();
     assert!(retry.already_recorded);
     assert_eq!(retry.receipt, first.receipt);
-    assert_eq!(f.book.head().unwrap(), first.receipt.recorded_at);
+    assert_eq!(book_head(&f.book), first.receipt.recorded_at);
     assert_eq!(
         f.book.recurring_schedules(&producer()).unwrap().unwrap()[0].next_index,
         2
@@ -616,7 +622,7 @@ fn close_run_refuses_changed_recurring_inputs_before_publication() {
         open_month(&mut f.book, FEBRUARY);
         recurring_lease(&mut f, "lease");
         close_tick(&mut f.book, "2026-02-28");
-        let source = f.book.head().unwrap();
+        let source = book_head(&f.book);
         f.book
             .start_close_run(
                 executor(),
@@ -640,7 +646,7 @@ fn close_run_refuses_changed_recurring_inputs_before_publication() {
         } else {
             recurring_lease(&mut f, "another-lease");
         }
-        let head = f.book.head().unwrap();
+        let head = book_head(&f.book);
         let retry = f
             .book
             .start_close_run(
@@ -673,7 +679,7 @@ fn close_run_refuses_changed_recurring_inputs_before_publication() {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
 
         let system = recurring_executor(&f.book);
         let refusal = f
@@ -690,7 +696,7 @@ fn close_run_refuses_changed_recurring_inputs_before_publication() {
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
         let run = f
             .book
             .close_run_status(RUN, &executor())
@@ -792,13 +798,13 @@ fn terminal_close_rechecks_recurring_cutoff_without_a_recurring_task() {
                 .unwrap()
                 .unwrap(),
             RehearsalCertificateStatus::Current {
-                checked_at: f.book.head().unwrap()
+                checked_at: book_head(&f.book)
             }
         );
 
         close_tick(&mut f.book, "2026-01-31");
         create_recurring_lease(&mut f, "due-lease", &scheduler, day(), day());
-        let checked_at = f.book.head().unwrap();
+        let checked_at = book_head(&f.book);
         assert_eq!(
             f.book
                 .close_run_rehearsal_status(REVIEWER, &auditor, &reviewed.certificate)
@@ -868,7 +874,7 @@ fn terminal_close_rechecks_recurring_cutoff_without_a_recurring_task() {
             reviewed_step.code,
             fa_journal::refusal::code::PLAN_INVALIDATED
         );
-        assert_eq!(f.book.head().unwrap(), checked_at);
+        assert_eq!(book_head(&f.book), checked_at);
         assert!(
             f.book
                 .periods(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
@@ -923,7 +929,7 @@ fn recurring_close_open_rechecks_posting_law_after_the_reviewed_prefix() {
     open_month(&mut f.book, FEBRUARY);
     recurring_lease(&mut f, "lease");
     close_tick(&mut f.book, "2026-02-28");
-    let source = f.book.head().unwrap();
+    let source = book_head(&f.book);
     let controller = executor();
     let tasks = vec![recurring_task(source)];
     let preflight = |book: &mut Book| {
@@ -938,7 +944,7 @@ fn recurring_close_open_rechecks_posting_law_after_the_reviewed_prefix() {
         .unwrap()
     };
     preflight(&mut f.book).unwrap();
-    assert_eq!(f.book.head().unwrap(), source);
+    assert_eq!(book_head(&f.book), source);
 
     // January remains open. February's refusal must discard even the first
     // occurrence that can still be staged from the same reviewed inventory.
@@ -953,7 +959,7 @@ fn recurring_close_open_rechecks_posting_law_after_the_reviewed_prefix() {
         )
         .unwrap()
         .unwrap();
-    let closed_at = f.book.head().unwrap();
+    let closed_at = book_head(&f.book);
     let refused_preflight = preflight(&mut f.book).unwrap_err();
     let refused_open = f
         .book
@@ -966,7 +972,7 @@ fn recurring_close_open_rechecks_posting_law_after_the_reviewed_prefix() {
         assert!(loci.contains(&("period", FEBRUARY.into())));
         assert!(loci.contains(&("occurrence_index", 1u64.into())));
     }
-    assert_eq!(f.book.head().unwrap(), closed_at);
+    assert_eq!(book_head(&f.book), closed_at);
     assert!(
         f.book
             .close_run_status(RUN, &executor())
@@ -987,7 +993,7 @@ fn a_later_recurring_member_can_refuse_without_publishing_earlier_members() {
     open_month(&mut f.book, "FY2026-P03");
     recurring_lease(&mut f, "lease");
     close_tick(&mut f.book, "2026-02-28");
-    let source = f.book.head().unwrap();
+    let source = book_head(&f.book);
     f.book
         .start_close_run(
             executor(),
@@ -1017,7 +1023,7 @@ fn a_later_recurring_member_can_refuse_without_publishing_earlier_members() {
         })
         .unwrap()
         .unwrap();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let refusal = f
         .book
         .close_run_rehearsal(REVIEWER, &producer(), RUN)
@@ -1046,7 +1052,7 @@ fn a_later_recurring_member_can_refuse_without_publishing_earlier_members() {
             .unwrap()
             .is_err()
     );
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     assert_eq!(
         f.book.recurring_schedules(&producer()).unwrap().unwrap()[0].next_index,
         0
@@ -1069,7 +1075,7 @@ fn terminal_close_refuses_new_due_occurrences_after_recurring_completion() {
     open_month(&mut f.book, FEBRUARY);
     recurring_lease(&mut f, "lease");
     close_tick(&mut f.book, "2026-02-28");
-    let source = f.book.head().unwrap();
+    let source = book_head(&f.book);
     f.book
         .start_close_run(
             executor(),
@@ -1112,7 +1118,7 @@ fn terminal_close_refuses_new_due_occurrences_after_recurring_completion() {
     ));
 
     recurring_lease(&mut f, "new-due-lease");
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let refusal = f
         .book
         .close_run_rehearsal(REVIEWER, &producer(), RUN)
@@ -1120,7 +1126,7 @@ fn terminal_close_refuses_new_due_occurrences_after_recurring_completion() {
         .unwrap_err();
     assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
     assert!(refusal.message.contains("unminted recurring occurrences"));
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     assert!(
         f.book
             .replay_close_run_rehearsal(REVIEWER, &producer(), &reviewed.certificate)
@@ -1490,7 +1496,7 @@ fn certified_close_statements_use_native_stock_and_activity_folds_and_replay_aft
         false,
     );
     f.start(100, 200, false);
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let certified = f
         .book
         .certify_close_run_rehearsal_with_statements(
@@ -1505,7 +1511,7 @@ fn certified_close_statements_use_native_stock_and_activity_folds_and_replay_aft
         .unwrap()
         .unwrap();
     assert_eq!(
-        f.book.head().unwrap(),
+        book_head(&f.book),
         head,
         "both financial previews are read-only"
     );
@@ -1683,7 +1689,7 @@ fn close_statement_comparative_currentness_is_checked_beyond_the_primary_balance
             .unwrap(),
         RehearsalCertificateStatus::Changed { .. }
     ));
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     assert!(
         f.book
             .execute_reviewed_close_run(
@@ -1696,7 +1702,7 @@ fn close_statement_comparative_currentness_is_checked_beyond_the_primary_balance
             .unwrap()
             .is_err()
     );
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     assert_eq!(
         f.book
             .replay_close_run_rehearsal(REVIEWER, &producer(), &certified.certificate)
@@ -1740,7 +1746,7 @@ fn close_statement_requests_are_canonical_bounded_and_bound_by_full_replay() {
         )
         .unwrap()
         .unwrap();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     for change in ["statement-result", "statement-selection"] {
         let forged = rehashed(&certified.certificate, change);
         assert!(
@@ -1772,11 +1778,7 @@ fn close_statement_requests_are_canonical_bounded_and_bound_by_full_replay() {
                 .is_err()
         );
     }
-    assert_eq!(
-        f.book.head().unwrap(),
-        head,
-        "invalid reviews publish nothing"
-    );
+    assert_eq!(book_head(&f.book), head, "invalid reviews publish nothing");
 }
 
 fn activate_close_layout(f: &mut Fixture, version: u32) -> CustomStatementSelection {
@@ -1926,7 +1928,7 @@ fn combined_functional_and_company_previews_preserve_original_fx_and_execute_exa
         CloseStatementSelection::Custom(custom),
         CloseStatementSelection::Custom(functional_custom),
     ];
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let certified = f
         .book
         .certify_close_run_rehearsal_with_financial_statements(
@@ -1937,7 +1939,7 @@ fn combined_functional_and_company_previews_preserve_original_fx_and_execute_exa
         )
         .unwrap()
         .unwrap();
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     assert_eq!(
         certified.report.output_format(),
         fa::CLOSE_RUN_FINANCIAL_REHEARSAL_OUTPUT_FORMAT
@@ -2117,7 +2119,7 @@ fn extended_close_replay_admits_late_issued_readers_on_current_source_and_refuse
         )
         .unwrap()
         .unwrap();
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     assert!(at > certified.certificate.known_at());
     assert_eq!(
         f.book
@@ -2133,7 +2135,7 @@ fn extended_close_replay_admits_late_issued_readers_on_current_source_and_refuse
             .unwrap()
             .is_err()
     );
-    assert_eq!(f.book.head().unwrap(), at);
+    assert_eq!(book_head(&f.book), at);
     f.book
         .revoke_capability(
             cap(ADMIN, &["issue_capability"]),
@@ -2144,14 +2146,14 @@ fn extended_close_replay_admits_late_issued_readers_on_current_source_and_refuse
         )
         .unwrap()
         .unwrap();
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     let refusal = f
         .book
         .replay_close_run_rehearsal(auditor, &reader, &certified.certificate)
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, "FA-REF-023");
-    assert_eq!(f.book.head().unwrap(), at);
+    assert_eq!(book_head(&f.book), at);
 }
 
 #[test]
@@ -2232,7 +2234,7 @@ fn extended_close_questions_bind_basis_activation_results_and_keep_native_compat
         certified,
         "input order never changes a complete question"
     );
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     for change in [
         "statement-result",
         "statement-selection",
@@ -2285,7 +2287,7 @@ fn extended_close_questions_bind_basis_activation_results_and_keep_native_compat
         ).unwrap().is_err());
     }
     assert_eq!(
-        f.book.head().unwrap(),
+        book_head(&f.book),
         at,
         "invalid questions and tampered reviews write nothing"
     );
@@ -2350,7 +2352,7 @@ fn functional_company_comparatives_detect_offsetting_source_changes_before_execu
             .unwrap(),
         RehearsalCertificateStatus::Changed { .. }
     ));
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     assert!(
         f.book
             .execute_reviewed_close_run(
@@ -2363,7 +2365,7 @@ fn functional_company_comparatives_detect_offsetting_source_changes_before_execu
             .unwrap()
             .is_err()
     );
-    assert_eq!(f.book.head().unwrap(), at);
+    assert_eq!(book_head(&f.book), at);
     assert_eq!(
         f.book
             .replay_close_run_rehearsal(REVIEWER, &producer(), &certified.certificate)
@@ -2377,7 +2379,7 @@ fn functional_company_comparatives_detect_offsetting_source_changes_before_execu
 fn complete_graph_rehearses_dependencies_and_cumulative_balances_without_trunk_writes() {
     let mut f = Fixture::new(None);
     f.start(1_000, 250, true);
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let first = f
         .book
         .draft(
@@ -2447,7 +2449,7 @@ fn complete_graph_rehearses_dependencies_and_cumulative_balances_without_trunk_w
             .collect::<Vec<_>>(),
         [("1000", -1_250, 0), ("6000", 1_250, 0)]
     );
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     assert_eq!(
         f.book
             .draft(
@@ -2499,7 +2501,7 @@ fn complete_graph_rehearses_dependencies_and_cumulative_balances_without_trunk_w
             .unwrap(),
         *report
     );
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 }
 
 #[test]
@@ -2508,7 +2510,7 @@ fn independent_reviews_that_overspend_together_refuse_without_partial_effects() 
     // Each original review can lawfully spend 600; the combined close cannot
     // spend 1,200. Only a sequential native rehearsal detects that interaction.
     f.start(600, 600, true);
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let reader = cap(REVIEWER, &["read"]);
     let before = f
         .book
@@ -2526,7 +2528,7 @@ fn independent_reviews_that_overspend_together_refuse_without_partial_effects() 
         "{refusal}"
     );
     assert!(refusal.message.contains("a-second"), "{refusal}");
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     assert_eq!(
         f.book
             .trial_balance(&reader, &[PERIOD.into()])
@@ -2562,7 +2564,7 @@ fn independent_reviews_that_overspend_together_refuse_without_partial_effects() 
 fn close_execution_refuses_combined_overspend_before_any_task_publishes() {
     let mut f = Fixture::new(Some(-1_000));
     f.start(600, 600, true);
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let reader = cap(REVIEWER, &["read"]);
     let baseline = f
         .book
@@ -2607,7 +2609,7 @@ fn close_execution_refuses_combined_overspend_before_any_task_publishes() {
         };
         assert_eq!(task, "a-second");
         assert_eq!(refusal.code, fa_journal::refusal::code::AVAILABILITY_LOWER);
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
         assert_eq!(
             f.book
                 .trial_balance(&reader, &[PERIOD.into()])
@@ -2645,7 +2647,7 @@ fn close_execution_rehearses_remaining_tasks_at_the_exact_limit_without_reapplyi
     let mut f = Fixture::new(Some(-1_000));
     f.start(600, 400, false);
     f.execute("z-first");
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let execution = f
         .book
         .execute_close_run(RUN, executor(), "Resume the close at its exact limit", None)
@@ -2655,7 +2657,7 @@ fn close_execution_rehearses_remaining_tasks_at_the_exact_limit_without_reapplyi
     assert!(execution.stop.is_none());
     assert_eq!(execution.completed.len(), 1);
     assert_eq!(execution.completed[0].task, "a-second");
-    assert_eq!(f.book.head().unwrap(), CommitSeq(before.0 + 1));
+    assert_eq!(book_head(&f.book), CommitSeq(before.0 + 1));
     let balance = f
         .book
         .trial_balance(&cap(REVIEWER, &["read"]), &[PERIOD.into()])
@@ -2678,7 +2680,7 @@ fn close_execution_rehearses_remaining_tasks_at_the_exact_limit_without_reapplyi
         .unwrap();
     assert_eq!(retry.run, execution.run);
     assert!(retry.completed.is_empty());
-    assert_eq!(f.book.head().unwrap(), CommitSeq(before.0 + 1));
+    assert_eq!(book_head(&f.book), CommitSeq(before.0 + 1));
 }
 
 #[test]
@@ -2722,7 +2724,7 @@ fn partial_run_rehearses_only_remaining_work_and_replays_after_real_completion()
         "{refusal}"
     );
     f.execute("a-second");
-    let executed_at = f.book.head().unwrap();
+    let executed_at = book_head(&f.book);
     assert_eq!(
         f.book
             .replay_close_run_rehearsal(REVIEWER, &cap(REVIEWER, &["read"]), &certified.certificate)
@@ -2730,7 +2732,7 @@ fn partial_run_rehearses_only_remaining_work_and_replays_after_real_completion()
             .unwrap(),
         *report
     );
-    assert_eq!(f.book.head().unwrap(), executed_at);
+    assert_eq!(book_head(&f.book), executed_at);
     let complete = f
         .book
         .certify_close_run_rehearsal(REVIEWER, &producer(), RUN)
@@ -2813,7 +2815,7 @@ fn already_completed_dependencies_are_satisfied_before_selecting_the_next_task()
         (cash.trunk_credits, cash.draft_credits, cash.delta),
         (100, 700, -600)
     );
-    assert_eq!(f.book.head().unwrap(), report.source_known_at);
+    assert_eq!(book_head(&f.book), report.source_known_at);
 }
 
 #[test]
@@ -2826,7 +2828,7 @@ fn changed_draft_membership_refuses_current_rehearsal_but_preserves_original_rep
         .unwrap()
         .unwrap();
     f.plan(FIRST, 70, b"later-unreviewed-member");
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     assert_eq!(
         f.book
             .close_run_rehearsal_status(REVIEWER, &cap(REVIEWER, &["read"]), &certified.certificate)
@@ -2851,7 +2853,7 @@ fn changed_draft_membership_refuses_current_rehearsal_but_preserves_original_rep
             .unwrap(),
         certified.report
     );
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 }
 
 /// Alter a valid container and recompute its public digest. A hash check alone
@@ -3059,7 +3061,7 @@ fn current_holder_bound_reader_issued_after_the_source_can_replay_every_scratch_
         )
         .unwrap()
         .unwrap();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     assert!(head > certified.certificate.known_at());
     assert_eq!(
         f.book
@@ -3068,7 +3070,7 @@ fn current_holder_bound_reader_issued_after_the_source_can_replay_every_scratch_
             .unwrap(),
         certified.report
     );
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     f.book
         .revoke_capability(
             cap(ADMIN, &["issue_capability"]),
@@ -3079,14 +3081,14 @@ fn current_holder_bound_reader_issued_after_the_source_can_replay_every_scratch_
         )
         .unwrap()
         .unwrap();
-    let revoked_at = f.book.head().unwrap();
+    let revoked_at = book_head(&f.book);
     let refusal = f
         .book
         .replay_close_run_rehearsal(auditor, &reader, &certified.certificate)
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, "FA-REF-023", "{refusal}");
-    assert_eq!(f.book.head().unwrap(), revoked_at);
+    assert_eq!(book_head(&f.book), revoked_at);
 }
 
 #[test]
@@ -3098,7 +3100,7 @@ fn rehashed_graph_source_map_and_amount_substitutions_fail_historical_replay() {
         .certify_close_run_rehearsal(REVIEWER, &producer(), RUN)
         .unwrap()
         .unwrap();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     for change in ["graph", "map", "output"] {
         let forged = rehashed(&certified.certificate, change);
         assert_ne!(forged.digest(), certified.certificate.digest());
@@ -3122,7 +3124,7 @@ fn rehashed_graph_source_map_and_amount_substitutions_fail_historical_replay() {
             fa::certificate::code::CERTIFICATE_INVALID,
             "{change}: {refusal}"
         );
-        assert_eq!(f.book.head().unwrap(), head, "{change}");
+        assert_eq!(book_head(&f.book), head, "{change}");
     }
 }
 
@@ -3230,7 +3232,7 @@ fn pending_transition_freshness_tracks_period_control_and_matches_execution() {
             .unwrap()
             .unwrap(),
         RehearsalCertificateStatus::Current {
-            checked_at: f.book.head().unwrap()
+            checked_at: book_head(&f.book)
         },
     );
     f.book
@@ -3244,7 +3246,7 @@ fn pending_transition_freshness_tracks_period_control_and_matches_execution() {
         )
         .unwrap()
         .unwrap();
-    let checked_at = f.book.head().unwrap();
+    let checked_at = book_head(&f.book);
     assert!(matches!(
         f.book
             .certificate_status(&cap(REVIEWER, &["read"]), certified.certificate.trunk())
@@ -3280,7 +3282,7 @@ fn pending_transition_freshness_tracks_period_control_and_matches_execution() {
         .unwrap()
         .unwrap_err();
     assert_eq!(refused.code, fa_journal::refusal::code::PLAN_INVALIDATED);
-    assert_eq!(f.book.head().unwrap(), checked_at);
+    assert_eq!(book_head(&f.book), checked_at);
     let current = f
         .book
         .certify_close_run_rehearsal(REVIEWER, &producer(), RUN)
@@ -3322,7 +3324,7 @@ fn certificate_provenance_does_not_replace_current_read_or_produce_authority() {
         )
         .unwrap()
         .unwrap();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let refusal = f
         .book
         .replay_close_run_rehearsal(REVIEWER, &reader, &certified.certificate)
@@ -3335,7 +3337,7 @@ fn certificate_provenance_does_not_replace_current_read_or_produce_authority() {
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, "FA-REF-023", "{refusal}");
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 }
 
 #[test]
@@ -3365,7 +3367,7 @@ fn reviewed_close_execution_accepts_retention_and_an_independent_certificate_pro
         .retain_close_run_rehearsal(ADMIN, &reviewer, &certified.certificate)
         .unwrap()
         .unwrap();
-    let retained_at = f.book.head().unwrap();
+    let retained_at = book_head(&f.book);
     assert!(retained_at > certified.certificate.known_at());
     assert_eq!(
         f.book
@@ -3400,14 +3402,14 @@ fn reviewed_close_execution_accepts_retention_and_an_independent_certificate_pro
         Some(fa::CloseRunStop::TransitionRequired { task, .. }) if task == "period"
     ));
     assert!(!execution.run.complete);
-    assert_eq!(f.book.head().unwrap(), CommitSeq(retained_at.0 + 2));
+    assert_eq!(book_head(&f.book), CommitSeq(retained_at.0 + 2));
     assert_eq!(
         f.book
             .close_run_rehearsal_status(REVIEWER, &cap(REVIEWER, &["read"]), &certified.certificate)
             .unwrap()
             .unwrap(),
         RehearsalCertificateStatus::Changed {
-            checked_at: f.book.head().unwrap()
+            checked_at: book_head(&f.book)
         },
     );
     assert_eq!(execution.run.reviews.len(), 1);
@@ -3449,7 +3451,7 @@ fn reviewed_close_execution_rejects_offsetting_posted_and_pending_baseline_chang
             .unwrap();
         f.later_entry(b"later-outflow", false, pending);
         f.later_entry(b"later-inflow", true, pending);
-        let head = f.book.head().unwrap();
+        let head = book_head(&f.book);
         assert_eq!(
             f.book
                 .close_run_rehearsal_status(
@@ -3512,7 +3514,7 @@ fn reviewed_close_execution_rejects_offsetting_posted_and_pending_baseline_chang
             "{refusal}"
         );
         assert!(refusal.fix.contains("close dry-run"));
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
         assert_eq!(
             f.book
                 .trial_balance(&reader, &[PERIOD.into()])
@@ -3585,7 +3587,7 @@ fn reviewed_close_execution_requires_new_reviews_after_partial_and_complete_prog
         .unwrap()
         .unwrap();
     f.execute("z-first");
-    let partial_at = f.book.head().unwrap();
+    let partial_at = book_head(&f.book);
     let refusal = f
         .book
         .execute_reviewed_close_run(
@@ -3598,7 +3600,7 @@ fn reviewed_close_execution_requires_new_reviews_after_partial_and_complete_prog
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
-    assert_eq!(f.book.head().unwrap(), partial_at);
+    assert_eq!(book_head(&f.book), partial_at);
 
     let partial = f
         .book
@@ -3613,7 +3615,7 @@ fn reviewed_close_execution_requires_new_reviews_after_partial_and_complete_prog
         .retain_close_run_rehearsal(REVIEWER, &producer(), &partial.certificate)
         .unwrap()
         .unwrap();
-    let retained_at = f.book.head().unwrap();
+    let retained_at = book_head(&f.book);
     let execution = f
         .book
         .execute_reviewed_close_run(
@@ -3628,8 +3630,8 @@ fn reviewed_close_execution_requires_new_reviews_after_partial_and_complete_prog
     assert!(execution.run.complete);
     assert_eq!(execution.completed.len(), 1);
     assert_eq!(execution.completed[0].task, "a-second");
-    assert_eq!(f.book.head().unwrap(), CommitSeq(retained_at.0 + 1));
-    let complete_at = f.book.head().unwrap();
+    assert_eq!(book_head(&f.book), CommitSeq(retained_at.0 + 1));
+    let complete_at = book_head(&f.book);
     let refusal = f
         .book
         .execute_reviewed_close_run(
@@ -3642,7 +3644,7 @@ fn reviewed_close_execution_requires_new_reviews_after_partial_and_complete_prog
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
-    assert_eq!(f.book.head().unwrap(), complete_at);
+    assert_eq!(book_head(&f.book), complete_at);
 
     let complete = f
         .book
@@ -3654,7 +3656,7 @@ fn reviewed_close_execution_requires_new_reviews_after_partial_and_complete_prog
         .retain_close_run_rehearsal(REVIEWER, &producer(), &complete.certificate)
         .unwrap()
         .unwrap();
-    let complete_at = f.book.head().unwrap();
+    let complete_at = book_head(&f.book);
     let retry = f
         .book
         .execute_reviewed_close_run(
@@ -3669,7 +3671,7 @@ fn reviewed_close_execution_requires_new_reviews_after_partial_and_complete_prog
     assert_eq!(retry.run, execution.run);
     assert!(retry.completed.is_empty());
     assert!(retry.stop.is_none());
-    assert_eq!(f.book.head().unwrap(), complete_at);
+    assert_eq!(book_head(&f.book), complete_at);
 }
 
 #[test]
@@ -3728,7 +3730,7 @@ fn reviewed_close_execution_preserves_native_approvals_and_receipt_only_freshnes
         plan: Box::new(plan),
         approvals: Vec::new(),
     };
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let missing = f
         .book
         .execute_reviewed_close_run(
@@ -3749,7 +3751,7 @@ fn reviewed_close_execution_preserves_native_approvals_and_receipt_only_freshnes
         missing.run.reviews.is_empty(),
         "a failed native task cannot attach a review"
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     let approval = f
         .book
         .approve(cap(ADMIN, &["approve"]), digest)
@@ -3766,7 +3768,7 @@ fn reviewed_close_execution_preserves_native_approvals_and_receipt_only_freshnes
             .unwrap()
             .unwrap(),
         RehearsalCertificateStatus::Current {
-            checked_at: f.book.head().unwrap()
+            checked_at: book_head(&f.book)
         },
         "independent native approvals do not replace or invalidate the combined review",
     );
@@ -3783,7 +3785,7 @@ fn reviewed_close_execution_preserves_native_approvals_and_receipt_only_freshnes
         .unwrap();
     assert!(execution.run.complete);
     assert_eq!(execution.completed.len(), 1);
-    let completed_at = f.book.head().unwrap();
+    let completed_at = book_head(&f.book);
     assert_eq!(
         f.book
             .close_run_rehearsal_status(REVIEWER, &cap(REVIEWER, &["read"]), &certified.certificate)
@@ -3813,7 +3815,7 @@ fn reviewed_close_execution_preserves_native_approvals_and_receipt_only_freshnes
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, fa_journal::refusal::code::PLAN_INVALIDATED);
-    assert_eq!(f.book.head().unwrap(), completed_at);
+    assert_eq!(book_head(&f.book), completed_at);
     let current = f
         .book
         .certify_close_run_rehearsal(REVIEWER, &producer(), RUN)
@@ -3823,7 +3825,7 @@ fn reviewed_close_execution_preserves_native_approvals_and_receipt_only_freshnes
         .retain_close_run_rehearsal(REVIEWER, &producer(), &current.certificate)
         .unwrap()
         .unwrap();
-    let completed_at = f.book.head().unwrap();
+    let completed_at = book_head(&f.book);
     let retry = f
         .book
         .execute_reviewed_close_run(
@@ -3837,7 +3839,7 @@ fn reviewed_close_execution_preserves_native_approvals_and_receipt_only_freshnes
         .unwrap();
     assert_eq!(retry.run, execution.run);
     assert!(retry.completed.is_empty());
-    assert_eq!(f.book.head().unwrap(), completed_at);
+    assert_eq!(book_head(&f.book), completed_at);
     let fa::CloseRunTransition::Reviewed { plan, .. } = &mut input else {
         unreachable!();
     };
@@ -3854,7 +3856,7 @@ fn reviewed_close_execution_preserves_native_approvals_and_receipt_only_freshnes
             .unwrap()
             .is_err()
     );
-    assert_eq!(f.book.head().unwrap(), completed_at);
+    assert_eq!(book_head(&f.book), completed_at);
 }
 
 #[test]
@@ -3866,7 +3868,7 @@ fn reviewed_close_execution_replays_every_certificate_binding_before_publication
         .certify_close_run_rehearsal(REVIEWER, &producer(), RUN)
         .unwrap()
         .unwrap();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     for change in ["graph", "map", "output"] {
         let forged = rehashed(&certified.certificate, change);
         let refusal = f
@@ -3881,7 +3883,7 @@ fn reviewed_close_execution_replays_every_certificate_binding_before_publication
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, fa::certificate::code::CERTIFICATE_INVALID);
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
     }
     let forged = rehashed(&certified.certificate, "output");
     let denied = f
@@ -3896,7 +3898,7 @@ fn reviewed_close_execution_replays_every_certificate_binding_before_publication
         .unwrap()
         .unwrap_err();
     assert!(denied.message.contains("close"), "{denied}");
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 
     f.book
         .start_close_run(
@@ -3912,7 +3914,7 @@ fn reviewed_close_execution_replays_every_certificate_binding_before_publication
         )
         .unwrap()
         .unwrap();
-    let before_wrong_run = f.book.head().unwrap();
+    let before_wrong_run = book_head(&f.book);
     let refusal = f
         .book
         .execute_reviewed_close_run(
@@ -3925,7 +3927,7 @@ fn reviewed_close_execution_replays_every_certificate_binding_before_publication
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, fa_journal::refusal::code::STRUCTURE);
-    assert_eq!(f.book.head().unwrap(), before_wrong_run);
+    assert_eq!(book_head(&f.book), before_wrong_run);
 }
 
 #[test]
@@ -3938,7 +3940,7 @@ fn reviewed_close_execution_rechecks_current_draft_membership_and_executor_autho
         .unwrap()
         .unwrap();
     f.plan(SECOND, 25, b"added-after-combined-review");
-    let changed_at = f.book.head().unwrap();
+    let changed_at = book_head(&f.book);
     assert!(
         f.book
             .execute_reviewed_close_run(
@@ -3951,7 +3953,7 @@ fn reviewed_close_execution_rechecks_current_draft_membership_and_executor_autho
             .unwrap()
             .is_err()
     );
-    assert_eq!(f.book.head().unwrap(), changed_at);
+    assert_eq!(book_head(&f.book), changed_at);
     assert!(
         f.book
             .close_run_status(RUN, &executor())
@@ -3972,7 +3974,7 @@ fn reviewed_close_execution_rechecks_current_draft_membership_and_executor_autho
         )
         .unwrap()
         .unwrap();
-    let revoked_at = f.book.head().unwrap();
+    let revoked_at = book_head(&f.book);
     let refusal = f
         .book
         .execute_reviewed_close_run(
@@ -3985,5 +3987,5 @@ fn reviewed_close_execution_rechecks_current_draft_membership_and_executor_autho
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, "FA-REF-023");
-    assert_eq!(f.book.head().unwrap(), revoked_at);
+    assert_eq!(book_head(&f.book), revoked_at);
 }

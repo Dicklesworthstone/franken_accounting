@@ -251,7 +251,10 @@ fn the_chart_as_of_a_day_is_judged_as_that_days_stock_read() {
     )
     .unwrap()
     .unwrap();
-    let head = book.head().unwrap();
+    let head = book
+        .head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap();
     assert!(head > installed.recorded_at);
     let march_20 = DateDay::parse("2026-03-20").unwrap();
     let april_15 = DateDay::parse("2026-04-15").unwrap();

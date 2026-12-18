@@ -48,6 +48,12 @@ const KEY_SEED: u8 = 53;
 const UNKNOWN_STATE: &str = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
 const UNKNOWN_ENTRY: &str = "ffffffffffffffffffffffffffffffff";
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn get<'a>(value: &'a Json, key: &str) -> &'a Json {
     value
         .get("data")
@@ -225,7 +231,7 @@ impl Fixture {
     }
 
     fn head(&self) -> u64 {
-        self.open().head().expect("book frontier").0
+        book_head(&self.open()).0
     }
 
     fn assert_proof_accesses_since(&self, before: u64, principal: &str, count: usize) {
@@ -244,7 +250,7 @@ impl Fixture {
             assert_eq!(event.recorded_at.0, observed + 1);
         }
         assert_eq!(
-            book.head().unwrap().0,
+            book_head(&book).0,
             before + u64::try_from(count).unwrap(),
             "proof export publishes only its audit receipt, no accounting or certificate changes"
         );
@@ -1446,7 +1452,7 @@ fn a_bound_agent_needs_explicit_read_and_produce_and_cannot_select_a_host_file()
         })
         .collect();
     assert_eq!(commands, ["proof checkpoint", "proof prefix"]);
-    assert_eq!(book.head().unwrap().0, before + 2);
+    assert_eq!(book_head(&book).0, before + 2);
 }
 
 #[test]
@@ -1466,7 +1472,7 @@ fn facade_expiry_and_revocation_refuse_before_observing_requested_checkpoint() {
         kind: fa::ProofKind::Prefix,
     };
     let book = f.open();
-    let before = book.head().expect("head");
+    let before = book_head(&book);
     let expired = capability.clone().expiring_at(before);
     let refusal = book
         .export_proof(holder, &expired, unknown)
@@ -1483,7 +1489,7 @@ fn facade_expiry_and_revocation_refuse_before_observing_requested_checkpoint() {
     let description = book
         .seal_text("Withdraw proof export authority.")
         .expect("sealed reason");
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     drop(book);
 
     let runtime = RuntimeBuilder::new().build().expect("runtime");
@@ -1518,14 +1524,14 @@ fn facade_expiry_and_revocation_refuse_before_observing_requested_checkpoint() {
     drop(runtime);
 
     let book = f.open();
-    let after_revocation = book.head().expect("revocation frontier");
+    let after_revocation = book_head(&book);
     let refusal = book
         .export_proof(holder, &capability, unknown)
         .expect("read result")
         .expect_err("revoked");
     assert_eq!(refusal.code, fa_policy::denial::code::REVOKED);
     assert_eq!(refusal.exit, 7);
-    assert_eq!(book.head().unwrap(), after_revocation);
+    assert_eq!(book_head(&book), after_revocation);
 }
 
 /// Plan §13.1 (fa-2q91): `fa export ads --with-proofs` writes the auditor's

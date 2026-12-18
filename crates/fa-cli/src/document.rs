@@ -190,22 +190,26 @@ fn list_docs(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx.books.open_admitted_unstamped(args, |book| {
         crate::rea::admit_read(book, who, &cap)?;
         let (at, _) = crate::cli::known_at_flag(args, book, out, &cap)?;
-        if let Some(seq) = at {
-            let head = book.head()?;
-            if seq > head {
-                return Err(Fail::Book(fa::BookError::Registers(
-                    fa_registers::RegisterError::InvalidSelection(format!(
-                        "known-at sequence {} is beyond book head {}",
-                        seq.0, head.0
-                    )),
-                )));
-            }
+        if let Some(seq) = at
+            && let crate::cli::RecordedSeqCheck::BeyondHead(head) =
+                crate::cli::check_recorded_seq_not_future(book, &cap, seq)?
+        {
+            let msg = match head {
+                Some(head) => format!("known-at sequence {} is beyond book head {}", seq.0, head.0),
+                None => format!("known-at sequence {} is beyond book head", seq.0),
+            };
+            return Err(Fail::Book(fa::BookError::Registers(
+                fa_registers::RegisterError::InvalidSelection(msg),
+            )));
         }
         requested = Some(at);
         Ok(())
     })?;
     let known_at = requested.flatten();
-    let at = known_at.unwrap_or(book.head()?);
+    let at = match known_at {
+        Some(seq) => seq,
+        None => book.head(&cap)??,
+    };
     ctx.out.at_prefix(&book, at);
     let documents: Vec<_> = book
         .documents(&cap, known_at)??
@@ -959,7 +963,7 @@ fn attach_entry(
         attached_by: who,
     };
     let attached = book.attach_evidence(capability, &supplement)??;
-    out.at_book(book)?;
+    out.at_write(book, attached.recorded_at, attached.already_recorded)?;
     let cited: Vec<Json> = supplement
         .documents
         .iter()
@@ -2882,7 +2886,7 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         ("claim", s("RegisterEquals")),
                         ("subject", s(&vid_hex)),
                         ("signed_digest", Json::Null),
-                        ("recorded_at", Json::Int(i128::from(book.head()?.0))),
+                        ("recorded_at", Json::Int(i128::from(book.head(&cap)??.0))),
                         ("already_recorded", Json::Bool(true)),
                         ("holds", Json::Bool(holds)),
                     ],

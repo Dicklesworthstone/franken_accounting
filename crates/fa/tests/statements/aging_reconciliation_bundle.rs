@@ -58,7 +58,7 @@ fn request(book: &Book, code: &str, cutoff: DateDay) -> fa::AgingReconciliationR
     fa::AgingReconciliationRequest {
         account: account_vid(book.context().book_id, code),
         effective_through: cutoff,
-        known_at: Some(book.head().unwrap()),
+        known_at: Some(book_head(book)),
         buckets: fa::AgingBuckets::thirty_day(),
     }
 }
@@ -84,7 +84,7 @@ fn produce(
     let capability = Capability::embedded(PRINCIPAL, &["read", "produce", "witness"]).unwrap();
     let checkpoint = book.checkpoint(PRINCIPAL, &capability).unwrap().unwrap();
     let state = checkpoint.checkpoint.checkpoint.body.state_oid;
-    let before = book.head().unwrap();
+    let before = book_head(book);
     let produced = book
         .produce_aging_reconciliation_bundle(
             PRINCIPAL,
@@ -109,11 +109,7 @@ fn produce(
         .unwrap();
     assert_eq!(produced.bundle.bytes, repeated.bundle.bytes);
     assert_eq!(produced.receipt, repeated.receipt);
-    assert_eq!(
-        book.head().unwrap(),
-        before,
-        "reconciliation export is a read"
-    );
+    assert_eq!(book_head(book), before, "reconciliation export is a read");
     let mut reader = fa_model::Reader::new(&produced.bundle.bytes);
     assert_eq!(
         reader.bytes(64, "bundle format").unwrap(),
@@ -447,7 +443,7 @@ fn reconciliation_bundle_replays_original_sources_after_backdating_reversal_and_
         .unwrap();
     assert!(invoice.item.applications[0].live);
     let state = produced.checkpoint.checkpoint.body.state_oid;
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     drop(fixture);
     let mut book = Book::open_dir(
         &directory,
@@ -472,7 +468,7 @@ fn reconciliation_bundle_replays_original_sources_after_backdating_reversal_and_
     assert_eq!(reopened.receipt, produced.receipt);
     verify(&book, &certified, &reopened);
     assert_eq!(
-        book.head().unwrap(),
+        book_head(&book),
         head,
         "reopened export hydrates history without writing"
     );
@@ -574,7 +570,7 @@ fn reconciliation_export_requires_current_authority_exact_question_and_replayed_
     let expected = request(&fixture.book, "1000", day(2026, 1, 31));
     let certified = certify(&fixture.book, &expected);
     let capability = Capability::embedded(PRINCIPAL, &["read", "produce"]).unwrap();
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     assert!(
         fixture
             .book
@@ -590,10 +586,10 @@ fn reconciliation_export_requires_current_authority_exact_question_and_replayed_
             .is_none(),
         "a valid report without a recorded checkpoint has no portable bundle"
     );
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
     let produced = produce(&mut fixture.book, &certified.certificate, &expected);
     verify(&fixture.book, &certified, &produced);
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     for denied in [
         Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
         Capability::embedded(PRINCIPAL, &["produce"]).unwrap(),
@@ -615,7 +611,7 @@ fn reconciliation_export_requires_current_authority_exact_question_and_replayed_
                 .unwrap()
                 .is_err()
         );
-        assert_eq!(fixture.book.head().unwrap(), before);
+        assert_eq!(book_head(&fixture.book), before);
     }
     assert!(
         fixture
@@ -665,7 +661,7 @@ fn reconciliation_export_requires_current_authority_exact_question_and_replayed_
                 .unwrap()
                 .is_err()
         );
-        assert_eq!(fixture.book.head().unwrap(), before);
+        assert_eq!(book_head(&fixture.book), before);
     }
     let forged = repaired_false_comparison(&certified.certificate);
     assert!(
@@ -693,5 +689,5 @@ fn reconciliation_export_requires_current_authority_exact_question_and_replayed_
             "neither native source identifies the outer comparison"
         );
     }
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
 }

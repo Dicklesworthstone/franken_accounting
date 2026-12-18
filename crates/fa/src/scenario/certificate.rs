@@ -561,7 +561,10 @@ impl Book {
         if let Err(refusal) = self.replay_scenario_diff(principal, capability, certificate)? {
             return Ok(Err(refusal));
         }
-        let checked_at = self.head()?;
+        let checked_at = match self.head(capability)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         let Some(view) = self.scenario_internal(&certificate.name)? else {
             return Ok(Err(invalid(format!(
                 "this book has no scenario `{}`",
@@ -606,7 +609,10 @@ impl Book {
         // The replay reads trunk and builds a separate scratch book; it
         // writes nothing here, so the head it verified is the one retention
         // binds (a later write refuses the retention as a conflict).
-        let verified_at = self.head()?;
+        let verified_at = match self.head(capability)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         if let Err(refusal) = self.replay_scenario_diff(principal, capability, certificate)? {
             return Ok(Err(refusal));
         }

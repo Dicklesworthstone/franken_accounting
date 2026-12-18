@@ -374,5 +374,5 @@ fn dimension_report_export_requires_produce_before_disclosing_or_writing() {
         .unwrap_err();
     assert_eq!((refused.code, refused.exit), ("FA-REF-011", 7));
     assert!(refused.message.contains("produce"));
-    assert_eq!(book.head().unwrap().0, before);
+    assert_eq!(book_head(&book).0, before);
 }

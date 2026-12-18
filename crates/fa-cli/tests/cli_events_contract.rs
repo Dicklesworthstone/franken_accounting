@@ -4467,9 +4467,11 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     ]);
     let event_keys = fa::BookKeys::load(&book2.join("book.keys")).unwrap();
     let event_head = || {
+        let cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         fa::Book::open_dir(&book2, event_keys.clone(), fa::Entropy::production())
             .unwrap()
-            .head()
+            .head(&cap)
+            .unwrap()
             .unwrap()
     };
     let before_activation = event_head();

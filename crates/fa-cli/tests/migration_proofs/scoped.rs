@@ -25,7 +25,7 @@ fn migration_witness_cells_are_checkpoint_bound_exact_and_currently_authorized()
     fixture.stage(&mut book);
     let staged = Fixture::checkpoint(&mut book);
     let allowed = capability(&["read", "produce"]);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let request = |book: &Book, state, account, through| {
         book.migration_balance_requests(PREPARER, &allowed, state, account, through)
             .unwrap()
@@ -71,7 +71,7 @@ fn migration_witness_cells_are_checkpoint_bound_exact_and_currently_authorized()
         .is_empty()
     );
     assert!(request(&book, staged.oid, None, DateDay(day().0 - 1)).is_empty());
-    assert_eq!(book.head().unwrap(), head, "deriving requests never writes");
+    assert_eq!(book_head(&book), head, "deriving requests never writes");
 
     // An apparently narrow result still reads and checks the complete
     // prefix and current checkpoint chain. Every such read needs full reach.
@@ -102,7 +102,7 @@ fn migration_witness_cells_are_checkpoint_bound_exact_and_currently_authorized()
             .unwrap()
             .unwrap_err();
         assert_eq!(refused.exit, 7, "{refused:?}");
-        assert_eq!(book.head().unwrap(), head);
+        assert_eq!(book_head(&book), head);
     }
     let absent = book
         .migration_balance_requests(PREPARER, &allowed, Oid([0x77; 32]), None, cutoff())
@@ -118,13 +118,13 @@ fn migration_witness_cells_are_checkpoint_bound_exact_and_currently_authorized()
     )
     .unwrap()
     .unwrap();
-    let revoked_head = book.head().unwrap();
+    let revoked_head = book_head(&book);
     let refused = book
         .migration_balance_requests(PREPARER, &allowed, before.oid, None, cutoff())
         .unwrap()
         .unwrap_err();
     assert_eq!(refused.exit, 7, "historical state cannot revive authority");
-    assert_eq!(book.head().unwrap(), revoked_head);
+    assert_eq!(book_head(&book), revoked_head);
 }
 
 #[test]

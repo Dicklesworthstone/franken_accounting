@@ -103,13 +103,16 @@ fn scenario_batch_runs_dependent_invoice_and_settlement_in_one_record() -> std::
             receipt(&evidence, "group-receipt", invoice_vid, "20.00"),
         ],
     );
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     let trunk = ok(&book, &["tb", "--period", "FY2026-P03"]);
     let output = ok(&book, &["scenario", "run", SCENARIO, "--intent", &path]);
     assert_eq!(int(&output, "ordinal"), Some(1));
     assert_eq!(arr(&output, "members").len(), 2);
     assert_eq!(output.get("rehearsed"), Some(&Json::Bool(true)));
-    assert_eq!(open(&book).head().unwrap().0, before.0 + 1);
+    assert_eq!(
+        open(&book).head(&read_cap()).unwrap().unwrap().0,
+        before.0 + 1
+    );
     assert_no_trunk_members(&book, &output);
     assert_eq!(
         ok(&book, &["tb", "--period", "FY2026-P03"]).get("rows"),
@@ -203,10 +206,13 @@ fn scenario_batch_resolves_retained_scenario_targets_instead_of_later_trunk_entr
             "20.00",
         )],
     );
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     let output = ok(&book, &["batch", "--scenario", SCENARIO, "--intent", &path]);
     assert_eq!(int(&output, "ordinal"), Some(2));
-    assert_eq!(open(&book).head().unwrap().0, before.0 + 1);
+    assert_eq!(
+        open(&book).head(&read_cap()).unwrap().unwrap().0,
+        before.0 + 1
+    );
     assert_no_trunk_members(&book, &output);
     let mut owner = open(&book);
     let read = read_cap();
@@ -262,7 +268,7 @@ fn scenario_batch_retries_preserve_dependent_refs_after_activity_and_discard() -
     );
     ok(&book, &["post", "--scenario", SCENARIO, "--intent", &later]);
     ok(&book, &["scenario", "discard", SCENARIO]);
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     let retry = ok(&book, &["batch", "--scenario", SCENARIO, "--intent", &path]);
     assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
     assert_eq!(retry.get("rehearsed"), Some(&Json::Bool(false)));
@@ -283,7 +289,7 @@ fn scenario_batch_retries_preserve_dependent_refs_after_activity_and_discard() -
             &["batch", "--scenario", SCENARIO, "--intent", &changed],
         );
         assert_eq!(code, 6, "{out}\n{err}");
-        assert_eq!(open(&book).head().unwrap(), before);
+        assert_eq!(open(&book).head(&read_cap()).unwrap().unwrap(), before);
     }
     assert_eq!(
         open(&book)
@@ -381,13 +387,16 @@ fn scenario_batch_prepares_proportional_resolution_with_authority_issued_after_i
         check_robot_output(&args, code, &stdout);
         (code, stdout, stderr)
     };
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     let (code, out, err) = bound();
     assert_eq!(code, 0, "{out}\n{err}");
     let original = doc(&out);
     assert_eq!(original.get("rehearsed"), Some(&Json::Bool(true)));
     assert_eq!(arr(&original, "members").len(), 2);
-    assert_eq!(open(&book).head().unwrap().0, before.0 + 1);
+    assert_eq!(
+        open(&book).head(&read_cap()).unwrap().unwrap().0,
+        before.0 + 1
+    );
     let mut owner = open(&book);
     let read = read_cap();
     let materialized = owner
@@ -434,13 +443,13 @@ fn scenario_batch_prepares_proportional_resolution_with_authority_issued_after_i
     drop(owner);
     assert_no_trunk_members(&book, &original);
     ok(&book, &["scenario", "discard", SCENARIO]);
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     let (code, out, err) = bound();
     assert_eq!(code, 0, "{out}\n{err}");
     let retry = doc(&out);
     assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
     assert_eq!(retry.get("control_entry"), original.get("control_entry"));
-    assert_eq!(open(&book).head().unwrap(), before);
+    assert_eq!(open(&book).head(&read_cap()).unwrap().unwrap(), before);
 
     ok(
         &book,
@@ -454,11 +463,11 @@ fn scenario_batch_prepares_proportional_resolution_with_authority_issued_after_i
             "--yes",
         ],
     );
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     let (code, out, err) = bound();
     assert_eq!(code, 7, "{out}\n{err}");
     assert_eq!(text(&doc(&out), "refusal_id"), "FA-REF-023");
-    assert_eq!(open(&book).head().unwrap(), before);
+    assert_eq!(open(&book).head(&read_cap()).unwrap().unwrap(), before);
     Ok(())
 }
 
@@ -476,12 +485,12 @@ fn scenario_batch_late_refusal_keeps_the_complete_group_out_of_history() -> std:
         "refused-group",
         &[invoice(&evidence, "unretained-invoice", "50.00"), invalid],
     );
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     let (code, out, err) = call(&book, &["batch", "--scenario", SCENARIO, "--intent", &path]);
     assert_eq!(code, 3, "{out}\n{err}");
     assert!(text(&doc(&out), "message").contains("intent #2"), "{out}");
     let mut owner = open(&book);
-    assert_eq!(owner.head().unwrap(), before);
+    assert_eq!(owner.head(&read_cap()).unwrap().unwrap(), before);
     assert!(
         owner
             .scenario(&read_cap(), SCENARIO)
@@ -512,7 +521,7 @@ fn scenario_batch_late_refusal_keeps_the_complete_group_out_of_history() -> std:
 #[test]
 fn scenario_batch_refuses_unsupported_sources_and_ambiguous_outer_modes() -> std::io::Result<()> {
     let (dir, book, evidence) = fixture("scenario-batch-input-boundaries")?;
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     for (index, unsupported) in [
         r#"{"fx":{}}"#,
         r#"{"external_subledger":"D:not-a-document"}"#,
@@ -535,7 +544,7 @@ fn scenario_batch_refuses_unsupported_sources_and_ambiguous_outer_modes() -> std
             text(&doc(&out), "message").contains("batch member 1"),
             "{out}"
         );
-        assert_eq!(open(&book).head().unwrap(), before);
+        assert_eq!(open(&book).head(&read_cap()).unwrap().unwrap(), before);
     }
     let valid = batch(
         &dir,
@@ -556,7 +565,7 @@ fn scenario_batch_refuses_unsupported_sources_and_ambiguous_outer_modes() -> std
         args.extend(suffix);
         let (code, out, err) = call(&book, &args);
         assert_eq!(code, 2, "{args:?}\n{out}\n{err}");
-        assert_eq!(open(&book).head().unwrap(), before);
+        assert_eq!(open(&book).head(&read_cap()).unwrap().unwrap(), before);
     }
     assert!(!plan.exists());
     let (code, out, err) = fa(
@@ -573,7 +582,7 @@ fn scenario_batch_refuses_unsupported_sources_and_ambiguous_outer_modes() -> std
         ],
     );
     assert_eq!(code, 7, "{out}\n{err}");
-    assert_eq!(open(&book).head().unwrap(), before);
+    assert_eq!(open(&book).head(&read_cap()).unwrap().unwrap(), before);
     for malformed in [
         r#"{"idempotency_key":"empty","intents":[]}"#.to_string(),
         format!(
@@ -587,7 +596,7 @@ fn scenario_batch_refuses_unsupported_sources_and_ambiguous_outer_modes() -> std
         let path = write(&dir, "malformed.json", &malformed);
         let (code, out, err) = call(&book, &["scenario", "run", SCENARIO, "--intent", &path]);
         assert_eq!(code, 2, "{out}\n{err}");
-        assert_eq!(open(&book).head().unwrap(), before);
+        assert_eq!(open(&book).head(&read_cap()).unwrap().unwrap(), before);
     }
     assert!(
         open(&book)
@@ -674,20 +683,20 @@ fn single_receipt_uses_the_scenario_invoice_and_retries_after_discard() -> std::
         "unknown.json",
         &receipt(&evidence, "excluded", entry(&book, "after-fork"), "20.00"),
     );
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     let (code, out, err) = call(
         &book,
         &["post", "--scenario", SCENARIO, "--intent", &unknown],
     );
     assert_ne!(code, 0, "{out}\n{err}");
-    assert_eq!(before, open(&book).head().unwrap());
+    assert_eq!(before, open(&book).head(&read_cap()).unwrap().unwrap());
 
     ok(&book, &["scenario", "discard", SCENARIO]);
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     let retry = ok(&book, &["post", "--scenario", SCENARIO, "--intent", &path]);
     assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
     assert_eq!(retry.get("control_entry"), run.get("control_entry"));
-    assert_eq!(before, open(&book).head().unwrap());
+    assert_eq!(before, open(&book).head(&read_cap()).unwrap().unwrap());
     Ok(())
 }
 
@@ -831,11 +840,14 @@ fn scenario_fx_batch_values_invoice_and_sequential_carrying_relief_atomically()
         ),
     ];
     let path = batch(&dir, "foreign-round-trip", &members);
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     let output = ok(&book, &["batch", "--scenario", SCENARIO, "--intent", &path]);
     assert_eq!(int(&output, "ordinal"), Some(1));
     assert_eq!(arr(&output, "members").len(), 4);
-    assert_eq!(open(&book).head().unwrap().0, before.0 + 1);
+    assert_eq!(
+        open(&book).head(&read_cap()).unwrap().unwrap().0,
+        before.0 + 1
+    );
     assert_no_trunk_members(&book, &output);
     let mut owner = open(&book);
     let read = read_cap();
@@ -937,14 +949,14 @@ fn scenario_fx_batch_values_invoice_and_sequential_carrying_relief_atomically()
     );
     ok(&book, &["post", "--scenario", SCENARIO, "--intent", &later]);
     ok(&book, &["scenario", "discard", SCENARIO]);
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     let retry = ok(&book, &["scenario", "run", SCENARIO, "--intent", &path]);
     assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
     assert_eq!(retry.get("rehearsed"), Some(&Json::Bool(false)));
     for field in ["control_entry", "recorded_at", "ordinal", "members"] {
         assert_eq!(retry.get(field), output.get(field), "{field}");
     }
-    assert_eq!(open(&book).head().unwrap(), before);
+    assert_eq!(open(&book).head(&read_cap()).unwrap().unwrap(), before);
     let mut reordered = members.to_vec();
     reordered.swap(1, 2);
     let mut changed = members.to_vec();
@@ -956,7 +968,7 @@ fn scenario_fx_batch_values_invoice_and_sequential_carrying_relief_atomically()
             &["batch", "--scenario", SCENARIO, "--intent", &changed],
         );
         assert_ne!(code, 0, "{out}\n{err}");
-        assert_eq!(open(&book).head().unwrap(), before);
+        assert_eq!(open(&book).head(&read_cap()).unwrap().unwrap(), before);
     }
     Ok(())
 }
@@ -988,7 +1000,7 @@ fn scenario_fx_batch_late_overapplication_publishes_no_invoice_or_receipt() -> s
             ),
         ],
     );
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     let (code, out, err) = call(&book, &["batch", "--scenario", SCENARIO, "--intent", &path]);
     assert_eq!(code, 3, "{out}\n{err}");
     assert!(
@@ -996,7 +1008,7 @@ fn scenario_fx_batch_late_overapplication_publishes_no_invoice_or_receipt() -> s
         "{out}"
     );
     let owner = open(&book);
-    assert_eq!(owner.head().unwrap(), before);
+    assert_eq!(owner.head(&read_cap()).unwrap().unwrap(), before);
     assert!(
         owner
             .read_entry(&read_cap(), target)
@@ -1036,7 +1048,7 @@ fn scenario_fx_batch_refuses_rates_added_after_the_fork_without_retaining_a_pref
             fx_invoice(&evidence, "invalid-foreign-second", &later, "100.00"),
         ],
     );
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     let (code, out, err) = call(&book, &["batch", "--scenario", SCENARIO, "--intent", &path]);
     assert_ne!(code, 0, "{out}\n{err}");
     assert!(
@@ -1044,7 +1056,7 @@ fn scenario_fx_batch_refuses_rates_added_after_the_fork_without_retaining_a_pref
         "{out}"
     );
     let owner = open(&book);
-    assert_eq!(owner.head().unwrap(), before);
+    assert_eq!(owner.head(&read_cap()).unwrap().unwrap(), before);
     assert!(
         owner
             .scenario(&read_cap(), SCENARIO)

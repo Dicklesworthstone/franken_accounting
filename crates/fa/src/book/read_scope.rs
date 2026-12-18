@@ -51,6 +51,33 @@ impl ReadScope<'_> {
         Ok(Ok(seq))
     }
 
+    /// The observed book's current head under this scope's capability.
+    /// When reading a materialized replay, current authority is re-checked on
+    /// the live source book before observing the replay's frontier.
+    pub fn head(&self) -> Outcome<CommitSeq> {
+        if !std::ptr::eq(self.book, self.authority_source)
+            && let Err(refusal) = self.admit_current_source()?
+        {
+            return Ok(Err(refusal));
+        }
+        self.frontier(None)
+    }
+
+    /// Check whether `seq` is beyond the observed book's current head without
+    /// exposing head to a `known_at_most`-pinned capability.
+    pub fn is_future_recorded_seq(&self, seq: CommitSeq) -> Outcome<bool> {
+        if !std::ptr::eq(self.book, self.authority_source)
+            && let Err(refusal) = self.admit_current_source()?
+        {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self.frontier(Some(seq))? {
+            return Ok(Err(refusal));
+        }
+        let head = with_store!(&self.book.store, core => core.head(&self.purposes))?;
+        Ok(Ok(seq > head))
+    }
+
     /// Resolve a journal instant at its original observation frontier. A
     /// later tick may close an originally open bucket, so replay must retain
     /// the observed frontier as well as the sequence used for the report.

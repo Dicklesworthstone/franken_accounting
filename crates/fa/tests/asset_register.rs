@@ -221,7 +221,7 @@ fn reopened_checkpoint_head_hydrates_asset_reports_only_after_read_authorization
         !book.has_delta_since(&read, CommitSeq(0)).unwrap().unwrap(),
         "test must start from a cold checkpoint"
     );
-    let head = book.head().unwrap();
+    let head = book.head(&read).unwrap().unwrap();
     assert_eq!(
         book.asset_register(None, &capability(&["post"]))
             .unwrap()
@@ -239,7 +239,7 @@ fn reopened_checkpoint_head_hydrates_asset_reports_only_after_read_authorization
         "authorized HEAD report must load complete source history"
     );
     assert_eq!(
-        book.head().unwrap(),
+        book.head(&read).unwrap().unwrap(),
         head,
         "hydration is not a journal publication"
     );
@@ -261,5 +261,5 @@ fn reopened_checkpoint_head_hydrates_asset_reports_only_after_read_authorization
     let schedules = book.asset_schedules(None, &read).unwrap().unwrap();
     assert_eq!(schedules, vec![expected.rows[0].schedule.clone()]);
     assert!(book.has_delta_since(&read, CommitSeq(0)).unwrap().unwrap());
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book.head(&read).unwrap().unwrap(), head);
 }

@@ -55,7 +55,8 @@ fn production_tick_reads_preserve_caller_cancellation_and_recorded_evidence() {
         .unwrap();
     let runtime = RuntimeBuilder::new().build().unwrap();
     let live = runtime.request_cx_with_budget(Budget::INFINITE);
-    let before = book.head().unwrap();
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
+    let before = book.head(&reader).unwrap().unwrap();
     assert_eq!(TimedBook::latest_tick(&book, &live).unwrap(), None);
     let ticked = runtime
         .block_on(TimedBook::record_tick(
@@ -67,7 +68,7 @@ fn production_tick_reads_preserve_caller_cancellation_and_recorded_evidence() {
         ))
         .unwrap()
         .unwrap();
-    let after = book.head().unwrap();
+    let after = book.head(&reader).unwrap().unwrap();
     eprintln!(
         "production tick reads seed=184 frontier={} tick_seq={}",
         after.0, ticked.recorded_at.0
@@ -98,7 +99,7 @@ fn production_tick_reads_preserve_caller_cancellation_and_recorded_evidence() {
         TimedBook::corroborated_tick_at(&book, &cancelled, ticked.recorded_at),
         Err(BookError::Context(_))
     ));
-    assert_eq!(book.head().unwrap(), after);
+    assert_eq!(book.head(&reader).unwrap().unwrap(), after);
     assert_eq!(
         TimedBook::latest_tick(&book, &live).unwrap(),
         Some(ticked.tick)

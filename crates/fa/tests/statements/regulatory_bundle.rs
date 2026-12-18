@@ -157,7 +157,7 @@ fn regulatory_bundles_recompute_all_shipped_schedules_without_the_source_book() 
         let usd = fixture.usd.0;
         let jpy = fixture.jpy.0;
         let eur = fixture.book.context().units.lookup("EUR").unwrap().0;
-        let before = fixture.book.head().unwrap();
+        let before = book_head(&fixture.book);
         let certified = fixture
             .book
             .certify_report(
@@ -167,7 +167,7 @@ fn regulatory_bundles_recompute_all_shipped_schedules_without_the_source_book() 
             )
             .unwrap()
             .unwrap();
-        assert_eq!(fixture.book.head().unwrap(), before);
+        assert_eq!(book_head(&fixture.book), before);
         assert!(matches!(
             certified.report,
             ReportOutput::RegulatorySchedule(_)
@@ -287,7 +287,7 @@ fn regulatory_export_checks_authority_before_inspecting_certificate_or_checkpoin
         )
         .unwrap()
         .unwrap();
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     let denied = Capability::embedded(PRINCIPAL, &["read", "produce"])
         .unwrap()
         .for_accounts(&["1000"])
@@ -310,5 +310,5 @@ fn regulatory_export_checks_authority_before_inspecting_certificate_or_checkpoin
             }
         }
     }
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
 }

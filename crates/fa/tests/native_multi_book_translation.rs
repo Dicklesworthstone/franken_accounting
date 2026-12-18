@@ -32,6 +32,12 @@ fn cap(operations: &[&str]) -> Capability {
     Capability::embedded(PRINCIPAL, operations).unwrap()
 }
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 struct Ledger {
     book: Book,
     unit: UnitId,
@@ -422,9 +428,9 @@ impl Fixture {
 
     fn heads(&self) -> [CommitSeq; 3] {
         [
-            self.group.book.head().unwrap(),
-            self.parent.book.head().unwrap(),
-            self.subsidiary.book.head().unwrap(),
+            book_head(&self.group.book),
+            book_head(&self.parent.book),
+            book_head(&self.subsidiary.book),
         ]
     }
 
@@ -528,9 +534,9 @@ fn value(statement: &Statement, code: &str) -> i128 {
 fn retained_native_rates_produce_exact_usd_cad_cta_and_nci() {
     let mut fixture = Fixture::new();
     let heads = [
-        fixture.group.book.head().unwrap(),
-        fixture.parent.book.head().unwrap(),
-        fixture.subsidiary.book.head().unwrap(),
+        book_head(&fixture.group.book),
+        book_head(&fixture.parent.book),
+        book_head(&fixture.subsidiary.book),
     ];
     let result = fixture.january();
     assert_eq!(value(&result.group.run.balance_sheet, "assets"), 1_340_000);
@@ -588,9 +594,9 @@ fn retained_native_rates_produce_exact_usd_cad_cta_and_nci() {
     assert_eq!(
         heads,
         [
-            fixture.group.book.head().unwrap(),
-            fixture.parent.book.head().unwrap(),
-            fixture.subsidiary.book.head().unwrap()
+            book_head(&fixture.group.book),
+            book_head(&fixture.parent.book),
+            book_head(&fixture.subsidiary.book)
         ]
     );
 
@@ -842,7 +848,7 @@ fn native_carry_requires_the_original_group_entity_and_nondecreasing_group_prefi
 #[test]
 fn backdated_activity_requires_native_predecessor_replay_and_pinned_january_still_replays() {
     let mut fixture = Fixture::new();
-    let january_at = fixture.subsidiary.book.head().unwrap();
+    let january_at = book_head(&fixture.subsidiary.book);
     let first = fixture.january();
     let mut selection = fixture.february(first.translation_carry(fixture.foreign_id()));
     fixture
@@ -905,7 +911,7 @@ fn continuation_pins_historical_capital_rates_and_source_prefix() {
 #[test]
 fn native_rate_selection_requires_historical_visibility_purpose_and_read_authority() {
     let mut fixture = Fixture::new();
-    let at = fixture.subsidiary.book.head().unwrap();
+    let at = book_head(&fixture.subsidiary.book);
     let later = fixture
         .subsidiary
         .rate(4, 5, day(1, 31), FxRatePurpose::PeriodClose);
@@ -1061,9 +1067,9 @@ fn cross_period_capital_reversals_keep_historical_rates_and_attribute_current_ct
         .parent
         .post("recover-investment", day(2, 16), "bank", "shares", 560_000);
     let heads = [
-        fixture.group.book.head().unwrap(),
-        fixture.parent.book.head().unwrap(),
-        fixture.subsidiary.book.head().unwrap(),
+        book_head(&fixture.group.book),
+        book_head(&fixture.parent.book),
+        book_head(&fixture.subsidiary.book),
     ];
     let second = fixture.run(FEBRUARY, &selection);
     let translated = &second.translations[0].result.statement;
@@ -1098,9 +1104,9 @@ fn cross_period_capital_reversals_keep_historical_rates_and_attribute_current_ct
     assert_eq!(
         heads,
         [
-            fixture.group.book.head().unwrap(),
-            fixture.parent.book.head().unwrap(),
-            fixture.subsidiary.book.head().unwrap(),
+            book_head(&fixture.group.book),
+            book_head(&fixture.parent.book),
+            book_head(&fixture.subsidiary.book),
         ]
     );
 
@@ -1133,7 +1139,7 @@ fn cross_period_capital_reversals_keep_historical_rates_and_attribute_current_ct
 fn native_dividend_declarations_use_spot_rates_and_carry_without_retranslation() {
     let mut fixture = Fixture::new();
     fixture.january_dividend();
-    let january_at = fixture.subsidiary.book.head().unwrap();
+    let january_at = book_head(&fixture.subsidiary.book);
     let january_heads = fixture.heads();
     let first = fixture.january();
     let translated = &first.translations[0].result;
@@ -1245,7 +1251,7 @@ fn native_dividend_reversals_keep_the_declaration_rate_and_current_movement_cta(
     let declaration = fixture.january_dividend();
     let first = fixture.january();
     let selection = fixture.february(first.translation_carry(fixture.foreign_id()));
-    let before_reversal_at = fixture.subsidiary.book.head().unwrap();
+    let before_reversal_at = book_head(&fixture.subsidiary.book);
     let before_reversal = fixture.run(FEBRUARY, &selection);
     fixture
         .subsidiary
@@ -1338,7 +1344,7 @@ fn native_dividend_translation_requires_classified_visible_historical_evidence()
     fixture
         .subsidiary
         .post("dividend-before-rate", day(1, 20), "399", "101", 100_000);
-    let before_spot = fixture.subsidiary.book.head().unwrap();
+    let before_spot = book_head(&fixture.subsidiary.book);
     let spot = fixture
         .subsidiary
         .rate(37, 50, day(1, 20), FxRatePurpose::SpotClose);
@@ -1396,7 +1402,7 @@ fn native_dividend_translation_requires_classified_visible_historical_evidence()
 fn native_dividend_carry_rejects_substituted_rates_and_backdated_gross_history() {
     let mut fixture = Fixture::new();
     fixture.january_dividend();
-    let january_at = fixture.subsidiary.book.head().unwrap();
+    let january_at = book_head(&fixture.subsidiary.book);
     let first = fixture.january();
     let selection = fixture.february(first.translation_carry(fixture.foreign_id()));
     // Identical economics do not authorize replacing the rate document
@@ -1477,7 +1483,7 @@ fn native_dividend_carry_binds_classification_even_when_gross_activity_nets_to_z
     fixture
         .subsidiary
         .reverse(declaration, "same-period-dividend-reversal", day(1, 21));
-    let january_at = fixture.subsidiary.book.head().unwrap();
+    let january_at = book_head(&fixture.subsidiary.book);
     let first = fixture.january();
     assert_eq!(
         first.translations[0]

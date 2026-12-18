@@ -929,7 +929,7 @@ pub(super) fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 admit_migration(book, who, &capability, false)?;
                 let (known_at, _requested_utc_ns) =
                     known_at_flag(args, book, &ctx.out, &capability)?;
-                reject_future_whole_book_prefix(book, known_at)?;
+                reject_future_whole_book_prefix(book, &capability, known_at)?;
                 resolved_known_at = Some(known_at);
                 Ok(())
             })?;

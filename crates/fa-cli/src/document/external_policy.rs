@@ -505,7 +505,7 @@ pub(super) fn external_policy_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(),
     let capability = ctx.capability(args, &["read"])?;
     let book = ctx
         .books
-        .open_admitted(args, |book| admit_policy_read(book, &capability, known_at))?;
+        .open_admitted_unstamped(args, |book| admit_policy_read(book, &capability, known_at))?;
     let active = match known_at {
         Some(seq) => book.external_evidence_policy_at(&capability, seq)??,
         None => book.external_evidence_policy(&capability)??,

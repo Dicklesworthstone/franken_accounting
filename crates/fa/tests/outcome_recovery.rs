@@ -33,10 +33,16 @@ fn authority() -> Capability {
     Capability::embedded(PRINCIPAL, &["read", "schema_change"]).unwrap()
 }
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 #[test]
 fn covered_recovery_still_requires_complete_current_authority() {
     let mut book = book(198);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     // An Agent can never hold the recovery authority: the capability itself
     // is refused before any book is asked.
     assert!(
@@ -61,25 +67,25 @@ fn covered_recovery_still_requires_complete_current_authority() {
             book.prepare_outcome_rebuild(denied).unwrap().is_err(),
             "a no-op does not waive recovery authority"
         );
-        assert_eq!(book.head().unwrap(), head);
+        assert_eq!(book_head(&book), head);
     }
     let prepared = book.prepare_outcome_rebuild(authority()).unwrap().unwrap();
     assert!(prepared.preview().already_covered);
     assert_eq!(prepared.preview().basis, head);
     prepared.abort();
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     let rebuilt = book.rebuild_outcomes(authority()).unwrap().unwrap();
     assert!(!rebuilt.wrote);
     assert_eq!(rebuilt.basis, head);
     assert_eq!(rebuilt.outcomes_created, 0);
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
 }
 
 #[test]
 fn prepared_recovery_cannot_cross_books_or_outlive_its_authority() {
     let mut source = book(198);
     let mut other = book(199);
-    let other_head = other.head().unwrap();
+    let other_head = book_head(&other);
     let prepared = source
         .prepare_outcome_rebuild(authority())
         .unwrap()
@@ -89,7 +95,7 @@ fn prepared_recovery_cannot_cross_books_or_outlive_its_authority() {
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, "FA-REF-034");
-    assert_eq!(other.head().unwrap(), other_head);
+    assert_eq!(book_head(&other), other_head);
 
     let original = authority().expiring_at(CommitSeq(u64::MAX));
     let prepared = source
@@ -106,13 +112,13 @@ fn prepared_recovery_cannot_cross_books_or_outlive_its_authority() {
         )
         .unwrap()
         .unwrap();
-    let revoked_at = source.head().unwrap();
+    let revoked_at = book_head(&source);
     let refusal = source
         .publish_outcome_rebuild(prepared)
         .unwrap()
         .unwrap_err();
     assert!(refusal.message.contains("revoked"), "{refusal:?}");
-    assert_eq!(source.head().unwrap(), revoked_at);
+    assert_eq!(book_head(&source), revoked_at);
     assert!(source.prepare_outcome_rebuild(original).unwrap().is_err());
-    assert_eq!(source.head().unwrap(), revoked_at);
+    assert_eq!(book_head(&source), revoked_at);
 }

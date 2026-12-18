@@ -106,7 +106,7 @@ fn lineage_metadata_filters_legacy_edges_and_replays_the_selected_prefix() {
         10_000,
     );
     let target = f.post(original.clone());
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let statement = "MATCH (e:Entry)-[s:SUPERSEDES {kind:'Reverses', reason_code:4}]->(t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN t, e, s.kind AS kind, s.reason_code AS reason, net_legs AS positions FOR PERIOD 'FY2026-P03' EFFECTIVE AT '2026-03-31'";
     let empty = certify(&f, statement, before);
     assert!(empty.rows.rows.is_empty());
@@ -131,7 +131,7 @@ fn lineage_metadata_filters_legacy_edges_and_replays_the_selected_prefix() {
         4,
     );
     let reversed = f.post(reversed_proposal.clone());
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     let issued = certify(&f, statement, at);
     assert_eq!(
         issued.rows.columns,
@@ -179,7 +179,7 @@ fn lineage_metadata_filters_legacy_edges_and_replays_the_selected_prefix() {
         "2026-04-02",
         1,
     ));
-    let later = f.book.head().unwrap();
+    let later = book_head(&f.book);
     let current = certify(&f, statement, later);
     assert_eq!(current.rows.rows.len(), 1);
     assert_eq!(
@@ -237,7 +237,7 @@ fn lineage_metadata_filters_legacy_edges_and_replays_the_selected_prefix() {
         "{refusal:?}"
     );
     assert_eq!(
-        f.book.head().unwrap(),
+        book_head(&f.book),
         later,
         "query, certification and replay remain read-only"
     );
@@ -246,7 +246,7 @@ fn lineage_metadata_filters_legacy_edges_and_replays_the_selected_prefix() {
 #[test]
 fn lineage_metadata_preserves_kinds_reasons_carried_text_and_native_row_operations() {
     let (f, reversed, reversal, reclassified, reclassification) = mixed_corrections();
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     let statement = "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry)-[:IN_PERIOD]->(p:Period) CALL fa.lineage_net(t) YIELD net_legs WHERE s.reason_code >= 2 RETURN t AS target, e AS correction, s.kind AS kind, s.reason_code AS reason, p.code AS period, 's.kind:s.reason_code' AS literal, net_legs AS positions ORDER BY s.reason_code DESC";
     let issued = certify(&f, statement, at);
     assert_eq!(
@@ -310,13 +310,13 @@ fn lineage_metadata_preserves_kinds_reasons_carried_text_and_native_row_operatio
         );
         assert!(f.lineage(&query, at).rows.is_empty());
     }
-    assert_eq!(f.book.head().unwrap(), at);
+    assert_eq!(book_head(&f.book), at);
 }
 
 #[test]
 fn lineage_metadata_binds_each_named_edge_to_its_own_entry_pair() {
     let (f, reversed, _, reclassified, _) = mixed_corrections();
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     let statement = "MATCH (a:Entry)-[sa:SUPERSEDES]->(ta:Entry), (b:Entry)-[sb:SUPERSEDES]->(tb:Entry) CALL fa.lineage_net(ta) YIELD net_legs WHERE sa.reason_code = 4 AND sb.reason_code = 2 RETURN ta, tb, sa.kind AS first_kind, sb.kind AS second_kind, sa.reason_code AS first_reason, sb.reason_code AS second_reason, net_legs";
     let issued = certify(&f, statement, at);
     assert_eq!(issued.rows.rows.len(), 1);
@@ -343,13 +343,13 @@ fn lineage_metadata_binds_each_named_edge_to_its_own_entry_pair() {
             .unwrap(),
         issued.rows
     );
-    assert_eq!(f.book.head().unwrap(), at);
+    assert_eq!(book_head(&f.book), at);
 }
 
 #[test]
 fn lineage_metadata_keeps_current_authority_and_known_at_caveats() {
     let (f, _, _, _, _) = mixed_corrections();
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     let statement = "MATCH (e:Entry)-[s:SUPERSEDES {kind:'Reverses'}]->(t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN s.kind, s.reason_code, net_legs";
     let issued = certify(&f, statement, at);
     let fa_query::Selection::Native(native) = fa_query::rewrite(statement).unwrap().selection
@@ -391,7 +391,7 @@ fn lineage_metadata_keeps_current_authority_and_known_at_caveats() {
     assert_eq!(visible.columns, issued.rows.columns);
     assert_eq!(visible.known_at, at);
     assert_eq!(
-        f.book.head().unwrap(),
+        book_head(&f.book),
         at,
         "refused reads cannot publish an outcome"
     );
@@ -400,7 +400,7 @@ fn lineage_metadata_keeps_current_authority_and_known_at_caveats() {
 #[test]
 fn lineage_metadata_before_call_preserves_complete_predicates_and_carried_properties() {
     let (f, _, _, reclassified, reclassification) = mixed_corrections();
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     let source = "MATCH (e:Entry)-[s:SUPERSEDES]->(t:Entry)-[:IN_PERIOD]->(p:Period)";
     let predicate = "s.kind = 'Reverses' AND p.code = 'FY2026-P03' OR s.reason_code = 2";
     let returned = "RETURN t, e, s.kind AS kind, s.reason_code AS reason, p.code AS period, net_legs ORDER BY reason DESC";
@@ -446,5 +446,5 @@ fn lineage_metadata_before_call_preserves_complete_predicates_and_carried_proper
             .unwrap(),
         multiple.rows
     );
-    assert_eq!(f.book.head().unwrap(), at);
+    assert_eq!(book_head(&f.book), at);
 }

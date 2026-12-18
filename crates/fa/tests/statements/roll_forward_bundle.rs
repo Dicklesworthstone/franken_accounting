@@ -7,7 +7,7 @@ fn produce(book: &mut Book, certificate: &fa::RollForwardCertificate) -> fa::Pro
     let capability = Capability::embedded(PRINCIPAL, &["read", "produce", "witness"]).unwrap();
     let checkpoint = book.checkpoint(PRINCIPAL, &capability).unwrap().unwrap();
     let state = checkpoint.checkpoint.checkpoint.body.state_oid;
-    let before = book.head().unwrap();
+    let before = book_head(book);
     let produced = book
         .produce_roll_forward_bundle(PRINCIPAL, &capability, Some(state), certificate)
         .unwrap()
@@ -20,11 +20,7 @@ fn produce(book: &mut Book, certificate: &fa::RollForwardCertificate) -> fa::Pro
         .unwrap();
     assert_eq!(produced.bundle.bytes, repeated.bundle.bytes);
     assert_eq!(produced.receipt, repeated.receipt);
-    assert_eq!(
-        book.head().unwrap(),
-        before,
-        "lead-schedule export is a read"
-    );
+    assert_eq!(book_head(book), before, "lead-schedule export is a read");
     produced
 }
 
@@ -87,7 +83,7 @@ fn request(fixture: &Fixture, accounts: &[&str], units: &[UnitId]) -> fa::RollFo
         label: "Cash and capital lead schedule".into(),
         effective_from: day(2026, 2, 1),
         effective_through: day(2026, 2, 28),
-        known_at: Some(fixture.book.head().unwrap()),
+        known_at: Some(book_head(&fixture.book)),
     }
 }
 
@@ -354,7 +350,7 @@ fn native_roll_forward_exports_refuse_resealed_offsetting_omissions_and_bucket_c
     for movement in &mut relabeled.movements {
         movement.bucket = relabeled.buckets[0].clone();
     }
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     let key = fixture.book.checkpoint_public_key();
     for changed in [omitted, relabeled] {
         let forged = reseal(&certified.certificate, &changed.canonical_bytes().unwrap());
@@ -364,7 +360,7 @@ fn native_roll_forward_exports_refuse_resealed_offsetting_omissions_and_bucket_c
             .unwrap()
             .unwrap_err();
         assert!(refusal.message.contains("did not replay"));
-        assert_eq!(fixture.book.head().unwrap(), before);
+        assert_eq!(book_head(&fixture.book), before);
         // Re-pin the resealed outer bytes and omit the stale receipt. The
         // authenticated source remains valid, so only actual schedule replay
         // can detect the omitted net-zero movements or invented bucket facts.
@@ -392,7 +388,7 @@ fn roll_forward_bundle_production_requires_current_whole_book_read_and_produce()
         .unwrap()
         .unwrap()
         .certificate;
-    let before_checkpoint = fixture.book.head().unwrap();
+    let before_checkpoint = book_head(&fixture.book);
     assert!(
         fixture
             .book
@@ -401,10 +397,10 @@ fn roll_forward_bundle_production_requires_current_whole_book_read_and_produce()
             .unwrap()
             .is_none()
     );
-    assert_eq!(fixture.book.head().unwrap(), before_checkpoint);
+    assert_eq!(book_head(&fixture.book), before_checkpoint);
     let produced = produce(&mut fixture.book, &certificate);
     verify(&fixture.book, &certificate, &produced);
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     for denied in [
         Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
         Capability::embedded(PRINCIPAL, &["produce"]).unwrap(),
@@ -425,7 +421,7 @@ fn roll_forward_bundle_production_requires_current_whole_book_read_and_produce()
                 .unwrap()
                 .is_err()
         );
-        assert_eq!(fixture.book.head().unwrap(), before);
+        assert_eq!(book_head(&fixture.book), before);
     }
     assert!(
         fixture
@@ -435,7 +431,7 @@ fn roll_forward_bundle_production_requires_current_whole_book_read_and_produce()
             .is_err()
     );
     let mut foreign = Fixture::new(0x94);
-    let foreign_before = foreign.book.head().unwrap();
+    let foreign_before = book_head(&foreign.book);
     // Even a pin covering the current head is narrower than the direct
     // certificate replay contract. Reject its authority before inspecting
     // the foreign source certificate, which would otherwise refuse with 3.
@@ -446,7 +442,7 @@ fn roll_forward_bundle_production_requires_current_whole_book_read_and_produce()
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.exit, fa_journal::exit::SAFETY, "{refusal:?}");
-    assert_eq!(foreign.book.head().unwrap(), foreign_before);
+    assert_eq!(book_head(&foreign.book), foreign_before);
     assert!(
         foreign
             .book
@@ -454,6 +450,6 @@ fn roll_forward_bundle_production_requires_current_whole_book_read_and_produce()
             .unwrap()
             .is_err()
     );
-    assert_eq!(foreign.book.head().unwrap(), foreign_before);
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&foreign.book), foreign_before);
+    assert_eq!(book_head(&fixture.book), before);
 }

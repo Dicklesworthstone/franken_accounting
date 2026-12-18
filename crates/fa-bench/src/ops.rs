@@ -669,9 +669,18 @@ pub fn build_restatement_diff(entries: u64, seed: u64) -> Result<RestatementDiff
     .map_err(exec)?;
     let mut ledger = Ledger::prepare(book, book_id, usd, seed)?;
     post_batch_range(&mut ledger, "base", 0, entries)?;
-    let before = ledger.book.head().map_err(exec)?;
+    let read_cap = Capability::embedded(principal_vid("operator"), &["read"]).map_err(exec)?;
+    let before = ledger
+        .book
+        .head(&read_cap)
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
     post_batch_range(&mut ledger, "restate", entries, entries + 1)?;
-    let after = ledger.book.head().map_err(exec)?;
+    let after = ledger
+        .book
+        .head(&read_cap)
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
 
     let definition = StatementDefinition::embedded("income-statement").map_err(exec)?;
     let request = StatementDiffRequest {

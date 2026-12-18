@@ -557,13 +557,18 @@ fn serve(
     };
     let limits = Limits::from_registry(d);
     let book_id = book.context().book_id.to_hex();
-    let at = match book.head() {
-        Ok(known_at) => cli::At {
+    let fad_read_cap = match fa::Capability::embedded(fa_model::principal_vid("fad"), &["read"]) {
+        Ok(cap) => cap,
+        Err(e) => return cli::foundation_error(argv, e.to_string(), false).0,
+    };
+    let at = match book.head(&fad_read_cap) {
+        Ok(Ok(known_at)) => cli::At {
             book: book_id.clone(),
             branch: "trunk".into(),
             known_at,
             effective: "all".into(),
         },
+        Ok(Err(refusal)) => return cli::foundation_error(argv, refusal.message, false).0,
         Err(e) => return cli::book_error(argv, e, false).0,
     };
     let result: Result<u64, String> = runtime.block_on(async {

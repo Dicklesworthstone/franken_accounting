@@ -132,7 +132,7 @@ fn lint(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
         let at = scope.admit_whole_book(known_at)??;
-        crate::cli::reject_future_whole_book_prefix(book, known_at)?;
+        crate::cli::reject_future_whole_book_prefix(book, &cap, known_at)?;
         crate::cli::prepare_native_certificate_history(book, &cap, known_at)?;
         let definition = file_definition(files, args)?;
         admitted = Some((at, definition));
@@ -511,7 +511,7 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
-        crate::cli::reject_future_whole_book_prefix(book, known_at)?;
+        crate::cli::reject_future_whole_book_prefix(book, &cap, known_at)?;
         crate::cli::prepare_native_certificate_history(book, &cap, known_at)?;
         parsed_known_at = known_at;
         Ok(())
@@ -549,7 +549,10 @@ fn report(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if view.is_some() || matches!(book, BookRef::Replay { .. }) {
         book.prepare_native_certificate_history(&cap, known_at)?;
     }
-    let at = known_at.unwrap_or(book.head()?);
+    let at = match known_at {
+        Some(seq) => seq,
+        None => book.head(&cap)??,
+    };
     ctx.out.at_prefix(&book, at);
     book.read_scope(who, &cap)??.admit_whole_book(Some(at))??;
     let selection = if let Some(source) = &source {

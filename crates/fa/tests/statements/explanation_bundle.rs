@@ -353,7 +353,7 @@ fn explanation_export_requires_current_authority_and_the_original_retained_reaso
         .unwrap();
     for operations in [&["read"][..], &["produce"][..]] {
         let limited = Capability::embedded(PRINCIPAL, operations).unwrap();
-        let before = fixture.book.head().unwrap();
+        let before = book_head(&fixture.book);
         assert!(
             fixture
                 .book
@@ -361,9 +361,9 @@ fn explanation_export_requires_current_authority_and_the_original_retained_reaso
                 .unwrap()
                 .is_err()
         );
-        assert_eq!(fixture.book.head().unwrap(), before);
+        assert_eq!(book_head(&fixture.book), before);
     }
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     let refusal = fixture
         .book
         .produce_report_bundle(PRINCIPAL, &authority, None, &certificate)
@@ -374,7 +374,7 @@ fn explanation_export_requires_current_authority_and_the_original_retained_reaso
         fa::certificate::code::CERTIFICATE_REGISTRY_UNAVAILABLE
     );
     assert_eq!(
-        fixture.book.head().unwrap(),
+        book_head(&fixture.book),
         before,
         "a missing reason archive is never repaired by export"
     );

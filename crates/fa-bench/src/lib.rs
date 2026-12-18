@@ -1704,13 +1704,16 @@ mod tests {
     #[test]
     fn kernel_op_witness_reads_live_substrate_counters_not_literals() {
         let (mut book, book_id, usd) = build_witness_test_book(19, 2);
-        let before_post = book.head().expect("period verification prefix");
         let operator = principal_vid("operator");
         let controller = principal_vid("controller");
         let post_cap = Capability::embedded(operator, &["post"]).expect("post cap");
         let maintain_cap =
             Capability::embedded(operator, &["read", "verify", "maintain"]).expect("maintain cap");
         let witness_cap = Capability::embedded(controller, &["witness"]).expect("witness cap");
+        let before_post = book
+            .head(&maintain_cap)
+            .expect("period verification prefix")
+            .expect("head admitted");
 
         let doc = Document {
             book_id,

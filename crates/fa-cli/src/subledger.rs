@@ -140,7 +140,8 @@ fn add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         control_account: account_vid(book.context().book_id, control),
     };
     let recorded = book.create_native_subledger(&spec, who, date, key.as_bytes(), &cap)??;
-    let accounts = book.accounts_at(book.head()?, &cap)??;
+    let head = book.head(&cap)??;
+    let accounts = book.accounts_at(head, &cap)??;
     let data = summary(&recorded.subledger, &accounts)?;
     ctx.out.at_book(&book)?;
     ctx.out.event(
@@ -192,18 +193,7 @@ fn list_or_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         let seq = book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
-        if known_at.is_some() {
-            let head = book.head()?;
-            if seq > head {
-                return Err(Fail::Refusal(fa_journal::Refusal::new(
-                    fa_journal::refusal::code::STRUCTURE,
-                    fa_journal::exit::USAGE,
-                    format!("known-at {} is beyond the book head {}", seq.0, head.0),
-                    "plan §7.5 (recorded/effective report coordinates)",
-                    "select a retained known-at frontier at or before the book head",
-                )));
-            }
-        }
+        crate::cli::reject_future_whole_book_prefix(book, &cap, known_at.map(|_| seq))?;
         requested_at = known_at;
         Ok(())
     })?;
@@ -211,7 +201,10 @@ fn list_or_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ctx.out.at_prefix(&book, seq);
     }
     let subledgers = book.native_subledgers(requested_at, &cap)??;
-    let known_at = requested_at.unwrap_or(book.head()?);
+    let known_at = match requested_at {
+        Some(seq) => seq,
+        None => book.head(&cap)??,
+    };
     ctx.out.at_prefix(&book, known_at);
     let accounts = book.accounts_at(known_at, &cap)??;
     let selected_rows: Vec<_> = subledgers
@@ -336,18 +329,7 @@ fn verify(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         let seq = book.read_scope(who, &cap)??.admit_whole_book(known_at)??;
-        if known_at.is_some() {
-            let head = book.head()?;
-            if seq > head {
-                return Err(Fail::Refusal(fa_journal::Refusal::new(
-                    fa_journal::refusal::code::STRUCTURE,
-                    fa_journal::exit::USAGE,
-                    format!("known-at {} is beyond the book head {}", seq.0, head.0),
-                    "plan §7.5 (recorded/effective report coordinates)",
-                    "select a retained known-at frontier at or before the book head",
-                )));
-            }
-        }
+        crate::cli::reject_future_whole_book_prefix(book, &cap, known_at.map(|_| seq))?;
         book.prepare_report_history(who, &cap, known_at)??;
         requested_at = known_at;
         Ok(())
@@ -355,7 +337,10 @@ fn verify(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if let Some(seq) = requested_at {
         ctx.out.at_prefix(&book, seq);
     }
-    let at = requested_at.unwrap_or(book.head()?);
+    let at = match requested_at {
+        Some(seq) => seq,
+        None => book.head(&cap)??,
+    };
     ctx.out.at_prefix(&book, at);
     let (report, certificate) = if certify {
         let definitions = book.native_subledgers(Some(at), &cap)??;

@@ -34,6 +34,12 @@ fn day(value: u8) -> DateDay {
     DateDay::from_ymd(2026, 1, value).unwrap()
 }
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn cap(ops: &[&str]) -> Capability {
     Capability::embedded(PRINCIPAL, ops).unwrap()
 }
@@ -316,18 +322,14 @@ impl Fixture {
     }
 
     fn prepare(&mut self, source: &str, rate: Oid) -> PreparedFxRevaluation {
-        let before = self.book.head().unwrap();
+        let before = book_head(&self.book);
         let request = self.request(source, rate);
         let prepared = self
             .book
             .prepare_fx_revaluation(&request, &author())
             .unwrap()
             .unwrap();
-        assert_eq!(
-            self.book.head().unwrap(),
-            before,
-            "review publishes nothing"
-        );
+        assert_eq!(book_head(&self.book), before, "review publishes nothing");
         assert_eq!(prepared.known_at(), before);
         prepared
     }
@@ -342,7 +344,7 @@ impl Fixture {
     }
 
     fn plan(&mut self, proposal: EntryPayload) -> PostPlan {
-        let before = self.book.head().unwrap();
+        let before = book_head(&self.book);
         let plan = self
             .book
             .plan(
@@ -351,11 +353,7 @@ impl Fixture {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(
-            self.book.head().unwrap(),
-            before,
-            "planning publishes nothing"
-        );
+        assert_eq!(book_head(&self.book), before, "planning publishes nothing");
         assert_eq!(plan.proposal(), &proposal);
         plan
     }
@@ -480,14 +478,14 @@ fn retained_asset_and_liability_revaluation_posts_only_the_signed_cumulative_del
         assert!(no_change.is_noop());
         assert!(no_change.legs().is_empty());
         assert_eq!(no_change.delta().mantissa, 0);
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let mut empty = f.template(b"no-empty-adjustment", EntryClass::REVALUATION, day(31));
         empty.effective_period = Some(PeriodRef {
             calendar: f.book.context().calendar.id.clone(),
             code: PERIOD.into(),
         });
         assert!(no_change.proposal(empty).is_err());
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
     }
 
     let next_quote = f.closing_rate(13);
@@ -503,7 +501,7 @@ fn retained_asset_and_liability_revaluation_posts_only_the_signed_cumulative_del
         assert_eq!(next.delta().mantissa, sign * 1_000);
         f.commit(&next, key);
     }
-    let before_retry = f.book.head().unwrap();
+    let before_retry = book_head(&f.book);
     let retried = f
         .book
         .commit_plan(PostPlan::decode(&first_plan).unwrap(), &author())
@@ -512,7 +510,7 @@ fn retained_asset_and_liability_revaluation_posts_only_the_signed_cumulative_del
     assert!(matches!(retried, Posted::AlreadyRecorded { .. }));
     assert_eq!(retried.entry_ref(), first_adjustment.entry_ref());
     assert_eq!(retried.recorded_at(), first_adjustment.recorded_at());
-    assert_eq!(f.book.head().unwrap(), before_retry);
+    assert_eq!(book_head(&f.book), before_retry);
     assert_eq!(
         f.book
             .read_entry(&cap(&["read"]), asset_entry.vid)
@@ -617,7 +615,7 @@ fn portable_functional_reports_recompute_revaluation_and_preserve_the_original_p
         .checkpoint
         .body
         .state_oid;
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     for (certificate, expected) in certificates {
         let produced = f
             .book
@@ -667,11 +665,7 @@ fn portable_functional_reports_recompute_revaluation_and_preserve_the_original_p
             assert_eq!(line.amounts, vec![expected]);
         }
     }
-    assert_eq!(
-        f.book.head().unwrap(),
-        head,
-        "portable production is read-only"
-    );
+    assert_eq!(book_head(&f.book), head, "portable production is read-only");
 }
 
 #[test]
@@ -683,7 +677,7 @@ fn later_foreign_exposure_invalidates_both_saved_review_and_saved_plan() {
     let proposal = f.proposal(&reviewed, b"stale-revaluation");
     let plan = f.plan(proposal.clone()).canonical_bytes().unwrap();
     f.post_source(b"later-exposure", false, 5_000);
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let refused = f
         .book
         .commit_plan(PostPlan::decode(&plan).unwrap(), &author())
@@ -691,7 +685,7 @@ fn later_foreign_exposure_invalidates_both_saved_review_and_saved_plan() {
         .unwrap_err();
     assert_eq!(refused.code, code::PLAN_INVALIDATED);
     assert_eq!(refused.exit, 6);
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     let refused = f
         .book
         .post(PostRequest {
@@ -703,7 +697,7 @@ fn later_foreign_exposure_invalidates_both_saved_review_and_saved_plan() {
         .unwrap()
         .unwrap_err();
     assert_eq!(refused.code, code::PLAN_INVALIDATED);
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     let refreshed = f.prepare("1200", closing.oid);
     assert_ne!(refreshed.source_digest(), reviewed.source_digest());
     assert_eq!(refreshed.source_native_net().mantissa, 15_000);
@@ -795,14 +789,14 @@ fn revaluation_refuses_unretained_or_wrong_rate_evidence_without_publication() {
     }
     for (label, oid, expected) in cases {
         let request = f.request("1200", oid);
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let refused = f
             .book
             .prepare_fx_revaluation(&request, &author())
             .unwrap()
             .unwrap_err();
         assert_eq!(refused.code, expected, "{label}: {refused}");
-        assert_eq!(f.book.head().unwrap(), before, "{label}");
+        assert_eq!(book_head(&f.book), before, "{label}");
     }
     assert_eq!(f.prepare("1200", valid_rate.oid).delta().mantissa, 1_000);
 }
@@ -850,7 +844,7 @@ fn governed_redacted_sources_cannot_supply_revaluation_bytes() {
         DocumentRead::Redacted(_)
     ));
     let request = f.request("1200", governed.oid);
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let refused = f
         .book
         .prepare_fx_revaluation(&request, &restricted)
@@ -858,7 +852,7 @@ fn governed_redacted_sources_cannot_supply_revaluation_bytes() {
         .unwrap_err();
     assert_eq!(refused.code, code::CAPABILITY);
     assert_eq!(refused.exit, 7);
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     let full = cap(&["read", "post", "privileged"]);
     let wrong_kind = f
         .book
@@ -866,7 +860,7 @@ fn governed_redacted_sources_cannot_supply_revaluation_bytes() {
         .unwrap()
         .unwrap_err();
     assert_eq!(wrong_kind.code, code::STRUCTURE);
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 
     // The current redaction contract governs BankStatement, not Rate. Its
     // presence does not invent a Privileged requirement for a genuine Rate.
@@ -896,7 +890,7 @@ fn current_whole_book_authority_precedes_source_access_and_historical_route_read
     assert_eq!(historical.digest, f.routes.digest);
     f.post_source(b"authority-exposure", false, 10_000);
     let closing = f.closing_rate(12);
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let missing = f.request("1200", Oid([0xfb; 32]));
     for denied in [
         cap(&["read"]),
@@ -916,7 +910,7 @@ fn current_whole_book_authority_precedes_source_access_and_historical_route_read
             refused.exit, 7,
             "authority must win before unknown source: {refused}"
         );
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
     }
     assert_eq!(
         f.book
@@ -942,7 +936,7 @@ fn current_whole_book_authority_precedes_source_access_and_historical_route_read
             .code,
         code::STRUCTURE
     );
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     f.book
         .revoke_capability(
             cap(&["issue_capability"]),
@@ -953,7 +947,7 @@ fn current_whole_book_authority_precedes_source_access_and_historical_route_read
         )
         .unwrap()
         .unwrap();
-    let revoked = f.book.head().unwrap();
+    let revoked = book_head(&f.book);
     let request = f.request("1200", closing.oid);
     assert_eq!(
         f.book
@@ -963,7 +957,7 @@ fn current_whole_book_authority_precedes_source_access_and_historical_route_read
             .code,
         "FA-REF-023"
     );
-    assert_eq!(f.book.head().unwrap(), revoked);
+    assert_eq!(book_head(&f.book), revoked);
     f.book
         .revoke_capability(
             cap(&["issue_capability"]),
@@ -974,7 +968,7 @@ fn current_whole_book_authority_precedes_source_access_and_historical_route_read
         )
         .unwrap()
         .unwrap();
-    let revoked = f.book.head().unwrap();
+    let revoked = book_head(&f.book);
     assert_eq!(
         f.book
             .fx_revaluation_routes_at(day(31), Some(route_pin), &reader)
@@ -983,7 +977,7 @@ fn current_whole_book_authority_precedes_source_access_and_historical_route_read
             .code,
         "FA-REF-023"
     );
-    assert_eq!(f.book.head().unwrap(), revoked);
+    assert_eq!(book_head(&f.book), revoked);
 }
 
 #[path = "fx_revaluation/drafts.rs"]

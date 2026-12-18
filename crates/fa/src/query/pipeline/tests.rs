@@ -24,6 +24,10 @@ fn cap(ops: &[&str]) -> Capability {
     Capability::embedded(PRINCIPAL, ops).unwrap()
 }
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&cap(&["read"])).unwrap().unwrap()
+}
+
 pub(crate) struct Fixture {
     pub(crate) book: Book,
     chart_control: VId,
@@ -268,7 +272,7 @@ fn lineage_period_control_targets_match_the_independent_source_set() {
         .unwrap()
         .unwrap();
     let later = f.post(f.proposal("next-month", "2026-04-01", f.usd, "ar", "sales", 320));
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     let reader = cap(&["read"]);
     for (vid, class, date) in [
         (f.chart_control, EntryClass::SCHEMA_CONTROL, "2026-03-01"),
@@ -337,7 +341,7 @@ fn lineage_period_control_targets_match_the_independent_source_set() {
     // The original row count alone would accept two copies of the sale.
     missing.push(missing[0].clone());
     assert!(!same_targets(&missing, &expected));
-    assert_eq!(f.book.head().unwrap(), at);
+    assert_eq!(book_head(&f.book), at);
 }
 
 #[test]
@@ -356,7 +360,7 @@ fn lineage_pipeline_preserves_wide_exact_amounts_units_and_pending_exclusion() {
         disposition: None,
     });
     let pending = f.post(pending);
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     let rows = f.lineage(
         "MATCH (e:Entry) CALL fa.lineage_net(e) YIELD net_legs RETURN e AS entry, net_legs AS positions FOR PERIOD 'FY2026-P03'",
         at,
@@ -394,7 +398,7 @@ fn lineage_pipeline_preserves_wide_exact_amounts_units_and_pending_exclusion() {
         &QueryCell::Text("-0.07 EUR".into())
     );
     assert_eq!(positions(pending), &QueryCell::List(Vec::new()));
-    assert_eq!(f.book.head().unwrap(), at, "the pipeline is read-only");
+    assert_eq!(book_head(&f.book), at, "the pipeline is read-only");
 }
 
 #[test]
@@ -402,7 +406,7 @@ fn lineage_selectors_choose_the_target_without_cutting_later_corrections() {
     let mut f = Fixture::new();
     let original = f.proposal("original", "2026-03-01", f.usd, "ar", "sales", 10_000);
     let root = f.post(original.clone());
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let target_query = "MATCH (t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN t, net_legs FOR PERIOD 'FY2026-P03' EFFECTIVE AT '2026-03-31'";
     let before_rows = f.lineage(target_query, before);
     assert!(
@@ -448,7 +452,7 @@ fn lineage_selectors_choose_the_target_without_cutting_later_corrections() {
     }
     reversal.unit_totals = EntryPayload::fold_unit_totals(&reversal.legs).unwrap();
     let reversal_ref = f.post(reversal.clone());
-    let reversed = f.book.head().unwrap();
+    let reversed = book_head(&f.book);
     // Both Entries are bound, but the selectors belong to the CALL target,
     // not the later-effective reversal selected through its lineage edge.
     let edge_query = "MATCH (e:Entry)-[:SUPERSEDES]->(t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN t, e, net_legs FOR PERIOD 'FY2026-P03' EFFECTIVE AT '2026-03-31'";
@@ -482,7 +486,7 @@ fn lineage_selectors_choose_the_target_without_cutting_later_corrections() {
     }
     reversal.unit_totals = EntryPayload::fold_unit_totals(&reversal.legs).unwrap();
     f.post(reversal);
-    let revived = f.book.head().unwrap();
+    let revived = book_head(&f.book);
     let after = f.lineage(edge_query, revived);
     assert_eq!(after.rows.len(), 1);
     assert_eq!(
@@ -490,7 +494,7 @@ fn lineage_selectors_choose_the_target_without_cutting_later_corrections() {
         &QueryCell::Text("100.00 USD".into())
     );
     assert_eq!(f.lineage(edge_query, reversed), rows);
-    assert_eq!(f.book.head().unwrap(), revived);
+    assert_eq!(book_head(&f.book), revived);
 }
 
 #[test]
@@ -505,7 +509,7 @@ fn lineage_certificate_replays_its_historical_fold_and_refuses_repaired_forgery(
         10_000,
     );
     let root = f.post(proposal.clone());
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let statement = |at: CommitSeq| {
         format!(
             "MATCH (e:Entry) WHERE e.class = {} CALL fa.lineage_net(e) YIELD net_legs RETURN e, net_legs AS positions AS KNOWN AT {}",
@@ -543,7 +547,7 @@ fn lineage_certificate_replays_its_historical_fold_and_refuses_repaired_forgery(
             .unwrap(),
         certified.rows
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 
     proposal.class = EntryClass::REVERSAL;
     proposal.effective_date = DateDay::parse("2026-03-02").unwrap();
@@ -561,7 +565,7 @@ fn lineage_certificate_replays_its_historical_fold_and_refuses_repaired_forgery(
     }
     proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
     f.post(proposal);
-    let after = f.book.head().unwrap();
+    let after = book_head(&f.book);
     assert_eq!(
         f.book
             .replay_query(PRINCIPAL, &cap(&["read"]), certificate)
@@ -604,14 +608,14 @@ fn lineage_certificate_replays_its_historical_fold_and_refuses_repaired_forgery(
         ),
         "{refusal:?}"
     );
-    assert_eq!(f.book.head().unwrap(), after, "replay never publishes");
+    assert_eq!(book_head(&f.book), after, "replay never publishes");
 }
 
 #[test]
 fn native_pipeline_uses_historical_settlements_and_filters_after_the_fold() {
     let mut f = Fixture::new();
     let invoice = f.post(f.proposal("invoice", "2026-03-01", f.usd, "ar", "sales", 10_000));
-    let original = f.book.head().unwrap();
+    let original = book_head(&f.book);
     let mut receipt = f.proposal("receipt", "2026-03-10", f.usd, "cash", "ar", 4_000);
     receipt.legs[1].settles.push(Settlement {
         target: invoice,
@@ -619,7 +623,7 @@ fn native_pipeline_uses_historical_settlements_and_filters_after_the_fold() {
         amount: Amount::new(f.usd, 4_000),
     });
     let receipt_ref = f.post(receipt.clone());
-    let paid = f.book.head().unwrap();
+    let paid = book_head(&f.book);
     let tail = "WHERE age_days > 15 RETURN a.code AS account, open, age_days ORDER BY age_days DESC LIMIT 1";
     let paid_rows = f.query(tail, "2026-03-20", paid).unwrap();
     assert_eq!(paid_rows.columns, ["account", "open", "age_days"]);
@@ -652,7 +656,7 @@ fn native_pipeline_uses_historical_settlements_and_filters_after_the_fold() {
         disposition: None,
     });
     f.post(pending);
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     assert_eq!(
         f.query(tail, "2026-03-20", head).unwrap().rows,
         paid_rows.rows
@@ -702,7 +706,7 @@ fn native_pipeline_uses_historical_settlements_and_filters_after_the_fold() {
     }
     receipt.unit_totals = EntryPayload::fold_unit_totals(&receipt.legs).unwrap();
     f.post(receipt);
-    let later = f.book.head().unwrap();
+    let later = book_head(&f.book);
     assert_eq!(
         f.query(tail, "2026-03-20", later).unwrap().rows,
         paid_rows.rows
@@ -718,7 +722,7 @@ fn native_pipeline_uses_historical_settlements_and_filters_after_the_fold() {
             .unwrap(),
         paid_rows.canonical_bytes().unwrap()
     );
-    assert_eq!(f.book.head().unwrap(), later, "queries never publish");
+    assert_eq!(book_head(&f.book), later, "queries never publish");
 }
 
 #[test]
@@ -726,7 +730,7 @@ fn native_pipeline_preserves_exact_units_and_refuses_unsupported_certification()
     let mut f = Fixture::new();
     f.post(f.proposal("usd", "2026-03-01", f.usd, "ar", "sales", 123));
     f.post(f.proposal("eur", "2026-03-02", f.eur, "ar", "sales", 7));
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     let rows = f
         .query(
             "RETURN u.code AS unit, SUM(open) AS total ORDER BY unit",
@@ -789,7 +793,7 @@ fn native_pipeline_preserves_exact_units_and_refuses_unsupported_certification()
         code::QUERY_PROFILE,
         "current read authority is checked first"
     );
-    assert_eq!(f.book.head().unwrap(), at);
+    assert_eq!(book_head(&f.book), at);
 }
 
 #[test]
@@ -805,7 +809,7 @@ fn distinct_leg_amounts_include_wide_fallbacks_and_replay_the_exact_count() {
         f.post(f.proposal(key, "2026-03-01", f.usd, "ar", "sales", amount));
     }
     f.post(f.proposal("eur-distinct", "2026-03-01", f.eur, "ar", "sales", 7));
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let reader = cap(&["read", "produce"]);
     let statement = "MATCH (l:Leg)-[:IN_UNIT]->(u:Unit) WHERE l.side = 0 RETURN u.code AS unit, COUNT(DISTINCT l.amount) AS amounts, COUNT(l.amount) AS mirrored, COUNT(*) AS legs ORDER BY amounts DESC, unit";
     let certified = f
@@ -860,7 +864,7 @@ fn distinct_leg_amounts_include_wide_fallbacks_and_replay_the_exact_count() {
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, code::QUERY_AMOUNT_LAW);
-    assert_eq!(f.book.head().unwrap(), head, "query counts never publish");
+    assert_eq!(book_head(&f.book), head, "query counts never publish");
 }
 
 #[test]
@@ -868,7 +872,7 @@ fn native_amount_aggregates_require_a_direct_unit_witness() {
     let mut f = Fixture::new();
     f.post(f.proposal("usd-unit-witness", "2026-03-01", f.usd, "ar", "sales", 123));
     f.post(f.proposal("eur-unit-witness", "2026-03-02", f.eur, "ar", "sales", 7));
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let reader = cap(&["read", "produce"]);
     let expected = vec![
         vec![
@@ -941,7 +945,7 @@ fn native_amount_aggregates_require_a_direct_unit_witness() {
         assert_eq!(refusal.code, code::QUERY_AMOUNT_LAW, "{relationship}");
         assert!(refusal.message.contains("every unit"), "{refusal:?}");
     }
-    assert_eq!(f.book.head().unwrap(), head, "query checks never publish");
+    assert_eq!(book_head(&f.book), head, "query checks never publish");
 }
 
 #[test]
@@ -955,7 +959,7 @@ fn historical_query_authority_binds_native_reads_certification_and_typed_replay(
         "sales",
         10_000,
     ));
-    let pin = f.book.head().unwrap();
+    let pin = book_head(&f.book);
     let statement = format!(
         "MATCH (l:Leg) RETURN COUNT(*) AS legs AS KNOWN AT {}",
         pin.0
@@ -992,7 +996,7 @@ fn historical_query_authority_binds_native_reads_certification_and_typed_replay(
     // The current graph now differs. Both certificate versions and a fresh
     // native query still read the selected old snapshot under current authority.
     f.post(f.proposal("later-invoice", "2026-03-02", f.usd, "ar", "sales", 4_000));
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     assert_eq!(
         f.book
             .query_native(&cap(&["read"]), &native, head, None)
@@ -1104,7 +1108,7 @@ fn historical_query_authority_binds_native_reads_certification_and_typed_replay(
         "Native cannot smuggle a second sequence past the authorized binding"
     );
     assert_eq!(
-        f.book.head().unwrap(),
+        book_head(&f.book),
         head,
         "read-only operations do not publish"
     );
@@ -1121,7 +1125,7 @@ fn historical_query_authority_expires_and_revokes_at_the_current_head() {
         "sales",
         10_000,
     ));
-    let pin = f.book.head().unwrap();
+    let pin = book_head(&f.book);
     let statement = format!(
         "MATCH (l:Leg) RETURN COUNT(*) AS legs AS KNOWN AT {}",
         pin.0
@@ -1148,7 +1152,7 @@ fn historical_query_authority_expires_and_revokes_at_the_current_head() {
         )
         .unwrap()
         .unwrap();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     for (capability, expected) in [(&expiring, "FA-REF-014"), (&pinned, "FA-REF-023")] {
         assert_eq!(
             f.book
@@ -1176,5 +1180,5 @@ fn historical_query_authority_expires_and_revokes_at_the_current_head() {
             expected
         );
     }
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 }

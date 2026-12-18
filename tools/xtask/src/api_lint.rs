@@ -73,10 +73,9 @@ const NON_READ_BOOK_HELPERS: &[&str] = &[
 ];
 
 /// Frozen ratchet list of pre-existing unscoped `&self` fallible methods on
-/// `impl Book` (`fa-zc5w`). Adding a new unscoped read fails the lint;
-/// removing/migrating an entry without deleting it from this list also fails
-/// the lint so the list can only shrink toward zero.
-const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &["head"];
+/// `impl Book` (`fa-zc5w`). All 55 legacy unscoped reads have been eliminated
+/// (Mission 55); adding any unscoped read fails the lint.
+const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[];
 
 /// Strip comments and string/char literals while preserving line numbers so
 /// structural brace matching and signature scanning cannot be fooled by
@@ -557,9 +556,9 @@ mod tests {
             scoped >= 180,
             "expected at least 180 capability-gated Book reads, got {scoped}"
         );
-        assert!(
-            legacy > 0 && legacy <= 80,
-            "expected legacy unscoped Book read ratchet <= 80, got {legacy}"
+        assert_eq!(
+            legacy, 0,
+            "all legacy unscoped Book reads have been eliminated (Mission 55); got {legacy}"
         );
 
         // Planted negative 1: a new pub Book read without a Capability parameter MUST fail.

@@ -2,6 +2,11 @@
 
 use super::*;
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    let cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&cap).unwrap().unwrap()
+}
+
 /// Body for pinned `book::tests::directory_book_accepts_a_relative_host_path_without_changing_cwd`.
 pub(super) fn run_directory_book_accepts_a_relative_host_path_without_changing_cwd() {
     // UnixVfs refuses `..` at rename. Run the relative-path operation
@@ -41,11 +46,11 @@ pub(super) fn run_directory_book_accepts_a_relative_host_path_without_changing_c
                 .unwrap(),
             fa_journal::DocumentRead::Full(first)
         );
-        let head = book.head().unwrap();
+        let head = book_head(&book);
         drop(book);
         std::env::set_current_dir(&original).unwrap();
         let mut book = Book::open_dir(relative, keys, Entropy::deterministic(31)).unwrap();
-        assert_eq!(book.head().unwrap(), head);
+        assert_eq!(book_head(&book), head);
         let moved = original.join("after-open");
         std::fs::create_dir(&moved).unwrap();
         std::env::set_current_dir(&moved).unwrap();
@@ -88,7 +93,7 @@ pub(super) fn run_directory_book_accepts_a_relative_host_path_without_changing_c
     let mut reopened = Book::open_dir(&dir.join("nested/book"), keys, Entropy::deterministic(31))
         .expect("the child created a reopenable book under its relative path");
     assert_eq!(reopened.context().book_id, Id128([0x64; 16]));
-    assert!(reopened.head().unwrap().0 > 0);
+    assert!(book_head(&reopened).0 > 0);
     for byte in *b"co" {
         let source = document(byte);
         assert_eq!(
@@ -339,7 +344,7 @@ fn checkpoint_requires_its_holder_witness_authority_and_current_capability() {
         Entropy::deterministic(45),
     )
     .unwrap();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let principal = VId(45);
     let witness = PolicyCapability::embedded(principal, &["witness"]).unwrap();
     let reader = PolicyCapability::embedded(principal, &["read"]).unwrap();
@@ -353,7 +358,7 @@ fn checkpoint_requires_its_holder_witness_authority_and_current_capability() {
     ] {
         let refusal = book.checkpoint(actor, &cap).unwrap().unwrap_err();
         assert_eq!((refusal.code, refusal.exit), (code, 7));
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
     }
     let acc_reader = PolicyCapability::embedded(principal, &["read"]).unwrap();
     assert!(
@@ -392,10 +397,10 @@ fn checkpoint_requires_its_holder_witness_authority_and_current_capability() {
     }))
     .unwrap()
     .expect("revoked");
-    let revoked_at = book.head().unwrap();
+    let revoked_at = book_head(&book);
     let refusal = book.checkpoint(principal, &witness).unwrap().unwrap_err();
     assert_eq!((refusal.code, refusal.exit), ("FA-REF-023", 7));
-    assert_eq!(book.head().unwrap(), revoked_at);
+    assert_eq!(book_head(&book), revoked_at);
     let renewed = PolicyCapability::embedded(principal, &["witness", "read"]).unwrap();
     book.checkpoint(principal, &renewed).unwrap().unwrap();
     assert_eq!(
@@ -444,7 +449,7 @@ fn register_maintenance_with_caller_context_preserves_cancellation_and_exact_fol
     .unwrap();
     let expected = book.fold_period(&reader, period).unwrap().unwrap();
     assert_eq!(expected.entries, 2);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let lagged = book.verify_registers(&reader, period).unwrap().unwrap();
     assert!(lagged.stale);
     assert!(lagged.lag_entries > 0);
@@ -455,7 +460,7 @@ fn register_maintenance_with_caller_context_preserves_cancellation_and_exact_fol
         runtime.block_on(book.advance_registers_with(&cancelled, principal, &capability, period)),
         Err(BookError::Context(_))
     ));
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     assert_eq!(
         book.verify_registers(&reader, period).unwrap().unwrap(),
         lagged
@@ -474,14 +479,14 @@ fn register_maintenance_with_caller_context_preserves_cancellation_and_exact_fol
     let verified = book.verify_registers(&reader, period).unwrap().unwrap();
     assert!(verified.is_green(), "{verified:?}");
     assert_eq!(verified.verified_through, Some(resumed.through));
-    let published_at = book.head().unwrap();
+    let published_at = book_head(&book);
     let repeated = runtime
         .block_on(book.advance_registers_with(&root, principal, &capability, period))
         .unwrap()
         .unwrap();
     assert!(!repeated.wrote);
     assert_eq!(repeated.fold, expected);
-    assert_eq!(book.head().unwrap(), published_at);
+    assert_eq!(book_head(&book), published_at);
     assert!(book.latest_tick(&capability).unwrap().unwrap().is_none());
 }
 
@@ -533,7 +538,7 @@ fn register_maintenance_requires_explicit_current_whole_book_authority() {
         )
         .unwrap()
         .unwrap();
-        let before = book.head().unwrap();
+        let before = book_head(&book);
         let reader = Capability::embedded(principal, &["read", "verify"]).unwrap();
         let expected = book.fold_period(&reader, period).unwrap().unwrap();
         assert_eq!(expected.entries, 1, "{name}");
@@ -598,7 +603,7 @@ fn register_maintenance_requires_explicit_current_whole_book_authority() {
             ),
         ] {
             let result = write(&mut book, actor, &capability, period).unwrap();
-            assert_eq!(book.head().unwrap(), before, "{name}: {case}");
+            assert_eq!(book_head(&book), before, "{name}: {case}");
             assert_eq!(
                 book.fold_period(&reader, period).unwrap().unwrap(),
                 expected,
@@ -615,7 +620,7 @@ fn register_maintenance_requires_explicit_current_whole_book_authority() {
             .unwrap()
             .unwrap();
         assert_eq!(maintained, expected, "{name}");
-        let published_at = book.head().unwrap();
+        let published_at = book_head(&book);
         assert!(published_at > before, "{name}: real publication");
         assert!(
             book.verify_registers(&reader, period)
@@ -633,7 +638,7 @@ fn register_maintenance_requires_explicit_current_whole_book_authority() {
         };
         assert_eq!(balance.unit_totals[&usd.0], (150_000, 150_000), "{name}");
         assert_eq!(
-            book.head().unwrap(),
+            book_head(&book),
             published_at,
             "{name}: verify is read-only"
         );
@@ -643,7 +648,7 @@ fn register_maintenance_requires_explicit_current_whole_book_authority() {
             .unwrap();
         assert!(!repeated.wrote, "{name}: already-current advance");
         assert_eq!(repeated.fold, expected, "{name}");
-        assert_eq!(book.head().unwrap(), published_at, "{name}: no-op retry");
+        assert_eq!(book_head(&book), published_at, "{name}: no-op retry");
 
         let revocation = fa_journal::RevocationRequest {
             capability: issuer,
@@ -659,9 +664,9 @@ fn register_maintenance_requires_explicit_current_whole_book_authority() {
         }))
         .unwrap()
         .unwrap();
-        let revoked_at = book.head().unwrap();
+        let revoked_at = book_head(&book);
         let result = write(&mut book, principal, &issued, period).unwrap();
-        assert_eq!(book.head().unwrap(), revoked_at, "{name}: revoked");
+        assert_eq!(book_head(&book), revoked_at, "{name}: revoked");
         let refusal = result.unwrap_err();
         assert_eq!((refusal.code, refusal.exit), ("FA-REF-023", 7), "{name}");
         assert!(
@@ -671,11 +676,7 @@ fn register_maintenance_requires_explicit_current_whole_book_authority() {
                 .is_green(),
             "{name}"
         );
-        assert_eq!(
-            book.head().unwrap(),
-            revoked_at,
-            "{name}: verify is read-only"
-        );
+        assert_eq!(book_head(&book), revoked_at, "{name}: verify is read-only");
     }
 }
 
@@ -776,7 +777,7 @@ fn authorized_head_reads_use_maintained_cells_and_preserve_history_and_scope() {
     )
     .unwrap()
     .unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let literal_stock = book
         .trial_balance_at(&read_cap, &periods, Some(head))
@@ -888,7 +889,7 @@ fn authorized_head_reads_use_maintained_cells_and_preserve_history_and_scope() {
             .unwrap(),
         historical
     );
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     assert_eq!(snapshot(&book), before);
 
     // Reject a damaged cell, then recover from the independently validated
@@ -910,7 +911,7 @@ fn authorized_head_reads_use_maintained_cells_and_preserve_history_and_scope() {
     );
     with_store!(&mut book.store, core => book.runtime.block_on(core.db.write(&contexts.commit(), change)))
         .unwrap();
-    let damaged_at = book.head().unwrap();
+    let damaged_at = book_head(&book);
     let context = book.context().clone();
     let query = contexts.query();
     query.checkpoint().unwrap();
@@ -959,7 +960,7 @@ fn authorized_head_reads_use_maintained_cells_and_preserve_history_and_scope() {
             literal.canonical_bytes().unwrap()
         );
     }
-    assert_eq!(book.head().unwrap(), damaged_at);
+    assert_eq!(book_head(&book), damaged_at);
     assert_eq!(snapshot(&book), before);
 
     // When the disposable checkpoint pointer is also unusable, both report
@@ -973,7 +974,7 @@ fn authorized_head_reads_use_maintained_cells_and_preserve_history_and_scope() {
     );
     with_store!(&mut book.store, core => book.runtime.block_on(core.db.write(&contexts.commit(), change)))
         .unwrap();
-    let damaged_at = book.head().unwrap();
+    let damaged_at = book_head(&book);
     let before = snapshot(&book);
     let scope = book.read_scope(principal, &reader).unwrap().unwrap();
     for (report, served) in [
@@ -984,7 +985,7 @@ fn authorized_head_reads_use_maintained_cells_and_preserve_history_and_scope() {
         assert_eq!(report.known_at, damaged_at);
         assert_eq!(report.unit_totals[&usd.0], (300_000, 300_000));
     }
-    assert_eq!(book.head().unwrap(), damaged_at);
+    assert_eq!(book_head(&book), damaged_at);
     assert_eq!(snapshot(&book), before);
 }
 
@@ -1006,7 +1007,7 @@ fn authorized_historical_reports_pin_cache_tail_and_authority_to_the_selected_pr
         retrieved_by: principal,
         bytes: b"INVOICE (facade fixture source document)".to_vec(),
     };
-    let before_cache = book.head().unwrap();
+    let before_cache = book_head(&book);
     let advance = book
         .advance_registers(principal, &maintenance_capability(principal), &periods[0])
         .unwrap()
@@ -1131,7 +1132,7 @@ fn authorized_historical_reports_pin_cache_tail_and_authority_to_the_selected_pr
     );
     with_store!(&mut book.store, core => book.runtime.block_on(core.db.write(&contexts.commit(), damage)))
         .unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let snapshot = || {
         contexts
             .query()
@@ -1175,7 +1176,7 @@ fn authorized_historical_reports_pin_cache_tail_and_authority_to_the_selected_pr
         matches!(served, Served::Literal(ref reason) if reason.contains("`periods` caveat")),
         "{served:?}"
     );
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     assert_eq!(snapshot(), before, "historical reads must write no repair");
 }
 
@@ -1350,7 +1351,7 @@ fn scoped_reads_refuse_before_construction_and_a_revoked_token_never_reads_histo
 
     // Historical selectors never resurrect authority: expired or revoked
     // now, the token reads nothing, not even the frontier before its end.
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let expired = reader.clone().expiring_at(head);
     let r = book.read_scope(principal, &expired).unwrap().unwrap_err();
     assert_eq!((r.code, r.exit), ("FA-REF-014", 7));
@@ -1406,7 +1407,7 @@ fn bundles_require_produce_and_verify_with_the_book_key() {
     );
     let witness = PolicyCapability::embedded(principal, &["witness"]).unwrap();
     let published = book.checkpoint(principal, &witness).unwrap().unwrap();
-    let at = book.head().unwrap();
+    let at = book_head(&book);
     for (actor, cap, code) in [
         (principal, witness, "FA-REF-011"),
         (VId(48), producer.clone(), "FA-REF-011"),
@@ -1496,7 +1497,7 @@ fn bundles_judge_current_integrity_reach_before_selecting_historical_states() {
     .unwrap()
     .unwrap();
     let second = book.checkpoint(principal, &witness).unwrap().unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let cash = account_vid(book.context().book_id, "1000");
     let interval = |to: i32, balance: Option<Option<i32>>| fa_notary::BundleRequest {
         scope: fa_notary::BundleScope::Index(fa_notary::ScopeRequest::Account {
@@ -1611,7 +1612,7 @@ fn bundles_judge_current_integrity_reach_before_selecting_historical_states() {
         assert!(verified.verified(), "{:#?}", verified.checks);
     }
     assert_eq!(
-        book.head().unwrap(),
+        book_head(&book),
         head,
         "exports and refusals publish nothing"
     );
@@ -1648,7 +1649,7 @@ fn retiring_an_embedded_signing_key_refuses_prepared_and_new_signatures() {
         bytes: key.sign(&fa_policy::principal_key::approval_message(&digest)),
     };
 
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let retire = |book: &mut Book, signer: &fa_notary::SigningKey| {
         book.retire_principal_key(
             capability.clone(),
@@ -1661,7 +1662,7 @@ fn retiring_an_embedded_signing_key_refuses_prepared_and_new_signatures() {
     };
     let refusal = retire(&mut book, &wrong_key).unwrap_err();
     assert_eq!(refusal.code, fa_journal::refusal::code::PRINCIPAL_KEY);
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 
     let retired = retire(&mut book, &key).unwrap();
     assert!(!retired.already_recorded);
@@ -1693,7 +1694,7 @@ fn retiring_an_embedded_signing_key_refuses_prepared_and_new_signatures() {
         assert_eq!(refusal.code, fa_journal::refusal::code::APPROVAL_SIGNATURE);
         assert!(refusal.message.contains("retired"));
     }
-    assert_eq!(book.head().unwrap(), retired.recorded_at);
+    assert_eq!(book_head(&book), retired.recorded_at);
 }
 
 #[test]
@@ -1746,7 +1747,7 @@ fn principal_key_history_applies_the_same_admission_to_async_and_sync_reads() {
         assert_eq!(synchronous.code, asynchronous.code);
         assert_eq!(asynchronous.exit, fa_journal::exit::SAFETY);
     }
-    assert_eq!(book.head().unwrap(), registered.recorded_at);
+    assert_eq!(book_head(&book), registered.recorded_at);
 }
 
 #[test]
@@ -1914,7 +1915,7 @@ fn production_format_refusals_assign_no_bates_and_preserve_the_journal() {
                 .unwrap()
                 .unwrap();
         }
-        let before = book.head().unwrap();
+        let before = book_head(&book);
         let profile = book
             .production(&producer, matter)
             .unwrap()
@@ -1936,7 +1937,7 @@ fn production_format_refusals_assign_no_bates_and_preserve_the_journal() {
             .unwrap_err();
         assert_eq!((refusal.code, refusal.exit), ("FA-REF-100", 2));
         assert!(refusal.message.contains(message), "{matter}: {refusal:?}");
-        assert_eq!(book.head().unwrap(), before, "{matter}");
+        assert_eq!(book_head(&book), before, "{matter}");
         assert_eq!(
             book.production(&producer, matter)
                 .unwrap()
@@ -1968,14 +1969,14 @@ fn production_format_refusals_assign_no_bates_and_preserve_the_journal() {
             .unwrap()
             .unwrap();
         assert_eq!(produced.ranges[0].range.start, 41);
-        let before = book.head().unwrap();
+        let before = book_head(&book);
         let refusal = book
             .production_volume(&producer, &produced, &claims, "VOL001")
             .unwrap()
             .unwrap_err();
         assert_eq!((refusal.code, refusal.exit), ("FA-REF-100", 2));
         assert!(refusal.message.contains("path separator"));
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
     }
 
     book.open_production(
@@ -1996,7 +1997,7 @@ fn production_format_refusals_assign_no_bates_and_preserve_the_journal() {
     book.mark_exhibit(producer.clone(), "representable-matter", document, "Px-12")
         .unwrap()
         .unwrap();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let (produced, rendered) = book
         .produce_volume(
             &producer,
@@ -2009,7 +2010,7 @@ fn production_format_refusals_assign_no_bates_and_preserve_the_journal() {
         )
         .unwrap()
         .unwrap();
-    assert!(book.head().unwrap() > before);
+    assert!(book_head(&book) > before);
     assert_eq!(rendered.records[0].bates.start_number, 41);
     assert!(produced.next_bates > 41);
     assert!(!rendered.natives.is_empty());
@@ -2017,14 +2018,14 @@ fn production_format_refusals_assign_no_bates_and_preserve_the_journal() {
         fa_formats::load_file::parse_concordance_dat(rendered.dat.as_ref().unwrap()).unwrap(),
         rendered.records
     );
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     assert_eq!(
         book.production_volume(&producer, &produced, &claims, "VOL001")
             .unwrap()
             .unwrap(),
         rendered
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }
 
 #[test]
@@ -2082,7 +2083,7 @@ fn production_volumes_judge_scope_and_current_authority_before_matter_reads() {
         balances: Vec::new(),
         inline_documents: false,
     };
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let mut denied: Vec<_> = proof_scope_denials(&producer, day, before)
         .into_iter()
         .map(|(caveat, capability)| (Some(caveat), capability, "FA-REF-011"))
@@ -2142,11 +2143,7 @@ fn production_volumes_judge_scope_and_current_authority_before_matter_reads() {
             }
         }
     }
-    assert_eq!(
-        book.head().unwrap(),
-        before,
-        "refusal assigns no Bates numbers"
-    );
+    assert_eq!(book_head(&book), before, "refusal assigns no Bates numbers");
 }
 
 fn proof_scope_denials(
@@ -2200,7 +2197,7 @@ fn proof_exports_require_whole_book_scope_before_checkpoint_selection() {
     .unwrap()
     .unwrap();
     let second = book.checkpoint(principal, &witness).unwrap().unwrap();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let producer = Capability::embedded(principal, &["read", "produce"]).unwrap();
     let book_scoped = producer
         .clone()
@@ -2337,7 +2334,7 @@ fn proof_exports_require_whole_book_scope_before_checkpoint_selection() {
         assert_eq!(refusal, absent);
     }
     assert_eq!(
-        book.head().unwrap(),
+        book_head(&book),
         before,
         "export and refusal publish nothing"
     );
@@ -2357,7 +2354,7 @@ fn checkpoint_witnesses_judge_scope_before_inputs_or_signatures() {
         .for_books(&[book.context().book_id])
         .unwrap();
     let published = book.checkpoint(principal, &witness).unwrap().unwrap();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let key = fa_notary::SigningKey::from_seed(&[0x76; 32]);
     let request = crate::WitnessRequest {
         state: Some(published.stored.oid),
@@ -2403,7 +2400,7 @@ fn checkpoint_witnesses_judge_scope_before_inputs_or_signatures() {
         }
     }
     assert_eq!(
-        book.head().unwrap(),
+        book_head(&book),
         before,
         "cosigning and refusal publish nothing"
     );

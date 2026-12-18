@@ -301,18 +301,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         let seq = scope.admit_whole_book(requested)??;
-        if requested.is_some() {
-            let head = book.head()?;
-            if seq > head {
-                return Err(Fail::Refusal(fa_journal::Refusal::new(
-                    fa_journal::refusal::code::STRUCTURE,
-                    fa_journal::exit::USAGE,
-                    format!("known-at {} is beyond the book head {}", seq.0, head.0),
-                    "plan §7.5 (recorded/effective report coordinates)",
-                    "select a retained known-at frontier at or before the book head",
-                )));
-            }
-        }
+        crate::cli::reject_future_whole_book_prefix(book, &capability, requested.map(|_| seq))?;
         requested_at = requested;
         Ok(())
     })?;
@@ -379,18 +368,7 @@ fn register(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         let seq = scope.admit_whole_book(requested)??;
-        if requested.is_some() {
-            let head = book.head()?;
-            if seq > head {
-                return Err(Fail::Refusal(fa_journal::Refusal::new(
-                    fa_journal::refusal::code::STRUCTURE,
-                    fa_journal::exit::USAGE,
-                    format!("known-at {} is beyond the book head {}", seq.0, head.0),
-                    "plan §7.5 (recorded/effective report coordinates)",
-                    "select a retained known-at frontier at or before the book head",
-                )));
-            }
-        }
+        crate::cli::reject_future_whole_book_prefix(book, &capability, requested.map(|_| seq))?;
         requested_at = requested;
         Ok(())
     })?;

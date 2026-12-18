@@ -292,16 +292,17 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 }
             }
         };
-        if req.is_some() {
-            let head = book.head()?;
-            if seq > head {
-                return Err(Fail::Book(fa::BookError::Registers(
-                    fa_registers::RegisterError::InvalidSelection(format!(
-                        "known-at sequence {} is beyond book head {}",
-                        seq.0, head.0
-                    )),
-                )));
-            }
+        if req.is_some()
+            && let crate::cli::RecordedSeqCheck::BeyondHead(head) =
+                crate::cli::check_recorded_seq_not_future(book, &capability, seq)?
+        {
+            let msg = match head {
+                Some(head) => format!("known-at sequence {} is beyond book head {}", seq.0, head.0),
+                None => format!("known-at sequence {} is beyond book head", seq.0),
+            };
+            return Err(Fail::Book(fa::BookError::Registers(
+                fa_registers::RegisterError::InvalidSelection(msg),
+            )));
         }
         requested = Some(req);
         Ok(())

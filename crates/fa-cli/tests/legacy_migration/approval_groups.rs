@@ -284,7 +284,8 @@ fn approval_groups_recheck_current_authority_between_members_and_before_retry() 
         &["issue_capability", "approve"],
     )
     .unwrap();
-    let before_issue = book.head().unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let before_issue = book.head(&read_cap).unwrap().unwrap();
     let secret = [0x49; 32];
     let capability = Capability::new(
         fa_model::principal_vid("expiry-reviewer"),

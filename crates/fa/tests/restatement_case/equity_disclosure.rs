@@ -24,7 +24,7 @@ pub(super) fn prepare(
         distribution_accounts: Vec::new(),
     };
     let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(book);
     let (request, report) = book
         .case_equity_diff(PRINCIPAL, &read, 1, &selection)
         .unwrap()
@@ -47,7 +47,7 @@ pub(super) fn prepare(
     assert_eq!(row("issuances").delta, 0);
     assert_eq!(row("equity_tie_out_residual").delta, 0);
     assert_eq!(
-        book.head().unwrap(),
+        book_head(book),
         head,
         "Read alone computes without publishing"
     );
@@ -83,7 +83,7 @@ pub(super) fn prepare(
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, code::CASE_STATEMENT_DIFF, "{refusal:?}");
-        assert_eq!(book.head().unwrap(), head);
+        assert_eq!(book_head(book), head);
     }
     let denied = book
         .case_equity_diff_request(
@@ -163,7 +163,7 @@ pub(super) fn prepare(
         certificate: digest,
         expected: request,
     };
-    let head = book.head().unwrap();
+    let head = book_head(book);
     let mut wrong_after = attachment.clone();
     wrong_after.expected.after = head;
     let mut wrong_before = attachment.clone();
@@ -203,7 +203,7 @@ pub(super) fn prepare(
             .unwrap_err();
         assert_eq!(refusal.code, code::CASE_STATEMENT_DIFF, "{refusal:?}");
         assert_eq!(
-            book.head().unwrap(),
+            book_head(book),
             head,
             "invalid supplemental evidence writes nothing"
         );
@@ -234,7 +234,7 @@ pub(super) fn prepare(
         .unwrap()
         .unwrap_err();
     assert_eq!(denied.code, "FA-REF-011");
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(book), head);
     attachment
 }
 

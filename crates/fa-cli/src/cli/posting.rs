@@ -807,7 +807,7 @@ pub(crate) fn submit_post_batch(
         return batch_plan::emit(out, book, files, args, &plan, &capability);
     }
     let posted = book.post_batch(batch, &capability)??;
-    out.at_book(book)?;
+    out.at_write(book, posted.recorded_at, posted.already_recorded)?;
     let members_json: Vec<Json> = posted
         .entries
         .iter()
@@ -2574,7 +2574,11 @@ pub(crate) fn post_document(
             )
         }
     };
-    out.at_book(&book)?;
+    out.at_write(
+        &book,
+        posted.recorded_at(),
+        matches!(posted, fa_journal::Posted::AlreadyRecorded { .. }),
+    )?;
     emit_posted(
         out,
         posted,
@@ -2821,7 +2825,11 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         return emit_post_plan(out, &book, &ctx.files, args, &plan, &capability);
     }
     let posted = book.commit_plan(plan, &capability)??;
-    out.at_book(&book)?;
+    out.at_write(
+        &book,
+        posted.recorded_at(),
+        matches!(posted, fa_journal::Posted::AlreadyRecorded { .. }),
+    )?;
     let amounts = balancing_review_amounts(&book, review.proposal())?;
     emit_posted(out, posted, &class_name, false, None, amounts)
 }

@@ -110,20 +110,24 @@ pub(crate) fn match_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .map_err(|denied| Fail::Refusal(fa_journal::policy::refusal(&denied)))?;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         book.read_scope(capability.holder(), &capability)??;
-        if let Some(at) = known_at {
-            let head = book.head()?;
-            if at > head {
-                return Err(Fail::Refusal(fa_journal::Refusal::new(
-                    fa_journal::refusal::code::STRUCTURE,
-                    fa_journal::exit::USAGE,
-                    format!(
-                        "known-at {} exceeds the current recorded head {}",
-                        at.0, head.0
-                    ),
-                    "plan §9.5 / §10.4 (advisory three-way matching over retained purchase evidence)",
-                    "select HEAD or an existing recorded sequence",
-                )));
-            }
+        if let Some(at) = known_at
+            && let crate::cli::RecordedSeqCheck::BeyondHead(head) =
+                crate::cli::check_recorded_seq_not_future(book, &capability, at)?
+        {
+            let msg = match head {
+                Some(head) => format!(
+                    "known-at {} exceeds the current recorded head {}",
+                    at.0, head.0
+                ),
+                None => format!("known-at {} exceeds the current recorded head", at.0),
+            };
+            return Err(Fail::Refusal(fa_journal::Refusal::new(
+                fa_journal::refusal::code::STRUCTURE,
+                fa_journal::exit::USAGE,
+                msg,
+                "plan §9.5 / §10.4 (advisory three-way matching over retained purchase evidence)",
+                "select HEAD or an existing recorded sequence",
+            )));
         }
         Ok(())
     })?;

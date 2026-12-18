@@ -211,7 +211,11 @@ pub(super) fn emit_draft_members(
     planned: &fa_journal::DraftPlanned,
     operation: &str,
 ) -> Result<(), Fail> {
-    out.at_book(book)?;
+    out.at_write(
+        book,
+        planned.recorded.recorded_at,
+        planned.recorded.already_recorded,
+    )?;
     let preview = planned.plan.as_ref();
     let start = preview
         .map(|preview| {
@@ -510,8 +514,7 @@ pub(crate) fn emit(
             "\nComplete canonical plan bytes (hex):\n{encoded}"
         ));
     }
-    out.at_book(book)?;
-    out.known_at(certificate.snapshot_seq);
+    out.at_prefix(book, certificate.snapshot_seq);
     out.event_with_actions(
         "batch_plan",
         vec![
@@ -648,7 +651,8 @@ pub(super) fn commit(ctx: &mut Ctx<'_>, args: &Args, plan: BatchPlan) -> Result<
             ])
         })
         .collect();
-    ctx.out.at_book(&book)?;
+    ctx.out
+        .at_write(&book, posted.recorded_at, posted.already_recorded)?;
     ctx.out.event(
         "batch_plan_committed",
         vec![

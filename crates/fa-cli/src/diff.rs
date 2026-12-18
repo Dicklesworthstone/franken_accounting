@@ -106,19 +106,28 @@ pub(crate) fn diff_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         admit_whole_book_read(book, &capability, &[], "diffing the ledger")?;
         let (to, to_time) = frontier(args, "--to", book, &capability)?;
         let (from_opt, _) = frontier(args, "--from", book, &capability)?;
-        let head = book.head()?;
         for seq in [from_opt, to].into_iter().flatten() {
-            if seq > head {
+            if let crate::cli::RecordedSeqCheck::BeyondHead(head) =
+                crate::cli::check_recorded_seq_not_future(book, &capability, seq)?
+            {
+                let msg = match head {
+                    Some(head) => {
+                        format!("known-at sequence {} is beyond book head {}", seq.0, head.0)
+                    }
+                    None => format!("known-at sequence {} is beyond book head", seq.0),
+                };
                 return Err(Fail::Book(fa::BookError::Registers(
-                    fa_registers::RegisterError::InvalidSelection(format!(
-                        "known-at sequence {} is beyond book head {}",
-                        seq.0, head.0
-                    )),
+                    fa_registers::RegisterError::InvalidSelection(msg),
                 )));
             }
         }
-        let from_cmp = from_opt.unwrap_or(head);
-        let to_cmp = to.unwrap_or(head);
+        let (from_cmp, to_cmp) = match (from_opt, to) {
+            (Some(from), Some(to)) => (from, to),
+            _ => {
+                let head = book.head(&capability)??;
+                (from_opt.unwrap_or(head), to.unwrap_or(head))
+            }
+        };
         if from_cmp > to_cmp {
             return Err(Fail::Book(fa::BookError::Registers(
                 fa_registers::RegisterError::InvalidSelection(format!(
@@ -144,7 +153,7 @@ pub(crate) fn diff_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let from = match from_opt {
         Some(seq) => seq,
-        None => book.head()?,
+        None => book.head(&capability)??,
     };
     let diff = book.ledger_diff(&capability, &selection, from, to)??;
     // The envelope's coordinate is the `--to` read: its retained tick

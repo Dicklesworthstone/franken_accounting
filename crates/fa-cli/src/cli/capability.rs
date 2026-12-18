@@ -141,7 +141,8 @@ pub(super) fn capability_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
             let description = args.flag("--description").unwrap_or(&default_desc);
             let revoked =
                 book.revoke_capability(capability, revoked_commitment, date, &key, description)??;
-            ctx.out.at_book(&book)?;
+            ctx.out
+                .at_write(&book, revoked.recorded_at, revoked.already_recorded)?;
             ctx.out.event(
                 "capability_revoked",
                 vec![
@@ -568,7 +569,8 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "capability token",
             "--out",
         )?;
-        ctx.out.at_book(&book)?;
+        ctx.out
+            .at_write(&book, recorded.recorded_at, recorded.already_recorded)?;
         ctx.out.event(
             "capability_issued",
             vec![
@@ -976,7 +978,8 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "capability token",
         "--out",
     )?;
-    ctx.out.at_book(&book)?;
+    ctx.out
+        .at_write(&book, recorded.recorded_at, recorded.already_recorded)?;
     ctx.out.event(
         "capability_issued",
         vec![

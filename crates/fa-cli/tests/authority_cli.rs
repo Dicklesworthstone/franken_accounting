@@ -11,6 +11,11 @@ use fa_cli::cli::{Books, Captured, Files, Stdin, run_with_authority};
 use fa_cli::json::{self, Json};
 use fa_cli::verbs::registry;
 
+fn book_head(book: &fa::Book) -> fgdb_types::CommitSeq {
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&read_cap).unwrap().unwrap()
+}
+
 fn fixture() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
@@ -506,7 +511,7 @@ fn revoked_report_and_evidence_authority_cannot_disclose_book_or_instant_metadat
 
     // An admitted caller gets the explicit unsupported-format refusal and
     // real resolution evidence. After revocation even that evidence is hidden.
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let (exit, allowed) = held(
         &mut book,
         &[
@@ -542,7 +547,7 @@ fn revoked_report_and_evidence_authority_cannot_disclose_book_or_instant_metadat
     assert_eq!(access[0].record.principal_name, "report-preparer");
     assert_eq!(access[0].observed_at, before);
     assert_eq!(access[0].recorded_at.0, before.0 + 1);
-    assert_eq!(book.head().unwrap(), access[0].recorded_at);
+    assert_eq!(book_head(&book), access[0].recorded_at);
 
     // With live authority the same contained file reaches certificate
     // decoding; after revocation its malformed contents must remain unread.
@@ -550,7 +555,7 @@ fn revoked_report_and_evidence_authority_cannot_disclose_book_or_instant_metadat
         vec!["replay", "supplied.cert", "--json"],
         vec!["certificate", "status", "supplied.cert", "--json"],
     ] {
-        let before_attempt = book.head().unwrap();
+        let before_attempt = book_head(&book);
         let (exit, allowed) = held(&mut book, &argv);
         assert_eq!(exit, 8, "argv={argv:?}\n{allowed:?}");
         let allowed = event(&authority, &allowed);
@@ -571,7 +576,7 @@ fn revoked_report_and_evidence_authority_cannot_disclose_book_or_instant_metadat
         assert_eq!(access[0].record.principal_name, "report-preparer");
         assert_eq!(access[0].observed_at, before_attempt);
         assert_eq!(access[0].recorded_at.0, before_attempt.0 + 1);
-        assert_eq!(book.head().unwrap(), access[0].recorded_at);
+        assert_eq!(book_head(&book), access[0].recorded_at);
     }
 
     book.revoke_capability(
@@ -583,7 +588,7 @@ fn revoked_report_and_evidence_authority_cannot_disclose_book_or_instant_metadat
     )
     .unwrap()
     .unwrap();
-    let revoked_head = book.head().unwrap();
+    let revoked_head = book_head(&book);
     let historical = lower.recorded_at.0.to_string();
     let mut commands = Vec::new();
     for mode in [
@@ -711,7 +716,7 @@ fn revoked_report_and_evidence_authority_cannot_disclose_book_or_instant_metadat
             Some("FA-REF-023"),
             "argv={argv:?}\n{denied:?}",
         );
-        assert_eq!(book.head().unwrap(), revoked_head);
+        assert_eq!(book_head(&book), revoked_head);
         assert!(!dir.join("unwritten.cert").exists());
     }
 }
@@ -912,7 +917,7 @@ fn external_subledger_inputs_respect_launch_and_daemon_files_roots() {
     )
     .unwrap();
     let authority = no_files.clone().with_files(Some(allowed.clone())).unwrap();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     for operation in ["detail", "feed", "manifest"] {
         let argv = |path: &str| {
             let mut args = vec!["subledger", operation, "--input", path, "--json"];
@@ -977,7 +982,7 @@ fn external_subledger_inputs_respect_launch_and_daemon_files_roots() {
             "{operation}: inline sources require no host filesystem grant"
         );
     }
-    assert_eq!(book.head().unwrap(), before, "preflight publishes nothing");
+    assert_eq!(book_head(&book), before, "preflight publishes nothing");
     assert_eq!(std::fs::read(&outside).unwrap(), CONTENT);
     assert_eq!(std::fs::read(allowed.join("inside.json")).unwrap(), CONTENT);
 }
@@ -1115,7 +1120,7 @@ fn case_equity_request_paths_respect_launch_and_daemon_files_roots() {
     let token = CapabilityToken::new("equity-path-operator", capability, secret).unwrap();
     let no_files = LaunchAuthority::from_operator_token(book_dir.clone(), None, &token).unwrap();
     let authority = no_files.clone().with_files(Some(allowed.clone())).unwrap();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
 
     for (flag, inside, escape) in [
         ("--equity-request", "inside.request", "../outside.request"),
@@ -1217,7 +1222,7 @@ fn case_equity_request_paths_respect_launch_and_daemon_files_roots() {
         )
         .is_ok()
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     assert_eq!(std::fs::read(&outside).unwrap(), CONTENT);
     assert_eq!(
         std::fs::read(allowed.join("inside.request")).unwrap(),
@@ -1632,7 +1637,7 @@ mod source_draft_tests {
             };
             let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
             self.book
-                .query_native(&read_cap, &query, self.book.head().unwrap(), None)
+                .query_native(&read_cap, &query, book_head(&self.book), None)
                 .unwrap()
                 .unwrap()
         }
@@ -1665,7 +1670,7 @@ mod source_draft_tests {
             );
             assert_eq!(access.observed_at, before);
             assert_eq!(access.recorded_at.0, before.0 + 1);
-            assert_eq!(self.book.head().unwrap(), access.recorded_at);
+            assert_eq!(book_head(&self.book), access.recorded_at);
             assert_eq!(
                 self.journal().rows,
                 journal.rows,
@@ -1942,22 +1947,22 @@ mod source_draft_tests {
                 assert_ne!(undo.side, original.side);
                 assert!(undo.settles.is_empty());
             }
-            let after_plan = f.book.head().unwrap();
+            let after_plan = book_head(&f.book);
             let (exit, retry) = f.bound(&authority, &argv, None);
             assert_eq!(exit, 0, "{retry:?}");
             assert_eq!(text(field(&retry, "data"), "entry"), reversal_id);
-            assert_eq!(f.book.head().unwrap(), after_plan);
+            assert_eq!(book_head(&f.book), after_plan);
             let trunk_after = f.owner(&["tb", "--period", "FY2026-P03"], None);
             assert_eq!(
                 field(field(&trunk_before, "data"), "rows"),
                 field(field(&trunk_after, "data"), "rows")
             );
             f.promote_exact(&cap, name, 1);
-            let after_promotion = f.book.head().unwrap();
+            let after_promotion = book_head(&f.book);
             let (exit, retry) = f.bound(&authority, &argv, None);
             assert_eq!(exit, 0, "closed draft retry: {retry:?}");
             assert_eq!(text(field(&retry, "data"), "entry"), reversal_id);
-            assert_eq!(f.book.head().unwrap(), after_promotion);
+            assert_eq!(book_head(&f.book), after_promotion);
             let mut changed_date = argv.to_vec();
             let date_index = changed_date
                 .iter()
@@ -1974,7 +1979,7 @@ mod source_draft_tests {
                 exit, 3,
                 "a closed draft cannot accept a new key: {refused:?}"
             );
-            assert_eq!(f.book.head().unwrap(), after_promotion);
+            assert_eq!(book_head(&f.book), after_promotion);
 
             let trial_balance = f.owner(&["tb", "--period", "FY2026-P03"], None);
             let functional = f.owner(&["tb", "--functional", "--period", "FY2026-P03"], None);
@@ -2067,7 +2072,7 @@ mod source_draft_tests {
             )
             .unwrap();
 
-            let before = f.book.head().unwrap();
+            let before = book_head(&f.book);
             let evidence = f.evidence.clone();
             let mut refusals = Vec::new();
             for selected in [target.as_str(), "00000000000000000000000000000001"] {
@@ -2097,7 +2102,7 @@ mod source_draft_tests {
                     field(field(&refused, "coordinate"), "known_at"),
                     &Json::Int(i128::from(before.0))
                 );
-                assert_eq!(f.book.head().unwrap(), before);
+                assert_eq!(book_head(&f.book), before);
                 refusals.push(field(field(&refused, "data"), "refusal_id").clone());
             }
             assert_eq!(refusals[0], refusals[1]);
@@ -2129,7 +2134,7 @@ mod source_draft_tests {
             cap.with_ceiling(usd, 100).unwrap()
         });
         f.open(&authority, name);
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let (exit, refused) = f.bound(
             &authority,
             &[
@@ -2155,7 +2160,7 @@ mod source_draft_tests {
             field(field(&refused, "coordinate"), "known_at"),
             &Json::Int(i128::from(before.0))
         );
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
         assert!(
             f.book
                 .draft_entries(&cap, name)
@@ -2175,13 +2180,13 @@ mod source_draft_tests {
         let intent = format!(
             r#"{{"effective_date":"{DATE}","idempotency_key":"confined-summary","external_subledger":"D:{source}"}}"#
         );
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let journal = f.journal();
         let argv = ["draft", "plan", name, "--intent", "-"];
         let (exit, refused) = f.bound(&authority, &argv, Some(&intent));
         assert_eq!(exit, 3, "unreviewed detail: {refused:?}");
         assert_eq!(text(field(&refused, "data"), "refusal_id"), "FA-REF-192");
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
         let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         assert!(
             f.book
@@ -2323,7 +2328,7 @@ mod source_draft_tests {
             let mut argv = vec!["--book".into(), f.dir.to_string_lossy().into_owned()];
             argv.extend(command.iter().map(|arg| (*arg).to_string()));
             argv.extend(["--draft".into(), "must-not-publish".into(), "--json".into()]);
-            let head = f.book.head().unwrap();
+            let head = book_head(&f.book);
             let (exit, out) = fa_cli::cli::run(
                 &argv,
                 Books::Held {
@@ -2341,7 +2346,7 @@ mod source_draft_tests {
             assert!(text(field(&refused, "data"), "message").contains("--draft"));
             assert_eq!(field(&refused, "book"), &Json::Null);
             assert_eq!(field(&refused, "coordinate"), &Json::Null);
-            assert_eq!(f.book.head().unwrap(), head);
+            assert_eq!(book_head(&f.book), head);
         }
     }
 
@@ -2357,13 +2362,13 @@ mod source_draft_tests {
         let (cap, authority) = f.agent("typed-feed-agent", Some(name));
         f.open(&authority, name);
         for command in ["new", "discard"] {
-            let before = f.book.head().unwrap();
+            let before = book_head(&f.book);
             let (exit, refused) = f.bound(&authority, &["draft", command, "another-draft"], None);
             assert_eq!(exit, 7, "{refused:?}");
             assert_eq!(field(&refused, "book"), &Json::Null);
             assert_eq!(field(&refused, "coordinate"), &Json::Null);
             assert!(text(field(&refused, "data"), "message").contains("branch"));
-            assert_eq!(f.book.head().unwrap(), before);
+            assert_eq!(book_head(&f.book), before);
         }
         let (exit, planned) = f.bound(
             &authority,
@@ -2396,7 +2401,7 @@ mod source_draft_tests {
         f.promote_exact(&cap, name, 1);
 
         let (_, unconfined) = f.agent("unconfined-disposal-reviewer", None);
-        let head = f.book.head().unwrap();
+        let head = book_head(&f.book);
         let (exit, refused) = f.bound(&unconfined, &["dispose", "--review-only"], None);
         assert_eq!(
             exit, 7,
@@ -2404,7 +2409,7 @@ mod source_draft_tests {
         );
         assert_eq!(field(&refused, "coordinate"), &Json::Null);
         assert_eq!(text(field(&refused, "data"), "refusal_id"), "FA-REF-011");
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
     }
 
     #[test]
@@ -2551,7 +2556,7 @@ mod source_draft_tests {
         assert_eq!(exit, 0, "{planned:?}");
         let consumed = f.carrying_intent("separate-trunk-payment", &targets, &rate);
         f.owner(&["post", "--intent", "-", "--yes"], Some(&consumed));
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let mut argv = vec!["--book".to_string(), f.dir.to_string_lossy().into_owned()];
         argv.extend(
             [
@@ -2583,7 +2588,7 @@ mod source_draft_tests {
         let refused = result_event(&out);
         assert_eq!(text(&refused, "event"), "error");
         assert_eq!(
-            f.book.head().unwrap(),
+            book_head(&f.book),
             before,
             "rejected promotion commits no partial effects"
         );
@@ -2727,7 +2732,7 @@ mod source_draft_tests {
             let (cap, authority) = f.agent("foreign-payment-agent", Some(name));
             f.open(&authority, name);
             let before = f.owner(&["tb", "--period", "FY2026-P03"], None);
-            let head = f.book.head().unwrap();
+            let head = book_head(&f.book);
             let (exit, refused) = f.bound(
                 &authority,
                 &["post", "--intent", "-", "--draft", "another-draft"],
@@ -2735,7 +2740,7 @@ mod source_draft_tests {
             );
             assert_eq!(exit, 7, "{refused:?}");
             assert_eq!(text(field(&refused, "data"), "refusal_id"), "FA-REF-011");
-            assert_eq!(f.book.head().unwrap(), head);
+            assert_eq!(book_head(&f.book), head);
             let (exit, result) = f.bound(
                 &authority,
                 &["post", "--intent", "-", "--draft", name],
@@ -2977,7 +2982,7 @@ mod source_draft_tests {
             VId(u128::from_str_radix(text(field(&result, "data"), "entry"), 16).unwrap());
         let validate = ["draft", "plan", name];
         let canonical = ["draft", "plan", name, "--json"];
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let journal = f.journal();
         let (exit, reply) = f.bound(&authority, &validate, None);
         assert_eq!(exit, 0, "{reply:?}");
@@ -2986,7 +2991,7 @@ mod source_draft_tests {
         f.assert_access_only(before, &journal, &authority, &canonical, "draft plan");
         let concurrent_payment = payment("trunk-thirty", "30.00", &f.evidence);
         f.owner(&["post", "--intent", "-"], Some(&concurrent_payment));
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let journal = f.journal();
         let (exit, reply) = f.bound(&authority, &validate, None);
         assert_eq!(exit, 3, "{reply:?}");
@@ -2997,7 +3002,7 @@ mod source_draft_tests {
         // Appending a small payment replays the earlier
         // stale application. It cannot disclose more than validation did.
         let extra = payment("next-payment", "1.00", &f.evidence);
-        let before_append = f.book.head().unwrap();
+        let before_append = book_head(&f.book);
         let (exit, denied) = f.bound(
             &authority,
             &["draft", "plan", name, "--intent", "-"],
@@ -3007,8 +3012,8 @@ mod source_draft_tests {
         assert_eq!(text(field(&denied, "data"), "refusal_id"), "FA-REF-072");
         assert!(!denied.render().contains("70.00"));
         assert!(!denied.render().contains(&target));
-        assert_eq!(f.book.head().unwrap(), before_append);
-        let head = f.book.head().unwrap();
+        assert_eq!(book_head(&f.book), before_append);
+        let head = book_head(&f.book);
         let journal = f.journal();
         let reviewed = f.book.draft_entries(&cap, name).unwrap().unwrap();
         let promoter = Capability::embedded(
@@ -3029,7 +3034,7 @@ mod source_draft_tests {
         assert_eq!(refusal.code, "FA-REF-072", "{refusal:?}");
         assert!(refusal.message.contains("70.00"));
         assert!(refusal.message.contains(&target));
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
         assert_eq!(f.journal().rows, journal.rows);
         assert_eq!(f.book.draft_entries(&cap, name).unwrap().unwrap(), reviewed);
         let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
@@ -3077,7 +3082,7 @@ mod source_draft_tests {
             let name = "selected-disposal";
             let (cap, authority) = f.agent("lot-agent", Some(name));
             for subcommand in ["new", "discard"] {
-                let before = f.book.head().unwrap();
+                let before = book_head(&f.book);
                 let (exit, refused) = f.bound(
                     &authority,
                     &["draft", subcommand, "another-draft", "--date", "not-a-date"],
@@ -3089,7 +3094,7 @@ mod source_draft_tests {
                 );
                 assert_eq!(text(field(&refused, "data"), "refusal_id"), "FA-REF-011");
                 assert_eq!(field(&refused, "coordinate"), &Json::Null);
-                assert_eq!(f.book.head().unwrap(), before);
+                assert_eq!(book_head(&f.book), before);
             }
             f.open(&authority, name);
             let target = format!("{acquisition_id}:0");
@@ -3128,7 +3133,7 @@ mod source_draft_tests {
                 fa_cli::cli::bound_command_admissible(reg, "dispose", &parsed, &authority).unwrap(),
                 &[Op::Post]
             );
-            let before = f.book.head().unwrap();
+            let before = book_head(&f.book);
             let journal = f.journal();
             let (exit, reviewed) = f.bound(&authority, &args, None);
             assert_eq!(exit, 0, "{law}: {reviewed:?}");
@@ -3220,14 +3225,14 @@ mod source_draft_tests {
             r#"{{"effective_date":"{DATE}","idempotency_key":"wrong-purpose-summary","external_subledger":"D:{source}"}}"#
         );
         let argv = ["draft", "plan", name, "--intent", "-"];
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let journal = f.journal();
         let (exit, refused) = f.bound(&authority, &argv, Some(&intent));
         assert_eq!(exit, 7, "{refused:?}");
         assert_eq!(text(field(&refused, "data"), "refusal_id"), "FA-REF-011");
         assert!(!format!("{refused:?}").contains("987654.32"));
         assert!(!format!("{refused:?}").contains("98765432"));
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
         let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         assert!(
             f.book
@@ -3279,7 +3284,7 @@ mod source_draft_tests {
         assert_eq!(exit, 0, "{report:?}");
         assert_eq!(text(&report, "event"), "trial_balance");
 
-        let head = f.book.head().unwrap();
+        let head = book_head(&f.book);
         for branch in [
             "scenario:retained",
             "scenario:missing",
@@ -3295,7 +3300,7 @@ mod source_draft_tests {
                 assert_eq!(text(field(&refused, "data"), "refusal_id"), "FA-REF-011");
                 assert_eq!(field(&refused, "book"), &Json::Null);
                 assert_eq!(field(&refused, "coordinate"), &Json::Null);
-                assert_eq!(f.book.head().unwrap(), head, "{args:?}: appended a commit");
+                assert_eq!(book_head(&f.book), head, "{args:?}: appended a commit");
             }
         }
     }
@@ -3321,7 +3326,7 @@ mod source_draft_tests {
         let secret = [0x2d; 32];
         // Issuance and delivery audit consume one sequence apiece on trunk.
         // The draft posting advances only the scratch book to the expiry.
-        let expiry = fgdb_types::CommitSeq(f.book.head().unwrap().0 + 3);
+        let expiry = fgdb_types::CommitSeq(book_head(&f.book).0 + 3);
         let capability = Capability::new(
             principal_vid(holder),
             Profile::Human,
@@ -3344,7 +3349,7 @@ mod source_draft_tests {
         let token = CapabilityToken::new(holder, capability, secret).unwrap();
         let authority = LaunchAuthority::from_token(f.dir.clone(), None, &token).unwrap();
 
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let journal = f.journal();
         let (exit, report) = f.bound(
             &authority,
@@ -3379,7 +3384,7 @@ mod source_draft_tests {
             ],
             "tb",
         );
-        assert!(f.book.head().unwrap() < expiry);
+        assert!(book_head(&f.book) < expiry);
     }
 
     #[test]
@@ -3427,7 +3432,7 @@ mod source_draft_tests {
             text(field(&trunk, "data"), "message").contains("no account holds the receivable role")
         );
         for (basis, event_name) in [("effective-date", "aging"), ("due-date", "due_date_aging")] {
-            let head = f.book.head().unwrap();
+            let head = book_head(&f.book);
             let (exit, report) = f.bound(
                 &authority,
                 &[
@@ -3450,7 +3455,7 @@ mod source_draft_tests {
                 text(field(&report, "coordinate"), "branch"),
                 "scenario:prior-chart"
             );
-            assert_eq!(f.book.head().unwrap().0, head.0 + 1);
+            assert_eq!(book_head(&f.book).0, head.0 + 1);
         }
         let base = [
             "gl",
@@ -3472,7 +3477,7 @@ mod source_draft_tests {
                 &["aging_portfolio_reconciled"][..],
             ),
         ] {
-            let head = f.book.head().unwrap();
+            let head = book_head(&f.book);
             let argv = [base.as_slice(), flags].concat();
             let (exit, events) = f.bound_events(&authority, &argv, None);
             assert_eq!(exit, 0, "{flags:?}: {events:?}");
@@ -3506,7 +3511,7 @@ mod source_draft_tests {
             };
             assert_eq!(text(usd, "posted_debits"), "25.00 USD");
             assert_eq!(text(usd, "open_debits"), "25.00 USD");
-            assert_eq!(f.book.head().unwrap().0, head.0 + 1);
+            assert_eq!(book_head(&f.book).0, head.0 + 1);
         }
     }
 
@@ -3514,7 +3519,7 @@ mod source_draft_tests {
     fn account_role_scope_requires_explicit_coordinate_for_a_known_at_bound() {
         let mut f = Fixture::new();
         f.owner(&["chart", "role", "1000", "receivable"], None);
-        let head = f.book.head().unwrap();
+        let head = book_head(&f.book);
         let reader = Capability::embedded(principal_vid("historical-role-reader"), &["read"])
             .unwrap()
             .known_at_most(head);
@@ -3678,9 +3683,9 @@ mod source_draft_tests {
         );
         let mut reports = Vec::new();
         for policy in [explicit.as_str(), split.as_str(), rules] {
-            let head = f.book.head().unwrap();
+            let head = book_head(&f.book);
             let (exit, report) = f.bound(&authority, &branch_args, Some(policy));
-            assert_eq!(f.book.head().unwrap().0, head.0 + 1);
+            assert_eq!(book_head(&f.book).0, head.0 + 1);
             reports.push((exit, report));
         }
         assert!(reports.iter().all(|(exit, _)| *exit == 0), "{reports:?}");
@@ -3709,7 +3714,7 @@ mod source_draft_tests {
         let indirect_split = format!(
             r#"{{"cash_policy":"split-financing","adjustments":[],"splits":[{{"entry_digest":"{digest}","leg_index":0,"reason":"Financing receipt","portions":[{{"activity":"financing","amount":"25.00 USD"}}]}}]}}"#
         );
-        let head = f.book.head().unwrap();
+        let head = book_head(&f.book);
         let (exit, indirect) = f.bound(&authority, &indirect_args, Some(&indirect_split));
         assert_eq!(exit, 0, "{indirect:?}");
         assert_eq!(text(&indirect, "event"), "indirect_cash_flow");
@@ -3722,7 +3727,7 @@ mod source_draft_tests {
         };
         assert_eq!(text(usd, "operating_residual"), "0.00 USD");
         assert_eq!(text(usd, "net_change"), "25.00 USD");
-        assert_eq!(f.book.head().unwrap().0, head.0 + 1);
+        assert_eq!(book_head(&f.book).0, head.0 + 1);
 
         let named_args = [
             &args[..args.len() - 2],
@@ -3734,7 +3739,7 @@ mod source_draft_tests {
             ],
         ]
         .concat();
-        let head = f.book.head().unwrap();
+        let head = book_head(&f.book);
         let (exit, named) = f.bound_events(&authority, &named_args, None);
         assert_eq!(exit, 0, "{named:?}");
         let [selection, report] = named.as_slice() else {
@@ -3750,7 +3755,7 @@ mod source_draft_tests {
             panic!("expected one named policy unit: {report:?}");
         };
         assert_eq!(text(usd, "net_change"), "25.00 USD");
-        assert_eq!(f.book.head().unwrap().0, head.0 + 1);
+        assert_eq!(book_head(&f.book).0, head.0 + 1);
     }
 
     #[test]
@@ -3784,12 +3789,12 @@ mod source_draft_tests {
                     &literal,
                 ),
             ] {
-                let before = f.book.head().unwrap();
+                let before = book_head(&f.book);
                 let (exit, refused) = f.bound(&authority, &argv, Some(input));
                 assert_eq!(exit, 7, "{scope} {argv:?}: {refused:?}");
                 assert_eq!(text(field(&refused, "data"), "refusal_id"), "FA-REF-011");
                 assert_eq!(field(&refused, "coordinate"), &Json::Null);
-                assert_eq!(f.book.head().unwrap(), before);
+                assert_eq!(book_head(&f.book), before);
             }
         }
     }
@@ -3836,13 +3841,13 @@ mod source_draft_tests {
             vec!["document", "read", &evidence],
             vec!["document", "read", &rate],
         ] {
-            let before = f.book.head().unwrap();
+            let before = book_head(&f.book);
             let (exit, refused) = f.bound(&authority, &argv, None);
             assert_eq!(exit, 7, "argv={argv:?}: {refused:?}");
             assert_eq!(text(field(&refused, "data"), "refusal_id"), "FA-REF-011");
             assert_eq!(field(&refused, "book"), &Json::Null);
             assert_eq!(field(&refused, "coordinate"), &Json::Null);
-            assert_eq!(f.book.head().unwrap(), before);
+            assert_eq!(book_head(&f.book), before);
         }
         let reversal = format!(
             r#"{{"class":"Reversal","effective_date":"{DATE}","idempotency_key":"wrong-draft-reversal","reverses":"{}","reason":"WrongAmount"}}"#,
@@ -3850,7 +3855,7 @@ mod source_draft_tests {
         );
         for other in ["another-draft", "not-created"] {
             for intent in [&first, &reversal] {
-                let before = f.book.head().unwrap();
+                let before = book_head(&f.book);
                 let (exit, refused) = f.bound(
                     &authority,
                     &["post", "--intent", "-", "--draft", other],
@@ -3859,11 +3864,11 @@ mod source_draft_tests {
                 assert_eq!(exit, 7, "{refused:?}");
                 assert!(text(field(&refused, "data"), "message").contains("branch"));
                 assert_eq!(field(&refused, "coordinate"), &Json::Null);
-                assert_eq!(f.book.head().unwrap(), before);
+                assert_eq!(book_head(&f.book), before);
             }
         }
         let (_, unconfined) = f.agent("unconfined-agent", None);
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let (exit, refused) = f.bound(
             &unconfined,
             &["post", "--intent", "-", "--draft", name],
@@ -3875,9 +3880,9 @@ mod source_draft_tests {
         );
         assert_eq!(text(field(&refused, "data"), "refusal_id"), "FA-REF-011");
         assert_eq!(field(&refused, "coordinate"), &Json::Null);
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
         let (exit, refused) = f.bound(&authority, &["post", "--intent", "-"], Some(&first));
         assert_eq!(exit, 7, "direct Agent trunk post: {refused:?}");
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
     }
 }

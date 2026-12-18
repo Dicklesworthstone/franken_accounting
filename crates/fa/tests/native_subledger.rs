@@ -10,6 +10,12 @@ use fgdb_types::VId;
 
 const PRINCIPAL: VId = VId(150);
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn setup() -> (Book, DateDay, Capability) {
     let units = UnitRegistry::embedded().unwrap();
     let usd = units.lookup("USD").unwrap();
@@ -52,7 +58,7 @@ fn setup() -> (Book, DateDay, Capability) {
 #[test]
 fn ar_and_ap_definitions_preserve_chart_history_and_reconcile_empty_control_leaves() {
     let (mut book, date, capability) = setup();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     for (code, kind, account) in [
         ("AR", NativeSubledgerKind::Receivables, "1200"),
         ("AP", NativeSubledgerKind::Payables, "2000"),
@@ -127,7 +133,7 @@ fn direct_library_reads_enforce_whole_book_and_explicit_known_at_bounds() {
         .unwrap()
         .for_accounts(&["1200"])
         .unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     assert_eq!(
         book.native_subledgers(None, &scoped)
             .unwrap()
@@ -167,5 +173,5 @@ fn direct_library_reads_enforce_whole_book_and_explicit_known_at_bounds() {
             .unwrap()
             .reconciled
     );
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
 }

@@ -46,6 +46,11 @@ type Run = (Vec<Vec<String>>, Ended, Vec<Vec<u8>>);
 /// The book directory the lab connections serve.
 const BOOK: &str = "/books/lab";
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    let cap = Capability::embedded(VId(1), &["read"]).unwrap();
+    book.head(&cap).unwrap().unwrap()
+}
+
 /// Real holder-bound tokens: only journaled issuance makes these grants usable.
 fn operator_token(
     principal: &str,
@@ -223,7 +228,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
             token.canonical_bytes().unwrap(),
         )
     };
-    let before = server.book.head().unwrap();
+    let before = book_head(server.book);
     let reader = Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     for token in [&never_issued, &revoked, &wrong_book, &expired, &no_witness] {
         let (response, _) = runtime.block_on(server.handle(&cx, checkpoint(token)));
@@ -235,7 +240,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
             response.stdout,
             response.stderr
         );
-        assert_eq!(server.book.head().unwrap(), before, "{}", token.principal());
+        assert_eq!(book_head(server.book), before, "{}", token.principal());
         assert!(server.book.latest_tick(&reader).unwrap().unwrap().is_none());
         assert!(
             server
@@ -251,7 +256,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
     let (response, _) =
         runtime.block_on(server.handle(&cx, request(&["checkpoint", "create", "--json"], forged)));
     assert_eq!(response.exit, 2, "{}{}", response.stdout, response.stderr);
-    assert_eq!(server.book.head().unwrap(), before);
+    assert_eq!(book_head(server.book), before);
     for token in [&agent, &preparer] {
         let bytes = token.canonical_bytes().unwrap();
         assert!(!server.session(&bytes).unwrap().can_confirm());
@@ -275,7 +280,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
                 "{argv:?}: {}{}",
                 response.stdout, response.stderr
             );
-            assert_eq!(server.book.head().unwrap(), before, "{argv:?}");
+            assert_eq!(book_head(server.book), before, "{argv:?}");
             assert!(server.book.latest_tick(&reader).unwrap().unwrap().is_none());
         }
     }
@@ -287,7 +292,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
         let (response, _) = runtime
             .block_on(server.handle(&cx, request(&argv, witness.canonical_bytes().unwrap())));
         assert_eq!(response.exit, 2, "{}{}", response.stdout, response.stderr);
-        assert_eq!(server.book.head().unwrap(), before);
+        assert_eq!(book_head(server.book), before);
     }
     assert!(
         server
@@ -341,7 +346,7 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
 
     // Existing capability expiry is a sequence bound. This token is valid
     // before the command tick, then expires exactly at that publication.
-    let expiry = CommitSeq(server.book.head().unwrap().0 + 2);
+    let expiry = CommitSeq(book_head(server.book).0 + 2);
     let on_tick = operator_token(
         "expires-on-tick",
         capability("expires-on-tick", Profile::Human, &[CapabilityOp::Witness]).expiring_at(expiry),
@@ -356,17 +361,17 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
     );
     let (refused, _) = runtime.block_on(server.handle(&cx, checkpoint(&on_tick)));
     assert_eq!(refused.exit, 7, "{}{}", refused.stdout, refused.stderr);
-    assert_eq!(server.book.head().unwrap(), expiry);
+    assert_eq!(book_head(server.book), expiry);
     assert_eq!(server.book.checkpoints(&reader).unwrap().unwrap().len(), 1);
     assert_ne!(
         server.book.latest_tick(&reader).unwrap().unwrap(),
         Some(second)
     );
-    let after_expiry = server.book.head().unwrap();
+    let after_expiry = book_head(server.book);
     let latest = server.book.latest_tick(&reader).unwrap().unwrap();
     let (again, _) = runtime.block_on(server.handle(&cx, checkpoint(&on_tick)));
     assert_eq!(again.exit, 7, "{}{}", again.stdout, again.stderr);
-    assert_eq!(server.book.head().unwrap(), after_expiry);
+    assert_eq!(book_head(server.book), after_expiry);
     assert_eq!(server.book.latest_tick(&reader).unwrap().unwrap(), latest);
 
     server
@@ -380,10 +385,10 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
         )
         .unwrap()
         .unwrap();
-    let revoked_at = server.book.head().unwrap();
+    let revoked_at = book_head(server.book);
     let (revoked, _) = runtime.block_on(server.handle(&cx, checkpoint(&witness)));
     assert_eq!(revoked.exit, 7, "{}{}", revoked.stdout, revoked.stderr);
-    assert_eq!(server.book.head().unwrap(), revoked_at);
+    assert_eq!(book_head(server.book), revoked_at);
     assert_eq!(server.book.latest_tick(&reader).unwrap().unwrap(), latest);
     assert_eq!(server.book.checkpoints(&reader).unwrap().unwrap().len(), 1);
 }
@@ -452,7 +457,7 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
     }
     let reader = fa::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert!(server.book.latest_tick(&reader).unwrap().unwrap().is_none());
-    let before = server.book.head().unwrap();
+    let before = book_head(server.book);
     for (argv, exit) in [
         (
             vec!["period", "soft-close", "FY2026-P03", "--dry-run", "--json"],
@@ -485,7 +490,7 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
             "{argv:?}: {}{}",
             response.stdout, response.stderr
         );
-        assert_eq!(server.book.head().unwrap(), before, "{argv:?}");
+        assert_eq!(book_head(server.book), before, "{argv:?}");
         assert!(
             server.book.latest_tick(&reader).unwrap().unwrap().is_none(),
             "{argv:?}"
@@ -495,7 +500,7 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
     forged.token = Some(vec![0; 32]);
     let (refused, _) = runtime.block_on(server.handle(&cx, forged));
     assert_eq!(refused.exit, 2);
-    assert_eq!(server.book.head().unwrap(), before);
+    assert_eq!(book_head(server.book), before);
 
     // The first actual command records the startup observation honestly, and
     // is refused until a later independent sample corroborates the clock.
@@ -711,7 +716,7 @@ fn fiscal_year_cohort_picks_up_later_period_creation_without_widening_to_another
             "{args:?}: {}{}",
             response.stdout, response.stderr
         );
-        let committed = server.book.head().unwrap();
+        let committed = book_head(server.book);
         runtime.block_on(server.tick(&cx));
         let work = server.timed.as_ref().unwrap();
         assert!(!work.timing_enabled());
@@ -727,7 +732,7 @@ fn fiscal_year_cohort_picks_up_later_period_creation_without_widening_to_another
         if index == 0 {
             assert!(registers.periods()[0].error.is_some());
             assert!(registers.periods()[0].last_success.is_none());
-            assert_eq!(server.book.head().unwrap(), committed);
+            assert_eq!(book_head(server.book), committed);
         } else {
             assert_eq!(
                 registers.periods()[index % 3]
@@ -818,23 +823,23 @@ fn server_wakes_configured_registers_only_when_a_request_commits() {
         token: None,
         work_witness: false,
     };
-    let before = server.book.head().unwrap();
+    let before = book_head(server.book);
     let (read, _) = runtime.block_on(server.handle(&cx, run(&["book", "info", "--json"])));
     assert_eq!(read.exit, 0, "{}{}", read.stdout, read.stderr);
-    assert_eq!(server.book.head().unwrap(), before);
+    assert_eq!(book_head(server.book), before);
     assert_eq!(server.deadline(), scheduled);
     let (bad, _) = runtime.block_on(server.handle(
         &cx,
         run(&["period", "create", "--fiscal-year", "bad", "--json"]),
     ));
     assert_ne!(bad.exit, 0);
-    assert_eq!(server.book.head().unwrap(), before);
+    assert_eq!(book_head(server.book), before);
     assert_eq!(server.deadline(), scheduled);
 
     let create = run(&["period", "create", "--fiscal-year", "2026", "--json"]);
     let (created, _) = runtime.block_on(server.handle(&cx, create.clone()));
     assert_eq!(created.exit, 0, "{}{}", created.stdout, created.stderr);
-    let committed = server.book.head().unwrap();
+    let committed = book_head(server.book);
     assert!(committed > before);
     assert_eq!(server.deadline(), Some(Time::from_nanos(0)));
     runtime.block_on(server.tick(&cx));
@@ -860,10 +865,10 @@ fn server_wakes_configured_registers_only_when_a_request_commits() {
             .unwrap()
             .is_green()
     );
-    let maintained = server.book.head().unwrap();
+    let maintained = book_head(server.book);
     let (retry, _) = runtime.block_on(server.handle(&cx, create));
     assert_eq!(retry.exit, 0, "{}{}", retry.stdout, retry.stderr);
-    assert_eq!(server.book.head().unwrap(), maintained);
+    assert_eq!(book_head(server.book), maintained);
     assert_eq!(
         server.deadline(),
         scheduled,

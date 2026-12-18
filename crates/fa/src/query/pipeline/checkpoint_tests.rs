@@ -51,7 +51,7 @@ fn lineage_metadata_checkpoint_reopen_preserves_original_births_and_historical_r
     }
     reversal.unit_totals = EntryPayload::fold_unit_totals(&reversal.legs).unwrap();
     let correction = f.post(reversal);
-    let selected = f.book.head().unwrap();
+    let selected = book_head(&f.book);
     let statement = "MATCH (e:Entry)-[s:SUPERSEDES {kind:'Reverses', reason_code:4}]->(t:Entry) CALL fa.lineage_net(t) YIELD net_legs RETURN t, e, s.kind AS kind, s.reason_code AS reason, net_legs FOR PERIOD 'FY2026-P03'";
     let pinned = f
         .book
@@ -82,11 +82,11 @@ fn lineage_metadata_checkpoint_reopen_preserves_original_births_and_historical_r
         "sales",
         500,
     ));
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     assert!(head > selected);
     let warm = f.lineage(statement, head);
     f.book.compact_storage().unwrap();
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     drop(f);
 
     let cold = Book::open_dir(
@@ -95,7 +95,7 @@ fn lineage_metadata_checkpoint_reopen_preserves_original_births_and_historical_r
         Entropy::deterministic(150),
     )
     .unwrap();
-    assert_eq!(cold.head().unwrap(), head);
+    assert_eq!(book_head(&cold), head);
     let full_reader = cap(&["read"]);
     assert!(
         !cold
@@ -172,7 +172,7 @@ fn lineage_metadata_checkpoint_reopen_preserves_original_births_and_historical_r
             .unwrap(),
         warm,
     );
-    assert_eq!(cold.head().unwrap(), head);
+    assert_eq!(book_head(&cold), head);
     assert!(
         !cold
             .has_delta_since(&full_reader, CommitSeq(0))

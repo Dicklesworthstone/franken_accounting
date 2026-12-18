@@ -32,7 +32,7 @@ fn parent_anchor_activations_leave_historical_statement_certificates_current() {
             .anchor_adjustment_layer(&schema, Id128([0xc5; 16]), parent_known_at)
             .unwrap()
             .unwrap();
-        let head = f.book.head().unwrap();
+        let head = book_head(&f.book);
         assert_eq!(activation.recorded_at, head);
         for certified in &statements {
             assert!(certified.certificate.known_at < head);
@@ -45,7 +45,7 @@ fn parent_anchor_activations_leave_historical_statement_certificates_current() {
             );
             assert_eq!(replay(&f.book, &certified.certificate), certified.statement);
         }
-        assert_eq!(f.book.head().unwrap(), head, "status and replay are reads");
+        assert_eq!(book_head(&f.book), head, "status and replay are reads");
     }
 }
 
@@ -96,7 +96,7 @@ fn uploaded_anchor_documents_are_inert_until_an_authorized_atomic_activation() {
             parent_known_at: 12,
         }
     );
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let retry = f
         .book
         .anchor_adjustment_layer(&schema, parent, CommitSeq(12))
@@ -104,7 +104,7 @@ fn uploaded_anchor_documents_are_inert_until_an_authorized_atomic_activation() {
         .unwrap();
     assert!(retry.already_recorded);
     assert_eq!(retry.recorded_at, activated.recorded_at);
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 
     // Neither a forged parent change nor invalid bytes bearing the reserved
     // MIME may change the authoritative anchor or poison its historical fold.
@@ -149,7 +149,7 @@ fn uploaded_anchor_documents_are_inert_until_an_authorized_atomic_activation() {
             parent_known_at: 13,
         }
     );
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     assert!(
         f.book
             .anchor_adjustment_layer(&schema, parent, CommitSeq(12))
@@ -162,7 +162,7 @@ fn uploaded_anchor_documents_are_inert_until_an_authorized_atomic_activation() {
             .unwrap()
             .is_err()
     );
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     // An anchor is a recognized nonmonetary schema control in chart replay.
     assert!(
         f.book
@@ -186,7 +186,7 @@ fn adjustment_anchor_requires_schema_control_class_and_direct_write_authority() 
         schema.clone().for_accounts(&["1000"]).unwrap(),
         schema.with_requires_dry_run(),
     ];
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     for capability in denied {
         assert!(
             f.book
@@ -194,7 +194,7 @@ fn adjustment_anchor_requires_schema_control_class_and_direct_write_authority() 
                 .unwrap()
                 .is_err()
         );
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
     }
 }
 
@@ -276,7 +276,7 @@ impl BridgeFixture {
             ("6000", "1000"),
             1_000,
         );
-        let parent_at = parent.book.head().unwrap();
+        let parent_at = book_head(&parent.book);
         let mut layer = Fixture::new(0xb5);
         layer
             .book
@@ -552,9 +552,9 @@ fn native_parent_chain_preserves_gross_posted_and_pending_stock() {
     tagged_adjustment(&mut child, b"child-expense-release", ("1000", "6000"), 25);
     let child_certificate = native_stock_certificate(&child, None);
     let heads = (
-        f.parent.book.head().unwrap(),
-        f.layer.book.head().unwrap(),
-        child.book.head().unwrap(),
+        book_head(&f.parent.book),
+        book_head(&f.layer.book),
+        book_head(&child.book),
     );
     let complete = composed_parent(&child, &layered, &child_certificate).unwrap();
     assert_eq!(composed_columns(&complete, "6000"), [1_100, 425, 200, 0]);
@@ -591,9 +591,9 @@ fn native_parent_chain_preserves_gross_posted_and_pending_stock() {
     );
     assert_eq!(
         (
-            f.parent.book.head().unwrap(),
-            f.layer.book.head().unwrap(),
-            child.book.head().unwrap(),
+            book_head(&f.parent.book),
+            book_head(&f.layer.book),
+            book_head(&child.book),
         ),
         heads,
         "composition and reconciliation never publish"
@@ -663,7 +663,7 @@ fn native_parent_chain_replays_historical_anchors_and_refuses_stale_parents() {
     let unrelated = Fixture::new(0xd5);
     let unrelated = replayed_parent(&unrelated, None);
     assert!(composed_parent(&f.layer, &unrelated, &certificate_after).is_err());
-    assert_eq!(f.layer.book.head().unwrap(), certificate_after.known_at);
+    assert_eq!(book_head(&f.layer.book), certificate_after.known_at);
 }
 
 #[test]
@@ -719,7 +719,7 @@ fn native_parent_chain_validates_pending_only_inherited_account_semantics() {
             let refused = result.unwrap_err();
             assert!(refused.message.contains(expected), "{refused}");
         }
-        assert_eq!(layer.book.head().unwrap(), certificate.known_at);
+        assert_eq!(book_head(&layer.book), certificate.known_at);
     }
 }
 
@@ -765,8 +765,8 @@ fn native_parent_chain_checks_authority_before_replay_and_rejects_cycles() {
         refusal.message.contains("cannot repeat a book"),
         "{refusal}"
     );
-    assert_eq!(f.parent.book.head().unwrap(), cyclic.known_at);
-    assert_eq!(f.layer.book.head().unwrap(), certificate.known_at);
+    assert_eq!(book_head(&f.parent.book), cyclic.known_at);
+    assert_eq!(book_head(&f.layer.book), certificate.known_at);
 }
 
 #[test]
@@ -796,16 +796,12 @@ fn native_parent_bridge_refuses_same_code_with_a_different_account_type() {
         UnitPolicy::AnyCurrency,
     );
     anchor_replayed_parent(&mut layer, &parent);
-    let head = layer.book.head().unwrap();
+    let head = book_head(&layer.book);
     let refusal = reconcile_replayed_parent(&layer, &parent, None).unwrap_err();
     assert!(refusal.message.contains("7000"), "{refusal}");
     assert!(refusal.message.contains("Asset"), "{refusal}");
     assert!(refusal.message.contains("Revenue"), "{refusal}");
-    assert_eq!(
-        layer.book.head().unwrap(),
-        head,
-        "a refusal publishes nothing"
-    );
+    assert_eq!(book_head(&layer.book), head, "a refusal publishes nothing");
 }
 
 #[test]
@@ -841,7 +837,7 @@ fn native_parent_bridge_respects_account_units_without_requiring_identical_chart
             ("7000", "7001"),
             5_000,
         );
-        let parent_at = parent.book.head().unwrap();
+        let parent_at = book_head(&parent.book);
         parent.transfer(
             day(2026, 1, 6),
             b"later-parent-balance",
@@ -849,7 +845,7 @@ fn native_parent_bridge_respects_account_units_without_requiring_identical_chart
             ("7000", "7001"),
             250,
         );
-        let parent_head = parent.book.head().unwrap();
+        let parent_head = book_head(&parent.book);
         let source = replayed_parent(&parent, Some(parent_at));
         assert!(source.known_at() < parent_head);
         for (i, (policy, accepted)) in [
@@ -903,8 +899,8 @@ fn native_parent_bridge_respects_account_units_without_requiring_identical_chart
                 assert!(refusal.message.contains("unit policy"), "{refusal}");
                 assert!(refusal.message.contains(code), "{refusal}");
             }
-            assert_eq!(layer.book.head().unwrap(), layer_at);
-            assert_eq!(parent.book.head().unwrap(), parent_head);
+            assert_eq!(book_head(&layer.book), layer_at);
+            assert_eq!(book_head(&parent.book), parent_head);
         }
     }
 }
@@ -913,7 +909,7 @@ fn native_parent_bridge_respects_account_units_without_requiring_identical_chart
 fn native_parent_bridge_reads_the_selected_historical_layer_chart() {
     let mut f = BridgeFixture::new();
     let source = replayed_parent(&f.parent, Some(f.parent_at));
-    let layer_at = f.layer.book.head().unwrap();
+    let layer_at = book_head(&f.layer.book);
     let original = reconcile_replayed_parent(&f.layer, &source, Some(layer_at)).unwrap();
     // This account has only inherited balances, so its own native chart may
     // be promoted. A current bridge still cannot put those balances on a
@@ -930,14 +926,14 @@ fn native_parent_bridge_reads_the_selected_historical_layer_chart() {
         )
         .unwrap()
         .unwrap();
-    let head = f.layer.book.head().unwrap();
+    let head = book_head(&f.layer.book);
     let refused = reconcile_replayed_parent(&f.layer, &source, None).unwrap_err();
     assert!(refused.message.contains("summary account"), "{refused}");
     assert_eq!(
         reconcile_replayed_parent(&f.layer, &source, Some(layer_at)).unwrap(),
         original
     );
-    assert_eq!(f.layer.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.layer.book), head);
 }
 
 #[test]
@@ -986,7 +982,7 @@ fn native_parent_replay_refuses_nested_layers_instead_of_omitting_inherited_stoc
         .find(|row| row.code == "6000")
         .unwrap();
     assert_eq!((expense.debits, expense.credits), (100, 0));
-    let heads = (f.parent.book.head().unwrap(), f.layer.book.head().unwrap());
+    let heads = (book_head(&f.parent.book), book_head(&f.layer.book));
     let refused = f
         .layer
         .book
@@ -1001,10 +997,7 @@ fn native_parent_replay_refuses_nested_layers_instead_of_omitting_inherited_stoc
         refused.message.contains("inherited parent balances"),
         "{refused}"
     );
-    assert_eq!(
-        (f.parent.book.head().unwrap(), f.layer.book.head().unwrap()),
-        heads
-    );
+    assert_eq!((book_head(&f.parent.book), book_head(&f.layer.book)), heads);
 }
 
 #[test]
@@ -1075,7 +1068,7 @@ fn native_parent_replay_checks_historical_book_kind_after_current_read_admission
             "authority precedes book-kind observation"
         );
     }
-    assert_eq!(parent.book.head().unwrap(), activation);
+    assert_eq!(book_head(&parent.book), activation);
 }
 
 #[test]
@@ -1142,7 +1135,7 @@ fn native_parent_replay_rejects_a_valid_certificate_from_a_different_same_id_his
             .is_err()
     );
 
-    let head = f.parent.book.head().unwrap();
+    let head = book_head(&f.parent.book);
     for denied in [
         Capability::embedded(PRINCIPAL, &["reconcile"]).unwrap(),
         read.clone().for_accounts(&["1000"]).unwrap(),
@@ -1167,7 +1160,7 @@ fn native_parent_replay_rejects_a_valid_certificate_from_a_different_same_id_his
             "authority precedes source replay"
         );
     }
-    assert_eq!(f.parent.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.parent.book), head);
 }
 
 #[test]
@@ -1254,7 +1247,7 @@ fn posted_hold_adjustments_reconcile_partial_release_reversal_and_both_time_axes
     let march = day(2026, 3, 31);
     let held = f.reserve(b"partly-consumed-adjustment", 20_000);
     let voidable = f.reserve(b"unused-adjustment", 1_300);
-    let held_at = f.layer.book.head().unwrap();
+    let held_at = book_head(&f.layer.book);
     let reserved = f.reconcile(march, Some(held_at)).unwrap();
     assert_eq!(expense(&reserved).parent_net, 1_000);
     assert_eq!(expense(&reserved).adjustments_net, 0);
@@ -1367,7 +1360,7 @@ fn an_untagged_posted_resolution_cannot_borrow_its_holds_explanation() {
     let held = f.reserve(b"tagged-hold", 20_000);
     let held_at = held.recorded_at();
     f.partial(held.entry_ref(), false);
-    let head = f.layer.book.head().unwrap();
+    let head = book_head(&f.layer.book);
     let refusal = f.reconcile(day(2026, 2, 28), None).unwrap_err();
     assert_eq!(refusal.code, "FA-REF-194");
     assert!(
@@ -1376,7 +1369,7 @@ fn an_untagged_posted_resolution_cannot_borrow_its_holds_explanation() {
             .contains("unexplained book-to-book difference"),
         "{refusal:?}"
     );
-    assert_eq!(f.layer.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.layer.book), head);
     assert_eq!(
         expense(&f.reconcile(day(2026, 1, 31), None).unwrap()).adjustments_net,
         0

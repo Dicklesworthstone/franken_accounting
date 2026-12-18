@@ -31,6 +31,12 @@ const APPROVER_A: VId = VId(20);
 const APPROVER_B: VId = VId(30);
 const AGENT: VId = VId(50);
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn evidence_policy() -> EvidencePolicy {
     EvidencePolicy::embedded().expect("embedded evidence policy")
 }
@@ -256,7 +262,7 @@ fn journaled_witness_policy_governs_checkpoints_enforces_sod_and_verifies_offlin
     let w4_unlisted = witness_key(0xA4);
 
     // 2. Planted negative admission controls (head must stay unchanged on every refusal).
-    let head_before = book.head().unwrap();
+    let head_before = book_head(&book);
 
     // 2a. Small-order / invalid Ed25519 key refused before commit.
     let small_order = [
@@ -370,7 +376,7 @@ fn journaled_witness_policy_governs_checkpoints_enforces_sod_and_verifies_offlin
     assert_eq!(refusal.exit, exit::SAFETY);
 
     assert_eq!(
-        book.head().unwrap(),
+        book_head(&book),
         head_before,
         "refused policy attempts must not move frontier"
     );
@@ -445,7 +451,7 @@ fn journaled_witness_policy_governs_checkpoints_enforces_sod_and_verifies_offlin
     assert_eq!(activated.generation, 0);
     assert_eq!(activated.quorum, 2);
     assert_eq!(activated.anchor_count, 3);
-    let head_after_gen0 = book.head().unwrap();
+    let head_after_gen0 = book_head(&book);
 
     // Exact idempotent retry returns already_recorded without moving frontier.
     let retry = book
@@ -455,7 +461,7 @@ fn journaled_witness_policy_governs_checkpoints_enforces_sod_and_verifies_offlin
     assert!(retry.already_recorded);
     assert_eq!(retry.policy_digest, activated.policy_digest);
     assert_eq!(retry.recorded_at, activated.recorded_at);
-    assert_eq!(book.head().unwrap(), head_after_gen0);
+    assert_eq!(book_head(&book), head_after_gen0);
 
     // Reusing the same idempotency key for a different gen-0 policy refuses (conflict).
     let conflicting_rec = WitnessPolicyRecord::new(
@@ -765,7 +771,7 @@ fn witness_policy_rotation_verifies_dual_quorum_handoff_and_offline_report_bundl
     assert_eq!(refusal.code, code::STRUCTURE);
 
     // 3. Activate gen-1 rotation ([W2, W3, W4], 2-of-3) with overlap window covering cp2.
-    let frontier_before_rot = book.head().unwrap();
+    let frontier_before_rot = book_head(&book);
     let overlap_until = CommitSeq(frontier_before_rot.0 + 4);
     let gen1_rec = WitnessPolicyRecord::new(
         book_id,
@@ -816,7 +822,7 @@ fn witness_policy_rotation_verifies_dual_quorum_handoff_and_offline_report_bundl
     assert_eq!(at_head.policy_digest, gen1.policy_digest);
 
     let history = book
-        .witness_policy_history_at(&owner, book.head().unwrap())
+        .witness_policy_history_at(&owner, book_head(&book))
         .unwrap()
         .unwrap();
     assert_eq!(history.len(), 2);
@@ -824,7 +830,7 @@ fn witness_policy_rotation_verifies_dual_quorum_handoff_and_offline_report_bundl
     assert_eq!(history[1].policy_digest, gen1.policy_digest);
 
     // Beyond-head refused FA-REF-103.
-    let future = CommitSeq(book.head().unwrap().0 + 100);
+    let future = CommitSeq(book_head(&book).0 + 100);
     let refusal = book.witness_policy_at(&owner, future).unwrap().unwrap_err();
     assert_eq!(refusal.code, code::COORDINATE);
     assert_eq!(refusal.exit, exit::REFUSAL);

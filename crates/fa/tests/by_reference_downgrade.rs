@@ -35,6 +35,12 @@ const AGENT: VId = VId(50);
 
 const STORE_BOOK_BLOBS: u16 = 1;
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn evidence_policy() -> EvidencePolicy {
     EvidencePolicy::embedded().expect("embedded evidence policy")
 }
@@ -631,7 +637,7 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
         bytes: vec![0xEF; 20 * 1024],
     };
     let by_ref = ExternalDocumentReference::from_document(&by_ref_doc, STORE_BOOK_BLOBS);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let refused = book
         .add_document_by_reference(&by_ref)
         .unwrap()
@@ -640,7 +646,7 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
         (refused.code, refused.exit),
         (code::BY_REFERENCE_POLICY_REQUIRED, exit::REFUSAL)
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 
     // Helper to build a candidate ByReferenceOnly proposal.
     let make_req = |book: &Book,
@@ -696,7 +702,7 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
         .unwrap()
         .unwrap_err();
     assert_eq!(prep_refusal.exit, exit::SAFETY);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let err = book
         .activate_external_evidence_policy(ExternalEvidencePolicyActivationRequest {
             record: rec_agent,
@@ -707,7 +713,7 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
         .unwrap()
         .unwrap_err();
     assert_eq!(err.exit, exit::SAFETY);
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 
     // Negative 3: Single approval (missing dual control) is refused.
     let (rec_one, prop_one) = make_req(
@@ -724,7 +730,7 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
         .unwrap()
         .unwrap()
         .approval();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let err = book
         .activate_external_evidence_policy(ExternalEvidencePolicyActivationRequest {
             record: rec_one,
@@ -735,7 +741,7 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
         .unwrap()
         .unwrap_err();
     assert_eq!((err.code, err.exit), (code::APPROVALS, exit::SAFETY));
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 
     // Negative 4: `accepted_by` who neither prepared nor approved is refused.
     let (rec_outsider, prop_outsider) = make_req(
@@ -757,7 +763,7 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
         .unwrap()
         .unwrap()
         .approval();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let err = book
         .activate_external_evidence_policy(ExternalEvidencePolicyActivationRequest {
             record: rec_outsider,
@@ -768,7 +774,7 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
         .unwrap()
         .unwrap_err();
     assert_eq!((err.code, err.exit), (code::STRUCTURE, exit::USAGE));
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 
     // Negative 5: Unknown authority document is refused.
     let (rec_missing_doc, prop_missing_doc) = make_req(
@@ -790,7 +796,7 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
         .unwrap()
         .unwrap()
         .approval();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let err = book
         .activate_external_evidence_policy(ExternalEvidencePolicyActivationRequest {
             record: rec_missing_doc,
@@ -804,7 +810,7 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
         (err.code, err.exit),
         (code::EVIDENCE_UNKNOWN, exit::REFUSAL)
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 
     // Negative 6: Redundant generation-0 RetainCanonicalBytes transition is refused.
     let (rec_noop, prop_noop) = make_req(
@@ -826,7 +832,7 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
         .unwrap()
         .unwrap()
         .approval();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let err = book
         .activate_external_evidence_policy(ExternalEvidencePolicyActivationRequest {
             record: rec_noop,
@@ -837,7 +843,7 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
         .unwrap()
         .unwrap_err();
     assert_eq!((err.code, err.exit), (code::STRUCTURE, exit::USAGE));
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }
 
 #[test]

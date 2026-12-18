@@ -920,7 +920,10 @@ fn functional_statement_file_at_cold_head_replays_and_reports_status_without_ret
         )
         .unwrap()
         .unwrap();
-    assert_eq!(book.head().unwrap(), certified.certificate.known_at);
+    assert_eq!(
+        book.head(&capability).unwrap().unwrap(),
+        certified.certificate.known_at
+    );
     let path = fixture.dir.join("unretained-functional-statement.cert");
     std::fs::write(&path, certified.certificate.canonical_bytes().unwrap()).unwrap();
     drop(book);

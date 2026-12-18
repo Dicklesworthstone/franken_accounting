@@ -228,7 +228,7 @@ fn functional_imports_reproduce_native_stock_activity_and_financial_statements_o
     for foreign in [false, true] {
         let mut fixture = Fixture::new();
         let body = stage(&mut fixture, foreign);
-        let staged = fixture.book.head().unwrap();
+        let staged = book_head(&fixture.book);
         let before = certify(&mut fixture, TrialBalanceSelection::AsOf(day(1, 31)));
         assert!(fixture.stock(day(1, 31), Some(staged)).cells.is_empty());
         let finalized = finish(&mut fixture, &body, fa_journal::migration::kind::FINALIZE);
@@ -275,7 +275,7 @@ fn functional_imports_reproduce_native_stock_activity_and_financial_statements_o
         // retained pre- or post-Finalize mathematical claim.
         fixture.post(b"later-migration-backdate", day(1, 15), 500, 12);
         let state = checkpoint(&mut fixture.book);
-        let head = fixture.book.head().unwrap();
+        let head = book_head(&fixture.book);
         for certificate in certificates {
             let produced = produce(&mut fixture, state, &certificate);
             let verified = verify(&fixture, &produced, &certificate);
@@ -292,7 +292,7 @@ fn functional_imports_reproduce_native_stock_activity_and_financial_statements_o
                 );
             }
         }
-        assert_eq!(fixture.book.head().unwrap(), head);
+        assert_eq!(book_head(&fixture.book), head);
         assert!(
             fixture
                 .book
@@ -305,7 +305,7 @@ fn functional_imports_reproduce_native_stock_activity_and_financial_statements_o
                 .unwrap()
                 .is_err()
         );
-        assert_eq!(fixture.book.head().unwrap(), head);
+        assert_eq!(book_head(&fixture.book), head);
     }
 }
 
@@ -342,7 +342,7 @@ fn functional_instant_export_preserves_the_migration_genesis_refusal() {
         .unwrap()
         .certificate;
     let state = checkpoint(&mut fixture.book);
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     let refusal = fixture
         .book
         .produce_report_bundle(PRINCIPAL, &producer(), Some(state), &certificate)
@@ -350,5 +350,5 @@ fn functional_instant_export_preserves_the_migration_genesis_refusal() {
         .unwrap_err();
     assert_eq!(refusal.code, fa_notary::code::SCOPE_UNSUPPORTED);
     assert!(refusal.message.contains("migration-genesis admission"));
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 }

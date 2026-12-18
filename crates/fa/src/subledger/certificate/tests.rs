@@ -60,7 +60,7 @@ fn fixture() -> (Book, NativeSubledgerRequest, Capability) {
         code: spec.code,
         control_account: spec.control_account,
         effective_through: date,
-        known_at: Some(book.head().unwrap()),
+        known_at: Some(book.head(&cap).unwrap().unwrap()),
     };
     (book, request, cap)
 }
@@ -121,7 +121,7 @@ fn repaired_outer_output_still_has_to_replay_the_original_native_source() {
 #[test]
 fn explicit_scope_and_current_authority_are_required_before_retention() {
     let (mut book, request, cap) = fixture();
-    let before = book.head().unwrap();
+    let before = book.head(&cap).unwrap().unwrap();
     for denied in [
         Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
         Capability::embedded(PRINCIPAL, &["produce"]).unwrap(),
@@ -143,7 +143,7 @@ fn explicit_scope_and_current_authority_are_required_before_retention() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        book.head().unwrap(),
+        book.head(&cap).unwrap().unwrap(),
         before,
         "certification itself publishes nothing"
     );
@@ -202,7 +202,7 @@ fn explicit_scope_and_current_authority_are_required_before_retention() {
         )
         .unwrap()
         .unwrap();
-    assert!(book.head().unwrap() >= retained.recorded_at);
+    assert!(book.head(&cap).unwrap().unwrap() >= retained.recorded_at);
     assert!(
         matches!(
             book.native_subledger_certificate_status(PRINCIPAL, &cap, certificate)

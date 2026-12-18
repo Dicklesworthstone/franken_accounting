@@ -68,7 +68,7 @@ pub(super) fn verify_functional_registers_cmd(ctx: &mut Ctx<'_>, args: &Args) ->
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         let (selected, _) = known_at_read_flag(args, book, out, &capability)?;
         let at = scope.admit_whole_book(selected)??;
-        reject_future_functional_prefix(book, selected)?;
+        reject_future_functional_prefix(book, &capability, selected)?;
         resolved = Some((selected, at));
         Ok(())
     })?;
@@ -508,7 +508,7 @@ pub(super) fn recover_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "rebuilding leg projections",
                 )
             })?;
-            let before = book.head()?;
+            let before = book.head(&capability)??;
             let outcome = if dry_run {
                 book.prepare_projection_rebuild(principal, &capability)
                     .map(|prepared| prepared.map(|p| p.preview().clone()))
@@ -544,9 +544,9 @@ pub(super) fn recover_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 // The repair was published, but the independent checks still
                 // find drift: report the commit, never "nothing was repaired".
                 Err(BookError::Kernel(fa_journal::KernelError::Corrupt(problem)))
-                    if book.head()? != before =>
+                    if book.head(&capability)?? != before =>
                 {
-                    let published = book.head()?;
+                    let published = book.head(&capability)??;
                     return Err(Fail::Verification {
                         message: format!(
                             "the repair was published at sequence {}, but projections or open items still do not verify: {problem}",

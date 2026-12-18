@@ -1661,7 +1661,8 @@ fn generic_aging_artifacts_replay_by_digest_and_export_through_the_held_dispatch
 
     let mut book =
         fa::Book::open_dir(&fixture.book, keys, fa::Entropy::deterministic(118)).unwrap();
-    let original_head = book.head().unwrap();
+    let head_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let original_head = book.head(&head_cap).unwrap().unwrap();
     let args = ["replay".to_string(), handle.clone(), "--json".into()];
     let (exit, captured) = fa_cli::cli::run_for_daemon(
         &args,
@@ -1689,7 +1690,7 @@ fn generic_aging_artifacts_replay_by_digest_and_export_through_the_held_dispatch
         data(&events[1]).get("output_digest"),
         data(&replay[1]).get("output_digest")
     );
-    assert_eq!(book.head().unwrap(), original_head);
+    assert_eq!(book.head(&head_cap).unwrap().unwrap(), original_head);
 
     // The new output flag follows the same daemon file-containment admission
     // as every other output path, before the replay handler can create a file.
@@ -1713,7 +1714,7 @@ fn generic_aging_artifacts_replay_by_digest_and_export_through_the_held_dispatch
     assert_eq!(exit, 2, "{}{}", captured.stdout, captured.stderr);
     assert_eq!(captured.stdout.lines().count(), 1);
     assert!(!escaped.exists());
-    assert_eq!(book.head().unwrap(), original_head);
+    assert_eq!(book.head(&head_cap).unwrap().unwrap(), original_head);
 }
 
 /// `fa statement lint` (plan §12.1, FA-INV-04): a definition partitions the

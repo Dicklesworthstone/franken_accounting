@@ -216,7 +216,7 @@ fn native_prefixes_keep_admission_before_io_and_cannot_expand_bound_host_authori
     assert!(!forbidden.exists());
 
     let book = f.open();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let holder = principal_vid("prefix-auditor");
     let capability = Capability::embedded(holder, &["read", "produce"]).unwrap();
     let request = fa::ProofRequest {
@@ -238,7 +238,7 @@ fn native_prefixes_keep_admission_before_io_and_cannot_expand_bound_host_authori
             .code,
         fa_policy::denial::code::CAPABILITY
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }
 
 #[test]
@@ -578,7 +578,7 @@ fn portable_access_log_export_requires_current_whole_book_read_and_produce() {
     let f = Fixture::new();
     f.checkpoint();
     let book = f.open();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let holder = principal_vid("access-proof-auditor");
     let capability = Capability::embedded(holder, &["read", "produce"]).unwrap();
     let unknown = fa::ProofRequest {
@@ -603,5 +603,5 @@ fn portable_access_log_export_requires_current_whole_book_read_and_produce() {
             "authority is checked before resolving the deliberately unknown state"
         );
     }
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }

@@ -680,7 +680,7 @@ pub(super) fn start(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
             book.read_scope(principal, &capability)??
                 .admit_whole_book(Some(at))??;
-            if at.0 == 0 || at > book.head()? {
+            if at.0 == 0 || book.is_future_recorded_seq(&capability, at)?? {
                 return Err(usage(
                     "--as-known-at must name an already recorded sequence",
                     EXAMPLE,

@@ -7,10 +7,10 @@ use super::*;
 fn functional_comparison_exports_replay_both_original_rate_closures_and_fixed_frontiers() {
     let mut fixture = Fixture::new();
     fixture.post(b"comparison-original-january", day(1, 5), 10_000, 11);
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     fixture.post(b"comparison-later-february", day(2, 5), 20_000, 12);
     average_post(&mut fixture);
-    let after = fixture.book.head().unwrap();
+    let after = book_head(&fixture.book);
     let mut comparisons = Vec::new();
     for definition in ["balance-sheet", "income-statement"] {
         let certified = fixture
@@ -59,7 +59,7 @@ fn functional_comparison_exports_replay_both_original_rate_closures_and_fixed_fr
     fixture.rate(day(1, 5), 99, "Unused quote after both comparison sources");
     fixture.post(b"comparison-future-backdate", day(1, 20), 2_000, 13);
     let state = checkpoint(&mut fixture.book);
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     let key = fixture.book.checkpoint_public_key();
     for certified in comparisons {
         let c = &certified.certificate;
@@ -139,7 +139,7 @@ fn functional_comparison_exports_replay_both_original_rate_closures_and_fixed_fr
             .is_err()
         );
     }
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 }
 
 #[test]
@@ -148,7 +148,7 @@ fn functional_statement_exports_reproduce_comparative_columns_after_later_backda
     fixture.post(b"statement-export-january", day(1, 5), 10_000, 11);
     fixture.post(b"statement-export-february", day(2, 5), 20_000, 12);
     average_post(&mut fixture);
-    let known_at = fixture.book.head().unwrap();
+    let known_at = book_head(&fixture.book);
     let mut reports = Vec::new();
     for definition in ["balance-sheet", "income-statement"] {
         for cumulative in [false, true] {
@@ -181,7 +181,7 @@ fn functional_statement_exports_reproduce_comparative_columns_after_later_backda
     fixture.rate(day(1, 5), 99, "Unused quote after original statement");
     fixture.post(b"statement-export-late-backdate", day(1, 20), 2_000, 13);
     let state = checkpoint(&mut fixture.book);
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     for (certificate, line, expected) in reports {
         let produced = produce(&mut fixture, state, &certificate);
         let again = produce(&mut fixture, state, &certificate);
@@ -209,7 +209,7 @@ fn functional_statement_exports_reproduce_comparative_columns_after_later_backda
             expected
         );
     }
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
 }
 
 #[test]
@@ -228,9 +228,9 @@ fn functional_statement_export_requires_authority_and_authenticated_original_rat
         .unwrap()
         .certificate;
     let state = checkpoint(&mut fixture.book);
-    let pin = fixture.book.head().unwrap();
+    let pin = book_head(&fixture.book);
     fixture.post(b"statement-after-producer-pin", day(2, 5), 500, 12);
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     // Bundle integrity reads reach HEAD, so a pinned producer is refused
     // even when its pin covers the certificate (fa-0x0, f68db34f6).
     for denied in [
@@ -260,7 +260,7 @@ fn functional_statement_export_requires_authority_and_authenticated_original_rat
     assert_eq!(pinned.code, "FA-REF-011");
     assert_eq!(pinned.exit, 7);
     assert!(pinned.message.contains("known_at"), "{pinned:?}");
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
     let produced = produce(&mut fixture, state, &certificate);
     assert_eq!(
         verify(&fixture, &produced, &certificate).output,
@@ -303,5 +303,5 @@ fn functional_statement_export_requires_authority_and_authenticated_original_rat
         .is_err(),
         "the receiver must match its signed original ImportReceipt"
     );
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
 }

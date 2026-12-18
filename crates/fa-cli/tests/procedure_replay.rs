@@ -35,6 +35,12 @@ fn temp() -> PathBuf {
     }
 }
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn call(book: &Path, args: &[&str], input: Option<&[u8]>) -> (i32, String, Vec<Json>) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_fa"));
     command
@@ -196,12 +202,7 @@ fn analytic_artifacts_replay_after_reopen_with_no_partial_output_or_new_authorit
     );
 
     let keys = BookKeys::load(&path.join("book.keys")).unwrap();
-    let head = || {
-        Book::open_dir(&path, keys.clone(), Entropy::production())
-            .unwrap()
-            .head()
-            .unwrap()
-    };
+    let head = || book_head(&Book::open_dir(&path, keys.clone(), Entropy::production()).unwrap());
     let before = head();
     let certificates: Vec<ProcedureCertificate> = {
         let runtime = RuntimeBuilder::new().build().unwrap();
@@ -399,12 +400,7 @@ fn circular_flow_budget_refuses_inside_search_without_partial_output_or_head_cha
         post(&path, &dir, evidence, key, date, from, to, "1.00 USD");
     }
     let keys = BookKeys::load(&path.join("book.keys")).unwrap();
-    let head = || {
-        Book::open_dir(&path, keys.clone(), Entropy::production())
-            .unwrap()
-            .head()
-            .unwrap()
-    };
+    let head = || book_head(&Book::open_dir(&path, keys.clone(), Entropy::production()).unwrap());
     let before = head();
     let args = [
         "procedure",
@@ -1037,7 +1033,7 @@ fn retired_delta_preserves_original_consolidation_and_rejects_wrong_prefix() {
     let who = VId(7);
     let producer = Capability::embedded(who, &["read", "produce"]).unwrap();
     let mut book = open();
-    let at = book.head().unwrap();
+    let at = book_head(&book);
     let period = "FY2026-P01".to_string();
     let mut originals_at = Vec::new();
     for selection in [
@@ -1058,7 +1054,7 @@ fn retired_delta_preserves_original_consolidation_and_rejects_wrong_prefix() {
             .unwrap();
         originals_at.push(certified.certificate);
     }
-    assert_eq!(book.head().unwrap(), at);
+    assert_eq!(book_head(&book), at);
     book.compact_storage().unwrap();
     drop(book);
 
@@ -1078,7 +1074,7 @@ fn retired_delta_preserves_original_consolidation_and_rejects_wrong_prefix() {
             open().compact_storage().unwrap();
         }
         let mut book = open();
-        let head = book.head().unwrap();
+        let head = book_head(&book);
         assert_eq!(head > at, cycle == 1);
         assert!(
             !book
@@ -1161,7 +1157,7 @@ fn retired_delta_preserves_original_consolidation_and_rejects_wrong_prefix() {
                 hex(&original.output_digest)
             );
         }
-        assert_eq!(book.head().unwrap(), head);
+        assert_eq!(book_head(&book), head);
     }
     let before = ok(&path, &["book", "info"]);
     for (index, original) in originals_at.iter().enumerate() {
@@ -1258,7 +1254,7 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
         let keys = BookKeys::load(&path.join("book.keys")).unwrap();
         let mut book = Book::open_dir(&path, keys, Entropy::production()).unwrap();
         let producer = Capability::embedded(VId(7), &["read", "produce"]).unwrap();
-        let head = book.head().unwrap();
+        let head = book_head(&book);
         for (selection, format, name) in [
             (
                 fa::ReportSelection::Consolidation {
@@ -1298,7 +1294,7 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
             std::fs::write(&file, bytes).unwrap();
             legacy_files.push(file);
         }
-        assert_eq!(book.head().unwrap(), head, "certification is a read");
+        assert_eq!(book_head(&book), head, "certification is a read");
     }
     let legacy_reports: Vec<_> = legacy_files
         .iter()

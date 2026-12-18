@@ -1130,8 +1130,108 @@ impl Book {
     /// The book's head: the latest recorded sequence, which a read at head
     /// observes and a write's result follows (the robot envelope's
     /// `coordinate.known_at`, plan Appendix D). Read-only.
-    pub fn head(&self) -> Result<CommitSeq, BookError> {
-        with_store!(&self.store, core => core.head(&self.purposes()))
+    ///
+    /// Enforces Doctrine 8 before observing storage: `capability` must belong
+    /// to this book, must not be pinned to a historical prefix (`known_at_most`),
+    /// and must be current (not expired, not revoked, valid issuance ancestry)
+    /// at the observed head.
+    pub fn head(&self, capability: &fa_policy::Capability) -> Outcome<CommitSeq> {
+        if let Err(denial) = fa_policy::scope(capability, self.context().book_id) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(denial) = fa_policy::admit::reach_recorded(capability, fa_policy::Observes::Head)
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.query(&purposes, |db, book| {
+            Ok(fa_journal::policy::current_at(db, book, capability)?.map(|current| current.at()))
+        }))
+    }
+
+    /// Crate-internal raw head lookup for already-authorized internal paths
+    /// (e.g. an internal scratch fork materialized during scenario replay, or
+    /// the optimistic CAS cursor after admission in `retain_draft_diff`).
+    pub(crate) fn head_internal(&self) -> Result<CommitSeq, BookError> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.head(&purposes))
+    }
+
+    /// Observe the head of a materialized branch `replay` while enforcing
+    /// current authority against this trunk source book (`self`) and verifying
+    /// both books share the same logical `book_id` (Doctrine 8).
+    pub fn head_for_replay(
+        &self,
+        replay: &Book,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<CommitSeq> {
+        if let Err(denial) = fa_policy::scope(capability, self.context().book_id) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(denial) = fa_policy::admit::reach_recorded(capability, fa_policy::Observes::Head)
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(refusal) = self.admit_current(capability)? {
+            return Ok(Err(refusal));
+        }
+        let purposes = self.purposes();
+        let source_book = self.context().book_id;
+        let replay_book = with_store!(&replay.store, core => core.spec(&purposes))?.book_id;
+        if replay.context().book_id != source_book || replay_book != source_book {
+            return Ok(Err(fa_journal::policy::refusal(
+                &fa_policy::Denial::OutOfScope {
+                    caveat: "books",
+                    value: "a replay of a different logical book".into(),
+                },
+            )));
+        }
+        Ok(Ok(
+            with_store!(&replay.store, core => core.head(&replay.purposes()))?,
+        ))
+    }
+
+    /// Check whether an explicitly requested recorded sequence `seq` is in the
+    /// future (beyond this book's current head) under `capability` (Doctrine 8).
+    ///
+    /// Enforces book scope, `known_at_most` pin (`Observes::At(seq)`), and
+    /// current authority before observing storage, and returns only a boolean so
+    /// a `known_at_most`-pinned capability never observes the book's head.
+    pub fn is_future_recorded_seq(
+        &self,
+        capability: &fa_policy::Capability,
+        seq: CommitSeq,
+    ) -> Outcome<bool> {
+        if let Err(denial) = fa_policy::scope(capability, self.context().book_id) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(denial) =
+            fa_policy::admit::reach_recorded(capability, fa_policy::Observes::At(seq))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.query(&purposes, |db, book| {
+            Ok(fa_journal::policy::current_at(db, book, capability)?
+                .map(|current| seq > current.at()))
+        }))
+    }
+
+    /// Resolve a proved export's upper cutoff under `capability`: returns `None`
+    /// when `capability` has no `known_at_most` pin, or `Some(pin.min(head))`
+    /// after verifying book scope and current authority (Doctrine 8).
+    pub fn admit_proof_cutoff(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Option<CommitSeq>> {
+        if let Err(denial) = fa_policy::scope(capability, self.context().book_id) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.query(&purposes, |db, book| {
+            Ok(fa_journal::policy::current_at(db, book, capability)?
+                .map(|current| capability.known_at_pin().map(|pin| pin.min(current.at()))))
+        }))
     }
 
     /// Execute a closure while observing real substrate point reads, conflict
@@ -1156,11 +1256,13 @@ impl Book {
         &mut self,
         f: impl FnOnce(&mut Self) -> Result<T, String>,
     ) -> Result<(T, LiveOpWitnessCounts, fa_journal::op_witness::RawOpCensus), String> {
-        let before_seq = self.head().map_err(|e| e.to_string())?;
+        let before_seq = with_store!(&self.store, core => core.head(&self.purposes()))
+            .map_err(|e| e.to_string())?;
         let guard = fa_journal::op_witness::begin();
         let out = f(self)?;
         let raw = guard.finish();
-        let after_seq = self.head().map_err(|e| e.to_string())?;
+        let after_seq = with_store!(&self.store, core => core.head(&self.purposes()))
+            .map_err(|e| e.to_string())?;
 
         let mut transactions = 0u32;
         let mut vertices_written = 0u32;

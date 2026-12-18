@@ -530,7 +530,8 @@ fn synchronous_book_completes_the_same_review_approval_and_native_plan_workflow(
     };
     let review = AllocationReview::new(basis, template).unwrap();
     let digest = review.digest().unwrap();
-    let at = book.head().unwrap();
+    let read_cap = Capability::embedded(AUTHOR, &["read"]).unwrap();
+    let at = book.head(&read_cap).unwrap().unwrap();
     assert!(
         book.approve_allocation_review(&review, [0; 32], &approver())
             .unwrap()
@@ -541,29 +542,28 @@ fn synchronous_book_completes_the_same_review_approval_and_native_plan_workflow(
             .unwrap()
             .is_err()
     );
-    assert_eq!(book.head().unwrap(), at);
+    assert_eq!(book.head(&read_cap).unwrap().unwrap(), at);
     let approval = book
         .approve_allocation_review(&review, digest, &approver())
         .unwrap()
         .unwrap();
-    let at = book.head().unwrap();
+    let at = book.head(&read_cap).unwrap().unwrap();
     let plan = book
         .plan_allocation_review(&review, digest, vec![approval.approval()], &author())
         .unwrap()
         .unwrap();
     assert_eq!(plan.proposal(), review.proposal());
-    assert_eq!(book.head().unwrap(), at);
+    assert_eq!(book.head(&read_cap).unwrap().unwrap(), at);
     let bytes = plan.canonical_bytes().unwrap();
     let posted = book.commit_plan(plan, &author()).unwrap().unwrap();
-    let at = book.head().unwrap();
+    let at = book.head(&read_cap).unwrap().unwrap();
     let retry = book
         .commit_plan(PostPlan::decode(&bytes).unwrap(), &author())
         .unwrap()
         .unwrap();
     assert_eq!(retry.entry_ref(), posted.entry_ref());
     assert!(matches!(retry, Posted::AlreadyRecorded { .. }));
-    assert_eq!(book.head().unwrap(), at);
-    let read_cap = Capability::embedded(AUTHOR, &["read"]).unwrap();
+    assert_eq!(book.head(&read_cap).unwrap().unwrap(), at);
     let fold = book.fold_period(&read_cap, "FY2026-P03").unwrap().unwrap();
     assert_eq!(fold.entries, 1);
     assert_eq!(

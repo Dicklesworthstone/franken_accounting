@@ -28,6 +28,12 @@ use fgdb_types::VId;
 
 const PRINCIPAL: VId = VId(1);
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&fa_policy::Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 /// fa-75j4 acceptance: the rehearsal's diff is the posted diff. Every
 /// (account, unit) the case's Post moved moved by exactly the rehearsal's
 /// delta, and nothing else moved.
@@ -239,7 +245,7 @@ fn a_case_is_journaled_numbered_determined_once_and_read_back() {
     assert_eq!(case.transitions[0].from, None);
     assert_eq!(case.transitions[0].to, CaseState::Proposed);
     assert_eq!(case.transitions[0].control_entry, opened.control_entry);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     assert_eq!(head, opened.recorded_at);
 
     // The identical request returns the recorded case and writes nothing.
@@ -257,7 +263,7 @@ fn a_case_is_journaled_numbered_determined_once_and_read_back() {
         .unwrap();
     assert!(again.already_recorded);
     assert_eq!(again.case, opened.case);
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     // Another request under the same key is a conflict.
     assert_eq!(
         book.open_case(
@@ -340,7 +346,7 @@ fn a_case_is_refused_before_anything_is_written() {
     let (mut book, narrative, authority) = book(0xc6);
     let restate = Capability::embedded(PRINCIPAL, &["restate"]).unwrap();
     let date = day(2026, 2, 1);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let open = |book: &mut Book, cap: &Capability, periods: &[&str], narrative: Option<Oid>| {
         book.open_case(
             cap.clone(),
@@ -387,7 +393,7 @@ fn a_case_is_refused_before_anything_is_written() {
             .code,
         code::CASE_UNKNOWN
     );
-    assert_eq!(book.head().unwrap(), head, "every refusal writes nothing");
+    assert_eq!(book_head(&book), head, "every refusal writes nothing");
     book.open_case(
         restate.clone(),
         CaseKind::Restatement,
@@ -399,7 +405,7 @@ fn a_case_is_refused_before_anything_is_written() {
     )
     .unwrap()
     .unwrap();
-    let opened_at = book.head().unwrap();
+    let opened_at = book_head(&book);
     assert_eq!(
         book.determine_case(
             restate,
@@ -417,7 +423,7 @@ fn a_case_is_refused_before_anything_is_written() {
         code::EVIDENCE_UNKNOWN
     );
     let reader = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
-    assert_eq!(book.head().unwrap(), opened_at);
+    assert_eq!(book_head(&book), opened_at);
     assert_eq!(
         book.case(&reader, 1).unwrap().unwrap().unwrap().state,
         CaseState::Proposed
@@ -486,7 +492,7 @@ fn a_determined_case_is_rehearsed_with_its_retained_diff_certificate() {
         .certificate;
 
     // A diff over another period does not rehearse this case.
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let missed = book
         .rehearse_case(restate.clone(), 1, &elsewhere, date, b"elsewhere")
         .unwrap()
@@ -498,7 +504,7 @@ fn a_determined_case_is_rehearsed_with_its_retained_diff_certificate() {
         CaseState::Determined
     );
     assert!(
-        book.head().unwrap() > head,
+        book_head(&book) > head,
         "the replayed certificate was retained"
     );
 
@@ -520,14 +526,14 @@ fn a_determined_case_is_rehearsed_with_its_retained_diff_certificate() {
         Some((Some(CaseState::Determined), CaseState::Rehearsed))
     );
     // The identical request is the recorded rehearsal; another is refused.
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let again = book
         .rehearse_case(restate.clone(), 1, &covering, date, b"rehearsal")
         .unwrap()
         .unwrap();
     assert!(again.already_recorded);
     assert_eq!(again.case, rehearsed.case);
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     let twice = book
         .rehearse_case(restate.clone(), 1, &covering, date, b"second")
         .unwrap()
@@ -569,14 +575,14 @@ fn a_determined_case_is_rehearsed_with_its_retained_diff_certificate() {
     );
 
     // Without restate nothing is replayed, retained or recorded.
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let reader = Capability::embedded(PRINCIPAL, &["read", "produce"]).unwrap();
     let denied = book
         .rehearse_case(reader, 2, &covering, date, b"denied")
         .unwrap()
         .unwrap_err();
     assert_eq!(denied.exit, 7, "{denied:?}");
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
 }
 
 /// fa-75j4 slice 3 (plan §8.3: Approved "dual control, by principals with
@@ -666,13 +672,13 @@ fn a_rehearsed_case_is_approved_under_dual_control() {
     let record = approved.case.approval.as_ref().unwrap();
     assert_eq!(record.manifest, manifest);
     assert_eq!(record.approvals.len(), 2);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let again = book
         .approve_case(restate.clone(), 1, vec![alice, bob], date, b"dual")
         .unwrap()
         .unwrap();
     assert!(again.already_recorded);
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     for changed in [Vec::new(), vec![alice], vec![bob, alice], vec![alice, own]] {
         let refused = book
             .approve_case(restate.clone(), 1, changed, date, b"dual")
@@ -682,7 +688,7 @@ fn a_rehearsed_case_is_approved_under_dual_control() {
             (refused.code, refused.exit),
             (code::IDEMPOTENCY_CONFLICT, 6)
         );
-        assert_eq!(book.head().unwrap(), head);
+        assert_eq!(book_head(&book), head);
     }
     let twice = book
         .approve_case(restate, 1, vec![alice, bob], date, b"again")
@@ -817,7 +823,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         Capability::embedded(planner_vid, &["post"]).unwrap(),
         planner.clone().for_accounts(&["1000", "3000"]).unwrap(),
     ] {
-        let head = book.head().unwrap();
+        let head = book_head(&book);
         let denial = book
             .run_in_scenario(
                 refused,
@@ -827,7 +833,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
             .unwrap()
             .unwrap_err();
         assert_eq!(denial.code, "FA-REF-011");
-        assert_eq!(book.head().unwrap(), head);
+        assert_eq!(book_head(&book), head);
         assert!(
             book.scenario(&planner, "adjusted")
                 .unwrap()
@@ -883,7 +889,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
     // in the case. The planner of its one entry did not open the case, and
     // still cannot approve it; nothing is written.
     let planned_by = approve(&mut book, planner_vid.0);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let own_entry = book
         .approve_case(
             restate.clone(),
@@ -895,7 +901,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .unwrap()
         .unwrap_err();
     assert_eq!(own_entry.code, "FA-REF-008", "{own_entry:?}");
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     assert_eq!(
         book.case(&restate, 1).unwrap().unwrap().unwrap().state,
         CaseState::Rehearsed
@@ -918,7 +924,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
     .unwrap()
     .unwrap();
     assert_eq!(derived.class, EntryClass::PRIOR_PERIOD_ADJUSTMENT);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let alone = book
         .post(PostRequest {
             proposal: derived.clone(),
@@ -929,7 +935,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .unwrap()
         .unwrap_err();
     assert_eq!(alone.code, code::CASE_MEMBERSHIP, "{alone:?}");
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     // A PPA marker cannot be repurposed for another case kind. This is a
     // distinct guard from the delta-law shape of an ordinary template.
     let wrong_kind =
@@ -953,7 +959,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
             .unwrap()
             .unwrap_err();
     assert_eq!(delta.code, code::CASE_MEMBERSHIP, "{delta:?}");
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
 
     // An approver may not post: the entry's row excludes its preparer.
     let approver = Capability::embedded(VId(2), &["restate", "post", "read"]).unwrap();
@@ -962,7 +968,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .unwrap()
         .unwrap_err();
     assert_eq!(own.exit, 7, "{own:?}");
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     assert_eq!(
         book.case(&restate, 1).unwrap().unwrap().unwrap().state,
         CaseState::Approved
@@ -990,7 +996,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
             .unwrap(),
         fa::CertificateStatus::Current { .. }
     ));
-    let before_adjustment = book.head().unwrap();
+    let before_adjustment = book_head(&book);
     // Preserve the original equity certificate before the case publishes its
     // adjustment. The comparison must retain this claim rather than mint a
     // replacement after learning the correction.
@@ -1011,7 +1017,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(book.head().unwrap(), before_adjustment);
+    assert_eq!(book_head(&book), before_adjustment);
     let posted = book
         .post_case(poster.clone(), 1, date, b"post")
         .unwrap()
@@ -1110,7 +1116,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
             .unwrap()
             .unwrap(),
         fa::CertificateStatus::SupersededBy {
-            checked_at: book.head().unwrap(),
+            checked_at: book_head(&book),
             later_entries: vec![case.posted[0].entry],
             cases: vec![expected_case.clone()],
         }
@@ -1130,14 +1136,14 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .unwrap()
         .certificate;
     // The identical request is the recorded case; another is refused.
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let again = book
         .post_case(poster.clone(), 1, date, b"post")
         .unwrap()
         .unwrap();
     assert!(again.already_recorded);
     assert_eq!(again.case, posted.case);
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     let twice = book
         .post_case(poster.clone(), 1, date, b"again")
         .unwrap()
@@ -1153,7 +1159,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         label: "FY2026 equity after prior-period correction".into(),
         effective_from: day(2026, 1, 1),
         effective_through: day(2026, 12, 31),
-        known_at: Some(book.head().unwrap()),
+        known_at: Some(book_head(&book)),
         // The class wins even when a recipient designates this equity account
         // as an issuance account. That choice cannot hide the adjustment.
         issuance_accounts: vec![account_vid(book_id, "3000")],
@@ -1264,7 +1270,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         bytes: b"Note 2: correction of an error in the 2025 statements".to_vec(),
     };
     book.add_document(&note).unwrap().unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let unreviewed = book
         .disclose_case(closer.clone(), 1, note.oid(), &comparisons, date, b"note")
         .unwrap()
@@ -1274,7 +1280,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         unreviewed.message.contains("no Reviewed attestation"),
         "{unreviewed:?}"
     );
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     book.record_review(
         &Capability::embedded(VId(5), &["approve"]).unwrap(),
         &note.oid(),
@@ -1296,7 +1302,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         })
         .collect();
     assert_eq!(historical_only.len() + 2, comparisons.len());
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let omitted_impact = book
         .disclose_case(
             closer.clone(),
@@ -1310,7 +1316,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .unwrap_err();
     assert_eq!(omitted_impact.code, code::CASE_STATEMENT_DIFF);
     assert_eq!(
-        book.head().unwrap(),
+        book_head(&book),
         head,
         "omitting the actual correction writes nothing"
     );
@@ -1330,14 +1336,14 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         (b"duplicate-comparison".as_slice(), duplicated),
         (b"extra-comparison".as_slice(), extra),
     ] {
-        let head = book.head().unwrap();
+        let head = book_head(&book);
         let refusal = book
             .disclose_case(closer.clone(), 1, note.oid(), &supplied, date, key)
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, code::CASE_STATEMENT_DIFF, "{refusal:?}");
         assert_eq!(
-            book.head().unwrap(),
+            book_head(&book),
             head,
             "invalid comparison set writes nothing"
         );
@@ -1353,7 +1359,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
     for wrong_coordinate in [false, true] {
         let mut request = original_request.clone();
         if wrong_coordinate {
-            request.after = Some(book.head().unwrap());
+            request.after = Some(book_head(&book));
         } else {
             request.selection.periods = vec!["FY2025-P10".into()];
             request.selection.comparative.clear();
@@ -1373,7 +1379,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .unwrap();
         let mut supplied = comparisons.clone();
         supplied[0] = *wrong.digest();
-        let head = book.head().unwrap();
+        let head = book_head(&book);
         let refusal = book
             .disclose_case(
                 closer.clone(),
@@ -1386,7 +1392,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, code::CASE_STATEMENT_DIFF, "{refusal:?}");
-        assert_eq!(book.head().unwrap(), head);
+        assert_eq!(book_head(&book), head);
     }
     let wrong_measure = book
         .certify_functional_statement_diff(PRINCIPAL, &read, &original_request)
@@ -1403,7 +1409,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
     .unwrap();
     let mut supplied = comparisons.clone();
     supplied[0] = *wrong_measure.digest();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let refusal = book
         .disclose_case(
             closer.clone(),
@@ -1416,7 +1422,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, code::CASE_STATEMENT_DIFF, "{refusal:?}");
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     let denied = book
         .disclose_case(
             Capability::embedded(PRINCIPAL, &["restate"]).unwrap(),
@@ -1432,7 +1438,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         denied.code, "FA-REF-011",
         "authorization precedes malformed digests: {denied:?}"
     );
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     let equity_attachment = equity_disclosure::prepare(
         &mut book,
         &closer,
@@ -1511,7 +1517,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
     expected_case.disclosure_document = Some(note.oid());
     expected_case.disclosure_digest = Some(disclose_entry.entry_digest);
     let statement_bytes = statement_before.canonical_bytes().unwrap();
-    let status_at = book.head().unwrap();
+    let status_at = book_head(&book);
     assert_eq!(
         book.report_artifact_status(
             PRINCIPAL,
@@ -1540,7 +1546,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .unwrap_err();
     assert_eq!(denied.code, "FA-REF-011", "{denied:?}");
     assert_eq!(
-        book.head().unwrap(),
+        book_head(&book),
         status_at,
         "freshness and attribution never write"
     );
@@ -1566,14 +1572,14 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .unwrap()
         .unwrap();
     assert!(again.already_recorded);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let omitted_optional = book
         .disclose_case(closer.clone(), 1, note.oid(), &comparisons, date, b"note")
         .unwrap()
         .unwrap_err();
     assert_eq!(omitted_optional.code, code::CASE_STATEMENT_DIFF);
     assert_eq!(
-        book.head().unwrap(),
+        book_head(&book),
         head,
         "an immutable retry cannot drop supplemental evidence"
     );
@@ -1583,7 +1589,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .unwrap();
     assert_eq!(closed.case.state, CaseState::Closed);
     assert_eq!(closed.case.disclosure, Some(disclosure));
-    let closed_head = book.head().unwrap();
+    let closed_head = book_head(&book);
     // A successful lifecycle intent keeps its original result after later
     // transitions. Its complete ordered approval input remains immutable.
     let approval_retry = book
@@ -1622,7 +1628,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
             .code,
         code::CAPABILITY
     );
-    assert_eq!(book.head().unwrap(), closed_head);
+    assert_eq!(book_head(&book), closed_head);
     equity_disclosure::replay_after_disclosure(&mut book, &equity_attachment);
     assert_eq!(
         closed
@@ -1727,7 +1733,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
             "exact reversals retain original case attribution"
         );
         let mut current = request.clone();
-        current.known_at = Some(book.head().unwrap());
+        current.known_at = Some(book_head(&book));
         let report = book
             .equity_roll_forward(PRINCIPAL, &read, &current)
             .unwrap()
@@ -1939,7 +1945,7 @@ fn a_revision_case_revises_a_closed_periods_posting_through_its_post() {
     )
     .unwrap()
     .unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let not_ppa = book
         .case_equity_diff_request(
             PRINCIPAL,
@@ -1957,7 +1963,7 @@ fn a_revision_case_revises_a_closed_periods_posting_through_its_post() {
         .unwrap_err();
     assert_eq!(not_ppa.code, code::CASE_STATEMENT_DIFF);
     assert!(not_ppa.message.contains("prior-period-adjustment"));
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     book.open_scenario(
         planner.clone(),
         "revised",
@@ -2050,7 +2056,7 @@ fn a_revision_case_revises_a_closed_periods_posting_through_its_post() {
             .unwrap();
     assert_eq!(derived.class, EntryClass::REVISION);
     assert_eq!(derived.supersession, planned.supersession);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let alone = book
         .post(PostRequest {
             proposal: derived.clone(),
@@ -2061,7 +2067,7 @@ fn a_revision_case_revises_a_closed_periods_posting_through_its_post() {
         .unwrap()
         .unwrap_err();
     assert_eq!(alone.code, code::CASE_MEMBERSHIP, "{alone:?}");
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     let plain = entry(
         &book,
         EntryClass::ORIGINAL,
@@ -2363,7 +2369,7 @@ fn a_restatement_case_restates_a_locked_periods_posting_under_independent_approv
         (vec![a, d], VId(6), VId(2)),
         (vec![a, c], VId(5), planner_vid),
     ] {
-        let head = book.head().unwrap();
+        let head = book_head(&book);
         let refused = book
             .approve_case(restate.clone(), 1, pair, date, b"lineage")
             .unwrap()
@@ -2376,7 +2382,7 @@ fn a_restatement_case_restates_a_locked_periods_posting_under_independent_approv
             "{refused:?}"
         );
         assert!(refused.cite.contains("restatement-"), "{}", refused.cite);
-        assert_eq!(book.head().unwrap(), head);
+        assert_eq!(book_head(&book), head);
         assert_eq!(
             book.case(&restate, 1).unwrap().unwrap().unwrap().state,
             CaseState::Rehearsed
@@ -2698,7 +2704,7 @@ fn a_policy_change_retrospective_case_restates_a_locked_periods_posting_under_in
         (vec![a, d], VId(6), VId(2)),
         (vec![a, c], VId(5), planner_vid),
     ] {
-        let head = book.head().unwrap();
+        let head = book_head(&book);
         let refused = book
             .approve_case(restate.clone(), 1, pair, date, b"pcr-lineage")
             .unwrap()
@@ -2710,7 +2716,7 @@ fn a_policy_change_retrospective_case_restates_a_locked_periods_posting_under_in
                 && refused.message.contains("session lineage"),
             "{refused:?}"
         );
-        assert_eq!(book.head().unwrap(), head);
+        assert_eq!(book_head(&book), head);
         assert_eq!(
             book.case(&restate, 1).unwrap().unwrap().unwrap().state,
             CaseState::Rehearsed

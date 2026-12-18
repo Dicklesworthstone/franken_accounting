@@ -3427,6 +3427,7 @@ fn closed_adjustment_scenarios_keep_post_closed_and_independent_approvals() {
         // under the now-Closed period and retains its own planning record.
         let keys = fa::BookKeys::load(&f.book.join("book.keys")).unwrap();
         let mut book = fa::Book::open_dir(&f.book, keys, fa::Entropy::production()).unwrap();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         let principal = fa_model::principal_vid("operator");
         let intent =
             fa::PostIntent::new(plan.intent().proposal().clone(), vec![approval_ref]).unwrap();
@@ -3438,27 +3439,33 @@ fn closed_adjustment_scenarios_keep_post_closed_and_independent_approvals() {
             .unwrap_err();
         assert_eq!(refusal.code, "FA-REF-011");
         assert!(refusal.message.contains("post_closed"));
-        assert_eq!(i128::from(book.head().unwrap().0), before);
+        assert_eq!(i128::from(book.head(&read_cap).unwrap().unwrap().0), before);
         let granted = fa::Capability::embedded(principal, &["post", "post_closed"]).unwrap();
         let refusal = book
             .run_in_scenario(granted.clone(), "closed-review", plan.intent().clone())
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, "FA-REF-012", "{refusal:?}");
-        assert_eq!(i128::from(book.head().unwrap().0), before);
+        assert_eq!(i128::from(book.head(&read_cap).unwrap().unwrap().0), before);
         let rehearsed = book
             .run_in_scenario(granted.clone(), "closed-review", intent.clone())
             .unwrap()
             .unwrap();
         assert!(rehearsed.rehearsed.is_some());
         assert_eq!(rehearsed.ordinal, 1);
-        assert_eq!(i128::from(book.head().unwrap().0), before + 1);
+        assert_eq!(
+            i128::from(book.head(&read_cap).unwrap().unwrap().0),
+            before + 1
+        );
         let retry = book
             .run_in_scenario(granted, "closed-review", intent)
             .unwrap()
             .unwrap();
         assert!(retry.recorded.already_recorded);
-        assert_eq!(i128::from(book.head().unwrap().0), before + 1);
+        assert_eq!(
+            i128::from(book.head(&read_cap).unwrap().unwrap().0),
+            before + 1
+        );
     }
 
     let diff = ok(

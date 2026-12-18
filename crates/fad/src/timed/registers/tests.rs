@@ -199,7 +199,7 @@ fn production_adapter_preserves_caller_cancellation_before_native_maintenance() 
     .unwrap();
     let period = "FY2026-P03";
     let capability = Capability::embedded(principal, &["read", "verify", "maintain"]).unwrap();
-    let before = book.head().unwrap();
+    let before = book.head(&capability).unwrap().unwrap();
     let uninitialized = book.verify_registers(&capability, period).unwrap().unwrap();
     assert_eq!(uninitialized.verified_through, None);
     let expected = book.fold_period(&capability, period).unwrap().unwrap();
@@ -221,7 +221,7 @@ fn production_adapter_preserves_caller_cancellation_before_native_maintenance() 
             Measure::Native,
         ))
         .expect_err("cancelled production maintenance must publish nothing");
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book.head(&capability).unwrap().unwrap(), before);
     assert_eq!(
         book.verify_registers(&capability, period).unwrap().unwrap(),
         uninitialized
@@ -239,7 +239,7 @@ fn production_adapter_preserves_caller_cancellation_before_native_maintenance() 
         .unwrap();
     assert!(publication.wrote);
     assert_eq!(publication.through, before.0);
-    assert!(book.head().unwrap() > before);
+    assert!(book.head(&capability).unwrap().unwrap() > before);
     let verified = book.verify_registers(&capability, period).unwrap().unwrap();
     assert!(verified.is_green(), "{verified:?}");
     assert_eq!(
@@ -286,7 +286,7 @@ fn production_adapter_preserves_caller_cancellation_before_functional_maintenanc
     .unwrap();
     let period = "FY2026-P03";
     let capability = Capability::embedded(principal, &["read", "verify", "maintain"]).unwrap();
-    let before = book.head().unwrap();
+    let before = book.head(&capability).unwrap().unwrap();
     let uninitialized = book
         .verify_functional_registers(principal, &capability, period, None)
         .unwrap()
@@ -304,7 +304,7 @@ fn production_adapter_preserves_caller_cancellation_before_functional_maintenanc
             Measure::Functional,
         ))
         .expect_err("cancelled functional maintenance must publish nothing");
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book.head(&capability).unwrap().unwrap(), before);
     assert_eq!(
         book.verify_functional_registers(principal, &capability, period, None)
             .unwrap()

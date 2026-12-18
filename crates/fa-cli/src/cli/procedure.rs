@@ -386,7 +386,7 @@ pub(super) fn trace_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     ));
                 }
                 scope.admit_whole_book(known_at)??;
-                reject_future_whole_book_prefix(book, known_at)?;
+                reject_future_whole_book_prefix(book, &read_cap, known_at)?;
                 resolved_known_at = Some(known_at);
                 Ok(())
             })?;
@@ -945,20 +945,30 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     ));
                 }
                 let _ = scope.admit_whole_book(at)??;
-                if let Some(seq) = at {
-                    let head = book.head()?;
-                    if seq > head {
-                        return Err(Fail::Refusal(fa_journal::Refusal::new(
-                            fa_journal::refusal::code::STRUCTURE,
-                            fa_journal::exit::USAGE,
+                if let Some(seq) = at
+                    && let super::RecordedSeqCheck::BeyondHead(head) =
+                        super::check_recorded_seq_not_future(book, &read_cap, seq)?
+                {
+                    let (msg, fix) = match head {
+                        Some(head) => (
                             format!(
                                 "report prefix {} exceeds the current head {}",
                                 seq.0, head.0
                             ),
-                            "plan §7.1 / §13.6 (reports select one retained prefix)",
                             format!("select a recorded sequence at or before {}", head.0),
-                        )));
-                    }
+                        ),
+                        None => (
+                            format!("report prefix {} exceeds the current head", seq.0),
+                            "select a recorded sequence at or before the current head".to_string(),
+                        ),
+                    };
+                    return Err(Fail::Refusal(fa_journal::Refusal::new(
+                        fa_journal::refusal::code::STRUCTURE,
+                        fa_journal::exit::USAGE,
+                        msg,
+                        "plan §7.1 / §13.6 (reports select one retained prefix)",
+                        fix,
+                    )));
                 }
                 resolved_known_at = Some(at);
                 Ok(())

@@ -207,7 +207,12 @@ fn large_scenario_plan_survives_reopen_retry_and_historical_certified_replay() -
         )
         .unwrap()
     };
-    let head = || open().head().unwrap();
+    let head = || {
+        open()
+            .head(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+            .unwrap()
+            .unwrap()
+    };
     let original_rows = doc(&run(&["tb", "--period", "FY2026-P03"]))
         .get("rows")
         .unwrap()

@@ -1271,13 +1271,14 @@ fn entity_acquisition_allocations(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), 
     let cap = ctx.capability(args, &["read"])?;
     let book = ctx
         .books
-        .open_admitted(args, |book| admit_read(book, who, &cap))?;
+        .open_admitted_unstamped(args, |book| admit_read(book, who, &cap))?;
     let (known_at, _) = known_at_read_flag(args, &book, &ctx.out, &cap)?;
-    reject_future_whole_book_prefix(&book, known_at)?;
+    reject_future_whole_book_prefix(&book, &cap, known_at)?;
     let seq = match known_at {
         Some(s) => s,
-        None => book.head()?,
+        None => book.head(&cap)??,
     };
+    ctx.out.at_prefix(&book, seq);
     let controls = book.acquisition_allocations_at(Some(seq), &cap)??;
     let rea = book.rea_snapshot(&cap, Some(seq))??;
     let entity_codes: BTreeMap<Id128, String> = rea

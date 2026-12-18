@@ -350,14 +350,17 @@ fn foreign_scenario_inventory_invoice_keeps_native_cost_and_retries_after_cash_a
         request[index] = value.to_string();
     }
     request.extend(["--fx-rate".into(), rates[0].clone()]);
-    let before = open(&book).head().unwrap();
+    let before = open(&book).head(&read_cap()).unwrap().unwrap();
     let original = doc(&invoke(
         &book,
         "run foreign sale and native stock relief together",
         &request,
     ));
     assert_eq!(arr(&original, "members").len(), 2);
-    assert_eq!(open(&book).head().unwrap().0, before.0 + 1);
+    assert_eq!(
+        open(&book).head(&read_cap()).unwrap().unwrap().0,
+        before.0 + 1
+    );
     let entries = group_entries(&book, "foreign-stock", &original);
     let invoice = &entries[0].proposal;
     assert_eq!(
@@ -516,7 +519,7 @@ fn foreign_scenario_inventory_invoice_keeps_native_cost_and_retries_after_cash_a
                 &["scenario", "discard", "foreign-stock", "--json"],
             );
         }
-        let before = open(&book).head().unwrap();
+        let before = open(&book).head(&read_cap()).unwrap().unwrap();
         let retried = doc(&invoke(
             &book,
             "retry the same foreign sale and cost group",
@@ -553,7 +556,7 @@ fn foreign_scenario_inventory_invoice_keeps_native_cost_and_retries_after_cash_a
             &changed,
             &[6],
         );
-        assert_eq!(open(&book).head().unwrap(), before);
+        assert_eq!(open(&book).head(&read_cap()).unwrap().unwrap(), before);
     }
     assert_eq!(remaining_lots(&book, "1400"), trunk_lots);
     assert_eq!(

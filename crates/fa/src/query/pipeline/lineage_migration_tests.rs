@@ -159,7 +159,7 @@ fn stage(f: &mut Fixture) -> (RunBody, EntryRef, CommitSeq) {
         .unwrap()
         .unwrap()
         .entry_ref();
-    (body, entry, f.book.head().unwrap())
+    (body, entry, f.book.head(&cap(&["read"])).unwrap().unwrap())
 }
 
 fn finish(f: &mut Fixture, body: &RunBody, kind: u8) -> CommitSeq {
@@ -352,7 +352,7 @@ fn lineage_migration_finalize_preserves_staged_history_and_replays_both_certific
     assert_replays(&f, &before);
     assert_replays(&f, &after);
     assert_eq!(
-        f.book.head().unwrap(),
+        f.book.head(&cap(&["read"])).unwrap().unwrap(),
         finalized,
         "historical reads never publish"
     );
@@ -389,7 +389,7 @@ fn abandoned_migration_lineage_stays_null_and_replays_before_and_after_abandonme
     assert_replays(&f, &before);
     assert_replays(&f, &after);
     assert_eq!(
-        f.book.head().unwrap(),
+        f.book.head(&cap(&["read"])).unwrap().unwrap(),
         abandoned,
         "abandoned chunks remain append-only"
     );

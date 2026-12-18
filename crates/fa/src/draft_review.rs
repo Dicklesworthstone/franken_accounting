@@ -519,17 +519,25 @@ impl Book {
         if let Err(refusal) = check_period(period) {
             return Ok(Err(refusal));
         }
-        let head = self.head()?;
-        let basis = known_at.unwrap_or(head);
-        if basis > head {
-            return Ok(Err(fa_journal::Refusal::new(
-                fa_journal::refusal::code::STRUCTURE,
-                fa_journal::exit::USAGE,
-                "a draft review cannot select a future recorded sequence",
-                "plan §15.2 (rehearsal of a recorded prefix)",
-                "select the original recorded sequence or omit --as-known-at",
-            )));
-        }
+        let basis = match known_at {
+            Some(seq) => match self.is_future_recorded_seq(capability, seq)? {
+                Ok(true) => {
+                    return Ok(Err(fa_journal::Refusal::new(
+                        fa_journal::refusal::code::STRUCTURE,
+                        fa_journal::exit::USAGE,
+                        "a draft review cannot select a future recorded sequence",
+                        "plan §15.2 (rehearsal of a recorded prefix)",
+                        "select the original recorded sequence or omit --as-known-at",
+                    )));
+                }
+                Ok(false) => seq,
+                Err(refusal) => return Ok(Err(refusal)),
+            },
+            None => match self.head(capability)? {
+                Ok(head) => head,
+                Err(refusal) => return Ok(Err(refusal)),
+            },
+        };
         Ok(Ok(basis))
     }
 
@@ -702,7 +710,10 @@ impl Book {
             Ok(reviewed) => reviewed,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let checked_at = self.head()?;
+        let checked_at = match self.head(capability)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         match self.certificate_status_internal(certificate.trunk())? {
             Ok(CertificateStatus::Current { .. }) => {}
             Ok(CertificateStatus::SupersededBy { .. }) => {
@@ -777,7 +788,7 @@ impl Book {
         )? {
             return Ok(Err(refusal));
         }
-        let verified_at = self.head()?;
+        let verified_at = self.head_internal()?;
         if let Err(refusal) = self.replay_draft_diff(principal, capability, certificate)? {
             return Ok(Err(refusal));
         }

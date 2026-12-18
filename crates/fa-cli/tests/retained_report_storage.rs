@@ -22,6 +22,12 @@ const PRINCIPAL: VId = VId(1);
 const PERIOD: &str = "FY2026-P01";
 const INLINE_BYTES: usize = 12 * 1024;
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 struct Fixture {
     dir: PathBuf,
     keys: BookKeys,
@@ -124,7 +130,7 @@ impl Fixture {
         for n in 0..64 {
             post(&mut book, n);
         }
-        let source_head = book.head().unwrap();
+        let source_head = book_head(&book);
         drop(book);
         Self {
             dir,
@@ -138,7 +144,7 @@ impl Fixture {
     }
 
     fn head(&self) -> CommitSeq {
-        self.open().head().unwrap()
+        book_head(&self.open())
     }
 
     fn run(&self, args: &[&str]) -> (i32, Vec<Json>) {
@@ -343,7 +349,7 @@ fn large_cli_reports_replay_from_digest_and_file_after_reopen_and_backdated_post
         certificate
     );
     post(&mut book, 64);
-    let later = book.head().unwrap();
+    let later = book_head(&book);
     drop(book);
     for input in [locator.as_str(), path.to_str().unwrap()] {
         let replayed = f.ok(&["replay", input]);
@@ -494,7 +500,7 @@ fn summary_aging_and_roll_forward_certify_retain_and_replay_the_original_report(
     }
     let mut book = f.open();
     let later_entry = post(&mut book, 64);
-    let later = book.head().unwrap();
+    let later = book_head(&book);
     drop(book);
     for (event_name, original, bytes, locator, file) in originals {
         if event_name == "summary_trial_balance" {
@@ -551,7 +557,7 @@ fn summary_aging_and_roll_forward_certify_retain_and_replay_the_original_report(
         let mut book = f.open();
         let held_replay = held(&mut book, &f.dir, &["replay", "-"], Stdin::Forwarded(bytes));
         assert_eq!(data(&held_replay, event_name), data(&original, event_name));
-        assert_eq!(book.head().unwrap(), later, "replay never publishes");
+        assert_eq!(book_head(&book), later, "replay never publishes");
     }
     assert_eq!(f.head(), later);
 }
@@ -657,7 +663,7 @@ fn summary_status_attributes_coverage_changes_through_direct_and_held_book_surfa
         Stdin::Forwarded(Vec::new()),
     );
     assert_eq!(data(&via_held, "certificate_status"), status);
-    assert_eq!(book.head().unwrap(), changed.recorded_at);
+    assert_eq!(book_head(&book), changed.recorded_at);
 }
 
 #[test]
@@ -817,10 +823,10 @@ fn daemon_held_book_dispatch_reuses_the_same_large_certificate_and_forwarded_bin
     assert!(ReportCertificate::decode(&bytes).unwrap().output.len() > INLINE_BYTES);
     let locator = format!("C:{}", text(metadata, "oid"));
     let mut book = f.open();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let repeated = held(&mut book, &f.dir, &args, Stdin::Missing);
     assert_eq!(data(&repeated, "report_certificate"), metadata);
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     let by_digest = held(&mut book, &f.dir, &["replay", &locator], Stdin::Missing);
     let by_stdin = held(&mut book, &f.dir, &["replay", "-"], Stdin::Forwarded(bytes));
     assert_eq!(
@@ -831,7 +837,7 @@ fn daemon_held_book_dispatch_reuses_the_same_large_certificate_and_forwarded_bin
         data(&by_digest, "balance_explained"),
         data(&direct, "balance_explained")
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }
 
 #[test]
@@ -857,7 +863,7 @@ fn compact_legacy_trial_balance_certificates_still_round_trip_through_the_cli() 
             .unwrap(),
         bytes
     );
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     drop(book);
     let locator = format!("C:{}", text(metadata, "oid"));
     let replayed = f.ok(&["replay", &locator]);
@@ -1184,7 +1190,7 @@ fn gl_families_certify_retain_and_replay_their_complete_original_artifacts() {
     }
     let mut book = f.open();
     post(&mut book, 64);
-    let later_head = book.head().unwrap();
+    let later_head = book_head(&book);
     for (locator, bytes, expected_output, expectation, supports_status) in retained {
         let output = f.dir.join(format!("held-{}.report", &locator[2..]));
         let mut args = vec!["replay", "-", "--output", output.to_str().unwrap()];
@@ -1218,7 +1224,7 @@ fn gl_families_certify_retain_and_replay_their_complete_original_artifacts() {
                 Some(&Json::Int(i128::from(later_head.0)))
             );
         }
-        assert_eq!(book.head().unwrap(), later_head);
+        assert_eq!(book_head(&book), later_head);
     }
 }
 
@@ -1289,7 +1295,7 @@ fn gl_certification_refuses_missing_produce_authority_and_unsupported_lot_certif
         assert!(captured.stdout.contains("1 MiB"), "{}", captured.stdout);
         assert_eq!(parse_events(&captured.stdout).len(), 1);
         assert!(!output.exists());
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
     }
     assert_eq!(f.head(), before);
 }
@@ -2105,7 +2111,7 @@ fn rule_policy_cash_flow_equals_its_explicit_leg_assignments_and_replays_only_ag
     assert_eq!(f.head(), retained, "replays are reads");
     let mut book = f.open();
     post(&mut book, 64);
-    let later_head = book.head().unwrap();
+    let later_head = book_head(&book);
     drop(book);
     let status = f.ok(&["certificate", "status", &locator, "--expect", &generated]);
     let receipt = data(&status, "certificate_status");
@@ -2138,7 +2144,7 @@ fn split_cash_flow_preserves_original_units_and_replays_exact_portions_at_its_fi
     // A second currency shares the same scale; it must remain a separate stock.
     post_cash_movement(&mut book, 64, "USD", 100, Side::Credit);
     post_cash_movement(&mut book, 65, "EUR", 300, Side::Debit);
-    f.source_head = book.head().unwrap();
+    f.source_head = book_head(&book);
     drop(book);
     let at = f.source_head.0.to_string();
     let baseline = f.ok(&[
@@ -2522,7 +2528,7 @@ fn split_cash_flow_preserves_original_units_and_replays_exact_portions_at_its_fi
     assert_eq!(f.head(), retained, "all replays and refusals are read-only");
     let mut book = f.open();
     post(&mut book, 900);
-    let later = book.head().unwrap();
+    let later = book_head(&book);
     drop(book);
     let output = f.dir.join("split-after-backdate.bin");
     f.ok(&[
@@ -3451,7 +3457,7 @@ fn roll_forward_view_binds_the_lead_schedule_to_the_stated_request_and_exports_i
     // A later posting moves HEAD; the certificate still answers `at`.
     let mut book = f.open();
     post(&mut book, 900);
-    let later = book.head().unwrap().0.to_string();
+    let later = book_head(&book).0.to_string();
     drop(book);
     let retained = f.head();
 

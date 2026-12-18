@@ -2512,7 +2512,7 @@ pub fn init_dir(
     let witness_cap = Capability::embedded(auditor, &["witness"])
         .map_err(|e| BookError::KeyFile(e.to_string()))?;
     let checkpointed = book.checkpoint(auditor, &witness_cap)??;
-    let head_seq = book.head()?;
+    let head_seq = book.head(&maintain_cap)??;
 
     // 9. Self-verify all 6 verification dimensions before returning.
     let acc_ver = book.verify_accumulator(&maintain_cap)??;

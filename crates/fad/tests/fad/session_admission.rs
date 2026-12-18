@@ -130,7 +130,8 @@ fn admission_errors_refuse_before_dispatch_access_receipts_and_command_ticks() {
         )
         .unwrap();
         assert!(book.admit_current(token.capability()).is_err());
-        let before = book.head().unwrap();
+        let reader = fa::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        let before = book.head(&reader).unwrap().unwrap();
         let runtime = RuntimeBuilder::new().build().unwrap();
         let cx = runtime.request_cx_with_budget(Budget::INFINITE);
         let authority = LaunchAuthority::from_operator_token(dir.clone(), None, &token).unwrap();
@@ -189,8 +190,7 @@ fn admission_errors_refuse_before_dispatch_access_receipts_and_command_ticks() {
                     field(&response.stdout, "principal"),
                     Some(token.principal())
                 );
-                assert_eq!(server.book.head().unwrap(), before);
-                let reader = fa::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+                assert_eq!(server.book.head(&reader).unwrap().unwrap(), before);
                 assert!(server.book.latest_tick(&reader).unwrap().unwrap().is_none());
                 assert!(
                     server
@@ -218,7 +218,8 @@ fn hosted_mcp_admission_errors_stop_before_socket_time_evidence_or_spawn() {
             Entropy::deterministic(186),
         )
         .unwrap();
-        let before = book.head().unwrap();
+        let reader = fa::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        let before = book.head(&reader).unwrap().unwrap();
         let error = book.admit_current(token.capability()).unwrap_err();
         let authority = LaunchAuthority::from_token(dir.clone(), None, &token).unwrap();
         let args = vec![
@@ -263,8 +264,7 @@ fn hosted_mcp_admission_errors_stop_before_socket_time_evidence_or_spawn() {
             Entropy::deterministic(186),
         )
         .unwrap();
-        assert_eq!(book.head().unwrap(), before);
-        let reader = fa::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        assert_eq!(book.head(&reader).unwrap().unwrap(), before);
         assert!(book.latest_tick(&reader).unwrap().unwrap().is_none());
         assert!(book.checkpoints(&reader).unwrap().unwrap().is_empty());
     }

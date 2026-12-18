@@ -5,6 +5,11 @@
 mod cli_support;
 use cli_support::*;
 
+fn book_head(book: &fa::Book) -> fgdb_types::CommitSeq {
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&read_cap).unwrap().unwrap()
+}
+
 /// fa-75j4 slice 4b: a Revision case corrects a Closed period from the CLI.
 /// - The analyst plans the Revision in the case's scenario: `revises` names
 ///   the posting and the legs are the delta. Without restate the rehearsal is
@@ -1642,12 +1647,8 @@ fn an_approved_adjustment_posts_into_a_closed_period_from_a_sealed_review() -> s
     };
     ok(&["book", "create", "--name", "Review Co", "--json"]);
     let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
-    let head = || {
-        fa::Book::open_dir(&book, keys.clone(), fa::Entropy::production())
-            .unwrap()
-            .head()
-            .unwrap()
-    };
+    let head =
+        || book_head(&fa::Book::open_dir(&book, keys.clone(), fa::Entropy::production()).unwrap());
     let chart = write(
         &dir,
         "chart.json",
@@ -3601,7 +3602,7 @@ fn raw_reversal_retries_preserve_legacy_zero_reasons_without_admitting_new_ones(
     );
     let reopened = Book::open_dir(&book, keys, Entropy::deterministic(0x77)).unwrap();
     assert_eq!(
-        reopened.head().unwrap(),
+        book_head(&reopened),
         recorded_at,
         "every retry/refusal is read-only"
     );
@@ -3769,7 +3770,7 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
     let evidence = source_doc(&dir, &book);
     let keys = BookKeys::load(&book.join("book.keys")).unwrap();
     let open = || Book::open_dir(&book, keys.clone(), Entropy::production()).unwrap();
-    let head = || open().head().unwrap();
+    let head = || book_head(&open());
     let runtime = RuntimeBuilder::new().build().unwrap();
     let root = runtime.request_cx_with_budget(Budget::INFINITE);
     let witness = Capability::embedded(VId(7), &["witness"]).unwrap();
@@ -4025,7 +4026,7 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
             }
         }
         assert!(handle.due_holds(&read_cap).unwrap().unwrap().is_empty());
-        let before = handle.head().unwrap();
+        let before = book_head(&handle);
         assert!(
             runtime
                 .block_on(handle.sweep_expiry(&root, &sweeper, 2))
@@ -4033,7 +4034,7 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(handle.head().unwrap(), before);
+        assert_eq!(book_head(&handle), before);
     }
     assert_cash_credits(
         &report(&book, &["tb", "--period", "FY2026-P03", "--json"]),
@@ -4085,7 +4086,7 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
         }
     }
     assert!(handle.due_reversals(&read_cap).unwrap().unwrap().is_empty());
-    let before = handle.head().unwrap();
+    let before = book_head(&handle);
     assert!(
         runtime
             .block_on(handle.sweep_reversals(&root, &sweeper, 2))
@@ -4094,7 +4095,7 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
             .is_none()
     );
     assert_eq!(
-        handle.head().unwrap(),
+        book_head(&handle),
         before,
         "a schedule executes at most once"
     );
@@ -4151,11 +4152,11 @@ fn sweep_now_expires_due_holds() -> std::io::Result<()> {
         assert!(index.is_green(), "{index:?}");
         index.through
     };
-    let without_tick = open().head().unwrap();
+    let without_tick = book_head(&open());
     let unswept = doc(&ok(&["sweep", "now", "--json"]));
     assert_eq!(int(&unswept, "index_through"), Some(0));
     assert_eq!(index_source(), None);
-    assert_eq!(open().head().unwrap(), without_tick);
+    assert_eq!(book_head(&open()), without_tick);
 
     let runtime = RuntimeBuilder::new().build().unwrap();
     let root = runtime.request_cx_with_budget(Budget::INFINITE);
@@ -4208,7 +4209,7 @@ fn sweep_now_expires_due_holds() -> std::io::Result<()> {
 
     // Planted negative: a non-System principal is refused with FA-REF-011
     // (exit 7) and expires nothing.
-    let head_before = open().head().unwrap();
+    let head_before = book_head(&open());
     let (code, refused, _) = fa(Some(&book), &["sweep", "now", "--as", "alice", "--json"]);
     assert_eq!(code, 7, "{refused}");
     assert_eq!(
@@ -4216,7 +4217,7 @@ fn sweep_now_expires_due_holds() -> std::io::Result<()> {
         Some("FA-REF-011"),
         "{refused}"
     );
-    assert_eq!(open().head().unwrap(), head_before);
+    assert_eq!(book_head(&open()), head_before);
 
     // The index publication follows the source frontier it folded.
     let swept = doc(&ok(&["sweep", "now", "--json"]));
@@ -4225,13 +4226,13 @@ fn sweep_now_expires_due_holds() -> std::io::Result<()> {
     assert_eq!(int(&swept, "reversals_minted"), Some(0));
     assert_eq!(int(&swept, "due_holds_remaining"), Some(0));
     let indexed = index_source().unwrap();
-    let published = open().head().unwrap();
+    let published = book_head(&open());
     assert!(indexed < published);
     assert_eq!(int(&swept, "index_through"), Some(i128::from(indexed.0)));
     let idle = doc(&ok(&["sweep", "now", "--json"]));
     assert_eq!(int(&idle, "expiry_batches"), Some(0));
     assert_eq!(int(&idle, "index_through"), Some(i128::from(indexed.0)));
-    assert_eq!(open().head().unwrap(), published);
+    assert_eq!(book_head(&open()), published);
     assert_eq!(index_source(), Some(indexed));
     let triage_after = doc(&ok(&["triage", "--json"]));
     assert_eq!(int(&triage_after, "due_holds"), Some(0));
@@ -4247,7 +4248,7 @@ fn sweep_now_expires_due_holds() -> std::io::Result<()> {
     assert_eq!(int(&swept_rev, "reversal_batches"), Some(1));
     assert_eq!(int(&swept_rev, "due_reversals_remaining"), Some(0));
     let indexed = index_source().unwrap();
-    assert!(indexed < open().head().unwrap());
+    assert!(indexed < book_head(&open()));
     assert_eq!(
         int(&swept_rev, "index_through"),
         Some(i128::from(indexed.0))
@@ -4333,9 +4334,9 @@ fn period_open_dry_run_lists_the_scheduled_reversals_the_open_mints() -> std::io
     // Planted: April has been reached, but the latest tick is not
     // corroborated, so an open mints nothing and the dry run says so.
     tick(APRIL_NS, false);
-    let before_preview = open().head().unwrap();
+    let before_preview = book_head(&open());
     let planned = dry_run("FY2026-P04");
-    assert_eq!(open().head().unwrap(), before_preview);
+    assert_eq!(book_head(&open()), before_preview);
     assert_eq!(text(&planned, "scope"), "period-opening-effects");
     assert!(
         arr(&planned, "scheduled_reversals").is_empty(),
@@ -4347,7 +4348,7 @@ fn period_open_dry_run_lists_the_scheduled_reversals_the_open_mints() -> std::io
 
     // Corroborated: the dry run lists the schedule, dated by that tick.
     let dated = tick(APRIL_NS + 1, true);
-    let after_tick = open().head().unwrap();
+    let after_tick = book_head(&open());
     let (code, out, err) = fa(
         Some(&book),
         &[
@@ -4364,9 +4365,9 @@ fn period_open_dry_run_lists_the_scheduled_reversals_the_open_mints() -> std::io
         "a newly executable reversal invalidates the reviewed empty plan: {out}\n{err}"
     );
     assert!(out.contains("FA-REF-034"), "{out}\n{err}");
-    assert_eq!(open().head().unwrap(), after_tick);
+    assert_eq!(book_head(&open()), after_tick);
     let planned = dry_run("FY2026-P04");
-    assert_eq!(open().head().unwrap(), after_tick);
+    assert_eq!(book_head(&open()), after_tick);
     let scheduled = arr(&planned, "scheduled_reversals");
     assert_eq!(scheduled.len(), 1, "{planned:?}");
     assert_eq!(text(&scheduled[0], "target"), target);
@@ -4430,7 +4431,7 @@ fn period_open_dry_run_lists_the_scheduled_reversals_the_open_mints() -> std::io
     // A new clock observation after publication cannot rewrite the exact
     // retained opening outcome or cause the same reversal to post twice.
     tick(APRIL_NS + 2, true);
-    let retry_head = open().head().unwrap();
+    let retry_head = book_head(&open());
     let retried = doc(&ok(&[
         "period",
         "open",
@@ -4441,7 +4442,7 @@ fn period_open_dry_run_lists_the_scheduled_reversals_the_open_mints() -> std::io
     ]));
     assert_eq!(text(&retried, "vid"), text(&opened, "control_entry"));
     assert_eq!(int(&retried, "recorded_at"), int(&opened, "recorded_at"));
-    assert_eq!(open().head().unwrap(), retry_head);
+    assert_eq!(book_head(&open()), retry_head);
     Ok(())
 }
 

@@ -1449,7 +1449,11 @@ impl Book {
             Ok(selections) => selections,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        if view.opened_at > source_at || source_at > self.head()? {
+        let is_future = match self.is_future_recorded_seq(capability, source_at)? {
+            Ok(is_future) => is_future,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if view.opened_at > source_at || is_future {
             return Ok(Err(invalid(
                 "the close graph did not exist at the selected source prefix",
             )));
@@ -1962,7 +1966,10 @@ impl Book {
             Ok(view) => view,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let known_at = self.head()?;
+        let known_at = match self.head(capability)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         let owned_reviews;
         let reviews = match preverified_reviews {
             Some((expected_body, reviews)) if *expected_body == view.body => reviews,
@@ -2027,7 +2034,10 @@ impl Book {
             Ok(view) => view,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let known_at = self.head()?;
+        let known_at = match self.head(capability)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         let reviews = match self.close_rehearsal_reviews(principal, capability, &view.body, None)? {
             Ok(reviews) => reviews,
             Err(refusal) => return Ok(Err(refusal)),
@@ -2098,7 +2108,10 @@ impl Book {
         if let Err(refusal) = authorize(self, principal, capability, true)? {
             return Ok(Err(refusal));
         }
-        let verified_at = self.head()?;
+        let verified_at = match self.head(capability)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         if let Err(refusal) = self.replay_close_run_rehearsal(principal, capability, certificate)? {
             return Ok(Err(refusal));
         }
@@ -2214,7 +2227,10 @@ impl Book {
             Ok(replayed) => replayed,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let checked_at = self.head()?;
+        let checked_at = match self.head(capability)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         Ok(self
             .close_rehearsal_is_current_with_reviews(
                 principal,

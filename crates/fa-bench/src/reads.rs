@@ -198,7 +198,11 @@ pub fn build_known_at(entries: u64, seed: u64) -> Result<KnownAtBook, BenchError
     let mut ledger = Ledger::prepare(book, book_id, usd, seed)?;
     post_entries(&mut ledger, "ka1", 0, entries)?;
     let read_cap = Capability::embedded(principal_vid("operator"), &["read"]).map_err(exec)?;
-    let midpoint = ledger.book.head().map_err(exec)?;
+    let midpoint = ledger
+        .book
+        .head(&read_cap)
+        .map_err(exec)?
+        .map_err(|r| exec(r.message))?;
     let expected = ledger
         .book
         .trial_balance_at(&read_cap, &ledger.periods, Some(midpoint))

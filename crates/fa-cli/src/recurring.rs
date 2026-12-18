@@ -167,7 +167,7 @@ fn sweep(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let (swept, index_through) =
         book.sweep_now_with_index_watermark(&capability, fa_model::limits::MAX_BATCH_ENTRIES)??;
     let index_through = index_through.unwrap_or(CommitSeq::ORIGIN).0;
-    let head = book.head()?;
+    let head = book.head(&capability)??;
     let tick = book.corroborated_tick_at(&capability, head)??;
     let due_holds_remaining = book.due_holds(&capability)??.len();
     let due_reversals_remaining = book
@@ -497,17 +497,21 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.read_scope(principal, &capability)??;
         // Check the requested prefix before a bound read can append its
         // receipt and make a previously future sequence exist.
-        if let Some(at) = known_at {
-            let head = book.head()?;
-            if at > head {
-                return Err(usage(
-                    format!(
-                        "recurring schedule prefix {} exceeds the current head {}",
-                        at.0, head.0
-                    ),
-                    HELP,
-                ));
-            }
+        if let Some(at) = known_at
+            && let crate::cli::RecordedSeqCheck::BeyondHead(head) =
+                crate::cli::check_recorded_seq_not_future(book, &capability, at)?
+        {
+            let msg = match head {
+                Some(head) => format!(
+                    "recurring schedule prefix {} exceeds the current head {}",
+                    at.0, head.0
+                ),
+                None => format!(
+                    "recurring schedule prefix {} exceeds the current head",
+                    at.0
+                ),
+            };
+            return Err(usage(msg, HELP));
         }
         Ok(())
     })?;

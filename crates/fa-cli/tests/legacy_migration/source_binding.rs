@@ -432,7 +432,8 @@ fn bound_import_rejects_resealed_package_substitution_and_native_foreign_members
             fixture.approve(&digest, "foreign-reviewer-two"),
         ];
         let mut book = fixture.open();
-        let before = book.head().unwrap();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        let before = book.head(&read_cap).unwrap().unwrap();
         let refusal = book
             .post(fa_journal::PostRequest {
                 proposal,
@@ -453,7 +454,7 @@ fn bound_import_rejects_resealed_package_substitution_and_native_foreign_members
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, fa_journal::refusal::code::TIE_OUT_MISMATCH);
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book.head(&read_cap).unwrap().unwrap(), before);
     }
     assert_eq!(
         integer(binding(&fixture.show(package)), "recorded_chunks"),
@@ -473,7 +474,8 @@ fn upload_then_binding_expiry_preserves_package_and_recovers_under_current_autho
         &["issue_capability", "read", "post", "migrate"],
     )
     .unwrap();
-    let before_issue = book.head().unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let before_issue = book.head(&read_cap).unwrap().unwrap();
     // Issuance and package upload each consume a sequence. Binding must check
     // current authority after the upload, and cannot reuse its prior admission.
     let expires = CommitSeq(before_issue.0 + 2);
@@ -651,7 +653,7 @@ fn an_existing_binding_does_not_lend_its_original_principal_to_a_prepare_retry()
         )
         .unwrap()
         .unwrap();
-    let before = book.head().unwrap();
+    let before = book.head(&read_cap).unwrap().unwrap();
     drop(book);
     assert_eq!(
         text(binding(&fixture.show(package)), "manifest_digest"),

@@ -157,7 +157,7 @@ fn scheduled_foreign_accrual_exports_replay_original_carrying_after_later_quotes
     );
     fixture.post(b"after-scheduled-proof", day(1, 20), 20, 13);
     let state = checkpoint(&mut fixture.book);
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     let account = account_vid(fixture.book.context().book_id, "1200").0;
     for (certificate, entries, gross, net) in [(&initial, 1, 3, 3), (&offset, 2, 6, 0)] {
         let verified = verified_transition(&mut fixture, state, certificate, rate);
@@ -186,7 +186,7 @@ fn scheduled_foreign_accrual_exports_replay_original_carrying_after_later_quotes
         .find(|cell| cell.account == account)
         .unwrap();
     assert_eq!((cell.debits, cell.credits), (0, 3));
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 }
 
 #[test]
@@ -243,7 +243,7 @@ fn valued_pending_exports_keep_old_holds_and_release_them_across_periods() {
         .map(|selection| certify(&mut fixture, selection))
         .collect();
     let state = checkpoint(&mut fixture.book);
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
 
     for (original, current) in original.iter().zip(&current) {
         assert_eq!(original.known_at, held_at);
@@ -267,7 +267,7 @@ fn valued_pending_exports_keep_old_holds_and_release_them_across_periods() {
         assert_eq!(released.watermark, Some(released_at.0));
         assert_ne!(held.fold_digest, released.fold_digest);
     }
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 }
 
 fn reverse_valued(
@@ -410,7 +410,7 @@ fn inherited_reversal_exports_keep_original_rate_and_residual_through_a_chain() 
     );
     let restored = certify(&mut fixture, TrialBalanceSelection::AsOf(day(2, 28)));
     let state = checkpoint(&mut fixture.book);
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     let receivable = account_vid(fixture.book.context().book_id, "1200").0;
     let revenue = account_vid(fixture.book.context().book_id, "4000").0;
 
@@ -463,5 +463,5 @@ fn inherited_reversal_exports_keep_original_rate_and_residual_through_a_chain() 
         .unwrap();
     assert_eq!((asset.debits, asset.credits), (0, 3));
     assert_eq!((income.debits, income.credits), (3, 0));
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 }

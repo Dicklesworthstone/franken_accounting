@@ -139,7 +139,7 @@ fn complete_package_requires_active_company_issuances_and_executes_their_checks(
     post(&mut f, b"company-expense", "6000", "1000", 1_023);
     issue_builtins(&mut f);
     issue_custom(&mut f, selection.clone(), IssuedTo::Board, b"board-company");
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let refusal = f
         .book
         .start_statement_package_close_with_active_definitions(
@@ -156,7 +156,7 @@ fn complete_package_requires_active_company_issuances_and_executes_their_checks(
     let refusal = start(&mut f, "package").unwrap().unwrap_err();
     assert_eq!(refusal.code, code::NOT_ISSUED_TO);
     assert!(refusal.message.contains("company-income"));
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert!(
         f.book
             .close_run_status("package", &closer())
@@ -240,9 +240,9 @@ fn complete_package_requires_active_company_issuances_and_executes_their_checks(
         1,
         DateDay::from_ymd(2026, 1, 1).unwrap(),
     );
-    let after = f.book.head().unwrap();
+    let after = book_head(&f.book);
     assert_eq!(start(&mut f, "package").unwrap().unwrap().body, opened.body);
-    assert_eq!(f.book.head().unwrap(), after);
+    assert_eq!(book_head(&f.book), after);
     f.book
         .replay_close_run_rehearsal(CLOSER, &producer, &reviewed.certificate)
         .unwrap()
@@ -266,12 +266,12 @@ fn complete_package_refuses_old_versions_mixed_columns_and_basis_without_publica
         DateDay::from_ymd(2026, 1, 20).unwrap(),
     );
     issue_builtins(&mut f);
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert_eq!(
         start(&mut f, "old-version").unwrap().unwrap_err().code,
         code::NOT_ISSUED_TO
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 
     let mut different_columns = selected.clone();
     different_columns.comparative = vec!["FY2026-P02".into()];
@@ -281,7 +281,7 @@ fn complete_package_refuses_old_versions_mixed_columns_and_basis_without_publica
         IssuedTo::Auditor,
         b"different-columns",
     );
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert_eq!(
         start(&mut f, "different-columns")
             .unwrap()
@@ -289,31 +289,31 @@ fn complete_package_refuses_old_versions_mixed_columns_and_basis_without_publica
             .code,
         code::NOT_REPORTED_IN
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 
     let mut functional = selected.clone();
     functional.functional = true;
     issue_custom(&mut f, functional, IssuedTo::Auditor, b"different-basis");
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert_eq!(
         start(&mut f, "different-basis").unwrap().unwrap_err().code,
         code::NOT_REPORTED_IN
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 
     issue_custom(&mut f, selected, IssuedTo::Auditor, b"correct-company");
     let opened = start(&mut f, "correct").unwrap().unwrap();
     assert_eq!(opened.body.tasks.len(), 4);
     post(&mut f, b"late-expense", "6000", "1000", 100);
     post(&mut f, b"offsetting-expense", "1000", "6000", 100);
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert_eq!(
         start(&mut f, "stale").unwrap().unwrap_err().code,
         code::PLAN_INVALIDATED
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert_eq!(start(&mut f, "correct").unwrap().unwrap().body, opened.body);
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 }
 
 #[test]
@@ -328,7 +328,7 @@ fn complete_package_refuses_over_bound_definition_inventory_without_omitting_a_l
             DateDay::from_ymd(2026, 1, 1).unwrap(),
         );
     }
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let refusal = start(&mut f, "over-bound").unwrap().unwrap_err();
     assert!(
         refusal
@@ -336,7 +336,7 @@ fn complete_package_refuses_over_bound_definition_inventory_without_omitting_a_l
             .contains(&format!("max_close_run_tasks={maximum}"))
     );
     assert!(refusal.message.contains(&format!("{} tasks", maximum + 1)));
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert!(
         f.book
             .close_run_status("over-bound", &closer())

@@ -55,7 +55,7 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
         .certify_trial_balance(&read_cap, selector.clone(), None)
         .unwrap()
         .unwrap();
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     assert!(
         original
             .certificate
@@ -108,12 +108,12 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
     assert_eq!(entry.entry_digest, posted.entry_ref().entry_digest);
     assert_eq!(recorded_at, posted.recorded_at());
     let canonical = entry.encode().unwrap();
-    let retry_at = fixture.book.head().unwrap();
+    let retry_at = book_head(&fixture.book);
     assert!(matches!(
         fixture.commit(proposal.clone()),
         Posted::AlreadyRecorded { .. }
     ));
-    assert_eq!(fixture.book.head().unwrap(), retry_at);
+    assert_eq!(book_head(&fixture.book), retry_at);
 
     let certified = fixture
         .book
@@ -264,7 +264,7 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
         );
         verify_bundle(&mut book, certificate);
     }
-    let retry_at = book.head().unwrap();
+    let retry_at = book_head(&book);
     let retry = book
         .post(PostRequest {
             proposal,
@@ -276,5 +276,5 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
         .unwrap();
     assert!(matches!(retry, Posted::AlreadyRecorded { .. }));
     assert_eq!(retry.entry_ref(), posted.entry_ref());
-    assert_eq!(book.head().unwrap(), retry_at);
+    assert_eq!(book_head(&book), retry_at);
 }

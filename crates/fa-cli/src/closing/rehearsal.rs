@@ -154,7 +154,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 EXAMPLE,
             ));
         }
-        let at = book.head()?;
+        let at = book.head(&capability)??;
         for statement in statement_names {
             let periods = vec![view.body.period.clone()];
             let comparative = comparative

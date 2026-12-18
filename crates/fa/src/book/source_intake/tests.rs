@@ -45,6 +45,11 @@ fn create(seed: u8) -> Book {
     .unwrap()
 }
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    let cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&cap).unwrap().unwrap()
+}
+
 fn human() -> Capability {
     Capability::embedded(VId(451), &["post"]).unwrap()
 }
@@ -103,7 +108,7 @@ fn write(book: &Book, source: &MemVfs, path: &str, bytes: &[u8]) {
 #[test]
 fn preflight_distinguishes_upload_from_trunk_import_without_advancing_head() {
     let book = create(241);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     assert!(
         book.preflight_intake(&agent(), IntakeAction::Upload)
             .unwrap()
@@ -119,13 +124,13 @@ fn preflight_distinguishes_upload_from_trunk_import_without_advancing_head() {
             .unwrap()
             .is_ok()
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }
 
 #[test]
 fn rejected_authority_and_metadata_never_poll_the_reader() {
     let mut book = create(242);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let read_only = Capability::embedded(VId(453), &["read"]).unwrap();
     assert!(
         book.upload_document_from_reader(&read_only, &mut Untouched, upload(16))
@@ -144,14 +149,14 @@ fn rejected_authority_and_metadata_never_poll_the_reader() {
             .unwrap()
             .is_err()
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }
 
 #[test]
 fn scoped_uploads_refuse_before_reading_or_opening_evidence_sources() {
     let mut book = create(246);
     let source = source(&book);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let owner = human();
     let caveats = [
         owner.clone().for_accounts(&["1000"]).unwrap(),
@@ -186,7 +191,7 @@ fn scoped_uploads_refuse_before_reading_or_opening_evidence_sources() {
             .unwrap()
             .unwrap_err();
         assert_eq!(local.code, preflight.code);
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
     }
     let agent = agent()
         .for_books(&[book.context().book_id])
@@ -213,14 +218,14 @@ fn scoped_uploads_refuse_before_reading_or_opening_evidence_sources() {
 #[test]
 fn exact_reader_budget_succeeds_overflow_refuses_and_retry_preserves_custody() {
     let mut book = create(243);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let mut bytes = &b"abcd"[..];
     assert!(
         book.upload_document_from_reader(&human(), &mut bytes, upload(3))
             .unwrap()
             .is_err()
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     let mut bytes = &b"abcd"[..];
     let added = book
         .upload_document_from_reader(&agent(), &mut bytes, upload(4))
@@ -228,7 +233,7 @@ fn exact_reader_budget_succeeds_overflow_refuses_and_retry_preserves_custody() {
         .unwrap();
     let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let custody = book.custody_chain(&read_cap, &added.oid).unwrap().unwrap();
-    let before_retry = book.head().unwrap();
+    let before_retry = book_head(&book);
     let mut bytes = &b"abcd"[..];
     let retry = book
         .upload_document_from_reader(&human(), &mut bytes, upload(4))
@@ -236,7 +241,7 @@ fn exact_reader_budget_succeeds_overflow_refuses_and_retry_preserves_custody() {
         .unwrap();
     assert_eq!(retry.oid, added.oid);
     assert_eq!(retry.grade, added.grade);
-    assert_eq!(book.head().unwrap(), before_retry);
+    assert_eq!(book_head(&book), before_retry);
     assert_eq!(
         book.custody_chain(&read_cap, &added.oid).unwrap().unwrap(),
         custody
@@ -258,7 +263,7 @@ fn supplied_vfs_and_local_paths_are_not_opened_when_authority_is_refused() {
     let mut book = create(244);
     let source = source(&book);
     let read_only = Capability::embedded(VId(455), &["read"]).unwrap();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let missing = Path::new("blocking-intake-missing-source");
     assert!(
         book.upload_document_from_vfs(&read_only, &source, missing, upload(16))
@@ -279,7 +284,7 @@ fn supplied_vfs_and_local_paths_are_not_opened_when_authority_is_refused() {
         book.upload_document_from_vfs(&human(), &source, missing, upload(16)),
         Err(BookError::Io(_, _))
     ));
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }
 
 #[test]
@@ -288,7 +293,7 @@ fn mixed_source_batch_is_atomic_and_retry_uses_the_original_run() {
     let source = source(&book);
     write(&book, &source, "a", b"abcd");
     write(&book, &source, "b", b"efgh");
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     assert!(
         book.import_uploads_from_vfs(&human(), &source, batch(&["a", "b"], 7))
             .unwrap()
@@ -298,7 +303,7 @@ fn mixed_source_batch_is_atomic_and_retry_uses_the_original_run() {
         book.import_uploads_from_vfs(&human(), &source, batch(&["a", "missing"], 16)),
         Err(BookError::Io(_, _))
     ));
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     let imported = book
         .import_uploads_from_vfs(&human(), &source, batch(&["a", "b"], 8))
         .unwrap()
@@ -312,7 +317,7 @@ fn mixed_source_batch_is_atomic_and_retry_uses_the_original_run() {
         .unwrap();
     assert!(retry.already_recorded);
     assert_eq!(retry.receipt, imported.receipt);
-    assert_eq!(book.head().unwrap(), imported.receipt.recorded_at);
+    assert_eq!(book_head(&book), imported.receipt.recorded_at);
     let reader = Capability::embedded(VId(1), &["read"]).unwrap();
     assert_eq!(
         book.read_run(&reader, imported.receipt.run)

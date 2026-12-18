@@ -1,5 +1,10 @@
 use super::*;
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    let cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&cap).unwrap().unwrap()
+}
+
 #[test]
 fn production_receipts_bind_the_selected_checkpoint_time_evidence() {
     let (mut book, _, _, _) = certified_fixture();
@@ -22,7 +27,7 @@ fn production_receipts_bind_the_selected_checkpoint_time_evidence() {
         inline_documents: false,
     };
     let produce = |book: &mut Book, state, expected_time| {
-        let at = book.head().unwrap();
+        let at = book_head(book);
         let keys = [book.checkpoint_public_key()];
         let bundle = book
             .produce_bundle(principal, &producer, Some(state), &prefix)
@@ -108,7 +113,7 @@ pub(super) fn run_instant_certificates_keep_their_original_frontier_and_tick_bra
     post_rent(&mut book, usd, VId(1), day, b"inside-first-bucket", 150_000)
         .unwrap()
         .unwrap();
-    let frontier = book.head().unwrap();
+    let frontier = book_head(&book);
     let open = book
         .certify_trial_balance_at_instant(&read_cap, selection.clone(), base + 105)
         .unwrap()
@@ -120,19 +125,19 @@ pub(super) fn run_instant_certificates_keep_their_original_frontier_and_tick_bra
     assert!(evidence.resolution.upper.is_none());
     assert!(evidence.upper_entry.is_none());
     assert_eq!(open.report.unit_totals[&usd.0], (300_000, 300_000));
-    assert_eq!(book.head().unwrap(), frontier, "certification is read-only");
+    assert_eq!(book_head(&book), frontier, "certification is read-only");
 
     // New commits can extend a still-open bucket. Its earlier certificate
     // must replay the old frontier, even after an upper tick later arrives.
     post_rent(&mut book, usd, VId(1), day, b"extend-open-bucket", 150_000)
         .unwrap()
         .unwrap();
-    let before_upper = book.head().unwrap();
+    let before_upper = book_head(&book);
     let upper = certificate_tick(&mut book, base + 110, false);
     post_rent(&mut book, usd, VId(1), day, b"after-upper-tick", 150_000)
         .unwrap()
         .unwrap();
-    let current = book.head().unwrap();
+    let current = book_head(&book);
     let closed = book
         .certify_trial_balance_at_instant(&read_cap, selection.clone(), base + 105)
         .unwrap()
@@ -205,7 +210,7 @@ pub(super) fn run_instant_certificates_keep_their_original_frontier_and_tick_bra
             saved.report
         );
     }
-    assert_eq!(book.head().unwrap(), current, "replay appends nothing");
+    assert_eq!(book_head(&book), current, "replay appends nothing");
     let exact = book
         .resolve_known_at_instant(&read_cap, base + 110)
         .unwrap()
@@ -315,7 +320,7 @@ fn instant_certificate_replay_checks_upper_tick_beyond_the_report_prefix() {
             Some(fa_model::ControlPayload::TimeTick { observed_utc_ns, .. })
                 if observed_utc_ns == base + 110
         ));
-        let head = book.head().unwrap();
+        let head = book_head(&book);
         let refusal = book
             .replay_trial_balance(
                 &Capability::embedded(VId(1), &["read"]).unwrap(),
@@ -334,7 +339,7 @@ fn instant_certificate_replay_checks_upper_tick_beyond_the_report_prefix() {
             .is_err()
         );
         assert_eq!(
-            book.head().unwrap(),
+            book_head(&book),
             head,
             "failed reads never repair or append"
         );
@@ -345,7 +350,7 @@ fn instant_certificate_replay_checks_upper_tick_beyond_the_report_prefix() {
 fn certified_trial_balance_replays_after_later_and_backdated_postings() {
     use crate::{CertificateStatus, ReportCertificate, TrialBalanceSelection};
     let (mut book, usd, day, _) = certified_fixture();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let reader = Capability::embedded(VId(1), &["read"]).unwrap();
     let selection = TrialBalanceSelection::Periods(vec!["FY2026-P03".into()]);
     let certified = book
@@ -353,7 +358,7 @@ fn certified_trial_balance_replays_after_later_and_backdated_postings() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        book.head().unwrap(),
+        book_head(&book),
         before,
         "certification must not write to its input book"
     );
@@ -445,7 +450,7 @@ fn certified_trial_balance_replays_after_later_and_backdated_postings() {
     let (later_entries, checked_at) =
         superseded.expect("backdated in-scope posting did not supersede report");
     assert_eq!(later_entries, vec![backdated.entry_ref().vid]);
-    assert_eq!(checked_at, book.head().unwrap());
+    assert_eq!(checked_at, book_head(&book));
     assert_eq!(
         book.trial_balance(&reader, &["FY2026-P03".into()])
             .unwrap()
@@ -480,7 +485,7 @@ fn generic_certificates_replay_exact_reports_and_retain_each_report_family() {
     use crate::{CertificateStatus, ReportCertificate, ReportOutput, ReportSelection};
     let (mut book, _, day, _) = certified_fixture();
     let cash = account_vid(book.context().book_id, "1000");
-    let at = book.head().unwrap();
+    let at = book_head(&book);
     let expected = [
         ReportOutput::ExplainBalance(Box::new(
             book.explain_balance(&producer, cash, "FY2026-P03", Some(at))
@@ -552,11 +557,7 @@ fn generic_certificates_replay_exact_reports_and_retain_each_report_family() {
         );
         certified.push(result);
     }
-    assert_eq!(
-        book.head().unwrap(),
-        at,
-        "certification and replay are reads"
-    );
+    assert_eq!(book_head(&book), at, "certification and replay are reads");
     assert_ne!(
         certified[1].certificate.digest, certified[2].certificate.digest,
         "the account filter is part of the certificate identity"
@@ -581,7 +582,7 @@ fn generic_certificates_replay_exact_reports_and_retain_each_report_family() {
                 .unwrap(),
             retained
         );
-        assert_eq!(book.head().unwrap(), retained.recorded_at);
+        assert_eq!(book_head(&book), retained.recorded_at);
         assert_eq!(
             book.certificate_status(&producer, &loaded)
                 .unwrap()
@@ -787,7 +788,7 @@ fn report_replay_keeps_historical_account_metadata_and_status_refuses_rebinding(
     use fa_model::symbols::{property, relation};
     let (mut book, _, _, _) = certified_fixture();
     let cash = account_vid(book.context().book_id, "1000");
-    let at = book.head().unwrap();
+    let at = book_head(&book);
     let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let mut results = Vec::new();
     for selection in [
@@ -817,7 +818,7 @@ fn report_replay_keeps_historical_account_metadata_and_status_refuses_rebinding(
     );
     with_store!(&mut book.store, core => book.runtime.block_on(core.db.write(&contexts.commit(), change)))
             .unwrap();
-    let after = book.head().unwrap();
+    let after = book_head(&book);
     assert!(after > at);
     assert_eq!(
         book.open_items_report(&read_cap, Some(cash), None)
@@ -881,7 +882,7 @@ fn report_replay_keeps_historical_account_metadata_and_status_refuses_rebinding(
         assert_eq!(refusal.exit, fa_journal::exit::VERIFICATION);
     }
     assert_eq!(
-        book.head().unwrap(),
+        book_head(&book),
         after,
         "replay and status do not repair the chart"
     );
@@ -892,7 +893,7 @@ fn certification_requires_genesis_and_the_historical_runtime_context() {
     use crate::{ReportSelection, TrialBalanceSelection};
     let (book, _, day, _) = certified_fixture();
     let cash = account_vid(book.context().book_id, "1000");
-    let at = book.head().unwrap();
+    let at = book_head(&book);
     let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     for selection in [
         TrialBalanceSelection::AsOf(day).into(),
@@ -942,7 +943,7 @@ fn certification_requires_genesis_and_the_historical_runtime_context() {
     .unwrap()
     .unwrap_err();
     assert_eq!(refusal.code, crate::certificate::code::CERTIFICATE_INVALID);
-    assert_eq!(book.head().unwrap(), at);
+    assert_eq!(book_head(&book), at);
 }
 
 #[test]
@@ -965,7 +966,7 @@ fn generic_instant_certificates_preserve_the_original_sequence_and_tick_brackets
     )
     .unwrap()
     .unwrap();
-    let selected_at = book.head().unwrap();
+    let selected_at = book_head(&book);
     let upper = certificate_tick(&mut book, base + 110, true);
     post_rent(
         &mut book,
@@ -977,7 +978,7 @@ fn generic_instant_certificates_preserve_the_original_sequence_and_tick_brackets
     )
     .unwrap()
     .unwrap();
-    let frontier = book.head().unwrap();
+    let frontier = book_head(&book);
     let mut results = Vec::new();
     for selection in [
         ReportSelection::ExplainBalance {
@@ -1013,7 +1014,7 @@ fn generic_instant_certificates_preserve_the_original_sequence_and_tick_brackets
         );
         results.push(result);
     }
-    assert_eq!(book.head().unwrap(), frontier);
+    assert_eq!(book_head(&book), frontier);
     certificate_tick(&mut book, base + 120, true);
     for result in results {
         let retained = book
@@ -1041,7 +1042,7 @@ fn generic_instant_certificates_preserve_the_original_sequence_and_tick_brackets
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, crate::certificate::code::CERTIFICATE_INVALID);
-        assert_eq!(book.head().unwrap(), retained.recorded_at);
+        assert_eq!(book_head(&book), retained.recorded_at);
     }
 }
 
@@ -1066,7 +1067,7 @@ fn certificate_status_detects_period_catalog_changes_without_a_new_entry() {
         )
         .unwrap()
         .unwrap();
-    let after = book.head().unwrap();
+    let after = book_head(&book);
     assert!(after > original_at);
     let current = book
         .certify_trial_balance(&reader, TrialBalanceSelection::AsOf(day), None)
@@ -1112,7 +1113,7 @@ fn certificate_status_detects_period_catalog_changes_without_a_new_entry() {
             .unwrap(),
         CertificateStatus::Current { checked_at: after }
     );
-    assert_eq!(book.head().unwrap(), after);
+    assert_eq!(book_head(&book), after);
 }
 
 #[test]
@@ -1124,14 +1125,14 @@ fn native_certificate_retention_requires_produce() {
         .certify_trial_balance(&reader, TrialBalanceSelection::AsOf(day), None)
         .unwrap()
         .unwrap();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let refused = book
         .retain_certificate(VId(1), &reader, &certified.certificate)
         .unwrap()
         .unwrap_err();
     assert_eq!((refused.code, refused.exit), ("FA-REF-011", 7));
     assert!(refused.message.contains("produce"));
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     assert!(
         book.read_certificate(&reader, &certified.certificate.digest)
             .unwrap()
@@ -1150,18 +1151,14 @@ fn native_certificate_retention_requires_produce() {
             .unwrap(),
         certified.certificate
     );
-    let published = book.head().unwrap();
+    let published = book_head(&book);
     assert_eq!(
         book.retain_certificate(VId(1), &producer, &certified.certificate)
             .unwrap()
             .unwrap(),
         retained
     );
-    assert_eq!(
-        book.head().unwrap(),
-        published,
-        "exact retry publishes nothing"
-    );
+    assert_eq!(book_head(&book), published, "exact retry publishes nothing");
     assert_eq!(
         book.retain_certificate(VId(1), &reader, &certified.certificate)
             .unwrap()
@@ -1170,7 +1167,7 @@ fn native_certificate_retention_requires_produce() {
         "FA-REF-011",
         "an existing locator does not grant retention authority"
     );
-    assert_eq!(book.head().unwrap(), published);
+    assert_eq!(book_head(&book), published);
 }
 
 #[test]
@@ -1234,7 +1231,7 @@ fn native_certificate_retention_checks_presented_and_current_authority() {
         .unwrap();
     }
     let owner = Capability::embedded(principal, &["read", "produce"]).unwrap();
-    let before_retention = book.head().unwrap();
+    let before_retention = book_head(&book);
     let refusals = [
         (
             "missing read",
@@ -1309,11 +1306,11 @@ fn native_certificate_retention_checks_presented_and_current_authority() {
             retained = Some(stored);
         }
         for (case, actor, capability, code) in &refusals {
-            let before = book.head().unwrap();
+            let before = book_head(&book);
             let outcome = book
                 .retain_certificate(*actor, capability, &certified.certificate)
                 .unwrap();
-            assert_eq!(book.head().unwrap(), before, "{case}, existing={existing}");
+            assert_eq!(book_head(&book), before, "{case}, existing={existing}");
             let refusal = outcome.unwrap_err();
             assert_eq!((refusal.code, refusal.exit), (*code, 7), "{case}");
             let loaded = book
@@ -1327,14 +1324,14 @@ fn native_certificate_retention_checks_presented_and_current_authority() {
         }
     }
     let stored = retained.unwrap();
-    let published = book.head().unwrap();
+    let published = book_head(&book);
     assert_eq!(
         book.retain_certificate(principal, &producer, &certified.certificate)
             .unwrap()
             .unwrap(),
         stored
     );
-    assert_eq!(book.head().unwrap(), published);
+    assert_eq!(book_head(&book), published);
     assert_eq!(
         book.replay_trial_balance(
             &Capability::embedded(VId(1), &["read"]).unwrap(),
@@ -1413,13 +1410,13 @@ fn native_certificate_retention_checks_presented_and_current_authority() {
         )
         .unwrap()
         .unwrap();
-        let before = book.head().unwrap();
+        let before = book_head(&book);
         let refusal = book
             .retain_certificate(actor, capability, certificate)
             .unwrap()
             .unwrap_err();
         assert_eq!((refusal.code, refusal.exit), ("FA-REF-023", 7));
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
     }
     assert_eq!(
         book.read_certificate(&reader, &stored.digest)
@@ -1448,7 +1445,7 @@ fn retained_certificates_are_idempotent_without_changing_the_certified_report() 
         .unwrap();
     assert_eq!(retained.digest, certified.certificate.digest);
     assert!(retained.recorded_at > original_at);
-    assert_eq!(book.head().unwrap(), retained.recorded_at);
+    assert_eq!(book_head(&book), retained.recorded_at);
     assert_eq!(
         book.read_certificate(&producer, &retained.digest)
             .unwrap()
@@ -1464,7 +1461,7 @@ fn retained_certificates_are_idempotent_without_changing_the_certified_report() 
         retained,
         "retention retries return the original storage outcome"
     );
-    assert_eq!(book.head().unwrap(), retained.recorded_at);
+    assert_eq!(book_head(&book), retained.recorded_at);
     assert_eq!(
         book.replay_trial_balance(
             &Capability::embedded(VId(1), &["read"]).unwrap(),
@@ -1507,7 +1504,7 @@ fn retained_certificates_are_idempotent_without_changing_the_certified_report() 
         original_bytes
     );
 
-    let before_refusal = book.head().unwrap();
+    let before_refusal = book_head(&book);
     let mut altered = certified.certificate.clone();
     altered.output[0] ^= 1;
     let refusal = book
@@ -1515,7 +1512,7 @@ fn retained_certificates_are_idempotent_without_changing_the_certified_report() 
         .unwrap()
         .unwrap_err();
     assert_eq!((refusal.code, refusal.exit), ("FA-REF-150", 8));
-    assert_eq!(book.head().unwrap(), before_refusal);
+    assert_eq!(book_head(&book), before_refusal);
     assert_eq!(
         book.read_certificate(&producer, &[0xe7; 32])
             .unwrap()
@@ -1531,13 +1528,13 @@ fn retained_certificates_are_idempotent_without_changing_the_certified_report() 
         Entropy::deterministic(209),
     )
     .unwrap();
-    let foreign_head = foreign.head().unwrap();
+    let foreign_head = book_head(&foreign);
     let refusal = foreign
         .retain_certificate(VId(1), &producer, &certified.certificate)
         .unwrap()
         .unwrap_err();
     assert_eq!((refusal.code, refusal.exit), ("FA-REF-150", 8));
-    assert_eq!(foreign.head().unwrap(), foreign_head);
+    assert_eq!(book_head(&foreign), foreign_head);
 }
 
 #[test]
@@ -1630,7 +1627,7 @@ fn historical_inline_certificate_retries_do_not_reselect_placement() {
     create.create_vertex(vid, vec![label::CERTIFICATE], properties);
     with_store!(&mut book.store, core => book.runtime.block_on(core.db.write(&purposes.commit(), create)))
             .expect("the historical inline representation fits the native row");
-    let recorded_at = book.head().unwrap();
+    let recorded_at = book_head(&book);
     assert!(recorded_at > certificate.known_at);
 
     assert_eq!(
@@ -1654,7 +1651,7 @@ fn historical_inline_certificate_retries_do_not_reselect_placement() {
         .unwrap();
     assert_eq!(retained.digest, certificate.digest);
     assert_eq!(retained.recorded_at, recorded_at);
-    assert_eq!(book.head().unwrap(), recorded_at);
+    assert_eq!(book_head(&book), recorded_at);
     let row = with_store!(&book.store, core => core.db.vertex(vid))
         .unwrap()
         .unwrap();
@@ -1686,7 +1683,7 @@ fn initial_certificate_retention_can_follow_unrelated_commits() {
         bytes: b"Unrelated document recorded before delayed certificate retention".to_vec(),
     };
     book.add_document(&document).unwrap().unwrap();
-    let after_unrelated = book.head().unwrap();
+    let after_unrelated = book_head(&book);
     assert!(after_unrelated > certified.certificate.known_at);
     let retained = book
         .retain_certificate(VId(1), &producer, &certified.certificate)
@@ -1717,5 +1714,5 @@ fn initial_certificate_retention_can_follow_unrelated_commits() {
         certified.report,
         "delayed retention preserves the original historical report"
     );
-    assert_eq!(book.head().unwrap(), retained.recorded_at);
+    assert_eq!(book_head(&book), retained.recorded_at);
 }

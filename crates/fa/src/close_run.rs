@@ -477,7 +477,11 @@ impl Book {
                 "the retained artifact differs from the selected complete close review",
             )));
         }
-        Ok(CloseTaskReview::from_certificate(&bytes, self.head()?))
+        let head = match self.head(capability)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(CloseTaskReview::from_certificate(&bytes, head))
     }
 
     /// Execute one task under an explicitly selected retained combined review.
@@ -641,7 +645,10 @@ impl Book {
                     .checked_sub(1)
                     .ok_or_else(|| corrupt("close opening has no preceding prefix"))?,
             ),
-            None => self.head()?,
+            None => match self.head(&capability)? {
+                Ok(seq) => seq,
+                Err(refusal) => return Ok(Err(refusal)),
+            },
         };
         let mut definitions = Vec::new();
         for id in ["balance-sheet", "income-statement"] {
@@ -1164,7 +1171,13 @@ impl Book {
                 },
             };
             let review = match &checked_review {
-                Some(review) => Some(review.at_frontier(self.head()?)),
+                Some(review) => {
+                    let head = match self.head(&capability)? {
+                        Ok(seq) => seq,
+                        Err(refusal) => return Ok(Err(refusal)),
+                    };
+                    Some(review.at_frontier(head))
+                }
                 None => None,
             };
             match self.execute_close_task_with_review(

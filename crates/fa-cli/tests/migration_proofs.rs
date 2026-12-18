@@ -39,6 +39,12 @@ fn capability(ops: &[&str]) -> Capability {
     Capability::embedded(PREPARER, ops).unwrap()
 }
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn directory() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
@@ -528,7 +534,7 @@ fn persisted_migrations_export_before_and_after_finalize_or_abandon_without_writ
         let expected = if terminal == kind::FINALIZE { 5_000 } else { 0 };
         assert_eq!(literal_cash(&book), expected);
         let after = Fixture::checkpoint(&mut book);
-        let head = book.head().unwrap();
+        let head = book_head(&book);
         drop(book);
 
         verified(&fixture.export(&before, "1000", None), &before, 0);
@@ -550,7 +556,7 @@ fn persisted_migrations_export_before_and_after_finalize_or_abandon_without_writ
             0,
         );
         assert_eq!(
-            fixture.open().head().unwrap(),
+            book_head(&fixture.open()),
             head,
             "proof export is read-only"
         );
@@ -571,21 +577,21 @@ fn migration_proof_export_keeps_read_and_produce_authority_mandatory() {
             effective_through: None,
         },
     };
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     for ops in [&["read"][..], &["produce"][..]] {
         let refusal = book
             .export_proof(PREPARER, &capability(ops), request)
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.exit, 7);
-        assert_eq!(book.head().unwrap(), head);
+        assert_eq!(book_head(&book), head);
     }
     let allowed = book
         .export_proof(PREPARER, &capability(&["read", "produce"]), request)
         .unwrap()
         .unwrap();
     verified(&allowed.bytes, &state, 0);
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
 }
 
 /// One proved `fa export ads` package, read back.

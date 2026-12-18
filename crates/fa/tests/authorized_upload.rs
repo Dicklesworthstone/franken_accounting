@@ -28,6 +28,12 @@ fn spec() -> BookSpec {
     }
 }
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn book() -> Book {
     Book::create_memory(
         BookKeys::for_development(0x5a),
@@ -87,7 +93,7 @@ fn synchronous_upload_derives_identity_and_publishes_one_custody_receipt() {
     ] {
         let cap = capability(holder, profile, &[Op::Post]);
         let bytes = format!("distinct document for holder {holder}");
-        let before = book.head().unwrap();
+        let before = book_head(&book);
         let added = book
             .upload_document(&cap, request(bytes.as_bytes()))
             .unwrap()
@@ -95,7 +101,7 @@ fn synchronous_upload_derives_identity_and_publishes_one_custody_receipt() {
         assert_eq!(added.grade, grade(expected));
         assert!(!added.already_recorded);
         assert_eq!(added.recorded_at.0, before.0 + 1);
-        assert_eq!(book.head().unwrap(), added.recorded_at);
+        assert_eq!(book_head(&book), added.recorded_at);
         let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
         let custody = book.custody_chain(&read_cap, &added.oid).unwrap().unwrap();
         assert_eq!(custody.len(), 1);
@@ -114,7 +120,7 @@ fn synchronous_upload_derives_identity_and_publishes_one_custody_receipt() {
         assert_eq!(document.retrieved_by, cap.holder());
         assert_eq!(document.grade, grade(expected));
         assert_eq!(document.bytes, bytes.as_bytes());
-        assert_eq!(book.head().unwrap(), added.recorded_at);
+        assert_eq!(book_head(&book), added.recorded_at);
     }
 }
 
@@ -127,7 +133,7 @@ fn a_human_reupload_does_not_upgrade_existing_machine_evidence() {
         .upload_document(&agent, request(b"same evidence"))
         .unwrap()
         .unwrap();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
     let chain = book
         .custody_chain(&read_cap, &original.oid)
@@ -140,7 +146,7 @@ fn a_human_reupload_does_not_upgrade_existing_machine_evidence() {
     assert_eq!(repeated.grade, grade("AgentUpload"));
     assert_eq!(repeated.oid, original.oid);
     assert_eq!(repeated.recorded_at, original.recorded_at);
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     assert_eq!(
         book.custody_chain(&read_cap, &original.oid)
             .unwrap()
@@ -157,26 +163,26 @@ fn forged_grade_and_unauthorized_retries_never_publish() {
         .unwrap()
         .unwrap();
     for bytes in [b"held evidence".as_slice(), b"new evidence".as_slice()] {
-        let before = book.head().unwrap();
+        let before = book_head(&book);
         let mut forged = request(bytes);
         forged.asserted_grade = Some(grade("HumanUpload"));
         let denied = book.upload_document(&agent, forged).unwrap().unwrap_err();
         assert_eq!((denied.code, denied.exit), ("FA-REF-084", 3));
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
         let reader = capability(20, Profile::Agent, &[Op::Read]);
         let denied = book
             .upload_document(&reader, request(bytes))
             .unwrap()
             .unwrap_err();
         assert_eq!((denied.code, denied.exit), ("FA-REF-011", 7));
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
     }
 }
 
 #[test]
 fn scoped_and_expired_authority_cannot_be_self_issued_away() {
     let mut book = book();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let cap = capability(20, Profile::Agent, &[Op::Post]);
     for (cap, code) in [
         (
@@ -190,7 +196,7 @@ fn scoped_and_expired_authority_cannot_be_self_issued_away() {
             .unwrap()
             .unwrap_err();
         assert_eq!((denied.code, denied.exit), (code, 7));
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
     }
     let admitted = book
         .upload_document(&cap, request(b"excluded evidence"))
@@ -209,7 +215,7 @@ fn large_session_uploads_use_the_book_store_and_keep_authority_after_reopen() {
     let limit = usize::try_from(EvidencePolicy::embedded().unwrap().max_document_bytes).unwrap();
     let mut large = request(b"");
     large.bytes = vec![0x75; limit.checked_add(1).unwrap()];
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let reader = capability(31, Profile::Human, &[Op::Read, Op::Privileged]);
     let denied = book
         .upload_document(&reader, large.clone())
@@ -220,7 +226,7 @@ fn large_session_uploads_use_the_book_store_and_keep_authority_after_reopen() {
     forged.asserted_grade = Some(grade("HumanUpload"));
     let denied = book.upload_document(&agent, forged).unwrap().unwrap_err();
     assert_eq!((denied.code, denied.exit), ("FA-REF-084", 3));
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     let added = book
         .upload_document(&agent, large.clone())
         .unwrap()
@@ -260,7 +266,7 @@ fn large_session_uploads_use_the_book_store_and_keep_authority_after_reopen() {
             .len(),
         1
     );
-    assert_eq!(book.head().unwrap(), added.recorded_at);
+    assert_eq!(book_head(&book), added.recorded_at);
 }
 
 #[test]
@@ -278,7 +284,7 @@ fn scratch_directory_dispatch_keeps_new_evidence_out_of_the_source_journal() {
         .upload_document(&agent, request(b"source evidence"))
         .unwrap()
         .unwrap();
-    let before = source.head().unwrap();
+    let before = book_head(&source);
     let replay_reader = Capability::embedded(VId(1), &["read"]).unwrap();
     let (mut scratch, map) = source
         .replay_into_scratch(
@@ -314,7 +320,7 @@ fn scratch_directory_dispatch_keeps_new_evidence_out_of_the_source_journal() {
             .unwrap()
             .is_empty()
     );
-    assert_eq!(source.head().unwrap(), before);
+    assert_eq!(book_head(&source), before);
     assert_eq!(
         scratch
             .custody_chain(&read_cap, &added.oid)

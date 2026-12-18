@@ -305,8 +305,8 @@ mod tests {
             Entropy::deterministic(92),
         )
         .unwrap();
-        let head = book.head().unwrap();
         let full = cap(&["read", "produce"]);
+        let head = book.head(&full).unwrap().unwrap();
         assert_eq!(
             book.export_evidence_disclosure(&full, req, &[])
                 .unwrap()

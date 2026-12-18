@@ -307,20 +307,25 @@ pub(crate) fn known_at_read_flag(
 /// Call only after capability admission so an unauthorized caller never
 /// observes `book.head()`.
 pub(crate) fn reject_future_whole_book_prefix(
-    book: &Book,
+    book: &impl super::ReadSource,
+    capability: &Capability,
     known_at: Option<CommitSeq>,
 ) -> Result<(), Fail> {
-    if let Some(seq) = known_at {
-        let head = book.head()?;
-        if seq > head {
-            return Err(Fail::Refusal(fa_journal::Refusal::new(
-                fa_journal::refusal::code::STRUCTURE,
-                fa_journal::exit::USAGE,
-                format!("known-at {} is beyond the book head {}", seq.0, head.0),
-                "plan §7.5 (recorded/effective report coordinates)",
-                "select a retained known-at frontier at or before the book head",
-            )));
-        }
+    if let Some(seq) = known_at
+        && let super::RecordedSeqCheck::BeyondHead(head) =
+            super::check_recorded_seq_not_future(book, capability, seq)?
+    {
+        let msg = match head {
+            Some(head) => format!("known-at {} is beyond the book head {}", seq.0, head.0),
+            None => format!("known-at {} is beyond the book head", seq.0),
+        };
+        return Err(Fail::Refusal(fa_journal::Refusal::new(
+            fa_journal::refusal::code::STRUCTURE,
+            fa_journal::exit::USAGE,
+            msg,
+            "plan §7.5 (recorded/effective report coordinates)",
+            "select a retained known-at frontier at or before the book head",
+        )));
     }
     Ok(())
 }
@@ -329,23 +334,28 @@ pub(crate) fn reject_future_whole_book_prefix(
 /// functional-currency reports and register verification, matching
 /// `prepare_functional_report`'s `STATEMENT_INVALID` refusal (`exit 3`).
 pub(crate) fn reject_future_functional_prefix(
-    book: &Book,
+    book: &impl super::ReadSource,
+    capability: &Capability,
     known_at: Option<CommitSeq>,
 ) -> Result<(), Fail> {
-    if let Some(seq) = known_at {
-        let head = book.head()?;
-        if seq > head {
-            return Err(Fail::Refusal(fa_journal::Refusal::new(
-                fa::statements::STATEMENT_INVALID,
-                fa_journal::exit::REFUSAL,
-                format!(
-                    "functional report known-at {} is beyond book head {}",
-                    seq.0, head.0
-                ),
-                "plan §12.1 / FA-INV-04 mapping-partition (exact statement over the journal)",
-                "select balance-sheet or income-statement with an existing period; correct the named mapping or input and recompute from the journal without adding a balancing entry",
-            )));
-        }
+    if let Some(seq) = known_at
+        && let super::RecordedSeqCheck::BeyondHead(head) =
+            super::check_recorded_seq_not_future(book, capability, seq)?
+    {
+        let msg = match head {
+            Some(head) => format!(
+                "functional report known-at {} is beyond book head {}",
+                seq.0, head.0
+            ),
+            None => format!("functional report known-at {} is beyond book head", seq.0),
+        };
+        return Err(Fail::Refusal(fa_journal::Refusal::new(
+            fa::statements::STATEMENT_INVALID,
+            fa_journal::exit::REFUSAL,
+            msg,
+            "plan §12.1 / FA-INV-04 mapping-partition (exact statement over the journal)",
+            "select balance-sheet or income-statement with an existing period; correct the named mapping or input and recompute from the journal without adding a balancing entry",
+        )));
     }
     Ok(())
 }
@@ -1665,16 +1675,20 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
                         .map(|code| account_vid(book.context().book_id, code));
                     scope.admit_report(&ReportSelection::OpenItems { account }, coordinate.0)??
                 };
-                if let Some(requested) = coordinate.0 {
-                    let head = book.head()?;
-                    if requested > head {
-                        return Err(Fail::Book(BookError::Registers(
-                            fa_registers::RegisterError::InvalidSelection(format!(
-                                "known-at sequence {} is beyond book head {}",
-                                requested.0, head.0
-                            )),
-                        )));
-                    }
+                if let Some(requested) = coordinate.0
+                    && let super::RecordedSeqCheck::BeyondHead(head) =
+                        super::check_recorded_seq_not_future(book, &read_cap, requested)?
+                {
+                    let msg = match head {
+                        Some(head) => format!(
+                            "known-at sequence {} is beyond book head {}",
+                            requested.0, head.0
+                        ),
+                        None => format!("known-at sequence {} is beyond book head", requested.0),
+                    };
+                    return Err(Fail::Book(BookError::Registers(
+                        fa_registers::RegisterError::InvalidSelection(msg),
+                    )));
                 }
                 resolved_coordinate = Some(coordinate);
                 admitted_seq = Some(seq);

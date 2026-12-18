@@ -360,7 +360,7 @@ fn typed_cash_workflow(liability: bool) -> std::io::Result<()> {
         if discard {
             ok(&f.book, &["scenario", "discard", SCENARIO]);
         }
-        let before = open(&f.book).head().unwrap();
+        let before = open(&f.book).head(&read_cap()).unwrap().unwrap();
         for (args, original) in [
             (&source_args, &source),
             (&first_args, &first),
@@ -373,16 +373,16 @@ fn typed_cash_workflow(liability: bool) -> std::io::Result<()> {
                 assert_eq!(retry.get(field), original.get(field), "{field}");
             }
         }
-        assert_eq!(open(&f.book).head().unwrap(), before);
+        assert_eq!(open(&f.book).head(&read_cap()).unwrap().unwrap(), before);
     }
-    let before = open(&f.book).head().unwrap();
+    let before = open(&f.book).head(&read_cap()).unwrap().unwrap();
     let changed = f.cash_args(liability, "FIRST", target, "41.00", "61.50");
     let (code, out, err) = call(
         &f.book,
         &changed.iter().map(String::as_str).collect::<Vec<_>>(),
     );
     assert_eq!(code, 6, "{out}\n{err}");
-    assert_eq!(open(&f.book).head().unwrap(), before);
+    assert_eq!(open(&f.book).head(&read_cap()).unwrap().unwrap(), before);
     assert_eq!(
         open(&f.book)
             .scenario(&read_cap(), SCENARIO)
@@ -420,10 +420,10 @@ fn typed_foreign_documents_value_period_average_and_reject_invalid_law_contracts
         let rate = args.iter().position(|arg| arg == "--fx-rate").unwrap() + 1;
         args[rate] = average.clone();
         args.extend(["--fx-law".into(), "PeriodAverage".into()]);
-        let before = open(&f.book).head().unwrap();
+        let before = open(&f.book).head(&read_cap()).unwrap().unwrap();
         let posted = f.run(&args);
         let owner = open(&f.book);
-        assert_eq!(owner.head().unwrap().0, before.0 + 1);
+        assert_eq!(owner.head(&read_cap()).unwrap().unwrap().0, before.0 + 1);
         let entry = owner
             .read_entry(&read_cap(), vid(&posted, "vid"))
             .unwrap()
@@ -452,14 +452,14 @@ fn typed_foreign_documents_value_period_average_and_reject_invalid_law_contracts
     missing_rate.extend(["--fx-law".into(), "PeriodAverage".into()]);
     let mut settlement_law = f.source_args(false, "SETTLEMENT-LAW-ON-INVOICE", "100.00");
     settlement_law.extend(["--fx-law".into(), "SettlementCarryingBasis".into()]);
-    let before = open(&f.book).head().unwrap();
+    let before = open(&f.book).head(&read_cap()).unwrap().unwrap();
     for args in [missing_rate, settlement_law] {
         let (code, out, err) = call(
             &f.book,
             &args.iter().map(String::as_str).collect::<Vec<_>>(),
         );
         assert_eq!(code, 2, "{out}\n{err}");
-        assert_eq!(open(&f.book).head().unwrap(), before);
+        assert_eq!(open(&f.book).head(&read_cap()).unwrap().unwrap(), before);
     }
     Ok(())
 }
@@ -473,13 +473,13 @@ fn foreign_scenario_preparation_refuses_rates_and_evidence_added_after_the_fork(
     let rate = source.iter().position(|arg| arg == "--fx-rate").unwrap() + 1;
     source[rate] = late_spot;
     source.extend(["--scenario".into(), SCENARIO.into()]);
-    let before = open(&f.book).head().unwrap();
+    let before = open(&f.book).head(&read_cap()).unwrap().unwrap();
     let (code, out, err) = call(
         &f.book,
         &source.iter().map(String::as_str).collect::<Vec<_>>(),
     );
     assert_ne!(code, 0, "{out}\n{err}");
-    assert_eq!(open(&f.book).head().unwrap(), before);
+    assert_eq!(open(&f.book).head(&read_cap()).unwrap().unwrap(), before);
     assert!(
         open(&f.book)
             .scenario(&read_cap(), SCENARIO)
@@ -502,13 +502,13 @@ fn foreign_scenario_preparation_refuses_rates_and_evidence_added_after_the_fork(
     );
     let rate = cash.iter().position(|arg| arg == "--fx-rate").unwrap() + 1;
     cash[rate] = late_settlement;
-    let before = open(&f.book).head().unwrap();
+    let before = open(&f.book).head(&read_cap()).unwrap().unwrap();
     let (code, out, err) = call(
         &f.book,
         &cash.iter().map(String::as_str).collect::<Vec<_>>(),
     );
     assert_ne!(code, 0, "{out}\n{err}");
-    assert_eq!(open(&f.book).head().unwrap(), before);
+    assert_eq!(open(&f.book).head(&read_cap()).unwrap().unwrap(), before);
 
     let evidence_file = write(
         &f.dir,
@@ -535,13 +535,13 @@ fn foreign_scenario_preparation_refuses_rates_and_evidence_added_after_the_fork(
         + 1;
     late_evidence[evidence] = text(&added, "oid").to_string();
     late_evidence.extend(["--scenario".into(), SCENARIO.into()]);
-    let before = open(&f.book).head().unwrap();
+    let before = open(&f.book).head(&read_cap()).unwrap().unwrap();
     let (code, out, err) = call(
         &f.book,
         &late_evidence.iter().map(String::as_str).collect::<Vec<_>>(),
     );
     assert_ne!(code, 0, "{out}\n{err}");
-    assert_eq!(open(&f.book).head().unwrap(), before);
+    assert_eq!(open(&f.book).head(&read_cap()).unwrap().unwrap(), before);
     assert_eq!(
         open(&f.book)
             .scenario(&read_cap(), SCENARIO)
@@ -599,7 +599,7 @@ fn typed_scenario_fx_uses_current_authority_then_refuses_revoked_and_post_only_t
     );
 
     f.issue("post-only.token", false);
-    let before = open(&f.book).head().unwrap();
+    let before = open(&f.book).head(&read_cap()).unwrap().unwrap();
     let (code, out, err) = f.bound("post-only.token", &args);
     assert_eq!(code, 7, "{out}\n{err}");
     assert_eq!(text(&doc(&out), "refusal_id"), "FA-REF-011");
@@ -607,16 +607,16 @@ fn typed_scenario_fx_uses_current_authority_then_refuses_revoked_and_post_only_t
         text(&doc(&out), "message").contains("`read`"),
         "post-only token must be refused for missing read op: {out}"
     );
-    assert_eq!(open(&f.book).head().unwrap(), before);
+    assert_eq!(open(&f.book).head(&read_cap()).unwrap().unwrap(), before);
 
     ok(&f.book, &["scenario", "discard", SCENARIO]);
-    let before = open(&f.book).head().unwrap();
+    let before = open(&f.book).head(&read_cap()).unwrap().unwrap();
     let (code, out, err) = f.bound("current-owner.token", &args);
     assert_eq!(code, 0, "{out}\n{err}");
     let retry = doc(&out);
     assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
     assert_eq!(retry.get("control_entry"), original.get("control_entry"));
-    assert_eq!(open(&f.book).head().unwrap(), before);
+    assert_eq!(open(&f.book).head(&read_cap()).unwrap().unwrap(), before);
 
     ok(
         &f.book,
@@ -630,10 +630,10 @@ fn typed_scenario_fx_uses_current_authority_then_refuses_revoked_and_post_only_t
             "--yes",
         ],
     );
-    let before = open(&f.book).head().unwrap();
+    let before = open(&f.book).head(&read_cap()).unwrap().unwrap();
     let (code, out, err) = f.bound("current-owner.token", &args);
     assert_eq!(code, 7, "{out}\n{err}");
     assert_eq!(text(&doc(&out), "refusal_id"), "FA-REF-023");
-    assert_eq!(open(&f.book).head().unwrap(), before);
+    assert_eq!(open(&f.book).head(&read_cap()).unwrap().unwrap(), before);
     Ok(())
 }

@@ -15,6 +15,10 @@ fn cap(ops: &[&str]) -> Capability {
     Capability::embedded(PRINCIPAL, ops).unwrap()
 }
 
+fn book_head(book: &crate::Book) -> CommitSeq {
+    book.head(&cap(&["read"])).unwrap().unwrap()
+}
+
 fn statement(account: &str, cutoff: &str, seq: CommitSeq, tail: &str) -> String {
     format!(
         "MATCH (l:Leg)-[:POSTS_TO]->(a:Account {{code:'{account}'}}), (l)-[:IN_UNIT]->(u:Unit) \
@@ -71,7 +75,7 @@ fn replay_refuses(f: &Fixture, value: &QueryCertificate, message: &str) {
 fn a_pipeline_certificate_replays_historical_parameters_and_retains_both_stages() {
     let mut f = Fixture::new();
     let invoice = f.post(f.proposal("invoice", "2026-03-01", f.usd, "ar", "sales", 10_000));
-    let original = f.book.head().unwrap();
+    let original = book_head(&f.book);
     let mut receipt = f.proposal("receipt", "2026-03-10", f.usd, "cash", "ar", 4_000);
     receipt.legs[1].settles.push(Settlement {
         target: invoice,
@@ -87,7 +91,7 @@ fn a_pipeline_certificate_replays_historical_parameters_and_retains_both_stages(
         disposition: None,
     });
     f.post(pending);
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     let tail = "WHERE open IS NOT NULL RETURN u.code AS unit, SUM(open) AS total ORDER BY unit";
     let text = statement("ar", "2026-03-20", at, tail);
     let certified = certify(&f, &format!("EXPLAIN (CERTIFICATE) {text}"));
@@ -110,7 +114,7 @@ fn a_pipeline_certificate_replays_historical_parameters_and_retains_both_stages(
     assert!(certificate.parameters_digest().is_some());
     let bytes = certificate.canonical_bytes().unwrap();
     assert_eq!(QueryCertificate::decode(&bytes).unwrap(), *certificate);
-    assert_eq!(f.book.head().unwrap(), at, "certification is read-only");
+    assert_eq!(book_head(&f.book), at, "certification is read-only");
     assert_eq!(
         f.book
             .replay_query(PRINCIPAL, &cap(&["read"]), certificate)
@@ -164,7 +168,7 @@ fn a_pipeline_certificate_replays_historical_parameters_and_retains_both_stages(
         )
         .unwrap()
         .unwrap();
-    let retained_at = f.book.head().unwrap();
+    let retained_at = book_head(&f.book);
     let retained = f
         .book
         .read_report_artifact(PRINCIPAL, &cap(&["read"]), certificate.digest())
@@ -181,7 +185,7 @@ fn a_pipeline_certificate_replays_historical_parameters_and_retains_both_stages(
         .unwrap()
         .unwrap();
     assert_eq!(
-        f.book.head().unwrap(),
+        book_head(&f.book),
         retained_at,
         "an exact retention retry publishes nothing"
     );
@@ -242,21 +246,21 @@ fn a_pipeline_certificate_replays_historical_parameters_and_retains_both_stages(
             .unwrap(),
         certified.rows
     );
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let denied = f
         .book
         .replay_query(PRINCIPAL, &cap(&["produce"]), certificate)
         .unwrap()
         .unwrap_err();
     assert_eq!(denied.exit, exit::SAFETY);
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 }
 
 #[test]
 fn repaired_hashes_cannot_substitute_pipeline_parameters_native_stages_or_output() {
     let mut f = Fixture::new();
     f.post(f.proposal("invoice", "2026-03-01", f.usd, "ar", "sales", 10_000));
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     let tail = "WHERE age_days > 1000 RETURN open, age_days";
     let certified = certify(&f, &statement("ar", "2026-03-20", at, tail));
     let other = certify(&f, &statement("cash", "2026-03-20", at, tail));
@@ -298,7 +302,7 @@ fn repaired_hashes_cannot_substitute_pipeline_parameters_native_stages_or_output
     let mut forged = certified.certificate.clone();
     forged.pipeline.as_mut().unwrap().parameters_digest[0] ^= 1;
     let bytes = redigested(&forged, QUERY_CERTIFICATE_FORMAT_V2);
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let refusal = f
         .book
         .retain_report_artifact(PRINCIPAL, &cap(&["read", "produce"]), &bytes, None)
@@ -307,7 +311,7 @@ fn repaired_hashes_cannot_substitute_pipeline_parameters_native_stages_or_output
     assert_eq!(refusal.code, crate::certificate::code::CERTIFICATE_INVALID);
     assert!(refusal.message.contains("parameters"));
     assert_eq!(
-        f.book.head().unwrap(),
+        book_head(&f.book),
         head,
         "refused retention publishes nothing"
     );
@@ -325,10 +329,7 @@ fn repaired_hashes_cannot_substitute_pipeline_parameters_native_stages_or_output
         assert_eq!(refusal.code, crate::certificate::code::CERTIFICATE_INVALID);
     }
     f.post(f.proposal("later", "2026-03-02", f.usd, "ar", "sales", 100));
-    let later = certify(
-        &f,
-        &statement("ar", "2026-03-20", f.book.head().unwrap(), tail),
-    );
+    let later = certify(&f, &statement("ar", "2026-03-20", book_head(&f.book), tail));
     let mut wrong_source_prefix = certified.certificate.clone();
     wrong_source_prefix.source = later.certificate.source;
     assert!(
@@ -344,7 +345,7 @@ fn repaired_hashes_cannot_substitute_pipeline_parameters_native_stages_or_output
 fn pipeline_versions_require_every_bounded_stage_and_preserve_v1_bytes() {
     let mut f = Fixture::new();
     f.post(f.proposal("invoice", "2026-03-01", f.usd, "ar", "sales", 100));
-    let at = f.book.head().unwrap();
+    let at = book_head(&f.book);
     let certified = certify(&f, &statement("ar", "2026-03-20", at, "RETURN open"));
     let v2 = &certified.certificate;
     let mut missing = v2.clone();
@@ -402,7 +403,7 @@ fn a_pipeline_certificate_replays_bound_period_ranges() {
     let text = statement(
         "ar",
         "2026-03-20",
-        f.book.head().unwrap(),
+        book_head(&f.book),
         "RETURN open, age_days",
     );
     for period in [

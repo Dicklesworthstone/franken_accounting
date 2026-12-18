@@ -147,7 +147,7 @@ pub(crate) fn statement_regulatory(ctx: &mut Ctx<'_>, args: &Args) -> Result<(),
             ));
         }
         let seq = scope.admit_report(&reach, known_at)??;
-        crate::cli::reject_future_whole_book_prefix(book, known_at)?;
+        crate::cli::reject_future_whole_book_prefix(book, &capability, known_at)?;
         prepare_native_certificate_history(book, &capability, known_at)?;
         parsed_known_at = known_at;
         parsed_utc_ns = requested_utc_ns;

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use fa::{PostBatch, PostIntent};
 use fa_model::{EntryRef, EvidenceRef, Oid, domain_digest};
 use fa_money::{Amount, UnitId};
-use fa_policy::Op;
+use fa_policy::{Capability, Op};
 use fgdb_types::CommitSeq;
 
 use super::{known_at, options, required};
@@ -42,7 +42,7 @@ pub(super) fn discover_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
             .read_scope(principal, &capability)??
             .admit_whole_book(known_at)??;
         if known_at.is_some() {
-            require_recorded_prefix(book, seq, ASSET_EXAMPLE)?;
+            require_recorded_prefix(book, &capability, seq, ASSET_EXAMPLE)?;
         }
         admitted = Some(seq);
         Ok(())
@@ -52,9 +52,14 @@ pub(super) fn discover_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
     render_assets(&ctx.out, &book, period, &report)
 }
 
-fn require_recorded_prefix(book: &fa::Book, seq: CommitSeq, example: &str) -> Result<(), Fail> {
+fn require_recorded_prefix(
+    book: &fa::Book,
+    capability: &Capability,
+    seq: CommitSeq,
+    example: &str,
+) -> Result<(), Fail> {
     // A bound access receipt may advance the frontier after admission.
-    if seq.0 == 0 || seq > book.head()? {
+    if seq.0 == 0 || book.is_future_recorded_seq(capability, seq)?? {
         return Err(usage(
             "--as-known-at must name an already recorded sequence",
             example,
@@ -110,7 +115,7 @@ pub(super) fn run_recurring(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
     .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         book.read_scope(principal, &capability)??;
-        require_recorded_prefix(book, seq, RECURRING_EXAMPLE)
+        require_recorded_prefix(book, &capability, seq, RECURRING_EXAMPLE)
     })?;
     let report = book.rehearse_recurring_close_with_drafts(&capability, period, seq, drafts)??;
     let inputs = &report.recurring.inputs;
@@ -271,7 +276,7 @@ pub(super) fn stage_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         crate::asset::admit(book, &capability, Op::Post)?;
         book.read_scope(principal, &capability)??
             .admit_whole_book(Some(at))??;
-        require_recorded_prefix(book, at, STAGE_EXAMPLE)
+        require_recorded_prefix(book, &capability, at, STAGE_EXAMPLE)
     })?;
 
     let mut report = book.period_asset_charges(period, at, &capability)??;
@@ -447,7 +452,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         let seq = scope.admit_whole_book(known_at)??;
         if known_at.is_some() {
-            require_recorded_prefix(book, seq, EXAMPLE)?;
+            require_recorded_prefix(book, &capability, seq, EXAMPLE)?;
         }
         if let Some(path) = args.flag("--certificate-out")
             && files.resolve(path).exists()

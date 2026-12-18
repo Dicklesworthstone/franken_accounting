@@ -8,7 +8,7 @@ fn private_automatic_inputs_preserve_member_identity_replay_and_exact_promotion(
     let mut f = fixture();
     let input_free = activate(&mut f.book, AUTOMATIC_RULE, f.day, "mixed-input-free-rule");
     let supplied = RuleBatchInputs::from([(f.rule.name().to_string(), f.inputs.clone())]);
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let batch = f
         .book
         .prepare_rule_batch_with_inputs_in_draft(&f.planner, NAME, f.event, &supplied)
@@ -68,7 +68,7 @@ fn private_automatic_inputs_preserve_member_identity_replay_and_exact_promotion(
         different.members()[1].proposal().idempotency_key,
         batch.members()[1].proposal().idempotency_key
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 
     let planned = f
         .book
@@ -82,7 +82,7 @@ fn private_automatic_inputs_preserve_member_identity_replay_and_exact_promotion(
         .iter()
         .map(|member| member.entry.clone())
         .collect::<Vec<_>>();
-    let planned_at = f.book.head().unwrap();
+    let planned_at = book_head(&f.book);
     f.book.preview_draft(&f.planner, NAME).unwrap().unwrap();
     let retry = f
         .book
@@ -95,7 +95,7 @@ fn private_automatic_inputs_preserve_member_identity_replay_and_exact_promotion(
         .unwrap()
         .unwrap();
     assert!(retry.recorded.already_recorded);
-    assert_eq!(f.book.head().unwrap(), planned_at);
+    assert_eq!(book_head(&f.book), planned_at);
     let promoted = f
         .book
         .promote_draft(
@@ -148,7 +148,7 @@ fn private_automatic_inputs_refuse_unknown_missing_mistyped_or_unauthorized_effe
         RuleBatchInputs::from([(f.rule.name().into(), above_grant)]),
         unknown,
     ];
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let reader = Capability::embedded(VId(1), &["read"]).unwrap();
     let retained = f.book.draft(&reader, NAME).unwrap().unwrap().unwrap();
     for supplied in invalid {
@@ -162,7 +162,7 @@ fn private_automatic_inputs_refuse_unknown_missing_mistyped_or_unauthorized_effe
         for secret in ["fee", "as_of", "not_selected", "undeclared"] {
             assert!(!format!("{refused:?}").contains(secret), "{refused:?}");
         }
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
         assert_eq!(
             f.book.draft(&reader, NAME).unwrap().unwrap().unwrap(),
             retained
@@ -177,7 +177,7 @@ fn private_automatic_inputs_refuse_unknown_missing_mistyped_or_unauthorized_effe
         .unwrap_err();
     assert_eq!(refused.code, fa_policy::denial::code::CEILING);
     assert_automatic_private(&refused);
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert!(
         f.book
             .draft(&reader, NAME)

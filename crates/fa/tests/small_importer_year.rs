@@ -81,6 +81,12 @@ fn cap(principal: VId, ops: &[&str]) -> Capability {
     Capability::embedded(principal, ops).unwrap()
 }
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn agent_cap(principal: VId) -> Capability {
     Capability::new(principal, Profile::Agent, &[Op::Read, Op::Post], ADMIN).unwrap()
 }
@@ -1540,7 +1546,7 @@ fn run_small_importer_workload(
             .unwrap();
             bank_lines_confirmed += 1;
         }
-        let evaluated_known_at = book.head().unwrap();
+        let evaluated_known_at = book_head(&book);
         book.reconcile_bank_statement(
             &closer_cap,
             BankReconciliationRequest {
@@ -1730,7 +1736,7 @@ fn run_small_importer_workload(
 
         if verify_second_approver_sod && m.month == 1 {
             // Negative control 1: no approval refuses without advancing frontier.
-            let head_before = book.head().unwrap();
+            let head_before = book_head(&book);
             let no_app = book
                 .execute_close_run(
                     &lock_run_name,
@@ -1745,7 +1751,7 @@ fn run_small_importer_workload(
                 .unwrap()
                 .unwrap();
             assert!(matches!(no_app.stop, Some(CloseRunStop::Refused { .. })));
-            assert_eq!(book.head().unwrap(), head_before);
+            assert_eq!(book_head(&book), head_before);
 
             // Negative control 2: self-approval by CLOSER refuses (SoD requires distinct principal).
             let self_approval = book
@@ -1753,7 +1759,7 @@ fn run_small_importer_workload(
                 .unwrap()
                 .unwrap()
                 .approval();
-            let head_after_self = book.head().unwrap();
+            let head_after_self = book_head(&book);
             let self_refused = book
                 .execute_close_run(
                     &lock_run_name,
@@ -1771,7 +1777,7 @@ fn run_small_importer_workload(
                 self_refused.stop,
                 Some(CloseRunStop::Refused { .. })
             ));
-            assert_eq!(book.head().unwrap(), head_after_self);
+            assert_eq!(book_head(&book), head_after_self);
         }
 
         // Independent SECOND_APPROVER approves Lock -> completes the monthly reviewed close!
@@ -1820,7 +1826,7 @@ fn run_small_importer_workload(
         timings.tie_out_reads += t_read.elapsed();
     }
 
-    let frontier = book.head().unwrap();
+    let frontier = book_head(&book);
     WorkloadRun {
         book,
         observed_months,

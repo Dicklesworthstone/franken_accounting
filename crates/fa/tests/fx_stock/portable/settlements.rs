@@ -210,7 +210,7 @@ fn capture(
 
 fn check_exports(fixture: &mut Fixture, snapshots: Vec<Snapshot>, rate_count: usize) {
     let state = checkpoint(&mut fixture.book);
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     for snapshot in snapshots {
         let produced = produce(fixture, state, &snapshot.trial_balance);
         assert_eq!(produced.documents.len(), rate_count);
@@ -250,7 +250,7 @@ fn check_exports(fixture: &mut Fixture, snapshots: Vec<Snapshot>, rate_count: us
             );
         }
     }
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 }
 
 #[test]

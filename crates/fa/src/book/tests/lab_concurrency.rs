@@ -873,7 +873,7 @@ fn denied_manual_sweep_does_not_advance_index_or_frontier() {
     let authorized = Capability::new(system, Profile::System, &[Op::Post], system).unwrap();
     let denied = Capability::new(VId(1), Profile::System, &[Op::Post], system).unwrap();
     let reader = Capability::embedded(VId(1), &["read"]).unwrap();
-    let before = book.head().unwrap();
+    let before = book.head(&reader).unwrap().unwrap();
     assert!(
         !book
             .verify_sweep_index(&reader)
@@ -889,7 +889,7 @@ fn denied_manual_sweep_does_not_advance_index_or_frontier() {
         book.sweep_now(&authorized, 0).unwrap().unwrap_err().code,
         code::STRUCTURE
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book.head(&reader).unwrap().unwrap(), before);
     assert!(
         !book
             .verify_sweep_index(&reader)
@@ -910,12 +910,12 @@ fn denied_manual_sweep_does_not_advance_index_or_frontier() {
         .block_on(book.record_tick(&cx, observed + 1, false, &witness))
         .unwrap()
         .unwrap();
-    let before = book.head().unwrap();
+    let before = book.head(&reader).unwrap().unwrap();
     assert_eq!(
         book.sweep_now(&authorized, 16).unwrap().unwrap_err().code,
         code::TICK_UNCORROBORATED
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book.head(&reader).unwrap().unwrap(), before);
     assert_eq!(
         book.verify_sweep_index(&reader).unwrap().unwrap().through,
         index.through
@@ -959,7 +959,7 @@ fn manual_sweep_preserves_progress_at_executor_expiry_without_advancing_index() 
     let system = fa_journal::rows::system_principal(book.context().book_id);
     let executor = Capability::new(system, Profile::System, &[Op::Post], system).unwrap();
     let reader = Capability::embedded(VId(1), &["read"]).unwrap();
-    let stop_at = CommitSeq(book.head().unwrap().0 + 1);
+    let stop_at = CommitSeq(book.head(&reader).unwrap().unwrap().0 + 1);
     let expiring = executor.clone().expiring_at(stop_at);
     assert!(
         !book
@@ -984,7 +984,7 @@ fn manual_sweep_preserves_progress_at_executor_expiry_without_advancing_index() 
         swept.stopped.unwrap().code,
         fa_policy::denial::code::EXPIRED
     );
-    assert_eq!(book.head().unwrap(), stop_at);
+    assert_eq!(book.head(&reader).unwrap().unwrap(), stop_at);
     assert!(
         !book
             .verify_sweep_index(&reader)

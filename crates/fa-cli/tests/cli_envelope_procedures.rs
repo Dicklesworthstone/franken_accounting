@@ -6,6 +6,11 @@
 mod cli_support;
 use cli_support::*;
 
+fn book_head(book: &fa::Book) -> fgdb_types::CommitSeq {
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&read_cap).unwrap().unwrap()
+}
+
 /// `fa registers materialize --fiscal-year` folds and publishes every
 /// period from one read of the book (fa-rbs3). Each event still names its
 /// own period's publication, the coordinate that publication left, and the
@@ -847,7 +852,7 @@ fn instant_selected_cli_reports_retain_tick_evidence_and_replay() -> std::io::Re
 
     let keys = BookKeys::load(&book.join("book.keys")).unwrap();
     let open = || Book::open_dir(&book, keys.clone(), Entropy::production()).unwrap();
-    let head = || open().head().unwrap();
+    let head = || book_head(&open());
     let before_evidence = head();
     for args in [
         vec!["tb", "--period", PERIOD, "--as-known-at", INSTANT, "--json"],
@@ -1380,7 +1385,7 @@ fn projection_verification_case(plant: &str) -> std::io::Result<()> {
         "--json",
     ]);
     let handle = Book::open_dir(&book, keys.clone(), Entropy::deterministic(91)).unwrap();
-    let prefix = handle.head().unwrap();
+    let prefix = book_head(&handle);
     drop(handle);
 
     let verify = ["verify", "projections", "--json"];
@@ -1400,7 +1405,7 @@ fn projection_verification_case(plant: &str) -> std::io::Result<()> {
     assert_eq!(ok(&verify), green, "the same prefix has the same report");
     let handle = Book::open_dir(&book, keys.clone(), Entropy::deterministic(91)).unwrap();
     assert_eq!(
-        handle.head().unwrap(),
+        book_head(&handle),
         prefix,
         "green verification wrote nothing"
     );
@@ -1498,7 +1503,7 @@ fn projection_verification_case(plant: &str) -> std::io::Result<()> {
     assert_eq!(repeated.1, red, "red verification is deterministic too");
     let handle = Book::open_dir(&book, keys.clone(), Entropy::deterministic(91)).unwrap();
     assert_eq!(
-        handle.head().unwrap(),
+        book_head(&handle),
         damaged_at,
         "red verification published nothing"
     );
@@ -1538,12 +1543,8 @@ fn projection_verification_case(plant: &str) -> std::io::Result<()> {
         text(&error, "fix").contains("fa recover projections --dry-run --json"),
         "{red}"
     );
-    let head = || {
-        Book::open_dir(&book, keys.clone(), Entropy::deterministic(91))
-            .unwrap()
-            .head()
-            .unwrap()
-    };
+    let head =
+        || book_head(&Book::open_dir(&book, keys.clone(), Entropy::deterministic(91)).unwrap());
     let (code, out, err) = fa(Some(&book), &["recover", "projections", "--json"]);
     assert_eq!(code, 7, "{out}\n{err}");
     let unconfirmed = doc(&out);
@@ -1783,14 +1784,10 @@ fn outcome_recovery_is_explicit_basis_bound_and_a_noop_for_covered_books() -> st
     )
     .unwrap();
     keys.save(&book.join("book.keys")).unwrap();
-    let original = handle.head().unwrap();
+    let original = book_head(&handle);
     drop(handle);
-    let head = || {
-        Book::open_dir(&book, keys.clone(), Entropy::deterministic(197))
-            .unwrap()
-            .head()
-            .unwrap()
-    };
+    let head =
+        || book_head(&Book::open_dir(&book, keys.clone(), Entropy::deterministic(197)).unwrap());
     let ok = |args: &[&str]| {
         let (code, out, err) = fa(Some(&book), args);
         assert_eq!(code, 0, "args={args:?}\n{out}\n{err}");
@@ -1943,7 +1940,7 @@ fn legacy_outcome_recovery_unblocks_posting_only_after_confirmed_publication() -
         Entropy::deterministic(196),
     )
     .unwrap();
-    let prefix = modern.head().unwrap();
+    let prefix = book_head(&modern);
     drop(modern);
     keys.save(&source.join("book.keys")).unwrap();
     let prior_chart = write(
@@ -2037,12 +2034,8 @@ fn legacy_outcome_recovery_unblocks_posting_only_after_confirmed_publication() -
     assert!(legacy.vertex(coverage_vid).unwrap().is_none());
     drop(legacy);
     keys.save(&book.join("book.keys")).unwrap();
-    let head = || {
-        Book::open_dir(&book, keys.clone(), Entropy::deterministic(196))
-            .unwrap()
-            .head()
-            .unwrap()
-    };
+    let head =
+        || book_head(&Book::open_dir(&book, keys.clone(), Entropy::deterministic(196)).unwrap());
     let ok = |args: &[&str]| {
         let (code, out, err) = fa(Some(&book), args);
         assert_eq!(code, 0, "args={args:?}\n{out}\n{err}");

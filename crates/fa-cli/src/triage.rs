@@ -628,7 +628,12 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     }
                 }
                 Ok(book) => {
-                    let head = book.head().map(|h| h.0).unwrap_or_default();
+                    let head = book
+                        .head(&capability)
+                        .ok()
+                        .and_then(Result::ok)
+                        .map(|h| h.0)
+                        .unwrap_or_default();
                     let periods = book
                         .periods(&capability)
                         .ok()

@@ -34,6 +34,12 @@ fn day() -> DateDay {
     DateDay::from_ymd(2026, 1, 15).unwrap()
 }
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn cap(principal: VId, ops: &[&str]) -> Capability {
     Capability::embedded(principal, ops).unwrap()
 }
@@ -242,7 +248,7 @@ fn close_run_resumes_after_directory_reopen_without_duplicate_effects() {
         .execute_close_task("january", "first", closer(), "First task", None, Vec::new())
         .unwrap()
         .unwrap();
-    let after_first = fixture.book.head().unwrap();
+    let after_first = book_head(&fixture.book);
     drop(fixture);
 
     let mut book = Book::open_dir(
@@ -264,7 +270,7 @@ fn close_run_resumes_after_directory_reopen_without_duplicate_effects() {
         resumed.run.tasks[0].completion.as_ref(),
         Some(&first.receipt),
     );
-    let after_resume = book.head().unwrap();
+    let after_resume = book_head(&book);
     let again = book
         .execute_close_run(
             "january",
@@ -276,7 +282,7 @@ fn close_run_resumes_after_directory_reopen_without_duplicate_effects() {
         .unwrap();
     assert!(again.completed.is_empty());
     assert_eq!(again.run, resumed.run);
-    assert_eq!(book.head().unwrap(), after_resume);
+    assert_eq!(book_head(&book), after_resume);
     let balance = book
         .trial_balance_at(&cap(CLOSER, &["read"]), &[PERIOD.to_string()], None)
         .unwrap()
@@ -288,7 +294,7 @@ fn close_run_resumes_after_directory_reopen_without_duplicate_effects() {
             .unwrap()
             .is_err()
     );
-    assert_eq!(book.head().unwrap(), after_resume);
+    assert_eq!(book_head(&book), after_resume);
 }
 
 #[test]
@@ -325,7 +331,7 @@ fn large_reviewed_close_run_survives_reopen_and_requires_an_explicit_fresh_resum
         .unwrap()
         .unwrap();
     let original_bytes = original.certificate.canonical_bytes().unwrap();
-    let before_retention = f.book.head().unwrap();
+    let before_retention = book_head(&f.book);
     assert!(
         f.book
             .execute_reviewed_close_task(
@@ -341,7 +347,7 @@ fn large_reviewed_close_run_survives_reopen_and_requires_an_explicit_fresh_resum
             .is_err(),
         "an in-memory certificate is not durable review evidence"
     );
-    assert_eq!(f.book.head().unwrap(), before_retention);
+    assert_eq!(book_head(&f.book), before_retention);
     assert!(
         f.book
             .close_run_status("reviewed", &closer())
@@ -355,7 +361,7 @@ fn large_reviewed_close_run_survives_reopen_and_requires_an_explicit_fresh_resum
         .retain_close_run_rehearsal(CLOSER, &producer, &original.certificate)
         .unwrap()
         .unwrap();
-    let retained_at = f.book.head().unwrap();
+    let retained_at = book_head(&f.book);
     let first = f
         .book
         .execute_reviewed_close_task(
@@ -370,7 +376,7 @@ fn large_reviewed_close_run_survives_reopen_and_requires_an_explicit_fresh_resum
         .unwrap()
         .unwrap();
     assert!(!first.already_recorded);
-    assert_eq!(f.book.head().unwrap().0, retained_at.0 + 1);
+    assert_eq!(book_head(&f.book).0, retained_at.0 + 1);
     assert_eq!(first.run.reviews.len(), 1);
     assert_eq!(first.run.tasks.len(), 20);
     let selection = &first.run.reviews[0];
@@ -398,7 +404,7 @@ fn large_reviewed_close_run_survives_reopen_and_requires_an_explicit_fresh_resum
             .unwrap(),
         first.run
     );
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let run_refusal = book
         .execute_close_run("reviewed", closer(), "Omit review after restart", None)
         .unwrap()
@@ -437,7 +443,7 @@ fn large_reviewed_close_run_survives_reopen_and_requires_an_explicit_fresh_resum
     assert!(retry.already_recorded);
     assert_eq!(retry.receipt, first.receipt);
     assert_eq!(retry.run.reviews, first.run.reviews);
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
 
     let fresh = book
         .certify_close_run_rehearsal(CLOSER, &producer, "reviewed")
@@ -446,7 +452,7 @@ fn large_reviewed_close_run_survives_reopen_and_requires_an_explicit_fresh_resum
     book.retain_close_run_rehearsal(CLOSER, &producer, &fresh.certificate)
         .unwrap()
         .unwrap();
-    let retained_at = book.head().unwrap();
+    let retained_at = book_head(&book);
     let substitute = book
         .execute_reviewed_close_task(
             "reviewed",
@@ -473,7 +479,7 @@ fn large_reviewed_close_run_survives_reopen_and_requires_an_explicit_fresh_resum
         .unwrap()
         .unwrap_err();
     assert_eq!(stale.code, fa_journal::refusal::code::PLAN_INVALIDATED);
-    assert_eq!(book.head().unwrap(), retained_at);
+    assert_eq!(book_head(&book), retained_at);
     let finished = book
         .execute_reviewed_close_run(
             "reviewed",
@@ -489,7 +495,7 @@ fn large_reviewed_close_run_survives_reopen_and_requires_an_explicit_fresh_resum
     assert_eq!(finished.completed.len(), 19);
     assert_eq!(finished.completed[0].task, "second");
     assert_eq!(finished.completed[18].task, "step-19");
-    assert_eq!(book.head().unwrap().0, retained_at.0 + 19);
+    assert_eq!(book_head(&book).0, retained_at.0 + 19);
     for (index, completed) in finished.completed.iter().enumerate() {
         assert!(!completed.already_recorded);
         assert_eq!(
@@ -532,7 +538,7 @@ fn large_reviewed_close_run_survives_reopen_and_requires_an_explicit_fresh_resum
         finished.run.tasks[1].rehearsal,
         Some(*fresh.certificate.digest())
     );
-    let final_head = book.head().unwrap();
+    let final_head = book_head(&book);
     drop(book);
 
     let mut book = Book::open_dir(
@@ -598,7 +604,7 @@ fn large_reviewed_close_run_survives_reopen_and_requires_an_explicit_fresh_resum
         .unwrap();
     let expense = balance.rows.iter().find(|row| row.code == "6000").unwrap();
     assert_eq!((expense.debits, expense.credits), (1_250, 0));
-    assert_eq!(book.head().unwrap(), final_head);
+    assert_eq!(book_head(&book), final_head);
 }
 
 #[test]
@@ -650,7 +656,7 @@ fn close_run_stops_at_revoked_second_planner_and_retains_first_receipt() {
     assert_eq!(refusal.code, "FA-REF-023");
     assert!(result.run.tasks[0].completion.is_some());
     assert!(result.run.tasks[1].completion.is_none());
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     let retry = fixture
         .book
         .execute_close_run("partial", closer(), "Retry without new authority", None)
@@ -659,7 +665,7 @@ fn close_run_stops_at_revoked_second_planner_and_retains_first_receipt() {
     assert!(retry.completed.is_empty());
     assert_eq!(retry.run, result.run);
     assert_eq!(retry.stop, result.stop);
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 }
 
 #[test]
@@ -677,7 +683,7 @@ fn close_run_preflights_transition_inputs_then_returns_a_fresh_unexecuted_plan()
             ),
         ],
     );
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     for (task, reason_code, key) in [
         ("missing", 1, b"close-review".to_vec()),
         ("expenses", 1, b"close-review".to_vec()),
@@ -700,7 +706,7 @@ fn close_run_preflights_transition_inputs_then_returns_a_fresh_unexecuted_plan()
                 .unwrap()
                 .is_err()
         );
-        assert_eq!(fixture.book.head().unwrap(), before);
+        assert_eq!(book_head(&fixture.book), before);
     }
     for (task, principal) in [("expenses", CLOSER), ("soft-close", OTHER_PLANNER)] {
         let planner_cap = fa_policy::Capability::embedded(principal, &["close"]).unwrap();
@@ -732,7 +738,7 @@ fn close_run_preflights_transition_inputs_then_returns_a_fresh_unexecuted_plan()
                 .unwrap()
                 .is_err()
         );
-        assert_eq!(fixture.book.head().unwrap(), before);
+        assert_eq!(book_head(&fixture.book), before);
     }
     let prepared = fixture
         .book
@@ -760,7 +766,7 @@ fn close_run_preflights_transition_inputs_then_returns_a_fresh_unexecuted_plan()
     };
     assert_eq!(task, "soft-close");
     assert!(!prepared.run.complete);
-    assert_eq!(plan.snapshot_seq, fixture.book.head().unwrap());
+    assert_eq!(plan.snapshot_seq, book_head(&fixture.book));
     assert_eq!(plan.snapshot_seq, prepared.completed[0].receipt.recorded_at);
     assert!(plan.snapshot_seq > before);
     assert_eq!(
@@ -848,7 +854,7 @@ fn close_run_lock_requires_an_independent_approval_and_exact_retry_artifacts() {
         plan,
         approvals: Vec::new(),
     };
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     let refused = fixture
         .book
         .execute_close_run(
@@ -861,7 +867,7 @@ fn close_run_lock_requires_an_independent_approval_and_exact_retry_artifacts() {
         .unwrap();
     assert!(matches!(refused.stop, Some(CloseRunStop::Refused { .. })));
     assert!(refused.completed.is_empty());
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
     let approval = fixture
         .book
         .approve(cap(ADMIN, &["approve"]), proposal_digest)
@@ -884,7 +890,7 @@ fn close_run_lock_requires_an_independent_approval_and_exact_retry_artifacts() {
         .unwrap();
     assert!(completed.run.complete);
     assert_eq!(completed.completed.len(), 1);
-    let after = fixture.book.head().unwrap();
+    let after = book_head(&fixture.book);
     let retry = fixture
         .book
         .execute_close_run(
@@ -897,7 +903,7 @@ fn close_run_lock_requires_an_independent_approval_and_exact_retry_artifacts() {
         .unwrap();
     assert!(retry.completed.is_empty());
     assert_eq!(retry.run, completed.run);
-    assert_eq!(fixture.book.head().unwrap(), after);
+    assert_eq!(book_head(&fixture.book), after);
     let CloseRunTransition::Reviewed { plan, .. } = &mut input else {
         unreachable!();
     };
@@ -909,7 +915,7 @@ fn close_run_lock_requires_an_independent_approval_and_exact_retry_artifacts() {
             .unwrap()
             .is_err()
     );
-    assert_eq!(fixture.book.head().unwrap(), after);
+    assert_eq!(book_head(&fixture.book), after);
     fixture
         .book
         .revoke_capability(

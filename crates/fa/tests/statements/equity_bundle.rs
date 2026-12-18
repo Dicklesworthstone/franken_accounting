@@ -72,7 +72,7 @@ fn certify(fixture: &mut Fixture) -> fa::CertifiedEquityRollForward {
         label: "Historical changes in equity".into(),
         effective_from: day(2026, 2, 1),
         effective_through: day(2026, 2, 28),
-        known_at: Some(fixture.book.head().unwrap()),
+        known_at: Some(book_head(&fixture.book)),
         issuance_accounts: vec![account_vid(id, "3100")],
         distribution_accounts: vec![account_vid(id, "3200")],
     };
@@ -146,7 +146,7 @@ fn native_equity_bundle_recomputes_owner_changes_income_zeros_and_the_original_p
         .unwrap()
         .unwrap();
     let state = checkpoint(&mut fixture.book);
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     let produced = fixture
         .book
         .produce_equity_roll_forward_bundle(PRINCIPAL, &capability(), Some(state), certificate)
@@ -161,7 +161,7 @@ fn native_equity_bundle_recomputes_owner_changes_income_zeros_and_the_original_p
         .unwrap();
     assert_eq!(produced.bundle.bytes, again.bundle.bytes);
     assert_eq!(produced.receipt, again.receipt);
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
     let key = fixture.book.checkpoint_public_key();
     let anchor = fa_verify::verify_checkpoint(&produced.checkpoint.bytes, &[key]).unwrap();
     let verified = fa_verify::report::verify_report_expected(

@@ -986,7 +986,12 @@ fn source(
     // A receipt advances the head. A later period in this same request
     // cannot use it to make a future selector valid, even after reopening.
     let original = if matches!(location, MemberLocation::Issued(_)) {
-        Some(*reader.heads.entry(actual).or_insert(book.head()?))
+        match reader.heads.entry(actual) {
+            std::collections::btree_map::Entry::Occupied(entry) => Some(*entry.get()),
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                Some(*entry.insert(book.head(capability)??))
+            }
+        }
     } else {
         None
     };
@@ -1178,8 +1183,8 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )?;
         if request.is_some() {
             let (at, time) = known_at_selection(args, book, &capability)?;
-            crate::cli::reject_future_whole_book_prefix(book, at)?;
-            group_head = Some(book.head()?);
+            crate::cli::reject_future_whole_book_prefix(book, &capability, at)?;
+            group_head = Some(book.head(&capability)??);
             selected = Some((at.or(group_head), time));
         }
         Ok(())
@@ -1210,7 +1215,11 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             )?;
             manifest.selection.export_translation = output.is_some();
             manifest.selection.export_sources = args.switch("--include-sources");
-            (manifest, known_at.unwrap_or(book.head()?), time)
+            let resolved_at = match known_at {
+                Some(seq) => seq,
+                None => book.head(&capability)??,
+            };
+            (manifest, resolved_at, time)
         };
     ctx.out.time_selection(group_time.as_ref());
     if input.history.iter().any(|prior| prior.period == period) {

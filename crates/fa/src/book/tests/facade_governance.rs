@@ -1,5 +1,10 @@
 use super::*;
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    let cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&cap).unwrap().unwrap()
+}
+
 /// Plan §15.2 through the facade: the scratch book (its own runtime and
 /// store) folds as the source does and verifies against its SeqMap; a
 /// later checkpoint cannot invalidate a historical replay. A scenario
@@ -16,7 +21,7 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
         Entropy::deterministic(0x5c),
     )
     .expect("create");
-    let genesis = book.head().unwrap();
+    let genesis = book_head(&book);
     let principal = VId(1);
     let day = DateDay::from_ymd(2026, 3, 15).unwrap();
     book.install_chart(
@@ -57,7 +62,7 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
             .expect("kernel")
             .expect("admitted");
     }
-    let historical_prefix = book.head().unwrap();
+    let historical_prefix = book_head(&book);
     // Maintained registers and source-bound report artifacts are not
     // accounting inputs to a scratch book.
     assert!(
@@ -82,7 +87,7 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
         )
         .unwrap()
         .unwrap();
-    let source_head = book.head().unwrap();
+    let source_head = book_head(&book);
     let root_vid = fa_journal::rows::book_root();
     let current_root = with_store!(&book.store, core => core.db.vertex(root_vid))
         .unwrap()
@@ -178,7 +183,7 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
             fa_journal::exit::USAGE
         )
     );
-    assert_eq!(book.head().unwrap(), source_head);
+    assert_eq!(book_head(&book), source_head);
 
     let (mut scratch, map) = book
         .replay_into_scratch(
@@ -251,7 +256,7 @@ fn a_scratch_replay_reproduces_the_book_and_scenario_posts_stay_in_it() {
         .expect("kernel")
         .expect("a scenario post");
     assert_eq!(
-        book.head().unwrap(),
+        book_head(&book),
         source_head,
         "the source never sees a scenario"
     );
@@ -818,7 +823,7 @@ fn the_receivership_fork_needs_its_authority_and_is_one_per_book() {
         .add_document(&doc(b"ORDER APPOINTING RECEIVER (facade fixture)"))
         .expect("kernel")
         .expect("admitted");
-    let appointment = book.head().expect("head");
+    let appointment = book_head(&book);
 
     for (what, ops) in [
         ("without receivership", &["hold", "post"][..]),
@@ -831,11 +836,7 @@ fn the_receivership_fork_needs_its_authority_and_is_one_per_book() {
             .expect("kernel")
             .unwrap_err();
         assert_eq!((r.code, r.exit), ("FA-REF-011", 7), "{what}: {r}");
-        assert_eq!(
-            book.head().expect("head"),
-            appointment,
-            "{what}: nothing written"
-        );
+        assert_eq!(book_head(&book), appointment, "{what}: nothing written");
     }
 
     let cap = Capability::embedded(receiver, &["receivership", "hold", "post"]).expect("receiver");
@@ -882,7 +883,7 @@ fn the_receivership_fork_needs_its_authority_and_is_one_per_book() {
             (appointment, forked.hold.hold)
         );
     }
-    let head = book.head().expect("head");
+    let head = book_head(&book);
     let r = book
         .fork_receivership(
             cap,
@@ -894,7 +895,7 @@ fn the_receivership_fork_needs_its_authority_and_is_one_per_book() {
         .expect("kernel")
         .unwrap_err();
     assert_eq!((r.code, r.exit), ("FA-REF-032", 6), "{r}");
-    assert_eq!(book.head().expect("head"), head, "nothing written");
+    assert_eq!(book_head(&book), head, "nothing written");
 }
 
 /// A fork the `receivership` scenario's Open would refuse (another
@@ -938,14 +939,14 @@ fn a_refused_receivership_fork_writes_no_hold() {
     )
     .expect("kernel")
     .expect("opened");
-    let head = book.head().expect("head");
+    let head = book_head(&book);
     let cap = Capability::embedded(receiver, &["receivership", "hold", "post"]).expect("receiver");
     let r = book
         .fork_receivership(cap, order.oid, None, day, "receivership")
         .expect("kernel")
         .unwrap_err();
     assert_eq!((r.code, r.exit), ("FA-REF-032", 6), "{r}");
-    assert_eq!(book.head().expect("head"), head, "nothing written");
+    assert_eq!(book_head(&book), head, "nothing written");
     let reader = Capability::embedded(receiver, &["read"]).expect("read");
     assert!(
         book.legal_holds_on(&reader, ledger.vid)
@@ -1320,7 +1321,7 @@ fn directory_book_persists_across_reopen() {
             .unwrap(),
         retained_certificate
     );
-    assert_eq!(book.head().unwrap(), retained_certificate.recorded_at);
+    assert_eq!(book_head(&book), retained_certificate.recorded_at);
     let (entry, _) = book
         .read_entry(&read_cap, entry_ref.vid)
         .unwrap()

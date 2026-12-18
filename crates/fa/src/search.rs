@@ -332,7 +332,8 @@ mod tests {
             Entropy::deterministic(77),
         )
         .unwrap();
-        let head = book.head().unwrap();
+        let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
+        let head = book.head(&read_cap).unwrap().unwrap();
         let records = vec![
             SearchIndexableRecord {
                 id: SearchRecordId::Document(Oid([0x11; 32])),

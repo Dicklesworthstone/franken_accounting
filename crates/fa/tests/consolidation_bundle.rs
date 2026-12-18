@@ -21,6 +21,12 @@ fn day(day: u8) -> DateDay {
     DateDay::from_ymd(2026, 1, day).unwrap()
 }
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn capability(ops: &[&str]) -> Capability {
     Capability::embedded(PRINCIPAL, ops).unwrap()
 }
@@ -465,7 +471,7 @@ fn assert_json_check(output: &str, name: &str, fields: &[&str]) {
 
 fn assert_portable(book: &mut Book, certificate: &ReportCertificate, rate: Option<Oid>) {
     let producer = capability(&["read", "produce"]);
-    let before = book.head().unwrap();
+    let before = book_head(book);
     let first = book
         .produce_report_bundle(PRINCIPAL, &producer, None, certificate)
         .unwrap()
@@ -661,7 +667,7 @@ fn assert_portable(book: &mut Book, certificate: &ReportCertificate, rate: Optio
         );
     }
     assert_eq!(
-        book.head().unwrap(),
+        book_head(book),
         before,
         "producing a group proof publishes nothing"
     );
@@ -684,7 +690,7 @@ fn native_and_functional_group_bundles_recompute_old_prefix_after_later_activity
 {
     let mut group = Group::new(0xc6);
     let producer = capability(&["read", "produce"]);
-    let pin = group.book.head().unwrap();
+    let pin = book_head(&group.book);
     let native = group
         .book
         .certify_report(
@@ -734,7 +740,7 @@ fn native_and_functional_group_bundles_recompute_old_prefix_after_later_activity
         functional_group.group.run.equity_reconciliations[0].consolidated_total_equity,
         2_220_752
     );
-    assert_eq!(group.book.head().unwrap(), pin, "certification is a read");
+    assert_eq!(book_head(&group.book), pin, "certification is a read");
 
     for certificate in [&native.certificate, &functional.certificate] {
         group
@@ -793,7 +799,7 @@ fn scenario_group_reads_use_current_source_authority_and_historical_group_eviden
     use fa_policy::{Op, Profile, possession_digest};
 
     let mut group = Group::new(0xd3);
-    let fork = group.book.head().unwrap();
+    let fork = book_head(&group.book);
     group
         .book
         .open_scenario(
@@ -829,7 +835,7 @@ fn scenario_group_reads_use_current_source_authority_and_historical_group_eviden
         )
         .unwrap()
         .unwrap();
-    assert!(group.book.head().unwrap() > fork);
+    assert!(book_head(&group.book) > fork);
     assert!(
         scenario.book.read_scope(auditor, &reader).unwrap().is_err(),
         "the old fork has no issuance for this reader"
@@ -851,8 +857,8 @@ fn scenario_group_reads_use_current_source_authority_and_historical_group_eviden
         )
         .unwrap()
         .unwrap();
-    let source_head = group.book.head().unwrap();
-    let target_head = scenario.book.head().unwrap();
+    let source_head = book_head(&group.book);
+    let target_head = book_head(&scenario.book);
     let read = |source: &Book, target: &Book, reader: &Capability, functional: bool| {
         let scope = match source.read_scope_for_replay(target, reader.holder(), reader)? {
             Ok(scope) => scope,
@@ -913,8 +919,8 @@ fn scenario_group_reads_use_current_source_authority_and_historical_group_eviden
             assert_eq!(refusal.code, "FA-REF-011");
         }
     }
-    assert_eq!(group.book.head().unwrap(), source_head);
-    assert_eq!(scenario.book.head().unwrap(), target_head);
+    assert_eq!(book_head(&group.book), source_head);
+    assert_eq!(book_head(&scenario.book), target_head);
 
     group
         .book
@@ -927,15 +933,15 @@ fn scenario_group_reads_use_current_source_authority_and_historical_group_eviden
         )
         .unwrap()
         .unwrap();
-    let revoked_head = group.book.head().unwrap();
+    let revoked_head = book_head(&group.book);
     for functional in [false, true] {
         let refusal = read(&group.book, &scenario.book, &reader, functional)
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.code, "FA-REF-023");
     }
-    assert_eq!(group.book.head().unwrap(), revoked_head);
-    assert_eq!(scenario.book.head().unwrap(), target_head);
+    assert_eq!(book_head(&group.book), revoked_head);
+    assert_eq!(book_head(&scenario.book), target_head);
 }
 
 #[test]
@@ -953,7 +959,7 @@ fn group_production_checks_current_whole_book_authority_before_certificate_or_ch
         .unwrap()
         .unwrap()
         .certificate;
-    let before = group.book.head().unwrap();
+    let before = book_head(&group.book);
     let mut changed = certificate.clone();
     changed.digest[0] ^= 1;
     let mut foreign = certificate.clone();
@@ -985,14 +991,14 @@ fn group_production_checks_current_whole_book_authority_before_certificate_or_ch
             }
         }
     }
-    assert_eq!(group.book.head().unwrap(), before);
+    assert_eq!(book_head(&group.book), before);
 }
 
 #[test]
 fn tiered_group_native_and_functional_reports_replay_and_verify_offline_after_source_changes() {
     let mut group = Group::with_tier(0xc8, true);
     let producer = capability(&["read", "produce"]);
-    let pin = group.book.head().unwrap();
+    let pin = book_head(&group.book);
     let native = group
         .book
         .certify_report(
@@ -1161,7 +1167,7 @@ fn assert_declared_portable(book: &mut Book, certificate: &ReportCertificate) {
         .unwrap()
         .unwrap();
     assert_eq!(replayed.canonical_bytes().unwrap(), certificate.output);
-    let before = book.head().unwrap();
+    let before = book_head(book);
     let produced = book
         .produce_report_bundle(
             PRINCIPAL,
@@ -1184,7 +1190,7 @@ fn assert_declared_portable(book: &mut Book, certificate: &ReportCertificate) {
     assert_eq!(verified.output_digest, certificate.output_digest);
     assert_eq!(verified.known_at, certificate.known_at.0);
     assert!(verified.consolidation.is_some());
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(book), before);
 }
 
 #[test]
@@ -1210,7 +1216,7 @@ fn declared_group_pairs_share_ordinary_accounts_and_leave_role_residuals_once() 
     );
     group.transfer("external-receivable", "P", "1400", "1000", group.usd, 200);
     group.transfer("external-payable", "S", "1000", "2400", group.usd, 200);
-    let pin = group.book.head().unwrap();
+    let pin = book_head(&group.book);
     let public = group
         .book
         .consolidation(PERIOD, Some(pin), &reader)

@@ -12,6 +12,11 @@ fn work(book: &Book) -> (Option<CommitSeq>, ReportHistoryWork) {
     })
 }
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    let cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&cap).unwrap().unwrap()
+}
+
 #[test]
 fn resident_authorized_reports_share_history_and_keep_scoped_reads_literal() {
     let (mut book, usd, _, _) = certified_fixture();
@@ -32,7 +37,7 @@ fn resident_authorized_reports_share_history_and_keep_scoped_reads_literal() {
     assert!(matches!(served, Served::Literal(_)));
     assert_eq!(work(&book), (None, ReportHistoryWork::default()));
 
-    let selected = book.head().unwrap();
+    let selected = book_head(&book);
     let whole = book.read_scope(principal, &reader).unwrap().unwrap();
     let (stock, served) = whole.trial_balance_served(&periods).unwrap().unwrap();
     assert!(matches!(served, Served::Maintained(_)));
@@ -63,7 +68,7 @@ fn resident_authorized_reports_share_history_and_keep_scoped_reads_literal() {
             .is_err()
     );
     assert_eq!(work(&book), (Some(selected), ReportHistoryWork::default()));
-    assert_eq!(book.head().unwrap(), selected);
+    assert_eq!(book_head(&book), selected);
 }
 
 #[test]
@@ -100,7 +105,7 @@ fn civil_date_convenience_reads_reuse_history_and_keep_exact_frontiers() {
     book.advance_registers(principal, &maintenance_capability(principal), "FY2026-P03")
         .unwrap()
         .unwrap();
-    let selected = book.head().unwrap();
+    let selected = book_head(&book);
     let purposes = book.purposes();
     let expected = with_store!(&book.store, core => core.query(&purposes, |db, context| {
         Ok(fa_registers::balance_as_of(db, context, through, Some(selected))?)
@@ -145,7 +150,7 @@ fn civil_date_convenience_reads_reuse_history_and_keep_exact_frontiers() {
     )
     .unwrap()
     .unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let current = book.balance_as_of(&reader, through, None).unwrap().unwrap();
     assert_eq!(current.known_at, head);
     assert_eq!(current.unit_totals[&usd.0], (300_000, 300_000));
@@ -173,7 +178,7 @@ fn civil_date_convenience_reads_reuse_history_and_keep_exact_frontiers() {
         Some(head),
         "historical reads do not evict the newer memo"
     );
-    assert_eq!(book.head().unwrap(), head, "reads never publish or repair");
+    assert_eq!(book_head(&book), head, "reads never publish or repair");
 }
 
 #[test]
@@ -294,14 +299,14 @@ fn resident_open_item_facade_preserves_admission_and_does_not_wait_for_its_memo(
         expected
     );
     assert_eq!(open_item_work(&book).1.snapshot_reads, 0);
-    assert_eq!(book.head().unwrap(), at);
+    assert_eq!(book_head(&book), at);
 }
 
 #[test]
 fn resident_effective_open_item_facade_shares_aging_and_keeps_nonblocking_fallback() {
     let (book, _, _, _) = certified_fixture();
     let through = DateDay::from_ymd(2026, 3, 31).unwrap();
-    let at = book.head().unwrap();
+    let at = book_head(&book);
     let buckets = crate::AgingBuckets::thirty_day();
     let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let snapshot = book
@@ -351,5 +356,5 @@ fn resident_effective_open_item_facade_shares_aging_and_keeps_nonblocking_fallba
         aged
     );
     assert_eq!(open_item_work(&book).1.snapshot_reads, 0);
-    assert_eq!(book.head().unwrap(), at);
+    assert_eq!(book_head(&book), at);
 }

@@ -460,5 +460,8 @@ fn balancing_review_checks_current_posting_authority_before_account_observation(
         .unwrap()
         .unwrap_err();
     assert_eq!(denied.code, "FA-REF-011");
-    assert_eq!(book.head().unwrap().0, u64::try_from(before).unwrap());
+    assert_eq!(
+        book.head(&capability).unwrap().unwrap().0,
+        u64::try_from(before).unwrap()
+    );
 }

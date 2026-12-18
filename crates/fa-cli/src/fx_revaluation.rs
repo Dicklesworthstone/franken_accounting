@@ -225,7 +225,7 @@ pub(crate) fn closing_rates(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
         require_ops(&capability, &[Op::Read, Op::Post])?;
         book.read_scope(capability.holder(), &capability)??
             .admit_whole_book(Some(at))??;
-        if at > book.head()? {
+        if book.is_future_recorded_seq(&capability, at)?? {
             return Err(usage(
                 "FX close needs an existing recorded sequence",
                 CLOSE_RATES_EXAMPLE,
@@ -411,7 +411,7 @@ pub(crate) fn show_routes(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let at = book
             .read_scope(capability.holder(), &capability)??
             .admit_whole_book(requested_at)??;
-        if requested_at.is_some() && at > book.head()? {
+        if requested_at.is_some() && book.is_future_recorded_seq(&capability, at)?? {
             return Err(Fail::Refusal(fa_journal::Refusal::new(
                 fa_journal::refusal::code::STRUCTURE,
                 fa_journal::exit::USAGE,
@@ -805,7 +805,7 @@ fn stage_closing_inventory(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         admit_current(book, &capability, Op::Post)?;
         book.read_scope(principal, &capability)??
             .admit_whole_book(Some(at))??;
-        if at > book.head()? {
+        if book.is_future_recorded_seq(&capability, at)?? {
             return Err(usage(
                 "--as-known-at must name an already recorded sequence",
                 STAGE_BATCH_EXAMPLE,
@@ -841,7 +841,7 @@ fn stage_closing_inventory(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             })?);
     }
     if intents.is_empty() {
-        let current_at = book.head()?;
+        let current_at = book.head(&capability)??;
         let current = book.prepare_fx_close_at(period, current_at, &bindings, &capability)??;
         if current
             .iter()
@@ -1051,7 +1051,7 @@ fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), 
             book.read_scope(principal, &capability)??
                 .admit_whole_book(Some(at))??;
             // A bound access receipt must not create the selected sequence.
-            if at.0 == 0 || at > book.head()? {
+            if at.0 == 0 || book.is_future_recorded_seq(&capability, at)?? {
                 return Err(usage(
                     "--as-known-at must name an already recorded sequence",
                     STAGE_EXAMPLE,

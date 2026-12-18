@@ -33,14 +33,20 @@ fn proof_files(format: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn reject_future_known_at(book: &fa::Book, seq: fgdb_types::CommitSeq) -> Result<(), Fail> {
-    let head = book.head()?;
-    if seq > head {
+fn reject_future_known_at(
+    book: &fa::Book,
+    capability: &fa_policy::Capability,
+    seq: fgdb_types::CommitSeq,
+) -> Result<(), Fail> {
+    if let crate::cli::RecordedSeqCheck::BeyondHead(head) =
+        crate::cli::check_recorded_seq_not_future(book, capability, seq)?
+    {
+        let msg = match head {
+            Some(head) => format!("known-at sequence {} is beyond book head {}", seq.0, head.0),
+            None => format!("known-at sequence {} is beyond book head", seq.0),
+        };
         return Err(Fail::Book(fa::BookError::Registers(
-            fa_registers::RegisterError::InvalidSelection(format!(
-                "known-at sequence {} is beyond book head {}",
-                seq.0, head.0
-            )),
+            fa_registers::RegisterError::InvalidSelection(msg),
         )));
     }
     Ok(())
@@ -177,10 +183,7 @@ pub(crate) fn export_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         let known_at = if with_proofs {
-            match capability.known_at_pin() {
-                Some(pin) => Some(pin.min(book.head()?)),
-                None => None,
-            }
+            book.admit_proof_cutoff(&capability)??
         } else {
             known_at_read_flag(args, book, out, &capability)?.0
         };
@@ -188,7 +191,7 @@ pub(crate) fn export_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .read_scope(capability.holder(), &capability)??
             .admit_report(&selection.clone().into(), known_at)??;
         if known_at.is_some() {
-            reject_future_known_at(book, seq)?;
+            reject_future_known_at(book, &capability, seq)?;
         }
         requested = Some(known_at);
         Ok(())
@@ -731,7 +734,7 @@ fn export_part370_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let at = known_at_read_flag(args, book, out, &capability)?.0;
         let _ = scope.admit_whole_book(at)??;
         if let Some(seq) = at {
-            reject_future_known_at(book, seq)?;
+            reject_future_known_at(book, &capability, seq)?;
         }
         known_at = Some(at);
         Ok(())
@@ -1018,7 +1021,7 @@ fn export_warehouse_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let known_at = known_at_read_flag(args, book, out, &capability)?.0;
             let seq = scope.admit_report(&selection.clone().into(), known_at)??;
             if known_at.is_some() {
-                reject_future_known_at(book, seq)?;
+                reject_future_known_at(book, &capability, seq)?;
             }
             requested = Some(known_at);
         }
@@ -1343,7 +1346,7 @@ pub(crate) fn verify_export(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             &selection.into(),
             Some(fgdb_types::CommitSeq(claimed.known_at)),
         )??;
-        reject_future_known_at(book, seq)?;
+        reject_future_known_at(book, &capability, seq)?;
         admitted_seq = Some(seq);
         Ok(())
     })?;
@@ -1708,7 +1711,7 @@ fn verify_part370_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result<(
     let book = ctx.books.open_admitted_unstamped(args, |book| {
         let scope = book.read_scope(who, &capability)??;
         let _ = scope.admit_whole_book(Some(seq))??;
-        reject_future_known_at(book, seq)?;
+        reject_future_known_at(book, &capability, seq)?;
         Ok(())
     })?;
     let bank = book.part370_book(effective_date, Some(seq), &capability)??;
@@ -1882,7 +1885,7 @@ fn verify_warehouse_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result
         let selection = fa::TrialBalanceSelection::AsOf(effective_through);
         let seq =
             scope.admit_report(&selection.into(), Some(fgdb_types::CommitSeq(known_at)))??;
-        reject_future_known_at(book, seq)?;
+        reject_future_known_at(book, &capability, seq)?;
         admitted_seq = Some(seq);
         Ok(())
     })?;

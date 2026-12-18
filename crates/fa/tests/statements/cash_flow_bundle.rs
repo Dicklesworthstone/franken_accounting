@@ -32,7 +32,7 @@ fn request(fixture: &Fixture, accounts: &[&str], units: &[UnitId]) -> fa::RollFo
         label: "Historical direct cash flow".into(),
         effective_from: day(2026, 2, 1),
         effective_through: day(2026, 2, 28),
-        known_at: Some(fixture.book.head().unwrap()),
+        known_at: Some(book_head(&fixture.book)),
     }
 }
 
@@ -256,7 +256,7 @@ fn native_cash_flow_bundles_recompute_gross_turnover_transfers_policy_and_histor
         900,
     );
     let state = checkpoint(&mut fixture.book);
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     let produced = fixture
         .book
         .produce_cash_flow_bundle(PRINCIPAL, &capability(), Some(state), direct)
@@ -300,7 +300,7 @@ fn native_cash_flow_bundles_recompute_gross_turnover_transfers_policy_and_histor
         policy_certificate.known_at(),
     );
     assert_eq!(
-        fixture.book.head().unwrap(),
+        book_head(&fixture.book),
         before,
         "exports publish no book records"
     );
@@ -589,7 +589,7 @@ fn native_cash_export_replays_financial_bytes_and_policy_counterparts_after_rese
         &policy.output().unwrap(),
         policy.known_at(),
     );
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     let refusal = fixture
         .book
         .produce_cash_flow_bundle(PRINCIPAL, &capability(), Some(state), &bad_direct)
@@ -604,7 +604,7 @@ fn native_cash_export_replays_financial_bytes_and_policy_counterparts_after_rese
         .unwrap_err();
     assert_eq!(refusal.exit, fa_journal::exit::VERIFICATION);
     assert!(refusal.message.contains("did not reproduce"), "{refusal:?}");
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
     let key = fixture.book.checkpoint_public_key();
     for (bundle, outer, digest) in [
         (
@@ -640,7 +640,7 @@ fn native_cash_bundle_authority_precedes_history_and_outer_report_observation() 
     let certified = simple(&mut fixture);
     let policy = certified.certificate();
     let direct = policy.source_certificate();
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     assert!(
         fixture
             .book
@@ -657,9 +657,9 @@ fn native_cash_bundle_authority_precedes_history_and_outer_report_observation() 
             .unwrap()
             .is_none()
     );
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
     let state = checkpoint(&mut fixture.book);
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     for denied in [
         Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
         Capability::embedded(PRINCIPAL, &["produce"]).unwrap(),
@@ -684,7 +684,7 @@ fn native_cash_bundle_authority_precedes_history_and_outer_report_observation() 
                 .unwrap()
                 .is_err()
         );
-        assert_eq!(fixture.book.head().unwrap(), before);
+        assert_eq!(book_head(&fixture.book), before);
     }
     assert!(
         fixture
@@ -701,7 +701,7 @@ fn native_cash_bundle_authority_precedes_history_and_outer_report_observation() 
             .is_err()
     );
     let mut foreign = Fixture::new(0x98);
-    let foreign_before = foreign.book.head().unwrap();
+    let foreign_before = book_head(&foreign.book);
     let pinned = capability().known_at_most(foreign_before);
     for refusal in [
         foreign
@@ -731,6 +731,6 @@ fn native_cash_bundle_authority_precedes_history_and_outer_report_observation() 
             .unwrap()
             .is_err()
     );
-    assert_eq!(foreign.book.head().unwrap(), foreign_before);
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&foreign.book), foreign_before);
+    assert_eq!(book_head(&fixture.book), before);
 }

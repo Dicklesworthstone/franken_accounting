@@ -4,6 +4,11 @@ use super::certificates_migration::{
 };
 use super::*;
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    let cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&cap).unwrap().unwrap()
+}
+
 /// `fa-zc5w` acceptance test: sync `Book` reads take `&Cx`, `&Capability`, and
 /// a plan §4.8 `Coordinate`, enforce capability caveats before storage
 /// observation, resolve `SystemSelector::AsOfTime` strictly from journaled
@@ -154,7 +159,7 @@ fn sync_reads_require_capability_and_context() {
         .unwrap()
         .unwrap();
     let e_jan = post_entry(&mut book, jan_10, 10_000, b"zc5w-jan");
-    let seq_after_jan = book.head().unwrap();
+    let seq_after_jan = book_head(&book);
     let tick1_ns: u64 = 1_768_521_600_000_000_000; // 2026-01-16T00:00:00Z
     rt.block_on(book.record_tick(&live_cx, tick1_ns, true, &schema))
         .unwrap()
@@ -359,7 +364,7 @@ fn sync_reads_require_capability_and_context() {
     assert_eq!(oos_err.exit, fa_journal::exit::SAFETY);
 
     // Choosing HEAD differs from selecting the same sequence explicitly.
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let pinned = read_cap.clone().known_at_most(head);
     let fixed_jan = Coordinate::at_seq(head, EffectiveSelector::Period("FY2026-P01".into()));
     let pinned_scope = book
@@ -546,7 +551,7 @@ fn sync_reads_require_capability_and_context() {
     );
 
     // 5. EffectiveSelector::All rejects future CommitSeq without scanning.
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     assert!(
         matches!(
             book.trial_balance_at_coordinate(
@@ -1097,7 +1102,7 @@ fn sync_reads_require_capability_and_context() {
             .is_ok()
     );
 
-    let tb_before = book.head().unwrap();
+    let tb_before = book_head(&book);
     let pinned_tb_cap = read_cap.clone().known_at_most(CommitSeq(tb_before.0 - 1));
     assert_eq!(
         book.trial_balance(&no_read_cap, &p01)
@@ -1259,7 +1264,7 @@ fn sync_reads_require_capability_and_context() {
     .unwrap();
     let expired_produce = Capability::embedded(holder, &["produce"])
         .unwrap()
-        .expiring_at(book.head().unwrap());
+        .expiring_at(book_head(&book));
     let probe_doc = Oid([0x93; 32]);
     let signing_key = fa_notary::SigningKey::from_seed(&[0x92; 32]);
     let bogus_unit = Amount::new(fa_money::UnitId(999_999), 100);
@@ -1853,7 +1858,7 @@ fn zset_bitemporal_projection_matches_full_snapshot_refold_and_scales_incrementa
 
     // Batch 1: 40 entries in January (> 2 Fenwick chunks of size 16).
     post_batch(&mut book, 0, 40, jan_20);
-    let seq_batch1 = book.head().unwrap();
+    let seq_batch1 = book_head(&book);
 
     let read_cap = Capability::embedded(principal, &["read"]).unwrap();
     let scoped_read_cap = Capability::embedded(principal, &["read"])
@@ -1903,7 +1908,7 @@ fn zset_bitemporal_projection_matches_full_snapshot_refold_and_scales_incrementa
 
     // Batch 2: 20 more entries in February; incremental advance ingests ONLY the 20 new commits!
     post_batch(&mut book, 40, 20, feb_20);
-    let seq_batch2 = book.head().unwrap();
+    let seq_batch2 = book_head(&book);
     let work2 = book
         .advance_projection_index(&read_cap, &mut index, None)
         .unwrap()
@@ -1999,7 +2004,7 @@ fn zset_bitemporal_projection_honors_migration_activation_abandonment_and_window
         let cash = account_vid(body.book_id, "1000");
         let run = certificate_open_run(&mut book, evidence, &body);
         certificate_stage_chunk(&mut book, evidence, &body, "FY2026-OPEN", body.opening_date);
-        let seq_staged = book.head().unwrap();
+        let seq_staged = book_head(&book);
 
         let mut inc_index = fa_registers::BitemporalProjectionIndex::new(body.book_id);
         book.advance_projection_index(&read_cap, &mut inc_index, None)
@@ -2054,7 +2059,7 @@ fn zset_bitemporal_projection_honors_migration_activation_abandonment_and_window
 
         // Transition the migration run (FINALIZE or ABANDON) and advance both indexes.
         certificate_transition_run(&mut book, run, outcome);
-        let seq_after = book.head().unwrap();
+        let seq_after = book_head(&book);
         book.advance_projection_index(&read_cap, &mut inc_index, None)
             .unwrap()
             .unwrap();
@@ -2108,7 +2113,7 @@ fn zset_bitemporal_projection_honors_migration_activation_abandonment_and_window
     certificate_stage_chunk(&mut book, evidence, &body, "FY2026-OPEN", body.opening_date);
     certificate_stage_chunk(&mut book, evidence, &body, "FY2025-P12", pre_opening);
     certificate_transition_run(&mut book, run, kind::FINALIZE);
-    let seq_final = book.head().unwrap();
+    let seq_final = book_head(&book);
 
     let mut full_detail_index = fa_registers::BitemporalProjectionIndex::new(body.book_id);
     book.advance_projection_index(&read_cap, &mut full_detail_index, None)
@@ -2167,7 +2172,7 @@ fn zset_bitemporal_projection_honors_migration_activation_abandonment_and_window
 #[test]
 fn doctrine_8_gates_all_thirteen_migrated_book_reads() {
     let (book, _unit, _day, entry_vid) = certified_fixture();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     assert!(head > CommitSeq(1));
     let principal = VId(71);
     let read_cap = Capability::embedded(principal, &["read"]).unwrap();
@@ -2529,7 +2534,7 @@ fn doctrine_8_gates_all_ten_mission_48_migrated_book_reads() {
     let base_ns = 1_773_532_800_000_000_000u64;
     certificate_tick(&mut book, base_ns + 100, true);
     let upper_tick = certificate_tick(&mut book, base_ns + 110, true);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     assert!(head > CommitSeq(1));
 
     let read_cap = Capability::embedded(principal, &["read"]).unwrap();
@@ -2568,7 +2573,7 @@ fn doctrine_8_gates_all_ten_mission_48_migrated_book_reads() {
     // and plan_migration_transition both negatively and positively.
     let (mut mig_book, _mig_usd, mig_ev, mig_body) = certificate_migration_fixture(false);
     let run_vid = certificate_open_run(&mut mig_book, mig_ev, &mig_body);
-    let mig_head = mig_book.head().unwrap();
+    let mig_head = book_head(&mig_book);
     let run_row = mig_book
         .migration_run(&read_cap, run_vid, Some(mig_head))
         .unwrap()
@@ -2881,9 +2886,9 @@ fn doctrine_8_gates_all_seven_mission_49_migrated_book_reads() {
         .unwrap()
         .unix_ns();
     let _lower = certificate_tick(&mut book, base_ns + 100, true);
-    let before_upper = book.head().unwrap();
+    let before_upper = book_head(&book);
     let _upper = certificate_tick(&mut book, base_ns + 110, true);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
 
     let no_read_cap = Capability::embedded(principal, &["post"]).unwrap();
     let read_cap = Capability::embedded(principal, &["read"]).unwrap();
@@ -3268,7 +3273,7 @@ fn doctrine_8_gates_all_six_mission_50_migrated_book_reads() {
         .retain_certificate(principal, &producer_cap, &certified_income.certificate)
         .unwrap()
         .unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
 
     let no_read_cap = Capability::embedded(principal, &["post"]).unwrap();
     let p03_only_cap = read_cap.clone().for_periods(&["FY2026-P03"]).unwrap();
@@ -3479,9 +3484,9 @@ fn doctrine_8_gates_all_seven_mission_51_migrated_book_reads() {
     let base_ns = fa_time::UtcInstant::parse("2026-03-15T00:00:00Z")
         .unwrap()
         .unix_ns();
-    let before_tick = book.head().unwrap();
+    let before_tick = book_head(&book);
     let _tick = certificate_tick(&mut book, base_ns + 100, true);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     assert!(head > before_tick);
 
     let no_read_cap = Capability::embedded(principal, &["post"]).unwrap();
@@ -3726,9 +3731,9 @@ fn doctrine_8_gates_all_five_mission_52_migrated_book_reads() {
         .unwrap()
         .unix_ns();
     let _lower = certificate_tick(&mut book, base_ns + 100, true);
-    let before_upper = book.head().unwrap();
+    let before_upper = book_head(&book);
     let _upper = certificate_tick(&mut book, base_ns + 110, true);
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     assert!(head > before_upper);
 
     let no_read_cap = Capability::embedded(principal, &["post"]).unwrap();
@@ -4060,11 +4065,11 @@ fn doctrine_8_gates_all_five_mission_53_migrated_book_reads() {
     )
     .unwrap()
     .unwrap();
-    let earlier_seq = book.head().unwrap();
+    let earlier_seq = book.head(&admin).unwrap().unwrap();
     book.open_draft(admin.clone(), "m53-draft", day, "Mission 53 draft")
         .unwrap()
         .unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     assert!(head > earlier_seq);
 
     let read_cap = Capability::embedded(principal, &["read"]).unwrap();
@@ -4280,7 +4285,7 @@ fn doctrine_8_gates_mission_54_read_entry() {
         )
         .unwrap()
         .unwrap();
-    let earlier_seq = book.head().unwrap();
+    let earlier_seq = book.head(&admin).unwrap().unwrap();
     let doc = fa_journal::Document {
         book_id,
         kind: 1,
@@ -4431,4 +4436,125 @@ fn doctrine_8_gates_mission_54_read_entry() {
             .is_err(),
         "period_control_record must reject non-PeriodControl targets"
     );
+}
+
+#[test]
+fn doctrine_8_gates_mission_55_head() {
+    let book_id = Id128([0x55; 16]);
+    let other_book_id = Id128([0x56; 16]);
+    let units = fa_money::UnitRegistry::embedded().expect("units");
+    let usd = units.lookup("USD").expect("USD");
+    let cal = FiscalCalendar::monthly("m55-cal", 1, 1).unwrap();
+    let spec = BookSpec {
+        book_id,
+        name: "Mission 55 Head".into(),
+        base_unit: usd,
+        calendar: cal,
+        time_zone_policy: None,
+        entities: Vec::new(),
+        opening_date: Some(DateDay::from_ymd(2026, 1, 1).unwrap()),
+    };
+    let mut book = Book::create_memory(
+        BookKeys::for_development(0x55),
+        spec,
+        Entropy::deterministic(0x55),
+    )
+    .unwrap();
+    let principal = VId(77);
+    let issuer =
+        Capability::embedded(principal, &["issue_capability", "read", "schema_change"]).unwrap();
+    let read_cap = Capability::embedded(principal, &["read"]).unwrap();
+    let post_only = Capability::embedded(principal, &["post"]).unwrap();
+    let initial_head = book.head(&read_cap).unwrap().unwrap();
+    assert_eq!(
+        book.head(&post_only).unwrap().unwrap(),
+        initial_head,
+        "valid current write capability observes book head without Op::Read"
+    );
+
+    // 1. Wrong book caveat is refused before storage.
+    let wrong_book = read_cap.clone().for_books(&[other_book_id]).unwrap();
+    assert_eq!(
+        book.head(&wrong_book).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+
+    // 2. Historical known_at_most pin is refused on Book::head, while
+    //    is_future_recorded_seq admits at-or-below pin and refuses above pin.
+    let pinned = read_cap.clone().known_at_most(initial_head);
+    assert_eq!(book.head(&pinned).unwrap().unwrap_err().code, "FA-REF-011");
+    assert!(
+        !book
+            .is_future_recorded_seq(&pinned, initial_head)
+            .unwrap()
+            .unwrap(),
+        "pin <= head is admitted and not future"
+    );
+    assert_eq!(
+        book.is_future_recorded_seq(&pinned, CommitSeq(initial_head.0 + 1))
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.admit_proof_cutoff(&pinned).unwrap().unwrap(),
+        Some(initial_head)
+    );
+    assert_eq!(book.admit_proof_cutoff(&read_cap).unwrap().unwrap(), None);
+
+    // 3. Unissued holder-bound capability is refused.
+    let unissued = Capability::new(
+        VId(88),
+        fa_policy::Profile::Human,
+        &[fa_policy::Op::Read],
+        principal,
+    )
+    .unwrap()
+    .holder_bound([0xAA; 32]);
+    assert_eq!(
+        book.head(&unissued).unwrap().unwrap_err().code,
+        "FA-REF-156"
+    );
+
+    // 4. Issued holder-bound capability succeeds while current, refuses when revoked,
+    //    and refuses once head reaches expires_at.
+    let issued_cap = Capability::new(
+        VId(89),
+        fa_policy::Profile::Human,
+        &[fa_policy::Op::Read],
+        principal,
+    )
+    .unwrap()
+    .holder_bound([0xBB; 32]);
+    let issued = book
+        .issue_capability(
+            issuer.clone(),
+            issued_cap.clone(),
+            DateDay::from_ymd(2026, 1, 1).unwrap(),
+            b"m55-issue-active",
+            "mission 55 issued reader",
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(book.head(&issued_cap).unwrap().unwrap(), issued.recorded_at);
+    let revoked = book
+        .revoke_capability(
+            issuer.clone(),
+            issued_cap.commitment().unwrap(),
+            DateDay::from_ymd(2026, 1, 2).unwrap(),
+            b"m55-revoke-active",
+            "mission 55 revoke reader",
+        )
+        .unwrap()
+        .unwrap();
+    assert!(revoked.recorded_at > issued.recorded_at);
+    assert_eq!(
+        book.head(&issued_cap).unwrap().unwrap_err().code,
+        "FA-REF-023"
+    );
+
+    let expired_at = book.head(&read_cap).unwrap().unwrap();
+    let expired = read_cap.clone().expiring_at(expired_at);
+    assert_eq!(book.head(&expired).unwrap().unwrap_err().code, "FA-REF-014");
 }

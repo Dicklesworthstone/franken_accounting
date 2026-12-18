@@ -39,7 +39,7 @@ fn empty_statement(f: &mut Fixture, end: &str) -> Oid {
 }
 
 fn reconcile(f: &mut Fixture, manifest_oid: Oid) -> fa::bank::BankReconciliationRecorded {
-    let evaluated_known_at = f.book.head().unwrap();
+    let evaluated_known_at = book_head(&f.book);
     f.book
         .reconcile_bank_statement(
             &cap(CLOSER, &["read", "reconcile", "privileged"]),
@@ -124,13 +124,13 @@ fn bank_checkpoint_review_survives_retention_and_finishes_the_native_close() {
     let reconciled = reconcile(&mut f, manifest_oid);
     start(&mut f, "bank-close", tasks(manifest_oid));
     let producer = bank_producer();
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let original = f
         .book
         .certify_close_run_rehearsal(CLOSER, &producer, "bank-close")
         .unwrap()
         .unwrap();
-    assert_eq!(f.book.head().unwrap(), before, "rehearsal is read-only");
+    assert_eq!(book_head(&f.book), before, "rehearsal is read-only");
     let CloseTaskRehearsalOutcome::VerifiedBankReconciliation {
         manifest_oid: checked_manifest,
         verified_at,
@@ -233,7 +233,7 @@ fn bank_checkpoint_review_survives_retention_and_finishes_the_native_close() {
         .unwrap();
     assert!(finished.run.complete);
     assert_eq!(finished.completed.len(), 1);
-    let after = f.book.head().unwrap();
+    let after = book_head(&f.book);
     let preview = f
         .book
         .close_run_rehearsal(CLOSER, &reader, "bank-close")
@@ -263,7 +263,7 @@ fn bank_checkpoint_review_survives_retention_and_finishes_the_native_close() {
         .unwrap()
         .unwrap();
     assert!(retry.completed.is_empty());
-    assert_eq!(f.book.head().unwrap(), after);
+    assert_eq!(book_head(&f.book), after);
     let bank = f
         .book
         .bank_reconciliation_status(
@@ -294,7 +294,7 @@ fn bank_checkpoint_review_survives_retention_and_finishes_the_native_close() {
 fn bank_checkpoint_requires_reconcile_before_observing_the_selected_statement() {
     let mut f = Fixture::new(220);
     let manifest_oid = empty_statement(&mut f, "260131");
-    let imported_at = f.book.head().unwrap();
+    let imported_at = book_head(&f.book);
     let denied_source = f
         .book
         .reconcile_bank_statement(
@@ -310,9 +310,9 @@ fn bank_checkpoint_requires_reconcile_before_observing_the_selected_statement() 
         denied_source.code,
         fa_journal::refusal::code::REDACTED_VIEW_ABSENT
     );
-    assert_eq!(f.book.head().unwrap(), imported_at);
+    assert_eq!(book_head(&f.book), imported_at);
     reconcile(&mut f, manifest_oid);
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let denied = f
         .book
         .verify_bank_reconciliation_checkpoint(manifest_oid, PERIOD, None, &closer())
@@ -340,9 +340,9 @@ fn bank_checkpoint_requires_reconcile_before_observing_the_selected_statement() 
             .unwrap()
             .is_err()
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     start(&mut f, "authorized", tasks(manifest_oid));
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert!(
         f.book
             .close_run_status("authorized", &cap(CLOSER, &["read"]))
@@ -395,7 +395,7 @@ fn bank_checkpoint_requires_reconcile_before_observing_the_selected_statement() 
             .unwrap()
             .is_err()
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 }
 
 #[test]
@@ -403,7 +403,7 @@ fn bank_checkpoint_review_binds_the_exact_attestation_even_when_cash_is_unchange
     let mut f = Fixture::new(225);
     let manifest_oid = empty_statement(&mut f, "260131");
     let first = reconcile(&mut f, manifest_oid);
-    let original_at = f.book.head().unwrap();
+    let original_at = book_head(&f.book);
     start(&mut f, "replacement-check", tasks(manifest_oid));
     let producer = bank_producer();
     let original = f
@@ -423,7 +423,7 @@ fn bank_checkpoint_review_binds_the_exact_attestation_even_when_cash_is_unchange
         .unwrap()
         .unwrap();
     assert_eq!(checked.attestation().vid, replacement.attestation_vid);
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let auditor = cap(CLOSER, &["read", "reconcile"]).known_at_most(original_at);
     let historical = f
         .book
@@ -468,7 +468,7 @@ fn bank_checkpoint_review_binds_the_exact_attestation_even_when_cash_is_unchange
             .code,
         fa_journal::refusal::code::PLAN_INVALIDATED,
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert_eq!(
         f.book
             .replay_close_run_rehearsal(CLOSER, &producer, &original.certificate)
@@ -488,7 +488,7 @@ fn bank_checkpoint_refuses_missing_attestation_and_partial_period_coverage() {
         }
         // Declaring the task does not make an accounting assertion.
         start(&mut f, "incomplete-bank", tasks(manifest_oid));
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let refusal = f
             .book
             .close_run_rehearsal(CLOSER, &bank_closer(), "incomplete-bank")
@@ -510,7 +510,7 @@ fn bank_checkpoint_refuses_missing_attestation_and_partial_period_coverage() {
             execution.stop,
             Some(CloseRunStop::Refused { ref task, .. }) if task == "verify-bank"
         ));
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
     }
 }
 
@@ -570,7 +570,7 @@ fn bank_checkpoint_preflight_checks_the_final_scratch_before_any_live_cash_posti
             ),
         ],
     );
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let execution = f
         .book
         .execute_close_run(
@@ -586,7 +586,7 @@ fn bank_checkpoint_preflight_checks_the_final_scratch_before_any_live_cash_posti
         execution.stop,
         Some(CloseRunStop::Refused { ref task, .. }) if task == "verify-bank"
     ));
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert_eq!(
         f.book
             .draft(
@@ -668,7 +668,7 @@ fn bank_checkpoint_terminal_check_detects_offsetting_cash_after_completion() {
         bank.reconciliations[0].cash_drift,
         "unchanged net cash is insufficient"
     );
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert!(
         f.book
             .plan_close_task_transition(
@@ -688,7 +688,7 @@ fn bank_checkpoint_terminal_check_detects_offsetting_cash_after_completion() {
             .unwrap()
             .is_err()
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert_eq!(
         f.book
             .replay_close_run_rehearsal(CLOSER, &producer, &original.certificate)

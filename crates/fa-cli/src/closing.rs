@@ -367,7 +367,7 @@ fn show_routes(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let at = book
             .read_scope(capability.holder(), &capability)??
             .admit_whole_book(requested_at)??;
-        if requested_at.is_some() && at > book.head()? {
+        if requested_at.is_some() && book.is_future_recorded_seq(&capability, at)?? {
             return Err(Fail::Refusal(fa_journal::Refusal::new(
                 fa_journal::refusal::code::STRUCTURE,
                 fa_journal::exit::USAGE,
@@ -1024,14 +1024,19 @@ pub(crate) fn verify_close(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "select a recorded sequence of at least 1",
                 )));
             }
-            let head = book.head()?;
-            if at > head {
+            if let crate::cli::RecordedSeqCheck::BeyondHead(head) =
+                crate::cli::check_recorded_seq_not_future(book, &capability, at)?
+            {
+                let fix = match head {
+                    Some(head) => format!("select a recorded sequence from 1 through {}", head.0),
+                    None => "select a recorded sequence at or before the current head".to_string(),
+                };
                 return Err(Fail::Refusal(fa_journal::Refusal::new(
                     fa_journal::refusal::code::STRUCTURE,
                     fa_journal::exit::USAGE,
                     "closing verification selects a prefix outside this book's recorded history",
                     "plan §7.1 / §7.5 (closing verification uses one retained prefix)",
-                    format!("select a recorded sequence from 1 through {}", head.0),
+                    fix,
                 )));
             }
         }

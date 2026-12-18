@@ -29,6 +29,12 @@ fn capability(operations: &[&str]) -> Capability {
     Capability::embedded(PRINCIPAL, operations).unwrap()
 }
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 struct Ledger {
     book: Book,
     unit: UnitId,
@@ -453,9 +459,9 @@ fn native_books_use_local_mappings_and_journaled_ownership_for_exact_nci() {
     let mut fixture = Fixture::new();
     let members = fixture.members();
     let before = [
-        fixture.group.book.head().unwrap(),
-        fixture.parent.book.head().unwrap(),
-        fixture.subsidiary.book.head().unwrap(),
+        book_head(&fixture.group.book),
+        book_head(&fixture.parent.book),
+        book_head(&fixture.subsidiary.book),
     ];
     let result = fixture.run(&members, None);
     assert_eq!(result.base_unit, fixture.group.unit);
@@ -489,9 +495,9 @@ fn native_books_use_local_mappings_and_journaled_ownership_for_exact_nci() {
     assert_eq!(
         before,
         [
-            fixture.group.book.head().unwrap(),
-            fixture.parent.book.head().unwrap(),
-            fixture.subsidiary.book.head().unwrap(),
+            book_head(&fixture.group.book),
+            book_head(&fixture.parent.book),
+            book_head(&fixture.subsidiary.book),
         ]
     );
     let mut reordered = members.clone();
@@ -506,7 +512,7 @@ fn native_books_use_local_mappings_and_journaled_ownership_for_exact_nci() {
 fn pinned_member_and_group_prefixes_replay_after_late_source_activity() {
     let mut fixture = Fixture::new();
     let mut members = fixture.members();
-    let group_at = fixture.group.book.head().unwrap();
+    let group_at = book_head(&fixture.group.book);
     let source_at = members[1].source.known_at();
     let source_digest = members[1].source.source_digest();
     let original = fixture.run(&members, Some(group_at));
@@ -572,7 +578,7 @@ fn elimination_workpaper_preserves_original_custody_and_requires_independent_rev
             .unwrap()
             .is_err()
     );
-    assert_eq!(group.head().unwrap(), retained.recorded_at);
+    assert_eq!(book_head(group), retained.recorded_at);
     let review = group
         .record_review(&reviewer, &retained.oid, vec![])
         .unwrap()
@@ -581,7 +587,7 @@ fn elimination_workpaper_preserves_original_custody_and_requires_independent_rev
         .transfer_custody(&preparer, &retained.oid, VId(PRINCIPAL.0 + 2))
         .unwrap()
         .unwrap();
-    let after = group.head().unwrap();
+    let after = book_head(group);
     let retry = group
         .retain_elimination_journal(&preparer, &journal)
         .unwrap()
@@ -595,7 +601,7 @@ fn elimination_workpaper_preserves_original_custody_and_requires_independent_rev
         .unwrap();
     assert_eq!(verified.reviewer, reviewer.holder());
     assert_eq!(verified.reviewed_at, review.recorded_at);
-    assert_eq!(group.head().unwrap(), after);
+    assert_eq!(book_head(group), after);
 
     // The evidence leaves the monetary fold untouched. Replaying the numeric
     // prefix reproduces the complete journal even after member activity.
@@ -667,7 +673,7 @@ fn elimination_evidence_refuses_wrong_authority_book_and_preexisting_media_type(
         .unwrap()
         .unwrap();
     let preparer = capability(&["read", "post"]);
-    let parent_at = fixture.parent.book.head().unwrap();
+    let parent_at = book_head(&fixture.parent.book);
     assert!(
         fixture
             .parent
@@ -676,7 +682,7 @@ fn elimination_evidence_refuses_wrong_authority_book_and_preexisting_media_type(
             .unwrap()
             .is_err()
     );
-    assert_eq!(fixture.parent.book.head().unwrap(), parent_at);
+    assert_eq!(book_head(&fixture.parent.book), parent_at);
     let group = &mut fixture.group.book;
     for denied in [
         capability(&["read"]),
@@ -689,7 +695,7 @@ fn elimination_evidence_refuses_wrong_authority_book_and_preexisting_media_type(
             .unwrap_err();
         assert_ne!(denied.code, fa::consolidation::CONSOLIDATION_REFUSED);
     }
-    assert_eq!(group.head().unwrap(), journal.known_at());
+    assert_eq!(book_head(group), journal.known_at());
     // OIDs include kind and bytes, but not MIME. A prior arbitrary upload
     // must not acquire journal metadata by retry, even when independently reviewed.
     let impostor = group
@@ -727,7 +733,7 @@ fn elimination_evidence_refuses_wrong_authority_book_and_preexisting_media_type(
         .unwrap()
         .unwrap_err();
     assert_ne!(denied.code, fa::consolidation::CONSOLIDATION_REFUSED);
-    assert_eq!(group.head().unwrap(), review.recorded_at);
+    assert_eq!(book_head(group), review.recorded_at);
 }
 
 #[test]
@@ -822,7 +828,7 @@ fn native_multi_book_refuses_misaligned_periods_layers_and_foreign_currency() {
         .anchor_adjustment_layer(
             &capability(&["read", "schema_change"]),
             fixture.parent.book.context().book_id,
-            fixture.parent.book.head().unwrap(),
+            book_head(&fixture.parent.book),
         )
         .unwrap()
         .unwrap();
@@ -858,7 +864,7 @@ fn native_multi_book_refuses_misaligned_periods_layers_and_foreign_currency() {
 #[test]
 fn native_source_requires_read_authority_before_resolving_period_or_amounts() {
     let mut fixture = Fixture::new();
-    let before = fixture.parent.book.head().unwrap();
+    let before = book_head(&fixture.parent.book);
     let refusal = fixture
         .parent
         .book
@@ -866,7 +872,7 @@ fn native_source_requires_read_authority_before_resolving_period_or_amounts() {
         .unwrap()
         .unwrap_err();
     assert_ne!(refusal.code, fa::consolidation::CONSOLIDATION_REFUSED);
-    assert_eq!(fixture.parent.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.parent.book), before);
     let members = fixture.members();
     let refusal = fixture
         .group
@@ -888,7 +894,7 @@ fn translation_export_requires_produce_before_observation_and_a_foreign_member()
     let mut fixture = Fixture::new();
     let mut members = fixture.members();
     let group = &mut fixture.group.book;
-    let at = group.head().unwrap();
+    let at = book_head(group);
     let export = NativeGroupSelection {
         export_translation: true,
         ..NativeGroupSelection::default()
@@ -961,7 +967,7 @@ fn translation_export_requires_produce_before_observation_and_a_foreign_member()
             .unwrap_err();
         assert_eq!(missing.code, fa_journal::refusal::code::CAPABILITY);
     }
-    assert_eq!(group.head().unwrap(), at);
+    assert_eq!(book_head(group), at);
 }
 
 #[test]
@@ -979,7 +985,7 @@ fn native_multi_book_does_not_omit_intercompany_or_group_top_side_activity() {
             .to_string()
             .contains("intercompany-role")
     );
-    let group_at = fixture.group.book.head().unwrap();
+    let group_at = book_head(&fixture.group.book);
     fixture
         .group
         .post("top-side", "Cash", "Sales", 100, Some("P"));
@@ -1001,14 +1007,14 @@ fn native_multi_book_does_not_omit_intercompany_or_group_top_side_activity() {
 fn approved_group_adjustments_enter_before_nci_and_preserve_pinned_group_history() {
     let mut fixture = Fixture::new();
     let members = fixture.members();
-    let original_at = fixture.group.book.head().unwrap();
+    let original_at = book_head(&fixture.group.book);
     let original = fixture.run(&members, Some(original_at));
     assert!(original.group_adjustments.is_none());
     let proposal = fixture
         .group
         .adjustment("subsidiary-expense", "Costs", "Cash", 5_000, "S");
     let entry = fixture.group.post_adjustment(proposal, true);
-    let adjusted_at = fixture.group.book.head().unwrap();
+    let adjusted_at = book_head(&fixture.group.book);
     let adjusted = fixture.run(&members, Some(adjusted_at));
     let source = adjusted.group_adjustments.as_ref().unwrap();
     assert_eq!(source.book_id, fixture.group.book.context().book_id);
@@ -1083,7 +1089,7 @@ fn an_unapproved_group_adjustment_reversal_cannot_change_a_reviewed_run() {
         .group
         .adjustment("reviewed", "Costs", "Cash", 5_000, "S");
     let entry = fixture.group.post_adjustment(proposal, true);
-    let approved_at = fixture.group.book.head().unwrap();
+    let approved_at = book_head(&fixture.group.book);
     let approved = fixture.run(&members, Some(approved_at));
     fixture
         .group
@@ -1220,7 +1226,7 @@ fn a_group_intercompany_role_cannot_reclassify_ordinary_member_activity_silently
     let mut fixture = Fixture::new();
     let members = fixture.members();
     let original = fixture.run(&members, None);
-    let group_at = fixture.group.book.head().unwrap();
+    let group_at = book_head(&fixture.group.book);
     fixture.group.role("Cash", "intercompany");
     assert!(
         fixture
@@ -1296,9 +1302,9 @@ impl OwnershipFixture {
         ] {
             group.role(account, role);
         }
-        let before_ownership = group.book.head().unwrap();
+        let before_ownership = book_head(&group.book);
         record_ownership(&mut group, "P", "S", OwnershipPct::new(4, 5).unwrap());
-        let first_ownership = group.book.head().unwrap();
+        let first_ownership = book_head(&group.book);
         record_ownership(
             &mut group,
             if tiered { "S" } else { "P" },
@@ -1449,7 +1455,7 @@ fn selected_group(
 fn explicit_ownership_accounts_consolidate_siblings_and_preserve_canonical_order() {
     let mut fixture = OwnershipFixture::new(OwnershipFixtureKind::Siblings);
     let members = fixture.members();
-    let at = fixture.group.book.head().unwrap();
+    let at = book_head(&fixture.group.book);
     let automatic = selected_group(
         &mut fixture.group,
         &members,
@@ -1516,7 +1522,7 @@ fn explicit_ownership_accounts_consolidate_siblings_and_preserve_canonical_order
         .unwrap(),
         result
     );
-    assert_eq!(fixture.group.book.head().unwrap(), at);
+    assert_eq!(book_head(&fixture.group.book), at);
 }
 
 #[test]
@@ -1587,7 +1593,7 @@ fn explicit_ownership_preserves_pooled_accounts_and_reuse_by_distinct_parents() 
 fn explicit_ownership_refuses_incomplete_duplicate_forged_and_mismatched_bindings() {
     let mut fixture = OwnershipFixture::new(OwnershipFixtureKind::Siblings);
     let members = fixture.members();
-    let at = fixture.group.book.head().unwrap();
+    let at = book_head(&fixture.group.book);
     for bindings in [
         vec![],
         vec![("P", "S", "InvestmentS")],
@@ -1612,7 +1618,7 @@ fn explicit_ownership_refuses_incomplete_duplicate_forged_and_mismatched_binding
         );
         let refusal = decision.unwrap_err();
         assert_eq!(refusal.code, fa::consolidation::CONSOLIDATION_REFUSED);
-        assert_eq!(fixture.group.book.head().unwrap(), at);
+        assert_eq!(book_head(&fixture.group.book), at);
     }
     let denied = fixture
         .group
@@ -1628,7 +1634,7 @@ fn explicit_ownership_refuses_incomplete_duplicate_forged_and_mismatched_binding
         .unwrap()
         .unwrap_err();
     assert_ne!(denied.code, fa::consolidation::CONSOLIDATION_REFUSED);
-    assert_eq!(fixture.group.book.head().unwrap(), at);
+    assert_eq!(book_head(&fixture.group.book), at);
 }
 
 #[test]
@@ -1636,7 +1642,7 @@ fn explicit_ownership_uses_the_selected_historical_edges_and_roles() {
     let mut fixture = OwnershipFixture::new(OwnershipFixtureKind::Siblings);
     let members = fixture.members();
     let complete = ownership_selection(&[("P", "S", "InvestmentS"), ("P", "T", "InvestmentT")]);
-    let at = fixture.group.book.head().unwrap();
+    let at = book_head(&fixture.group.book);
     let original = selected_group(&mut fixture.group, &members, Some(at), &complete).unwrap();
     assert!(
         selected_group(
@@ -1714,7 +1720,7 @@ fn explicit_ownership_uses_the_selected_historical_edges_and_roles() {
 fn ownership_choice_binds_the_input_even_when_carrying_amounts_are_equal() {
     let mut fixture = OwnershipFixture::new(OwnershipFixtureKind::EqualSiblings);
     let members = fixture.members();
-    let at = fixture.group.book.head().unwrap();
+    let at = book_head(&fixture.group.book);
     let direct = ownership_selection(&[("P", "S", "InvestmentS"), ("P", "T", "InvestmentT")]);
     let swapped = ownership_selection(&[("P", "S", "InvestmentT"), ("P", "T", "InvestmentS")]);
     let left = selected_group(&mut fixture.group, &members, Some(at), &direct).unwrap();
@@ -1732,7 +1738,7 @@ fn ownership_choice_binds_the_input_even_when_carrying_amounts_are_equal() {
     assert_ne!(left.ownership, right.ownership);
     assert_ne!(left.input_digest, right.input_digest);
     assert_ne!(left.run_digest, right.run_digest);
-    assert_eq!(fixture.group.book.head().unwrap(), at);
+    assert_eq!(book_head(&fixture.group.book), at);
 }
 
 #[test]
@@ -1798,7 +1804,7 @@ fn statement_approval_binds_the_verified_workpaper_both_journals_and_review_comm
         .unwrap();
     assert_eq!(plan.review.reviewed_at, review.recorded_at);
     assert!(plan.certificate.is_none());
-    assert_eq!(group.head().unwrap(), review.recorded_at);
+    assert_eq!(book_head(group), review.recorded_at);
     let own = group
         .approve(capability(&["approve"]), plan.proposal_digest.0)
         .unwrap()
@@ -1858,7 +1864,7 @@ fn statement_approval_binds_the_verified_workpaper_both_journals_and_review_comm
             .unwrap()
             .is_err()
     );
-    assert_eq!(group.head().unwrap(), authorized.recorded_at());
+    assert_eq!(book_head(group), authorized.recorded_at());
     // Unrelated activity after approval cannot restamp the original selection.
     let later = group.approve(controller, [99; 32]).unwrap().unwrap();
     let replayed = group
@@ -1873,5 +1879,5 @@ fn statement_approval_binds_the_verified_workpaper_both_journals_and_review_comm
         .unwrap()
         .unwrap();
     assert_eq!(replayed.certificate, Some(certificate));
-    assert_eq!(group.head().unwrap(), later.recorded_at());
+    assert_eq!(book_head(group), later.recorded_at());
 }

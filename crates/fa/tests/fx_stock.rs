@@ -23,6 +23,12 @@ fn day(month: u8, day: u8) -> DateDay {
     DateDay::from_ymd(2026, month, day).unwrap()
 }
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn cap(ops: &[&str]) -> Capability {
     Capability::embedded(PRINCIPAL, ops).unwrap()
 }
@@ -212,13 +218,13 @@ impl Fixture {
     }
 
     fn stock(&mut self, effective: DateDay, known_at: Option<CommitSeq>) -> FunctionalStockFold {
-        let before = self.book.head().unwrap();
+        let before = book_head(&self.book);
         let stock = self
             .book
             .functional_balance_as_of(&cap(&["read"]), effective, known_at)
             .unwrap()
             .unwrap();
-        assert_eq!(self.book.head().unwrap(), before);
+        assert_eq!(book_head(&self.book), before);
         stock
     }
 }
@@ -242,7 +248,7 @@ fn stock_carries_earlier_periods_and_keeps_effective_and_recorded_boundaries_sep
         .unwrap()
         .unwrap()
         .unwrap();
-    let first_pin = f.book.head().unwrap();
+    let first_pin = book_head(&f.book);
     let january = f.stock(day(1, 31), Some(first_pin));
     assert_eq!(january.entries, 1);
     assert_eq!(january.total_debits().unwrap(), 11_000);
@@ -252,7 +258,7 @@ fn stock_carries_earlier_periods_and_keeps_effective_and_recorded_boundaries_sep
     assert_eq!(f.stock(day(1, 5), None).total_debits().unwrap(), 11_000);
 
     f.post(b"february", day(2, 5), 5_000, 12);
-    let two_invoice_pin = f.book.head().unwrap();
+    let two_invoice_pin = book_head(&f.book);
     let carried = f.stock(day(2, 28), Some(two_invoice_pin));
     assert_eq!(carried.total_debits().unwrap(), 17_000);
     assert_eq!(carried.total_credits().unwrap(), 17_000);
@@ -319,10 +325,10 @@ fn stock_carries_earlier_periods_and_keeps_effective_and_recorded_boundaries_sep
 fn unvalued_foreign_entries_refuse_only_when_their_effective_and_known_prefixes_are_selected() {
     let mut f = Fixture::new();
     f.post(b"valued-january", day(1, 5), 10_000, 11);
-    let pin = f.book.head().unwrap();
+    let pin = book_head(&f.book);
     let unvalued = f.proposal(b"unvalued-february", day(2, 5), 5_000);
     f.book.post(request(unvalued)).unwrap().unwrap();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     assert_eq!(f.stock(day(1, 31), None).total_debits().unwrap(), 11_000);
     assert_eq!(
         f.stock(day(2, 28), Some(pin)).total_debits().unwrap(),
@@ -333,14 +339,14 @@ fn unvalued_foreign_entries_refuse_only_when_their_effective_and_known_prefixes_
             .functional_balance_as_of(&cap(&["read"]), day(2, 28), None),
         Err(BookError::Registers(RegisterError::ProjectionDrift(_)))
     ));
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 }
 
 #[test]
 fn fixed_prefix_stock_still_requires_current_whole_book_authority() {
     let mut f = Fixture::new();
     f.post(b"authorized-january", day(1, 5), 10_000, 11);
-    let pin = f.book.head().unwrap();
+    let pin = book_head(&f.book);
     let historical = f.stock(day(2, 28), Some(pin));
     let limited = cap(&["read"]).known_at_most(pin);
     f.rate(
@@ -348,7 +354,7 @@ fn fixed_prefix_stock_still_requires_current_whole_book_authority() {
         12,
         "Later rate advances current authority sequence",
     );
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     assert_eq!(
         f.book
             .functional_balance_as_of(&limited, day(2, 28), Some(pin))
@@ -376,7 +382,7 @@ fn fixed_prefix_stock_still_requires_current_whole_book_authority() {
             .unwrap()
             .unwrap_err();
         assert_eq!(refusal.exit, 7);
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
     }
     let future = CommitSeq(head.0.checked_add(1).unwrap());
     assert_eq!(
@@ -397,7 +403,7 @@ fn fixed_prefix_stock_still_requires_current_whole_book_authority() {
         )
         .unwrap()
         .unwrap();
-    let revoked_head = f.book.head().unwrap();
+    let revoked_head = book_head(&f.book);
     assert_eq!(
         f.book
             .functional_balance_as_of(&limited, day(2, 28), Some(pin))
@@ -406,7 +412,7 @@ fn fixed_prefix_stock_still_requires_current_whole_book_authority() {
             .code,
         "FA-REF-023"
     );
-    assert_eq!(f.book.head().unwrap(), revoked_head);
+    assert_eq!(book_head(&f.book), revoked_head);
 }
 
 fn statement_selection(name: &str, comparative: bool) -> fa::StatementSelection {
@@ -435,7 +441,7 @@ fn functional_statements_combine_retained_rates_and_replay_comparatives_after_ba
     let mut f = Fixture::new();
     f.post(b"statement-january", day(1, 5), 10_000, 11);
     f.post(b"statement-february", day(2, 5), 20_000, 12);
-    let pin = f.book.head().unwrap();
+    let pin = book_head(&f.book);
     let balance_selection = statement_selection("balance-sheet", true);
     let native = f
         .book
@@ -469,7 +475,7 @@ fn functional_statements_combine_retained_rates_and_replay_comparatives_after_ba
     assert!(balance.lines.iter().all(|line| line.unit_id == f.usd.0));
     assert_eq!(balance.mappings.len(), 2);
     assert_eq!(
-        f.book.head().unwrap(),
+        book_head(&f.book),
         pin,
         "report must not publish a conversion"
     );
@@ -511,7 +517,7 @@ fn functional_statements_combine_retained_rates_and_replay_comparatives_after_ba
     );
     assert_eq!(replay.canonical_bytes().unwrap(), saved.output);
     assert_eq!(
-        f.book.head().unwrap(),
+        book_head(&f.book),
         pin,
         "constructing a certificate is read-only"
     );
@@ -579,7 +585,7 @@ fn functional_statements_combine_retained_rates_and_replay_comparatives_after_ba
 fn functional_statement_scope_and_produce_authority_precede_historical_reads() {
     let mut f = Fixture::new();
     f.post(b"statement-authority", day(1, 5), 10_000, 11);
-    let pin = f.book.head().unwrap();
+    let pin = book_head(&f.book);
     let selection = statement_selection("balance-sheet", true);
     let expected = f
         .book
@@ -595,7 +601,7 @@ fn functional_statement_scope_and_produce_authority_precede_historical_reads() {
             .unwrap(),
         expected
     );
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     for denied in [
         cap(&["post"]),
         cap(&["read"]).for_accounts(&["1200"]).unwrap(),
@@ -627,7 +633,7 @@ fn functional_statement_scope_and_produce_authority_precede_historical_reads() {
             .exit,
         7
     );
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     f.book
         .revoke_capability(
             cap(&["issue_capability"]),
@@ -652,10 +658,10 @@ fn functional_statement_scope_and_produce_authority_precede_historical_reads() {
 fn functional_statement_refuses_unvalued_foreign_contributions_at_the_selected_prefix() {
     let mut f = Fixture::new();
     f.post(b"statement-valued", day(1, 5), 10_000, 11);
-    let pin = f.book.head().unwrap();
+    let pin = book_head(&f.book);
     let unvalued = f.proposal(b"statement-unvalued", day(2, 5), 5_000);
     f.book.post(request(unvalued)).unwrap().unwrap();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let selection = statement_selection("balance-sheet", true);
     let historical = f
         .book
@@ -671,7 +677,7 @@ fn functional_statement_refuses_unvalued_foreign_contributions_at_the_selected_p
             .functional_statement(PRINCIPAL, &cap(&["read"]), selection, None),
         Err(BookError::Registers(RegisterError::ProjectionDrift(_)))
     ));
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 }
 
 #[path = "fx_stock/portable.rs"]

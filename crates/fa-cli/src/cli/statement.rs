@@ -82,7 +82,7 @@ fn statement_lint(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let (requested, _) = known_at_read_flag(args, book, &ctx.out, &cap)?;
         let at = scope.admit_whole_book(requested)??;
         if let Some(seq) = requested
-            && seq > book.head()?
+            && book.is_future_recorded_seq(&cap, seq)??
         {
             return Err(Fail::Refusal(fa_journal::Refusal::new(
                 fa_journal::refusal::code::STRUCTURE,
@@ -389,9 +389,13 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 },
                 Some(before),
             )?;
-            let head = book.head()?;
-            let resolved_after = after.unwrap_or(head);
-            if before > resolved_after || resolved_after > head {
+            let invalid = if let Some(after_seq) = after {
+                before > after_seq || book.is_future_recorded_seq(&capability, after_seq)??
+            } else {
+                let head = book.head(&capability)??;
+                before > head
+            };
+            if invalid {
                 return Err(Fail::Refusal(fa_journal::Refusal::new(
                     fa::statements::STATEMENT_INVALID,
                     exit::REFUSAL,

@@ -106,7 +106,7 @@ fn issue_for(
                 periods: vec![PERIOD.into()],
                 comparative,
             },
-            Some(f.book.head().unwrap()),
+            Some(book_head(&f.book)),
         )
         .unwrap()
         .unwrap();
@@ -172,7 +172,7 @@ fn statement_package_pins_both_issuances_for_one_audience_before_period_close() 
             "Auditor statements",
         )
     };
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert_eq!(
         start(&mut f, cap(CLOSER, &["read"]))
             .unwrap()
@@ -184,7 +184,7 @@ fn statement_package_pins_both_issuances_for_one_audience_before_period_close() 
         start(&mut f, closer()).unwrap().unwrap_err().code,
         code::NOT_ISSUED_TO
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     let (_, balance_certificate, _) = issue_for(
         &mut f,
         "balance-sheet",
@@ -225,12 +225,12 @@ fn statement_package_pins_both_issuances_for_one_audience_before_period_close() 
         Vec::new(),
         b"after-opening",
     );
-    let retry_at = f.book.head().unwrap();
+    let retry_at = book_head(&f.book);
     assert_eq!(
         start(&mut f, closer()).unwrap().unwrap().body,
         original.body
     );
-    assert_eq!(f.book.head().unwrap(), retry_at);
+    assert_eq!(book_head(&f.book), retry_at);
 
     let producer = cap(CLOSER, &["read", "produce"]);
     let review = f
@@ -370,7 +370,7 @@ fn statement_package_pins_both_issuances_for_one_audience_before_period_close() 
             code::PLAN_INVALIDATED,
         );
     }
-    assert_eq!(f.book.head().unwrap(), package.completed_at);
+    assert_eq!(book_head(&f.book), package.completed_at);
 
     // A genuine later monetary contribution invalidates a HEAD checkpoint;
     // replaying the delivered package still selects its terminal prefix.
@@ -451,7 +451,7 @@ fn lost_statement_close_open_returns_its_original_receipt_after_source_drift() {
         .unwrap();
 
     post(&mut f, b"late-expense", "6000", "1000", 900);
-    let after_post = f.book.head().unwrap();
+    let after_post = book_head(&f.book);
     assert_eq!(
         start(&mut f, "package", "auditor checklist")
             .unwrap()
@@ -486,7 +486,7 @@ fn lost_statement_close_open_returns_its_original_receipt_after_source_drift() {
             .is_err(),
         "old evidence cannot authorize a new close effect"
     );
-    assert_eq!(f.book.head().unwrap(), after_post);
+    assert_eq!(book_head(&f.book), after_post);
 }
 
 #[test]
@@ -500,7 +500,7 @@ fn statement_package_refuses_mismatched_comparative_columns_without_opening_a_ru
         vec!["FY2026-P02".into()],
         b"compare-bs",
     );
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let refused = f
         .book
         .start_statement_package_close(
@@ -515,7 +515,7 @@ fn statement_package_refuses_mismatched_comparative_columns_without_opening_a_ru
         .unwrap_err();
     assert_eq!(refused.code, code::NOT_REPORTED_IN);
     assert!(refused.message.contains("comparative"));
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 }
 
 fn tasks(terminal: bool) -> Vec<ReviewedCloseTask> {
@@ -566,7 +566,7 @@ fn issued_statement_close_requires_retained_review_and_resumes_after_reopen() {
         .unwrap()
         .unwrap();
     assert_eq!(basis.issuance(), &issuance);
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert_eq!(
         f.book
             .execute_close_task(
@@ -582,18 +582,14 @@ fn issued_statement_close_requires_retained_review_and_resumes_after_reopen() {
             .code,
         code::PLAN_INVALIDATED
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 
     let original = f
         .book
         .certify_close_run_rehearsal(CLOSER, &producer, "issued")
         .unwrap()
         .unwrap();
-    assert_eq!(
-        f.book.head().unwrap(),
-        before,
-        "rehearsal must publish nothing"
-    );
+    assert_eq!(book_head(&f.book), before, "rehearsal must publish nothing");
     let checked = original
         .report
         .tasks
@@ -641,13 +637,13 @@ fn issued_statement_close_requires_retained_review_and_resumes_after_reopen() {
         unretained.message.contains("is not retained in this book"),
         "{unretained:?}"
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 
     f.book
         .retain_close_run_rehearsal(CLOSER, &producer, &original.certificate)
         .unwrap()
         .unwrap();
-    let retained_at = f.book.head().unwrap();
+    let retained_at = book_head(&f.book);
     let completed = f
         .book
         .execute_reviewed_close_task(
@@ -661,7 +657,7 @@ fn issued_statement_close_requires_retained_review_and_resumes_after_reopen() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(f.book.head().unwrap().0, retained_at.0 + 1);
+    assert_eq!(book_head(&f.book).0, retained_at.0 + 1);
     assert_eq!(completed.receipt.effect, issuance.control_entry);
     assert!(!completed.run.complete);
     let plan = f
@@ -685,7 +681,7 @@ fn issued_statement_close_requires_retained_review_and_resumes_after_reopen() {
         .retain_close_run_rehearsal(CLOSER, &producer, &current.certificate)
         .unwrap()
         .unwrap();
-    let reopen_at = f.book.head().unwrap();
+    let reopen_at = book_head(&f.book);
     drop(f);
 
     let mut book = Book::open_dir(
@@ -694,7 +690,7 @@ fn issued_statement_close_requires_retained_review_and_resumes_after_reopen() {
         Entropy::deterministic(232),
     )
     .unwrap();
-    assert_eq!(book.head().unwrap(), reopen_at);
+    assert_eq!(book_head(&book), reopen_at);
     let status = book
         .close_run_status("issued", &closer())
         .unwrap()
@@ -746,14 +742,14 @@ fn issued_statement_close_requires_retained_review_and_resumes_after_reopen() {
             .unwrap(),
         original.report,
     );
-    let complete_at = book.head().unwrap();
+    let complete_at = book_head(&book);
     let retry = book
         .execute_close_run("issued", closer(), "Already complete", None)
         .unwrap()
         .unwrap();
     assert!(retry.run.complete);
     assert!(retry.completed.is_empty());
-    assert_eq!(book.head().unwrap(), complete_at);
+    assert_eq!(book_head(&book), complete_at);
 }
 
 #[test]
@@ -818,7 +814,7 @@ fn zero_net_activity_invalidates_issued_statement_and_a_prepared_terminal_transi
         net,
         "the monetary source changed even though the balance did not"
     );
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
 
     assert_eq!(
         f.book
@@ -854,7 +850,7 @@ fn zero_net_activity_invalidates_issued_statement_and_a_prepared_terminal_transi
             .unwrap_err();
         assert_eq!(refusal.code, code::CAPABILITY);
     }
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert!(
         f.book
             .certify_close_run_rehearsal(CLOSER, &producer, "issued")
@@ -903,7 +899,7 @@ fn zero_net_activity_invalidates_issued_statement_and_a_prepared_terminal_transi
             .code,
         code::PLAN_INVALIDATED,
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert!(!status.complete);
     assert_eq!(
         status
@@ -932,7 +928,7 @@ fn zero_net_activity_invalidates_issued_statement_and_a_prepared_terminal_transi
         original.report,
     );
     assert_eq!(
-        f.book.head().unwrap(),
+        book_head(&f.book),
         before,
         "no refusal or historical replay may publish"
     );
@@ -970,7 +966,7 @@ fn fully_completed_issuance_task_remains_rehearsable_after_later_monetary_activi
     assert!(completed.run.complete);
     assert_eq!(completed.receipt.effect, issuance.control_entry);
     post(&mut f, b"later-expense", "6000", "1000", 250);
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert_eq!(
         f.book
             .verify_statement_issuance_checkpoint(PERIOD, 1, None, &closer())
@@ -1027,7 +1023,7 @@ fn fully_completed_issuance_task_remains_rehearsable_after_later_monetary_activi
         .unwrap();
     assert!(retry.already_recorded);
     assert_eq!(retry.receipt, completed.receipt);
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 }
 
 #[test]
@@ -1084,7 +1080,7 @@ fn issued_statement_close_stays_current_after_controller_capability_rotation() {
         )
         .unwrap()
         .unwrap();
-    let known_at = f.book.head().unwrap();
+    let known_at = book_head(&f.book);
     let revoked = f
         .book
         .verify_statement_issuance_checkpoint(PERIOD, 1, Some(first_check.known_at()), &first)
@@ -1125,7 +1121,7 @@ fn issued_statement_close_stays_current_after_controller_capability_rotation() {
             ..
         } if *vid == issuance.vid && source_digest == original.source_digest()
     ));
-    assert_eq!(f.book.head().unwrap(), opened.opened_at);
+    assert_eq!(book_head(&f.book), opened.opened_at);
 }
 
 #[test]
@@ -1194,7 +1190,7 @@ fn issued_statement_close_stays_current_after_approver_key_rotation() {
     }
 
     f.start("approver-key-rotation", tasks(false));
-    let opened_at = f.book.head().unwrap();
+    let opened_at = book_head(&f.book);
     let rehearsal = f
         .book
         .close_run_rehearsal(CLOSER, &closer(), "approver-key-rotation")
@@ -1208,7 +1204,7 @@ fn issued_statement_close_stays_current_after_approver_key_rotation() {
             ..
         } if *vid == issuance.vid && source_digest == original.source_digest()
     ));
-    assert_eq!(f.book.head().unwrap(), opened_at);
+    assert_eq!(book_head(&f.book), opened_at);
 }
 
 #[test]
@@ -1274,7 +1270,7 @@ fn unposted_recurring_lifecycle_keeps_an_issued_close_statement_current() {
     assert_eq!(cash_net(&f.book), cash);
 
     f.start("future-rent-cancelled", tasks(false));
-    let opened_at = f.book.head().unwrap();
+    let opened_at = book_head(&f.book);
     let rehearsal = f
         .book
         .close_run_rehearsal(CLOSER, &closer(), "future-rent-cancelled")
@@ -1288,7 +1284,7 @@ fn unposted_recurring_lifecycle_keeps_an_issued_close_statement_current() {
             ..
         } if *vid == issuance.vid && source_digest == original.source_digest()
     ));
-    assert_eq!(f.book.head().unwrap(), opened_at);
+    assert_eq!(book_head(&f.book), opened_at);
 }
 
 #[test]
@@ -1317,7 +1313,7 @@ fn combined_rehearsal_rejects_an_issuance_invalidated_by_a_hypothetical_draft() 
         .verify_statement_issuance_checkpoint(PERIOD, 1, None, &closer())
         .unwrap()
         .unwrap();
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let producer = cap(CLOSER, &["read", "produce"]);
     let balance = f
         .book
@@ -1330,7 +1326,7 @@ fn combined_rehearsal_rejects_an_issuance_invalidated_by_a_hypothetical_draft() 
         .unwrap()
         .unwrap_err();
     assert!(refusal.message.contains("statement"), "{refusal:?}");
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert_eq!(
         f.book
             .trial_balance(&producer, &[PERIOD.into()])

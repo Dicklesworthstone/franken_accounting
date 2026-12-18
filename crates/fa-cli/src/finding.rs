@@ -214,9 +214,13 @@ fn admit_book(book: &Book, who: VId, cap: &Capability) -> Result<(), Fail> {
     Ok(())
 }
 
-fn reject_future_review_cutoff(book: &Book, at: Option<CommitSeq>) -> Result<(), Fail> {
+fn reject_future_review_cutoff(
+    book: &Book,
+    cap: &Capability,
+    at: Option<CommitSeq>,
+) -> Result<(), Fail> {
     if let Some(seq) = at
-        && seq > book.head()?
+        && book.is_future_recorded_seq(cap, seq)??
     {
         return Err(Fail::Refusal(fa_journal::Refusal::new(
             fa_journal::refusal::code::STRUCTURE,
@@ -350,7 +354,7 @@ fn runs(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .map(FindingRunCursor::known_at)
             .or(request.known_at);
         if let Some(at) = selected
-            && at > book.head()?
+            && book.is_future_recorded_seq(&cap, at)??
         {
             return Err(invalid(
                 "finding inventory cutoff exceeds the native frontier",
@@ -512,7 +516,7 @@ fn record(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         Ok(())
     })?;
-    let before = book.head()?;
+    let before = book.head(&cap)??;
     let digest = if let Some(digest) = source {
         digest
     } else {
@@ -715,7 +719,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let cap = capability(ctx, args, &["read"])?;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         admit_book(book, who, &cap)?;
-        reject_future_review_cutoff(book, at)
+        reject_future_review_cutoff(book, &cap, at)
     })?;
     let history = book.finding_run_review_history(who, &cap, &digest, at)??;
     let fields = vec![
@@ -775,7 +779,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let cap = capability(ctx, args, &["read"])?;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         admit_book(book, who, &cap)?;
-        reject_future_review_cutoff(book, at)
+        reject_future_review_cutoff(book, &cap, at)
     })?;
     let history = book.finding_review_history(who, &cap, selected, at)??;
     let fields = vec![
@@ -846,7 +850,7 @@ fn review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut book = ctx
         .books
         .open_admitted(args, |book| admit_reviewer(book, who, &cap))?;
-    let before = book.head()?;
+    let before = book.head(&cap)??;
     let decision = book.review_finding(who, &cap, &request)??;
     ctx.out.at_book(&book)?;
     ctx.out.event(
@@ -1077,7 +1081,7 @@ fn review_run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     })?;
     let requests = parsed_requests
         .ok_or_else(|| Fail::Internal("parsed run review requests are missing".into()))?;
-    let before = book.head()?;
+    let before = book.head(&cap)??;
     let decisions = book.review_finding_run(who, &cap, &digest, &requests)??;
     ctx.out.at_book(&book)?;
     for decision in &decisions {
@@ -1230,7 +1234,7 @@ fn export(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         admit_book(book, who, &cap)?;
         if reviews {
-            reject_future_review_cutoff(book, at)?;
+            reject_future_review_cutoff(book, &cap, at)?;
         }
         Ok(())
     })?;
@@ -1456,7 +1460,7 @@ fn replay(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             *paper.digest(),
             run,
             None,
-            book.head()?,
+            book.head(&cap)??,
         )
     };
     ctx.out

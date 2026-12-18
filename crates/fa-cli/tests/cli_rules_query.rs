@@ -8,6 +8,11 @@ mod audit_scope;
 mod cli_support;
 use cli_support::*;
 
+fn book_head(book: &fa::Book) -> fgdb_types::CommitSeq {
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&read_cap).unwrap().unwrap()
+}
+
 /// fa-c34: `fa rule check` compiles a Canon rule against the book's units
 /// and proves it balances in every unit; `fa rule eval` derives its legs
 /// from a recorded event and writes nothing. An unbalanced rule, a rule for
@@ -618,10 +623,7 @@ fn a_rule_derived_entry_posts_only_what_its_active_version_reproduces() -> std::
     // Automatic derivation refuses an empty matching set without publishing.
     let head = || {
         let keys = BookKeys::load(&book.join("book.keys")).unwrap();
-        Book::open_dir(&book, keys, Entropy::deterministic(0xc34))
-            .unwrap()
-            .head()
-            .unwrap()
+        book_head(&Book::open_dir(&book, keys, Entropy::deterministic(0xc34)).unwrap())
     };
     let before_empty = head();
     let (code, out, err) = run(&["rule", "derive", "--event", "EV-9", "--json"]);
@@ -932,7 +934,7 @@ fn a_rule_derived_entry_posts_only_what_its_active_version_reproduces() -> std::
     dated.document_date = Some(derivation.effective);
     let mut cited = propose(&derivation, b"tampered-evidence");
     cited.evidence.clear();
-    let before = lib.head().unwrap();
+    let before = book_head(&lib);
     for (what, proposal) in [
         ("legs", moved),
         ("inputs", relabeled),
@@ -951,7 +953,7 @@ fn a_rule_derived_entry_posts_only_what_its_active_version_reproduces() -> std::
             .unwrap_err();
         assert_eq!(refused.code, "FA-REF-196", "{what}: {refused:?}");
     }
-    assert_eq!(lib.head().unwrap(), before, "the refusals write nothing");
+    assert_eq!(book_head(&lib), before, "the refusals write nothing");
     Ok(())
 }
 
@@ -1185,7 +1187,7 @@ fn an_adjusting_rule_derives_into_a_soft_closed_period() -> std::io::Result<()> 
         description,
     )
     .unwrap();
-    let before = lib.head().unwrap();
+    let before = book_head(&lib);
     let refused = lib
         .post(fa_journal::PostRequest {
             proposal,
@@ -1196,7 +1198,7 @@ fn an_adjusting_rule_derives_into_a_soft_closed_period() -> std::io::Result<()> 
         .unwrap()
         .unwrap_err();
     assert_eq!(refused.code, "FA-REF-196", "{refused:?}");
-    assert_eq!(lib.head().unwrap(), before);
+    assert_eq!(book_head(&lib), before);
     Ok(())
 }
 
@@ -1528,12 +1530,12 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
         run(&["--token", "agent.token", "draft", "new", "invoices"]).0,
         0
     );
-    let before = open().head().unwrap();
+    let before = book_head(&open());
     let (code, rehearsal) = run(&["--token", "agent.token", "batch", "--intent", "batch.json"]);
     assert_eq!(code, 0, "{rehearsal}");
     assert_eq!(field(&rehearsal, "event"), Some("batch_plan"));
     assert_eq!(
-        open().head().unwrap(),
+        book_head(&open()),
         before,
         "Agent trunk rehearsal publishes nothing"
     );
@@ -1557,7 +1559,7 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
     );
     assert_eq!(int(&rows[0], "recorded_at"), int(&rows[1], "recorded_at"));
     assert_eq!(
-        open().head().unwrap().0,
+        book_head(&open()).0,
         before.0 + 1,
         "the append is one publication"
     );
@@ -1585,7 +1587,7 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
             .unwrap()
             .is_none()
     );
-    let before = open().head().unwrap();
+    let before = book_head(&open());
     let (code, retry) = run(&append);
     assert_eq!(code, 0, "{retry}");
     assert!(
@@ -1594,7 +1596,7 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
             .all(|line| field(line, "already_recorded") == Some("true"))
     );
     assert_eq!(
-        open().head().unwrap(),
+        book_head(&open()),
         before,
         "fresh sealing salts preserve the original retry"
     );
@@ -1617,7 +1619,7 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
         refusal.contains(fa_journal::refusal::code::IDEMPOTENCY_CONFLICT),
         "{refusal}"
     );
-    assert_eq!(open().head().unwrap(), before);
+    assert_eq!(book_head(&open()), before);
     let invalid = invoice
         .replace("50.00 USD", "60.00 USD")
         .replace("draft-invoice", "new-invoice");
@@ -1639,7 +1641,7 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
         "invoices",
     ]);
     assert_eq!(code, 3, "{refusal}");
-    assert_eq!(open().head().unwrap(), before);
+    assert_eq!(book_head(&open()), before);
     assert_eq!(
         open()
             .draft(
@@ -1673,7 +1675,7 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
         1,
         "one source control binds both members"
     );
-    let before_denial = open().head().unwrap();
+    let before_denial = book_head(&open());
     let draft_before_denial = open()
         .draft(
             &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
@@ -1687,7 +1689,7 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
     let (code, refusal) = run(&["--token", "agent.token", "draft", "promote", "invoices"]);
     assert_eq!(code, 7, "{refusal}");
     assert!(refusal.contains(fa_journal::refusal::code::CAPABILITY));
-    assert_eq!(open().head().unwrap(), before_denial);
+    assert_eq!(book_head(&open()), before_denial);
     assert_eq!(
         open()
             .draft(
@@ -1714,7 +1716,7 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
         .unwrap()
         .unwrap();
     assert_eq!(stored.0, *held);
-    let after = open().head().unwrap();
+    let after = book_head(&open());
     let (code, retry) = run(&append);
     assert_eq!(code, 0, "{retry}");
     assert!(
@@ -1722,7 +1724,7 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
             .lines()
             .all(|line| field(line, "already_recorded") == Some("true"))
     );
-    assert_eq!(open().head().unwrap(), after);
+    assert_eq!(book_head(&open()), after);
     let (code, replayed) = run(&["replay", "batch-draft.cert"]);
     assert_eq!(code, 0, "{replayed}");
     assert_eq!(
@@ -1730,7 +1732,7 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
         reviewed,
         "historical batch review survives promotion"
     );
-    assert_eq!(open().head().unwrap(), after);
+    assert_eq!(book_head(&open()), after);
     let (code, tb) = run(&["tb", "--period", "FY2026-P03"]);
     assert_eq!(code, 0, "{tb}");
     let tb = doc(&tb);
@@ -2881,7 +2883,7 @@ fn consolidate_eliminates_a_groups_intercompany_and_investments_and_allocates_th
         let keys = BookKeys::load(&book.join("book.keys")).unwrap();
         let selected = fgdb_types::CommitSeq(u64::try_from(at).unwrap());
         let mut handle = Book::open_dir(&book, keys.clone(), Entropy::production()).unwrap();
-        let head = handle.head().unwrap();
+        let head = book_head(&handle);
         assert!(selected < head);
         handle.compact_storage().unwrap();
         drop(handle);
@@ -2893,7 +2895,7 @@ fn consolidate_eliminates_a_groups_intercompany_and_investments_and_allocates_th
                 .unwrap()
                 .unwrap()
         );
-        assert_eq!(reopened.head().unwrap(), head);
+        assert_eq!(book_head(&reopened), head);
     }
     let (code, out) = run(&[
         "consolidate",
@@ -3054,7 +3056,7 @@ fn assert_consolidation_certificate_replay_laws(path: &Path, bytes: &[u8]) {
     let producer = fa_policy::Capability::embedded(principal, &["read", "produce"]).unwrap();
     let keys = fa::BookKeys::load(&path.join("book.keys")).unwrap();
     let mut book = fa::Book::open_dir(path, keys, fa::Entropy::deterministic(227)).unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let replayed = book
         .replay_report_artifact_for_with_history(
             principal,
@@ -3080,7 +3082,7 @@ fn assert_consolidation_certificate_replay_laws(path: &Path, bytes: &[u8]) {
         .unwrap();
     assert_eq!(repeated.report, historical);
     assert_eq!(repeated.certificate.canonical_bytes().unwrap(), bytes);
-    assert_eq!(book.head().unwrap(), head, "certification is a read");
+    assert_eq!(book_head(&book), head, "certification is a read");
 
     // Existing v6 artifacts retain their original role-aggregate computation.
     // This fixture has no declarations, so the residual role law still agrees
@@ -3193,7 +3195,7 @@ fn assert_consolidation_certificate_replay_laws(path: &Path, bytes: &[u8]) {
                 .exit,
             fa_journal::exit::VERIFICATION
         );
-        assert_eq!(book.head().unwrap(), head, "a forgery never publishes");
+        assert_eq!(book_head(&book), head, "a forgery never publishes");
     }
     for length in [0, 1, bytes.len() - 1] {
         assert!(ReportCertificate::decode(&bytes[..length]).is_err());
@@ -3201,7 +3203,7 @@ fn assert_consolidation_certificate_replay_laws(path: &Path, bytes: &[u8]) {
     let mut trailing = bytes.to_vec();
     trailing.push(0);
     assert!(ReportCertificate::decode(&trailing).is_err());
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
 }
 
 /// A role's `verbs` (registries/account_roles.toml) name registered verbs,
@@ -4443,7 +4445,7 @@ fn diff_shows_what_changed_between_two_recorded_frontiers() -> std::io::Result<(
     {
         let mut opened = Book::open_dir(&book, keys.clone(), Entropy::production()).unwrap();
         opened.compact_storage().unwrap();
-        assert_eq!(opened.head().unwrap(), live_head);
+        assert_eq!(book_head(&opened), live_head);
     }
     {
         let reopened = Book::open_dir(&book, keys, Entropy::production()).unwrap();
@@ -5030,10 +5032,7 @@ fn a_rule_derivation_plan_is_portable_and_dry_run_never_posts() -> std::io::Resu
     };
     let head = || {
         let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
-        fa::Book::open_dir(&book, keys, fa::Entropy::deterministic(0xc34))
-            .unwrap()
-            .head()
-            .unwrap()
+        book_head(&fa::Book::open_dir(&book, keys, fa::Entropy::deterministic(0xc34)).unwrap())
     };
     for (code, amount) in [("EV-PLAN", "net:40.00 USD"), ("EV-OVER", "net:40.01 USD")] {
         ok(&[
@@ -5341,7 +5340,7 @@ fn automatic_rule_derivation_is_atomic_reviewable_and_retryable_from_the_cli() -
         let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
         fa::Book::open_dir(&book, keys, fa::Entropy::deterministic(0xc34)).unwrap()
     };
-    let head = || open().head().unwrap();
+    let head = || book_head(&open());
     let member_vids = |members: &[Json]| {
         members
             .iter()
@@ -5682,7 +5681,7 @@ fn accrue_and_defer_derive_reviewed_adjustments_from_recorded_events() -> std::i
         let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
         fa::Book::open_dir(&book, keys, fa::Entropy::deterministic(0xacde)).unwrap()
     };
-    let head = || open().head().unwrap();
+    let head = || book_head(&open());
     for (code, kind, amount) in [
         ("EV-ACCRUE", "accrual", "charge:40.00 USD"),
         ("EV-DEFER", "sale", "charge:60.00 USD"),
@@ -6204,7 +6203,7 @@ fn large_canon_rule_survives_reopen_activation_posting_and_certified_replay() ->
         let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
         fa::Book::open_dir(&book, keys, fa::Entropy::deterministic(0xc340)).unwrap()
     };
-    let head = || open().head().unwrap();
+    let head = || book_head(&open());
     let mut source = String::from(
         "rule volume_sale v1 for event Sale {\n\
          authority { debit \"1000\" upto \"100000.00 USD\"\n\

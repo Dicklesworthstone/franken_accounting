@@ -641,7 +641,8 @@ fn held_daemon_dispatcher_certifies_and_replays_without_an_external_path() {
     let certified = events(&captured.stdout);
     assert_eq!(certified.len(), 2);
     let oid = text(data(&certified[1]), "oid");
-    let after_retention = book.head().unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let after_retention = book.head(&read_cap).unwrap().unwrap();
     let args = ["replay".into(), format!("C:{oid}"), "--json".into()];
     let (exit, captured) = fa_cli::cli::run_for_daemon(
         &args,
@@ -659,5 +660,5 @@ fn held_daemon_dispatcher_certifies_and_replays_without_an_external_path() {
     assert_eq!(data(&replay[0]), data(&certified[0]));
     assert_eq!(text(&replay[1], "event"), "report_replayed");
     assert_eq!(text(data(&replay[1]), "family"), "roll-forward");
-    assert_eq!(book.head().unwrap(), after_retention);
+    assert_eq!(book.head(&read_cap).unwrap().unwrap(), after_retention);
 }

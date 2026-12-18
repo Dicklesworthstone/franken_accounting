@@ -51,6 +51,12 @@ use fa_time::{
 };
 use fgdb_types::VId;
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&fa_policy::Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 const SEEDS: [u64; 8] = [
     0x1001_0001_a5a5_0101,
     0x1001_0002_b6b6_0202,
@@ -1567,7 +1573,7 @@ fn format_export_roles_follow_the_selected_known_at_prefix() {
     let through = DateDay::from_ymd(2026, 3, 31).unwrap();
     let account = account_vid(fixture.book_id, "3000");
     let schema = Capability::embedded(fixture.principal, &["schema_change"]).unwrap();
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     let mut role = fa::account_role::AccountRoleSpec {
         account,
         role: "noncontrolling_interest".into(),
@@ -1578,7 +1584,7 @@ fn format_export_roles_follow_the_selected_known_at_prefix() {
         .record_account_role(&role, fixture.principal, b"export-role-assign", &schema)
         .unwrap()
         .unwrap();
-    let assigned = fixture.book.head().unwrap();
+    let assigned = book_head(&fixture.book);
     role.assigned = false;
     fixture
         .book
@@ -1673,7 +1679,7 @@ fn format_export_preserves_native_dimension_identities_and_untagged_legs() {
             .unwrap()
             .unwrap();
         if !tagged {
-            before_tagged = Some(fixture.book.head().unwrap());
+            before_tagged = Some(book_head(&fixture.book));
         }
     }
     let through = DateDay::from_ymd(2026, 3, 31).unwrap();
@@ -2108,7 +2114,7 @@ fn retention_cut_preserves_certified_results() {
             // Mid-stream retention cut at 250 entries, followed by 250 entries
             // in the retained range and a second cut at 500 entries.
             post_entries_batched(&mut f, &entries[..250], "pre-cut");
-            let cut_seq = f.book.head().expect("cut head");
+            let cut_seq = book_head(&f.book);
             assert!(
                 f.book
                     .has_delta_since(&read_cap, fgdb_types::CommitSeq(0))
@@ -2133,9 +2139,9 @@ fn retention_cut_preserves_certified_results() {
             );
 
             post_entries_batched(&mut f, &entries[250..350], "retained-mid");
-            let mid_seq = f.book.head().expect("mid head");
+            let mid_seq = book_head(&f.book);
             post_entries_batched(&mut f, &entries[350..], "retained-tail");
-            let head_seq = f.book.head().expect("final head");
+            let head_seq = book_head(&f.book);
             assert!(
                 f.book
                     .has_delta_since(&read_cap, cut_seq)
@@ -2218,7 +2224,7 @@ fn retention_cut_preserves_certified_results() {
             );
         } else {
             post_entries_batched(&mut f, &entries, "retained-500");
-            let head_seq = f.book.head().expect("final head");
+            let head_seq = book_head(&f.book);
             assert!(
                 f.book
                     .has_delta_since(&read_cap, fgdb_types::CommitSeq(0))

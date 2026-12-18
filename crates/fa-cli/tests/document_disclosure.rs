@@ -22,6 +22,9 @@ const PRINCIPAL: VId = VId(7);
 fn cap(ops: &[&str]) -> Capability {
     Capability::embedded(PRINCIPAL, ops).unwrap()
 }
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&cap(&["read"])).unwrap().unwrap()
+}
 fn spec() -> BookSpec {
     BookSpec {
         book_id: BOOK,
@@ -86,7 +89,7 @@ fn persisted_book_exports_exact_public_chunks_and_reopens_without_a_checkpoint_o
         Book::create_dir(&directory, keys.clone(), spec(), Entropy::deterministic(73)).unwrap();
     let doc = document(1, 4096 * 4 + 7);
     book.add_document(&doc).unwrap().unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let proof = book
         .export_document_disclosure(&cap(&["read", "produce"]), &doc.oid(), &[1, 4])
         .unwrap()
@@ -99,7 +102,7 @@ fn persisted_book_exports_exact_public_chunks_and_reopens_without_a_checkpoint_o
     assert!(!debug.contains(&"B".repeat(128)));
     assert!(!debug.contains("[66, 66, 66"));
     assert!(debug.contains("proof_byte_length"));
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     drop(book);
     let mut reopened = Book::open_dir(&directory, keys, Entropy::deterministic(74)).unwrap();
     let repeated = reopened
@@ -107,7 +110,7 @@ fn persisted_book_exports_exact_public_chunks_and_reopens_without_a_checkpoint_o
         .unwrap()
         .unwrap();
     assert_eq!(repeated, proof);
-    assert_eq!(reopened.head().unwrap(), head);
+    assert_eq!(book_head(&reopened), head);
     assert!(verify(&proof.bytes, &[1], &doc.doc_commit()).is_err());
     assert!(verify(&proof.bytes, &[1, 3], &doc.doc_commit()).is_err());
     let wrong_document = document(2, doc.bytes.len());
@@ -123,7 +126,7 @@ fn agent_exports_only_the_governed_view_and_produce_never_grants_privileged_byte
         .unwrap()
         .for_books(&[BOOK])
         .unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let missing = book
         .export_document_disclosure(&agent, &doc.oid(), &[1])
         .unwrap()
@@ -133,14 +136,14 @@ fn agent_exports_only_the_governed_view_and_produce_never_grants_privileged_byte
         fa_journal::refusal::code::REDACTED_VIEW_ABSENT
     );
     assert_eq!(
-        book.head().unwrap(),
+        book_head(&book),
         head,
         "export does not derive a missing view"
     );
     book.derive_redacted_view(&cap(&["privileged"]), &doc.oid())
         .unwrap()
         .unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let allowed = book
         .export_document_disclosure(&agent, &doc.oid(), &[1, 4])
         .unwrap()
@@ -174,7 +177,7 @@ fn agent_exports_only_the_governed_view_and_produce_never_grants_privileged_byte
         full_subset.bytes, allowed.bytes,
         "access metadata is not forged into a proof grade"
     );
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
 }
 
 #[test]
@@ -182,7 +185,7 @@ fn request_and_authority_refusals_never_disclose_document_existence_or_publish()
     let mut book = memory();
     let doc = document(1, 1);
     book.add_document(&doc).unwrap().unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let missing = Oid([255; 32]);
     for denied in [
         cap(&["read"]),
@@ -224,7 +227,7 @@ fn request_and_authority_refusals_never_disclose_document_existence_or_publish()
             .code,
         fa_journal::refusal::code::EVIDENCE_UNKNOWN
     );
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
 }
 
 #[test]
@@ -296,15 +299,15 @@ fn external_document_storage_and_empty_documents_use_the_same_public_export() {
     // Ruling (fa-vuhv): empty documents are non-evidence and remain refused at
     // intake rather than admitted for 0-piece disclosure.
     let empty = document(1, 0);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let refused = book.add_document(&empty).unwrap().unwrap_err();
     assert_eq!(
         refused.code,
         fa_journal::refusal::code::DOCUMENT_INTAKE,
         "{refused}"
     );
-    assert_eq!(book.head().unwrap(), before);
-    let head = book.head().unwrap();
+    assert_eq!(book_head(&book), before);
+    let head = book_head(&book);
     drop(book);
     let mut reopened = Book::open_dir(&directory, keys, Entropy::deterministic(77)).unwrap();
     let last = (large.bytes.len() - 1) as u64 / 4096;
@@ -314,7 +317,7 @@ fn external_document_storage_and_empty_documents_use_the_same_public_export() {
         .unwrap();
     assert_verified(&large_proof, &large, &[0, last]);
     assert!(large_proof.bytes.len() < 8192);
-    assert_eq!(reopened.head().unwrap(), head);
+    assert_eq!(book_head(&reopened), head);
 }
 
 /// Acceptance test (`fa-redacted-view-row-limit-d15d`):
@@ -360,17 +363,17 @@ fn oversized_redacted_view_reopens_and_refuses_changed_blob() {
     assert_eq!(absent.code, fa_journal::refusal::code::REDACTED_VIEW_ABSENT);
 
     // Derive oversized redacted view: must succeed without RowExceedsStorageLimit.
-    let head_before = book.head().unwrap();
+    let head_before = book_head(&book);
     let derived = book
         .derive_redacted_view(&cap(&["privileged"]), &huge.oid())
         .unwrap()
         .unwrap();
     assert!(!derived.already_recorded);
-    assert_eq!(book.head().unwrap().0, head_before.0 + 1);
+    assert_eq!(book_head(&book).0, head_before.0 + 1);
 
     // Exact idempotency: second derivation returns the recorded outcome with
     // zero new graph commits.
-    let head_after = book.head().unwrap();
+    let head_after = book_head(&book);
     let repeated = book
         .derive_redacted_view(&cap(&["privileged"]), &huge.oid())
         .unwrap()
@@ -379,7 +382,7 @@ fn oversized_redacted_view_reopens_and_refuses_changed_blob() {
     assert_eq!(repeated.view, derived.view);
     assert_eq!(repeated.view_commit, derived.view_commit);
     assert_eq!(repeated.recorded_at, derived.recorded_at);
-    assert_eq!(book.head().unwrap(), head_after);
+    assert_eq!(book_head(&book), head_after);
 
     // Reopen persisted book and verify both the 16 MiB external view and the
     // co-resident small inline view through the independent verifier.

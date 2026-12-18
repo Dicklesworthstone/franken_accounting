@@ -363,7 +363,7 @@ fn closed_period_scenario_reversal_keeps_agent_preparer_approval_requirement() {
         )
         .unwrap()
         .unwrap();
-    let fork_at = f.book.head().unwrap();
+    let fork_at = f.book.head(&cap(&["read"])).unwrap().unwrap();
     let human = cap(&["post", "post_closed"]);
     let agent = human
         .clone()
@@ -388,14 +388,14 @@ fn closed_period_scenario_reversal_keeps_agent_preparer_approval_requirement() {
             .unwrap();
     }
     let without_approval = fa_intents::PostIntent::new(proposal.clone(), Vec::new()).unwrap();
-    let before = f.book.head().unwrap();
+    let before = f.book.head(&cap(&["read"])).unwrap().unwrap();
     let refused = f
         .book
         .run_in_scenario(agent.clone(), NAME, without_approval.clone())
         .unwrap()
         .expect_err("scratch rehearsal must not turn an AI preparer into a Human");
     assert_eq!(refused.code, "FA-REF-008", "{refused:?}");
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(f.book.head(&cap(&["read"])).unwrap().unwrap(), before);
     assert!(
         f.book
             .scenario(&cap(&["read"]), NAME)
@@ -451,7 +451,7 @@ fn closed_period_scenario_reversal_keeps_agent_preparer_approval_requirement() {
         output_bytes(&replayed).unwrap(),
         output_bytes(&certified.report).unwrap()
     );
-    let before_retry = f.book.head().unwrap();
+    let before_retry = f.book.head(&cap(&["read"])).unwrap().unwrap();
     let retry = f
         .book
         .run_in_scenario(agent, NAME, approved_intent)
@@ -463,7 +463,7 @@ fn closed_period_scenario_reversal_keeps_agent_preparer_approval_requirement() {
         retry.recorded.control_entry,
         agent_run.recorded.control_entry
     );
-    assert_eq!(f.book.head().unwrap(), before_retry);
+    assert_eq!(f.book.head(&cap(&["read"])).unwrap().unwrap(), before_retry);
 }
 
 #[test]
@@ -669,7 +669,7 @@ fn atomic_scenario_group_replays_and_verifies_complete_assumptions_offline() {
     let expected = question(&certified.report);
     f.plan("later-scenario-sale", day(1, 16), "1000", "4000", f.usd, 99);
     f.post("later-trunk-sale", day(1, 16), "1000", "4000", 999);
-    let head = f.book.head().unwrap();
+    let head = f.book.head(&cap(&["read"])).unwrap().unwrap();
     let retry = f
         .book
         .run_batch_in_scenario(cap(&["post"]), NAME, batch)
@@ -679,7 +679,7 @@ fn atomic_scenario_group_replays_and_verifies_complete_assumptions_offline() {
     assert!(retry.rehearsed.is_empty());
     assert_eq!(retry.ordinal, 1);
     assert_eq!(retry.recorded.control_entry, run.recorded.control_entry);
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(f.book.head(&cap(&["read"])).unwrap().unwrap(), head);
     let replayed = f
         .book
         .replay_scenario_diff(PRINCIPAL, &cap(&["read"]), &certified.certificate)

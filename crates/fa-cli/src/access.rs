@@ -106,24 +106,39 @@ fn log(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.read_scope(who, &capability)??;
-        let head = book.head()?;
         if let Some(at) = through {
-            if at > head {
+            if let crate::cli::RecordedSeqCheck::BeyondHead(head) =
+                crate::cli::check_recorded_seq_not_future(book, &capability, at)?
+            {
+                let (msg, fix) = match head {
+                    Some(head) => (
+                        format!("report prefix {} exceeds the current head {}", at.0, head.0),
+                        format!("select a recorded sequence at or before {}", head.0),
+                    ),
+                    None => (
+                        format!("report prefix {} exceeds the current head", at.0),
+                        "select a recorded sequence at or before the current head".to_string(),
+                    ),
+                };
                 return Err(Fail::Refusal(fa_journal::Refusal::new(
                     fa_journal::refusal::code::STRUCTURE,
                     fa_journal::exit::USAGE,
-                    format!("report prefix {} exceeds the current head {}", at.0, head.0),
+                    msg,
                     "plan §7.1 / §13.6 (reports select one retained prefix)",
-                    format!("select a recorded sequence at or before {}", head.0),
+                    fix,
                 )));
             }
-        } else if since.0 > 0 && since > head {
+        } else if since.0 > 0 && book.is_future_recorded_seq(&capability, since)?? {
+            let fix = match book.head(&capability)? {
+                Ok(head) => format!("select an interval at or before {}", head.0),
+                Err(_) => "select an interval at or before the current head".to_string(),
+            };
             return Err(Fail::Refusal(fa_journal::Refusal::new(
                 fa_journal::refusal::code::STRUCTURE,
                 fa_journal::exit::USAGE,
                 "access-log interval exceeds the selected book prefix",
                 "plan §9.7 / §13.6 (access-log reads select one retained interval)",
-                format!("select an interval at or before {}", head.0),
+                fix,
             )));
         }
         Ok(())

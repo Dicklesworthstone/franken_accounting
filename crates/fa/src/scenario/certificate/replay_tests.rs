@@ -179,7 +179,7 @@ fn closed_book(dir: &Path) -> (Book, CommitSeq) {
     )
     .unwrap()
     .unwrap();
-    let evaluated_known_at = book.head().unwrap();
+    let evaluated_known_at = book.head(&cap(&["read"])).unwrap().unwrap();
     let closed = book
         .reconcile_bank_statement(
             &capability,
@@ -247,7 +247,10 @@ fn bank_scenario_v1_and_v2_certificates_preserve_exact_retained_cold_replay() {
         .materialize_scenario(&cap(&["read"]), SCENARIO)
         .unwrap()
         .unwrap();
-    assert_eq!(materialized.book.head().unwrap(), fork_at);
+    assert_eq!(
+        materialized.book.head(&cap(&["read"])).unwrap().unwrap(),
+        fork_at
+    );
     assert_eq!(materialized.map.pairs.len() as u64, closed_at.0);
     for (index, pair) in materialized.map.pairs.iter().enumerate() {
         assert_eq!(pair.source_seq.0, index as u64 + 1);
@@ -347,7 +350,7 @@ fn bank_scenario_v1_and_v2_certificates_preserve_exact_retained_cold_replay() {
     book.checkpoint(PRINCIPAL, &cap(&["witness"]))
         .unwrap()
         .unwrap();
-    let before_replay = book.head().unwrap();
+    let before_replay = book.head(&cap(&["read"])).unwrap().unwrap();
     drop(book);
     for (certificate, expected, bytes) in fixtures {
         let mut reopened = Book::open_dir(
@@ -377,7 +380,10 @@ fn bank_scenario_v1_and_v2_certificates_preserve_exact_retained_cold_replay() {
         assert_eq!(replayed, expected);
         assert_eq!(output_bytes(&replayed).unwrap(), decoded.output);
         assert_eq!(decoded.canonical_bytes().unwrap(), bytes);
-        assert_eq!(reopened.head().unwrap(), before_replay);
+        assert_eq!(
+            reopened.head(&cap(&["read"])).unwrap().unwrap(),
+            before_replay
+        );
     }
     std::fs::remove_dir_all(dir).unwrap();
 }

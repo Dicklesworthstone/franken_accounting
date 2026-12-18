@@ -26,6 +26,10 @@ fn cap(ops: &[&str]) -> Capability {
     Capability::embedded(PRINCIPAL, ops).unwrap()
 }
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&cap(&["read"])).unwrap().unwrap()
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
@@ -232,7 +236,7 @@ impl Fixture {
 fn committed_entry_and_exact_chunks_verify_independently_after_reopen() {
     let fixture = Fixture::new(1, false);
     let mut book = fixture.open();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let artifact = book
         .export_evidence_disclosure(&cap(&["read", "produce"]), fixture.request, &[0, 3])
         .unwrap()
@@ -251,7 +255,7 @@ fn committed_entry_and_exact_chunks_verify_independently_after_reopen() {
     assert_eq!(artifact.citation.document_oid, fixture.document.oid());
     assert_eq!(artifact.entry_digest, fixture.request.expected_entry_digest);
     assert_eq!(artifact.disclosure.requested_chunks, vec![0, 3]);
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     let debug = format!("{artifact:?}");
     assert!(!debug.contains(&"A".repeat(100)));
     assert!(!debug.contains(&hex(&artifact.disclosure.bytes)));
@@ -291,7 +295,7 @@ fn committed_entry_and_exact_chunks_verify_independently_after_reopen() {
 fn wrong_entry_digest_uncited_document_and_wrong_role_never_produce_an_artifact() {
     let fixture = Fixture::new(1, false);
     let mut book = fixture.open();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let mut changed_digest = fixture.request;
     changed_digest.expected_entry_digest[0] ^= 1;
     let mut changed_document = fixture.request;
@@ -312,7 +316,7 @@ fn wrong_entry_digest_uncited_document_and_wrong_role_never_produce_an_artifact(
                 .is_err()
         );
     }
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }
 
 #[test]
@@ -320,7 +324,7 @@ fn governed_disclosure_preserves_redaction_and_requires_an_existing_view() {
     for derive in [false, true] {
         let fixture = Fixture::new(5, derive);
         let mut book = fixture.open();
-        let before = book.head().unwrap();
+        let before = book_head(&book);
         let reader = cap(&["read", "produce"]);
         assert!(
             book.export_evidence_disclosure(&reader, fixture.request, &[0])
@@ -371,7 +375,7 @@ fn governed_disclosure_preserves_redaction_and_requires_an_existing_view() {
             &[0],
         )
         .unwrap();
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
     }
 }
 
@@ -379,7 +383,7 @@ fn governed_disclosure_preserves_redaction_and_requires_an_existing_view() {
 fn current_authority_and_the_selected_checkpoint_cannot_be_replaced_by_a_later_entry() {
     let fixture = Fixture::new(1, false);
     let mut book = fixture.open();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     for capability in [
         cap(&["read"]),
         cap(&["produce"]),
@@ -403,21 +407,21 @@ fn current_authority_and_the_selected_checkpoint_cannot_be_replaced_by_a_later_e
             .code,
         "FA-REF-014"
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     drop(book);
     let (entry, expected_entry_digest) = fixture.post("after-checkpoint");
     let mut request = fixture.request;
     request.entry = entry;
     request.expected_entry_digest = expected_entry_digest;
     let mut book = fixture.open();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     assert!(
         book.export_evidence_disclosure(&cap(&["read", "produce"]), request, &[0])
             .unwrap()
             .is_err()
     );
     assert_eq!(
-        book.head().unwrap(),
+        book_head(&book),
         before,
         "no checkpoint is created to make a request pass"
     );

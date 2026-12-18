@@ -505,7 +505,7 @@ fn principal_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let principal = fa_model::principal_vid(name);
     let capability = ctx.capability(args, &["read"])?;
-    let book = ctx.books.open_admitted(args, |book| {
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
         admit_principal_read(book, &capability, known_at)
     })?;
     let registered = match known_at {

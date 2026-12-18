@@ -590,7 +590,7 @@ pub(super) fn checkpoint_policy_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(
         }
     };
     let capability = ctx.capability(args, &["read"])?;
-    let book = ctx.books.open_admitted(args, |book| {
+    let book = ctx.books.open_admitted_unstamped(args, |book| {
         admit_policy_read(book, &capability, known_at)?;
         if let Some(out) = out_path
             && std::fs::symlink_metadata(ctx.files.resolve(out)).is_ok()

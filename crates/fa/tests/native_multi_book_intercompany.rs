@@ -34,6 +34,12 @@ fn cap(operations: &[&str]) -> Capability {
     Capability::embedded(PRINCIPAL, operations).unwrap()
 }
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 struct Ledger {
     book: Book,
     unit: UnitId,
@@ -650,9 +656,9 @@ fn native_foreign_pairs_translate_stock_and_activity_at_their_registered_rates()
     ]);
     let members = fixture.members(JANUARY, &selections, [None, None]);
     let heads = [
-        fixture.group.book.head().unwrap(),
-        fixture.parent.book.head().unwrap(),
-        fixture.subsidiary.book.head().unwrap(),
+        book_head(&fixture.group.book),
+        book_head(&fixture.parent.book),
+        book_head(&fixture.subsidiary.book),
     ];
     let report = fixture.run(JANUARY, &members);
     assert_eq!(value(&report.group.run.balance_sheet, "assets"), 113_700);
@@ -711,9 +717,9 @@ fn native_foreign_pairs_translate_stock_and_activity_at_their_registered_rates()
     assert_eq!(
         heads,
         [
-            fixture.group.book.head().unwrap(),
-            fixture.parent.book.head().unwrap(),
-            fixture.subsidiary.book.head().unwrap(),
+            book_head(&fixture.group.book),
+            book_head(&fixture.parent.book),
+            book_head(&fixture.subsidiary.book),
         ]
     );
     let mut reordered = selections.clone();
@@ -848,9 +854,9 @@ fn prior_foreign_income_pairs_keep_their_historical_translation_in_retained_earn
     translation.opening = Some(original_carry);
     let members = fixture.members(FEBRUARY, &february, [None, None]);
     let heads = [
-        fixture.group.book.head().unwrap(),
-        fixture.parent.book.head().unwrap(),
-        fixture.subsidiary.book.head().unwrap(),
+        book_head(&fixture.group.book),
+        book_head(&fixture.parent.book),
+        book_head(&fixture.subsidiary.book),
     ];
     let report = fixture.run(FEBRUARY, &members);
     assert_eq!(value(&report.group.run.balance_sheet, "assets"), 116_000);
@@ -888,9 +894,9 @@ fn prior_foreign_income_pairs_keep_their_historical_translation_in_retained_earn
     assert_eq!(
         heads,
         [
-            fixture.group.book.head().unwrap(),
-            fixture.parent.book.head().unwrap(),
-            fixture.subsidiary.book.head().unwrap(),
+            book_head(&fixture.group.book),
+            book_head(&fixture.parent.book),
+            book_head(&fixture.subsidiary.book),
         ],
     );
     let mut replay = fixture.members(FEBRUARY, &february, [Some(heads[1]), Some(heads[2])]);
@@ -959,7 +965,7 @@ fn later_reversal_preserves_opening_pair_carry_and_refuses_a_new_fx_mismatch() {
         .rate(4, 5, day(2, 28), FxRatePurpose::PeriodAverage);
     february[1].translation.as_mut().unwrap().average_rate = changed_average;
     let members = fixture.members(FEBRUARY, &february, [None, None]);
-    let head = fixture.group.book.head().unwrap();
+    let head = book_head(&fixture.group.book);
     let refusal = fixture
         .group
         .book
@@ -967,7 +973,7 @@ fn later_reversal_preserves_opening_pair_carry_and_refuses_a_new_fx_mismatch() {
         .unwrap()
         .unwrap_err();
     assert!(refusal.to_string().contains("residual"), "{refusal}");
-    assert_eq!(fixture.group.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.group.book), head);
 }
 
 #[test]
@@ -1016,7 +1022,7 @@ fn gross_native_coverage_rejects_omitted_roots_even_when_the_account_nets_to_zer
         ),
         (1, -1)
     );
-    let before = fixture.parent.book.head().unwrap();
+    let before = book_head(&fixture.parent.book);
     fixture
         .parent
         .small_foreign("another-root", "cash", "receivable");
@@ -1099,9 +1105,9 @@ fn intrinsic_closing_attributes_current_foreign_income_to_retained_equity_and_pi
     fixture.parent.close_income("parent-first-close");
     fixture.subsidiary.close_income("subsidiary-first-close");
     let heads = [
-        fixture.group.book.head().unwrap(),
-        fixture.parent.book.head().unwrap(),
-        fixture.subsidiary.book.head().unwrap(),
+        book_head(&fixture.group.book),
+        book_head(&fixture.parent.book),
+        book_head(&fixture.subsidiary.book),
     ];
     let members = fixture.members(DECEMBER, &selections, [Some(heads[1]), Some(heads[2])]);
     let report = fixture.run(DECEMBER, &members);
@@ -1181,9 +1187,9 @@ fn intrinsic_closing_attributes_current_foreign_income_to_retained_equity_and_pi
     let error = verify(&file).unwrap_err();
     assert_eq!(error.predicate, "multi_book_sources", "{error}");
     assert_eq!(error.coordinates.pair_id.as_deref(), Some("closed-fee"));
-    assert_eq!(fixture.group.book.head().unwrap(), heads[0]);
-    assert_eq!(fixture.parent.book.head().unwrap(), heads[1]);
-    assert_eq!(fixture.subsidiary.book.head().unwrap(), heads[2]);
+    assert_eq!(book_head(&fixture.group.book), heads[0]);
+    assert_eq!(book_head(&fixture.parent.book), heads[1]);
+    assert_eq!(book_head(&fixture.subsidiary.book), heads[2]);
     let fee = &report.intercompany[0];
     assert_eq!((fee.left.stock_net, fee.right.stock_net), (0, 0));
     assert_eq!(
@@ -1229,9 +1235,9 @@ fn intrinsic_closing_attributes_current_foreign_income_to_retained_equity_and_pi
     assert_eq!(
         heads,
         [
-            fixture.group.book.head().unwrap(),
-            fixture.parent.book.head().unwrap(),
-            fixture.subsidiary.book.head().unwrap()
+            book_head(&fixture.group.book),
+            book_head(&fixture.parent.book),
+            book_head(&fixture.subsidiary.book)
         ]
     );
 
@@ -1375,14 +1381,14 @@ fn intrinsic_closing_refuses_different_retained_routes_and_netted_gross_attribut
     let selected = wrong.selections(&[wrong.pair("wrong-route-fee", left, 1, right, 0)]);
     wrong.parent.configure_closing("capital");
     wrong.parent.close_income("wrong-equity-close");
-    let before = wrong.parent.book.head().unwrap();
+    let before = book_head(&wrong.parent.book);
     assert!(
         wrong
             .parent
             .refuses(DECEMBER, &selected[0])
             .contains("original route map")
     );
-    assert_eq!(wrong.parent.book.head().unwrap(), before);
+    assert_eq!(book_head(&wrong.parent.book), before);
 
     let mut netted = Fixture::new_in_month("CAD", false, 12);
     let left = netted
@@ -1400,7 +1406,7 @@ fn intrinsic_closing_refuses_different_retained_routes_and_netted_gross_attribut
     netted.parent.close_income("parent-netted-close");
     netted.subsidiary.close_income("subsidiary-netted-close");
     let members = netted.members(DECEMBER, &selected, [None, None]);
-    let before = netted.group.book.head().unwrap();
+    let before = book_head(&netted.group.book);
     let refusal = netted
         .group
         .book
@@ -1408,7 +1414,7 @@ fn intrinsic_closing_refuses_different_retained_routes_and_netted_gross_attribut
         .unwrap()
         .unwrap_err();
     assert!(refusal.to_string().contains("gross"), "{refusal}");
-    assert_eq!(netted.group.book.head().unwrap(), before);
+    assert_eq!(book_head(&netted.group.book), before);
 }
 
 #[test]
@@ -1536,9 +1542,9 @@ fn intrinsic_closing_refuses_mixed_foreign_current_income_without_mutation() {
         .reverse("mixed-subsidiary-reversal", right, day(12, 21));
     let members = fixture.members(DECEMBER, &selections, [None, None]);
     let heads = [
-        fixture.group.book.head().unwrap(),
-        fixture.parent.book.head().unwrap(),
-        fixture.subsidiary.book.head().unwrap(),
+        book_head(&fixture.group.book),
+        book_head(&fixture.parent.book),
+        book_head(&fixture.subsidiary.book),
     ];
     let refusal = fixture
         .group
@@ -1553,9 +1559,9 @@ fn intrinsic_closing_refuses_mixed_foreign_current_income_without_mutation() {
     assert_eq!(
         heads,
         [
-            fixture.group.book.head().unwrap(),
-            fixture.parent.book.head().unwrap(),
-            fixture.subsidiary.book.head().unwrap()
+            book_head(&fixture.group.book),
+            book_head(&fixture.parent.book),
+            book_head(&fixture.subsidiary.book)
         ]
     );
 
@@ -1589,7 +1595,7 @@ fn intrinsic_closing_refuses_mixed_foreign_current_income_without_mutation() {
     let selected =
         unrelated.selections(&[unrelated.pair("after-external-close", left, 1, right, 0)]);
     let members = unrelated.members(DECEMBER, &selected, [None, None]);
-    let before = unrelated.group.book.head().unwrap();
+    let before = book_head(&unrelated.group.book);
     let refusal = unrelated
         .group
         .book
@@ -1600,5 +1606,5 @@ fn intrinsic_closing_refuses_mixed_foreign_current_income_without_mutation() {
         refusal.to_string().contains("current") && refusal.to_string().contains("clos"),
         "{refusal}"
     );
-    assert_eq!(unrelated.group.book.head().unwrap(), before);
+    assert_eq!(book_head(&unrelated.group.book), before);
 }

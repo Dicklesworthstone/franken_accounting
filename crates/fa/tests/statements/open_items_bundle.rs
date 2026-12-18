@@ -105,7 +105,7 @@ fn native_open_item_bundles_recompute_applications_and_reversal_parity_at_each_f
             5_000,
         )
         .entry_ref();
-    let mut frontiers = vec![(fixture.book.head().unwrap(), Some(10_000), None)];
+    let mut frontiers = vec![(book_head(&fixture.book), Some(10_000), None)];
     let receipt = collect(
         &mut fixture,
         b"open-collection",
@@ -376,7 +376,7 @@ fn open_item_bundle_production_requires_current_read_and_produce_authority() {
         .certificate;
     for operations in [&["read"][..], &["produce"][..]] {
         let capability = Capability::embedded(PRINCIPAL, operations).unwrap();
-        let before = fixture.book.head().unwrap();
+        let before = book_head(&fixture.book);
         assert!(
             fixture
                 .book
@@ -384,6 +384,6 @@ fn open_item_bundle_production_requires_current_read_and_produce_authority() {
                 .unwrap()
                 .is_err()
         );
-        assert_eq!(fixture.book.head().unwrap(), before);
+        assert_eq!(book_head(&fixture.book), before);
     }
 }

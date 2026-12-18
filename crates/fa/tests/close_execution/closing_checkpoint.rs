@@ -174,7 +174,7 @@ fn closing_checkpoint_combined_review_survives_retention_and_replays_the_origina
         .unwrap()
         .unwrap();
     let producer = cap(CLOSER, &["read", "produce"]);
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert!(
         f.book
             .execute_close_task(
@@ -188,13 +188,13 @@ fn closing_checkpoint_combined_review_survives_retention_and_replays_the_origina
             .unwrap()
             .is_err()
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     let original = f
         .book
         .certify_close_run_rehearsal(CLOSER, &producer, "year-end")
         .unwrap()
         .unwrap();
-    assert_eq!(f.book.head().unwrap(), before, "rehearsal is read-only");
+    assert_eq!(book_head(&f.book), before, "rehearsal is read-only");
     let verification = &original.report.tasks[1].outcome;
     let CloseTaskRehearsalOutcome::VerifiedYearEndClose {
         source_digest: original_exact,
@@ -313,7 +313,7 @@ fn closing_checkpoint_preflight_refuses_unclosed_draft_before_any_live_promotion
             ),
         ],
     );
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let refusal = f
         .book
         .close_run_rehearsal(CLOSER, &closer(), "late")
@@ -329,7 +329,7 @@ fn closing_checkpoint_preflight_refuses_unclosed_draft_before_any_live_promotion
         matches!(refused.stop, Some(CloseRunStop::Refused { ref task, .. }) if task == "verify")
     );
     assert!(refused.completed.is_empty());
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert!(
         refused
             .run
@@ -446,7 +446,7 @@ fn closing_checkpoint_review_binds_offsetting_activity_outside_the_selected_run_
         current.is_green() && !current.needs_reclose,
         "net nominal amounts still close"
     );
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert_eq!(
         f.book
             .execute_reviewed_close_run(
@@ -461,7 +461,7 @@ fn closing_checkpoint_review_binds_offsetting_activity_outside_the_selected_run_
             .code,
         fa_journal::refusal::code::PLAN_INVALIDATED
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert_eq!(
         f.book
             .replay_close_run_rehearsal(CLOSER, &producer, &original.certificate)

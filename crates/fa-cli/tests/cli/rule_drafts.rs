@@ -27,6 +27,11 @@ fn open(book: &Path) -> fa::Book {
     fa::Book::open_dir(book, keys, fa::Entropy::deterministic(0xc34)).unwrap()
 }
 
+fn book_head(book: &Path) -> fgdb_types::CommitSeq {
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    open(book).head(&read_cap).unwrap().unwrap()
+}
+
 fn activate(book: &Path, dir: &Path, version: u32, from: &str) -> String {
     activate_source(book, dir, version, from, SOURCE)
 }
@@ -570,7 +575,7 @@ fn selected_rule_and_business_aliases_retain_one_agent_draft_for_independent_pro
         .unwrap();
     assert_eq!(published, reviewed);
     assert_eq!(Some(i128::from(at.0)), int(&promoted, "recorded_at"));
-    let head = open(&book).head().unwrap();
+    let head = book_head(&book);
     let retry = doc(&ok(
         &book,
         &[
@@ -585,7 +590,7 @@ fn selected_rule_and_business_aliases_retain_one_agent_draft_for_independent_pro
     ));
     assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
     assert_eq!(int(&retry, "recorded_at"), int(&promoted, "recorded_at"));
-    assert_eq!(open(&book).head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     Ok(())
 }
 
@@ -635,7 +640,7 @@ fn selected_rule_draft_promotion_refuses_a_new_activation_even_with_equal_legs()
     // still binds v1. Promotion must not silently substitute the active v2.
     let replacement = activate(&book, &dir, 2, "2026-03-10");
     assert_ne!(replacement, digest);
-    let head = open(&book).head().unwrap();
+    let head = book_head(&book);
     let (code, out, err) = fa(
         Some(&book),
         &[
@@ -654,7 +659,7 @@ fn selected_rule_draft_promotion_refuses_a_new_activation_even_with_equal_legs()
         "{out}\n{err}"
     );
     assert!(out.contains("not in force"), "{out}");
-    assert_eq!(open(&book).head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     assert_eq!(
         open(&book)
             .draft(
@@ -746,14 +751,14 @@ fn rule_draft_option_conflicts_refuse_before_reading_sources() -> std::io::Resul
             "--dry-run",
         ],
     ];
-    let head = open(&book).head().unwrap();
+    let head = book_head(&book);
     for mut args in cases {
         args.push("--yes");
         args.push("--json");
         let (code, out, err) = fa(Some(&book), &args);
         assert_eq!(code, 2, "{args:?}\n{out}\n{err}");
         assert!(text(&doc(&out), "message").contains("--draft"), "{out}");
-        assert_eq!(open(&book).head().unwrap(), head);
+        assert_eq!(book_head(&book), head);
         assert!(!path.exists());
     }
     Ok(())

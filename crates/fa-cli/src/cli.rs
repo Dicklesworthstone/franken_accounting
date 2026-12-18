@@ -67,7 +67,9 @@ use book_setup::{book_cmd, book_dir, demo_cmd, req_str};
 pub(crate) use book_setup::{date_flag, hex, keys_path, named_book, parse_json, principal};
 mod books_io;
 use books_io::resolve_in;
-pub(crate) use books_io::{BookRef, BookSource, ReadSource};
+pub(crate) use books_io::{
+    BookRef, BookSource, ReadSource, RecordedSeqCheck, check_recorded_seq_not_future,
+};
 pub use books_io::{Books, Files, Stdin};
 mod bound_admission;
 use bound_admission::{
@@ -431,6 +433,9 @@ struct Said {
     warnings: Vec<String>,
     time_selection: Option<fa::InstantSelection>,
     authority: Option<Json>,
+    /// The launch-bound capability used to authorize coordinate head stamping
+    /// (Doctrine 8); absent on the unbound owner CLI.
+    stamp_capability: Option<Capability>,
     /// Explicit issuer-token disclosure only; never a launch-bound session.
     issuer_authority: Option<Json>,
     /// The launch template is Agent: trunk plans are rehearsals (FA-REF-013).
@@ -577,12 +582,23 @@ fn robot_line_with_actions(
     obj(envelope)
 }
 
+/// Capability used when stamping the envelope's head coordinate: the
+/// launch-bound session capability when bound, or the local owner's embedded
+/// read capability when unbound.
+fn stamp_capability(said: &RefCell<Said>) -> Result<Capability, Fail> {
+    if let Some(cap) = said.borrow().stamp_capability.clone() {
+        return Ok(cap);
+    }
+    Capability::embedded(VId(1), &["read"]).map_err(|e| Fail::Internal(e.to_string()))
+}
+
 /// Point `said`'s coordinate at `book`'s head now, keeping a narrowed
 /// effective selector (`all` otherwise).
-fn stamp(said: &RefCell<Said>, book: &Book) -> Result<(), Fail> {
-    let head = book.head()?;
+fn stamp(said: &RefCell<Said>, book: &impl ReadSource) -> Result<(), Fail> {
+    let cap = stamp_capability(said)?;
+    let head = book.head(&cap)??;
     said.borrow_mut().time_selection = None;
-    stamp_at(said, book, head);
+    stamp_at(said, book.book(), head);
     Ok(())
 }
 
@@ -646,6 +662,7 @@ impl Out {
         {
             let mut said = self.said.borrow_mut();
             said.authority = authority.map(LaunchAuthority::envelope_json);
+            said.stamp_capability = authority.map(|a| a.capability().clone());
             said.agent =
                 authority.is_some_and(|a| a.profile() == crate::authority::LaunchProfile::Agent);
             said.can_confirm = authority.is_some_and(LaunchAuthority::can_confirm);
@@ -709,10 +726,30 @@ impl Out {
 
     /// Point the envelope coordinate at `book`'s head now, keeping a
     /// narrowed effective selector (`all` otherwise). Every book a command
-    /// opens passes through here, and every write calls it again so the
-    /// coordinate names the head the write produced.
-    pub(crate) fn at_book(&self, book: &Book) -> Result<(), Fail> {
+    /// opens passes through here, and reads/writes refresh it under their
+    /// session capability (Doctrine 8).
+    pub(crate) fn at_book(&self, book: &impl ReadSource) -> Result<(), Fail> {
         stamp(&self.said, book)
+    }
+
+    /// Point the envelope coordinate at the sequence a write just produced.
+    /// A newly committed write (`!already_recorded`) stamps `recorded_at`
+    /// directly without re-reading head (the write itself may have reached the
+    /// capability's `expires_at` bound or revoked the caller's capability). An
+    /// idempotent replay (`already_recorded`) refreshes to the current
+    /// authorized head.
+    pub(crate) fn at_write(
+        &self,
+        book: &impl ReadSource,
+        recorded_at: CommitSeq,
+        already_recorded: bool,
+    ) -> Result<(), Fail> {
+        if !already_recorded {
+            self.said.borrow_mut().time_selection = None;
+            self.at_prefix(book.book(), recorded_at);
+            return Ok(());
+        }
+        self.at_book(book)
     }
 
     /// Publish an admitted report coordinate and preserve its TimeEvidence.

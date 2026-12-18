@@ -168,7 +168,8 @@ fn grouped_staging_rechecks_token_expiry_between_individual_publications() {
     // placing the head exactly at expiry before the second chunk is posted.
     // The holder matches the already-retained proposals; no proposal, source
     // document or approval is regenerated to accommodate this capability.
-    let before_issue = book.head().unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let before_issue = book.head(&read_cap).unwrap().unwrap();
     let expires_at = CommitSeq(before_issue.0 + 2);
     let secret = [0xb7; 32];
     let capability = Capability::new(
@@ -189,7 +190,10 @@ fn grouped_staging_rechecks_token_expiry_between_individual_publications() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(book.head().unwrap(), CommitSeq(before_issue.0 + 1));
+    assert_eq!(
+        book.head(&read_cap).unwrap().unwrap(),
+        CommitSeq(before_issue.0 + 1)
+    );
     let token = CapabilityToken::new("operator", capability, secret).unwrap();
     let authority =
         LaunchAuthority::from_operator_token(fixture.book.clone(), None, &token).unwrap();
@@ -622,7 +626,8 @@ fn grouped_staging_uses_forwarded_stdin_without_granting_daemon_file_access() {
     );
     assert_eq!(status, 2, "{captured:?}");
     assert!(captured.stdout.contains("--files-root"));
-    assert_eq!(i128::from(book.head().unwrap().0), before);
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert_eq!(i128::from(book.head(&read_cap).unwrap().unwrap().0), before);
     let (status, captured) = fa_cli::cli::run_for_daemon(
         &arguments("-"),
         &mut book,

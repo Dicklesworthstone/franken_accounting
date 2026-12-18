@@ -38,6 +38,12 @@ use fgdb_types::VId;
 
 const PRINCIPAL: VId = VId(1);
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&fa_policy::Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
@@ -656,7 +662,7 @@ fn report_families_match_reference_oracle_across_multiseed_campaign_and_kill_pla
             p1_invoices.push((inv_entry, u, inv_amt, inv_dims));
         }
 
-        let known_after_p1_seq = book.head().unwrap();
+        let known_after_p1_seq = book_head(&book);
         let known_after_p1_oracle = oracle.entries().len();
 
         // 2. Period 2 activity (within [p2.start, p2.end - 1]):
@@ -1017,7 +1023,7 @@ fn report_families_match_reference_oracle_across_multiseed_campaign_and_kill_pla
             });
         }
 
-        let head_seq = book.head().unwrap();
+        let head_seq = book_head(&book);
         let head_oracle = oracle.entries().len();
         let all_account_codes: Vec<String> =
             account_defs.iter().map(|(c, _)| (*c).to_string()).collect();

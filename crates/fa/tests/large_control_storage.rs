@@ -12,6 +12,12 @@ use fa_money::{Amount, Side, UnitRegistry};
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb_types::VId;
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&fa_policy::Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 #[test]
 fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
     let nonce = std::time::SystemTime::now()
@@ -137,7 +143,7 @@ fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
     };
     let intent = PostIntent::new(proposal, Vec::new()).unwrap();
     assert!(intent.canonical_bytes().unwrap().len() > 16 * 1024);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let reader = Capability::embedded(principal, &["read"]).unwrap();
     let baseline = book
         .trial_balance(&reader, std::slice::from_ref(&period))
@@ -149,7 +155,7 @@ fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
         .unwrap();
     assert!(ran.rehearsed.is_some());
     assert_eq!(ran.ordinal, 1);
-    assert_eq!(book.head().unwrap().0, before.0 + 1);
+    assert_eq!(book_head(&book).0, before.0 + 1);
     let retained_control = book
         .read_entry(&reader, ran.recorded.control_entry)
         .unwrap()
@@ -183,7 +189,7 @@ fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
     );
 
     let producer = Capability::embedded(principal, &["read", "produce"]).unwrap();
-    let certified_at = book.head().unwrap();
+    let certified_at = book_head(&book);
     let certified = book
         .certify_scenario_diff(
             principal,
@@ -194,7 +200,7 @@ fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(book.head().unwrap(), certified_at);
+    assert_eq!(book_head(&book), certified_at);
     assert_eq!(certified.report.intents, 1);
     assert_eq!(
         certified
@@ -208,7 +214,7 @@ fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
     book.retain_scenario_diff(principal, &producer, &certified.certificate)
         .unwrap()
         .unwrap();
-    let saved_at = book.head().unwrap();
+    let saved_at = book_head(&book);
     drop(book);
 
     let mut book = Book::open_dir(
@@ -217,7 +223,7 @@ fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
         Entropy::deterministic(237),
     )
     .unwrap();
-    assert_eq!(book.head().unwrap(), saved_at);
+    assert_eq!(book_head(&book), saved_at);
     assert_eq!(
         book.read_entry(&reader, ran.recorded.control_entry)
             .unwrap()
@@ -242,7 +248,7 @@ fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
     assert!(retry.rehearsed.is_none());
     assert_eq!(retry.recorded.control_entry, ran.recorded.control_entry);
     assert_eq!(retry.recorded.recorded_at, ran.recorded.recorded_at);
-    assert_eq!(book.head().unwrap(), saved_at);
+    assert_eq!(book_head(&book), saved_at);
     assert_eq!(
         book.trial_balance(&reader, &[period])
             .unwrap()

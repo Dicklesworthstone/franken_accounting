@@ -344,7 +344,7 @@ fn verify_fx_conversion(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         book.read_scope(principal, &capability)??;
         let (known_at, _) = known_at_flag(args, book, out, &capability)?;
-        reject_future_functional_prefix(book, known_at)?;
+        reject_future_functional_prefix(book, &capability, known_at)?;
         resolved_known_at = Some(known_at);
         Ok(())
     })?;
@@ -480,20 +480,33 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "verifying daily usage",
                 )?;
                 let (known_at, _) = known_at_flag(args, book, out, &capability)?;
-                if let Some(seq) = known_at {
-                    let head = book.head()?;
-                    if seq > head {
-                        return Err(Fail::Refusal(fa_journal::Refusal::new(
-                            fa_journal::refusal::code::STRUCTURE,
-                            fa_journal::exit::USAGE,
+                if let Some(seq) = known_at
+                    && let super::RecordedSeqCheck::BeyondHead(head) =
+                        super::check_recorded_seq_not_future(book, &capability, seq)?
+                {
+                    let (msg, fix) = match head {
+                        Some(head) => (
                             format!(
                                 "usage verification prefix {} exceeds the current head {}",
                                 seq.0, head.0
                             ),
-                            "plan §7.1 / §14.2 (usage is checked at one recorded prefix)",
                             format!("select a recorded sequence at or before {}", head.0),
-                        )));
-                    }
+                        ),
+                        None => (
+                            format!(
+                                "usage verification prefix {} exceeds the current head",
+                                seq.0
+                            ),
+                            "select a recorded sequence at or before the current head".to_string(),
+                        ),
+                    };
+                    return Err(Fail::Refusal(fa_journal::Refusal::new(
+                        fa_journal::refusal::code::STRUCTURE,
+                        fa_journal::exit::USAGE,
+                        msg,
+                        "plan §7.1 / §14.2 (usage is checked at one recorded prefix)",
+                        fix,
+                    )));
                 }
                 resolved_known_at = Some(known_at);
                 Ok(())
@@ -997,20 +1010,30 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
                 book.read_scope(principal, &capability)??;
                 let (known_at, _) = known_at_flag(args, book, out, &capability)?;
-                if let Some(seq) = known_at {
-                    let head = book.head()?;
-                    if seq > head {
-                        return Err(Fail::Refusal(fa_journal::Refusal::new(
-                            fa_journal::refusal::code::STRUCTURE,
-                            fa_journal::exit::USAGE,
+                if let Some(seq) = known_at
+                    && let super::RecordedSeqCheck::BeyondHead(head) =
+                        super::check_recorded_seq_not_future(book, &capability, seq)?
+                {
+                    let (msg, fix) = match head {
+                        Some(head) => (
                             format!(
                                 "verification prefix {} exceeds the book head {}",
                                 seq.0, head.0
                             ),
-                            "plan §7.1 (recorded prefixes)",
                             format!("verify at or before {}", head.0),
-                        )));
-                    }
+                        ),
+                        None => (
+                            format!("verification prefix {} exceeds the book head", seq.0),
+                            "verify at or before the current book head".to_string(),
+                        ),
+                    };
+                    return Err(Fail::Refusal(fa_journal::Refusal::new(
+                        fa_journal::refusal::code::STRUCTURE,
+                        fa_journal::exit::USAGE,
+                        msg,
+                        "plan §7.1 (recorded prefixes)",
+                        fix,
+                    )));
                 }
                 resolved_known_at = Some(known_at);
                 Ok(())

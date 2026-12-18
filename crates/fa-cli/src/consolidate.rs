@@ -124,18 +124,7 @@ pub(crate) fn consolidate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail
         if !certify {
             scope.admit_whole_book(seq)??;
         }
-        if let Some(seq) = seq {
-            let head = book.head()?;
-            if seq > head {
-                return Err(Fail::Refusal(fa_journal::Refusal::new(
-                    fa_journal::refusal::code::STRUCTURE,
-                    fa_journal::exit::USAGE,
-                    format!("known-at {} is beyond the book head {}", seq.0, head.0),
-                    "plan §7.5 (recorded/effective report coordinates)",
-                    "select a retained known-at frontier at or before the book head",
-                )));
-            }
-        }
+        crate::cli::reject_future_whole_book_prefix(book, &capability, seq)?;
         requested = Some(resolved);
         Ok(())
     })?;
@@ -1477,7 +1466,7 @@ fn recon_anchor(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let source = parent.replay_parent_trial_balance(&capability, &certificate)??;
             (source.book_id(), source.known_at())
         } else {
-            let head = parent.head()?;
+            let head = parent.head(&capability)??;
             let seq = match args.flag("--parent-known-at") {
                 Some(raw) => parse_parent_known_at(raw, head)?,
                 None => head,
@@ -1735,18 +1724,7 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             });
         }
         let at = known_at_read_flag(args, book, out, &capability)?.0;
-        if let Some(seq) = at {
-            let head = book.head()?;
-            if seq > head {
-                return Err(Fail::Refusal(fa_journal::Refusal::new(
-                    fa_journal::refusal::code::STRUCTURE,
-                    fa_journal::exit::USAGE,
-                    format!("known-at {} is beyond the book head {}", seq.0, head.0),
-                    "plan §7.5 (recorded/effective report coordinates)",
-                    "select a retained known-at frontier at or before the book head",
-                )));
-            }
-        }
+        crate::cli::reject_future_whole_book_prefix(book, &capability, at)?;
         known_at = Some(at);
         Ok(())
     })?;
@@ -1857,7 +1835,7 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 )??;
                 certificate
             } else {
-                let head = parent.head()?;
+                let head = parent.head(&capability)??;
                 let parent_seq = match args.flag("--parent-known-at") {
                     Some(raw) => parse_parent_known_at(raw, head)?,
                     None => head,

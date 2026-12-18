@@ -150,7 +150,7 @@ fn preview_open_draft(ctx: &mut Ctx<'_>, args: &Args, name: &str) -> Result<(), 
     let preview = book.preview_draft(&capability, name)??;
     let at = match &preview {
         Some(plan) => plan.snapshot_seq(),
-        None => book.head()?,
+        None => book.head(&capability)??,
     };
     let (count, digest, human) = match preview {
         Some(plan) => {

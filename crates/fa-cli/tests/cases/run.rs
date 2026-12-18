@@ -1758,7 +1758,12 @@ impl<'c> BookRun<'c> {
         }
         let native = native.ok_or("worksheet has no posted observations")?;
         Self::check_worksheet_entries(&native, spec, &evidence, &entries)?;
-        let head = native.head().map_err(|error| error.to_string())?;
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"])
+            .map_err(|error| error.to_string())?;
+        let head = native
+            .head(&read_cap)
+            .map_err(|error| error.to_string())?
+            .map_err(|refusal| refusal.to_string())?;
         for &(observed, recorded, expected) in &frontiers {
             let earlier = Self::commingled_cash(&native, &spec.cash_account, observed, recorded)?;
             if earlier != expected {

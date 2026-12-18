@@ -53,6 +53,12 @@ fn day(year: i32, month: u8, day: u8) -> DateDay {
     DateDay::from_ymd(year, month, day).unwrap()
 }
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&fa_policy::Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn account(code: &str, name: &str, account_type: AccountType) -> AccountSpec {
     AccountSpec {
         code: code.into(),
@@ -297,7 +303,7 @@ fn historical_stock_carries_prior_year_earnings_while_income_selects_period_acti
     ] {
         fixture.transfer(day(2026, 1, 15), key, unit, accounts, amount);
     }
-    let at = fixture.book.head().unwrap();
+    let at = book_head(&fixture.book);
     let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let stock = fixture
         .book
@@ -321,7 +327,7 @@ fn historical_stock_carries_prior_year_earnings_while_income_selects_period_acti
     assert_eq!(stock.known_at, at.0);
     assert_eq!(income.known_at, at.0);
     assert_eq!(
-        fixture.book.head().unwrap(),
+        book_head(&fixture.book),
         at,
         "statement reads append nothing"
     );
@@ -367,12 +373,12 @@ fn retained_comparatives_replay_after_later_and_backdated_postings() {
     fixture.transfer(day(2026, 1, 15), b"jan-sale", usd, ("1000", "4000"), 300);
     fixture.transfer(day(2026, 2, 15), b"feb-sale", usd, ("1000", "4000"), 500);
     fixture.transfer(day(2026, 2, 15), b"feb-cost", usd, ("6000", "1000"), 40);
-    let at = fixture.book.head().unwrap();
+    let at = book_head(&fixture.book);
     let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let mut saved = Vec::new();
     for name in ["balance-sheet", "income-statement"] {
         let chosen = selection(name, FEBRUARY, JANUARY);
-        let before_read = fixture.book.head().unwrap();
+        let before_read = book_head(&fixture.book);
         let certified = fixture
             .book
             .certify_statement(&read, chosen.clone(), Some(at))
@@ -421,7 +427,7 @@ fn retained_comparatives_replay_after_later_and_backdated_postings() {
             certified.statement
         );
         assert_eq!(
-            fixture.book.head().unwrap(),
+            book_head(&fixture.book),
             before_read,
             "certification and replay are reads"
         );
@@ -453,7 +459,7 @@ fn retained_comparatives_replay_after_later_and_backdated_postings() {
                 .unwrap(),
             retained
         );
-        assert_eq!(fixture.book.head().unwrap(), retained.recorded_at);
+        assert_eq!(book_head(&fixture.book), retained.recorded_at);
         saved.push((certified, bytes, retained));
     }
     fixture.transfer(
@@ -485,7 +491,7 @@ fn retained_comparatives_replay_after_later_and_backdated_postings() {
         ("1000", "4000"),
         25,
     );
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     for (certified, original_bytes, retained) in saved {
         assert_eq!(
             fixture
@@ -530,7 +536,7 @@ fn retained_comparatives_replay_after_later_and_backdated_postings() {
         }
     }
     assert_eq!(
-        fixture.book.head().unwrap(),
+        book_head(&fixture.book),
         head,
         "historical replay never republishes a report"
     );
@@ -612,7 +618,7 @@ fn large_retained_certificate_survives_reopen_as_native_fragments_without_a_blob
         Entropy::deterministic(u64::from(seed)),
     )
     .unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     assert_eq!(head, retained.recorded_at);
     let loaded = book
         .read_certificate(&read, &retained.digest)
@@ -641,11 +647,7 @@ fn large_retained_certificate_survives_reopen_as_native_fragments_without_a_blob
         .unwrap(),
         retained
     );
-    assert_eq!(
-        book.head().unwrap(),
-        head,
-        "an exact retry publishes nothing"
-    );
+    assert_eq!(book_head(&book), head, "an exact retry publishes nothing");
     // Missing, rewritten, restored and late fragments (and the no-repair rule
     // for each) are exercised against real native rows in
     // crates/fa/src/certificate_store/tests.rs; the legacy external-blob read
@@ -658,7 +660,7 @@ fn reservations_do_not_change_statements_and_resolution_posts_use_their_own_peri
     let usd = fixture.usd;
     fixture.transfer(day(2026, 1, 10), b"capital", usd, ("1000", "3000"), 1_000);
     fixture.transfer(day(2026, 1, 15), b"sale", usd, ("1000", "4000"), 300);
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
     let mut saved = Vec::new();
     for name in ["balance-sheet", "income-statement"] {
@@ -682,7 +684,7 @@ fn reservations_do_not_change_statements_and_resolution_posts_use_their_own_peri
         disposition: None,
     });
     let hold = fixture.commit(pending).entry_ref();
-    let held_at = fixture.book.head().unwrap();
+    let held_at = book_head(&fixture.book);
     assert_eq!(
         fixture
             .book
@@ -728,7 +730,7 @@ fn reservations_do_not_change_statements_and_resolution_posts_use_their_own_peri
         }),
     });
     let posted = fixture.commit(resolution);
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     assert_eq!(
         fixture
             .book
@@ -791,7 +793,7 @@ fn historical_zero_leaf_mappings_survive_a_later_covered_chart_extension() {
     fixture.transfer(day(2026, 1, 15), b"sale", usd, ("1000", "4000"), 120);
     fixture.transfer(day(2026, 1, 15), b"expense", usd, ("6000", "1000"), 20);
     let chosen = selection("income-statement", JANUARY, DECEMBER);
-    let at = fixture.book.head().unwrap();
+    let at = book_head(&fixture.book);
     let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let certified = fixture
         .book
@@ -920,7 +922,7 @@ fn historical_zero_leaf_mappings_survive_a_later_covered_chart_extension() {
             .certificate,
         loaded
     );
-    assert_eq!(fixture.book.head().unwrap(), added.recorded_at);
+    assert_eq!(book_head(&fixture.book), added.recorded_at);
 }
 
 #[test]
@@ -928,7 +930,7 @@ fn invalid_plain_and_certified_selections_refuse_without_changing_the_book() {
     let mut fixture = Fixture::new(0x95);
     let usd = fixture.usd;
     fixture.transfer(day(2026, 1, 15), b"sale", usd, ("1000", "4000"), 120);
-    let at = fixture.book.head().unwrap();
+    let at = book_head(&fixture.book);
     let valid = selection("income-statement", JANUARY, DECEMBER);
     let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let before = fixture
@@ -958,7 +960,7 @@ fn invalid_plain_and_certified_selections_refuse_without_changing_the_book() {
             assert_eq!(refusal.exit, fa_journal::exit::REFUSAL);
         }
         assert_eq!(
-            fixture.book.head().unwrap(),
+            book_head(&fixture.book),
             at,
             "a rejected report appends nothing"
         );
@@ -997,7 +999,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
         periods: vec![FEBRUARY.into()],
         comparative: Vec::new(),
     };
-    let at = fixture.book.head().unwrap();
+    let at = book_head(&fixture.book);
     let certified = fixture
         .book
         .certify_statement(&reader, chosen.clone(), Some(at))
@@ -1041,7 +1043,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
         plan
     );
     let digest = plan.proposal_digest(fixture.book.context()).unwrap();
-    let planned_at = fixture.book.head().unwrap();
+    let planned_at = book_head(&fixture.book);
 
     // Authority and segregation of duties, each refused before a write.
     let no_close = Capability::embedded(PRINCIPAL, &["read", "post"]).unwrap();
@@ -1073,7 +1075,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
         "an issuance needs one approval"
     );
     assert_eq!(
-        fixture.book.head().unwrap(),
+        book_head(&fixture.book),
         planned_at,
         "planning and refusals write nothing"
     );
@@ -1096,7 +1098,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
         "FA-REF-008",
         "the planner cannot approve its own issuance"
     );
-    let approved_at = fixture.book.head().unwrap();
+    let approved_at = book_head(&fixture.book);
     // A plan whose issuance its certificate does not state.
     let mut forged = plan.clone();
     forged.issuance.certified_at = CommitSeq(at.0 + 1);
@@ -1128,7 +1130,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
         code::NOT_ISSUABLE
     );
     assert_eq!(
-        fixture.book.head().unwrap(),
+        book_head(&fixture.book),
         approved_at,
         "refusals write nothing"
     );
@@ -1148,7 +1150,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
     assert_eq!(issued.record.issuance, plan.issuance);
     assert_eq!(issued.record.approvals, 1);
     assert_eq!(issued.record.principal, PRINCIPAL);
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     assert_eq!(head, issued.record.recorded_at);
     // The same plan again returns the recorded issuance and writes nothing.
     let again = fixture
@@ -1158,7 +1160,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
         .unwrap();
     assert!(again.already_recorded);
     assert_eq!(again.record, issued.record);
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 
     // The recorded approval transcript is part of the successful intent.
     // Omitting it cannot turn a different request into a lost-ack retry.
@@ -1171,7 +1173,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
             .code,
         code::IDEMPOTENCY_CONFLICT
     );
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 
     // As originally reported is the issued certificate's coordinate, and the
     // statement there is the issued statement, byte for byte; as currently
@@ -1732,7 +1734,7 @@ fn xbrl_activity_omits_foreign_pending_only_rows_and_requires_read_authority() {
         disposition: None,
     });
     fixture.commit(pending);
-    let at = fixture.book.head().unwrap();
+    let at = book_head(&fixture.book);
     let reader = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let inputs = fixture
         .book

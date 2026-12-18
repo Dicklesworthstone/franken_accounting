@@ -24,6 +24,12 @@ fn spec() -> BookSpec {
     }
 }
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn book() -> Book {
     Book::create_memory(
         BookKeys::for_development(71),
@@ -54,7 +60,7 @@ fn reopened_book_acknowledges_the_checkpoint_it_published() {
     drop(book);
 
     let mut book = Book::open_dir(&dir, keys.clone(), Entropy::deterministic(72)).unwrap();
-    assert_eq!(book.head().unwrap(), through);
+    assert_eq!(book_head(&book), through);
     assert!(
         !book
             .has_delta_since(&read, receipt.observed_at)
@@ -72,7 +78,7 @@ fn reopened_book_acknowledges_the_checkpoint_it_published() {
     };
     assert_eq!(stored.state.through_seq, through);
     assert_eq!(stored.recorded_at, CommitSeq(through.0 + 1));
-    assert_eq!(reopened.head().unwrap(), stored.recorded_at);
+    assert_eq!(book_head(&reopened), stored.recorded_at);
     let published = acknowledgment
         .expect("durable checkpoint must be acknowledged")
         .unwrap();
@@ -101,7 +107,7 @@ fn recorded_access_events_reach_signed_checkpoints_and_complete_offline_proofs()
     let mut book = book();
     let producer = Capability::embedded(PRINCIPAL, &["read", "produce"]).unwrap();
     let witness = Capability::embedded(PRINCIPAL, &["witness"]).unwrap();
-    let first_head = book.head().unwrap();
+    let first_head = book_head(&book);
     let first_record = access("statement", &producer);
     let first = book.record_access(&first_record).unwrap().unwrap();
     assert_eq!(first.observed_at, first_head);
@@ -211,7 +217,7 @@ fn recorded_access_events_reach_signed_checkpoints_and_complete_offline_proofs()
 
     // These exports and the direct log read do not invent additional records;
     // the session layer, not proof construction, owns access-attempt recording.
-    assert_eq!(book.head().unwrap(), new.stored.recorded_at);
+    assert_eq!(book_head(&book), new.stored.recorded_at);
     fa_verify::verify_inclusion(&inclusion.bytes, &trusted_old)
         .expect("later reads and checkpoints preserve the earlier proof");
 }

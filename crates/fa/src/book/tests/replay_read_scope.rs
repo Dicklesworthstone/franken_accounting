@@ -9,6 +9,11 @@ use std::collections::BTreeMap;
 const HOLDER: VId = VId(70);
 const ISSUER: VId = VId(71);
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    let cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&cap).unwrap().unwrap()
+}
+
 struct Fixture {
     source: Book,
     replay: Book,
@@ -23,7 +28,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let (mut source, unit, day, original) = certified_fixture();
-        let fork = source.head().unwrap();
+        let fork = book_head(&source);
         source
             .open_scenario(
                 Capability::embedded(VId(1), &["post"]).unwrap(),
@@ -66,7 +71,7 @@ impl Fixture {
             .unwrap()
             .unwrap();
         assert_eq!(scenario.view.body.fork_at, fork);
-        assert!(source.head().unwrap() > fork);
+        assert!(book_head(&source) > fork);
         Self {
             source,
             replay: scenario.book,
@@ -105,8 +110,8 @@ fn bound_reader(book: Id128, holder: VId, secret: u8) -> Capability {
 fn postfork_holder_bound_reader_reads_only_replay_data_without_importing_authority() {
     let f = Fixture::new();
     let periods = vec!["FY2026-P03".into()];
-    let before_source = f.source.head().unwrap();
-    let before_replay = f.replay.head().unwrap();
+    let before_source = book_head(&f.source);
+    let before_replay = book_head(&f.replay);
     let reader_bytes = f.reader.canonical_bytes().unwrap();
     let reader_commitment = f.reader.commitment().unwrap();
     assert!(
@@ -186,7 +191,7 @@ fn postfork_holder_bound_reader_reads_only_replay_data_without_importing_authori
         .collect();
     assert_eq!(valued, native, "base-currency replay is valued at par");
     assert_eq!(functional.base_unit, f.unit);
-    assert_eq!(functional.known_at, f.replay.head().unwrap());
+    assert_eq!(functional.known_at, book_head(&f.replay));
 
     let summary_request = SummaryRequest {
         selection: TrialBalanceSelection::Periods(periods.clone()),
@@ -228,8 +233,8 @@ fn postfork_holder_bound_reader_reads_only_replay_data_without_importing_authori
             .unwrap()
             .unwrap(),
     );
-    assert_eq!(f.source.head().unwrap(), before_source);
-    assert_eq!(f.replay.head().unwrap(), before_replay);
+    assert_eq!(book_head(&f.source), before_source);
+    assert_eq!(book_head(&f.replay), before_replay);
     assert!(
         f.replay
             .issued_capability(&f.issuer, &reader_commitment)
@@ -317,7 +322,7 @@ fn replay_scope_rejects_unissued_wrong_holder_foreign_book_and_incomplete_reach(
         ),
         (
             "known-at",
-            owner.clone().known_at_most(f.source.head().unwrap()),
+            owner.clone().known_at_most(book_head(&f.source)),
         ),
         (
             "book",
@@ -325,9 +330,9 @@ fn replay_scope_rejects_unissued_wrong_holder_foreign_book_and_incomplete_reach(
         ),
     ];
     let before = (
-        f.source.head().unwrap(),
-        f.replay.head().unwrap(),
-        foreign.head().unwrap(),
+        book_head(&f.source),
+        book_head(&f.replay),
+        book_head(&foreign),
     );
     for (case, capability) in cases {
         assert_eq!(
@@ -342,9 +347,9 @@ fn replay_scope_rejects_unissued_wrong_holder_foreign_book_and_incomplete_reach(
     }
     assert_eq!(
         (
-            f.source.head().unwrap(),
-            f.replay.head().unwrap(),
-            foreign.head().unwrap()
+            book_head(&f.source),
+            book_head(&f.replay),
+            book_head(&foreign)
         ),
         before
     );
@@ -447,7 +452,7 @@ fn public_scenario_reads_admit_current_whole_book_authority_before_lookup() {
         .unwrap()
         .unwrap();
 
-    let head = f.source.head().unwrap();
+    let head = book_head(&f.source);
     for (capability, expected) in [(&narrow, "FA-REF-011"), (&f.reader, "FA-REF-023")] {
         for name in ["late-reader", "no-such-scenario"] {
             let result = f.source.materialize_scenario(capability, name).unwrap();
@@ -466,7 +471,7 @@ fn public_scenario_reads_admit_current_whole_book_authority_before_lookup() {
             );
         }
     }
-    assert_eq!(f.source.head().unwrap(), head);
+    assert_eq!(book_head(&f.source), head);
 }
 
 #[test]
@@ -504,7 +509,7 @@ fn async_scenario_inventory_requires_current_whole_book_read() {
         .unwrap()
         .unwrap();
 
-    let head = f.source.head().unwrap();
+    let head = book_head(&f.source);
     with_store!(&f.source.store, core => {
         for (capability, expected) in [(&narrow, "FA-REF-011"), (&f.reader, "FA-REF-023")] {
             for name in ["late-reader", "no-such-scenario"] {
@@ -517,13 +522,13 @@ fn async_scenario_inventory_requires_current_whole_book_read() {
             assert_eq!(core.scenarios(&cx, capability).unwrap().unwrap_err().code, expected);
         }
     });
-    assert_eq!(f.source.head().unwrap(), head);
+    assert_eq!(book_head(&f.source), head);
 }
 
 #[test]
 fn raw_history_replay_requires_current_whole_book_read_before_observing_either_book() {
     let mut f = Fixture::new();
-    let prefix = f.replay.head().unwrap();
+    let prefix = book_head(&f.replay);
     let (scratch, map) = f
         .source
         .replay_into_scratch(
@@ -565,7 +570,7 @@ fn raw_history_replay_requires_current_whole_book_read_before_observing_either_b
     f.issue(&narrow, b"limited-raw-history-replay");
     // A recorded-prefix caveat cannot authorize the HEAD operation even
     // while it covers every sequence currently in the book.
-    let cap_at = CommitSeq(f.source.head().unwrap().0 + 10);
+    let cap_at = CommitSeq(book_head(&f.source).0 + 10);
     let pinned = bound_reader(f.source.context().book_id, VId(80), 80).known_at_most(cap_at);
     f.issue(&pinned, b"pinned-raw-history-replay");
     f.source
@@ -578,7 +583,7 @@ fn raw_history_replay_requires_current_whole_book_read_before_observing_either_b
         )
         .unwrap()
         .unwrap();
-    let before = (f.source.head().unwrap(), scratch.head().unwrap());
+    let before = (book_head(&f.source), book_head(&scratch));
     assert!(before.0 < cap_at);
     for (capability, expected) in [
         (&narrow, "FA-REF-011"),
@@ -609,17 +614,17 @@ fn raw_history_replay_requires_current_whole_book_read_before_observing_either_b
             );
         }
     }
-    assert_eq!((f.source.head().unwrap(), scratch.head().unwrap()), before);
+    assert_eq!((book_head(&f.source), book_head(&scratch)), before);
 }
 
 #[test]
 fn replay_authority_expires_at_the_current_source_head_not_the_historical_target() {
     let mut f = Fixture::new();
-    let expiry = CommitSeq(f.source.head().unwrap().0 + 2);
+    let expiry = CommitSeq(book_head(&f.source).0 + 2);
     let expiring = bound_reader(f.source.context().book_id, VId(76), 76).expiring_at(expiry);
     f.issue(&expiring, b"expiring-scenario-reader");
-    assert!(f.source.head().unwrap() < expiry);
-    assert!(f.replay.head().unwrap() < expiry);
+    assert!(book_head(&f.source) < expiry);
+    assert!(book_head(&f.replay) < expiry);
     {
         let scope = f
             .source
@@ -634,9 +639,9 @@ fn replay_authority_expires_at_the_current_source_head_not_the_historical_target
                 .is_some()
         );
     }
-    let before_replay = f.replay.head().unwrap();
+    let before_replay = book_head(&f.replay);
     certificate_tick(&mut f.source, 1_000, true);
-    assert!(f.source.head().unwrap() >= expiry);
+    assert!(book_head(&f.source) >= expiry);
     assert_eq!(
         f.source
             .read_scope_for_replay(&f.replay, expiring.holder(), &expiring)
@@ -645,6 +650,6 @@ fn replay_authority_expires_at_the_current_source_head_not_the_historical_target
             .code,
         "FA-REF-014"
     );
-    assert_eq!(f.replay.head().unwrap(), before_replay);
+    assert_eq!(book_head(&f.replay), before_replay);
     assert!(before_replay < expiry);
 }

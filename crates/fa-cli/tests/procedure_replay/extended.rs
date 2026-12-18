@@ -48,9 +48,11 @@ fn extended_analytics_replay_from_retained_handles_files_and_stdin_after_new_evi
     );
     let keys = BookKeys::load(&path.join("book.keys")).unwrap();
     let head = || {
+        let cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         Book::open_dir(&path, keys.clone(), Entropy::production())
             .unwrap()
-            .head()
+            .head(&cap)
+            .unwrap()
             .unwrap()
     };
     let (certificates, original_at) = {

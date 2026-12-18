@@ -535,7 +535,7 @@ fn issued_custom_case_comparisons_preserve_exact_sources_and_require_all_origina
             opening_selection.presentation,
             original_selection.presentation
         );
-        let before_read = book.head().unwrap();
+        let before_read = book_head(&book);
         let difference = book
             .case_statement_diff(PRINCIPAL, &read, question)
             .unwrap()
@@ -547,7 +547,7 @@ fn issued_custom_case_comparisons_preserve_exact_sources_and_require_all_origina
                 .any(|line| line.code == "assets" && line.delta == [51, 0])
         );
         assert_eq!(
-            book.head().unwrap(),
+            book_head(&book),
             before_read,
             "Read-only comparison does not publish"
         );
@@ -597,7 +597,7 @@ fn issued_custom_case_comparisons_preserve_exact_sources_and_require_all_origina
         let mut omitted = comparisons.clone();
         omitted.retain(|digest| digest != certified.certificate.digest());
         assert_eq!(omitted.len() + 1, comparisons.len());
-        let head = book.head().unwrap();
+        let head = book_head(&book);
         assert_eq!(
             book.disclose_case(
                 disclose.clone(),
@@ -612,7 +612,7 @@ fn issued_custom_case_comparisons_preserve_exact_sources_and_require_all_origina
             .code,
             code::CASE_STATEMENT_DIFF
         );
-        assert_eq!(book.head().unwrap(), head);
+        assert_eq!(book_head(&book), head);
         let mut changed_presentation = question.clone();
         let ReportSelection::CustomStatement(selection) =
             &mut changed_presentation.request.selection
@@ -674,7 +674,7 @@ fn issued_custom_case_comparisons_preserve_exact_sources_and_require_all_origina
 fn an_issued_stock_layout_without_an_opening_version_cannot_silently_drop_that_comparison() {
     let (mut book, _) = posted_custom_case(0xe3, false, day(2025, 12, 1), false, false);
     let read = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let refusal = book
         .case_statement_diff_requests(PRINCIPAL, &read, 1, None)
         .unwrap()
@@ -685,7 +685,7 @@ fn an_issued_stock_layout_without_an_opening_version_cannot_silently_drop_that_c
             .contains("no approved version at opening period"),
         "{refusal:?}"
     );
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
 }
 
 #[test]
@@ -700,7 +700,7 @@ fn an_unmapped_zero_balance_account_cannot_disappear_from_the_original_custom_ca
         .iter()
         .find(|question| !question.opening && question.request.selection == source.selection)
         .unwrap();
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     assert!(
         book.case_statement_diff(PRINCIPAL, &read, question)
             .unwrap()
@@ -715,7 +715,7 @@ fn an_unmapped_zero_balance_account_cannot_disappear_from_the_original_custom_ca
         .unwrap()
         .is_err()
     );
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
 }
 
 #[test]

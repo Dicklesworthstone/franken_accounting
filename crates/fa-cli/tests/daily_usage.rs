@@ -816,7 +816,8 @@ fn daemon_issuer_credentials_stay_inside_the_configured_files_root() {
         "{refusal:?}"
     );
     assert!(!output.exists());
-    assert_eq!(i128::from(book.head().unwrap().0), before);
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert_eq!(i128::from(book.head(&read_cap).unwrap().unwrap().0), before);
     drop(book);
     assert_eq!(fixture.head(), before);
 }

@@ -896,7 +896,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
         let at = scope.admit_whole_book(known_at)??;
-        crate::cli::reject_future_whole_book_prefix(book, known_at)?;
+        crate::cli::reject_future_whole_book_prefix(book, &cap, known_at)?;
         resolved = Some((known_at, at));
         Ok(())
     })?;
@@ -958,7 +958,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, out, &cap)?;
         let at = scope.admit_whole_book(known_at)??;
-        crate::cli::reject_future_whole_book_prefix(book, known_at)?;
+        crate::cli::reject_future_whole_book_prefix(book, &cap, known_at)?;
         resolved = Some((known_at, at));
         Ok(())
     })?;
@@ -1195,7 +1195,7 @@ fn eval(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, &ctx.out, &cap)?;
         let seq = scope.admit_whole_book(known_at)??;
-        crate::cli::reject_future_whole_book_prefix(book, known_at)?;
+        crate::cli::reject_future_whole_book_prefix(book, &cap, known_at)?;
         admitted_seq = Some(seq);
         Ok(())
     })?;
@@ -1341,7 +1341,7 @@ fn backtest(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let scope = book.read_scope(who, &cap)??;
         let (known_at, _) = known_at_read_flag(args, book, &ctx.out, &cap)?;
         let seq = scope.admit_whole_book(known_at)??;
-        crate::cli::reject_future_whole_book_prefix(book, known_at)?;
+        crate::cli::reject_future_whole_book_prefix(book, &cap, known_at)?;
         admitted_seq = Some(seq);
         Ok(())
     })?;

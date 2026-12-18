@@ -130,7 +130,7 @@ impl Fixture {
                 if code == "CUSTOMERS" { "AR" } else { "AP" },
             ),
             effective_through: through,
-            known_at: Some(self.book.head().unwrap()),
+            known_at: Some(self.book.head(&cap(&["read"])).unwrap().unwrap()),
         }
     }
 
@@ -341,7 +341,7 @@ fn produce(book: &mut Book, certificate: &NativeSubledgerCertificate) -> crate::
         .unwrap();
     let state = checkpoint.checkpoint.checkpoint.body.state_oid;
     let request = certificate.request().unwrap();
-    let before = book.head().unwrap();
+    let before = book.head(&cap(&["read"])).unwrap().unwrap();
     let result = book
         .produce_native_subledger_bundle(
             PRINCIPAL,
@@ -369,7 +369,7 @@ fn produce(book: &mut Book, certificate: &NativeSubledgerCertificate) -> crate::
         "one checkpoint and request produce identical bytes"
     );
     assert_eq!(
-        book.head().unwrap(),
+        book.head(&cap(&["read"])).unwrap().unwrap(),
         before,
         "production publishes no accounting effects"
     );
@@ -711,7 +711,7 @@ fn portable_subledger_requires_an_independent_question_and_current_whole_book_pr
     let mut wrong = request.clone();
     wrong.known_at = Some(CommitSeq(request.known_at.unwrap().0 - 1));
     wrong_requests.push(wrong);
-    let before = f.book.head().unwrap();
+    let before = f.book.head(&cap(&["read"])).unwrap().unwrap();
     for wrong in wrong_requests {
         assert!(
             f.book
@@ -777,7 +777,7 @@ fn portable_subledger_requires_an_independent_question_and_current_whole_book_pr
         }
     }
     assert_eq!(
-        f.book.head().unwrap(),
+        f.book.head(&cap(&["read"])).unwrap().unwrap(),
         before,
         "denied or mismatched production publishes nothing"
     );

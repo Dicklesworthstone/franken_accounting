@@ -166,9 +166,11 @@ impl Fixture {
 
     fn head(&self) -> u64 {
         let keys = BookKeys::load(&self.book.join("book.keys")).unwrap();
+        let cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         Book::open_dir(&self.book, keys, Entropy::production())
             .unwrap()
-            .head()
+            .head(&cap)
+            .unwrap()
             .unwrap()
             .0
     }

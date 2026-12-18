@@ -30,6 +30,12 @@ fn cap(ops: &[&str]) -> Capability {
     Capability::embedded(PRINCIPAL, ops).unwrap()
 }
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn grade(name: &str) -> u8 {
     EvidencePolicy::embedded()
         .unwrap()
@@ -197,7 +203,7 @@ impl Fixture {
     }
 
     fn value(&mut self, proposal: EntryPayload, rate: Oid) -> EntryPayload {
-        let head = self.book.head().unwrap();
+        let head = book_head(&self.book);
         let valued = self
             .book
             .value_fx_proposal(
@@ -208,18 +214,18 @@ impl Fixture {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(self.book.head().unwrap(), head);
+        assert_eq!(book_head(&self.book), head);
         valued
     }
 
     fn activity(&mut self, known_at: Option<CommitSeq>) -> FunctionalFold {
-        let head = self.book.head().unwrap();
+        let head = book_head(&self.book);
         let result = self
             .book
             .functional_period_activity(&cap(&["read"]), PERIOD, known_at)
             .unwrap()
             .unwrap();
-        assert_eq!(self.book.head().unwrap(), head);
+        assert_eq!(book_head(&self.book), head);
         result
     }
 }
@@ -237,7 +243,7 @@ fn post_request(proposal: EntryPayload) -> PostRequest {
 fn retained_rate_values_a_real_invoice_without_revaluing_history() {
     let mut f = Fixture::new();
     let rate = f.rate(11, "Uploader supplied January 5 close");
-    let before_upload = f.book.head().unwrap();
+    let before_upload = book_head(&f.book);
     let receipt = f
         .book
         .upload_fx_rate(&cap(&["post"]), &rate)
@@ -288,7 +294,7 @@ fn retained_rate_values_a_real_invoice_without_revaluing_history() {
         doc_commit: receipt.doc_commit,
         role: RATE_EVIDENCE_ROLE,
     }));
-    let before_post = f.book.head().unwrap();
+    let before_post = book_head(&f.book);
     let posted = f.book.post(post_request(valued.clone())).unwrap().unwrap();
     let (entry, recorded_at) = f
         .book
@@ -343,10 +349,10 @@ fn posting_recomputes_a_balanced_but_false_functional_valuation() {
     let totals = forged.base_totals.as_mut().unwrap();
     totals.debits = 11_100;
     totals.credits = 11_100;
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let denied = f.book.post(post_request(forged)).unwrap().unwrap_err();
     assert_eq!(denied.code, code::UNBALANCED);
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     f.book.post(post_request(correct)).unwrap().unwrap();
     assert_eq!(f.activity(None).total_debits().unwrap(), 11_000);
 }
@@ -359,7 +365,7 @@ fn period_average_requires_the_posting_periods_last_included_date() {
     average.as_of = day(31);
     let oid = f.upload_rate(&average);
     let proposal = f.proposal(b"january-average-invoice");
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let valued = f
         .book
         .value_fx_proposal(
@@ -370,7 +376,7 @@ fn period_average_requires_the_posting_periods_last_included_date() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert_eq!(valued.effective_date, day(5));
     let totals = valued.base_totals.as_ref().unwrap();
     assert_eq!(totals.fx_law_oid, FxLawId::PeriodAverage.oid());
@@ -387,7 +393,7 @@ fn period_average_requires_the_posting_periods_last_included_date() {
         let mut wrong_period = average.clone();
         wrong_period.as_of = date;
         let oid = f.upload_rate(&wrong_period);
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let proposal = f.proposal(b"wrong-average-period");
         let denied = f
             .book
@@ -400,7 +406,7 @@ fn period_average_requires_the_posting_periods_last_included_date() {
             .unwrap()
             .unwrap_err();
         assert_eq!(denied.code, code::STRUCTURE, "{}", date.render());
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
     }
 }
 
@@ -490,7 +496,7 @@ fn valuation_refuses_missing_malformed_or_inapplicable_rate_evidence() {
         ),
     ];
     for (reason, oids, law) in cases {
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let proposal = f.proposal(reason.as_bytes());
         let denied = f
             .book
@@ -503,17 +509,17 @@ fn valuation_refuses_missing_malformed_or_inapplicable_rate_evidence() {
             code::STRUCTURE
         };
         assert_eq!(denied.code, expected, "{reason}");
-        assert_eq!(f.book.head().unwrap(), before, "{reason}");
+        assert_eq!(book_head(&f.book), before, "{reason}");
     }
 }
 
 #[test]
 fn functional_activity_refuses_unvalued_foreign_postings() {
     let mut f = Fixture::new();
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let proposal = f.proposal(b"unvalued-native-invoice");
     f.book.post(post_request(proposal)).unwrap().unwrap();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let result = f
         .book
         .functional_period_activity(&cap(&["read"]), PERIOD, None);
@@ -521,7 +527,7 @@ fn functional_activity_refuses_unvalued_foreign_postings() {
         result,
         Err(BookError::Registers(RegisterError::ProjectionDrift(_)))
     ));
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     let historical = f.activity(Some(before));
     assert_eq!(historical.entries, 0);
     assert!(historical.cells.is_empty());
@@ -540,7 +546,7 @@ fn current_authority_bounds_valuation_and_historical_functional_reads() {
     let limited = cap(&["read"]).known_at_most(pin);
     let later_rate = f.rate(12, "Later visible source");
     f.upload_rate(&later_rate);
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     assert_eq!(
         f.book
             .functional_period_activity(&limited, PERIOD, Some(pin))
@@ -568,7 +574,7 @@ fn current_authority_bounds_valuation_and_historical_functional_reads() {
             .unwrap()
             .unwrap_err();
         assert_eq!(denied.exit, 7);
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
     }
     for denied_cap in [
         cap(&["read"]),
@@ -582,7 +588,7 @@ fn current_authority_bounds_valuation_and_historical_functional_reads() {
             .unwrap()
             .unwrap_err();
         assert_eq!(denied.exit, 7);
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
     }
     let future = CommitSeq(head.0.checked_add(1).unwrap());
     let denied = f
@@ -591,7 +597,7 @@ fn current_authority_bounds_valuation_and_historical_functional_reads() {
         .unwrap()
         .unwrap_err();
     assert_eq!(denied.code, code::STRUCTURE);
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     f.book
         .revoke_capability(
             cap(&["issue_capability"]),
@@ -602,14 +608,14 @@ fn current_authority_bounds_valuation_and_historical_functional_reads() {
         )
         .unwrap()
         .unwrap();
-    let revoked_at = f.book.head().unwrap();
+    let revoked_at = book_head(&f.book);
     let denied = f
         .book
         .functional_period_activity(&limited, PERIOD, Some(pin))
         .unwrap()
         .unwrap_err();
     assert_eq!(denied.code, "FA-REF-023");
-    assert_eq!(f.book.head().unwrap(), revoked_at);
+    assert_eq!(book_head(&f.book), revoked_at);
 }
 
 #[test]
@@ -619,7 +625,7 @@ fn typed_rate_upload_preserves_the_original_uploader_evidence_grade() {
     let agent = Capability::new(VId(2), Profile::Agent, &[Op::Post], PRINCIPAL).unwrap();
     let first = f.book.upload_fx_rate(&agent, &rate).unwrap().unwrap();
     assert_eq!(first.grade, grade("AgentUpload"));
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let repeat = f
         .book
         .upload_fx_rate(&cap(&["post"]), &rate)
@@ -644,7 +650,7 @@ fn typed_rate_upload_preserves_the_original_uploader_evidence_grade() {
         .unwrap()
         .unwrap_err();
     assert_eq!(denied.code, code::CAPABILITY);
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 }
 
 fn draft_source_capability(f: &Fixture, name: &str, ceiling: i128) -> Capability {
@@ -679,7 +685,7 @@ fn draft_source_fx_retains_exact_effects_without_granting_read_or_trunk_authorit
         )
         .unwrap()
         .unwrap();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let valued = f
         .book
         .value_fx_proposal_in_draft(&planner, name, proposal.clone(), FxLawId::SpotClose, &[oid])
@@ -687,7 +693,7 @@ fn draft_source_fx_retains_exact_effects_without_granting_read_or_trunk_authorit
         .unwrap();
     assert_eq!(valued, literal);
     assert_eq!(valued.base_totals.as_ref().unwrap().debits, 11_000);
-    assert_eq!(f.book.head().unwrap(), head, "derivation never publishes");
+    assert_eq!(book_head(&f.book), head, "derivation never publishes");
     assert_eq!(
         f.book
             .read_document_for(&planner, &oid)
@@ -732,7 +738,7 @@ fn draft_source_fx_retains_exact_effects_without_granting_read_or_trunk_authorit
             .unwrap()
             .unwrap_err();
         assert_eq!(denied.exit, 7, "{denied}");
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
     }
     let mut direct = post_request(valued.clone());
     direct.capability = planner.clone();
@@ -762,7 +768,7 @@ fn draft_source_fx_retains_exact_effects_without_granting_read_or_trunk_authorit
     assert_eq!(promoted.entries.len(), 1);
     assert_eq!(promoted.entries[0].entry_digest, reviewed.entry_digest);
     assert_eq!(f.activity(None).entries, 1);
-    let after = f.book.head().unwrap();
+    let after = book_head(&f.book);
     let denied = f
         .book
         .value_fx_proposal_in_draft(
@@ -775,7 +781,7 @@ fn draft_source_fx_retains_exact_effects_without_granting_read_or_trunk_authorit
         .unwrap()
         .unwrap_err();
     assert_eq!(denied.code, code::DRAFT_NOT_OPEN);
-    assert_eq!(f.book.head().unwrap(), after);
+    assert_eq!(book_head(&f.book), after);
 }
 
 #[test]
@@ -828,7 +834,7 @@ fn draft_source_subledger_admits_generated_amounts_and_rechecks_revocation() {
     template.legs.clear();
     template.unit_totals.clear();
     template.evidence.clear();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let denied = f
         .book
         .prepare_external_subledger_in_draft(&planner, name, source.oid, template.clone())
@@ -845,7 +851,7 @@ fn draft_source_subledger_admits_generated_amounts_and_rechecks_revocation() {
         "denied summary must not leak: {denied:?}"
     );
     assert_eq!(
-        f.book.head().unwrap(),
+        book_head(&f.book),
         head,
         "a generated excess never returns effects or writes"
     );
@@ -873,7 +879,7 @@ fn draft_source_subledger_admits_generated_amounts_and_rechecks_revocation() {
             .iter()
             .all(|leg| leg.amount.mantissa == 12_000)
     );
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     assert_eq!(
         f.book
             .read_document_for(&allowed, &source.oid)
@@ -893,7 +899,7 @@ fn draft_source_subledger_admits_generated_amounts_and_rechecks_revocation() {
         )
         .unwrap()
         .unwrap();
-    let revoked_at = f.book.head().unwrap();
+    let revoked_at = book_head(&f.book);
     let denied = f
         .book
         .prepare_external_subledger_in_draft(&allowed, name, Oid([0xee; 32]), template)
@@ -916,7 +922,7 @@ fn draft_source_subledger_admits_generated_amounts_and_rechecks_revocation() {
         denied.code, "FA-REF-023",
         "a prepared proposal retains no posting authority"
     );
-    assert_eq!(f.book.head().unwrap(), revoked_at);
+    assert_eq!(book_head(&f.book), revoked_at);
 }
 
 #[test]
@@ -951,7 +957,7 @@ fn draft_source_factories_reject_unrelated_documents_and_rate_media_types() {
         .unwrap();
     let mut proposal = f.proposal(b"typed-source-only");
     proposal.principal_ref = planner.holder();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     for oid in [f.invoice.document_oid, wrong_mime.oid] {
         let refused = f
             .book
@@ -966,7 +972,7 @@ fn draft_source_factories_reject_unrelated_documents_and_rate_media_types() {
             .unwrap_err();
         assert_eq!(refused.code, code::CAPABILITY);
         assert!(!refused.message.contains("Customer invoice"));
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
     }
     proposal.legs.clear();
     proposal.unit_totals.clear();
@@ -982,7 +988,7 @@ fn draft_source_factories_reject_unrelated_documents_and_rate_media_types() {
             code::CAPABILITY,
             "the source family must be refused before decoding another document format"
         );
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
     }
     assert_eq!(
         f.book
@@ -1082,7 +1088,7 @@ fn confined_carrying_facade_derives_only_effects_and_keeps_rate_disclosure_typed
         .unwrap()
         .unwrap()
         .into_proposal();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     assert_eq!(
         f.book
             .draft_source_entry_ref(&planner, name, posted.entry_ref().vid)
@@ -1120,7 +1126,7 @@ fn confined_carrying_facade_derives_only_effects_and_keeps_rate_disclosure_typed
             .mantissa,
         200
     );
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     assert_eq!(
         f.book
             .prepare_fx_settlement_group(&planner, std::slice::from_ref(&input), template.clone(),)
@@ -1147,7 +1153,7 @@ fn confined_carrying_facade_derives_only_effects_and_keeps_rate_disclosure_typed
         .unwrap_err();
     assert_eq!(denied.code, code::CAPABILITY);
     assert!(!denied.message.contains("Customer invoice"));
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 
     f.book
         .revoke_capability(
@@ -1159,14 +1165,14 @@ fn confined_carrying_facade_derives_only_effects_and_keeps_rate_disclosure_typed
         )
         .unwrap()
         .unwrap();
-    let revoked_at = f.book.head().unwrap();
+    let revoked_at = book_head(&f.book);
     let denied = f
         .book
         .prepare_fx_settlement_group_in_draft(&planner, name, &[input], template)
         .unwrap()
         .unwrap_err();
     assert_eq!(denied.code, "FA-REF-023");
-    assert_eq!(f.book.head().unwrap(), revoked_at);
+    assert_eq!(book_head(&f.book), revoked_at);
 }
 
 #[test]
@@ -1298,7 +1304,7 @@ fn translate_fx_period_refuses_non_currency_rate_documents() {
             "quote_unit",
         ),
     ] {
-        let head = f.book.head().unwrap();
+        let head = book_head(&f.book);
         let denied = f
             .book
             .translate_fx_period(&request, &cap(&["read"]))
@@ -1310,6 +1316,6 @@ fn translate_fx_period_refuses_non_currency_rate_documents() {
                 && denied.message.contains("registered currency unit"),
             "{label}: {denied:?}"
         );
-        assert_eq!(f.book.head().unwrap(), head, "{label}");
+        assert_eq!(book_head(&f.book), head, "{label}");
     }
 }

@@ -170,7 +170,7 @@ fn sync_fixture() -> (
         label: "Synchronous January".into(),
         effective_from: day(10),
         effective_through: day(20),
-        known_at: Some(book.head().unwrap()),
+        known_at: Some(book.head(&cap(&["read"])).unwrap().unwrap()),
     };
     let ledger = book
         .general_ledger(PRINCIPAL, &cap(&["read"]), &request)
@@ -197,7 +197,7 @@ fn sync_fixture() -> (
 fn synchronous_read_certification_and_portable_replay_share_exact_output_without_writes() {
     let (book, _runtime, root, request, definition) = sync_fixture();
     let query = PurposeContexts::narrow_runtime_root(&root).query();
-    let head = book.head().unwrap();
+    let head = book.head(&cap(&["read"])).unwrap().unwrap();
     let report = book
         .split_cash_flow(&query, PRINCIPAL, &cap(&["read"]), &request, &definition)
         .unwrap()
@@ -246,7 +246,7 @@ fn synchronous_read_certification_and_portable_replay_share_exact_output_without
         .unwrap(),
         report.canonical_bytes().unwrap()
     );
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book.head(&cap(&["read"])).unwrap().unwrap(), head);
 }
 
 #[test]

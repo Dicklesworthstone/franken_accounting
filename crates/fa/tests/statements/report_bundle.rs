@@ -49,7 +49,7 @@ fn report_bundles_admit_head_before_certificate_and_checkpoint_selection() {
         .checkpoint(PRINCIPAL, &capability)
         .unwrap()
         .unwrap();
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     let mut tampered = certificate.clone();
     tampered.digest[0] ^= 1;
     let mut foreign = certificate.clone();
@@ -124,7 +124,7 @@ fn report_bundles_admit_head_before_certificate_and_checkpoint_selection() {
     .unwrap();
     assert_eq!(verified.output, certificate.output);
     assert_eq!(verified.known_at, certificate.known_at.0);
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
     let pinned = verify_report_instant(
         &historical.bundle.bytes,
         &historical.receipt,
@@ -237,7 +237,7 @@ fn instant_reports_export_the_original_tick_frontier_and_verify_offline() {
     ]);
     assert_eq!(certificates[0].output, certificates[2].output);
     assert_eq!(certificates[1].output, certificates[3].output);
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     let refusal = fixture
         .book
         .produce_report_bundle(
@@ -249,7 +249,7 @@ fn instant_reports_export_the_original_tick_frontier_and_verify_offline() {
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, fa_notary::code::SCOPE_UNSUPPORTED);
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
     for certificate in &certificates {
         let produced = produce(&mut fixture.book, certificate);
         let key = fixture.book.checkpoint_public_key();
@@ -346,14 +346,14 @@ fn instant_report_production_refuses_unauthenticated_opening_date_policy() {
         .unwrap()
         .certificate;
     let capability = Capability::embedded(PRINCIPAL, &["read", "produce", "witness"]).unwrap();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let refusal = book
         .produce_report_bundle(PRINCIPAL, &capability, None, &certificate)
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, fa_notary::code::SCOPE_UNSUPPORTED);
     assert!(refusal.message.contains("opening-date admission"));
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }
 
 fn unit_ids(book: &Book) -> Vec<u32> {
@@ -364,14 +364,14 @@ pub(super) fn produce(book: &mut Book, certificate: &ReportCertificate) -> fa::P
     let capability = Capability::embedded(PRINCIPAL, &["read", "produce", "witness"]).unwrap();
     let checkpoint = book.checkpoint(PRINCIPAL, &capability).unwrap().unwrap();
     let state = checkpoint.checkpoint.checkpoint.body.state_oid;
-    let head = book.head().unwrap();
+    let head = book_head(book);
     let produced = book
         .produce_report_bundle(PRINCIPAL, &capability, Some(state), certificate)
         .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(
-        book.head().unwrap(),
+        book_head(book),
         head,
         "export publishes no accounting effects"
     );
@@ -553,7 +553,7 @@ fn historical_native_statements_export_comparatives_zero_leaves_and_pending_excl
         disposition: None,
     });
     fixture.commit(hold);
-    let known_at = fixture.book.head().unwrap();
+    let known_at = book_head(&fixture.book);
     let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
     let mut reports = Vec::new();
     for name in ["balance-sheet", "income-statement"] {
@@ -664,7 +664,7 @@ fn atomic_pending_resolutions_export_and_replay_as_one_accounting_frontier() {
         .advance_registers(PRINCIPAL, &maintain, FEBRUARY)
         .unwrap()
         .unwrap();
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     let book_id = fixture.book.context().book_id;
     let mut proposals = Vec::new();
     for (label, accounts, reserved, posted, resolution_first) in [
@@ -747,7 +747,7 @@ fn atomic_pending_resolutions_export_and_replay_as_one_accounting_frontier() {
         .unwrap()
         .unwrap_err();
     assert_eq!(refused.code, "FA-REF-060");
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
     let posted = fixture
         .book
         .post_batch(batch(b"atomic-resolve", proposals), &capability)
@@ -1501,7 +1501,7 @@ fn produced_report_bundles_recompute_every_certified_report_across_seeded_histor
             let key = format!("campaign-{seed}-{n}");
             fixture.transfer(date, key.as_bytes(), usd, accounts, 1 + draw(9_000) as i128);
             if n % 4 == 3 {
-                frontiers.push(fixture.book.head().unwrap());
+                frontiers.push(book_head(&fixture.book));
             }
         }
         for at in frontiers {
@@ -1730,7 +1730,7 @@ fn dimension_bundles_fold_descendant_legs_and_cross_period_pending_resolutions()
         disposition: None,
     });
     let target = fixture.commit(hold).entry_ref();
-    let held_at = fixture.book.head().unwrap();
+    let held_at = book_head(&fixture.book);
     let mut resolution = fixture.proposal(
         day(2026, 2, 10),
         b"dimension-partial-post",
@@ -1745,7 +1745,7 @@ fn dimension_bundles_fold_descendant_legs_and_cross_period_pending_resolutions()
         }),
     });
     fixture.commit(resolution);
-    let resolved_at = fixture.book.head().unwrap();
+    let resolved_at = book_head(&fixture.book);
 
     // Resolution releases the whole original hold at known_at, regardless
     // of its February effective date; only the posted sub-vector moves there.

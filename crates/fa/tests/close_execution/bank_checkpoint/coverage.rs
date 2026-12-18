@@ -103,14 +103,14 @@ fn complete_registered_bank_inventory_survives_retention_and_finishes_reviewed_c
     let b_reconciled = reconcile(&mut f, b);
     start(&mut f, "portfolio", coverage_tasks(vec![b, a]));
     let producer = bank_producer();
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let original = f
         .book
         .certify_close_run_rehearsal(CLOSER, &producer, "portfolio")
         .unwrap()
         .unwrap();
     assert_eq!(
-        f.book.head().unwrap(),
+        book_head(&f.book),
         before,
         "complete coverage rehearsal is read-only"
     );
@@ -226,7 +226,7 @@ fn omitted_registered_bank_refuses_before_any_receipt_and_requires_bank_authorit
     let a = statement(&mut f, "1000");
     reconcile(&mut f, a);
     start(&mut f, "incomplete-portfolio", coverage_tasks(vec![a]));
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let execution = f
         .book
         .execute_close_run(
@@ -274,7 +274,7 @@ fn omitted_registered_bank_refuses_before_any_receipt_and_requires_bank_authorit
             .code,
         fa_journal::refusal::code::CAPABILITY
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 }
 
 #[test]
@@ -284,7 +284,7 @@ fn new_bank_registration_invalidates_current_review_but_preserves_original_repla
     register_bank(&mut f, "OPERATING", "1000");
     let a = statement(&mut f, "1000");
     reconcile(&mut f, a);
-    let original_at = f.book.head().unwrap();
+    let original_at = book_head(&f.book);
     start(&mut f, "inventory-drift", coverage_tasks(vec![a]));
     let producer = bank_producer();
     let original = f
@@ -297,7 +297,7 @@ fn new_bank_registration_invalidates_current_review_but_preserves_original_repla
         .unwrap()
         .unwrap();
     register_bank(&mut f, "PAYROLL", "1001");
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let auditor = cap(CLOSER, &["read", "reconcile"]).known_at_most(original_at);
     let historical = f
         .book
@@ -329,7 +329,7 @@ fn new_bank_registration_invalidates_current_review_but_preserves_original_repla
             .code,
         fa_journal::refusal::code::PLAN_INVALIDATED
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert_eq!(
         f.book
             .replay_close_run_rehearsal(CLOSER, &producer, &original.certificate)
@@ -398,7 +398,7 @@ fn portfolio_preflight_checks_cash_drift_in_combined_scratch_before_posting() {
             ),
         ],
     );
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let execution = f
         .book
         .execute_close_run(
@@ -413,7 +413,7 @@ fn portfolio_preflight_checks_cash_drift_in_combined_scratch_before_posting() {
     assert!(
         matches!(execution.stop, Some(CloseRunStop::Refused { ref task, .. }) if task == "verify-all-banks")
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert_eq!(
         f.book
             .draft(

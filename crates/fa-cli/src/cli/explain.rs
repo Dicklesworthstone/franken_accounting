@@ -15,11 +15,11 @@ use crate::notary;
 
 use super::events_search::event_summary_json;
 use super::{
-    BookRef, BookSource, Ctx, Fail, Out, Rendering, admit_direct_certification, emit_rendering,
-    hex, kind_name, known_at_read_flag, lineage_json, prepare_native_certificate_history,
-    registered_unit_code, reject_future_whole_book_prefix, render_amount, render_ir,
-    render_request, side_name, statement_render_fail, unhandled, unit_format_specs, usage,
-    write_rendering,
+    BookRef, BookSource, Ctx, Fail, Out, RecordedSeqCheck, Rendering, admit_direct_certification,
+    check_recorded_seq_not_future, emit_rendering, hex, kind_name, known_at_read_flag,
+    lineage_json, prepare_native_certificate_history, registered_unit_code,
+    reject_future_whole_book_prefix, render_amount, render_ir, render_request, side_name,
+    statement_render_fail, unhandled, unit_format_specs, usage, write_rendering,
 };
 
 /// `fa explain balance|entry|lineage|evidence|refusal|period|register ...`.
@@ -169,7 +169,7 @@ fn open_entry_prefix<'a>(
         let scope = book.read_scope(who, cap)??;
         let (requested, _) = known_at_read_flag(args, book, out, cap)?;
         admitted = Some(scope.admit_whole_book(requested)??);
-        reject_future_whole_book_prefix(book, requested)?;
+        reject_future_whole_book_prefix(book, cap, requested)?;
         Ok(())
     })?;
     let at = if matches!(&book, BookRef::Replay { .. }) {
@@ -865,7 +865,7 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         actions.push(entry_action(
             "entry",
             vid,
-            book.head()?,
+            book.head(&read_cap)??,
             "Compare the closure with the entry and its original citations at this sequence.",
         ));
     }
@@ -1229,14 +1229,19 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         scope.admit_periods(&[period], known_at)??;
         scope.admit_periods(&[period], None)??;
         if let Some(seq) = known_at {
-            let head = book.head()?;
-            if seq > head {
-                return Err(Fail::Book(BookError::Registers(
-                    fa_registers::RegisterError::InvalidSelection(format!(
-                        "known-at sequence {} is beyond book head {}",
-                        seq.0, head.0
-                    )),
-                )));
+            match check_recorded_seq_not_future(book, &read_cap, seq)? {
+                RecordedSeqCheck::Existing => {}
+                RecordedSeqCheck::BeyondHead(head) => {
+                    let msg = match head {
+                        Some(head) => {
+                            format!("known-at sequence {} is beyond book head {}", seq.0, head.0)
+                        }
+                        None => format!("known-at sequence {} is beyond book head", seq.0),
+                    };
+                    return Err(Fail::Book(BookError::Registers(
+                        fa_registers::RegisterError::InvalidSelection(msg),
+                    )));
+                }
             }
         }
         resolved_known_at = Some(known_at);

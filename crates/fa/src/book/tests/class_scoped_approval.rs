@@ -4,6 +4,11 @@ use super::*;
 use fa_journal::refusal::code;
 use fa_policy::{Approval, Op, Profile, possession_digest};
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    let cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&cap).unwrap().unwrap()
+}
+
 fn retained_signed_approval(
     book: &Book,
     approved: &fa_journal::Approved,
@@ -83,7 +88,7 @@ fn payload_approvals_use_real_registered_keys_and_preserve_class_scope() {
     wrong_class.class = EntryClass::ADJUSTING;
     wrong_class.idempotency_key = b"outside-signed-scope".to_vec();
     let unrelated_key = fa_notary::SigningKey::from_seed(&[203; 32]);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
 
     // Wrong-class admission must win even when the supplied signing key is
     // also wrong; an opaque digest supplies no class at all.
@@ -121,14 +126,14 @@ fn payload_approvals_use_real_registered_keys_and_preserve_class_scope() {
         .unwrap()
         .unwrap_err();
     assert!(refused.message.contains("requires_dry_run"), "{refused}");
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 
     let approved = book
         .approve_entry_signed(capability.clone(), &proposal, &key)
         .unwrap()
         .unwrap();
     retained_signed_approval(&book, &approved, &capability, &proposal, 0, &public_key);
-    let approved_at = book.head().unwrap();
+    let approved_at = book_head(&book);
     let retry = book
         .approve_entry_signed(capability.clone(), &proposal, &key)
         .unwrap()
@@ -138,7 +143,7 @@ fn payload_approvals_use_real_registered_keys_and_preserve_class_scope() {
         fa_journal::Approved::AlreadyRecorded { .. }
     ));
     assert_eq!(retry.approval(), approved.approval());
-    assert_eq!(book.head().unwrap(), approved_at);
+    assert_eq!(book_head(&book), approved_at);
     book.post(PostRequest {
         proposal: proposal.clone(),
         approvals: vec![approved.approval()],
@@ -151,13 +156,13 @@ fn payload_approvals_use_real_registered_keys_and_preserve_class_scope() {
     // Configured signing takes the same route. A refusal must restore the
     // handle's key so the next admitted payload remains signed.
     book.sign_with_principal_key(key);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let refused = book
         .approve_entry(capability.clone(), &wrong_class)
         .unwrap()
         .unwrap_err();
     assert!(refused.message.contains("classes"), "{refused}");
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     proposal.idempotency_key = b"configured-signed-scoped-post".to_vec();
     let approved = book
         .approve_entry(capability.clone(), &proposal)
@@ -219,11 +224,11 @@ fn scoped_entry_preflight_and_signed_approval_share_complete_payload_admission()
         .0
         .proposal;
     proposal.idempotency_key = b"departmental-signed-post".to_vec();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     book.admit_entry_approval(&capability, &proposal)
         .unwrap()
         .unwrap();
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 
     let mut excessive = proposal.clone();
     for leg in &mut excessive.legs {
@@ -263,7 +268,7 @@ fn scoped_entry_preflight_and_signed_approval_share_complete_payload_admission()
         .unwrap_err();
     assert_eq!(preflight.code, code::COORDINATE);
     assert_eq!(signed.code, preflight.code);
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 
     let public = book
         .prepare_entry_approval_signature(&capability, &proposal)
@@ -273,7 +278,7 @@ fn scoped_entry_preflight_and_signed_approval_share_complete_payload_admission()
         public.approval.approved_proposal_digest,
         proposal.proposal_digest().unwrap()
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     assert!(
         book.prepare_approval_signature(&capability, public.approval.approved_proposal_digest)
             .unwrap()
@@ -299,7 +304,7 @@ fn scoped_entry_preflight_and_signed_approval_share_complete_payload_admission()
             .unwrap()
             .is_err()
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     let remote = book
         .approve_entry_detached(capability.clone(), &proposal, signature)
         .unwrap()
@@ -399,7 +404,7 @@ fn independently_valid_ed25519_signatures_do_not_make_a_shared_key_independent()
             );
             approvals.push(approved.approval());
         }
-        let before = book.head().unwrap();
+        let before = book_head(&book);
         let capability = Capability::embedded(proposal.principal_ref, &["post"]).unwrap();
         let refused = book
             .post(PostRequest {
@@ -412,7 +417,7 @@ fn independently_valid_ed25519_signatures_do_not_make_a_shared_key_independent()
             .unwrap_err();
         assert_eq!((refused.code, refused.exit), ("FA-REF-008", 7));
         assert!(refused.message.contains("same signing key"), "{refused}");
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
 
         let posted = book
             .post(PostRequest {
@@ -424,7 +429,7 @@ fn independently_valid_ed25519_signatures_do_not_make_a_shared_key_independent()
             .unwrap()
             .unwrap();
         assert!(matches!(posted, Posted::Committed { .. }));
-        assert_eq!(book.head().unwrap().0, before.0 + 1);
+        assert_eq!(book_head(&book).0, before.0 + 1);
     }
 }
 
@@ -466,12 +471,12 @@ fn detached_approval_preparation_is_read_only_and_commit_preserves_the_exact_sig
         .0
         .proposal;
     let digest = proposal.proposal_digest().unwrap();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let request = book
         .prepare_approval_signature(&capability, digest)
         .unwrap()
         .unwrap();
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     assert_eq!(request.approval.book_id, proposal.book_id);
     assert_eq!(request.approval.principal, principal);
     assert_eq!(request.approval.profile, Profile::Human);
@@ -519,7 +524,7 @@ fn detached_approval_preparation_is_read_only_and_commit_preserves_the_exact_sig
         Approval::decode_record(records.get(&approved.approval().approval_vid).unwrap()).unwrap();
     assert_eq!(retained, request.approval);
     assert_eq!(retained_signature, Some(signature));
-    let recorded_at = book.head().unwrap();
+    let recorded_at = book_head(&book);
     assert_eq!(recorded_at.0, before.0 + 1);
     let retry = book
         .approve_detached(capability.clone(), digest, signature)
@@ -530,13 +535,13 @@ fn detached_approval_preparation_is_read_only_and_commit_preserves_the_exact_sig
         retry,
         fa_journal::Approved::AlreadyRecorded { .. }
     ));
-    assert_eq!(book.head().unwrap(), recorded_at);
+    assert_eq!(book_head(&book), recorded_at);
 
     // The public-signature route must not leave a signing credential installed
     // on a resident handle for a later request.
     let refused = book.approve(capability, [231; 32]).unwrap().unwrap_err();
     assert_eq!(refused.code, code::APPROVAL_SIGNATURE);
-    assert_eq!(book.head().unwrap(), recorded_at);
+    assert_eq!(book_head(&book), recorded_at);
 }
 
 #[test]
@@ -555,7 +560,7 @@ fn detached_approval_refuses_unadmitted_or_substituted_transcripts_without_writi
         .proposal
         .proposal_digest()
         .unwrap();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let unkeyed = book
         .prepare_approval_signature(&capability, digest)
         .unwrap()
@@ -566,7 +571,7 @@ fn detached_approval_refuses_unadmitted_or_substituted_transcripts_without_writi
         .unwrap()
         .unwrap_err();
     assert_eq!(unauthorized.code, code::CAPABILITY);
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     book.register_principal_key(
         capability.clone(),
         &key,
@@ -577,7 +582,7 @@ fn detached_approval_refuses_unadmitted_or_substituted_transcripts_without_writi
     )
     .unwrap()
     .unwrap();
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let scoped = capability
         .clone()
         .for_classes(&[EntryClass::ORIGINAL])
@@ -626,7 +631,7 @@ fn detached_approval_refuses_unadmitted_or_substituted_transcripts_without_writi
         .unwrap()
         .unwrap_err();
     assert_eq!(refused.code, code::APPROVAL_SIGNATURE);
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }
 
 #[test]
@@ -694,7 +699,7 @@ fn detached_approval_rechecks_key_rotation_and_revocation_between_calls() {
             .unwrap()
             .unwrap();
         }
-        let before = book.head().unwrap();
+        let before = book_head(&book);
         let refused = book
             .approve_detached(capability.clone(), digest, signature)
             .unwrap()
@@ -707,7 +712,7 @@ fn detached_approval_rechecks_key_rotation_and_revocation_between_calls() {
                 "FA-REF-023"
             }
         );
-        assert_eq!(book.head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
         let refreshed = book
             .prepare_approval_signature(&capability, digest)
             .unwrap();
@@ -715,7 +720,7 @@ fn detached_approval_rechecks_key_rotation_and_revocation_between_calls() {
             let refreshed = refreshed.unwrap();
             assert_eq!(refreshed.generation, 1);
             assert_eq!(refreshed.public_key, next_key.public_key());
-            assert_eq!(book.head().unwrap(), before);
+            assert_eq!(book_head(&book), before);
             let approved = book
                 .approve_detached(
                     capability.clone(),
@@ -734,7 +739,7 @@ fn detached_approval_rechecks_key_rotation_and_revocation_between_calls() {
             );
         } else {
             assert_eq!(refreshed.unwrap_err().code, "FA-REF-023");
-            assert_eq!(book.head().unwrap(), before);
+            assert_eq!(book_head(&book), before);
         }
     }
 }

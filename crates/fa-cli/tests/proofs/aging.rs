@@ -982,7 +982,7 @@ fn due_date_aging_workpapers_export_to_file_and_inline_with_independent_request_
     assert_eq!(accesses[0].record.ops, ["produce", "read"]);
     assert_eq!(accesses[0].observed_at.0, before);
     assert_eq!(accesses[0].recorded_at.0, before + 1);
-    assert_eq!(book.head().unwrap().0, before + 1);
+    assert_eq!(book_head(&book).0, before + 1);
 }
 
 #[test]

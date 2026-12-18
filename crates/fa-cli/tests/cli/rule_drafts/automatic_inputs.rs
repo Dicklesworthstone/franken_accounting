@@ -19,7 +19,7 @@ fn automatic_qualified_inputs_survive_portable_plan_commit_and_exact_retry() -> 
     let (book, dir, _) = fixture("canon-automatic-input-plan")?;
     activate_source(&book, &dir, 1, "2026-03-01", INPUT_FEE);
     let path = dir.join("automatic-input.plan").display().to_string();
-    let before = open(&book).head().unwrap();
+    let before = book_head(&book);
     let plan = doc(&ok(
         &book,
         &[
@@ -40,7 +40,7 @@ fn automatic_qualified_inputs_survive_portable_plan_commit_and_exact_retry() -> 
     assert_eq!(arr(&plan, "members").len(), 2);
     assert_eq!(text(&plan, "scope"), "same-snapshot-automatic-rules");
     assert!(std::fs::metadata(&path)?.len() > 0);
-    assert_eq!(open(&book).head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     let commit = ["commit", "--plan", &path, "--grant", "read", "--json"];
     let posted = doc(&ok(&book, &commit));
     assert_eq!(arr(&posted, "members").len(), 2);
@@ -49,12 +49,12 @@ fn automatic_qualified_inputs_survive_portable_plan_commit_and_exact_retry() -> 
         cash_debits(&ok(&book, &["tb", "--period", "FY2026-P03", "--json"])),
         "42.00 USD"
     );
-    let committed = open(&book).head().unwrap();
+    let committed = book_head(&book);
     let retry = doc(&ok(&book, &commit));
     assert_eq!(retry.get("already_recorded"), Some(&Json::Bool(true)));
     assert_eq!(retry.get("members"), posted.get("members"));
     assert_eq!(retry.get("recorded_at"), posted.get("recorded_at"));
-    assert_eq!(open(&book).head().unwrap(), committed);
+    assert_eq!(book_head(&book), committed);
 
     let immediate = doc(&ok(
         &book,
@@ -76,7 +76,7 @@ fn automatic_qualified_inputs_survive_portable_plan_commit_and_exact_retry() -> 
             .iter()
             .all(|member| member.get("already_recorded") == Some(&Json::Bool(true)))
     );
-    assert_eq!(open(&book).head().unwrap(), committed);
+    assert_eq!(book_head(&book), committed);
     Ok(())
 }
 
@@ -134,7 +134,7 @@ fn confined_automatic_qualified_inputs_rehearse_retry_and_promote_exact_effects(
         [4_000, 200]
     );
     assert_eq!(reviewed[1].proposal.effective_date.render(), "2026-03-15");
-    let planned_at = open(&book).head().unwrap();
+    let planned_at = book_head(&book);
     let (code, retry) = bound_rule(&authority, &command);
     assert_eq!(code, 0, "{retry:?}");
     for (original, retry) in recorded.iter().zip(receipts(&retry.stdout)) {
@@ -142,7 +142,7 @@ fn confined_automatic_qualified_inputs_rehearse_retry_and_promote_exact_effects(
         assert_eq!(retry.get("entry"), original.get("entry"));
         assert_eq!(retry.get("control_entry"), original.get("control_entry"));
     }
-    assert_eq!(open(&book).head().unwrap(), planned_at);
+    assert_eq!(book_head(&book), planned_at);
     let rehearsal = ok(
         &book,
         &[
@@ -193,7 +193,7 @@ fn automatic_input_refusals_are_atomic_and_private_and_duplicates_never_overwrit
     let authority = post_only_authority(&book, "invalid-input-agent", Some(name));
     let (code, out) = bound_rule(&authority, &["draft", "new", name, "--json"]);
     assert_eq!(code, 0, "{out:?}");
-    let before = open(&book).head().unwrap();
+    let before = book_head(&book);
     let retained = open(&book)
         .draft(
             &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
@@ -236,7 +236,7 @@ fn automatic_input_refusals_are_atomic_and_private_and_duplicates_never_overwrit
         for hidden in ["private_draft_fee", "unknown_rule", "as_of", "fee"] {
             assert!(!out.stdout.contains(hidden), "{out:?}");
         }
-        assert_eq!(open(&book).head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
         assert_eq!(
             open(&book)
                 .draft(
@@ -272,7 +272,7 @@ fn automatic_input_refusals_are_atomic_and_private_and_duplicates_never_overwrit
         }
         let (code, out) = bound_rule(&authority, &command);
         assert_eq!(code, 2, "{command:?}: {out:?}");
-        assert_eq!(open(&book).head().unwrap(), before);
+        assert_eq!(book_head(&book), before);
         assert_eq!(
             open(&book)
                 .draft(
@@ -327,7 +327,7 @@ fn automatic_input_refusals_are_atomic_and_private_and_duplicates_never_overwrit
     );
     assert_eq!(code, 2, "{out}\n{err}");
     assert!(out.contains("supplied more than once"), "{out}");
-    assert_eq!(open(&book).head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     assert_eq!(
         open(&book)
             .draft(

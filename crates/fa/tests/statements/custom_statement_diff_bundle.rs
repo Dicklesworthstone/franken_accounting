@@ -82,7 +82,7 @@ fn approved_native_and_functional_custom_comparisons_export_exact_original_sourc
             .checkpoint
             .body
             .state_oid;
-        let head = fixture.book.head().unwrap();
+        let head = crate::book_head(&fixture.book);
         let produced = fixture
             .book
             .produce_statement_diff_bundle(
@@ -94,7 +94,7 @@ fn approved_native_and_functional_custom_comparisons_export_exact_original_sourc
             .unwrap()
             .unwrap()
             .unwrap();
-        assert_eq!(fixture.book.head().unwrap(), head);
+        assert_eq!(crate::book_head(&fixture.book), head);
         let key = fixture.book.checkpoint_public_key();
         let anchor = fa_verify::verify_checkpoint(&produced.checkpoint.bytes, &[key]).unwrap();
         let verified = fa_verify::report::verify_report_expected(

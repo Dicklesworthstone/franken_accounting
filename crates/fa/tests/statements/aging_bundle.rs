@@ -53,7 +53,7 @@ fn produce(book: &mut Book, certificate: &fa::AgingCertificate) -> fa::ProducedB
     let capability = Capability::embedded(PRINCIPAL, &["read", "produce", "witness"]).unwrap();
     let checkpoint = book.checkpoint(PRINCIPAL, &capability).unwrap().unwrap();
     let state = checkpoint.checkpoint.checkpoint.body.state_oid;
-    let before = book.head().unwrap();
+    let before = book_head(book);
     let produced = book
         .produce_aging_bundle(PRINCIPAL, &capability, Some(state), certificate)
         .unwrap()
@@ -66,7 +66,7 @@ fn produce(book: &mut Book, certificate: &fa::AgingCertificate) -> fa::ProducedB
         .unwrap();
     assert_eq!(produced.bundle.bytes, repeated.bundle.bytes);
     assert_eq!(produced.receipt, repeated.receipt);
-    assert_eq!(book.head().unwrap(), before, "aging export is a read");
+    assert_eq!(book_head(book), before, "aging export is a read");
     produced
 }
 
@@ -131,7 +131,7 @@ fn native_aging_bundles_refold_effective_settlements_and_reversals_at_historical
             6_000,
         )
         .entry_ref();
-    let before_payments = fixture.book.head().unwrap();
+    let before_payments = book_head(&fixture.book);
     let receipt = collect(
         &mut fixture,
         day(2026, 2, 5),
@@ -299,7 +299,7 @@ fn native_aging_bundles_preserve_bucket_edges_gross_sides_units_and_empty_filter
         700,
     );
     let capability = Capability::embedded(PRINCIPAL, &["read", "produce"]).unwrap();
-    let at = fixture.book.head().unwrap();
+    let at = book_head(&fixture.book);
     for account in [Some(cash), Some(unused), None] {
         let certified = fixture
             .book
@@ -384,7 +384,7 @@ fn aging_bundle_production_checks_current_whole_book_authority_before_exporting_
         .certificate;
     let produced = produce(&mut fixture.book, &certificate);
     verify(&fixture.book, &certificate, &produced);
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     for denied in [
         Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
         Capability::embedded(PRINCIPAL, &["produce"]).unwrap(),
@@ -400,7 +400,7 @@ fn aging_bundle_production_checks_current_whole_book_authority_before_exporting_
                 .unwrap()
                 .is_err()
         );
-        assert_eq!(fixture.book.head().unwrap(), before);
+        assert_eq!(book_head(&fixture.book), before);
     }
     assert!(
         fixture
@@ -409,7 +409,7 @@ fn aging_bundle_production_checks_current_whole_book_authority_before_exporting_
             .unwrap()
             .is_err()
     );
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
 }
 
 fn obligation(
@@ -467,7 +467,7 @@ fn produce_due_date(
     let capability = Capability::embedded(PRINCIPAL, &["read", "produce", "witness"]).unwrap();
     let checkpoint = book.checkpoint(PRINCIPAL, &capability).unwrap().unwrap();
     let state = checkpoint.checkpoint.checkpoint.body.state_oid;
-    let before = book.head().unwrap();
+    let before = book_head(book);
     let produced = book
         .produce_due_date_aging_bundle(PRINCIPAL, &capability, Some(state), certificate)
         .unwrap()
@@ -480,7 +480,7 @@ fn produce_due_date(
         .unwrap();
     assert_eq!(produced.bundle.bytes, repeated.bundle.bytes);
     assert_eq!(produced.receipt, repeated.receipt);
-    assert_eq!(book.head().unwrap(), before, "due-date export is a read");
+    assert_eq!(book_head(book), before, "due-date export is a read");
     produced
 }
 

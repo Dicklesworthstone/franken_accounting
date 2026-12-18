@@ -95,7 +95,7 @@ fn ordinary(f: &Fixture, principal: VId, key: &[u8], debit: &str) -> PostIntent 
 }
 
 fn assert_open_unchanged(f: &Fixture, before: CommitSeq, original: &fa_journal::DraftView) {
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert_eq!(
         &f.book
             .draft(
@@ -144,7 +144,7 @@ fn source_bound_fx_draft_rehearses_and_promotes_the_original_signed_delta_once()
             item_allocation,
         );
         let proposal = intent.proposal().clone();
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         assert_eq!(
             f.book
                 .post(PostRequest {
@@ -158,7 +158,7 @@ fn source_bound_fx_draft_rehearses_and_promotes_the_original_signed_delta_once()
                 .exit,
             7,
         );
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
         let planned = append(&mut f, &agent, intent.clone());
         let reviewed_digest = planned.plan.unwrap().members()[0].entry.entry_digest;
         let retained = f
@@ -176,7 +176,7 @@ fn source_bound_fx_draft_rehearses_and_promotes_the_original_signed_delta_once()
         // Retaining a later quote never silently reprices a saved proposal.
         let later_rate = f.closing_rate(13);
         assert_ne!(later_rate.oid, rate.oid);
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let certified = f
             .book
             .certify_draft_diff(REVIEWER, &reviewer(&["read", "produce"]), DRAFT, PERIOD)
@@ -268,7 +268,7 @@ fn source_bound_fx_draft_rehearses_and_promotes_the_original_signed_delta_once()
         assert!(repeated.already_recorded);
         assert_eq!(repeated.entries, promoted.entries);
         assert_eq!(repeated.recorded_at, promoted.recorded_at);
-        assert_eq!(f.book.head().unwrap(), promoted.recorded_at);
+        assert_eq!(book_head(&f.book), promoted.recorded_at);
         assert_eq!(
             f.book
                 .replay_draft_diff(REVIEWER, &reviewer(&["read"]), &certified.certificate)
@@ -370,7 +370,7 @@ fn fx_draft_and_native_batches_refuse_mixed_or_repeated_sources_without_partial_
             (fx, other)
         };
         append(&mut f, &agent, first);
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let retained = f
             .book
             .draft(
@@ -428,14 +428,14 @@ fn fx_draft_and_native_batches_refuse_mixed_or_repeated_sources_without_partial_
             vec![fx, other]
         };
         let batch = fa_intents::PostBatch::new(b"native-fx-companions".to_vec(), members).unwrap();
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         if debit == Some("6700") {
             let plan = f
                 .book
                 .plan_batch(batch.clone(), &author())
                 .unwrap()
                 .unwrap();
-            assert_eq!(f.book.head().unwrap(), before, "{mode}");
+            assert_eq!(book_head(&f.book), before, "{mode}");
             let posted = f.book.commit_batch_plan(plan, &author()).unwrap().unwrap();
             assert_eq!(posted.entries.len(), 2, "{mode}");
             for entry in &posted.entries {
@@ -450,7 +450,7 @@ fn fx_draft_and_native_batches_refuse_mixed_or_repeated_sources_without_partial_
             let retry = f.book.post_batch(batch, &author()).unwrap().unwrap();
             assert!(retry.already_recorded, "{mode}");
             assert_eq!(retry.entries, posted.entries, "{mode}");
-            assert_eq!(f.book.head().unwrap(), posted.recorded_at, "{mode}");
+            assert_eq!(book_head(&f.book), posted.recorded_at, "{mode}");
             continue;
         }
         let refusal = f
@@ -463,14 +463,14 @@ fn fx_draft_and_native_batches_refuse_mixed_or_repeated_sources_without_partial_
             code::CLASS_NOT_IMPLEMENTED,
             "{mode}: {refusal}"
         );
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
         let refusal = f.book.post_batch(batch, &author()).unwrap().unwrap_err();
         assert_eq!(
             refusal.code,
             code::CLASS_NOT_IMPLEMENTED,
             "{mode}: {refusal}"
         );
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
     }
 }
 
@@ -496,13 +496,13 @@ fn source_bound_fx_singleton_batch_plans_without_writes_and_publishes_exactly_on
         );
         let proposal = intent.proposal().clone();
         let batch = fa_intents::PostBatch::new(b"native-singleton".to_vec(), vec![intent]).unwrap();
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let plan = f
             .book
             .plan_batch(batch.clone(), &author())
             .unwrap()
             .unwrap();
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
         let posted = f.book.commit_batch_plan(plan, &author()).unwrap().unwrap();
         assert!(!posted.already_recorded);
         assert_eq!(posted.entries.len(), 1);
@@ -520,7 +520,7 @@ fn source_bound_fx_singleton_batch_plans_without_writes_and_publishes_exactly_on
         assert_eq!(repeated.outcome, posted.outcome);
         assert_eq!(repeated.entries, posted.entries);
         assert_eq!(repeated.recorded_at, posted.recorded_at);
-        assert_eq!(f.book.head().unwrap(), posted.recorded_at);
+        assert_eq!(book_head(&f.book), posted.recorded_at);
         assert_eq!(
             f.book
                 .read_entry(&cap(&["read"]), source.vid)
@@ -598,7 +598,7 @@ fn fx_draft_rechecks_sources_routes_and_period_before_append_or_promotion() {
                 }
                 _ => unreachable!(),
             }
-            let before = f.book.head().unwrap();
+            let before = book_head(&f.book);
             let retained = f
                 .book
                 .draft(
@@ -633,7 +633,7 @@ fn fx_draft_observes_current_authority_before_unknown_sources_or_drafts() {
     let rate = f.closing_rate(12);
     let agent = planner();
     let intent = review(&mut f, &agent, "1200", rate.oid, b"authority-review");
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     for denied in [
         Capability::new(PLANNER, Profile::Agent, &[Op::Post], PRINCIPAL).unwrap(),
         agent
@@ -654,7 +654,7 @@ fn fx_draft_observes_current_authority_before_unknown_sources_or_drafts() {
             refusal.exit, 7,
             "authority precedes draft discovery: {refusal}"
         );
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
     }
     for denied in [reviewer(&[]), reviewer(&["read"]).expiring_at(head)] {
         let refusal = match f
@@ -669,7 +669,7 @@ fn fx_draft_observes_current_authority_before_unknown_sources_or_drafts() {
             refusal.exit, 7,
             "authority precedes rehearsal discovery: {refusal}"
         );
-        assert_eq!(f.book.head().unwrap(), head);
+        assert_eq!(book_head(&f.book), head);
     }
 }
 
@@ -698,7 +698,7 @@ fn fx_draft_rechecks_both_principals_and_holder_bound_expiry_at_promotion() {
             )
             .unwrap()
             .unwrap();
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let retained = f
             .book
             .draft(
@@ -716,7 +716,7 @@ fn fx_draft_rechecks_both_principals_and_holder_bound_expiry_at_promotion() {
     let mut f = Fixture::new();
     f.post_source(b"issued-source", false, 10_000);
     let rate = f.closing_rate(12);
-    let expires = CommitSeq(f.book.head().unwrap().0 + 4);
+    let expires = CommitSeq(book_head(&f.book).0 + 4);
     let issued = planner()
         .holder_bound(possession_digest(&[231; 32]))
         .expiring_at(expires);
@@ -733,9 +733,9 @@ fn fx_draft_rechecks_both_principals_and_holder_bound_expiry_at_promotion() {
     open(&mut f, &issued, DRAFT);
     let intent = review(&mut f, &issued, "1200", rate.oid, b"issued-review");
     append(&mut f, &issued, intent);
-    assert_eq!(f.book.head().unwrap(), CommitSeq(expires.0 - 1));
+    assert_eq!(book_head(&f.book), CommitSeq(expires.0 - 1));
     open(&mut f, &author(), "advance-past-authority");
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert_eq!(before, expires);
     let retained = f
         .book

@@ -92,6 +92,12 @@ fn requiring_dry_run(token: &CapabilityToken) -> CapabilityToken {
     .unwrap()
 }
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 struct Fixture {
     dir: PathBuf,
     book: Book,
@@ -159,11 +165,7 @@ impl Fixture {
     }
 
     fn issue(&mut self, token: &CapabilityToken) -> LaunchAuthority {
-        let key = format!(
-            "issue-{}-{}",
-            token.principal(),
-            self.book.head().unwrap().0
-        );
+        let key = format!("issue-{}-{}", token.principal(), book_head(&self.book).0);
         self.book
             .issue_capability(
                 self.issuer.clone(),
@@ -217,11 +219,11 @@ impl Fixture {
     }
 
     fn refused(&mut self, authority: &LaunchAuthority, words: &[&str], code: &str) -> Json {
-        let before = self.book.head().unwrap();
+        let before = book_head(&self.book);
         let (exit, event) = self.run(authority, words, None);
         assert_eq!(exit, 7, "{words:?}: {}", event.render());
         assert_eq!(text(&event, "refusal_id"), code, "{}", event.render());
-        assert_eq!(self.book.head().unwrap(), before);
+        assert_eq!(book_head(&self.book), before);
         event
     }
 }
@@ -293,7 +295,7 @@ fn a_requires_dry_run_controller_can_prepare_but_cannot_publish_a_close_task() {
             Some(authority),
         )
     };
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let preview = [
         "close",
         "step",
@@ -308,13 +310,13 @@ fn a_requires_dry_run_controller_can_prepare_but_cannot_publish_a_close_task() {
         "--dry-run",
     ];
     assert_eq!(preflight(&mut f, &restricted, &preview), Ok(false));
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     let plan = f.ok(&restricted, &preview, None);
     assert_eq!(text(&plan, "event"), "close_task_planned");
     assert_eq!(text(&plan, "period"), PERIOD);
     assert_eq!(text(&plan, "from"), "Open");
     assert_eq!(text(&plan, "to"), "SoftClosed");
-    let after = f.book.head().unwrap();
+    let after = book_head(&f.book);
     assert_eq!(after.0, before.0 + 1);
     let access = f.owner(&["access", "log", "--since", &before.0.to_string()]);
     assert_eq!(field(&access, "count"), &Json::Int(1));
@@ -341,7 +343,7 @@ fn a_requires_dry_run_controller_can_prepare_but_cannot_publish_a_close_task() {
         assert_eq!(text(&refusal, "refusal_id"), "FA-REF-011");
         assert!(text(&refusal, "message").contains("requires_dry_run"));
         assert_eq!(preflight(&mut f, &publisher, command), Ok(true));
-        assert_eq!(f.book.head().unwrap(), after);
+        assert_eq!(book_head(&f.book), after);
     }
     let (exit, refused) = f.run(&restricted, &step, Some(text(&plan, "bytes")));
     assert_eq!(exit, 7, "{}", refused.render());
@@ -349,7 +351,7 @@ fn a_requires_dry_run_controller_can_prepare_but_cannot_publish_a_close_task() {
     assert!(text(&refused, "message").contains("requires_dry_run"));
     let status = f.owner(&["close", "status", "--run", "review-close"]);
     assert_eq!(field(&status, "run"), field(&started, "run"));
-    assert_eq!(f.book.head().unwrap(), after);
+    assert_eq!(book_head(&f.book), after);
 }
 
 fn assert_malformed_close_refusals(
@@ -358,7 +360,7 @@ fn assert_malformed_close_refusals(
     base: &[&str],
     cases: &[(&[&str], &str)],
 ) {
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     for &(flags, message) in cases {
         let words = [base, flags].concat();
         let (exit, captured) = preflight_for_daemon(
@@ -376,7 +378,7 @@ fn assert_malformed_close_refusals(
         let (direct_exit, direct) = f.run(controller, &words, None);
         assert_eq!(direct_exit, exit, "{}", direct.render());
         assert_eq!(text(&direct, "message"), text(&preflight, "message"));
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
     }
 }
 
@@ -536,7 +538,7 @@ fn a_requires_dry_run_token_cannot_issue_a_capability_without_a_supported_rehear
     .unwrap()
     .with_requires_dry_run()
     .holder_bound(possession_digest(&[34; 32]));
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let refused = f
         .book
         .issue_capability(
@@ -550,7 +552,7 @@ fn a_requires_dry_run_token_cannot_issue_a_capability_without_a_supported_rehear
         .unwrap_err();
     assert_eq!((refused.code, refused.exit), ("FA-REF-011", 7));
     assert!(refused.message.contains("requires_dry_run"));
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     f.book
         .issue_capability(
             ordinary.capability().clone(),
@@ -561,7 +563,7 @@ fn a_requires_dry_run_token_cannot_issue_a_capability_without_a_supported_rehear
         )
         .unwrap()
         .unwrap();
-    assert!(f.book.head().unwrap() > before);
+    assert!(book_head(&f.book) > before);
 }
 
 #[test]
@@ -609,7 +611,7 @@ fn a_requires_dry_run_token_can_plan_and_commit_an_allocation_with_its_driver() 
         "--as",
         "controller",
     ]);
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let plan = f.ok(
         &authority,
         &[
@@ -624,7 +626,7 @@ fn a_requires_dry_run_token_can_plan_and_commit_an_allocation_with_its_driver() 
         ],
         Some(bytes),
     );
-    let planned = f.book.head().unwrap();
+    let planned = book_head(&f.book);
     assert_eq!(
         planned.0,
         before.0 + 1,
@@ -636,7 +638,7 @@ fn a_requires_dry_run_token_can_plan_and_commit_an_allocation_with_its_driver() 
     let commit = ["commit", "--plan", "-"];
     let committed = f.ok(&authority, &commit, Some(text(&plan, "bytes")));
     assert_eq!(text(&committed, "event"), "plan_committed");
-    let recorded = f.book.head().unwrap();
+    let recorded = book_head(&f.book);
     assert_eq!(recorded.0, planned.0 + 1);
     let custody = f.owner(&["document", "custody", driver]);
     let receipts = field(&custody, "events").as_arr().unwrap();
@@ -646,7 +648,7 @@ fn a_requires_dry_run_token_can_plan_and_commit_an_allocation_with_its_driver() 
         &Json::Int(i128::from(recorded.0))
     );
     f.ok(&authority, &commit, Some(text(&plan, "bytes")));
-    assert_eq!(f.book.head().unwrap(), recorded);
+    assert_eq!(book_head(&f.book), recorded);
 }
 
 #[test]
@@ -694,7 +696,7 @@ fn required_rehearsal_refuses_native_certificate_and_report_artifact_retention()
         let restricted = ordinary.clone().with_requires_dry_run();
         let report = fa::ReportArtifact::try_from(&certificate).unwrap();
         let bytes = report.canonical_bytes().unwrap();
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let refused = if artifact {
             f.book.retain_report_artifact(
                 restricted.holder(),
@@ -710,7 +712,7 @@ fn required_rehearsal_refuses_native_certificate_and_report_artifact_retention()
         .unwrap_err();
         assert_eq!((refused.code, refused.exit), ("FA-REF-011", 7));
         assert!(refused.message.contains("requires_dry_run"));
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
         if artifact {
             f.book
                 .retain_report_artifact(ordinary.holder(), &ordinary, &bytes, Some(report.digest()))
@@ -722,7 +724,7 @@ fn required_rehearsal_refuses_native_certificate_and_report_artifact_retention()
                 .unwrap()
                 .unwrap();
         }
-        assert_eq!(f.book.head().unwrap().0, before.0 + 1);
+        assert_eq!(book_head(&f.book).0, before.0 + 1);
     }
 }
 
@@ -739,7 +741,7 @@ fn a_requires_dry_run_capability_still_produces_a_read_only_proof_bundle() {
         .checkpoint(ordinary.holder(), &ordinary)
         .unwrap()
         .unwrap();
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let restricted = ordinary.with_requires_dry_run();
     let produced = f
         .book
@@ -764,7 +766,7 @@ fn a_requires_dry_run_capability_still_produces_a_read_only_proof_bundle() {
     )
     .unwrap();
     assert_eq!(verified.digest, produced.bundle.digest);
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 }
 
 #[test]
@@ -795,12 +797,12 @@ fn a_requires_dry_run_token_still_reads_and_commits_its_verified_posting_plan() 
     f.ok(&authority, &["chart", "list"], None);
     let intent = r#"{"effective_date":"2026-03-15","idempotency_key":"rehearsed-post","legs":[{"side":"debit","account":"1000","amount":"5.00 USD"},{"side":"credit","account":"4000","amount":"5.00 USD"}]}"#;
     let words = ["post", "--intent", "-", "--evidence", &evidence];
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let (exit, refused) = f.run(&authority, &words, Some(intent));
     assert_eq!(exit, 7, "{}", refused.render());
     assert_eq!(text(&refused, "refusal_id"), "FA-REF-011");
     assert!(text(&refused, "message").contains("requires_dry_run"));
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     let plan = f.ok(
         &authority,
         &[
@@ -819,13 +821,13 @@ fn a_requires_dry_run_token_still_reads_and_commits_its_verified_posting_plan() 
         Some(text(&plan, "bytes")),
     );
     assert_eq!(text(&committed, "event"), "plan_committed");
-    let recorded = f.book.head().unwrap();
+    let recorded = book_head(&f.book);
     f.ok(
         &authority,
         &["commit", "--plan", "-"],
         Some(text(&plan, "bytes")),
     );
-    assert_eq!(f.book.head().unwrap(), recorded);
+    assert_eq!(book_head(&f.book), recorded);
 
     // A `requires_dry_run` token also commits its own verified batch plan,
     // while an Agent token attempting `commit --plan` on that batch plan is
@@ -855,21 +857,21 @@ fn a_requires_dry_run_token_still_reads_and_commits_its_verified_posting_plan() 
     // Plan delivery under a bound token records its AccessEvent before
     // capturing the batch snapshot; the refused Agent commit must not
     // advance the book beyond that snapshot.
-    let after_plan = f.book.head().unwrap();
+    let after_plan = book_head(&f.book);
     let (agent_exit, agent_refused) =
         f.run(&agent_auth, &["commit", "--plan", "-"], Some(&batch_bytes));
     assert_eq!(agent_exit, 7, "{}", agent_refused.render());
     assert_eq!(text(&agent_refused, "refusal_id"), "FA-REF-013");
     assert_eq!(agent_refused.get("book"), Some(&Json::Null));
     assert_eq!(agent_refused.get("coordinate"), Some(&Json::Null));
-    assert_eq!(f.book.head().unwrap(), after_plan);
+    assert_eq!(book_head(&f.book), after_plan);
 
     let batch_committed = f.ok(&authority, &["commit", "--plan", "-"], Some(&batch_bytes));
     assert_eq!(text(&batch_committed, "event"), "batch_plan_committed");
-    let after_batch = f.book.head().unwrap();
+    let after_batch = book_head(&f.book);
     assert!(after_batch > after_plan);
     f.ok(&authority, &["commit", "--plan", "-"], Some(&batch_bytes));
-    assert_eq!(f.book.head().unwrap(), after_batch);
+    assert_eq!(book_head(&f.book), after_batch);
 
     // Nonpublishing `statement define` preview also remains admissible under
     // `requires_dry_run` (matching `statement_definition::admit_definition`).
@@ -894,7 +896,7 @@ fn a_requires_dry_run_token_still_reads_and_commits_its_verified_posting_plan() 
         1,
     );
     assert!(layout_src.contains("name = \"rehearsed-custom-bs\""));
-    let before_define = f.book.head().unwrap();
+    let before_define = book_head(&f.book);
     let defined = f.ok(
         &rule_preview,
         &[
@@ -910,7 +912,7 @@ fn a_requires_dry_run_token_still_reads_and_commits_its_verified_posting_plan() 
         Some(&layout_src),
     );
     assert_eq!(text(&defined, "event"), "statement_definition_plan");
-    assert_eq!(f.book.head().unwrap(), before_define);
+    assert_eq!(book_head(&f.book), before_define);
 }
 
 #[test]
@@ -958,7 +960,7 @@ fn human_tokens_close_and_approve_exact_plans_without_inheriting_rights() {
     operator_action(&plan, &f.dir.join("book"));
     let bytes = text(&plan, "bytes").to_string();
     let digest = text(&plan, "proposal_digest").to_string();
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let (exit, missing) = f.run(
         &controller,
         &["period", "lock", PERIOD, "--plan", "-"],
@@ -966,10 +968,10 @@ fn human_tokens_close_and_approve_exact_plans_without_inheriting_rights() {
     );
     assert_eq!(exit, 7, "{}", missing.render());
     assert_eq!(text(&missing, "refusal_id"), "FA-REF-012");
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 
     let self_approval = f.ok(&controller, &["approve", "--proposal", &digest], None);
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let (exit, refused) = f.run(
         &controller,
         &[
@@ -985,7 +987,7 @@ fn human_tokens_close_and_approve_exact_plans_without_inheriting_rights() {
     );
     assert_eq!(exit, 7, "{}", refused.render());
     assert_eq!(text(&refused, "refusal_id"), "FA-REF-008");
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     let approval = f.ok(&reviewer, &["approve", "--proposal", &digest], None);
     let locked = f.ok(
         &controller,
@@ -1046,32 +1048,32 @@ fn schema_only_human_tokens_record_account_controls_without_inheriting_other_rig
 
     // Correct posture supplies neither a missing operation nor issuance.
     f.refused(&witness, &open, "FA-REF-011");
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let (exit, refused) = f.run(&never, &open, Some(account));
     assert_eq!(exit, 7, "{}", refused.render());
     assert_eq!(text(&refused, "refusal_id"), "FA-REF-156");
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     let read_cap = Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert!(f.book.accounts(&read_cap).unwrap().unwrap().is_empty());
 
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let opened = f.ok(&schema, &open, Some(account));
     assert_eq!(text(&opened, "action"), "open");
     assert_eq!(text(&opened, "code"), "6100");
     assert_eq!(field(&opened, "already_recorded"), &Json::Bool(false));
-    assert!(f.book.head().unwrap() > before);
+    assert!(book_head(&f.book) > before);
     let accounts = f.book.accounts(&read_cap).unwrap().unwrap();
     assert_eq!(accounts.len(), 1);
     assert_eq!(accounts[0].code, "6100");
 
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let retry = f.ok(&schema, &open, Some(account));
     assert_eq!(field(&retry, "already_recorded"), &Json::Bool(true));
     assert_eq!(
         field(&retry, "control_entry"),
         field(&opened, "control_entry")
     );
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 
     let closed = f.ok(
         &schema,
@@ -1091,7 +1093,7 @@ fn schema_only_human_tokens_record_account_controls_without_inheriting_other_rig
 fn operator_preflight_keeps_issuance_expiry_revocation_and_scope_admission() {
     let mut f = Fixture::new(0xb2);
     let valid_token = token("valid-witness", &[Op::Witness], 10);
-    let expires_at = CommitSeq(f.book.head().unwrap().0 + 1_000);
+    let expires_at = CommitSeq(book_head(&f.book).0 + 1_000);
     let usd = UnitRegistry::embedded().unwrap().lookup("USD").unwrap();
     let valid_token = CapabilityToken::new(
         valid_token.principal(),
@@ -1129,7 +1131,7 @@ fn operator_preflight_keeps_issuance_expiry_revocation_and_scope_admission() {
         expiring
             .capability()
             .clone()
-            .expiring_at(CommitSeq(f.book.head().unwrap().0 + 1)),
+            .expiring_at(CommitSeq(book_head(&f.book).0 + 1)),
         [12; 32],
     )
     .unwrap();
@@ -1164,7 +1166,7 @@ fn operator_preflight_keeps_issuance_expiry_revocation_and_scope_admission() {
     let foreign = f.authority(&foreign_token);
     let close_only = f.issue(&token("close-only", &[Op::Close], 16));
 
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert_eq!(
         preflight_for_daemon(
             &args(&["checkpoint", "create"]),
@@ -1176,7 +1178,7 @@ fn operator_preflight_keeps_issuance_expiry_revocation_and_scope_admission() {
         ),
         Ok(true)
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     for (authority, code) in [
         (&never, "FA-REF-156"),
         (&expired, "FA-REF-014"),
@@ -1185,7 +1187,7 @@ fn operator_preflight_keeps_issuance_expiry_revocation_and_scope_admission() {
         (&scoped, "FA-REF-011"),
         (&close_only, "FA-REF-011"),
     ] {
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let (exit, out) = preflight_for_daemon(
             &args(&["checkpoint", "create"]),
             &mut f.book,
@@ -1197,7 +1199,7 @@ fn operator_preflight_keeps_issuance_expiry_revocation_and_scope_admission() {
         .expect_err("inadmissible authority cannot request a fresh command tick");
         assert_eq!(exit, 7, "{out:?}");
         assert_eq!(text(&event(&out), "refusal_id"), code, "{out:?}");
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
         f.refused(authority, &["checkpoint", "create"], code);
     }
 }
@@ -1232,17 +1234,17 @@ fn operator_confirmation_preserves_identity_paths_and_exact_void_plan_capability
         ("--token", "other.token"),
         ("--issuer-token", "other.token"),
     ] {
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let (exit, _) = f.run(&operator, &["checkpoint", "create", flag, value], None);
         assert_eq!(exit, 2, "{flag} never overrides bound authority");
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
     }
     for path in ["../escape.plan", "/outside.plan"] {
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let (exit, error) = f.run(&operator, &["commit", "--plan", path], None);
         assert_eq!(exit, 2, "{}", error.render());
         assert!(text(&error, "message").contains("outside"));
-        assert_eq!(f.book.head().unwrap(), before);
+        assert_eq!(book_head(&f.book), before);
     }
     let (exit, _) = f.run(&preparer, &["commit", "--plan", "-", "--yes"], None);
     assert_eq!(
@@ -1270,7 +1272,7 @@ fn operator_confirmation_preserves_identity_paths_and_exact_void_plan_capability
             void
         };
         let verb = if batch { "post" } else { "resolve" };
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let plan = f.ok(
             &operator,
             &[verb, "--intent", "-", "--dry-run"],
@@ -1283,7 +1285,7 @@ fn operator_confirmation_preserves_identity_paths_and_exact_void_plan_capability
         assert_eq!(access[0].record.principal_name, "operator-a");
         assert_eq!(access[0].observed_at, before);
         assert_eq!(access[0].recorded_at.0, before.0 + 1);
-        let prepared_at = f.book.head().unwrap();
+        let prepared_at = book_head(&f.book);
         assert_eq!(
             prepared_at, access[0].recorded_at,
             "plan delivery publishes only its audit receipt"
@@ -1294,11 +1296,11 @@ fn operator_confirmation_preserves_identity_paths_and_exact_void_plan_capability
         let (exit, wrong) = f.run(&other, &["commit", "--plan", "-"], Some(bytes));
         assert_eq!(exit, 6, "{}", wrong.render());
         assert_eq!(text(&wrong, "refusal_id"), "FA-REF-034");
-        assert_eq!(f.book.head().unwrap(), prepared_at);
+        assert_eq!(book_head(&f.book), prepared_at);
         let (exit, refused) = f.run(&preparer, &["commit", "--plan", "-"], Some(bytes));
         assert_eq!(exit, 7, "{}", refused.render());
         assert_eq!(text(&refused, "refusal_id"), "FA-REF-007");
-        assert_eq!(f.book.head().unwrap(), prepared_at);
+        assert_eq!(book_head(&f.book), prepared_at);
         let committed = f.ok(&operator, &["commit", "--plan", "-"], Some(bytes));
         assert_eq!(
             text(&committed, "event"),
@@ -1308,10 +1310,10 @@ fn operator_confirmation_preserves_identity_paths_and_exact_void_plan_capability
                 "plan_committed"
             }
         );
-        let recorded = f.book.head().unwrap();
+        let recorded = book_head(&f.book);
         f.ok(&operator, &["commit", "--plan", "-"], Some(bytes));
         assert_eq!(
-            f.book.head().unwrap(),
+            book_head(&f.book),
             recorded,
             "exact retry does not release twice"
         );

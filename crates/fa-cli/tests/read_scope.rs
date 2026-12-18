@@ -846,8 +846,9 @@ fn held_scoped_entry_reads_check_current_authority_before_delivery() {
     };
     // The shared held-book dispatcher is used by fad and the MCP session.
     // Both a visible target and a masked one produce one audited delivery.
+    let head_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     for vid in [march_vid, april_vid, missing] {
-        let before = book.head().unwrap();
+        let before = book.head(&head_cap).unwrap().unwrap();
         let (exit, event) = run(&mut book, vid);
         assert_eq!(exit, 0, "{event:?}");
         if vid == march_vid {
@@ -862,7 +863,10 @@ fn held_scoped_entry_reads_check_current_authority_before_delivery() {
         assert_eq!(access[0].record.principal_name, "held-entry-reader");
         assert_eq!(access[0].observed_at, before);
         assert_eq!(access[0].recorded_at.0, before.0 + 1);
-        assert_eq!(book.head().unwrap(), access[0].recorded_at);
+        assert_eq!(
+            book.head(&head_cap).unwrap().unwrap(),
+            access[0].recorded_at
+        );
     }
     let issuer = Capability::embedded(principal_vid("operator"), &["issue_capability"]).unwrap();
     book.revoke_capability(
@@ -874,14 +878,14 @@ fn held_scoped_entry_reads_check_current_authority_before_delivery() {
     )
     .unwrap()
     .unwrap();
-    let revoked_head = book.head().unwrap();
+    let revoked_head = book.head(&head_cap).unwrap().unwrap();
     for vid in [march_vid, april_vid, missing] {
         let (exit, event) = run(&mut book, vid);
         assert_eq!(exit, 7, "{event:?}");
         assert_eq!(text(data(&event), "refusal_id"), "FA-REF-023", "{event:?}");
         assert_eq!(event.get("book"), Some(&Json::Null), "{event:?}");
         assert_eq!(event.get("coordinate"), Some(&Json::Null), "{event:?}");
-        assert_eq!(book.head().unwrap(), revoked_head);
+        assert_eq!(book.head(&head_cap).unwrap().unwrap(), revoked_head);
     }
     let audit_reader = Capability::embedded(principal_vid("operator"), &["read"]).unwrap();
     assert!(

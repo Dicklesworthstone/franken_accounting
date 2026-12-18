@@ -142,7 +142,7 @@ fn functional_exports_recompute_stock_activity_rates_and_the_original_known_pref
     );
     fixture.post(b"portable-late-backdate", day(1, 20), 2_000, 13);
     let state = checkpoint(&mut fixture.book);
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     for (certificate, expected_debits, expected_entries) in &certificates {
         let produced = produce(&mut fixture, state, certificate);
         let again = produce(&mut fixture, state, certificate);
@@ -192,7 +192,7 @@ fn functional_exports_recompute_stock_activity_rates_and_the_original_known_pref
         );
     }
     assert_eq!(
-        fixture.book.head().unwrap(),
+        book_head(&fixture.book),
         before,
         "proof production publishes no accounting or metadata changes"
     );
@@ -418,9 +418,9 @@ fn functional_export_keeps_exact_residual_and_refuses_a_pinned_producer() {
     fixture.book.post(request(valued)).unwrap().unwrap();
     let certificate = certify(&mut fixture, TrialBalanceSelection::AsOf(day(1, 31)));
     let state = checkpoint(&mut fixture.book);
-    let pin = fixture.book.head().unwrap();
+    let pin = book_head(&fixture.book);
     fixture.post(b"later-than-producer-pin", day(2, 5), 100, 12);
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     // Bundle integrity reads reach HEAD, so a producer pinned below it is
     // refused even for a checkpoint inside its pin (fa-0x0, f68db34f6).
     // The selected historical certificate does not bound export's current
@@ -437,7 +437,7 @@ fn functional_export_keeps_exact_residual_and_refuses_a_pinned_producer() {
         .unwrap_err();
     assert_eq!((pinned.code, pinned.exit), ("FA-REF-011", 7));
     assert!(pinned.message.contains("`known_at`"), "{}", pinned.message);
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
     let produced = produce(&mut fixture, state, &certificate);
     let verified = verify(&fixture, &produced, &certificate);
     assert_eq!(verified.output, certificate.output);
@@ -447,7 +447,7 @@ fn functional_export_keeps_exact_residual_and_refuses_a_pinned_producer() {
         .unwrap()
         .unwrap_err();
     assert!(denied.message.contains("produce"));
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
 }
 
 #[path = "portable/transitions.rs"]
@@ -468,7 +468,7 @@ fn functional_export_refuses_unvalued_foreign_history_even_outside_selected_date
     // within its recorded prefix, including out-of-period entries.
     let current = certify(&mut fixture, TrialBalanceSelection::AsOf(day(1, 31)));
     let state = checkpoint(&mut fixture.book);
-    let before = fixture.book.head().unwrap();
+    let before = book_head(&fixture.book);
     let historical = produce(&mut fixture, state, &original);
     assert_eq!(
         verify(&fixture, &historical, &original).output,
@@ -483,7 +483,7 @@ fn functional_export_refuses_unvalued_foreign_history_even_outside_selected_date
         refusal.message.contains("unvalued foreign entry"),
         "{refusal:?}"
     );
-    assert_eq!(fixture.book.head().unwrap(), before);
+    assert_eq!(book_head(&fixture.book), before);
 }
 
 #[path = "portable/settlements.rs"]

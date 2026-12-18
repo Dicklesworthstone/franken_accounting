@@ -1054,8 +1054,9 @@ fn commit_replacement_cmd(
         }
         Err(refusal) => return Err(refusal.into()),
     };
-    ctx.out.at_book(&book)?;
     let already = matches!(replacement, Posted::AlreadyRecorded { .. });
+    ctx.out
+        .at_write(&book, replacement.recorded_at(), already)?;
     ctx.out.event("replacement_plan_committed", vec![
         ("reversal", s(format!("{:032x}", reversal.entry_ref().vid.0))),
         ("reversal_digest", s(hex(&reversal.entry_ref().entry_digest))),
@@ -1173,8 +1174,8 @@ pub(super) fn commit_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             recorded_at,
         } => (entry_ref, recorded_at, None, true),
     };
-    ctx.out.at_book(&book)?;
-    if let Some(period) = &period {
+    ctx.out.at_write(&book, recorded_at, already_recorded)?;
+    if let Some(ref period) = period {
         ctx.out.effective(format!("period:{period}"));
     }
     ctx.out.event(

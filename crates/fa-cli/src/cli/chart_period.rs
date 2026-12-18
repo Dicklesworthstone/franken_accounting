@@ -525,7 +525,8 @@ pub(super) fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 book.admit_current(&capability)??;
                 Ok(())
             })?;
-            let chart = book.chart_at(book.head()?, &capability)??;
+            let head = book.head(&capability)??;
+            let chart = book.chart_at(head, &capability)??;
             let units = &book.context().units;
             let accounts = chart.accounts();
             let Some(account) = accounts.values().find(|a| &a.code == code) else {
@@ -1402,7 +1403,6 @@ pub(crate) fn emit_approved(
     book: &Book,
     approved: fa_journal::Approved,
 ) -> Result<(), Fail> {
-    out.at_book(book)?;
     let approval = approved.approval();
     let recorded_at = approved.recorded_at();
     let (epoch, already) = match approved {
@@ -1412,6 +1412,7 @@ pub(crate) fn emit_approved(
         } => (Json::Int(i128::from(security_policy_epoch)), false),
         fa_journal::Approved::AlreadyRecorded { .. } => (Json::Null, true),
     };
+    out.at_write(book, recorded_at, already)?;
     out.event(
         "approved",
         vec![

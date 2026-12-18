@@ -109,7 +109,7 @@ fn a_class_scoped_token_writes_no_control_of_another_class() {
             panic!("the journal population query must be native");
         };
         let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
-        book.query_native(&read_cap, &query, book.head().unwrap(), None)
+        book.query_native(&read_cap, &query, book_head(book), None)
             .unwrap()
             .unwrap()
             .rows
@@ -120,7 +120,7 @@ fn a_class_scoped_token_writes_no_control_of_another_class() {
     ] {
         let mut f = Fixture::new(seed);
         let authority = issue(&mut f, holder, "close", class);
-        let before = f.book.head().unwrap();
+        let before = book_head(&f.book);
         let entries = journal(&f.book);
         let periods = f
             .book
@@ -156,7 +156,7 @@ fn a_class_scoped_token_writes_no_control_of_another_class() {
         assert_eq!(access[0].observed_at, before);
         assert_eq!(access[0].recorded_at.0, before.0 + 1);
         assert_eq!(
-            f.book.head().unwrap(),
+            book_head(&f.book),
             access[0].recorded_at,
             "the plan publishes only its access receipt"
         );
@@ -178,7 +178,7 @@ fn a_class_scoped_token_writes_no_control_of_another_class() {
         );
         assert_eq!(text(&closed, "to"), "Closed");
         assert_eq!(state(&f), fa_time::PeriodState::Closed);
-        assert!(f.book.head().unwrap() > before);
+        assert!(book_head(&f.book) > before);
     }
 
     // Exercise whole-book control admission via admit_within_class / admit_class
@@ -317,10 +317,10 @@ fn a_class_scoped_approver_cannot_approve_another_class_through_an_opaque_digest
             denied_for_classes(&mut f, authority, &words);
         }
     }
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let approved = f.ok(&unscoped, &words, None);
     assert_eq!(text(&approved, "event"), "approved");
     assert_eq!(text(&approved, "approved_digest"), digest);
     assert_eq!(field(&approved, "already_recorded"), &Json::Bool(false));
-    assert!(f.book.head().unwrap() > before);
+    assert!(book_head(&f.book) > before);
 }

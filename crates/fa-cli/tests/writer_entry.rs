@@ -42,7 +42,10 @@ fn created(name: &str) -> PathBuf {
 fn head(dir: &Path) -> u64 {
     let keys = BookKeys::load(&dir.join("book.keys")).unwrap();
     let book = Book::open_dir(dir, keys, Entropy::deterministic(221)).unwrap();
-    book.head().unwrap().0
+    book.head(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+        .0
 }
 
 fn block_lease(dir: &Path) {

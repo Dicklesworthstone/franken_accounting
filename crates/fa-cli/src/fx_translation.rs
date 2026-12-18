@@ -198,7 +198,7 @@ fn admit_fx_prefix(
     let scope = book.read_scope(capability.holder(), capability)??;
     let (requested_at, _) = known_at_read_flag(args, book, out, capability)?;
     let at = scope.admit_whole_book(requested_at)??;
-    if requested_at.is_some() && at > book.head()? {
+    if requested_at.is_some() && book.is_future_recorded_seq(capability, at)?? {
         return Err(Fail::Refusal(fa_journal::Refusal::new(
             fa_journal::refusal::code::STRUCTURE,
             fa_journal::exit::USAGE,

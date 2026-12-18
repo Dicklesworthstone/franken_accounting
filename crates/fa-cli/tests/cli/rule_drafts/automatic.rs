@@ -227,7 +227,7 @@ fn automatic_draft_rehearsal_and_promotion_refuse_a_new_matching_rule() -> std::
     // The original version and its exact legs still exist and are active.
     // Only the completeness of the selected catalog has changed.
     activate_source(&book, &dir, 1, "2026-03-01", FEE);
-    let head = open(&book).head().unwrap();
+    let head = book_head(&book);
     for args in [
         vec![
             "tb",
@@ -255,7 +255,7 @@ fn automatic_draft_rehearsal_and_promotion_refuse_a_new_matching_rule() -> std::
             (3, Some("FA-REF-196")),
             "{args:?}: {out}\n{err}"
         );
-        assert_eq!(open(&book).head().unwrap(), head);
+        assert_eq!(book_head(&book), head);
         assert_eq!(
             open(&book)
                 .draft(
@@ -299,7 +299,7 @@ fn automatic_draft_refuses_missing_inputs_and_wrong_ownership_without_partial_me
     let authority = post_only_authority(&book, "automatic-boundary-agent", Some(name));
     let (code, out) = bound_rule(&authority, &["draft", "new", name, "--json"]);
     assert_eq!(code, 0, "{out:?}");
-    let head = open(&book).head().unwrap();
+    let head = book_head(&book);
     let retained = open(&book)
         .draft(
             &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
@@ -319,7 +319,7 @@ fn automatic_draft_refuses_missing_inputs_and_wrong_ownership_without_partial_me
     for secret in ["private_input_dependent_rule", "private_fee"] {
         assert!(!out.stdout.contains(secret), "{out:?}");
     }
-    assert_eq!(open(&book).head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     assert_eq!(
         open(&book)
             .draft(
@@ -347,7 +347,7 @@ fn automatic_draft_refuses_missing_inputs_and_wrong_ownership_without_partial_me
     );
     assert_eq!(code, 7, "{out:?}");
     assert_eq!(field(&out.stdout, "refusal_id"), Some("FA-REF-011"));
-    assert_eq!(open(&book).head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
     assert!(
         open(&book)
             .draft(
@@ -371,7 +371,7 @@ fn automatic_draft_refuses_missing_inputs_and_wrong_ownership_without_partial_me
         args.extend(extra);
         let (code, out) = bound_rule(&authority, &args);
         assert_eq!(code, 2, "{args:?}: {out:?}");
-        assert_eq!(open(&book).head().unwrap(), head);
+        assert_eq!(book_head(&book), head);
         assert_eq!(
             open(&book)
                 .draft(

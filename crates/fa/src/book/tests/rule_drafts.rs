@@ -10,6 +10,12 @@ mod automatic_inputs;
 
 const NAME: &str = "private-rule-review";
 const OWNER: VId = VId(41);
+
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    let cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&cap).unwrap().unwrap()
+}
+
 const RULE: &str = r#"rule confidential_accrual v1 for event Sale produces Adjusting {
   inputs { as_of: date, fee: amount("USD") }
   authority {
@@ -171,7 +177,7 @@ fn assert_private(refusal: &fa_journal::Refusal) {
 #[test]
 fn post_only_rule_sources_preserve_identity_and_promote_exact_reviewed_effects() {
     let mut f = fixture();
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let intent = prepare(&f, &f.planner).unwrap().unwrap();
     let p = intent.proposal();
     assert_eq!(
@@ -198,7 +204,7 @@ fn post_only_rule_sources_preserve_identity_and_promote_exact_reviewed_effects()
             .unwrap(),
         "Selected rule derivation for draft review"
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert_eq!(
         f.book
             .rule_version(&f.rule.ir_digest(), None, &f.planner)
@@ -233,14 +239,14 @@ fn post_only_rule_sources_preserve_identity_and_promote_exact_reviewed_effects()
             .unwrap()
             .is_err()
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     let planned = f
         .book
         .plan_into_draft(f.planner.clone(), NAME, intent)
         .unwrap()
         .unwrap();
     let reviewed = planned.plan.unwrap().members()[0].entry.clone();
-    let planned_at = f.book.head().unwrap();
+    let planned_at = book_head(&f.book);
     for kind in [RuleIntentKind::Accrue, RuleIntentKind::Defer] {
         let retry = f
             .book
@@ -261,7 +267,7 @@ fn post_only_rule_sources_preserve_identity_and_promote_exact_reviewed_effects()
             .unwrap()
             .unwrap();
         assert!(retry.recorded.already_recorded);
-        assert_eq!(f.book.head().unwrap(), planned_at);
+        assert_eq!(book_head(&f.book), planned_at);
     }
     let promoted = f
         .book
@@ -290,7 +296,7 @@ fn post_only_rule_sources_preserve_identity_and_promote_exact_reviewed_effects()
 #[test]
 fn rule_source_scope_and_ceiling_failures_disclose_no_generated_values() {
     let f = fixture();
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let capabilities = [
         f.planner.clone().with_ceiling(f.usd, 4_299).unwrap(),
         f.planner.clone().for_accounts(&["1000"]).unwrap(),
@@ -326,7 +332,7 @@ fn rule_source_scope_and_ceiling_failures_disclose_no_generated_values() {
         assert_private(&refused);
         assert!(!format!("{refused:?}").contains("fee"));
     }
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 }
 
 #[test]
@@ -340,7 +346,7 @@ fn rule_source_admission_precedes_poisoned_sources_and_preserves_revocation() {
         Some(fgdb_types::CanonicalScalar::Int(4_300)),
     );
     with_store!(&mut f.book.store, core => f.book.runtime.block_on(core.db.write(&contexts.commit(), damage))).unwrap();
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let unconfined = Capability::new(OWNER, Profile::Agent, &[Op::Post], VId(1)).unwrap();
     let wrong_owner = Capability::new(VId(42), Profile::Agent, &[Op::Post], VId(1))
         .unwrap()
@@ -377,7 +383,7 @@ fn rule_source_admission_precedes_poisoned_sources_and_preserves_revocation() {
         BookError::Kernel(fa_journal::KernelError::Corrupt(_))
     ));
     assert!(!corrupt.to_string().contains("4300"));
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     f.book
         .revoke_capability(
             Capability::embedded(VId(1), &["issue_capability"]).unwrap(),
@@ -388,12 +394,12 @@ fn rule_source_admission_precedes_poisoned_sources_and_preserves_revocation() {
         )
         .unwrap()
         .unwrap();
-    let revoked_at = f.book.head().unwrap();
+    let revoked_at = book_head(&f.book);
     assert_eq!(
         prepare(&f, &f.planner).unwrap().unwrap_err().code,
         "FA-REF-023"
     );
-    assert_eq!(f.book.head().unwrap(), revoked_at);
+    assert_eq!(book_head(&f.book), revoked_at);
 }
 
 #[test]
@@ -424,7 +430,7 @@ fn rule_source_preparation_and_promotion_both_refuse_superseded_activation() {
         later,
         "private-rule-v2",
     );
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let refused = f
         .book
         .prepare_rule_entry_in_draft(
@@ -450,7 +456,7 @@ fn rule_source_preparation_and_promotion_both_refuse_superseded_activation() {
         .unwrap()
         .unwrap_err();
     assert_eq!(refused.code, code::CANON_RULE);
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 }
 
 #[test]
@@ -467,7 +473,7 @@ fn named_rule_preparation_does_not_decode_unrelated_event_sources() {
         )],
     );
     with_store!(&mut f.book.store, core => f.book.runtime.block_on(core.db.write(&contexts.commit(), damage))).unwrap();
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert!(
         f.book
             .rea_snapshot(&Capability::embedded(VId(1), &["read"]).unwrap(), None)
@@ -482,7 +488,7 @@ fn named_rule_preparation_does_not_decode_unrelated_event_sources() {
             .iter()
             .all(|leg| leg.amount == Amount::new(f.usd, 4_300))
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 }
 
 fn assert_automatic_private(refusal: &fa_journal::Refusal) {
@@ -510,7 +516,7 @@ fn post_only_automatic_group_preserves_keys_retries_and_independent_promotion() 
         f.day,
         "automatic-beta-v1",
     );
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let batch = f
         .book
         .prepare_rule_batch_in_draft(&f.planner, NAME, f.event)
@@ -555,7 +561,7 @@ fn post_only_automatic_group_preserves_keys_retries_and_independent_promotion() 
             "Automatic rule derivation for draft review"
         );
     }
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert_eq!(
         f.book
             .prepare_rule_batch(&f.planner, f.event)
@@ -576,7 +582,7 @@ fn post_only_automatic_group_preserves_keys_retries_and_independent_promotion() 
         .iter()
         .map(|member| member.entry.clone())
         .collect();
-    let planned_at = f.book.head().unwrap();
+    let planned_at = book_head(&f.book);
     let retry = f
         .book
         .prepare_rule_batch_in_draft(&f.planner, NAME, f.event)
@@ -588,7 +594,7 @@ fn post_only_automatic_group_preserves_keys_retries_and_independent_promotion() 
         .unwrap()
         .unwrap();
     assert!(retry.recorded.already_recorded);
-    assert_eq!(f.book.head().unwrap(), planned_at);
+    assert_eq!(book_head(&f.book), planned_at);
     assert!(
         f.book
             .promote_draft(
@@ -600,7 +606,7 @@ fn post_only_automatic_group_preserves_keys_retries_and_independent_promotion() 
             .unwrap()
             .is_err()
     );
-    assert_eq!(f.book.head().unwrap(), planned_at);
+    assert_eq!(book_head(&f.book), planned_at);
     let promoted = f
         .book
         .promote_draft(
@@ -629,7 +635,7 @@ fn post_only_automatic_group_preserves_keys_retries_and_independent_promotion() 
 fn automatic_draft_input_requirement_refuses_the_whole_private_group() {
     let mut f = fixture_with_rule(AUTOMATIC_RULE);
     activate(&mut f.book, RULE, f.day, "automatic-input-rule");
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let refusal = f
         .book
         .prepare_rule_batch_in_draft(&f.planner, NAME, f.event)
@@ -638,7 +644,7 @@ fn automatic_draft_input_requirement_refuses_the_whole_private_group() {
     assert_eq!(refusal.code, code::CANON_RULE);
     assert_automatic_private(&refusal);
     assert!(!format!("{refusal:?}").contains("fee"));
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert!(
         f.book
             .draft(&Capability::embedded(VId(1), &["read"]).unwrap(), NAME)
@@ -660,7 +666,7 @@ fn automatic_draft_denies_all_effects_if_any_member_exceeds_private_scope() {
             "event.resource(\"private_net\", \"USD\") * 11 / 10 round HalfEven",
         );
     activate(&mut f.book, &second, f.day, "automatic-larger-beta");
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     // Alpha is within the 43.00 ceiling; Beta is 44.00. Returning the
     // admitted prefix would silently turn complete selection into a subset.
     for capability in [
@@ -678,7 +684,7 @@ fn automatic_draft_denies_all_effects_if_any_member_exceeds_private_scope() {
         ));
         assert_automatic_private(&refusal);
     }
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert!(
         f.book
             .draft(&Capability::embedded(VId(1), &["read"]).unwrap(), NAME)
@@ -701,7 +707,7 @@ fn automatic_draft_admission_precedes_private_corruption_and_revocation() {
         Some(fgdb_types::CanonicalScalar::Int(4_000)),
     );
     with_store!(&mut f.book.store, core => f.book.runtime.block_on(core.db.write(&contexts.commit(), damage))).unwrap();
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let unconfined = Capability::new(OWNER, Profile::Agent, &[Op::Post], VId(1)).unwrap();
     let wrong_owner = Capability::new(VId(42), Profile::Agent, &[Op::Post], VId(1))
         .unwrap()
@@ -730,7 +736,7 @@ fn automatic_draft_admission_precedes_private_corruption_and_revocation() {
     ));
     assert!(!corrupt.to_string().contains("4000"));
     assert!(!corrupt.to_string().contains("automatic_private_alpha"));
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     f.book
         .revoke_capability(
             Capability::embedded(VId(1), &["issue_capability"]).unwrap(),
@@ -741,7 +747,7 @@ fn automatic_draft_admission_precedes_private_corruption_and_revocation() {
         )
         .unwrap()
         .unwrap();
-    let revoked_at = f.book.head().unwrap();
+    let revoked_at = book_head(&f.book);
     assert_eq!(
         f.book
             .prepare_rule_batch_in_draft(&f.planner, NAME, f.event)
@@ -750,7 +756,7 @@ fn automatic_draft_admission_precedes_private_corruption_and_revocation() {
             .code,
         "FA-REF-023"
     );
-    assert_eq!(f.book.head().unwrap(), revoked_at);
+    assert_eq!(book_head(&f.book), revoked_at);
 }
 
 #[test]
@@ -767,7 +773,7 @@ fn automatic_draft_selection_does_not_decode_unrelated_events() {
         )],
     );
     with_store!(&mut f.book.store, core => f.book.runtime.block_on(core.db.write(&contexts.commit(), damage))).unwrap();
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     assert!(
         f.book
             .rea_snapshot(&Capability::embedded(VId(1), &["read"]).unwrap(), None)
@@ -786,7 +792,7 @@ fn automatic_draft_selection_does_not_decode_unrelated_events() {
             .iter()
             .all(|leg| leg.amount == Amount::new(f.usd, 4_000))
     );
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 }
 
 #[test]
@@ -807,7 +813,7 @@ fn retained_automatic_draft_refuses_a_new_matching_rule_without_partial_promotio
         f.day,
         "automatic-new-matching-rule",
     );
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let preview = f.book.preview_draft(&f.planner, NAME).unwrap().unwrap_err();
     assert_eq!(preview.code, code::CANON_RULE);
     assert_automatic_private(&preview);
@@ -822,7 +828,7 @@ fn retained_automatic_draft_refuses_a_new_matching_rule_without_partial_promotio
         .unwrap()
         .unwrap_err();
     assert_eq!(refused.code, code::CANON_RULE);
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     let draft = f
         .book
         .draft(&Capability::embedded(VId(1), &["read"]).unwrap(), NAME)

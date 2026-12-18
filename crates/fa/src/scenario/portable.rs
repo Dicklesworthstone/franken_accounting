@@ -272,7 +272,8 @@ impl Book {
             Err(refusal) => return Ok(Err(refusal)),
         };
         if fork.map.digest()? != report.seq_map_digest
-            || fork.book.head()?.0.checked_add(through as u64) != Some(report.scenario_known_at.0)
+            || fork.book.head_internal()?.0.checked_add(through as u64)
+                != Some(report.scenario_known_at.0)
         {
             return Ok(Err(refused(
                 "scenario replay is not additive over distinct new publications",

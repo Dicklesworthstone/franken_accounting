@@ -110,6 +110,12 @@ fn read(book: &mut Book, oid: &Oid) -> Document {
     }
 }
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    book.head(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 const IMPORT: &[&str] = &[
     "document", "import", "run", "--file", "-", "--kind", "Invoice", "--json",
 ];
@@ -120,7 +126,7 @@ fn post_only_preparer_imports_with_session_grade_source_and_receipt() {
     let authority = authority("alice", LaunchProfile::Preparer);
     let bytes = b"human invoice";
     let oid = identity(&book, bytes);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let imported = invoke(
         &mut book,
         &authority,
@@ -201,7 +207,7 @@ fn human_import_and_exact_retry_never_relabel_an_earlier_agent_upload() {
             .len(),
         1
     );
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let retry = invoke(
         &mut book,
         &human,
@@ -218,7 +224,7 @@ fn human_import_and_exact_retry_never_relabel_an_earlier_agent_upload() {
         data(&imported).get("receipt_hash")
     );
     assert_eq!(run_vid(&retry), run_vid(&imported));
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
     let retained = read(&mut book, &oid);
     assert_eq!(retained.grade, original.grade);
     assert_eq!(retained.retrieved_by, agent.principal_vid());
@@ -233,7 +239,7 @@ fn human_import_and_exact_retry_never_relabel_an_earlier_agent_upload() {
 fn forged_source_and_grade_refuse_before_missing_input_is_consumed() {
     let mut book = book(163);
     let authority = authority("alice", LaunchProfile::Preparer);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     for source in [
         "Connector",
         "Connector:fa-import:1",
@@ -254,14 +260,14 @@ fn forged_source_and_grade_refuse_before_missing_input_is_consumed() {
             fa_journal::refusal::code::GRADE_UNVERIFIED
         );
     }
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }
 
 #[test]
 fn metadata_errors_are_reported_before_any_input_consumption() {
     let mut book = book(164);
     let authority = authority("alice", LaunchProfile::Preparer);
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let mime = "m".repeat(EvidencePolicy::embedded().unwrap().max_mime_bytes + 1);
     let key = "k".repeat(fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES + 1);
     let description = "d".repeat(fa_model::limits::MAX_DESCRIPTION_BYTES + 1);
@@ -291,7 +297,7 @@ fn metadata_errors_are_reported_before_any_input_consumption() {
         string(data(&refused), "refusal_id"),
         fa_journal::refusal::code::DOCUMENT_INTAKE
     );
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }
 
 #[test]
@@ -308,10 +314,10 @@ fn matching_assertions_work_but_agent_import_is_still_a_trunk_refusal() {
         Stdin::Forwarded(b"verified input boundary".to_vec()),
         0,
     );
-    let before = book.head().unwrap();
+    let before = book_head(&book);
     let refused = invoke(&mut book, &agent, IMPORT, Stdin::Missing, 7);
     assert_eq!(string(data(&refused), "refusal_id"), "FA-REF-013");
-    assert_eq!(book.head().unwrap(), before);
+    assert_eq!(book_head(&book), before);
 }
 
 #[test]

@@ -16,7 +16,7 @@ pub(super) fn verify_posted_adjustment_comparison(
         before: original_request.clone(),
         after: after.certificate.known_at(),
     };
-    let head = book.head().unwrap();
+    let head = book_head(book);
     let comparison = book
         .compare_equity_roll_forward_certificates(
             PRINCIPAL,
@@ -86,7 +86,7 @@ pub(super) fn verify_posted_adjustment_comparison(
         .unwrap();
     assert_eq!(bundle.bundle.bytes, again.bundle.bytes);
     assert_eq!(bundle.receipt, again.receipt);
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(book), head);
 
     // This request was selected before Post, apart from the delivered bundle.
     // Its canonical bytes must agree across two separately implemented codecs.

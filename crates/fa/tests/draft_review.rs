@@ -28,6 +28,12 @@ fn day() -> DateDay {
     DateDay::from_ymd(2026, 1, 15).unwrap()
 }
 
+fn book_head(book: &Book) -> CommitSeq {
+    book.head(&Capability::embedded(VId(1), &["read"]).unwrap())
+        .unwrap()
+        .unwrap()
+}
+
 fn cap(principal: VId, ops: &[&str]) -> Capability {
     Capability::embedded(principal, ops).unwrap()
 }
@@ -122,7 +128,7 @@ impl Fixture {
         fixture.plan(250, b"fees");
         // A real maintenance publication must keep its source position in
         // the rehearsal even though its register rows are not copied.
-        let before = fixture.book.head().unwrap();
+        let before = book_head(&fixture.book);
         let maintained_at = fixture
             .book
             .advance_registers(ADMIN, &cap(ADMIN, &["read", "verify", "maintain"]), PERIOD)
@@ -198,7 +204,7 @@ fn freshness_distinguishes_retention_from_changed_membership_lifecycle_and_autho
             .retain_draft_diff(REVIEWER, &producer(), &certified.certificate)
             .unwrap()
             .unwrap();
-        let retained_at = f.book.head().unwrap();
+        let retained_at = book_head(&f.book);
         assert_eq!(
             f.book
                 .draft_diff_status(REVIEWER, &cap(REVIEWER, &["read"]), &certified.certificate)
@@ -209,7 +215,7 @@ fn freshness_distinguishes_retention_from_changed_membership_lifecycle_and_autho
             },
             "retention alone preserves the complete review",
         );
-        assert_eq!(f.book.head().unwrap(), retained_at);
+        assert_eq!(book_head(&f.book), retained_at);
         match change {
             "plan" => f.plan(70, b"later-plan"),
             "discard" => {
@@ -256,7 +262,7 @@ fn freshness_distinguishes_retention_from_changed_membership_lifecycle_and_autho
             }
             _ => unreachable!(),
         }
-        let checked_at = f.book.head().unwrap();
+        let checked_at = book_head(&f.book);
         assert_eq!(
             f.book
                 .draft_diff_status(REVIEWER, &cap(REVIEWER, &["read"]), &certified.certificate)
@@ -274,7 +280,7 @@ fn freshness_distinguishes_retention_from_changed_membership_lifecycle_and_autho
             "{change}: freshness never replaces the immutable historical result",
         );
         assert_eq!(
-            f.book.head().unwrap(),
+            book_head(&f.book),
             checked_at,
             "{change}: status is read-only"
         );
@@ -312,13 +318,13 @@ fn atomic_batch_draft_review_counts_members_and_replays_after_promotion() {
         .plan_batch_into_draft(planner(), DRAFT, batch)
         .unwrap()
         .unwrap();
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let certified = f
         .book
         .certify_draft_diff(REVIEWER, &producer(), DRAFT, PERIOD)
         .unwrap()
         .unwrap();
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
     assert_eq!(certified.certificate.source().plans.len(), 3);
     assert_eq!(certified.report.plans, 4);
     assert_eq!(certified.report.entries.len(), 4);
@@ -346,7 +352,7 @@ fn atomic_batch_draft_review_counts_members_and_replays_after_promotion() {
         )
         .unwrap()
         .unwrap();
-    let promoted = f.book.head().unwrap();
+    let promoted = book_head(&f.book);
     assert_eq!(
         f.book
             .replay_draft_diff(REVIEWER, &cap(REVIEWER, &["read"]), &certificate)
@@ -354,13 +360,13 @@ fn atomic_batch_draft_review_counts_members_and_replays_after_promotion() {
             .unwrap(),
         certified.report
     );
-    assert_eq!(f.book.head().unwrap(), promoted);
+    assert_eq!(book_head(&f.book), promoted);
 }
 
 #[test]
 fn retained_review_replays_under_a_historical_ceiling_but_requires_current_authority() {
     let mut f = Fixture::new();
-    let original_head = f.book.head().unwrap();
+    let original_head = book_head(&f.book);
     let source_draft = f
         .book
         .draft(&cap(REVIEWER, &["read"]), DRAFT)
@@ -378,7 +384,7 @@ fn retained_review_replays_under_a_historical_ceiling_but_requires_current_autho
         .certify_draft_diff(REVIEWER, &producer(), DRAFT, PERIOD)
         .unwrap()
         .unwrap();
-    assert_eq!(f.book.head().unwrap(), original_head);
+    assert_eq!(book_head(&f.book), original_head);
     assert_eq!(
         f.book.draft(&reader, DRAFT).unwrap().unwrap().unwrap(),
         source_draft
@@ -429,7 +435,7 @@ fn retained_review_replays_under_a_historical_ceiling_but_requires_current_autho
             .unwrap(),
         retained,
     );
-    assert_eq!(f.book.head().unwrap(), retained.recorded_at);
+    assert_eq!(book_head(&f.book), retained.recorded_at);
 
     f.book
         .open_account(
@@ -468,7 +474,7 @@ fn retained_review_replays_under_a_historical_ceiling_but_requires_current_autho
             .state,
         DraftState::Discarded
     );
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     assert!(head > certificate.known_at());
     let reader = cap(REVIEWER, &["read"])
         .known_at_most(certificate.known_at())
@@ -481,7 +487,7 @@ fn retained_review_replays_under_a_historical_ceiling_but_requires_current_autho
             .unwrap(),
         report,
     );
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     // The supplied typed certificate selects its historical source. These
     // separate HEAD operations deliberately retain their narrower contract.
     for refusal in [
@@ -508,7 +514,7 @@ fn retained_review_replays_under_a_historical_ceiling_but_requires_current_autho
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, "FA-REF-014", "{refusal}");
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
     f.book
         .revoke_capability(
             cap(ADMIN, &["issue_capability"]),
@@ -519,7 +525,7 @@ fn retained_review_replays_under_a_historical_ceiling_but_requires_current_autho
         )
         .unwrap()
         .unwrap();
-    let revoked_at = f.book.head().unwrap();
+    let revoked_at = book_head(&f.book);
     let refusal = f
         .book
         .replay_draft_diff(REVIEWER, &reader, &certificate)
@@ -535,7 +541,7 @@ fn retained_review_replays_under_a_historical_ceiling_but_requires_current_autho
         refusal.code, "FA-REF-023",
         "status must check current authority: {refusal}"
     );
-    assert_eq!(f.book.head().unwrap(), revoked_at);
+    assert_eq!(book_head(&f.book), revoked_at);
 }
 
 /// Rebuild an otherwise valid outer container, including its public digest.
@@ -591,7 +597,7 @@ fn replay_and_retention_refuse_rehashed_source_map_or_output_substitution() {
         .certify_draft_diff(REVIEWER, &producer(), DRAFT, PERIOD)
         .unwrap()
         .unwrap();
-    let head = f.book.head().unwrap();
+    let head = book_head(&f.book);
     let read_cap = cap(REVIEWER, &["read"]);
     let before = f.book.draft(&read_cap, DRAFT).unwrap().unwrap().unwrap();
     for change in ["source", "map", "output"] {
@@ -622,7 +628,7 @@ fn replay_and_retention_refuse_rehashed_source_map_or_output_substitution() {
                 "{change}: {refusal}"
             );
         }
-        assert_eq!(f.book.head().unwrap(), head, "{change}");
+        assert_eq!(book_head(&f.book), head, "{change}");
         assert_eq!(
             f.book.draft(&read_cap, DRAFT).unwrap().unwrap().unwrap(),
             before,
@@ -636,7 +642,7 @@ fn replay_and_retention_refuse_rehashed_source_map_or_output_substitution() {
             .unwrap(),
         certified.report,
     );
-    assert_eq!(f.book.head().unwrap(), head);
+    assert_eq!(book_head(&f.book), head);
 }
 
 #[test]
@@ -679,7 +685,7 @@ fn raw_close_creation_replays_the_exact_retained_review_before_publishing() {
             },
         }],
     };
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     for substitute in ["certificate", "source", "effects"] {
         let mut changed = definition.clone();
         let CloseTaskAction::PromoteDraft {
@@ -706,7 +712,7 @@ fn raw_close_creation_replays_the_exact_retained_review_before_publishing() {
             "{substitute}: {refusal:?}"
         );
         assert_eq!(
-            f.book.head().unwrap(),
+            book_head(&f.book),
             before,
             "{substitute}: no run or partial receipt is published"
         );
@@ -730,7 +736,7 @@ fn raw_close_creation_replays_the_exact_retained_review_before_publishing() {
     assert_eq!(run.tasks.len(), 1);
     assert!(run.tasks[0].ready);
     assert!(run.tasks[0].completion.is_none());
-    let created = f.book.head().unwrap();
+    let created = book_head(&f.book);
     assert!(created > before);
     let conflict = f
         .book
@@ -741,7 +747,7 @@ fn raw_close_creation_replays_the_exact_retained_review_before_publishing() {
         conflict.code,
         fa_journal::refusal::code::IDEMPOTENCY_CONFLICT
     );
-    assert_eq!(f.book.head().unwrap(), created);
+    assert_eq!(book_head(&f.book), created);
     assert_eq!(
         f.book
             .create_close_run(&definition, &closer, "reviewed expenses")
@@ -750,7 +756,7 @@ fn raw_close_creation_replays_the_exact_retained_review_before_publishing() {
         run
     );
     assert_eq!(
-        f.book.head().unwrap(),
+        book_head(&f.book),
         created,
         "a checked retry publishes nothing"
     );

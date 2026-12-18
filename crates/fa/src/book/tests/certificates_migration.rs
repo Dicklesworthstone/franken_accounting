@@ -2,6 +2,11 @@
 
 use super::*;
 
+fn book_head(book: &Book) -> fgdb_types::CommitSeq {
+    let cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    book.head(&cap).unwrap().unwrap()
+}
+
 #[test]
 fn restored_certificate_bytes_do_not_hide_a_later_record_version() {
     let producer = Capability::embedded(VId(1), &["read", "produce"]).unwrap();
@@ -61,7 +66,7 @@ fn restored_certificate_bytes_do_not_hide_a_later_record_version() {
         same_version, current,
         "comparing only the claimed creating snapshot cannot detect the rewrite"
     );
-    let before_refusal = book.head().unwrap();
+    let before_refusal = book_head(&book);
     let refusal = book
         .read_certificate(&producer, &retained.digest)
         .unwrap()
@@ -74,7 +79,7 @@ fn restored_certificate_bytes_do_not_hide_a_later_record_version() {
         .unwrap_err();
     assert_eq!((refusal.code, refusal.exit), ("FA-REF-150", 8));
     assert_eq!(
-        book.head().unwrap(),
+        book_head(&book),
         before_refusal,
         "no silent repair or re-retention"
     );
@@ -99,7 +104,7 @@ fn restored_certificate_bytes_do_not_hide_a_later_record_version() {
         certified.report,
         "the original report and certificate remain readable in history"
     );
-    assert_eq!(book.head().unwrap(), before_refusal);
+    assert_eq!(book_head(&book), before_refusal);
 }
 
 #[test]
@@ -145,7 +150,7 @@ fn retained_certificate_rewrites_and_retirements_are_refused_without_repairing_h
         let purposes = book.purposes();
         with_store!(&mut book.store, core => book.runtime.block_on(core.db.write(&purposes.commit(), change)))
                 .unwrap();
-        let after_tamper = book.head().unwrap();
+        let after_tamper = book_head(&book);
         let refusal = book
             .read_certificate(&producer, &retained.digest)
             .unwrap()
@@ -156,7 +161,7 @@ fn retained_certificate_rewrites_and_retirements_are_refused_without_repairing_h
             .unwrap()
             .unwrap_err();
         assert_eq!((refusal.code, refusal.exit), ("FA-REF-150", 8));
-        assert_eq!(book.head().unwrap(), after_tamper);
+        assert_eq!(book_head(&book), after_tamper);
         let original =
             with_store!(&book.store, core => core.db.vertex_at(vid, retained.recorded_at))
                 .unwrap()
@@ -212,7 +217,7 @@ fn retained_certificate_cannot_be_rebound_from_an_earlier_unrelated_record() {
     );
     with_store!(&mut book.store, core => book.runtime.block_on(core.db.write(&purposes.commit(), replace)))
             .unwrap();
-    let after_rebind = book.head().unwrap();
+    let after_rebind = book_head(&book);
     let refusal = book
         .read_certificate(&producer, &certificate.digest)
         .unwrap()
@@ -223,7 +228,7 @@ fn retained_certificate_cannot_be_rebound_from_an_earlier_unrelated_record() {
         .unwrap()
         .unwrap_err();
     assert_eq!((refusal.code, refusal.exit), ("FA-REF-150", 8));
-    assert_eq!(book.head().unwrap(), after_rebind);
+    assert_eq!(book_head(&book), after_rebind);
 }
 
 #[test]
@@ -787,7 +792,7 @@ fn retained_roll_forward_status_tracks_migration_activation_without_writing() {
                 label: "Opening migration cash".into(),
                 effective_from: body.opening_date,
                 effective_through: body.opening_date,
-                known_at: Some(book.head().unwrap()),
+                known_at: Some(book_head(book)),
             };
             let certified = book
                 .certify_roll_forward(VId(1), &capability, &request)
@@ -815,13 +820,13 @@ fn retained_roll_forward_status_tracks_migration_activation_without_writing() {
             assert_eq!(
                 status(&book, artifact),
                 CertificateStatus::Current {
-                    checked_at: book.head().unwrap()
+                    checked_at: book_head(&book)
                 },
                 "a staged migration changes no selected posted cash"
             );
         }
         let control = certificate_transition_run(&mut book, run, outcome);
-        let head = book.head().unwrap();
+        let head = book_head(&book);
         for (artifact, causes) in [
             (&before_run, vec![chunk, control]),
             (&staged, vec![control]),
@@ -848,11 +853,7 @@ fn retained_roll_forward_status_tracks_migration_activation_without_writing() {
             .unwrap()
             .unwrap();
         }
-        assert_eq!(
-            book.head().unwrap(),
-            head,
-            "status and replay are read-only"
-        );
+        assert_eq!(book_head(&book), head, "status and replay are read-only");
     }
 }
 
@@ -874,7 +875,7 @@ fn retained_summary_status_tracks_migration_activation_without_rewriting_history
                     &SummaryRequest {
                         selection: TrialBalanceSelection::AsOf(body.opening_date),
                         scope: SummaryScope::AllRoots,
-                        known_at: Some(book.head().unwrap()),
+                        known_at: Some(book_head(book)),
                     },
                 )
                 .unwrap()
@@ -901,13 +902,13 @@ fn retained_summary_status_tracks_migration_activation_without_rewriting_history
             assert_eq!(
                 status(&book, artifact),
                 CertificateStatus::Current {
-                    checked_at: book.head().unwrap()
+                    checked_at: book_head(&book)
                 },
                 "staged migration entries do not contribute to the summary source"
             );
         }
         let control = certificate_transition_run(&mut book, run, outcome);
-        let head = book.head().unwrap();
+        let head = book_head(&book);
         for (artifact, causes) in [
             (&before_run, vec![chunk, control]),
             (&staged, vec![control]),
@@ -936,11 +937,7 @@ fn retained_summary_status_tracks_migration_activation_without_rewriting_history
                 .unwrap();
             assert_eq!(replayed.output, artifact.output());
         }
-        assert_eq!(
-            book.head().unwrap(),
-            head,
-            "status and replay never publish"
-        );
+        assert_eq!(book_head(&book), head, "status and replay never publish");
     }
 }
 
@@ -961,7 +958,7 @@ fn retained_aging_status_tracks_migration_activation_without_rewriting_history()
                     &AgingRequest {
                         account: Some(account_vid(body.book_id, "1000")),
                         effective_through: body.opening_date,
-                        known_at: Some(book.head().unwrap()),
+                        known_at: Some(book_head(book)),
                         buckets: AgingBuckets::new(vec![30]).unwrap(),
                     },
                 )
@@ -990,13 +987,13 @@ fn retained_aging_status_tracks_migration_activation_without_rewriting_history()
             assert_eq!(
                 status(&book, artifact),
                 CertificateStatus::Current {
-                    checked_at: book.head().unwrap()
+                    checked_at: book_head(&book)
                 },
                 "unfinalized migration entries cannot supersede an aging"
             );
         }
         let control = certificate_transition_run(&mut book, run, outcome);
-        let head = book.head().unwrap();
+        let head = book_head(&book);
         for (certified, artifact, causes) in [
             (&before_report, &before_run, vec![chunk, control]),
             (&staged_report, &staged, vec![control]),
@@ -1022,11 +1019,7 @@ fn retained_aging_status_tracks_migration_activation_without_rewriting_history()
                 "the historical aging remains reproducible after activation or abandonment"
             );
         }
-        assert_eq!(
-            book.head().unwrap(),
-            head,
-            "status and replay are read-only"
-        );
+        assert_eq!(book_head(&book), head, "status and replay are read-only");
     }
 }
 
@@ -1125,7 +1118,7 @@ fn certificate_status_ignores_period_controls_but_tracks_later_reservation_relea
         label: "Posted cash excludes reservations".into(),
         effective_from: day,
         effective_through: day,
-        known_at: Some(book.head().unwrap()),
+        known_at: Some(book_head(&book)),
     };
     let certified_cash = book
         .certify_roll_forward(VId(1), &read, &request)
@@ -1144,7 +1137,7 @@ fn certificate_status_ignores_period_controls_but_tracks_later_reservation_relea
             .unwrap()
             .unwrap(),
             CertificateStatus::Current {
-                checked_at: book.head().unwrap()
+                checked_at: book_head(book)
             },
             "reservation changes do not alter posted roll-forward contributions"
         );

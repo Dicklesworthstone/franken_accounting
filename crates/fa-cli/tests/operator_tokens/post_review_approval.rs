@@ -105,7 +105,7 @@ impl Client {
     }
 
     fn head(&self) -> CommitSeq {
-        self.book().head().unwrap()
+        book_head(&self.book())
     }
 
     fn refused(
@@ -762,12 +762,12 @@ fn entry_review_approval_uses_a_configured_book_signing_key_without_an_explicit_
         text(&review, "proposal_digest")
     );
     assert_eq!(field(&approved, "already_recorded"), &Json::Bool(false));
-    let before = f.book.head().unwrap();
+    let before = book_head(&f.book);
     let retry = f.ok(&authority, &words, None);
     assert_eq!(
         text(&retry, "approval_vid"),
         text(&approved, "approval_vid")
     );
     assert_eq!(field(&retry, "already_recorded"), &Json::Bool(true));
-    assert_eq!(f.book.head().unwrap(), before);
+    assert_eq!(book_head(&f.book), before);
 }

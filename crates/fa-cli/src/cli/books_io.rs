@@ -566,6 +566,27 @@ impl BookRef<'_> {
     }
 
     #[allow(dead_code)]
+    pub(crate) fn head(&self, capability: &Capability) -> fa::Outcome<CommitSeq> {
+        match self {
+            Self::Replay { source, replay } => source.head_for_replay(replay, capability),
+            _ => Book::head(self, capability),
+        }
+    }
+
+    pub(crate) fn is_future_recorded_seq(
+        &self,
+        capability: &Capability,
+        seq: CommitSeq,
+    ) -> fa::Outcome<bool> {
+        match self {
+            Self::Replay { .. } => match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.is_future_recorded_seq(seq),
+                Err(refusal) => Ok(Err(refusal)),
+            },
+            _ => Book::is_future_recorded_seq(self, capability, seq),
+        }
+    }
+
     pub(crate) fn read_entry(
         &self,
         capability: &Capability,
@@ -587,6 +608,8 @@ pub(crate) trait ReadSource {
     fn book(&self) -> &Book;
     fn read_scope(&self, principal: VId, capability: &Capability)
     -> fa::Outcome<fa::ReadScope<'_>>;
+    fn head(&self, capability: &Capability) -> fa::Outcome<CommitSeq>;
+    fn is_future_recorded_seq(&self, capability: &Capability, seq: CommitSeq) -> fa::Outcome<bool>;
 
     fn report_accounts_at(
         &self,
@@ -621,6 +644,14 @@ impl ReadSource for Book {
     ) -> fa::Outcome<fa::ReadScope<'_>> {
         Book::read_scope(self, principal, capability)
     }
+
+    fn head(&self, capability: &Capability) -> fa::Outcome<CommitSeq> {
+        Book::head(self, capability)
+    }
+
+    fn is_future_recorded_seq(&self, capability: &Capability, seq: CommitSeq) -> fa::Outcome<bool> {
+        Book::is_future_recorded_seq(self, capability, seq)
+    }
 }
 
 impl ReadSource for BookRef<'_> {
@@ -635,6 +666,42 @@ impl ReadSource for BookRef<'_> {
     ) -> fa::Outcome<fa::ReadScope<'_>> {
         BookRef::read_scope(self, principal, capability)
     }
+
+    fn head(&self, capability: &Capability) -> fa::Outcome<CommitSeq> {
+        BookRef::head(self, capability)
+    }
+
+    fn is_future_recorded_seq(&self, capability: &Capability, seq: CommitSeq) -> fa::Outcome<bool> {
+        BookRef::is_future_recorded_seq(self, capability, seq)
+    }
+}
+
+/// Whether an explicitly requested recorded sequence exists or lies beyond
+/// the book's current head. A `known_at_most`-pinned capability never receives
+/// the current head value.
+pub(crate) enum RecordedSeqCheck {
+    Existing,
+    BeyondHead(Option<CommitSeq>),
+}
+
+pub(crate) fn check_recorded_seq_not_future(
+    book: &impl ReadSource,
+    capability: &Capability,
+    seq: CommitSeq,
+) -> Result<RecordedSeqCheck, Fail> {
+    if capability.known_at_pin().is_some() {
+        return Ok(if book.is_future_recorded_seq(capability, seq)?? {
+            RecordedSeqCheck::BeyondHead(None)
+        } else {
+            RecordedSeqCheck::Existing
+        });
+    }
+    let head = book.head(capability)??;
+    Ok(if seq > head {
+        RecordedSeqCheck::BeyondHead(Some(head))
+    } else {
+        RecordedSeqCheck::Existing
+    })
 }
 
 impl Books<'_> {
@@ -858,7 +925,7 @@ fn select_branch<'b>(
     admit_whole_book_read(&book, &reader, &[], "materializing a branch for reading")?;
     BookSource::record_bound_access(&mut book, access, bound)?;
     let replay = if let Some(name) = draft {
-        let head = book.head()?;
+        let head = book.head(&reader)??;
         book.rehearse_draft_at(reader.holder(), &reader, name, head)??
             .0
     } else if let Some(name) = scenario {
@@ -1049,7 +1116,7 @@ impl BookSource<'_> {
         capability: &Capability,
     ) -> Result<(BookRef<'_>, CommitSeq), Fail> {
         let mut selected = None;
-        let book = self.open_admitted(args, |book| {
+        let book = self.open_admitted_unstamped(args, |book| {
             let scope = book.read_scope(capability.holder(), capability)??;
             let (requested, _) = known_at_read_flag(args, book, out, capability)?;
             let time = out.said.borrow_mut().time_selection.take();
@@ -1059,8 +1126,8 @@ impl BookSource<'_> {
         })?;
         let (at, time) =
             selected.ok_or_else(|| Fail::Internal("missing admitted whole-book prefix".into()))?;
+        out.at_prefix(&book, at);
         out.time_selection(time.as_ref());
-        out.known_at(at);
         Ok((book, at))
     }
 

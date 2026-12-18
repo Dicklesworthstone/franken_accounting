@@ -98,7 +98,7 @@ fn functional_instant_bundles_keep_original_values_rates_and_tick_frontiers() {
         assert!(time.resolution.upper.is_some());
         assert!(time.resolution.frontier > after.known_at.0);
     }
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     for certificate in &closed {
         let refusal = fixture
             .book
@@ -108,7 +108,7 @@ fn functional_instant_bundles_keep_original_values_rates_and_tick_frontiers() {
         assert_eq!(refusal.code, fa_notary::code::SCOPE_UNSUPPORTED);
         assert!(refusal.message.contains("retained frontier"));
     }
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 
     fixture.rate(
         day(1, 5),
@@ -116,7 +116,7 @@ fn functional_instant_bundles_keep_original_values_rates_and_tick_frontiers() {
         "Unused quote after both instant certificates",
     );
     let state = checkpoint(&mut fixture.book);
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     for certificate in open.iter().chain(&closed) {
         let produced = produce(&mut fixture, state, certificate);
         let again = produce(&mut fixture, state, certificate);
@@ -162,7 +162,7 @@ fn functional_instant_bundles_keep_original_values_rates_and_tick_frontiers() {
             assert_eq!(row.amounts, expected);
         }
     }
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 }
 
 fn dimension(fixture: &mut Fixture, code: &str, parent: Option<&str>) {
@@ -270,7 +270,7 @@ fn functional_instant_dimension_bundles_use_the_resolved_hierarchy_and_rate_subs
     let closed = dimension_certificates(&mut fixture, base + 105);
     let current = dimension_certificates(&mut fixture, base + 120);
     let state = checkpoint(&mut fixture.book);
-    let head = fixture.book.head().unwrap();
+    let head = book_head(&fixture.book);
     for (before, after) in open.iter().zip(&closed) {
         assert_eq!(before.known_at, after.known_at);
         assert_eq!(before.output, after.output);
@@ -289,7 +289,7 @@ fn functional_instant_dimension_bundles_use_the_resolved_hierarchy_and_rate_subs
         assert_eq!(report.cells[0].debits, 11_000);
         assert_eq!(report.cells[0].credits, 0);
     }
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 
     for certificate in &current {
         let produced = produce(&mut fixture, state, certificate);
@@ -308,7 +308,7 @@ fn functional_instant_dimension_bundles_use_the_resolved_hierarchy_and_rate_subs
         assert_eq!(report.cells[0].debits, 17_000);
         assert_eq!(report.cells[0].credits, 0);
     }
-    assert_eq!(fixture.book.head().unwrap(), head);
+    assert_eq!(book_head(&fixture.book), head);
 }
 
 #[test]
@@ -363,12 +363,12 @@ fn functional_instant_export_preserves_the_opening_date_policy_refusal() {
         .unwrap()
         .unwrap()
         .certificate;
-    let head = book.head().unwrap();
+    let head = book_head(&book);
     let refusal = book
         .produce_report_bundle(PRINCIPAL, &producer(), None, &certificate)
         .unwrap()
         .unwrap_err();
     assert_eq!(refusal.code, fa_notary::code::SCOPE_UNSUPPORTED);
     assert!(refusal.message.contains("opening-date admission"));
-    assert_eq!(book.head().unwrap(), head);
+    assert_eq!(book_head(&book), head);
 }
