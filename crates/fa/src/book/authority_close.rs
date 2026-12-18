@@ -895,9 +895,13 @@ impl Book {
         with_store!(&self.store, core => core.drafts_admitted(&self.purposes(), capability))
     }
 
-    /// The draft `name` as its records state it.
-    pub fn draft(&self, name: &str) -> Result<Option<fa_journal::DraftView>, BookError> {
-        with_store!(&self.store, core => core.draft(&self.purposes(), name))
+    /// The draft `name` as its records state it under read authority (Doctrine 8).
+    pub fn draft(
+        &self,
+        capability: &fa_policy::Capability,
+        name: &str,
+    ) -> Outcome<Option<fa_journal::DraftView>> {
+        self.draft_admitted(capability, name)
     }
 
     /// Every draft of the book visible to `capability` (Doctrine 8).

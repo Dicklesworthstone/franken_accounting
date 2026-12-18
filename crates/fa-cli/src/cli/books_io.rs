@@ -514,6 +514,56 @@ impl BookRef<'_> {
         }
         Book::statement(self, capability, selection, known_at)
     }
+
+    pub(crate) fn spec(&self, capability: &Capability) -> fa::Outcome<fa_journal::BookSpec> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.spec(),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::spec(self, capability)
+    }
+
+    pub(crate) fn periods(
+        &self,
+        capability: &Capability,
+    ) -> fa::Outcome<Vec<fa_journal::PeriodRow>> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.periods(),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::periods(self, capability)
+    }
+
+    pub(crate) fn accounts(
+        &self,
+        capability: &Capability,
+    ) -> fa::Outcome<Vec<fa_journal::AccountRow>> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.accounts(),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::accounts(self, capability)
+    }
+
+    pub(crate) fn rea_snapshot(
+        &self,
+        capability: &Capability,
+        known_at: Option<CommitSeq>,
+    ) -> fa::Outcome<fa_journal::ReaSnapshot> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.rea_snapshot(known_at),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::rea_snapshot(self, capability, known_at)
+    }
 }
 
 /// Helpers that resolve a report's defaults must keep the authorization

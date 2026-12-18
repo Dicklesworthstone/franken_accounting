@@ -333,7 +333,18 @@ fn derived_state(
         // A verified cache with journal entries after its basis is lag, not
         // drift: green, and advanced by `fa registers advance`.
         let mut lagging: Vec<(String, usize)> = Vec::new();
-        let periods = book.periods()?;
+        let periods = match book.periods(capability)? {
+            Ok(periods) => periods,
+            Err(r) => {
+                return Ok(Check::not_ok(
+                    "registers",
+                    Class::Verification,
+                    Status::Fail,
+                    format!("{}: {}", r.code, r.message),
+                    "fa verify registers --json",
+                ));
+            }
+        };
         let codes: Vec<&str> = periods.iter().map(|p| p.code.as_str()).collect();
         let verifications = match book.verify_registers_each(capability, &codes)? {
             Ok(verifications) => verifications,
@@ -618,8 +629,18 @@ pub(crate) fn doctor_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 }
                 Ok(book) => {
                     let head = book.head().map(|h| h.0).unwrap_or_default();
-                    let periods = book.periods().map(|p| p.len()).unwrap_or_default();
-                    let accounts = book.accounts().map(|a| a.len()).unwrap_or_default();
+                    let periods = book
+                        .periods(&capability)
+                        .ok()
+                        .and_then(Result::ok)
+                        .map(|p| p.len())
+                        .unwrap_or_default();
+                    let accounts = book
+                        .accounts(&capability)
+                        .ok()
+                        .and_then(Result::ok)
+                        .map(|a| a.len())
+                        .unwrap_or_default();
                     checks.push(Check::ok(
                         "book",
                         Class::Environment,
@@ -782,7 +803,7 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
             Some(h) => format!("held: {h}"),
         }
     };
-    let periods = book.periods()?;
+    let periods = book.periods(&capability)??;
     let mut by_state: Vec<(String, i128)> = Vec::new();
     for p in &periods {
         match by_state.iter_mut().find(|(n, _)| *n == p.state.name()) {
@@ -795,7 +816,7 @@ fn survey(ctx: &mut Ctx<'_>, args: &Args) -> Result<Survey, Fail> {
         .filter(|p| p.state == PeriodState::Open)
         .map(|p| p.code.clone())
         .collect();
-    let accounts = book.accounts()?.len();
+    let accounts = book.accounts(&capability)??.len();
     let open_codes: Vec<&str> = open.iter().map(String::as_str).collect();
     let pending_cells: usize = book
         .fold_periods(&capability, &open_codes)??

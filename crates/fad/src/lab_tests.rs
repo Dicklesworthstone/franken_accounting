@@ -640,7 +640,12 @@ fn fiscal_year_cohort_picks_up_later_period_creation_without_widening_to_another
         Entropy::deterministic(164),
     )
     .unwrap();
-    assert!(book.periods().unwrap().is_empty());
+    assert!(
+        book.periods(&Capability::embedded(VId(1), &["read"]).unwrap())
+            .unwrap()
+            .unwrap()
+            .is_empty()
+    );
     let periods = timed::registers::fiscal_year_periods(&calendar, 2026).unwrap();
     assert_eq!(periods, ["FY2026-P01", "FY2026-OPEN", "FY2026-CLOSE"]);
     let runtime = RuntimeBuilder::new().build().unwrap();

@@ -415,7 +415,15 @@ fn portfolio_preflight_checks_cash_drift_in_combined_scratch_before_posting() {
     );
     assert_eq!(f.book.head().unwrap(), before);
     assert_eq!(
-        f.book.draft("cash-adjustment").unwrap().unwrap().state,
+        f.book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                "cash-adjustment",
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .state,
         fa_journal::DraftState::Open
     );
 }

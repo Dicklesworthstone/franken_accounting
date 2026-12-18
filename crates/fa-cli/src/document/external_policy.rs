@@ -80,11 +80,22 @@ fn parse_store(raw: Option<&str>) -> Result<u16, Fail> {
     ))
 }
 
-fn policy_date(args: &Args, book: &fa::Book) -> Result<DateDay, Fail> {
+fn policy_date(
+    args: &Args,
+    book: &fa::Book,
+    capability: &fa_policy::Capability,
+) -> Result<DateDay, Fail> {
+    if args.flag("--date").is_some() {
+        return date_flag(args, DateDay(0));
+    }
     let default_date = book
-        .spec()?
-        .opening_date
-        .or_else(|| book.periods().ok()?.first().map(|p| p.start))
+        .opening_date()
+        .or_else(|| {
+            book.periods(capability)
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|p| p.first().map(|p| p.start))
+        })
         .unwrap_or(DateDay(0));
     date_flag(args, default_date)
 }
@@ -321,7 +332,7 @@ pub(super) fn external_policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), 
             let policy_digest = record
                 .policy_digest()
                 .map_err(|e| Fail::Internal(format!("external evidence policy digest: {e}")))?;
-            let date = policy_date(args, book)?;
+            let date = policy_date(args, book, &capability)?;
             let default_key = format!(
                 "external-evidence-policy:gen:{generation}:{}",
                 &hex(&policy_digest)[..16]

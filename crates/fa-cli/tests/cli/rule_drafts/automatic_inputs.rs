@@ -113,7 +113,14 @@ fn confined_automatic_qualified_inputs_rehearse_retry_and_promote_exact_effects(
         recorded[0].get("control_entry"),
         recorded[1].get("control_entry")
     );
-    let retained = open(&book).draft(name).unwrap().unwrap();
+    let retained = open(&book)
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            name,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let reviewed = retained
         .intents
         .iter()
@@ -182,7 +189,14 @@ fn automatic_input_refusals_are_atomic_and_private_and_duplicates_never_overwrit
     let (code, out) = bound_rule(&authority, &["draft", "new", name, "--json"]);
     assert_eq!(code, 0, "{out:?}");
     let before = open(&book).head().unwrap();
-    let retained = open(&book).draft(name).unwrap().unwrap();
+    let retained = open(&book)
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            name,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     for inputs in [
         vec!["private_draft_fee.fee=2.00 USD"],
         vec!["private_draft_fee.as_of=2026-03-15"],
@@ -218,7 +232,17 @@ fn automatic_input_refusals_are_atomic_and_private_and_duplicates_never_overwrit
             assert!(!out.stdout.contains(hidden), "{out:?}");
         }
         assert_eq!(open(&book).head().unwrap(), before);
-        assert_eq!(open(&book).draft(name).unwrap().unwrap(), retained);
+        assert_eq!(
+            open(&book)
+                .draft(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    name,
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            retained
+        );
     }
 
     for inputs in [
@@ -244,7 +268,17 @@ fn automatic_input_refusals_are_atomic_and_private_and_duplicates_never_overwrit
         let (code, out) = bound_rule(&authority, &command);
         assert_eq!(code, 2, "{command:?}: {out:?}");
         assert_eq!(open(&book).head().unwrap(), before);
-        assert_eq!(open(&book).draft(name).unwrap().unwrap(), retained);
+        assert_eq!(
+            open(&book)
+                .draft(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    name,
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            retained
+        );
     }
 
     // The selected-rule spelling must also reject duplicate assignments.
@@ -289,6 +323,16 @@ fn automatic_input_refusals_are_atomic_and_private_and_duplicates_never_overwrit
     assert_eq!(code, 2, "{out}\n{err}");
     assert!(out.contains("supplied more than once"), "{out}");
     assert_eq!(open(&book).head().unwrap(), before);
-    assert_eq!(open(&book).draft(name).unwrap().unwrap(), retained);
+    assert_eq!(
+        open(&book)
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                name,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        retained
+    );
     Ok(())
 }

@@ -143,7 +143,8 @@ fn private_automatic_inputs_refuse_unknown_missing_mistyped_or_unauthorized_effe
         unknown,
     ];
     let before = f.book.head().unwrap();
-    let retained = f.book.draft(NAME).unwrap().unwrap();
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
+    let retained = f.book.draft(&reader, NAME).unwrap().unwrap().unwrap();
     for supplied in invalid {
         let refused = f
             .book
@@ -156,7 +157,10 @@ fn private_automatic_inputs_refuse_unknown_missing_mistyped_or_unauthorized_effe
             assert!(!format!("{refused:?}").contains(secret), "{refused:?}");
         }
         assert_eq!(f.book.head().unwrap(), before);
-        assert_eq!(f.book.draft(NAME).unwrap().unwrap(), retained);
+        assert_eq!(
+            f.book.draft(&reader, NAME).unwrap().unwrap().unwrap(),
+            retained
+        );
     }
 
     let lower_ceiling = f.planner.clone().with_ceiling(f.usd, 4_299).unwrap();
@@ -168,5 +172,13 @@ fn private_automatic_inputs_refuse_unknown_missing_mistyped_or_unauthorized_effe
     assert_eq!(refused.code, fa_policy::denial::code::CEILING);
     assert_automatic_private(&refused);
     assert_eq!(f.book.head().unwrap(), before);
-    assert!(f.book.draft(NAME).unwrap().unwrap().intents.is_empty());
+    assert!(
+        f.book
+            .draft(&reader, NAME)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .intents
+            .is_empty()
+    );
 }

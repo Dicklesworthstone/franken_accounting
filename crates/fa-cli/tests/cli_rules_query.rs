@@ -1561,7 +1561,14 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
         before.0 + 1,
         "the append is one publication"
     );
-    let view = open().draft("invoices").unwrap().unwrap();
+    let view = open()
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            "invoices",
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(view.intents.len(), 2);
     let held = view.intents[0].resolved_entry.as_ref().unwrap();
     assert_eq!(
@@ -1627,7 +1634,14 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
     assert_eq!(code, 3, "{refusal}");
     assert_eq!(open().head().unwrap(), before);
     assert_eq!(
-        open().draft("invoices").unwrap().unwrap(),
+        open()
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                "invoices",
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap(),
         view,
         "no member of a refused batch enters the draft"
     );
@@ -1653,7 +1667,14 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
         "one source control binds both members"
     );
     let before_denial = open().head().unwrap();
-    let draft_before_denial = open().draft("invoices").unwrap().unwrap();
+    let draft_before_denial = open()
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            "invoices",
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     // An Agent cannot supply host confirmation. Leave that forbidden override
     // out so this valid request reaches the actual promotion authority guard.
     let (code, refusal) = run(&["--token", "agent.token", "draft", "promote", "invoices"]);
@@ -1661,7 +1682,14 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
     assert!(refusal.contains(fa_journal::refusal::code::CAPABILITY));
     assert_eq!(open().head().unwrap(), before_denial);
     assert_eq!(
-        open().draft("invoices").unwrap().unwrap(),
+        open()
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                "invoices",
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap(),
         draft_before_denial
     );
     let (code, promoted) = run(&[

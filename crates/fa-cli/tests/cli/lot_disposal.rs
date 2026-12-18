@@ -994,7 +994,14 @@ fn post_only_lot_review_workflow(law: &str) -> std::io::Result<()> {
         name,
     );
     assert_eq!(field(&planned, "event"), Some("draft_planned"));
-    let view = open().draft(name).unwrap().unwrap();
+    let view = open()
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            name,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(view.intents.len(), 1);
     assert_eq!(view.intents[0].intent, original);
     let reviewed_entry = view.intents[0].resolved_entry.as_ref().unwrap();
@@ -1091,7 +1098,14 @@ fn agent_lot_reviews_rehearse_in_a_draft_and_promote_with_original_bytes() -> st
                 .unwrap()
                 .known_at
     );
-    let view = open().draft(name).unwrap().unwrap();
+    let view = open()
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            name,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(view.intents.len(), 2);
     for (planned, original) in view.intents.iter().zip(&reviews) {
         assert_eq!(planned.intent, *original);
@@ -1905,7 +1919,14 @@ fn a_post_only_confined_agent_drafts_sale_and_cost_for_independent_promotion() -
         &batch,
         name,
     );
-    let retained = open().draft(name).unwrap().unwrap();
+    let retained = open()
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            name,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(retained.intents.len(), 2);
     assert_eq!(retained.intents[0].record, retained.intents[1].record);
     assert_eq!(retained.intents[1].intent, original);

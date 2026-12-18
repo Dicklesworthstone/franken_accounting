@@ -871,7 +871,8 @@ fn terminal_close_rechecks_recurring_cutoff_without_a_recurring_task() {
         assert_eq!(f.book.head().unwrap(), checked_at);
         assert!(
             f.book
-                .periods()
+                .periods(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+                .unwrap()
                 .unwrap()
                 .iter()
                 .any(|row| row.code == PERIOD && row.state == before)
@@ -907,7 +908,8 @@ fn terminal_close_rechecks_recurring_cutoff_without_a_recurring_task() {
         assert!(completed.run.complete);
         assert!(
             f.book
-                .periods()
+                .periods(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+                .unwrap()
                 .unwrap()
                 .iter()
                 .any(|row| row.code == PERIOD && row.state == after)
@@ -2376,11 +2378,28 @@ fn complete_graph_rehearses_dependencies_and_cumulative_balances_without_trunk_w
     let mut f = Fixture::new(None);
     f.start(1_000, 250, true);
     let head = f.book.head().unwrap();
-    let first = f.book.draft(FIRST).unwrap().unwrap();
-    let second = f.book.draft(SECOND).unwrap().unwrap();
+    let first = f
+        .book
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            FIRST,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let second = f
+        .book
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            SECOND,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let state = f
         .book
-        .periods()
+        .periods(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+        .unwrap()
         .unwrap()
         .into_iter()
         .find(|period| period.code == PERIOD)
@@ -2429,11 +2448,32 @@ fn complete_graph_rehearses_dependencies_and_cumulative_balances_without_trunk_w
         [("1000", -1_250, 0), ("6000", 1_250, 0)]
     );
     assert_eq!(f.book.head().unwrap(), head);
-    assert_eq!(f.book.draft(FIRST).unwrap().unwrap(), first);
-    assert_eq!(f.book.draft(SECOND).unwrap().unwrap(), second);
     assert_eq!(
         f.book
-            .periods()
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                FIRST,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        first
+    );
+    assert_eq!(
+        f.book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                SECOND,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        second
+    );
+    assert_eq!(
+        f.book
+            .periods(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+            .unwrap()
             .unwrap()
             .into_iter()
             .find(|period| period.code == PERIOD)
@@ -2496,7 +2536,15 @@ fn independent_reviews_that_overspend_together_refuse_without_partial_effects() 
     );
     for draft in [FIRST, SECOND] {
         assert_eq!(
-            f.book.draft(draft).unwrap().unwrap().state,
+            f.book
+                .draft(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    draft,
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .state,
             DraftState::Open
         );
     }
@@ -2521,8 +2569,24 @@ fn close_execution_refuses_combined_overspend_before_any_task_publishes() {
         .trial_balance(&reader, &[PERIOD.into()])
         .unwrap()
         .unwrap();
-    let first = f.book.draft(FIRST).unwrap().unwrap();
-    let second = f.book.draft(SECOND).unwrap().unwrap();
+    let first = f
+        .book
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            FIRST,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let second = f
+        .book
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            SECOND,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     for _ in 0..2 {
         let execution = f
             .book
@@ -2551,8 +2615,28 @@ fn close_execution_refuses_combined_overspend_before_any_task_publishes() {
                 .unwrap(),
             baseline
         );
-        assert_eq!(f.book.draft(FIRST).unwrap().unwrap(), first);
-        assert_eq!(f.book.draft(SECOND).unwrap().unwrap(), second);
+        assert_eq!(
+            f.book
+                .draft(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    FIRST,
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            first
+        );
+        assert_eq!(
+            f.book
+                .draft(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    SECOND,
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            second
+        );
     }
 }
 
@@ -3390,8 +3474,24 @@ fn reviewed_close_execution_rejects_offsetting_posted_and_pending_baseline_chang
             cash.debits_pending, cash.credits_pending,
             "pending net is unchanged"
         );
-        let first = f.book.draft(FIRST).unwrap().unwrap();
-        let second = f.book.draft(SECOND).unwrap().unwrap();
+        let first = f
+            .book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                FIRST,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let second = f
+            .book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                SECOND,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let refusal = f
             .book
             .execute_reviewed_close_run(
@@ -3420,8 +3520,28 @@ fn reviewed_close_execution_rejects_offsetting_posted_and_pending_baseline_chang
                 .unwrap(),
             baseline
         );
-        assert_eq!(f.book.draft(FIRST).unwrap().unwrap(), first);
-        assert_eq!(f.book.draft(SECOND).unwrap().unwrap(), second);
+        assert_eq!(
+            f.book
+                .draft(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    FIRST,
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            first
+        );
+        assert_eq!(
+            f.book
+                .draft(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    SECOND,
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            second
+        );
         assert_eq!(
             f.book
                 .replay_close_run_rehearsal(REVIEWER, &producer(), &certified.certificate)

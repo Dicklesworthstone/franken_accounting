@@ -529,7 +529,10 @@ impl Book {
             .iter()
             .map(|a| (a.vid, (a.code.as_str(), a.name.as_str())))
             .collect();
-        let all_periods = self.periods()?;
+        let all_periods = match self.periods(capability)? {
+            Ok(periods) => periods,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         let book_id = self.context().book_id;
 
         let mut plans = Vec::with_capacity(view.intents.len());

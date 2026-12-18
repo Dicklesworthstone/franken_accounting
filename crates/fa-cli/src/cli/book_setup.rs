@@ -430,12 +430,14 @@ pub(super) fn book_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Ok(())
         }
         Some("info") => {
+            let read_cap = ctx.capability(args, &["read"])?;
             let book = ctx.books.open(args)?;
-            let spec = book.spec()?;
+            let spec = book.spec(&read_cap)??;
             let base_unit = spec.base_unit;
             let entities: Vec<Json> = spec.entities.iter().map(|e| s(&e.code)).collect();
+            let periods = book.periods(&read_cap)??;
+            let accounts_count = book.accounts(&read_cap)??.len();
             let ctx = book.context();
-            let periods = book.periods()?;
             let mut by_state: Vec<(String, i128)> = Vec::new();
             for p in &periods {
                 match by_state.iter_mut().find(|(n, _)| *n == p.state.name()) {
@@ -465,7 +467,7 @@ pub(super) fn book_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                                 .collect(),
                         ),
                     ),
-                    ("accounts", Json::Int(book.accounts()?.len() as i128)),
+                    ("accounts", Json::Int(accounts_count as i128)),
                     (
                         "units_registered",
                         Json::Int(ctx.units.iter().count() as i128),
@@ -477,7 +479,7 @@ pub(super) fn book_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     ctx.book_id.to_hex(),
                     ctx.calendar.id,
                     periods.len(),
-                    book.accounts()?.len(),
+                    accounts_count,
                     unit
                 ),
             );

@@ -96,7 +96,17 @@ fn ordinary(f: &Fixture, principal: VId, key: &[u8], debit: &str) -> PostIntent 
 
 fn assert_open_unchanged(f: &Fixture, before: CommitSeq, original: &fa_journal::DraftView) {
     assert_eq!(f.book.head().unwrap(), before);
-    assert_eq!(&f.book.draft(DRAFT).unwrap().unwrap(), original);
+    assert_eq!(
+        &f.book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                DRAFT,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        original
+    );
     assert_eq!(original.state, DraftState::Open);
 }
 
@@ -146,7 +156,15 @@ fn source_bound_fx_draft_rehearses_and_promotes_the_original_signed_delta_once()
         assert_eq!(f.book.head().unwrap(), before);
         let planned = append(&mut f, &agent, intent.clone());
         let reviewed_digest = planned.plan.unwrap().members()[0].entry.entry_digest;
-        let retained = f.book.draft(DRAFT).unwrap().unwrap();
+        let retained = f
+            .book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                DRAFT,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(retained.intents[0].intent, intent);
         assert_eq!(retained.intents[0].capability, agent);
 
@@ -220,7 +238,15 @@ fn source_bound_fx_draft_rehearses_and_promotes_the_original_signed_delta_once()
         assert_eq!(entry.proposal, proposal);
         assert_eq!(recorded_at, promoted.recorded_at);
         assert_eq!(
-            f.book.draft(DRAFT).unwrap().unwrap().state,
+            f.book
+                .draft(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    DRAFT,
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .state,
             DraftState::Promoted
         );
         let repeated = promote(&mut f).unwrap();
@@ -330,7 +356,15 @@ fn fx_draft_and_native_batches_refuse_mixed_or_repeated_sources_without_partial_
         };
         append(&mut f, &agent, first);
         let before = f.book.head().unwrap();
-        let retained = f.book.draft(DRAFT).unwrap().unwrap();
+        let retained = f
+            .book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                DRAFT,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
         if debit == Some("6700") {
             append(&mut f, &agent, second);
             let promoted = promote(&mut f).unwrap();
@@ -523,7 +557,15 @@ fn fx_draft_rechecks_sources_routes_and_period_before_append_or_promotion() {
                 _ => unreachable!(),
             }
             let before = f.book.head().unwrap();
-            let retained = f.book.draft(DRAFT).unwrap().unwrap();
+            let retained = f
+                .book
+                .draft(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    DRAFT,
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap();
             let refusal = if appended {
                 promote(&mut f).unwrap_err()
             } else {
@@ -615,7 +657,15 @@ fn fx_draft_rechecks_both_principals_and_holder_bound_expiry_at_promotion() {
             .unwrap()
             .unwrap();
         let before = f.book.head().unwrap();
-        let retained = f.book.draft(DRAFT).unwrap().unwrap();
+        let retained = f
+            .book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                DRAFT,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let refusal = promote(&mut f).unwrap_err();
         assert_eq!(refusal.code, "FA-REF-023", "{revoked}: {refusal}");
         assert_open_unchanged(&f, before, &retained);
@@ -645,7 +695,15 @@ fn fx_draft_rechecks_both_principals_and_holder_bound_expiry_at_promotion() {
     open(&mut f, &author(), "advance-past-authority");
     let before = f.book.head().unwrap();
     assert_eq!(before, expires);
-    let retained = f.book.draft(DRAFT).unwrap().unwrap();
+    let retained = f
+        .book
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            DRAFT,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let refusal = promote(&mut f).unwrap_err();
     assert_eq!(
         refusal.exit, 7,

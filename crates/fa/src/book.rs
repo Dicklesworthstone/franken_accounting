@@ -1115,6 +1115,18 @@ impl Book {
         with_store!(&self.store, core => core.context())
     }
 
+    /// The book's immutable genesis functional currency unit.
+    #[must_use]
+    pub fn base_unit(&self) -> fa_money::UnitId {
+        with_store!(&self.store, core => core.base_unit())
+    }
+
+    /// The book's immutable genesis opening date, if declared at creation.
+    #[must_use]
+    pub fn opening_date(&self) -> Option<fa_time::DateDay> {
+        with_store!(&self.store, core => core.opening_date())
+    }
+
     /// The book's head: the latest recorded sequence, which a read at head
     /// observes and a write's result follows (the robot envelope's
     /// `coordinate.known_at`, plan Appendix D). Read-only.
@@ -1321,9 +1333,13 @@ impl Book {
     }
 
     /// The genesis spec journaled on the book root (base unit, calendar,
-    /// opening date, entities).
-    pub fn spec(&self) -> Result<BookSpec, BookError> {
-        with_store!(&self.store, core => core.spec(&self.purposes()))
+    /// opening date, entities) under read authority (Doctrine 8).
+    pub fn spec(&self, capability: &fa_policy::Capability) -> Outcome<BookSpec> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.spec()
     }
 
     /// Materialize a storage checkpoint over the committed spine (plan §16.6).
@@ -1494,7 +1510,9 @@ impl Book {
             return Ok(Err(fa_journal::policy::refusal(&denial)));
         }
         let source_book = self.context().book_id;
-        if replay.context().book_id != source_book || replay.spec()?.book_id != source_book {
+        let replay_book =
+            with_store!(&replay.store, core => core.spec(&admitted.purposes))?.book_id;
+        if replay.context().book_id != source_book || replay_book != source_book {
             return Ok(Err(fa_journal::policy::refusal(
                 &fa_policy::Denial::OutOfScope {
                     caveat: "books",

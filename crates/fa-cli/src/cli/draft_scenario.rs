@@ -21,11 +21,22 @@ use super::{
 
 /// The undated control records' recorded date: `--date`, else the book's
 /// opening date (as `fa capability` uses).
-pub(crate) fn control_date(args: &Args, book: &Book) -> Result<DateDay, Fail> {
+pub(crate) fn control_date(
+    args: &Args,
+    book: &Book,
+    capability: &Capability,
+) -> Result<DateDay, Fail> {
+    if args.flag("--date").is_some() {
+        return date_flag(args, DateDay(0));
+    }
     let default_date = book
-        .spec()?
-        .opening_date
-        .or_else(|| book.periods().ok()?.first().map(|p| p.start))
+        .opening_date()
+        .or_else(|| {
+            book.periods(capability)
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|periods| periods.first().map(|p| p.start))
+        })
         .unwrap_or(DateDay(0));
     date_flag(args, default_date)
 }
@@ -204,7 +215,7 @@ pub(super) fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let mut book = ctx.books.open_admitted(args, |book| {
                 admit_named_draft_write(book, &capability, &name)
             })?;
-            let date = control_date(args, &book)?;
+            let date = control_date(args, &book, &capability)?;
             let default_desc = format!("draft {name}");
             let description = args.flag("--description").unwrap_or(&default_desc);
             let opened = book.open_draft(capability, &name, date, description)??;
@@ -297,8 +308,9 @@ pub(super) fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 };
                 (book, view, show_evidence)
             } else {
+                let capability = ctx.capability(args, &["read"])?;
                 let book = ctx.books.open(args)?;
-                let Some(view) = book.draft(&name)? else {
+                let Some(view) = book.draft(&capability, &name)?? else {
                     return Err(fa_journal::draft::unknown_draft_refusal(
                         book.context().book_id,
                         &name,
@@ -356,7 +368,7 @@ pub(super) fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 }
                 Ok(())
             })?;
-            let date = control_date(args, &book)?;
+            let date = control_date(args, &book, &capability)?;
             let default_desc = format!("promote draft {name}");
             let description = args.flag("--description").unwrap_or(&default_desc);
             let promoted = if let Some(source) = expected_source {
@@ -416,7 +428,7 @@ pub(super) fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let mut book = ctx.books.open_admitted(args, |book| {
                 admit_named_draft_write(book, &capability, &name)
             })?;
-            let date = control_date(args, &book)?;
+            let date = control_date(args, &book, &capability)?;
             let default_desc = format!("discard draft {name}");
             let description = args
                 .flag("--reason")

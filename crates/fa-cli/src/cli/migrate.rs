@@ -120,7 +120,7 @@ fn parse_migration_tb_lines(
             "lines: [{\"account\": \"1000\", \"unit\": \"USD\", \"debit\": \"10.00\"}]",
         ));
     };
-    let default_unit = book.spec()?.base_unit;
+    let default_unit = book.base_unit();
     let ctx = book.context();
     let default_unit_code = ctx
         .units

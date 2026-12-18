@@ -554,7 +554,14 @@ fn post_only_agent_invoice_retries_preserve_reviewed_bytes_and_promotion_checks_
             &args,
         );
         assert_eq!(field(&first, "event"), Some("draft_planned"));
-        let reviewed = open(&book).draft(name).unwrap().unwrap();
+        let reviewed = open(&book)
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                name,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(reviewed.intents.len(), 2);
         assert_eq!(reviewed.intents[0].record, reviewed.intents[1].record);
         let original: Vec<_> = reviewed
@@ -570,7 +577,14 @@ fn post_only_agent_invoice_retries_preserve_reviewed_bytes_and_promotion_checks_
         );
         assert_eq!(doc(&again).get("already_recorded"), Some(&Json::Bool(true)));
         assert_eq!(frontier(&book), head);
-        let repeated = open(&book).draft(name).unwrap().unwrap();
+        let repeated = open(&book)
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                name,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(repeated.intents.len(), 2);
         assert_eq!(
             repeated

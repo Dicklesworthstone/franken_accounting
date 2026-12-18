@@ -505,7 +505,7 @@ fn sync_reads_require_capability_and_context() {
 
     // 4. Context-accepting constructors & replay scope honor cancellation BEFORE
     //    touching storage/filesystem.
-    let spec_copy = book.spec().unwrap();
+    let spec_copy = book.spec(&read_cap).unwrap().unwrap();
     assert!(
         matches!(
             Book::create_memory_in(
@@ -3987,5 +3987,222 @@ fn doctrine_8_gates_all_five_mission_52_migrated_book_reads() {
         book.replay_report(&read_cap, &instant_cert)
             .unwrap()
             .is_ok()
+    );
+}
+
+#[test]
+fn doctrine_8_gates_all_five_mission_53_migrated_book_reads() {
+    let book_id = Id128([0x53; 16]);
+    let mut book = Book::create_memory(
+        BookKeys::for_development(0x53),
+        BookSpec {
+            book_id,
+            name: "Mission 53 Doctrine 8 book".into(),
+            base_unit: fa_money::UnitRegistry::with_defaults()
+                .lookup("USD")
+                .unwrap(),
+            calendar: FiscalCalendar::monthly("m53", 1, 1).unwrap(),
+            time_zone_policy: None,
+            entities: Vec::new(),
+            opening_date: Some(DateDay::from_ymd(2026, 1, 1).unwrap()),
+        },
+        Entropy::deterministic(0x53),
+    )
+    .unwrap();
+    let usd = book.base_unit();
+    let principal = VId(53);
+    let admin = Capability::embedded(
+        principal,
+        &["schema_change", "close", "read", "post", "issue_capability"],
+    )
+    .unwrap();
+    let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+    book.install_chart(
+        &[
+            AccountSpec {
+                code: "1000".into(),
+                name: "Cash".into(),
+                account_type: fa_model::AccountType::ASSET.0,
+                normal_balance: 0,
+                is_leaf: true,
+                unit_policy: UnitPolicy::Single(usd),
+                parent_code: None,
+                limit: None,
+            },
+            AccountSpec {
+                code: "4000".into(),
+                name: "Revenue".into(),
+                account_type: fa_model::AccountType::REVENUE.0,
+                normal_balance: 1,
+                is_leaf: true,
+                unit_policy: UnitPolicy::Single(usd),
+                parent_code: None,
+                limit: None,
+            },
+        ],
+        principal,
+        DateDay::from_ymd(2026, 1, 1).unwrap(),
+        b"m53-chart",
+        &admin,
+    )
+    .unwrap()
+    .unwrap();
+    book.create_periods(2026, principal, &admin)
+        .unwrap()
+        .unwrap();
+    book.transition_period(
+        "FY2026-P03",
+        fa_time::PeriodTransition::Open,
+        principal,
+        1,
+        b"m53-open-p03",
+        &admin,
+    )
+    .unwrap()
+    .unwrap();
+    let earlier_seq = book.head().unwrap();
+    book.open_draft(admin.clone(), "m53-draft", day, "Mission 53 draft")
+        .unwrap()
+        .unwrap();
+    let head = book.head().unwrap();
+    assert!(head > earlier_seq);
+
+    let read_cap = Capability::embedded(principal, &["read"]).unwrap();
+    let no_read_cap = Capability::embedded(principal, &["post"]).unwrap();
+    let p03_only_cap = read_cap.clone().for_periods(&["FY2026-P03"]).unwrap();
+    let capped_seq_cap = read_cap.clone().known_at_most(earlier_seq);
+    let own_draft_cap = read_cap
+        .clone()
+        .on_branch(fa_model::draft_branch(book_id, "m53-draft"));
+
+    // 1. Missing `read` op -> FA-REF-011 before storage observation on all 5 methods.
+    assert_eq!(
+        book.spec(&no_read_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.periods(&no_read_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.accounts(&no_read_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.rea_snapshot(&no_read_cap, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.draft(&no_read_cap, "m53-draft")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+
+    // 2. Scope / frontier caveats enforced pre-observation.
+    assert_eq!(
+        book.periods(&p03_only_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.accounts(&p03_only_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.rea_snapshot(&p03_only_cap, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.draft(&p03_only_cap, "m53-draft")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    // Capped known_at_most refuses HEAD reads on all 5 methods.
+    assert_eq!(
+        book.spec(&capped_seq_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.periods(&capped_seq_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.accounts(&capped_seq_cap).unwrap().unwrap_err().code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.rea_snapshot(&capped_seq_cap, None)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    assert_eq!(
+        book.draft(&capped_seq_cap, "m53-draft")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    // Branch-confined draft reader cannot read a different draft.
+    assert_eq!(
+        book.draft(&own_draft_cap, "other-draft")
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+
+    // 3. Positive: authorized calls succeed across all 5 methods and ReadScope.
+    assert_eq!(book.spec(&read_cap).unwrap().unwrap().book_id, book_id);
+    assert_eq!(
+        book.spec(&p03_only_cap).unwrap().unwrap().opening_date,
+        Some(DateDay::from_ymd(2026, 1, 1).unwrap()),
+        "book-scoped genesis spec admits period-scoped readers at HEAD"
+    );
+    assert!(!book.periods(&read_cap).unwrap().unwrap().is_empty());
+    assert_eq!(book.accounts(&read_cap).unwrap().unwrap().len(), 2);
+    assert_eq!(
+        book.rea_snapshot(&read_cap, None)
+            .unwrap()
+            .unwrap()
+            .known_at,
+        head
+    );
+    assert_eq!(
+        book.rea_snapshot(&capped_seq_cap, Some(earlier_seq))
+            .unwrap()
+            .unwrap()
+            .known_at,
+        earlier_seq
+    );
+    assert!(
+        book.draft(&read_cap, "m53-draft")
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        book.draft(&own_draft_cap, "m53-draft")
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
+    let scope = book.read_scope(principal, &read_cap).unwrap().unwrap();
+    assert_eq!(scope.spec().unwrap().unwrap().book_id, book_id);
+    assert!(!scope.periods().unwrap().unwrap().is_empty());
+    assert_eq!(scope.accounts().unwrap().unwrap().len(), 2);
+    assert_eq!(
+        scope.rea_snapshot(Some(head)).unwrap().unwrap().known_at,
+        head
     );
 }

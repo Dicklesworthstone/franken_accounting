@@ -143,11 +143,22 @@ fn decode_plan(bytes: &[u8]) -> Result<(WitnessPolicyRecord, EntryPayload), Fail
     })
 }
 
-fn policy_date(args: &Args, book: &fa::Book) -> Result<DateDay, Fail> {
+fn policy_date(
+    args: &Args,
+    book: &fa::Book,
+    capability: &fa_policy::Capability,
+) -> Result<DateDay, Fail> {
+    if args.flag("--date").is_some() {
+        return date_flag(args, DateDay(0));
+    }
     let default_date = book
-        .spec()?
-        .opening_date
-        .or_else(|| book.periods().ok()?.first().map(|p| p.start))
+        .opening_date()
+        .or_else(|| {
+            book.periods(capability)
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|p| p.first().map(|p| p.start))
+        })
         .unwrap_or(DateDay(0));
     date_flag(args, default_date)
 }
@@ -381,7 +392,7 @@ pub(super) fn checkpoint_policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<()
             let policy_digest = record
                 .policy_digest()
                 .map_err(|e| Fail::Internal(format!("witness policy digest: {e}")))?;
-            let date = policy_date(args, book)?;
+            let date = policy_date(args, book, &capability)?;
             let default_key = format!("witness-policy:gen:{generation}:{}", &hex(&policy_digest)[..16]);
             let key = args
                 .flag("--key")

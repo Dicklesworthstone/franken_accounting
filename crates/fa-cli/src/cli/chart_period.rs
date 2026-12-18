@@ -94,7 +94,7 @@ fn chart_lifecycle(ctx: &mut Ctx<'_>, args: &Args, action: &str) -> Result<(), F
                 ));
             }
             let mut book = ctx.books.open(args)?;
-            let base_unit = book.spec()?.base_unit;
+            let base_unit = book.base_unit();
             let wrapped = obj(vec![("accounts", Json::Arr(vec![account]))]).render();
             let specs = parse_chart_specs_fail(target, &wrapped, base_unit, &book.context().units)?;
             let [spec] = specs.as_slice() else {
@@ -132,12 +132,6 @@ fn chart_lifecycle(ctx: &mut Ctx<'_>, args: &Args, action: &str) -> Result<(), F
         _ => {
             let on = required_day("--on")?;
             let mut book = ctx.books.open(args)?;
-            if !book.accounts()?.iter().any(|a| a.code == target) {
-                return Err(usage(
-                    format!("no account `{target}` in this book"),
-                    "fa chart list --json names the accounts",
-                ));
-            }
             let key = args.flag("--key").map_or_else(
                 || format!("account-{action}:{target}:{}", on.render()),
                 str::to_string,
@@ -390,7 +384,7 @@ pub(super) fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let mut book = ctx.books.open(args)?;
             // `"unit": "base"` is the book's own base unit, journaled at
             // genesis, so one chart document serves a book in any currency.
-            let base_unit = book.spec()?.base_unit;
+            let base_unit = book.base_unit();
             let units = &book.context().units;
             let accounts = parse_chart_specs_fail(path, &text, base_unit, units)?;
             let roles = crate::chart_role::chart_roles(path, &text, &accounts)?;
@@ -490,8 +484,11 @@ pub(super) fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Ok(())
         }
         Some("list") => {
-            let book = ctx.books.open(args)?;
-            let rows = book.accounts()?;
+            let read_cap = ctx.capability(args, &["read"])?;
+            let book = ctx.books.open_admitted(args, |book| {
+                super::admit_whole_book_read(book, &read_cap, &[], "listing the chart")
+            })?;
+            let rows = book.accounts(&read_cap)??;
             let units = &book.context().units;
             let items: Vec<Json> = rows
                 .iter()
@@ -734,8 +731,11 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Ok(())
         }
         Some("list") => {
-            let book = ctx.books.open(args)?;
-            let rows = book.periods()?;
+            let read_cap = ctx.capability(args, &["read"])?;
+            let book = ctx.books.open_admitted(args, |book| {
+                super::admit_whole_book_read(book, &read_cap, &[], "listing periods")
+            })?;
+            let rows = book.periods(&read_cap)??;
             let items: Vec<Json> = rows
                 .iter()
                 .map(|p| {

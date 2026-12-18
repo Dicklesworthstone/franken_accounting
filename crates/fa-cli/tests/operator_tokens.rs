@@ -1051,7 +1051,8 @@ fn schema_only_human_tokens_record_account_controls_without_inheriting_other_rig
     assert_eq!(exit, 7, "{}", refused.render());
     assert_eq!(text(&refused, "refusal_id"), "FA-REF-156");
     assert_eq!(f.book.head().unwrap(), before);
-    assert!(f.book.accounts().unwrap().is_empty());
+    let read_cap = Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert!(f.book.accounts(&read_cap).unwrap().unwrap().is_empty());
 
     let before = f.book.head().unwrap();
     let opened = f.ok(&schema, &open, Some(account));
@@ -1059,7 +1060,7 @@ fn schema_only_human_tokens_record_account_controls_without_inheriting_other_rig
     assert_eq!(text(&opened, "code"), "6100");
     assert_eq!(field(&opened, "already_recorded"), &Json::Bool(false));
     assert!(f.book.head().unwrap() > before);
-    let accounts = f.book.accounts().unwrap();
+    let accounts = f.book.accounts(&read_cap).unwrap().unwrap();
     assert_eq!(accounts.len(), 1);
     assert_eq!(accounts[0].code, "6100");
 

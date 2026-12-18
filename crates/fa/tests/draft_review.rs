@@ -284,7 +284,15 @@ fn freshness_distinguishes_retention_from_changed_membership_lifecycle_and_autho
 #[test]
 fn atomic_batch_draft_review_counts_members_and_replays_after_promotion() {
     let mut f = Fixture::new();
-    let view = f.book.draft(DRAFT).unwrap().unwrap();
+    let view = f
+        .book
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            DRAFT,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let members = view
         .intents
         .iter()
@@ -353,7 +361,12 @@ fn atomic_batch_draft_review_counts_members_and_replays_after_promotion() {
 fn retained_review_replays_under_a_historical_ceiling_but_requires_current_authority() {
     let mut f = Fixture::new();
     let original_head = f.book.head().unwrap();
-    let source_draft = f.book.draft(DRAFT).unwrap().unwrap();
+    let source_draft = f
+        .book
+        .draft(&cap(REVIEWER, &["read"]), DRAFT)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let reader = cap(REVIEWER, &["read"]);
     let source_tb = f
         .book
@@ -366,7 +379,10 @@ fn retained_review_replays_under_a_historical_ceiling_but_requires_current_autho
         .unwrap()
         .unwrap();
     assert_eq!(f.book.head().unwrap(), original_head);
-    assert_eq!(f.book.draft(DRAFT).unwrap().unwrap(), source_draft);
+    assert_eq!(
+        f.book.draft(&reader, DRAFT).unwrap().unwrap().unwrap(),
+        source_draft
+    );
     assert_eq!(
         f.book
             .trial_balance(&reader, &[PERIOD.into()])
@@ -428,13 +444,28 @@ fn retained_review_replays_under_a_historical_ceiling_but_requires_current_autho
         .unwrap()
         .unwrap();
     f.plan(999, b"later-plan");
-    assert_eq!(f.book.draft(DRAFT).unwrap().unwrap().intents.len(), 3);
+    let read_cap = cap(REVIEWER, &["read"]);
+    assert_eq!(
+        f.book
+            .draft(&read_cap, DRAFT)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .intents
+            .len(),
+        3
+    );
     f.book
         .discard_draft(planner(), DRAFT, day(), "Later draft decision")
         .unwrap()
         .unwrap();
     assert_eq!(
-        f.book.draft(DRAFT).unwrap().unwrap().state,
+        f.book
+            .draft(&read_cap, DRAFT)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .state,
         DraftState::Discarded
     );
     let head = f.book.head().unwrap();
@@ -561,7 +592,8 @@ fn replay_and_retention_refuse_rehashed_source_map_or_output_substitution() {
         .unwrap()
         .unwrap();
     let head = f.book.head().unwrap();
-    let before = f.book.draft(DRAFT).unwrap().unwrap();
+    let read_cap = cap(REVIEWER, &["read"]);
+    let before = f.book.draft(&read_cap, DRAFT).unwrap().unwrap().unwrap();
     for change in ["source", "map", "output"] {
         let certificate = forged(&certified.certificate, change);
         assert_ne!(certificate.digest(), certified.certificate.digest());
@@ -591,7 +623,11 @@ fn replay_and_retention_refuse_rehashed_source_map_or_output_substitution() {
             );
         }
         assert_eq!(f.book.head().unwrap(), head, "{change}");
-        assert_eq!(f.book.draft(DRAFT).unwrap().unwrap(), before, "{change}");
+        assert_eq!(
+            f.book.draft(&read_cap, DRAFT).unwrap().unwrap().unwrap(),
+            before,
+            "{change}"
+        );
     }
     assert_eq!(
         f.book

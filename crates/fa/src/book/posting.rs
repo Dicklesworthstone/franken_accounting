@@ -964,7 +964,7 @@ impl Book {
             Ok(rate) => rate,
             Err(error) => return Ok(Err(fa_journal::proportional::refusal(error))),
         };
-        let spec = self.spec()?;
+        let spec = with_store!(&self.store, core => core.spec(&self.purposes()))?;
         Ok(fa_journal::prepare_proportional_post(
             &mut budget,
             &spec,

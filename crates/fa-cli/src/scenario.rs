@@ -169,7 +169,7 @@ fn fork(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut book = ctx
         .books
         .open_admitted(args, |book| admit_scenario_control(book, &capability))?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let default_desc = format!("scenario {name}");
     let description = args.flag("--description").unwrap_or(&default_desc);
     let recorded = book.open_scenario(
@@ -292,7 +292,7 @@ pub(crate) fn fork_receivership(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fa
         .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
         admit_scenario_control(book, &capability)
     })?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let description = args
         .flag("--description")
         .unwrap_or(fa_journal::RECEIVERSHIP);
@@ -686,7 +686,7 @@ fn discard(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut book = ctx
         .books
         .open_admitted(args, |book| admit_scenario_control(book, &capability))?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let default_desc = format!("discard scenario {name}");
     let description = args
         .flag("--reason")

@@ -170,7 +170,7 @@ fn key_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         _ => {}
     }
-    let date = key_control_date(args, &book)?;
+    let date = key_control_date(args, &book, &capability)?;
     let public = key.public_key();
     let key_id = fa_policy::principal_key::key_id(&public);
     let idempotency_key = args.flag("--key").map_or_else(
@@ -237,11 +237,22 @@ fn admit_key_control(book: &fa::Book, capability: &fa_policy::Capability) -> Res
     Ok(())
 }
 
-fn key_control_date(args: &Args, book: &fa::Book) -> Result<DateDay, Fail> {
+fn key_control_date(
+    args: &Args,
+    book: &fa::Book,
+    capability: &fa_policy::Capability,
+) -> Result<DateDay, Fail> {
+    if args.flag("--date").is_some() {
+        return date_flag(args, DateDay(0));
+    }
     let default_date = book
-        .spec()?
-        .opening_date
-        .or_else(|| book.periods().ok()?.first().map(|p| p.start))
+        .opening_date()
+        .or_else(|| {
+            book.periods(capability)
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|p| p.first().map(|p| p.start))
+        })
         .unwrap_or(DateDay(0));
     date_flag(args, default_date)
 }
@@ -381,7 +392,7 @@ fn principal_register(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         parent_session,
         generation,
     );
-    let date = key_control_date(args, &book)?;
+    let date = key_control_date(args, &book, &capability)?;
     let default_key = format!("principal:{name}:gen:{generation}");
     let idempotency_key = args
         .flag("--key")
@@ -656,7 +667,7 @@ fn key_retire(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         || [b"principal-key-retire:".as_slice(), &key_id].concat(),
         |key| key.as_bytes().to_vec(),
     );
-    let date = key_control_date(args, &book)?;
+    let date = key_control_date(args, &book, &capability)?;
     let default_desc = format!("retire principal signing key {}", hex(&key_id));
     let description = args.flag("--description").unwrap_or(&default_desc);
     let retired = if let Some(retirement) = signed {

@@ -324,7 +324,8 @@ fn memory_book_creates_installs_opens_posts_folds_and_refuses() {
     .expect("kernel")
     .expect("opens");
     assert_eq!(
-        book.periods()
+        book.periods(&Capability::embedded(principal, &["read"]).unwrap())
+            .unwrap()
             .unwrap()
             .iter()
             .filter(|p| p.state == fa_time::PeriodState::Open)
@@ -373,7 +374,8 @@ fn memory_book_creates_installs_opens_posts_folds_and_refuses() {
     let tb = book.trial_balance(&reader, &[march]).unwrap().unwrap();
     assert!(tb.is_balanced());
     assert_eq!(
-        book.accounts()
+        book.accounts(&reader)
+            .unwrap()
             .unwrap()
             .iter()
             .map(|a| a.code.as_str())

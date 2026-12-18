@@ -299,12 +299,14 @@ fn explain_entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })
         .collect();
     let cited_event = match entry.proposal.cited_event() {
-        Some((ev_vid, _)) => book
-            .rea_snapshot(Some(at))?
-            .events
-            .get(&ev_vid)
-            .map(event_summary_json)
-            .unwrap_or(Json::Null),
+        Some((ev_vid, _)) => match scope.rea_snapshot(Some(at))? {
+            Ok(rea) => rea
+                .events
+                .get(&ev_vid)
+                .map(event_summary_json)
+                .unwrap_or(Json::Null),
+            Err(_) => Json::Null,
+        },
         None => Json::Null,
     };
     let class_name = entry.proposal.class.name().unwrap_or("?");
@@ -1092,16 +1094,25 @@ fn explain_period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .admit_periods(&[code.as_str()], None)??;
         Ok(())
     })?;
-    let periods = book.periods()?;
-    let Some(period) = periods.iter().find(|p| p.code == *code) else {
-        let codes: Vec<&str> = periods.iter().map(|p| p.code.as_str()).collect();
-        return Err(usage(
-            format!("no period `{code}` in this book"),
-            match nearest(code, &codes) {
-                Some(near) => format!("did you mean `{near}`? (fa period list)"),
-                None => "fa period list --book <dir>".to_string(),
-            },
-        ));
+    let period = match book.read_scope(who, &read_cap)??.period_at(code, None)?? {
+        Some(period) => period,
+        None => {
+            let near = book
+                .periods(&read_cap)
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|periods| {
+                    let codes: Vec<&str> = periods.iter().map(|p| p.code.as_str()).collect();
+                    nearest(code, &codes).map(str::to_string)
+                });
+            return Err(usage(
+                format!("no period `{code}` in this book"),
+                match near {
+                    Some(near) => format!("did you mean `{near}`? (fa period list)"),
+                    None => "fa period list --book <dir>".to_string(),
+                },
+            ));
+        }
     };
     out.effective(format!("period:{code}"));
     let reasons =
@@ -1136,7 +1147,7 @@ fn explain_period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .map_err(|e| Fail::Internal(format!("entry_classes.toml: {e}")))?;
     let matrix = fa_registry::Admissibility::embedded(&classes)
         .map_err(|e| Fail::Internal(format!("admissibility.toml: {e}")))?;
-    let opening_date = book.spec()?.opening_date;
+    let opening_date = book.spec(&read_cap)??.opening_date;
     let pre_opening = matrix
         .pre_opening()
         .is_some_and(|r| r.governs(period.kind, period.end, opening_date));
@@ -1247,7 +1258,8 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
     };
     let account = account_vid(book.context().book_id, code);
-    let explain_error = |error| explanation_selection_error(&book, code, period, known_at, error);
+    let explain_error =
+        |error| explanation_selection_error(&book, &read_cap, code, period, known_at, error);
     let ex = book
         .explain_balance(&read_cap, account, period, known_at)
         .map_err(explain_error)??;
@@ -1383,7 +1395,7 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 *uid
             } else {
                 match by_unit.len() {
-                    0 => book.spec()?.base_unit.0,
+                    0 => book.base_unit().0,
                     1 => *by_unit.keys().next().unwrap(),
                     _ => {
                         return Err(usage(
@@ -1614,7 +1626,8 @@ fn explain_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         },
         known_at,
     )??;
-    let explain_error = |error| explanation_selection_error(&book, code, period, known_at, error);
+    let explain_error =
+        |error| explanation_selection_error(&book, &read_cap, code, period, known_at, error);
     let (ex, certificate) = if args.switch("--certify") || args.flag("--certificate-out").is_some()
     {
         let selection = ReportSelection::ExplainBalance {
@@ -1662,6 +1675,7 @@ fn explain_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// refused. Successful reports resolve identity and metadata at known-at.
 fn explanation_selection_error(
     book: &Book,
+    capability: &Capability,
     code: &str,
     period: &str,
     known_at: Option<CommitSeq>,
@@ -1673,7 +1687,7 @@ fn explanation_selection_error(
     ) {
         return error.into();
     }
-    if let Ok(periods) = book.periods()
+    if let Ok(Ok(periods)) = book.periods(capability)
         && !periods.iter().any(|row| row.code == period)
     {
         let codes: Vec<&str> = periods.iter().map(|row| row.code.as_str()).collect();
@@ -1685,7 +1699,7 @@ fn explanation_selection_error(
             },
         );
     }
-    if let Ok(accounts) = book.accounts() {
+    if let Ok(Ok(accounts)) = book.accounts(capability) {
         let Some(account) = accounts.iter().find(|row| row.code == code) else {
             let codes: Vec<&str> = accounts.iter().map(|row| row.code.as_str()).collect();
             return usage(

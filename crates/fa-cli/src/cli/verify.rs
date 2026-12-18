@@ -199,7 +199,10 @@ fn verify_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let book = ctx.books.open_admitted(args, |book| {
             admit_registers(book, principal, &capability, "verifying the book")
         })?;
-        book.periods()?.into_iter().map(|p| p.code).collect()
+        book.periods(&capability)??
+            .into_iter()
+            .map(|p| p.code)
+            .collect()
     };
     let mut targets = Vec::new();
     let mut human = Vec::new();
@@ -530,7 +533,7 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "verifying per-entity registers",
                 )
             })?;
-            let periods = selected_periods(args, &book)?;
+            let periods = selected_periods(args, &book, &capability)?;
             out.effective(periods_selector(&periods));
             let mut details = Vec::new();
             let mut findings = Vec::new();
@@ -581,7 +584,7 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let mut book = ctx.books.open_admitted(args, |book| {
                 admit_registers(book, principal, &capability, "verifying derived registers")
             })?;
-            let periods = selected_periods(args, &book)?;
+            let periods = selected_periods(args, &book, &capability)?;
             verify_usage_at(&mut book, &capability, None)?;
             out.effective(periods_selector(&periods));
             let mut all_green = true;
@@ -808,7 +811,7 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let v = book.verify_availability(&capability)??;
             let units = &book.context().units;
             let unit_of: std::collections::BTreeMap<String, fa_money::UnitId> = book
-                .accounts()?
+                .accounts(&capability)??
                 .into_iter()
                 .filter_map(|a| match a.unit_policy {
                     UnitPolicy::Single(u) => Some((a.code, u)),

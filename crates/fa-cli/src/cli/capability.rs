@@ -119,9 +119,13 @@ pub(super) fn capability_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
                 )
             })?;
             let default_date = book
-                .spec()?
-                .opening_date
-                .or_else(|| book.periods().ok()?.first().map(|p| p.start))
+                .opening_date()
+                .or_else(|| {
+                    book.periods(&capability)
+                        .ok()
+                        .and_then(Result::ok)
+                        .and_then(|p| p.first().map(|p| p.start))
+                })
                 .unwrap_or(DateDay(0));
             let date = date_flag(args, default_date)?;
             // Issuance's default key is the commitment itself. Capability events
@@ -851,7 +855,7 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // read or write constructs, never applied as a result filter.
     let periods = args.flag_all("--period");
     if !periods.is_empty() {
-        let calendar = book.periods()?;
+        let calendar = book.periods(&issuer)??;
         if let Some(code) = periods
             .iter()
             .find(|code| !calendar.iter().any(|p| p.code == **code))
@@ -902,9 +906,13 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .commitment()
         .map_err(|e| Fail::Internal(format!("capability commitment: {e}")))?;
     let default_date = book
-        .spec()?
-        .opening_date
-        .or_else(|| book.periods().ok()?.first().map(|p| p.start))
+        .opening_date()
+        .or_else(|| {
+            book.periods(&issuer)
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|p| p.first().map(|p| p.start))
+        })
         .unwrap_or(DateDay(0));
     let date = date_flag(args, default_date)?;
     let key = args

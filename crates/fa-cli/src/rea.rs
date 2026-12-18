@@ -194,15 +194,15 @@ fn sealed_ids(book: &fa::Book, ids: &[(String, String)]) -> Result<Vec<ExternalI
     Ok(sealed)
 }
 
-/// A party (or legal entity) named by code, or by its 32-hex vertex id.
-fn party_ref(book: &fa::Book, raw: &str) -> Result<VId, Fail> {
+/// A party (or legal entity) named by code, or by its 32-hex vertex id,
+/// resolved against an already-admitted REA snapshot.
+fn party_ref_in(rea: &fa_journal::ReaSnapshot, raw: &str) -> Result<VId, Fail> {
     let stripped = raw.strip_prefix("P:").unwrap_or(raw);
     if stripped.len() == 32
         && let Ok(v) = u128::from_str_radix(stripped, 16)
     {
         return Ok(VId(v));
     }
-    let rea = book.rea_snapshot(None)?;
     rea.parties
         .values()
         .find(|p| p.code == stripped)
@@ -219,6 +219,19 @@ fn party_ref(book: &fa::Book, raw: &str) -> Result<VId, Fail> {
                 "fa party list --json names the parties; fa party add records one",
             )
         })
+}
+
+/// Deterministic party vertex id from a code or explicit 32-hex VId; write
+/// kernels validate existence under their own write authority without
+/// requiring whole-book read.
+fn party_vid_arg(book_id: fa_model::Id128, raw: &str) -> VId {
+    let stripped = raw.strip_prefix("P:").unwrap_or(raw);
+    if stripped.len() == 32
+        && let Ok(v) = u128::from_str_radix(stripped, 16)
+    {
+        return VId(v);
+    }
+    fa_model::party_vid(book_id, stripped)
 }
 
 fn emit_recorded(
@@ -358,17 +371,11 @@ fn instrument_add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book_id = book.context().book_id;
     let held_at = held_at.as_str();
     let mirrors = mirrors.as_str();
-    if !book.accounts()?.iter().any(|a| a.code == mirrors) {
-        return Err(usage(
-            format!("no account `{mirrors}` in this book"),
-            "mirrors: the GL leaf account this instrument mirrors (fa chart list --json)",
-        ));
-    }
     let ids = requested_ids(&doc)?;
     let key = args
         .flag("--key")
         .map_or_else(|| format!("instrument:{code}"), str::to_string);
-    let held_at_party = party_ref(&book, held_at)?;
+    let held_at_party = party_vid_arg(book_id, held_at);
     let mirrors_account = account_vid(book_id, mirrors);
     let spec = InstrumentSpec {
         code: code.clone(),
@@ -485,30 +492,19 @@ fn instrument_profile(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             )
         })?;
         participants.push(DepositParticipant {
-            party: party_ref(&book, required(row, "party", FIX)?)?,
+            party: party_vid_arg(book_id, required(row, "party", FIX)?),
             role,
             ownership_bps: count(row, "ownership_bps")?,
             beneficiary_count: count(row, "beneficiaries")?,
         });
     }
     participants.sort_by_key(|p| (p.party, p.role));
-    let interest_account = match interest {
-        None => None,
-        Some(code) => {
-            if !book.accounts()?.iter().any(|a| a.code == code) {
-                return Err(usage(
-                    format!("no account `{code}` in this book"),
-                    "interest_account: the Liability leaf accruing this deposit's interest (fa chart list --json)",
-                ));
-            }
-            Some(account_vid(book_id, &code))
-        }
-    };
+    let interest_account = interest.map(|code| account_vid(book_id, &code));
     let spec = DepositProfileSpec {
         instrument: fa_model::instrument_vid(book_id, &instrument),
         product,
         capacity,
-        primary_party: party_ref(&book, primary)?,
+        primary_party: party_vid_arg(book_id, primary),
         interest_account,
         participants,
         valid_from,
@@ -680,15 +676,15 @@ fn party_ownership(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| admit_read(book, who, &cap))?;
-    let owner = party_ref(&book, owner_raw)?;
-    let target = party_ref(&book, target_raw)?;
+    let rea = book.rea_snapshot(&cap, None)??;
+    let owner = party_ref_in(&rea, owner_raw)?;
+    let target = party_ref_in(&rea, target_raw)?;
     if owner == target {
         return Err(usage(
             "the owner and the target are the same party",
             "name two different parties or legal entities",
         ));
     }
-    let rea = book.rea_snapshot(None)?;
     let stake = rea
         .effective_ownership_as_of(owner, target, as_of, max_depth)
         .ok_or_else(|| {
@@ -730,7 +726,7 @@ fn party_list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| admit_read(book, who, &cap))?;
-    let rea = book.rea_snapshot(None)?;
+    let rea = book.rea_snapshot(&cap, None)??;
     let key = &book.context().seal_key;
     let mut parties: Vec<_> = rea.parties.values().collect();
     parties.sort_by(|a, b| a.code.cmp(&b.code));
@@ -791,7 +787,7 @@ fn instrument_list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| admit_read(book, who, &cap))?;
-    let rea = book.rea_snapshot(None)?;
+    let rea = book.rea_snapshot(&cap, None)??;
     let units = &book.context().units;
     let mut instruments: Vec<_> = rea.instruments.values().collect();
     instruments.sort_by(|a, b| a.code.cmp(&b.code));
@@ -923,7 +919,7 @@ fn entity_list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let book = ctx
         .books
         .open_admitted(args, |book| admit_read(book, who, &cap))?;
-    let rea = book.rea_snapshot(None)?;
+    let rea = book.rea_snapshot(&cap, None)??;
     let units = &book.context().units;
     let mut entities: Vec<_> = rea.legal_entities.values().collect();
     entities.sort_by(|a, b| a.code.cmp(&b.code));
@@ -1276,7 +1272,7 @@ fn entity_acquisition_allocations(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), 
         None => book.head()?,
     };
     let controls = book.acquisition_allocations_at(Some(seq), &cap)??;
-    let rea = book.rea_snapshot(Some(seq))?;
+    let rea = book.rea_snapshot(&cap, Some(seq))??;
     let entity_codes: BTreeMap<Id128, String> = rea
         .legal_entities
         .values()
@@ -1418,14 +1414,7 @@ fn party_identifiers(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.admit_rea_change(who, &capability)??;
         Ok(())
     })?;
-    let rea = book.rea_snapshot(None)?;
-    let Some(party) = rea.parties.values().find(|p| p.code == *target) else {
-        return Err(usage(
-            format!("no party `{target}` in this book"),
-            "fa party list names them",
-        ));
-    };
-    let party_vid = party.vid;
+    let party_vid = party_vid_arg(book.context().book_id, target);
     let mut identifiers = Vec::with_capacity(pairs.len());
     for (name, value) in &pairs {
         identifiers.push((name.clone(), book.seal_text(value)?));
@@ -1461,56 +1450,62 @@ fn party_bind(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         // The id is sealed once recorded; a malformed one is not echoed.
         .ok_or_else(|| usage("--external-id is not <system>:<id>", FIX))?;
     let who = ctx.principal(args);
-    let capability = ctx.capability(args, &["schema_change"])?;
+    let capability = ctx.capability(args, &["schema_change", "read"])?;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.admit_rea_change(who, &capability)??;
         Ok(())
     })?;
-    let rea = book.rea_snapshot(None)?;
-    // Codes are unique within a kind, not across kinds: a code that names
-    // more than one target is refused, and a 32-hex vertex id names one.
+    // Codes are unique within a kind, not across kinds: when read authority is
+    // held, disambiguate across party, legal entity and instrument; a
+    // schema-change-only token falls back to deterministic vertex addressing
+    // without observing the REA snapshot.
     let wanted = u128::from_str_radix(target, 16)
         .ok()
         .filter(|_| target.len() == 32)
         .map(VId);
-    let named = |code: &str, vid: VId| wanted.map_or(code == *target, |w| w == vid);
-    let found: Vec<(&str, VId)> = rea
-        .parties
-        .values()
-        .filter(|p| named(&p.code, p.vid))
-        .map(|p| ("party", p.vid))
-        .chain(
-            rea.legal_entities
+    let target_vid = match book.rea_snapshot(&capability, None)? {
+        Ok(rea) => {
+            let named = |code: &str, vid: VId| wanted.map_or(code == *target, |w| w == vid);
+            let found: Vec<(&str, VId)> = rea
+                .parties
                 .values()
-                .filter(|e| named(&e.code, e.vid))
-                .map(|e| ("legal entity", e.vid)),
-        )
-        .chain(
-            rea.instruments
-                .values()
-                .filter(|i| named(&i.code, i.vid))
-                .map(|i| ("instrument", i.vid)),
-        )
-        .collect();
-    let target_vid = match found.as_slice() {
-        [] => {
-            return Err(usage(
-                format!("no party, legal entity or instrument `{target}` in this book"),
-                "fa party list, fa entity list or fa instrument list names them",
-            ));
+                .filter(|p| named(&p.code, p.vid))
+                .map(|p| ("party", p.vid))
+                .chain(
+                    rea.legal_entities
+                        .values()
+                        .filter(|e| named(&e.code, e.vid))
+                        .map(|e| ("legal entity", e.vid)),
+                )
+                .chain(
+                    rea.instruments
+                        .values()
+                        .filter(|i| named(&i.code, i.vid))
+                        .map(|i| ("instrument", i.vid)),
+                )
+                .collect();
+            match found.as_slice() {
+                [] => {
+                    return Err(usage(
+                        format!("no party, legal entity or instrument `{target}` in this book"),
+                        "fa party list, fa entity list or fa instrument list names them",
+                    ));
+                }
+                [(_, vid)] => *vid,
+                many => {
+                    let kinds = many
+                        .iter()
+                        .map(|(kind, vid)| format!("{kind} {:032x}", vid.0))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(usage(
+                        format!("`{target}` names more than one target: {kinds}"),
+                        format!("fa party bind <vertex id> --external-id {system}:<id>"),
+                    ));
+                }
+            }
         }
-        [(_, vid)] => *vid,
-        many => {
-            let kinds = many
-                .iter()
-                .map(|(kind, vid)| format!("{kind} {:032x}", vid.0))
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Err(usage(
-                format!("`{target}` names more than one target: {kinds}"),
-                format!("fa party bind <vertex id> --external-id {system}:<id>"),
-            ));
-        }
+        Err(_) => wanted.unwrap_or_else(|| fa_model::party_vid(book.context().book_id, target)),
     };
     let key = args
         .flag("--key")

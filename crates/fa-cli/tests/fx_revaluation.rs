@@ -1894,7 +1894,14 @@ fn agent_revaluation_review_survives_a_draft_and_independent_human_promotion() {
     {
         let keys = BookKeys::load(&f.book.join("book.keys")).unwrap();
         let book = Book::open_dir(&f.book, keys, Entropy::production()).unwrap();
-        let draft = book.draft(DRAFT).unwrap().unwrap();
+        let draft = book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                DRAFT,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(draft.intents.len(), 1);
         assert_eq!(
             hex(&draft.intents[0].intent.canonical_bytes().unwrap()),
@@ -1994,7 +2001,14 @@ fn independent_account_revaluations_share_a_draft_and_promote_all_or_none() {
         {
             let keys = BookKeys::load(&f.book.join("book.keys")).unwrap();
             let book = Book::open_dir(&f.book, keys, Entropy::production()).unwrap();
-            let draft = book.draft(DRAFT).unwrap().unwrap();
+            let draft = book
+                .draft(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    DRAFT,
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap();
             assert_eq!(draft.intents.len(), 2);
             for (planned, reviewed) in draft.intents.iter().zip(&reviews) {
                 assert_eq!(

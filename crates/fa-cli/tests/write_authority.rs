@@ -2108,7 +2108,8 @@ fn requires_dry_run_operator_tokens_refuse_control_and_metadata_writes_but_allow
     ] {
         let before = m.book.head().unwrap();
         let entries = journal(&m.book);
-        let periods = m.book.periods().unwrap();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        let periods = m.book.periods(&read_cap).unwrap().unwrap();
         let (exit, out) = m.bound(&authorities[0], &words);
         assert_eq!(exit, 0, "{words:?}: {out:?}");
         let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
@@ -2149,7 +2150,7 @@ fn requires_dry_run_operator_tokens_refuse_control_and_metadata_writes_but_allow
             "{words:?} changed journal entries"
         );
         assert_eq!(
-            m.book.periods().unwrap(),
+            m.book.periods(&read_cap).unwrap().unwrap(),
             periods,
             "{words:?} changed periods"
         );

@@ -35,7 +35,10 @@ pub(super) fn calendar_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     } else {
         None
     };
-    let book = ctx.books.open(args)?;
+    let read_cap = ctx.capability(args, &["read"])?;
+    let book = ctx.books.open_admitted(args, |book| {
+        super::admit_whole_book_read(book, &read_cap, &[], "reading the fiscal calendar")
+    })?;
     let calendar = book.context().calendar.clone();
     let Some(fy) = fiscal_year else {
         let (kind, year_start_month, pattern, end_rule) = match &calendar.kind {
@@ -111,8 +114,11 @@ pub(super) fn calendar_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let (start, end) = calendar.year_bounds(fy).map_err(refused)?;
     let periods = calendar.periods_for_year(fy).map_err(refused)?;
-    let recorded: std::collections::BTreeSet<String> =
-        book.periods()?.into_iter().map(|p| p.code).collect();
+    let recorded: std::collections::BTreeSet<String> = book
+        .periods(&read_cap)??
+        .into_iter()
+        .map(|p| p.code)
+        .collect();
     let human = periods
         .iter()
         .map(|p| {

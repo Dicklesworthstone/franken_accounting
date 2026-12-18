@@ -1300,7 +1300,7 @@ pub(super) fn command(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .clone();
     // The reporting currency is the group book's base unit, which genesis
     // journals in its BookSpec (the runtime BookContext does not carry it).
-    let reporting_unit = book.spec()?.base_unit;
+    let reporting_unit = book.base_unit();
     let mut heads = BTreeMap::new();
     let mut previous = None;
     for ((prior, directories), (frontier, time)) in input

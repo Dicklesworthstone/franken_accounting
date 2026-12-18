@@ -490,9 +490,13 @@ fn residuals(rows: &[ClosingResidual], base_unit: UnitId, book: &Book) -> Result
     ))
 }
 
-fn leg_preview(proposal: &EntryPayload, book: &Book) -> Result<Json, Fail> {
+fn leg_preview(
+    proposal: &EntryPayload,
+    book: &Book,
+    capability: &Capability,
+) -> Result<Json, Fail> {
     let accounts: BTreeMap<_, _> = book
-        .accounts()?
+        .accounts(capability)??
         .into_iter()
         .map(|row| (row.vid, row.code))
         .collect();
@@ -810,7 +814,7 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .proposal()
             .proposal_digest()
             .map_err(|error| Fail::Internal(error.to_string()))?;
-        let legs = leg_preview(intent.proposal(), &book)?;
+        let legs = leg_preview(intent.proposal(), &book, &capability)?;
         let balances = residuals(prepared.residuals(), prepared.unit(), &book)?;
         if let Some(path) = args.flag("--review-out") {
             write_review_file(&ctx.files, path, &bytes)?;

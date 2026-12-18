@@ -105,7 +105,12 @@ fn foreign_draft_review_preserves_carrying_reports_and_original_trunk() {
             .unwrap();
         let before = fixture.book.head().unwrap();
         let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
-        let original_draft = fixture.book.draft(DRAFT).unwrap().unwrap();
+        let original_draft = fixture
+            .book
+            .draft(&read_cap, DRAFT)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let original_tb = fixture
             .book
             .trial_balance(&read_cap, &[PERIOD.into()])
@@ -182,7 +187,15 @@ fn foreign_draft_review_preserves_carrying_reports_and_original_trunk() {
             expected_deltas
         );
         assert_eq!(fixture.book.head().unwrap(), before);
-        assert_eq!(fixture.book.draft(DRAFT).unwrap().unwrap(), original_draft);
+        assert_eq!(
+            fixture
+                .book
+                .draft(&read_cap, DRAFT)
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            original_draft
+        );
         assert_eq!(
             fixture
                 .book
@@ -270,7 +283,13 @@ fn foreign_draft_review_refuses_current_drift_but_replays_the_certified_prefix()
                 .unwrap();
         }
         let before = fixture.book.head().unwrap();
-        let original = fixture.book.draft(DRAFT).unwrap().unwrap();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        let original = fixture
+            .book
+            .draft(&read_cap, DRAFT)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let refusal = fixture
             .book
             .draft_diff(REVIEWER, &reviewer(&["read"]), DRAFT, PERIOD)
@@ -285,7 +304,15 @@ fn foreign_draft_review_refuses_current_drift_but_replays_the_certified_prefix()
             }
         );
         assert_eq!(fixture.book.head().unwrap(), before);
-        assert_eq!(fixture.book.draft(DRAFT).unwrap().unwrap(), original);
+        assert_eq!(
+            fixture
+                .book
+                .draft(&read_cap, DRAFT)
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            original
+        );
         for entry in &certified.report.entries {
             assert!(fixture.book.read_entry(entry.vid).unwrap().is_none());
         }

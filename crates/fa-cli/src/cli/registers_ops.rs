@@ -186,7 +186,7 @@ fn functional_registers_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             "maintaining functional registers",
         )
     })?;
-    let periods = selected_periods(args, &book)?;
+    let periods = selected_periods(args, &book, &capability)?;
     for period in &periods {
         let advanced = if rebuild {
             book.rebuild_functional_registers(principal, &capability, period)
@@ -264,7 +264,7 @@ pub(super) fn registers_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     "maintaining derived registers",
                 )
             })?;
-            let periods = selected_periods(args, &book)?;
+            let periods = selected_periods(args, &book, &capability)?;
             for p in &periods {
                 out.effective(format!("period:{p}"));
                 let advanced = match book.advance_registers(principal, &capability, p) {
@@ -371,7 +371,7 @@ pub(super) fn registers_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     "materializing derived registers",
                 )
             })?;
-            let periods = selected_periods(args, &book)?;
+            let periods = selected_periods(args, &book, &capability)?;
             // Rematerializing over cells a period already has rewrites them
             // (verbs.toml [[dangerous]]): every period is checked, and the
             // whole command refused, before anything is written.

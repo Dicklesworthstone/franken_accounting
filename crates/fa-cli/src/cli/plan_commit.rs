@@ -323,36 +323,42 @@ pub(crate) fn emit_post_plan(
     let bytes = plan.canonical_bytes().map_err(encode_error)?;
     let plan_digest = hex(&plan.digest().map_err(encode_error)?);
     let certificate_digest = hex(&certificate.digest().map_err(encode_error)?);
-    let accounts: std::collections::BTreeMap<_, _> =
-        book.accounts()?.into_iter().map(|a| (a.vid, a)).collect();
+    let accounts: std::collections::BTreeMap<_, _> = match book.accounts(capability)? {
+        Ok(rows) => rows.into_iter().map(|a| (a.vid, a)).collect(),
+        Err(_) if capability.holds(fa_policy::Op::Post) => std::collections::BTreeMap::new(),
+        Err(refusal) => return Err(refusal.into()),
+    };
     let mut human_legs = Vec::new();
     let legs = proposal
         .legs
         .iter()
         .enumerate()
         .map(|(ordinal, leg)| {
-            let account = accounts.get(&leg.account_ref).ok_or_else(|| {
-                Fail::Internal(format!(
-                    "admitted plan leg {ordinal} names a missing account {:032x}",
-                    leg.account_ref.0
-                ))
-            })?;
+            let fallback_code = format!("{:032x}", leg.account_ref.0);
+            let (code, name) = accounts
+                .get(&leg.account_ref)
+                .map_or((fallback_code.as_str(), ""), |a| {
+                    (a.code.as_str(), a.name.as_str())
+                });
             let amount = render_amount(leg.amount, &book.context().units)?;
             let side = side_name(leg.side);
-            let base = leg
-                .base_amount
-                .map(|amount| render_amount(amount, &book.context().units))
-                .transpose()?
-                .map_or_else(String::new, |amount| format!("; functional {amount}"));
+            let label = if name.is_empty() {
+                code.to_string()
+            } else {
+                format!("{code} ({name})")
+            };
             human_legs.push(format!(
-                "  {ordinal}: {side} {} ({}) {amount}{base}{}",
-                account.code,
-                account.name,
-                plan_dimensions_text(&leg.dimension_set)
+                "  {ordinal}: {side} {label} {amount}{base}{}",
+                plan_dimensions_text(&leg.dimension_set),
+                base = leg
+                    .base_amount
+                    .map(|amount| render_amount(amount, &book.context().units))
+                    .transpose()?
+                    .map_or_else(String::new, |amount| format!("; functional {amount}")),
             ));
             Ok(obj(vec![
                 ("ordinal", Json::Int(ordinal as i128)),
-                ("account", s(&account.code)),
+                ("account", s(code)),
                 ("account_vid", s(format!("{:032x}", leg.account_ref.0))),
                 ("side", s(side)),
                 ("amount", s(amount)),
@@ -835,8 +841,11 @@ pub(super) fn emit_replacement_plan(
     let certificate_digest = hex(&plan.certificate_digest().map_err(encode)?);
     let certificate = plan.replacement().certificate();
     let target = plan.reversal().proposal().supersession[0].target;
-    let accounts: std::collections::BTreeMap<_, _> =
-        book.accounts()?.into_iter().map(|a| (a.vid, a)).collect();
+    let accounts: std::collections::BTreeMap<_, _> = match book.accounts(capability)? {
+        Ok(rows) => rows.into_iter().map(|a| (a.vid, a)).collect(),
+        Err(_) if capability.holds(fa_policy::Op::Post) => std::collections::BTreeMap::new(),
+        Err(refusal) => return Err(refusal.into()),
+    };
     let reasons = ReasonCodes::embedded().map_err(|e| Fail::Internal(e.to_string()))?;
     let mut human = format!(
         "Planned atomic correction of {:032x} at sequence {}; nothing was written.\nCertificate {certificate_digest}",
@@ -853,19 +862,20 @@ pub(super) fn emit_replacement_plan(
             member.certificate().period
         ));
         for (ordinal, leg) in proposal.legs.iter().enumerate() {
-            let account = accounts
+            let fallback_code = format!("{:032x}", leg.account_ref.0);
+            let code = accounts
                 .get(&leg.account_ref)
-                .ok_or_else(|| Fail::Internal("an admitted correction account is absent".into()))?;
+                .map_or(fallback_code.as_str(), |a| a.code.as_str());
             let amount = render_amount(leg.amount, &book.context().units)?;
             human.push_str(&format!(
                 "\n  {} {} {amount}{}",
                 side_name(leg.side),
-                account.code,
+                code,
                 plan_dimensions_text(&leg.dimension_set)
             ));
             legs.push(obj(vec![
                 ("ordinal", Json::Int(ordinal as i128)),
-                ("account", s(&account.code)),
+                ("account", s(code)),
                 ("account_vid", s(format!("{:032x}", leg.account_ref.0))),
                 ("side", s(side_name(leg.side))),
                 ("amount", s(amount)),

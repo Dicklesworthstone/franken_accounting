@@ -1053,12 +1053,18 @@ impl Book {
         )))
     }
 
-    /// Rebuild and verify the book's REA graph snapshot at `known_at` (`None` = head).
+    /// Rebuild and verify the book's REA graph snapshot at `known_at`
+    /// (`None` = head) under read authority (Doctrine 8).
     pub fn rea_snapshot(
         &self,
+        capability: &fa_policy::Capability,
         known_at: Option<CommitSeq>,
-    ) -> Result<fa_journal::ReaSnapshot, BookError> {
-        with_store!(&self.store, core => core.rea_snapshot(&self.purposes(), known_at))
+    ) -> Outcome<fa_journal::ReaSnapshot> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.rea_snapshot(known_at)
     }
 
     /// List committed REA economic events at `known_at` (`None` = head), ordered by `(occurred_on, code)`.

@@ -3697,7 +3697,11 @@ fn book_time_zone_persists_fixed_offsets_across_reopen() -> std::io::Result<()> 
         let keys = BookKeys::load(&book.join("book.keys")).unwrap();
         let reopened = Book::open_dir(&book, keys, Entropy::production()).unwrap();
         assert_eq!(
-            reopened.spec().unwrap().time_zone_policy,
+            reopened
+                .spec(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+                .unwrap()
+                .unwrap()
+                .time_zone_policy,
             TimeZonePolicy::fixed_offset_minutes(minutes),
             "{zone}"
         );

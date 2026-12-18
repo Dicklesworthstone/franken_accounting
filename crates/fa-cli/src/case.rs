@@ -354,7 +354,7 @@ fn open(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut book = ctx
         .books
         .open_admitted(args, |book| admit_case_control(book, &capability))?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let done = book.open_case(
         capability,
         kind,
@@ -402,7 +402,7 @@ fn determine(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut book = ctx
         .books
         .open_admitted(args, |book| admit_case_control(book, &capability))?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let done = book.determine_case(capability, ordinal, determination, date, key.as_bytes())??;
     ctx.out.at_book(&book)?;
     recorded(ctx, "case_determined", &done, "determined");
@@ -446,7 +446,7 @@ fn rehearse(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &[&ordinal.to_le_bytes(), certificate.digest()],
         )),
     };
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let done = book.rehearse_case(capability, ordinal, &certificate, date, key.as_bytes())??;
     ctx.out.at_book(&book)?;
     recorded(ctx, "case_rehearsed", &done, "rehearsed");
@@ -521,7 +521,7 @@ fn approve(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut book = ctx
         .books
         .open_admitted(args, |book| admit_case_control(book, &capability))?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let done = book.approve_case(capability, ordinal, approvals, date, key.as_bytes())??;
     ctx.out.at_book(&book)?;
     recorded(ctx, "case_approved", &done, "approved");
@@ -544,7 +544,7 @@ fn post(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut book = ctx
         .books
         .open_admitted(args, |book| admit_case_control(book, &capability))?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let done = book.post_case(capability, ordinal, date, key.as_bytes())??;
     ctx.out.at_book(&book)?;
     recorded(ctx, "case_posted", &done, "posted");
@@ -582,7 +582,7 @@ fn disclose(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .books
         .open_admitted(args, |book| equity::admit_disclosure(book, &capability))?;
     let equity = equity::disclosure_comparisons(&ctx.files, args)?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let done = book.disclose_case_with_equity(
         capability,
         ordinal,
@@ -613,7 +613,7 @@ fn close(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut book = ctx
         .books
         .open_admitted(args, |book| admit_case_control(book, &capability))?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let done = book.close_case(capability, ordinal, date, key.as_bytes())??;
     ctx.out.at_book(&book)?;
     recorded(ctx, "case_closed", &done, "closed");

@@ -480,13 +480,9 @@ impl ImportRequest {
 
     fn resolve_default_unit(&mut self, book: &Book) -> Result<(), Fail> {
         if self.default_unit.is_none() {
-            let unit = book
-                .context()
-                .units
-                .get(book.spec()?.base_unit)
-                .ok_or_else(|| {
-                    Fail::Internal("book base unit is absent from its registry".into())
-                })?;
+            let unit = book.context().units.get(book.base_unit()).ok_or_else(|| {
+                Fail::Internal("book base unit is absent from its registry".into())
+            })?;
             self.default_unit = Some(unit.code.clone());
         }
         Ok(())
@@ -743,7 +739,12 @@ fn load_run(book: &Book, cap: &Capability, vid: VId) -> Result<Run, Fail> {
     Ok(run)
 }
 
-fn opening_period(book: &Book, run: &Run, preparing: bool) -> Result<String, Fail> {
+fn opening_period(
+    book: &Book,
+    cap: &Capability,
+    run: &Run,
+    preparing: bool,
+) -> Result<String, Fail> {
     if run.body.mode == RunMode::FullDetail && run.body.sole_opening_source {
         // Native sole-source runs post no own Opening chunk. Its code is a
         // calendar label, not an instruction to create or lock a period that
@@ -765,7 +766,7 @@ fn opening_period(book: &Book, run: &Run, preparing: bool) -> Result<String, Fai
             .ok_or_else(|| invalid("the run's fiscal year has no Opening period"));
     }
     let candidates: Vec<_> = book
-        .periods()?
+        .periods(cap)??
         .into_iter()
         .filter(|period| {
             period.kind == PeriodKind::Opening
@@ -790,6 +791,7 @@ fn opening_period(book: &Book, run: &Run, preparing: bool) -> Result<String, Fai
 
 fn parse_source(
     book: &Book,
+    cap: &Capability,
     request: &ImportRequest,
     run: &Run,
     source: &Document,
@@ -843,7 +845,7 @@ fn parse_source(
             "retain the original decoded UTF-8 IIF or CSV export as a Document",
         )
     })?;
-    let accounts = book.accounts()?;
+    let accounts = book.accounts(cap)??;
     let mut account_map = AccountMap::new(
         accounts
             .iter()
@@ -1013,13 +1015,14 @@ fn check_balance(fold: &BalanceFold, lines: &[TrialBalanceLine], at: &str) -> Re
 
 fn full_detail_routes(
     book: &Book,
+    cap: &Capability,
     request: &ImportRequest,
     run: &Run,
     batch: &LegacyImportBatch,
     opening: &str,
 ) -> Result<Vec<SourceRoute>, Fail> {
     let calendar = &book.context().calendar;
-    let rows = book.periods()?;
+    let rows = book.periods(cap)??;
     let mut declared_rows = Vec::with_capacity(run.body.periods.len());
     for declared in &run.body.periods {
         let row = rows
@@ -1038,8 +1041,7 @@ fn full_detail_routes(
     };
     let (from, to) = (first.start, last.end);
     let go_live = book
-        .spec()?
-        .opening_date
+        .opening_date()
         .ok_or_else(|| invalid("FullDetail needs the book's declared opening date"))?;
     if from >= to || to > go_live || (!run.body.sole_opening_source && from > run.body.opening_date)
     {
@@ -1263,6 +1265,7 @@ fn full_detail_routes(
 
 fn source_routes(
     book: &Book,
+    cap: &Capability,
     request: &ImportRequest,
     run: &Run,
     batch: &LegacyImportBatch,
@@ -1279,16 +1282,15 @@ fn source_routes(
             .collect());
     }
     if run.body.mode == RunMode::FullDetail {
-        return full_detail_routes(book, request, run, batch, opening);
+        return full_detail_routes(book, cap, request, run, batch, opening);
     }
     let selected = request
         .opening_entries
         .as_ref()
         .ok_or_else(|| invalid("PeriodBalances has no opening entry selection"))?;
-    let rows = book.periods()?;
+    let rows = book.periods(cap)??;
     let go_live = book
-        .spec()?
-        .opening_date
+        .opening_date()
         .ok_or_else(|| invalid("PeriodBalances needs the book's declared opening date"))?;
     let mut periods = Vec::with_capacity(run.body.periods.len());
     for declared in &run.body.periods {
@@ -2099,9 +2101,9 @@ fn load_package(
     }
     request.resolve_default_unit(book)?;
     let replay = |timestamps| -> Result<(LegacyImportBatch, String), Fail> {
-        let batch = parse_source(book, &request, &run, &source, timestamps)?;
-        let period = opening_period(book, &run, false)?;
-        let routes = source_routes(book, &request, &run, &batch, &period)?;
+        let batch = parse_source(book, cap, &request, &run, &source, timestamps)?;
+        let period = opening_period(book, cap, &run, false)?;
+        let routes = source_routes(book, cap, &request, &run, &batch, &period)?;
         source_replay(
             book,
             &package,
@@ -2404,13 +2406,14 @@ pub(crate) fn import_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             }
             let batch = parse_source(
                 &book,
+                &cap,
                 &request,
                 &run,
                 &source,
                 LegacyTimestampProfile::ExactNanoseconds,
             )?;
-            let period = opening_period(&book, &run, true)?;
-            let routes = source_routes(&book, &request, &run, &batch, &period)?;
+            let period = opening_period(&book, &cap, &run, true)?;
+            let routes = source_routes(&book, &cap, &request, &run, &batch, &period)?;
             let kind = PackageKind::for_run(&run);
             let mut proposals = batch.to_chunk_proposals_with_sealer(
                 book.context(),

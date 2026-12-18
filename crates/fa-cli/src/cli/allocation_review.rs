@@ -886,10 +886,14 @@ pub(super) fn plan_dimensions_text(dimensions: &[(u32, VId)]) -> String {
 
 pub(super) fn render_proposal_legs(
     book: &Book,
+    capability: &Capability,
     proposal: &EntryPayload,
 ) -> Result<(Vec<Json>, Vec<String>), Fail> {
-    let accounts: std::collections::BTreeMap<_, _> =
-        book.accounts()?.into_iter().map(|a| (a.vid, a)).collect();
+    let accounts: std::collections::BTreeMap<_, _> = book
+        .accounts(capability)??
+        .into_iter()
+        .map(|a| (a.vid, a))
+        .collect();
     let mut human_legs = Vec::new();
     let legs = proposal
         .legs
@@ -984,6 +988,7 @@ fn same_allocation_export_directory(review: &Path, workpaper: &Path) -> bool {
 pub(super) fn emit_allocation_reviewed(
     out: &Out,
     book: &Book,
+    capability: &Capability,
     files: &Files,
     args: &Args,
     kind: &str,
@@ -1043,7 +1048,7 @@ pub(super) fn emit_allocation_reviewed(
         )?;
     }
     out.at_book(book)?;
-    let (legs, human_legs) = render_proposal_legs(book, proposal)?;
+    let (legs, human_legs) = render_proposal_legs(book, capability, proposal)?;
     let total_str = render_amount(posting.request.total, &book.context().units)?;
     let method_str = allocation_method_name(&posting.request.method);
     let side_str = side_name(posting.source_side);

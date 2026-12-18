@@ -115,6 +115,8 @@ pub struct AsyncBook<V: Vfs + Clone, B: Vfs + Clone = V> {
     pub(crate) db: Database<V>,
     pub(crate) blobs: fa_journal::BlobStore<B>,
     pub(crate) context: BookContext,
+    pub(crate) base_unit: fa_money::UnitId,
+    pub(crate) opening_date: Option<fa_time::DateDay>,
     entropy: Entropy,
     /// Signs this book's transparency checkpoints (derived from its keys).
     signer: fa_notary::SigningKey,
@@ -192,6 +194,8 @@ impl<V: Vfs + Clone> AsyncBook<V> {
                 seal_key: keys.seal_key(),
                 symbols,
             },
+            base_unit: spec.base_unit,
+            opening_date: spec.opening_date,
             entropy,
             signer: keys.checkpoint_signing_key(),
             carried: fa_journal::CarriedHistory::default(),
@@ -252,6 +256,8 @@ impl<V: Vfs + Clone> AsyncBook<V> {
                 seal_key: keys.seal_key(),
                 symbols: SymbolTable::compiled(),
             },
+            base_unit: spec.base_unit,
+            opening_date: spec.opening_date,
             entropy,
             signer: keys.checkpoint_signing_key(),
             carried: fa_journal::CarriedHistory::default(),
@@ -268,6 +274,18 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     #[must_use]
     pub fn context(&self) -> &BookContext {
         &self.context
+    }
+
+    /// The book's immutable genesis functional currency unit.
+    #[must_use]
+    pub fn base_unit(&self) -> fa_money::UnitId {
+        self.base_unit
+    }
+
+    /// The book's immutable genesis opening date, if declared at creation.
+    #[must_use]
+    pub fn opening_date(&self) -> Option<fa_time::DateDay> {
+        self.opening_date
     }
 
     /// Run `read` under the caller's query context and its restriction:

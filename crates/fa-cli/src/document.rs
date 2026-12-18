@@ -2919,7 +2919,7 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                             .ok_or_else(|| usage(format!("unknown unit `{u}`"), "--unit USD"))?
                             .0
                     }
-                    None => book.spec()?.base_unit.0,
+                    None => book.base_unit().0,
                 });
                 Ok(())
             })?;

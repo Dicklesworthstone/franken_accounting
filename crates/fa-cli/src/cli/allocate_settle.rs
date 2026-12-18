@@ -367,7 +367,7 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "use a registered unit code such as USD",
                 )
             })?,
-            None => book.spec()?.base_unit,
+            None => book.base_unit(),
         };
         let parsed = parse_allocation_targets(
             &doc,
@@ -440,6 +440,7 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             return emit_allocation_reviewed(
                 out,
                 &book,
+                &capability,
                 &ctx.files,
                 args,
                 "balance",
@@ -578,6 +579,7 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             return emit_allocation_reviewed(
                 out,
                 &book,
+                &capability,
                 &ctx.files,
                 args,
                 "explicit",
@@ -664,6 +666,7 @@ fn parse_payment_leg(item: &Json, what: &str) -> Result<u16, Fail> {
 fn emit_settlement_reviewed(
     out: &Out,
     book: &Book,
+    capability: &Capability,
     files: &Files,
     args: &Args,
     kind: &str,
@@ -679,7 +682,7 @@ fn emit_settlement_reviewed(
     }
     out.at_book(book)?;
     out.known_at(known_at);
-    let (legs, human_legs) = render_proposal_legs(book, proposal)?;
+    let (legs, human_legs) = render_proposal_legs(book, capability, proposal)?;
     let review_hex = hex(&review_digest);
     let proposal_hex = hex(&proposal_digest);
     let encoded = hex(bytes);
@@ -966,8 +969,11 @@ pub(super) fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let proposal =
         build_proposal_from_intent(out, &mut book, args, &base_doc, who, capability.clone())?;
     let class_name = proposal.class.name().unwrap_or("Original").to_string();
-    let accounts: std::collections::BTreeMap<_, _> =
-        book.accounts()?.into_iter().map(|a| (a.vid, a)).collect();
+    let accounts: std::collections::BTreeMap<_, _> = book
+        .accounts(&capability)??
+        .into_iter()
+        .map(|a| (a.vid, a))
+        .collect();
 
     if let Some(payments_val) = doc.get("payments").or_else(|| doc.get("applications")) {
         if doc.get("payment_leg").is_some() || doc.get("targets").is_some() {
@@ -1039,6 +1045,7 @@ pub(super) fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             return emit_settlement_reviewed(
                 out,
                 &book,
+                &capability,
                 &ctx.files,
                 args,
                 "group",
@@ -1116,6 +1123,7 @@ pub(super) fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             return emit_settlement_reviewed(
                 out,
                 &book,
+                &capability,
                 &ctx.files,
                 args,
                 "single",

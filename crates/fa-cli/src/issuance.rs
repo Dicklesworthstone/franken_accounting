@@ -414,7 +414,7 @@ fn plan(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         crate::cli::admit_whole_book_read(book, &capability, &[], "planning statement issuance")?;
         Ok(())
     })?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let plan = book.plan_statement_issuance(
         &capability,
         &certificate,

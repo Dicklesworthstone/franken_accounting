@@ -95,7 +95,7 @@ fn carry_forward(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let codes = engagement_codes(&book, &capability)?;
     let turned_around_sources = qualified_sources(args, "--turned-around-source", &codes)?;
     let corrected_sources = qualified_sources(args, "--corrected-source", &codes)?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let carried = book.carry_forward_qualified(
         capability,
         &engagement,
@@ -285,7 +285,7 @@ fn file(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut book = ctx.books.open_admitted(args, |book| {
         admit_writer(book, &capability, "filing an engagement workpaper")
     })?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let filed = book.file_workpaper(capability, &engagement, document, date, key.as_bytes())??;
     ctx.out.at_book(&book)?;
     let human = format!(
@@ -347,7 +347,7 @@ fn file_finding(
     let mut book = ctx.books.open_admitted(args, |book| {
         admit_writer(book, &capability, "filing an engagement finding")
     })?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let filed = book.file_finding(capability, engagement, finding, date, key.as_bytes())??;
     ctx.out.at_book(&book)?;
     let human = format!(
@@ -409,7 +409,7 @@ fn complete(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "completing an engagement's documentation",
         )
     })?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let completed = book.complete_documentation(
         capability,
         &engagement,
@@ -629,12 +629,16 @@ fn proposal_json(
     ]))
 }
 
-fn account_codes(book: &fa::Book) -> Result<BTreeMap<u128, String>, Fail> {
-    Ok(book
-        .accounts()?
-        .into_iter()
-        .map(|row| (row.vid.0, row.code))
-        .collect())
+fn account_codes(
+    book: &fa::Book,
+    capability: &fa_policy::Capability,
+) -> Result<BTreeMap<u128, String>, Fail> {
+    let rows = match book.accounts(capability)? {
+        Ok(rows) => rows,
+        Err(_) if capability.holds(fa_policy::Op::Produce) => Vec::new(),
+        Err(refusal) => return Err(refusal.into()),
+    };
+    Ok(rows.into_iter().map(|row| (row.vid.0, row.code)).collect())
 }
 
 fn parse_amount(text: &str, flag: &str, units: &fa_money::UnitRegistry) -> Result<Amount, Fail> {
@@ -721,7 +725,7 @@ fn open(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let commitment = capability
         .commitment()
         .map_err(|e| Fail::Internal(format!("capability commitment: {e:?}")))?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let profile = EngagementProfile {
         book_id: book.context().book_id,
         engagement: engagement.clone(),
@@ -826,7 +830,7 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .engagement(&cap, &engagement)??
         .ok_or_else(|| unknown(&engagement))?;
     let units = book.context().units.clone();
-    let codes = account_codes(&book)?;
+    let codes = account_codes(&book, &cap)?;
     ctx.out.at_book(&book)?;
     let mut human = vec![format!(
         "engagement {engagement} ({}), scope {}, {} proposal(s)",
@@ -1359,7 +1363,7 @@ fn propose(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         || proposal_key(effective_date, &description, &legs),
         str::to_string,
     );
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let proposed = book.propose_adjustment(
         capability.clone(),
         &engagement,
@@ -1403,7 +1407,7 @@ fn emit_proposal(
         .find(|p| p.proposal.ordinal == ordinal)
         .ok_or_else(|| Fail::Internal(format!("proposal {ordinal} vanished from its view")))?;
     let units = book.context().units.clone();
-    let codes = account_codes(book)?;
+    let codes = account_codes(book, capability)?;
     out.at_book(book)?;
     out.event(
         event,
@@ -1519,7 +1523,7 @@ fn decide(ctx: &mut Ctx<'_>, args: &Args, book_it: bool) -> Result<(), Fail> {
         }
         Ok(())
     })?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let decided = book.decide_adjustment(
         capability.clone(),
         &engagement,

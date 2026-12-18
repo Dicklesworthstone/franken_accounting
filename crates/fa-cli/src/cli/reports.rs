@@ -352,10 +352,14 @@ pub(crate) fn reject_future_functional_prefix(
 
 const TB_VIEW_EXAMPLE: &str = "fa tb --period FY2026-P03 --as-originally-reported | --as-issued-to <audience> | --as-reported-in C:<oid>";
 
-pub(crate) fn selected_periods(args: &Args, book: &Book) -> Result<Vec<String>, Fail> {
+pub(crate) fn selected_periods(
+    args: &Args,
+    book: &Book,
+    capability: &Capability,
+) -> Result<Vec<String>, Fail> {
     selected_periods_with(args, |year| {
         Ok(book
-            .periods()?
+            .periods(capability)??
             .into_iter()
             .filter(|period| period.fiscal_year == year)
             .map(|period| period.code)
@@ -1699,7 +1703,9 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
             .admit_as_of(day, known_at)??;
         let snapshot = book.open_items_as_of(&read_cap, account, day, known_at)??;
         out.effective(format!("as-of:{day}"));
-        let chart = book.accounts()?;
+        let chart = book
+            .read_scope(who, &read_cap)??
+            .accounts_as_of(day, Some(snapshot.known_at))??;
         let needed: std::collections::BTreeSet<VId> = snapshot
             .items
             .iter()
@@ -1773,7 +1779,7 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
             let mut item_units: std::collections::BTreeSet<u32> =
                 report.items.iter().map(|i| i.unit_id).collect();
             let unit_id = match item_units.len() {
-                0 => book.spec()?.base_unit.0,
+                0 => book.base_unit().0,
                 1 => item_units.pop_first().unwrap(),
                 _ => {
                     return Err(usage(

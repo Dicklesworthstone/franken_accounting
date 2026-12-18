@@ -1094,7 +1094,8 @@ fn sole_full_detail_imports_older_opening_adjustment_and_closing_without_an_own_
     {
         let book = fixture.open();
         assert!(
-            book.periods()
+            book.periods(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+                .unwrap()
                 .unwrap()
                 .iter()
                 .all(|period| !period.code.starts_with("FY2026-"))
@@ -1182,7 +1183,8 @@ fn sole_full_detail_imports_older_opening_adjustment_and_closing_without_an_own_
     );
     let book = fixture.open();
     assert!(
-        book.periods()
+        book.periods(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+            .unwrap()
             .unwrap()
             .iter()
             .all(|period| !period.code.starts_with("FY2026-"))

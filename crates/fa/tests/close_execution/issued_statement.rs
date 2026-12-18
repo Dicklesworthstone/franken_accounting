@@ -309,7 +309,8 @@ fn statement_package_pins_both_issuances_for_one_audience_before_period_close() 
     assert_eq!(finished.completed[0].task, "finish");
     let period = f
         .book
-        .periods()
+        .periods(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+        .unwrap()
         .unwrap()
         .into_iter()
         .find(|p| p.code == PERIOD)
@@ -1346,7 +1347,15 @@ fn combined_rehearsal_rejects_an_issuance_invalidated_by_a_hypothetical_draft() 
     assert!(status.tasks.iter().all(|task| task.completion.is_none()));
     assert!(status.reviews.is_empty());
     assert_eq!(
-        f.book.draft("unposted-expense").unwrap().unwrap().state,
+        f.book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                "unposted-expense",
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .state,
         fa_journal::DraftState::Open
     );
 }

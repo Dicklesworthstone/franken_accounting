@@ -274,7 +274,11 @@ pub(crate) fn emit(
     let certificate_digest = hex(&plan.certificate_digest().map_err(encode)?);
     let certificate = plan.certificate();
     let automatic = plan.batch().automatic_event();
-    let accounts: BTreeMap<_, _> = book.accounts()?.into_iter().map(|a| (a.vid, a)).collect();
+    let accounts: BTreeMap<_, _> = match book.accounts(capability)? {
+        Ok(rows) => rows.into_iter().map(|a| (a.vid, a)).collect(),
+        Err(_) if capability.holds(fa_policy::Op::Post) => BTreeMap::new(),
+        Err(refusal) => return Err(refusal.into()),
+    };
     let reasons = ReasonCodes::embedded().map_err(|error| Fail::Internal(error.to_string()))?;
     let mut members = Vec::new();
     let mut human = format!(
@@ -309,15 +313,12 @@ pub(crate) fn emit(
         ));
         let mut legs = Vec::new();
         for (ordinal, leg) in proposal.legs.iter().enumerate() {
-            let account = accounts
+            let fallback_code = format!("{:032x}", leg.account_ref.0);
+            let code = accounts
                 .get(&leg.account_ref)
-                .ok_or_else(|| Fail::Internal("an admitted batch account is absent".into()))?;
+                .map_or(fallback_code.as_str(), |a| a.code.as_str());
             let amount = render_amount(leg.amount, &book.context().units)?;
-            human.push_str(&format!(
-                "\n  {} {} {amount}",
-                side_name(leg.side),
-                account.code
-            ));
+            human.push_str(&format!("\n  {} {} {amount}", side_name(leg.side), code));
             let mut settlements = Vec::new();
             for settlement in &leg.settles {
                 let amount = render_amount(settlement.amount, &book.context().units)?;
@@ -334,7 +335,7 @@ pub(crate) fn emit(
             }
             legs.push(obj(vec![
                 ("ordinal", Json::Int(ordinal as i128)),
-                ("account", s(&account.code)),
+                ("account", s(code)),
                 ("account_vid", s(format!("{:032x}", leg.account_ref.0))),
                 ("side", s(side_name(leg.side))),
                 ("amount", s(amount)),

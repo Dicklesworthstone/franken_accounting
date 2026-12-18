@@ -213,7 +213,7 @@ pub(super) fn finish(
     if args.switch("--review-only") || args.flag("--review-out").is_some() {
         let review = ReplacementReview::new(reversal, replacement)
             .map_err(|error| usage(format!("cannot retain correction review: {error}"), EXAMPLE))?;
-        return emit(out, book, files, args, &review);
+        return emit(out, book, files, args, &review, &capability);
     }
     if let Some(name) = args.flag("--draft") {
         let planned = book.plan_correction_into_draft(
@@ -285,15 +285,19 @@ fn emit(
     files: &Files,
     args: &Args,
     review: &ReplacementReview,
+    capability: &Capability,
 ) -> Result<(), Fail> {
     let encode = |error| Fail::Internal(format!("correction review: {error}"));
     let bytes = review.canonical_bytes().map_err(encode)?;
     let digest = review.digest().map_err(encode)?;
-    let accounts: std::collections::BTreeMap<_, _> = book
-        .accounts()?
-        .into_iter()
-        .map(|account| (account.vid, account.code))
-        .collect();
+    let accounts: std::collections::BTreeMap<_, _> = match book.accounts(capability)? {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|account| (account.vid, account.code))
+            .collect(),
+        Err(_) if capability.holds(fa_policy::Op::Post) => std::collections::BTreeMap::new(),
+        Err(refusal) => return Err(refusal.into()),
+    };
     let mut human = format!(
         "Retained the exact unapproved correction of {:032x}; neither correction entry was published.",
         review.target().vid.0
@@ -320,9 +324,10 @@ fn emit(
             .iter()
             .enumerate()
             .map(|(ordinal, leg)| {
-                let account = accounts.get(&leg.account_ref).ok_or_else(|| {
-                    Fail::Internal("a correction review account is absent".into())
-                })?;
+                let fallback_code = format!("{:032x}", leg.account_ref.0);
+                let account = accounts
+                    .get(&leg.account_ref)
+                    .map_or(fallback_code.as_str(), String::as_str);
                 let amount = render_amount(leg.amount, &book.context().units)?;
                 human.push_str(&format!("\n  {} {account} {amount}", side_name(leg.side)));
                 Ok(obj(vec![

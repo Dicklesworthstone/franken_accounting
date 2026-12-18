@@ -46,14 +46,18 @@ fn reject_future_known_at(book: &fa::Book, seq: fgdb_types::CommitSeq) -> Result
     Ok(())
 }
 
-fn warehouse_report_through(book: &fa::Book, seq: fgdb_types::CommitSeq) -> Result<DateDay, Fail> {
+fn warehouse_report_through(
+    book: &fa::Book,
+    capability: &fa_policy::Capability,
+    seq: fgdb_types::CommitSeq,
+) -> Result<DateDay, Fail> {
     Ok(book
-        .periods()?
+        .periods(capability)??
         .into_iter()
         .filter(|p| p.created_at <= seq)
         .map(|p| DateDay(p.end.0 - 1))
         .max()
-        .or_else(|| book.spec().ok().and_then(|s| s.opening_date))
+        .or_else(|| book.opening_date())
         .unwrap_or(DateDay(0)))
 }
 
@@ -289,7 +293,7 @@ pub(crate) fn export_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     .iter()
                     .flat_map(|e| e.legs.iter().map(|l| l.amount.unit.0))
                     .collect();
-                units.insert(book.spec()?.base_unit.0);
+                units.insert(book.base_unit().0);
                 for declared in &journal.accounts {
                     let vid = fa_model::account_vid(book_id, &declared.code);
                     cells.extend(units.iter().map(|unit| (vid, *unit)));
@@ -1030,7 +1034,7 @@ fn export_warehouse_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )?;
         let artifact = replay_warehouse_report(&mut book, &capability, &cert_bytes)?;
         let seq = artifact.known_at();
-        let through = warehouse_report_through(&book, seq)?;
+        let through = warehouse_report_through(&book, &capability, seq)?;
         let _ = book
             .read_scope(principal, &capability)??
             .admit_report(&fa::TrialBalanceSelection::AsOf(through).into(), Some(seq))??;
@@ -1911,7 +1915,7 @@ fn verify_warehouse_export(ctx: &mut Ctx<'_>, args: &Args, path: &str) -> Result
                 artifact.known_at().0,
             )));
         }
-        let expected_through = warehouse_report_through(&book, seq)?;
+        let expected_through = warehouse_report_through(&book, &capability, seq)?;
         if effective_through != expected_through {
             return Err(failed(format!(
                 "warehouse receipt effective_through {} does not match its certified report's coordinate {}",

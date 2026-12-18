@@ -223,7 +223,14 @@ fn post_only_selected_rule_drafts_parse_inputs_retry_aliases_and_promote_exact_e
             first = Some(receipt);
         }
     }
-    let draft = open(&book).draft("source-review").unwrap().unwrap();
+    let draft = open(&book)
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            "source-review",
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(draft.intents.len(), 1);
     let member = &draft.intents[0];
     assert_eq!(
@@ -260,7 +267,17 @@ fn post_only_selected_rule_drafts_parse_inputs_retry_aliases_and_promote_exact_e
             "{out:?}"
         );
     }
-    assert_eq!(open(&book).draft("source-review").unwrap().unwrap(), draft);
+    assert_eq!(
+        open(&book)
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                "source-review",
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        draft
+    );
     ok(
         &book,
         &[
@@ -300,13 +317,26 @@ fn selected_rule_source_preparation_requires_the_exact_owned_draft_before_source
     }
     assert!(
         open(&book)
-            .draft("owned")
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                "owned",
+            )
+            .unwrap()
             .unwrap()
             .unwrap()
             .intents
             .is_empty()
     );
-    assert!(open(&book).draft("other").unwrap().is_none());
+    assert!(
+        open(&book)
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                "other",
+            )
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
 
     let unconfined = post_only_authority(&book, "unconfined-rule-agent", None);
     let (code, out) = bound_rule(&unconfined, &["draft", "new", "unconfined", "--json"]);
@@ -333,7 +363,11 @@ fn selected_rule_source_preparation_requires_the_exact_owned_draft_before_source
     );
     assert!(
         open(&book)
-            .draft("unconfined")
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                "unconfined",
+            )
+            .unwrap()
             .unwrap()
             .unwrap()
             .intents
@@ -384,7 +418,14 @@ fn selected_rule_and_business_aliases_retain_one_agent_draft_for_independent_pro
     let receipt = doc(&planned);
     assert_eq!(receipt.get("already_recorded"), Some(&Json::Bool(false)));
     let entry = fgdb_types::VId(u128::from_str_radix(text(&receipt, "entry"), 16).unwrap());
-    let retained = open(&book).draft("rule-review").unwrap().unwrap();
+    let retained = open(&book)
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            "rule-review",
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(retained.intents.len(), 1);
     let member = &retained.intents[0];
     assert_eq!(member.intent.proposal().principal_ref, retained.body.owner);
@@ -418,7 +459,17 @@ fn selected_rule_and_business_aliases_retain_one_agent_draft_for_independent_pro
             text(&receipt, "control_entry")
         );
         assert_eq!(int(&retry, "recorded_at"), int(&receipt, "recorded_at"));
-        assert_eq!(open(&book).draft("rule-review").unwrap().unwrap(), retained);
+        assert_eq!(
+            open(&book)
+                .draft(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    "rule-review",
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            retained
+        );
         assert!(open(&book).read_entry(entry).unwrap().is_none());
     }
 
@@ -449,7 +500,17 @@ fn selected_rule_and_business_aliases_retain_one_agent_draft_for_independent_pro
     let (code, captured) = fa_with_authority(&argv, Files::default(), &read_only, true);
     check_robot_output(&args, i32::from(code), &captured.stdout);
     assert_eq!(code, 7, "{captured:?}");
-    assert_eq!(open(&book).draft("rule-review").unwrap().unwrap(), retained);
+    assert_eq!(
+        open(&book)
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                "rule-review",
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        retained
+    );
     assert!(open(&book).read_entry(entry).unwrap().is_none());
 
     let promoted = doc(&ok(
@@ -515,7 +576,14 @@ fn selected_rule_draft_promotion_refuses_a_new_activation_even_with_equal_legs()
         ],
     ));
     let entry = fgdb_types::VId(u128::from_str_radix(text(&planned, "entry"), 16).unwrap());
-    let retained = open(&book).draft("stale-rule").unwrap().unwrap();
+    let retained = open(&book)
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            "stale-rule",
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(open(&book).read_entry(entry).unwrap().is_none());
 
     // The new version derives identical amounts, but the reviewed request
@@ -542,7 +610,17 @@ fn selected_rule_draft_promotion_refuses_a_new_activation_even_with_equal_legs()
     );
     assert!(out.contains("not in force"), "{out}");
     assert_eq!(open(&book).head().unwrap(), head);
-    assert_eq!(open(&book).draft("stale-rule").unwrap().unwrap(), retained);
+    assert_eq!(
+        open(&book)
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                "stale-rule",
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        retained
+    );
     assert!(open(&book).read_entry(entry).unwrap().is_none());
     Ok(())
 }

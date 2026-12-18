@@ -1352,6 +1352,73 @@ impl ReadScope<'_> {
         with_store!(&self.book.store, core => core.replay_report(&self.purposes, certificate))
     }
 
+    /// [`Book::spec`] under the scope caveats: book-scoped genesis metadata at
+    /// the admitted frontier.
+    pub fn spec(&self) -> Outcome<BookSpec> {
+        self.checkpoint()?;
+        if !std::ptr::eq(self.book, self.authority_source)
+            && let Err(refusal) = self.admit_current_source()?
+        {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self.frontier(None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.spec(&self.purposes))?,
+        ))
+    }
+
+    /// [`Book::periods`] under the scope caveats: whole-book reach at head.
+    pub fn periods(&self) -> Outcome<Vec<PeriodRow>> {
+        self.checkpoint()?;
+        if !std::ptr::eq(self.book, self.authority_source)
+            && let Err(refusal) = self.admit_current_source()?
+        {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self.admit_whole_book(None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.periods(&self.purposes))?,
+        ))
+    }
+
+    /// [`Book::accounts`] under the scope caveats: whole-book reach at head.
+    pub fn accounts(&self) -> Outcome<Vec<AccountRow>> {
+        self.checkpoint()?;
+        if !std::ptr::eq(self.book, self.authority_source)
+            && let Err(refusal) = self.admit_current_source()?
+        {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self.admit_whole_book(None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.accounts(&self.purposes))?,
+        ))
+    }
+
+    /// [`Book::rea_snapshot`] under the scope caveats: whole-book reach at the
+    /// admitted recorded frontier.
+    pub fn rea_snapshot(&self, known_at: Option<CommitSeq>) -> Outcome<fa_journal::ReaSnapshot> {
+        self.checkpoint()?;
+        if !std::ptr::eq(self.book, self.authority_source)
+            && let Err(refusal) = self.admit_current_source()?
+        {
+            return Ok(Err(refusal));
+        }
+        let seq = match self.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.rea_snapshot(&self.purposes, Some(seq)))?,
+        ))
+    }
+
     /// The authorized head trial balance and its actual serving basis.
     /// Admission precedes the maintained read; the scope's immutable book
     /// borrow prevents a publication between those operations. This reads

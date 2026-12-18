@@ -588,7 +588,15 @@ fn bank_checkpoint_preflight_checks_the_final_scratch_before_any_live_cash_posti
     ));
     assert_eq!(f.book.head().unwrap(), before);
     assert_eq!(
-        f.book.draft("late-cash").unwrap().unwrap().state,
+        f.book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                "late-cash",
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .state,
         fa_journal::DraftState::Open
     );
     assert!(

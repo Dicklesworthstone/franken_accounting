@@ -385,7 +385,14 @@ fn closing_agent_review_rehearses_exact_draft_before_independent_close_promotion
             fa::Entropy::deterministic(930),
         )
         .unwrap();
-        let view = book.draft(DRAFT).unwrap().unwrap();
+        let view = book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                DRAFT,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(view.intents.len(), 1);
         let retained = &view.intents[0];
         assert!(!retained.capability.holds(fa::Op::Close));

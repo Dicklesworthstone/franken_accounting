@@ -43,7 +43,8 @@ fn issue(f: &mut Fixture, holder: &str, op: &str, class: Option<&str>) -> Launch
 
 fn state(f: &Fixture) -> fa_time::PeriodState {
     f.book
-        .periods()
+        .periods(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+        .unwrap()
         .unwrap()
         .into_iter()
         .find(|period| period.code == PERIOD)
@@ -121,7 +122,11 @@ fn a_class_scoped_token_writes_no_control_of_another_class() {
         let authority = issue(&mut f, holder, "close", class);
         let before = f.book.head().unwrap();
         let entries = journal(&f.book);
-        let periods = f.book.periods().unwrap();
+        let periods = f
+            .book
+            .periods(&fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap())
+            .unwrap()
+            .unwrap();
         let plan = f.ok(
             &authority,
             &[
@@ -161,7 +166,7 @@ fn a_class_scoped_token_writes_no_control_of_another_class() {
             "the plan changes no journal entry"
         );
         assert_eq!(
-            f.book.periods().unwrap(),
+            f.book.periods(&read_cap).unwrap().unwrap(),
             periods,
             "the plan changes no period"
         );

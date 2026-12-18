@@ -60,7 +60,14 @@ fn post_only_automatic_group_retries_rehearses_and_promotes_every_exact_member()
         int(&recorded[0], "recorded_at"),
         int(&recorded[1], "recorded_at")
     );
-    let retained = open(&book).draft(name).unwrap().unwrap();
+    let retained = open(&book)
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            name,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(retained.intents.len(), 2);
     let entries = recorded
         .iter()
@@ -97,7 +104,17 @@ fn post_only_automatic_group_retries_rehearses_and_promotes_every_exact_member()
         }
         assert_eq!(int(old, "recorded_at"), int(new, "recorded_at"));
     }
-    assert_eq!(open(&book).draft(name).unwrap().unwrap(), retained);
+    assert_eq!(
+        open(&book)
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                name,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        retained
+    );
 
     for args in [
         vec!["rule", "list", "--json"],
@@ -181,7 +198,14 @@ fn automatic_draft_rehearsal_and_promotion_refuse_a_new_matching_rule() -> std::
         ],
     ));
     assert_eq!(planned.len(), 1);
-    let retained = open(&book).draft("catalog-review").unwrap().unwrap();
+    let retained = open(&book)
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            "catalog-review",
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let entry = fgdb_types::VId(u128::from_str_radix(text(&planned[0], "entry"), 16).unwrap());
     // The original version and its exact legs still exist and are active.
     // Only the completeness of the selected catalog has changed.
@@ -216,7 +240,14 @@ fn automatic_draft_rehearsal_and_promotion_refuse_a_new_matching_rule() -> std::
         );
         assert_eq!(open(&book).head().unwrap(), head);
         assert_eq!(
-            open(&book).draft("catalog-review").unwrap().unwrap(),
+            open(&book)
+                .draft(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    "catalog-review",
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap(),
             retained
         );
         assert!(open(&book).read_entry(entry).unwrap().is_none());
@@ -243,7 +274,14 @@ fn automatic_draft_refuses_missing_inputs_and_wrong_ownership_without_partial_me
     let (code, out) = bound_rule(&authority, &["draft", "new", name, "--json"]);
     assert_eq!(code, 0, "{out:?}");
     let head = open(&book).head().unwrap();
-    let retained = open(&book).draft(name).unwrap().unwrap();
+    let retained = open(&book)
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            name,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let (code, out) = bound_rule(
         &authority,
         &[
@@ -256,7 +294,17 @@ fn automatic_draft_refuses_missing_inputs_and_wrong_ownership_without_partial_me
         assert!(!out.stdout.contains(secret), "{out:?}");
     }
     assert_eq!(open(&book).head().unwrap(), head);
-    assert_eq!(open(&book).draft(name).unwrap().unwrap(), retained);
+    assert_eq!(
+        open(&book)
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                name,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        retained
+    );
     assert!(retained.intents.is_empty());
 
     let (code, out) = bound_rule(
@@ -274,7 +322,16 @@ fn automatic_draft_refuses_missing_inputs_and_wrong_ownership_without_partial_me
     assert_eq!(code, 7, "{out:?}");
     assert_eq!(field(&out.stdout, "refusal_id"), Some("FA-REF-011"));
     assert_eq!(open(&book).head().unwrap(), head);
-    assert!(open(&book).draft("someone-else").unwrap().is_none());
+    assert!(
+        open(&book)
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                "someone-else",
+            )
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
 
     // Automatic inputs require an explicit rule-name scope. A custom key
     // still cannot replace the identity of the complete group.
@@ -289,7 +346,17 @@ fn automatic_draft_refuses_missing_inputs_and_wrong_ownership_without_partial_me
         let (code, out) = bound_rule(&authority, &args);
         assert_eq!(code, 2, "{args:?}: {out:?}");
         assert_eq!(open(&book).head().unwrap(), head);
-        assert_eq!(open(&book).draft(name).unwrap().unwrap(), retained);
+        assert_eq!(
+            open(&book)
+                .draft(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    name,
+                )
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            retained
+        );
     }
     Ok(())
 }

@@ -634,7 +634,14 @@ fn agent_asset_reviews_promote_independent_depreciation_and_amortization_atomica
     {
         let keys = BookKeys::load(&f.book.join("book.keys")).unwrap();
         let book = Book::open_dir(&f.book, keys, Entropy::production()).unwrap();
-        let draft = book.draft(DRAFT).unwrap().unwrap();
+        let draft = book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                DRAFT,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(draft.intents.len(), 2);
         for (retained, review) in draft.intents.iter().zip(&reviews) {
             assert_eq!(
@@ -1508,7 +1515,14 @@ fn close_stages_due_assets_atomically_with_evidence_at_the_checklist_prefix() {
     assert_eq!(integer(data(&rehearsal), "plans"), 2);
     let keys = BookKeys::load(&f.book.join("book.keys")).unwrap();
     let book = Book::open_dir(&f.book, keys, Entropy::production()).unwrap();
-    let draft = book.draft(draft).unwrap().unwrap();
+    let draft = book
+        .draft(
+            &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+            draft,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     for (planned, charge) in draft.intents.iter().zip(charges) {
         let proposal = planned.intent.proposal();
         let basis = proposal.asset_charge_basis().unwrap().unwrap();

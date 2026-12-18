@@ -289,7 +289,7 @@ fn open(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.admit_current(&capability)??;
         Ok(())
     })?;
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     let profile = ProductionProfile {
         book_id: book.context().book_id,
         matter: matter.clone(),
@@ -668,7 +668,7 @@ pub(crate) fn produce_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "choose a new --out directory; an existing path is never reused",
         ));
     }
-    let date = control_date(args, &book)?;
+    let date = control_date(args, &book, &capability)?;
     // Every document's read and every claim are judged before the numbers
     // are journaled.
     let (produced, volume) = match &scope {

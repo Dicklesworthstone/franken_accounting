@@ -502,7 +502,6 @@ pub(super) fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Ok(())
             })?;
             let book_id = book.context().book_id;
-            let rea = book.rea_snapshot(None)?;
             let mut participants = Vec::new();
             for raw_p in args.flag_all("--participant") {
                 let stripped = raw_p.strip_prefix("P:").unwrap_or(raw_p);
@@ -512,10 +511,7 @@ pub(super) fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 {
                     VId(val)
                 } else {
-                    rea.parties
-                        .values()
-                        .find(|p| p.code == stripped)
-                        .map_or_else(|| fa_model::party_vid(book_id, stripped), |p| p.vid)
+                    fa_model::party_vid(book_id, stripped)
                 };
                 if !participants.contains(&p_vid) {
                     participants.push(p_vid);
@@ -557,10 +553,7 @@ pub(super) fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     {
                         VId(val)
                     } else {
-                        rea.instruments
-                            .values()
-                            .find(|i| i.code == stripped)
-                            .map_or_else(|| fa_model::instrument_vid(book_id, stripped), |i| i.vid)
+                        fa_model::instrument_vid(book_id, stripped)
                     }
                 });
                 resources.push(fa_model::EventResource {
@@ -682,7 +675,7 @@ pub(super) fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             })?;
             let seq = admitted_seq
                 .ok_or_else(|| Fail::Internal("event snapshot prefix is missing".into()))?;
-            let rea = book.rea_snapshot(Some(seq))?;
+            let rea = book.rea_snapshot(&capability, Some(seq))??;
             ctx.out.at_prefix(&book, rea.known_at);
             let ev_row = find_event(&rea, book.context().book_id, target).ok_or_else(|| {
                 usage(
@@ -724,7 +717,7 @@ pub(super) fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             })?;
             let seq = admitted_seq
                 .ok_or_else(|| Fail::Internal("event snapshot prefix is missing".into()))?;
-            let rea = book.rea_snapshot(Some(seq))?;
+            let rea = book.rea_snapshot(&capability, Some(seq))??;
             ctx.out.at_prefix(&book, rea.known_at);
             let mut rows: Vec<&fa_journal::EventRow> = rea.events.values().collect();
             rows.sort_by(|a, b| {

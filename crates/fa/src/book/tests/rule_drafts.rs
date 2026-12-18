@@ -460,7 +460,9 @@ fn named_rule_preparation_does_not_decode_unrelated_event_sources() {
     with_store!(&mut f.book.store, core => f.book.runtime.block_on(core.db.write(&contexts.commit(), damage))).unwrap();
     let before = f.book.head().unwrap();
     assert!(
-        f.book.rea_snapshot(None).is_err(),
+        f.book
+            .rea_snapshot(&Capability::embedded(VId(1), &["read"]).unwrap(), None)
+            .is_err(),
         "the poisoned unrelated Event would break catalog reconstruction"
     );
     let intent = prepare(&f, &f.planner).unwrap().unwrap();
@@ -622,7 +624,15 @@ fn automatic_draft_input_requirement_refuses_the_whole_private_group() {
     assert_automatic_private(&refusal);
     assert!(!format!("{refusal:?}").contains("fee"));
     assert_eq!(f.book.head().unwrap(), before);
-    assert!(f.book.draft(NAME).unwrap().unwrap().intents.is_empty());
+    assert!(
+        f.book
+            .draft(&Capability::embedded(VId(1), &["read"]).unwrap(), NAME)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .intents
+            .is_empty()
+    );
 }
 
 #[test]
@@ -654,7 +664,15 @@ fn automatic_draft_denies_all_effects_if_any_member_exceeds_private_scope() {
         assert_automatic_private(&refusal);
     }
     assert_eq!(f.book.head().unwrap(), before);
-    assert!(f.book.draft(NAME).unwrap().unwrap().intents.is_empty());
+    assert!(
+        f.book
+            .draft(&Capability::embedded(VId(1), &["read"]).unwrap(), NAME)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .intents
+            .is_empty()
+    );
 }
 
 #[test]
@@ -735,7 +753,11 @@ fn automatic_draft_selection_does_not_decode_unrelated_events() {
     );
     with_store!(&mut f.book.store, core => f.book.runtime.block_on(core.db.write(&contexts.commit(), damage))).unwrap();
     let before = f.book.head().unwrap();
-    assert!(f.book.rea_snapshot(None).is_err());
+    assert!(
+        f.book
+            .rea_snapshot(&Capability::embedded(VId(1), &["read"]).unwrap(), None)
+            .is_err()
+    );
     let batch = f
         .book
         .prepare_rule_batch_in_draft(&f.planner, NAME, f.event)
@@ -786,7 +808,12 @@ fn retained_automatic_draft_refuses_a_new_matching_rule_without_partial_promotio
         .unwrap_err();
     assert_eq!(refused.code, code::CANON_RULE);
     assert_eq!(f.book.head().unwrap(), before);
-    let draft = f.book.draft(NAME).unwrap().unwrap();
+    let draft = f
+        .book
+        .draft(&Capability::embedded(VId(1), &["read"]).unwrap(), NAME)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(draft.intents.len(), 1);
     let proposal = draft.intents[0].intent.proposal();
     let target = fa_model::entry_vid(

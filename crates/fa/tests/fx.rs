@@ -979,7 +979,19 @@ fn draft_source_factories_reject_unrelated_documents_and_rate_media_types() {
         );
         assert_eq!(f.book.head().unwrap(), head);
     }
-    assert_eq!(f.book.draft(name).unwrap().unwrap().intents.len(), 0);
+    assert_eq!(
+        f.book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                name,
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .intents
+            .len(),
+        0
+    );
 }
 
 #[test]

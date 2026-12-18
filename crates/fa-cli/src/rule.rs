@@ -703,7 +703,7 @@ fn derive_selected(
     })?;
     let seq =
         admitted_seq.ok_or_else(|| Fail::Internal("event snapshot prefix is missing".into()))?;
-    let rea = book.rea_snapshot(Some(seq))?;
+    let rea = book.rea_snapshot(&cap, Some(seq))??;
     let event = find_event(&rea, book.context().book_id, target).ok_or_else(|| {
         usage(
             format!("no event `{target}` in this book at {}", rea.known_at.0),
@@ -815,7 +815,7 @@ fn derive_all(ctx: &mut Ctx<'_>, args: &Args, target: &str) -> Result<(), Fail> 
     })?;
     let seq =
         admitted_seq.ok_or_else(|| Fail::Internal("event snapshot prefix is missing".into()))?;
-    let rea = book.rea_snapshot(Some(seq))?;
+    let rea = book.rea_snapshot(&cap, Some(seq))??;
     let event = find_event(&rea, book.context().book_id, target).ok_or_else(|| {
         usage(
             format!("no event `{target}` in this book at {}", rea.known_at.0),
@@ -1205,7 +1205,7 @@ fn eval(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some(path) => Some(ctx.files.read_text(path)?),
         None => None,
     };
-    let rea = book.rea_snapshot(Some(seq))?;
+    let rea = book.rea_snapshot(&cap, Some(seq))??;
     ctx.out.at_prefix(&book, rea.known_at);
     let rule = match (&text, from_journal) {
         (Some(text), _) => compile_rule(book.context(), text).map_err(Fail::Refusal)?,
@@ -1351,7 +1351,7 @@ fn backtest(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some(path) => Some(ctx.files.read_text(path)?),
         None => None,
     };
-    let rea = book.rea_snapshot(Some(seq))?;
+    let rea = book.rea_snapshot(&cap, Some(seq))??;
     ctx.out.at_prefix(&book, rea.known_at);
     let held = |digest: &[u8; 32]| -> Result<CompiledRule, Fail> {
         let (_, version) = book.rule_version(digest, Some(rea.known_at), &cap)??;

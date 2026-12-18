@@ -515,7 +515,7 @@ fn settlement_intent(
             FIX,
         ));
     }
-    let base_unit = book.spec()?.base_unit;
+    let base_unit = book.base_unit();
     let differences = settlement_differences::parse(fx, pairs.len(), book, base_unit)?;
     let route = |field| {
         required_string(fx, field, "intent.fx", FIX)
@@ -743,7 +743,7 @@ fn functional_selected(
                 fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
                     .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
             }
-            let periods = crate::cli::selected_periods(args, &book)?;
+            let periods = crate::cli::selected_periods(args, &book, &capability)?;
             if args.switch("--activity") {
                 fa::TrialBalanceSelection::Activity(periods)
             } else {

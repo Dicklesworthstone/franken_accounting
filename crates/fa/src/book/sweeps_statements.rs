@@ -93,9 +93,14 @@ impl Book {
         scope.explain_entry_lineage(entry_vid, known_at)
     }
 
-    /// Every period of the book in calendar order, with its current state.
-    pub fn periods(&self) -> Result<Vec<PeriodRow>, BookError> {
-        with_store!(&self.store, core => core.periods(&self.purposes()))
+    /// Every period of the book in calendar order, with its current state,
+    /// under whole-book read authority (Doctrine 8).
+    pub fn periods(&self, capability: &fa_policy::Capability) -> Outcome<Vec<PeriodRow>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.periods()
     }
 
     /// Recorded period-state transitions for `period_code` in commit order (Doctrine 8).
@@ -446,9 +451,14 @@ impl Book {
         ))
     }
 
-    /// Every account of the chart, sorted by code.
-    pub fn accounts(&self) -> Result<Vec<AccountRow>, BookError> {
-        with_store!(&self.store, core => core.accounts(&self.purposes()))
+    /// Every account of the chart, sorted by code, under whole-book read
+    /// authority (Doctrine 8).
+    pub fn accounts(&self, capability: &fa_policy::Capability) -> Outcome<Vec<AccountRow>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.accounts()
     }
 
     /// The journaled chart at a recorded prefix under current read

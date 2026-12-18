@@ -338,7 +338,15 @@ fn closing_checkpoint_preflight_refuses_unclosed_draft_before_any_live_promotion
             .all(|task| task.completion.is_none())
     );
     assert_eq!(
-        f.book.draft("late-expense").unwrap().unwrap().state,
+        f.book
+            .draft(
+                &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                "late-expense",
+            )
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .state,
         fa_journal::DraftState::Open
     );
 }
