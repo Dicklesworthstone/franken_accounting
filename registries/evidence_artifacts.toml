@@ -144,3 +144,67 @@ lean_version = "Lean (version 4.12.0, arm64-apple-darwin23.6.0, commit dc2533473
 lake_manifest_sha256 = "bccf2ec97bfceba331be4ca59898588780a8cb81f654159e57b92d2fbf6fada8"
 olean_tar_sha256 = "91a91cd0878bab21981962774d6ee53b069535219eeb968b00fd9dc6c7a66fde"
 theorem_inventory = ["FrankenAccounting.Allocation.allocateTwo_conserves_total:FrankenAccounting.Allocation:0:propext|Quot.sound", "FrankenAccounting.Allocation.largestRemainder_conserves_total:FrankenAccounting.Allocation:0:propext|Quot.sound", "FrankenAccounting.Allocation.floorShare_residual_bounded:FrankenAccounting.Allocation:0:", "FrankenAccounting.Allocation.natSum_floorShares_mul_le:FrankenAccounting.Allocation:0:propext", "FrankenAccounting.Allocation.floorShares_sum_le_total:FrankenAccounting.Allocation:0:propext|Quot.sound", "FrankenAccounting.Allocation.total_mul_lt_floorShares_plus_len_mul:FrankenAccounting.Allocation:0:propext|Quot.sound", "FrankenAccounting.Allocation.remainder_lt_length:FrankenAccounting.Allocation:0:propext|Quot.sound", "FrankenAccounting.Allocation.natSum_applyBumps:FrankenAccounting.Allocation:0:propext", "FrankenAccounting.Allocation.largestRemainder_list_conserves_total:FrankenAccounting.Allocation:0:propext|Quot.sound", "FrankenAccounting.Allocation.natSum_bumpFirst:FrankenAccounting.Allocation:0:propext|Quot.sound", "FrankenAccounting.Allocation.bumpFirst_conserves_total:FrankenAccounting.Allocation:0:propext|Quot.sound", "FrankenAccounting.Allocation.share_within_one_unit_of_exact:FrankenAccounting.Allocation:0:propext|Quot.sound", "FrankenAccounting.Allocation.bumped_nonzero_remainder_strictly_within_one_unit:FrankenAccounting.Allocation:0:propext|Quot.sound", "FrankenAccounting.Amount.ExactAmount.add_assoc:FrankenAccounting.Amount:0:propext", "FrankenAccounting.Amount.ExactAmount.add_comm:FrankenAccounting.Amount:0:propext", "FrankenAccounting.Amount.ExactAmount.add_zero:FrankenAccounting.Amount:0:propext", "FrankenAccounting.Amount.ExactAmount.zero_add:FrankenAccounting.Amount:0:propext", "FrankenAccounting.Amount.ExactAmount.add_neg_cancel:FrankenAccounting.Amount:0:propext", "FrankenAccounting.Amount.ExactAmount.neg_add_cancel:FrankenAccounting.Amount:0:propext", "FrankenAccounting.Amount.checkedAdd_comm:FrankenAccounting.Amount:0:propext", "FrankenAccounting.Amount.checkedAdd_exact_when_some:FrankenAccounting.Amount:0:", "FrankenAccounting.Bitemporal.knownAt_monotonic:FrankenAccounting.Bitemporal:0:", "FrankenAccounting.Bitemporal.future_commit_invisible:FrankenAccounting.Bitemporal:0:propext|Quot.sound", "FrankenAccounting.Escrow.escrow_conservation:FrankenAccounting.Escrow:0:propext|Quot.sound", "FrankenAccounting.Escrow.admitHold_preserves_wellFormed:FrankenAccounting.Escrow:0:propext|Quot.sound", "FrankenAccounting.Period.locked_is_sink_without_case:FrankenAccounting.Period:0:", "FrankenAccounting.Period.locked_cannot_reach_open_without_case:FrankenAccounting.Period:0:", "FrankenAccounting.Period.locked_cannot_reach_softClosed_without_case:FrankenAccounting.Period:0:", "FrankenAccounting.Period.future_unreachable_from_non_future:FrankenAccounting.Period:0:", "FrankenAccounting.Period.no_direct_future_to_locked:FrankenAccounting.Period:0:", "FrankenAccounting.Period.no_direct_open_to_locked:FrankenAccounting.Period:0:", "FrankenAccounting.RoundingLaws.decomposition_conserves_numerator:FrankenAccounting.RoundingLaws:0:propext|Quot.sound", "FrankenAccounting.RoundingLaws.half_laws_satisfy_half_ulp_bound:FrankenAccounting.RoundingLaws:0:propext|Quot.sound", "FrankenAccounting.RoundingLaws.directed_laws_satisfy_directed_ulp_bound:FrankenAccounting.RoundingLaws:0:propext|Quot.sound", "FrankenAccounting.RoundingLaws.exact_multiple_is_exact:FrankenAccounting.RoundingLaws:0:propext|Quot.sound", "FrankenAccounting.RoundingLaws.half_even_tie_is_even:FrankenAccounting.RoundingLaws:0:propext|Quot.sound", "FrankenAccounting.Supersession.reverse_preserves_balance:FrankenAccounting.Supersession:0:", "FrankenAccounting.Supersession.exact_annihilation_net_zero:FrankenAccounting.Supersession:0:propext|Quot.sound", "FrankenAccounting.Supersession.replacement_chain_equals_replacement:FrankenAccounting.Supersession:0:propext|Quot.sound", "FrankenAccounting.Supersession.reclassification_zero_aggregate_net:FrankenAccounting.Supersession:0:propext|Quot.sound", "FrankenAccounting.Supersession.reverse_of_reverse_equals_original:FrankenAccounting.Supersession:0:", "FrankenAccounting.Supersession.reverse_of_reverse_net_equals_original:FrankenAccounting.Supersession:0:propext"]
+
+[[artifact]]
+id = "FA-ART-TLC-01"
+kind = "tlc"
+manifest_path = "evidence/tlc/close_dag_under_crashes.toml"
+manifest_blake3 = "6070c25be62098bfa3b9843ba35b52b3c35d02bbddeb5b9e899bdacf733c9eff"
+produced_by = "cargo test -p fa-money --test formal_anchors tlc_model_artifacts_match_proof_lanes"
+git_commit = "8d3f54d0257ee06aed7648b84ea3883094c6e5d3"
+summary = "TLC2 2.19 bounded model check of formal/tla/CloseDagUnderCrashes.tla (FA-MODEL-01, fa-dj6j, plan §7.5/§16.7): Tasks = 4, MaxCrashes = 2; 58 states generated, 42 distinct states, depth 15, zero errors; planted-bug control removing the prerequisite guard violates DagOrderRespected (exit 12, 3-state trace). Bounded specification check only — not a proof of the Rust implementation (trace validation is tracked in fa-apde)."
+tlc_version = "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)"
+spec_sha256 = "f25434fe6bbf149eda3ae27396fe0fe25c15dff000a8743e8ac4c587b36eff39"
+cfg_sha256 = "bd282b4877b4042259187b11714ad2428b17007fc3cc7fd43dad051058117222"
+distinct_states = 42
+states_generated = 58
+depth = 15
+result = "pass"
+
+[[artifact]]
+id = "FA-ART-TLC-02"
+kind = "tlc"
+manifest_path = "evidence/tlc/two_phase_with_expiry.toml"
+manifest_blake3 = "76656194da89f538eca425642a011958cbb4d710ef0eca3c650b265b9f1ffde1"
+produced_by = "cargo test -p fa-money --test formal_anchors tlc_model_artifacts_match_proof_lanes"
+git_commit = "8d3f54d0257ee06aed7648b84ea3883094c6e5d3"
+summary = "TLC2 2.19 bounded model check of formal/tla/TwoPhaseWithExpiry.tla (FA-MODEL-02, fa-dj6j, plan §5.4/§16.7): Holds = {1, 2}, MaxTick = 3, ExpiryTick = 2; 157 states generated, 50 distinct states, depth 6, zero errors; planted-bug control TwoPhaseMissingIdentityGuard violates SingleResolutionPerHold (exit 12, 5-state trace). Bounded specification check only — not a proof of the Rust implementation (trace validation is tracked in fa-apde)."
+tlc_version = "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)"
+spec_sha256 = "c51577568f71244ac7a70fedfb8e9c9ec0087a9bbf478b22c9484b93727d6b65"
+cfg_sha256 = "ae4903cabf7fee4b39dcd28f7d171fcbdc9612ed9d63f3e7c0d0f27b72bb1acf"
+distinct_states = 50
+states_generated = 157
+depth = 6
+result = "pass"
+
+[[artifact]]
+id = "FA-ART-TLC-03"
+kind = "tlc"
+manifest_path = "evidence/tlc/draft_promotion_moving_trunk.toml"
+manifest_blake3 = "4b8114aa859f16438c9de2c70d450e12c35b3ffbdce7bd4c894c5f9149581f22"
+produced_by = "cargo test -p fa-money --test formal_anchors tlc_model_artifacts_match_proof_lanes"
+git_commit = "8d3f54d0257ee06aed7648b84ea3883094c6e5d3"
+summary = "TLC2 2.19 bounded model check of formal/tla/DraftPromotionMovingTrunk.tla (FA-MODEL-03, fa-dj6j, plan §14.6/§16.7): MaxTrunkSeq = 4, 2 principals; 56 states generated, 23 distinct states, depth 6, zero errors; planted-bug control removing the human-approver guard violates AgentNeverPromotesToTrunk (exit 12, 2-state trace). Bounded specification check only — not a proof of the Rust implementation (trace validation is tracked in fa-apde)."
+tlc_version = "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)"
+spec_sha256 = "1fc27abea84317d14bf167f939b4d18ad503c013029a7800162fb596d46556dd"
+cfg_sha256 = "5ce584a6ba8a064126bfeaca75f1b1da566b9079f614bae83bf41b772aa7c4fc"
+distinct_states = 23
+states_generated = 56
+depth = 6
+result = "pass"
+
+[[artifact]]
+id = "FA-ART-TLC-04"
+kind = "tlc"
+manifest_path = "evidence/tlc/restatement_lifecycle.toml"
+manifest_blake3 = "bcedb0a565de308ced8176ef8671206c0fea0b90c8686eb225d7beed5b662179"
+produced_by = "cargo test -p fa-money --test formal_anchors tlc_model_artifacts_match_proof_lanes"
+git_commit = "8d3f54d0257ee06aed7648b84ea3883094c6e5d3"
+summary = "TLC2 2.19 bounded model check of formal/tla/RestatementLifecycle.tla (FA-MODEL-04, fa-dj6j, plan §8.3/§16.7): Principals = {p1, p2, p3}, 7 lifecycle states; 25 states generated, 10 distinct states, depth 9, zero errors; planted-bug control removing the distinct-preparer guard violates DualControlEnforced (exit 12, 6-state trace). Bounded specification check only — not a proof of the Rust implementation (trace validation is tracked in fa-apde)."
+tlc_version = "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)"
+spec_sha256 = "de2c2a497f1a47832b67d6effa706b133d6b2e35e590c373fff5cea574b4a338"
+cfg_sha256 = "46e8f036cbfd79285d265f6bd402fa323aa12027f3883b1ff76e746ac33e3790"
+distinct_states = 10
+states_generated = 25
+depth = 9
+result = "pass"

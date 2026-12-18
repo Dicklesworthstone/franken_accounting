@@ -1,0 +1,16 @@
+# Work-witness manifest for FA-ART-TLC-02: bounded TLA+/TLC model check of
+# TwoPhaseWithExpiry.tla (FA-MODEL-02, fa-dj6j, plan §5.4/§16.7).
+# Bounded specification check only (Holds = {1, 2}, MaxTick = 3, ExpiryTick = 2);
+# not a proof of the Rust implementation (trace validation is tracked in fa-apde).
+schema_version = 1
+artifact_id = "FA-ART-TLC-02"
+kind = "tlc"
+produced_by = "cargo test -p fa-money --test formal_anchors tlc_model_artifacts_match_proof_lanes"
+git_commit = "8d3f54d0257ee06aed7648b84ea3883094c6e5d3"
+tlc_version = "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)"
+spec_sha256 = "c51577568f71244ac7a70fedfb8e9c9ec0087a9bbf478b22c9484b93727d6b65"
+cfg_sha256 = "ae4903cabf7fee4b39dcd28f7d171fcbdc9612ed9d63f3e7c0d0f27b72bb1acf"
+distinct_states = 50
+states_generated = 157
+depth = 6
+result = "pass"

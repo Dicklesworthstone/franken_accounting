@@ -114,13 +114,27 @@ class PublicationClaimsAcceptanceTests(unittest.TestCase):
             self.assertFalse(r2.ok)
             self.assertTrue(any("stale or mismatched git commit" in e for e in r2.errors), r2.errors)
 
-            # Negative 3: dormant TLA+ lane FA-MODEL-01 upgraded to `live` is refused.
+            # Negative 3: a dormant TLA+ lane FA-MODEL-01 claimed `live` in a report is refused.
             neg3 = _make_isolated_repo_copy(base / "neg_dormant_model")
-            p3 = neg3 / "docs/reports/palimpsest-ledger.md"
-            p3.write_text(
-                p3.read_text(encoding="utf-8").replace(
-                    "| `PL-C07` | TLA+/TLC model checking of `CloseDagUnderCrashes`, `TwoPhaseWithExpiry`, and `RestatementLifecycle` | `bounded_model` | `dormant` |",
-                    "| `PL-C07` | TLA+/TLC model checking of `CloseDagUnderCrashes`, `TwoPhaseWithExpiry`, and `RestatementLifecycle` | `bounded_model` | `live` |",
+            lanes3 = neg3 / "registries/proof_lanes.toml"
+            lanes3_text = lanes3.read_text(encoding="utf-8")
+            planted_lane = (
+                'id = "FA-MODEL-01"\n'
+                'engine = "tlaplus"\n'
+                'claim_class = "bounded_model"\n'
+                'subject = "CloseRun DAG execution and crash recovery"\n'
+                'invariant_clauses = ["FA-INV-03.nominal-zero"]\n'
+                'artifact_path = "formal/tla/CloseDagUnderCrashes.tla"\n'
+                'owning_bead = "fa-dj6j"\n'
+                'status = "live"\n'
+                'artifact = "FA-ART-TLC-01"\n'
+            )
+            self.assertIn(planted_lane, lanes3_text)
+            lanes3.write_text(
+                lanes3_text.replace(
+                    planted_lane,
+                    planted_lane.replace('status = "live"\nartifact = "FA-ART-TLC-01"\n', 'status = "dormant"\n'),
+                    1,
                 ),
                 encoding="utf-8",
             )

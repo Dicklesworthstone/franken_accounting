@@ -6,6 +6,8 @@
     - Gate verdict contract: trunk only advances to a tree with a GREEN verdict;
       every queued candidate is eventually landed or ejected naming its failing step.
   Evidence class: bounded_model (TLA+ / TLC)
+  Scope: documentation / protocol specification only (not connected to
+    scripts/merge_train.sh transcripts; trace validation deferred to fa-apde)
   Stated bounds:
     - Candidates = {1, 2, 3} (<= 5 candidates, <= 2 red)
     - RedCandidates \subseteq Candidates with Cardinality(RedCandidates) <= 2

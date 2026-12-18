@@ -1,0 +1,16 @@
+# Work-witness manifest for FA-ART-TLC-04: bounded TLA+/TLC model check of
+# RestatementLifecycle.tla (FA-MODEL-04, fa-dj6j, plan §8.3/§16.7).
+# Bounded specification check only (Principals = {"p1", "p2", "p3"}); not a proof
+# of the Rust implementation (trace validation is tracked in fa-apde).
+schema_version = 1
+artifact_id = "FA-ART-TLC-04"
+kind = "tlc"
+produced_by = "cargo test -p fa-money --test formal_anchors tlc_model_artifacts_match_proof_lanes"
+git_commit = "8d3f54d0257ee06aed7648b84ea3883094c6e5d3"
+tlc_version = "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)"
+spec_sha256 = "de2c2a497f1a47832b67d6effa706b133d6b2e35e590c373fff5cea574b4a338"
+cfg_sha256 = "46e8f036cbfd79285d265f6bd402fa323aa12027f3883b1ff76e746ac33e3790"
+distinct_states = 10
+states_generated = 25
+depth = 9
+result = "pass"

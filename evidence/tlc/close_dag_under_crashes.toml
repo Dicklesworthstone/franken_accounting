@@ -1,0 +1,16 @@
+# Work-witness manifest for FA-ART-TLC-01: bounded TLA+/TLC model check of
+# CloseDagUnderCrashes.tla (FA-MODEL-01, fa-dj6j, plan §7.5/§16.7).
+# Bounded specification check only (Tasks = 4, MaxCrashes = 2); not a proof of
+# the Rust implementation (trace validation is tracked separately in fa-apde).
+schema_version = 1
+artifact_id = "FA-ART-TLC-01"
+kind = "tlc"
+produced_by = "cargo test -p fa-money --test formal_anchors tlc_model_artifacts_match_proof_lanes"
+git_commit = "8d3f54d0257ee06aed7648b84ea3883094c6e5d3"
+tlc_version = "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)"
+spec_sha256 = "f25434fe6bbf149eda3ae27396fe0fe25c15dff000a8743e8ac4c587b36eff39"
+cfg_sha256 = "bd282b4877b4042259187b11714ad2428b17007fc3cc7fd43dad051058117222"
+distinct_states = 42
+states_generated = 58
+depth = 15
+result = "pass"

@@ -1,0 +1,16 @@
+# Work-witness manifest for FA-ART-TLC-03: bounded TLA+/TLC model check of
+# DraftPromotionMovingTrunk.tla (FA-MODEL-03, fa-dj6j, plan §14.6/§16.7).
+# Bounded specification check only (MaxTrunkSeq = 4, 2 principals); not a proof
+# of the Rust implementation (trace validation is tracked in fa-apde).
+schema_version = 1
+artifact_id = "FA-ART-TLC-03"
+kind = "tlc"
+produced_by = "cargo test -p fa-money --test formal_anchors tlc_model_artifacts_match_proof_lanes"
+git_commit = "8d3f54d0257ee06aed7648b84ea3883094c6e5d3"
+tlc_version = "TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)"
+spec_sha256 = "1fc27abea84317d14bf167f939b4d18ad503c013029a7800162fb596d46556dd"
+cfg_sha256 = "5ce584a6ba8a064126bfeaca75f1b1da566b9079f614bae83bf41b772aa7c4fc"
+distinct_states = 23
+states_generated = 56
+depth = 6
+result = "pass"
