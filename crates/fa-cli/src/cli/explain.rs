@@ -1677,7 +1677,7 @@ fn explain_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// Suggestions may consult today's chart only after the historical read has
 /// refused. Successful reports resolve identity and metadata at known-at.
 fn explanation_selection_error(
-    book: &Book,
+    book: &impl super::ReadSource,
     capability: &Capability,
     code: &str,
     period: &str,
@@ -1690,7 +1690,10 @@ fn explanation_selection_error(
     ) {
         return error.into();
     }
-    if let Ok(Ok(periods)) = book.periods(capability)
+    let Ok(Ok(scope)) = book.read_scope(capability.holder(), capability) else {
+        return error.into();
+    };
+    if let Ok(Ok(periods)) = scope.periods()
         && !periods.iter().any(|row| row.code == period)
     {
         let codes: Vec<&str> = periods.iter().map(|row| row.code.as_str()).collect();
@@ -1702,7 +1705,7 @@ fn explanation_selection_error(
             },
         );
     }
-    if let Ok(Ok(accounts)) = book.accounts(capability) {
+    if let Ok(Ok(accounts)) = scope.accounts() {
         let Some(account) = accounts.iter().find(|row| row.code == code) else {
             let codes: Vec<&str> = accounts.iter().map(|row| row.code.as_str()).collect();
             return usage(

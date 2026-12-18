@@ -354,12 +354,13 @@ const TB_VIEW_EXAMPLE: &str = "fa tb --period FY2026-P03 --as-originally-reporte
 
 pub(crate) fn selected_periods(
     args: &Args,
-    book: &Book,
+    book: &impl super::ReadSource,
     capability: &Capability,
 ) -> Result<Vec<String>, Fail> {
     selected_periods_with(args, |year| {
         Ok(book
-            .periods(capability)??
+            .read_scope(capability.holder(), capability)??
+            .periods()??
             .into_iter()
             .filter(|period| period.fiscal_year == year)
             .map(|period| period.code)
