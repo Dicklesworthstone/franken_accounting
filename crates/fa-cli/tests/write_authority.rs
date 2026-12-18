@@ -247,16 +247,50 @@ impl Matrix {
         }
         let issued = issued.holder_bound(possession_digest(&secret));
         let key = format!("matrix-issue-{}", self.seed);
-        self.book
-            .issue_capability(
-                self.issuer.clone(),
-                issued.clone(),
-                self.day,
-                key.as_bytes(),
-                "write-authority matrix",
-            )
-            .expect("kernel")
-            .expect("issued");
+        if ops.contains(&Op::Restate) {
+            let plan = self
+                .book
+                .prepare_capability_issuance(
+                    self.issuer.clone(),
+                    issued.clone(),
+                    self.day,
+                    key.as_bytes(),
+                    "write-authority matrix",
+                )
+                .expect("kernel")
+                .expect("prepared restate issuance");
+            let approver_a = Capability::embedded(principal_vid("matrix-approver-1"), &["approve"])
+                .expect("approver 1");
+            let approver_b = Capability::embedded(principal_vid("matrix-approver-2"), &["approve"])
+                .expect("approver 2");
+            let a = self
+                .book
+                .approve(approver_a, plan.proposal_digest)
+                .expect("kernel")
+                .expect("approval 1")
+                .approval();
+            let b = self
+                .book
+                .approve(approver_b, plan.proposal_digest)
+                .expect("kernel")
+                .expect("approval 2")
+                .approval();
+            self.book
+                .issue_capability_approved(self.issuer.clone(), &plan, vec![a, b])
+                .expect("kernel")
+                .expect("issued with restate approvals");
+        } else {
+            self.book
+                .issue_capability(
+                    self.issuer.clone(),
+                    issued.clone(),
+                    self.day,
+                    key.as_bytes(),
+                    "write-authority matrix",
+                )
+                .expect("kernel")
+                .expect("issued");
+        }
         let token = CapabilityToken::new(HOLDER, issued.clone(), secret).expect("token");
         (issued, token)
     }
@@ -1613,6 +1647,77 @@ fn rows(document: &str, entry: &str) -> Vec<Row> {
                 ZERO_DIGEST,
             ],
             &[Op::Read, Op::Reconcile],
+            Reaches,
+        ),
+        row(
+            &[
+                "principal",
+                "register",
+                "--name",
+                "matrix-user",
+                "--kind",
+                "Human",
+            ],
+            &[Op::IssueCapability],
+            Reaches,
+        ),
+        row(
+            &[
+                "document",
+                "external-policy-set",
+                "--mode",
+                "ByReferenceOnly",
+                "--authority",
+                document,
+                "--description",
+                "matrix",
+            ],
+            &[Op::RuleChange],
+            Reaches,
+        ),
+        row(
+            &[
+                "document",
+                "add-by-reference",
+                "--doc-commit",
+                ZERO_DIGEST,
+                "--size",
+                "10",
+                "--kind",
+                "Invoice",
+                "--mime",
+                "application/pdf",
+                "--store",
+                "book-blobs",
+            ],
+            &[Op::Post],
+            Reaches,
+        ),
+        row(
+            &[
+                "checkpoint",
+                "policy-set",
+                "--cadence-commits",
+                "100",
+                "--description",
+                "matrix",
+            ],
+            &[Op::RuleChange],
+            Reaches,
+        ),
+        row(
+            &[
+                "entity",
+                "acquisition-allocation",
+                "--from-json",
+                "junk.json",
+            ],
+            &[Op::SchemaChange],
+            Reaches,
+        ),
+        row(
+            &["fx", "commodity", "rate", "add", "--from-json", "junk.json"],
+            &[Op::Post],
             Reaches,
         ),
     ];
