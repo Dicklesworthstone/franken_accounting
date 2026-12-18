@@ -4,7 +4,7 @@ use fa_journal::{AccountSpec, ChartInstalled};
 use fa_time::DateDay;
 use fgdb_types::{CommitSeq, VId};
 
-use super::{Book, BookError, Outcome, Store};
+use super::{Book, Outcome, Store};
 
 impl Book {
     /// Install a chart as one journaled schema effect (plan §4.3).

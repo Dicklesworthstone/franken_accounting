@@ -9,7 +9,9 @@ use asupersync::LabConfig;
 use asupersync::io::{AsyncReadExt, AsyncWriteExt};
 use asupersync::lab::{run_async_under_lab, run_async_under_lab_with_config};
 use asupersync::net::tcp::VirtualTcpStream;
+use fa::Capability;
 use fa_cli::wire::{Decoder, encode};
+use fgdb_types::VId;
 
 const MAX: usize = 4096;
 const LIMITS: Limits = Limits {
@@ -499,7 +501,8 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
     assert_eq!(
         server
             .book
-            .periods()
+            .periods(&reader)
+            .unwrap()
             .unwrap()
             .into_iter()
             .find(|p| p.code == "FY2026-P03")
@@ -513,7 +516,8 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
     assert_eq!(
         server
             .book
-            .periods()
+            .periods(&reader)
+            .unwrap()
             .unwrap()
             .into_iter()
             .find(|p| p.code == "FY2026-P03")

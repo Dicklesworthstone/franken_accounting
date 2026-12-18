@@ -4,7 +4,7 @@ use fa_journal::Transitioned;
 use fa_time::{DateDay, PeriodDef, PeriodTransition};
 use fgdb_types::{CommitSeq, VId};
 
-use super::{ApprovalSigningRequest, Book, BookError, Outcome, Store};
+use super::{ApprovalSigningRequest, Book, Outcome, Store};
 #[cfg(doc)]
 use crate::AsyncBook;
 

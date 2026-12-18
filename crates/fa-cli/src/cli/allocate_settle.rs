@@ -666,7 +666,7 @@ fn parse_payment_leg(item: &Json, what: &str) -> Result<u16, Fail> {
 fn emit_settlement_reviewed(
     out: &Out,
     book: &Book,
-    capability: &Capability,
+    capability: &fa_policy::Capability,
     files: &Files,
     args: &Args,
     kind: &str,

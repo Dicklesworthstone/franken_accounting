@@ -4073,7 +4073,8 @@ fn doctrine_8_gates_all_five_mission_53_migrated_book_reads() {
     let capped_seq_cap = read_cap.clone().known_at_most(earlier_seq);
     let own_draft_cap = read_cap
         .clone()
-        .on_branch(fa_model::draft_branch(book_id, "m53-draft"));
+        .on_branch(fa_model::draft_branch(book_id, "m53-draft"))
+        .unwrap();
 
     // 1. Missing `read` op -> FA-REF-011 before storage observation on all 5 methods.
     assert_eq!(

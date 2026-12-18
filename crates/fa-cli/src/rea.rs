@@ -599,14 +599,21 @@ fn party_relate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
     };
     let who = ctx.principal(args);
-    let capability = ctx.capability(args, &["schema_change"])?;
+    let capability = ctx.capability(args, &["schema_change", "read"])?;
     let mut book = ctx.books.open_admitted(args, |book| {
         book.admit_rea_change(who, &capability)??;
         Ok(())
     })?;
+    let (from_vid, to_vid) = match book.rea_snapshot(&capability, None)? {
+        Ok(rea) => (party_ref_in(&rea, from)?, party_ref_in(&rea, to)?),
+        Err(_) => {
+            let book_id = book.context().book_id;
+            (party_vid_arg(book_id, from), party_vid_arg(book_id, to))
+        }
+    };
     let spec = RelationshipSpec {
-        from: party_ref(&book, from)?,
-        to: party_ref(&book, to)?,
+        from: from_vid,
+        to: to_vid,
         kind,
         basis: basis.clone(),
         valid_from,

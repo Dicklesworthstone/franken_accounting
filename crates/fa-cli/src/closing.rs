@@ -493,7 +493,7 @@ fn residuals(rows: &[ClosingResidual], base_unit: UnitId, book: &Book) -> Result
 fn leg_preview(
     proposal: &EntryPayload,
     book: &Book,
-    capability: &Capability,
+    capability: &fa_policy::Capability,
 ) -> Result<Json, Fail> {
     let accounts: BTreeMap<_, _> = book
         .accounts(capability)??
