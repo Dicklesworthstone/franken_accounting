@@ -78,17 +78,12 @@ const NON_READ_BOOK_HELPERS: &[&str] = &[
 /// the lint so the list can only shrink toward zero.
 const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &[
     "accounts",
-    "certify_report",
-    "certify_trial_balance",
     "draft",
-    "fold_period",
     "head",
     "periods",
     "rea_snapshot",
     "read_entry",
-    "replay_report",
     "spec",
-    "statement",
 ];
 
 /// Strip comments and string/char literals while preserving line numbers so

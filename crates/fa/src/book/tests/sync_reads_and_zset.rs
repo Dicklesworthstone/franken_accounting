@@ -3771,7 +3771,7 @@ fn doctrine_8_gates_all_five_mission_52_migrated_book_reads() {
     let income_cert = book
         .certify_report(
             &read_cap,
-            crate::ReportSelection::Statement(income_sel.clone()),
+            crate::ReportSelection::Statement(Box::new(income_sel.clone())),
             Some(head),
         )
         .unwrap()
@@ -3937,14 +3937,14 @@ fn doctrine_8_gates_all_five_mission_52_migrated_book_reads() {
             .unwrap()
             .unwrap()
             .known_at,
-        head
+        head.0
     );
     assert_eq!(
         book.statement(&read_cap, balance_sel, Some(head))
             .unwrap()
             .unwrap()
             .known_at,
-        head
+        head.0
     );
     assert_eq!(
         book.certify_trial_balance(&p03_only_cap, tb_activity_p03, Some(head))

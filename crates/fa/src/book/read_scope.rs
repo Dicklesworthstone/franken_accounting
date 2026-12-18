@@ -1294,7 +1294,7 @@ impl ReadScope<'_> {
         known_at: Option<CommitSeq>,
     ) -> Outcome<crate::Statement> {
         self.checkpoint()?;
-        let reach = crate::ReportSelection::Statement(selection.clone());
+        let reach = crate::ReportSelection::Statement(Box::new(selection.clone()));
         let seq = match self.admit_report(&reach, known_at)? {
             Ok(seq) => seq,
             Err(refusal) => return Ok(Err(refusal)),
