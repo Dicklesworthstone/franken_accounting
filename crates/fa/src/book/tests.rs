@@ -25,6 +25,7 @@ mod replay_read_scope;
 mod report_history;
 mod rule_drafts;
 mod sync_reads_and_zset;
+mod trace_validation;
 
 fn maintenance_capability(principal: VId) -> Capability {
     Capability::embedded(principal, &["read", "verify", "maintain"]).unwrap()
