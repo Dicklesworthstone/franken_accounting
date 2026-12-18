@@ -909,7 +909,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let query = cx.query();
         query.checkpoint().map_err(BookError::Context)?;
         let required_op = match transition {
-            fa_time::PeriodTransition::Reopen => fa_policy::Op::Reopen,
+            fa_time::PeriodTransition::Reopen { .. } => fa_policy::Op::Reopen,
             _ => fa_policy::Op::Close,
         };
         let reached = [transitioned.period.as_str()];
