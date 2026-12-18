@@ -896,13 +896,15 @@ pub fn build_leg_footprint(legs: u64, seed: u64) -> Result<LegFootprintBook, Ben
 impl LegFootprintBook {
     pub fn measure(&self) -> Result<LegFootprintSample, BenchError> {
         let start = Instant::now();
+        let read_cap = Capability::embedded(principal_vid("bench"), &["read"]).map_err(exec)?;
         let mut entry_payload_bytes = 0u64;
         let mut legs_measured = 0u64;
         for &vid in &self.entry_vids {
             let (entry, _) = self
                 .ledger
                 .book
-                .read_entry(vid)
+                .read_entry(&read_cap, vid)
+                .map_err(exec)?
                 .map_err(exec)?
                 .ok_or_else(|| {
                     BenchError::Execution(format!(

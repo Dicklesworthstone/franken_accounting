@@ -85,8 +85,15 @@ fn post_only_automatic_group_retries_rehearses_and_promotes_every_exact_member()
             .collect::<Vec<_>>(),
         [4000, 200]
     );
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     for entry in &entries {
-        assert!(open(&book).read_entry(*entry).unwrap().is_none());
+        assert!(
+            open(&book)
+                .read_entry(&read_cap, *entry)
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
     }
     let after = ok(&book, &["tb", "--period", "FY2026-P03", "--json"]);
     assert_eq!(arr(&doc(&before), "rows"), arr(&doc(&after), "rows"));
@@ -142,7 +149,13 @@ fn post_only_automatic_group_retries_rehearses_and_promotes_every_exact_member()
     );
     assert_eq!(cash_debits(&rehearsal), "42.00 USD");
     for entry in &entries {
-        assert!(open(&book).read_entry(*entry).unwrap().is_none());
+        assert!(
+            open(&book)
+                .read_entry(&read_cap, *entry)
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
     }
     let promoted = doc(&ok(
         &book,
@@ -158,7 +171,11 @@ fn post_only_automatic_group_retries_rehearses_and_promotes_every_exact_member()
     ));
     assert_eq!(arr(&promoted, "entries").len(), 2);
     for (vid, expected) in entries.iter().zip(&reviewed) {
-        let (actual, at) = open(&book).read_entry(*vid).unwrap().unwrap();
+        let (actual, at) = open(&book)
+            .read_entry(&read_cap, *vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(&actual, expected);
         assert_eq!(int(&promoted, "recorded_at"), Some(i128::from(at.0)));
     }
@@ -250,7 +267,16 @@ fn automatic_draft_rehearsal_and_promotion_refuse_a_new_matching_rule() -> std::
                 .unwrap(),
             retained
         );
-        assert!(open(&book).read_entry(entry).unwrap().is_none());
+        assert!(
+            open(&book)
+                .read_entry(
+                    &fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap(),
+                    entry
+                )
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
     }
     Ok(())
 }

@@ -257,7 +257,13 @@ fn class_scoped_rule_proposal_and_activation_use_distinct_control_classes() {
     assert_eq!(text(&proposed, "event"), "rule_proposed");
     let control =
         fgdb_types::VId(u128::from_str_radix(text(&proposed, "control_entry"), 16).unwrap());
-    let (entry, _) = f.book.read_entry(control).unwrap().unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let (entry, _) = f
+        .book
+        .read_entry(&read_cap, control)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(entry.proposal.class, EntryClass::SCHEMA_CONTROL);
 
     let digest = text(&proposed, "ir_digest");

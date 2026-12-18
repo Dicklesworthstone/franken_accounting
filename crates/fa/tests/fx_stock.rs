@@ -236,7 +236,12 @@ fn request(proposal: EntryPayload) -> PostRequest {
 fn stock_carries_earlier_periods_and_keeps_effective_and_recorded_boundaries_separate() {
     let mut f = Fixture::new();
     let first = f.post(b"january", day(1, 5), 10_000, 11);
-    let original = f.book.read_entry(first.vid).unwrap().unwrap();
+    let original = f
+        .book
+        .read_entry(&cap(&["read"]), first.vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let first_pin = f.book.head().unwrap();
     let january = f.stock(day(1, 31), Some(first_pin));
     assert_eq!(january.entries, 1);
@@ -300,7 +305,14 @@ fn stock_carries_earlier_periods_and_keeps_effective_and_recorded_boundaries_sep
     assert_eq!(unchanged.cells, current.cells);
     assert_eq!(unchanged.pending, current.pending);
     assert_eq!(unchanged.entries, current.entries);
-    assert_eq!(f.book.read_entry(first.vid).unwrap().unwrap(), original);
+    assert_eq!(
+        f.book
+            .read_entry(&cap(&["read"]), first.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap(),
+        original
+    );
 }
 
 #[test]

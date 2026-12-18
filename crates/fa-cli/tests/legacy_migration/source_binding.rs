@@ -162,7 +162,8 @@ fn bound_cli_refuses_offsetting_omission_and_preserves_terminal_retry_and_v4_pro
         .is_none()
     );
     let original_control = book
-        .read_entry(vid(text(first_receipt, "control_entry")))
+        .read_entry(&read_cap, vid(text(first_receipt, "control_entry")))
+        .unwrap()
         .unwrap()
         .unwrap();
     drop(book);
@@ -248,7 +249,8 @@ fn bound_cli_refuses_offsetting_omission_and_preserves_terminal_retry_and_v4_pro
 
     let mut book = fixture.open();
     assert_eq!(
-        book.read_entry(vid(text(first_receipt, "control_entry")))
+        book.read_entry(&read_cap, vid(text(first_receipt, "control_entry")))
+            .unwrap()
             .unwrap()
             .unwrap(),
         original_control
@@ -673,7 +675,8 @@ fn an_existing_binding_does_not_lend_its_original_principal_to_a_prepare_retry()
     assert_eq!(head(&fixture.book), i128::from(before.0));
     let book = fixture.open();
     assert_eq!(
-        book.read_entry(bound.control_entry)
+        book.read_entry(&read_cap, bound.control_entry)
+            .unwrap()
             .unwrap()
             .unwrap()
             .0

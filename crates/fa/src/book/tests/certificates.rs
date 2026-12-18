@@ -691,7 +691,13 @@ fn report_status_respects_account_filters_and_the_complete_explanation_fold() {
             "unrelated accounts with no contributions do not change rendered reports"
         );
     }
-    let mut proposal = book.read_entry(original).unwrap().unwrap().0.proposal;
+    let mut proposal = book
+        .read_entry(&reader, original)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .0
+        .proposal;
     proposal.idempotency_key = b"other-accounts-same-period".to_vec();
     for leg in &mut proposal.legs {
         leg.account_ref = if leg.account_ref == cash {
@@ -1074,10 +1080,11 @@ fn certificate_status_detects_period_catalog_changes_without_a_new_entry() {
         "the fiscal-year birth is exactly one journaled control"
     );
     let (control, recorded) = book
-        .read_entry(fa_journal::period_creation::creation_vid(
-            book.context(),
-            2025,
-        ))
+        .read_entry(
+            &reader,
+            fa_journal::period_creation::creation_vid(book.context(), 2025),
+        )
+        .unwrap()
         .unwrap()
         .expect("the retained birth control");
     assert_eq!(recorded, born_at);
@@ -1541,7 +1548,13 @@ fn historical_inline_certificate_retries_do_not_reselect_placement() {
     use fgdb_types::CanonicalScalar;
 
     let (mut book, usd, day, original) = certified_fixture();
-    let template = book.read_entry(original).unwrap().unwrap().0.proposal;
+    let template = book
+        .read_entry(&producer, original)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .0
+        .proposal;
     let mut selected = None;
     // Add distinct, posted leaf accounts: more entries on the same
     // accounts change totals, but do not add trial-balance rows. Do not

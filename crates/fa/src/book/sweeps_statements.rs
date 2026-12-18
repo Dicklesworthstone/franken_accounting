@@ -11,9 +11,57 @@ use fgdb_types::{CommitSeq, VId};
 use super::{Book, BookError, Outcome, Store};
 
 impl Book {
-    /// Read a committed entry back by its derived identity, verifying its digests.
-    pub fn read_entry(&self, vid: VId) -> Result<Option<(Entry, CommitSeq)>, BookError> {
-        with_store!(&self.store, core => core.read_entry(&self.purposes(), vid))
+    /// Read a committed entry back by its derived identity under whole-book
+    /// read authority at HEAD, verifying its digests (Doctrine 8).
+    pub fn read_entry(
+        &self,
+        capability: &fa_policy::Capability,
+        vid: VId,
+    ) -> Outcome<Option<(Entry, CommitSeq)>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.read_entry(vid, None)
+    }
+
+    /// Read one explicitly named trunk entry as a posting target under current
+    /// `Post` authority. Metadata scope is verified before decoding; absent,
+    /// non-entry, and out-of-scope targets all return `None` (Doctrine 8).
+    pub fn read_posting_target(
+        &mut self,
+        capability: &fa_policy::Capability,
+        vid: VId,
+    ) -> Outcome<Option<Entry>> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => core.read_posting_target(&purposes, capability, vid))
+    }
+
+    /// Resolve the `(target_vid, reverse_on)` schedule dates for the minted
+    /// targets of an authenticated opening [`fa_journal::TransitionPlan`]
+    /// under the `Close` capability that rehearsed it (Doctrine 8).
+    pub fn opening_preview_schedule_dates(
+        &self,
+        capability: &fa_policy::Capability,
+        plan: &fa_journal::TransitionPlan,
+    ) -> Outcome<Vec<(VId, DateDay)>> {
+        with_store!(&self.store, core => {
+            core.opening_preview_schedule_dates(&self.purposes(), capability, plan)
+        })
+    }
+
+    /// Read the `(entry_digest, recorded_at)` metadata of a recorded
+    /// period-control entry returned by [`fa_journal::Transitioned`] under
+    /// current `Close` or `Reopen` authority (Doctrine 8).
+    pub fn period_control_record(
+        &self,
+        capability: &fa_policy::Capability,
+        transition: fa_time::PeriodTransition,
+        transitioned: &fa_journal::Transitioned,
+    ) -> Outcome<([u8; 32], CommitSeq)> {
+        with_store!(&self.store, core => {
+            core.period_control_record(&self.purposes(), capability, transition, transitioned)
+        })
     }
 
     /// Read one complete entry at HEAD under `principal`'s current capability.

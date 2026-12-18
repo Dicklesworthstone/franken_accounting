@@ -940,9 +940,11 @@ fn build_golden_seeds() -> GoldenSeeds {
         .expect("commit_plan")
         .expect("commit admitted");
     let entry_vid = posted.entry_ref().vid;
+    let read_cap = Capability::embedded(who, &["read"]).expect("read cap");
     let (entry, _) = book
-        .read_entry(entry_vid)
+        .read_entry(&read_cap, entry_vid)
         .expect("read_entry")
+        .expect("read admitted")
         .expect("entry present");
     let payload_bytes = entry.proposal.canonical_bytes().expect("payload bytes");
     let entry_bytes = entry.encode().expect("entry bytes");

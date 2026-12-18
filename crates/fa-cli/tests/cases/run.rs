@@ -1852,11 +1852,14 @@ impl<'c> BookRun<'c> {
             .ok_or("worksheet unit USD is unavailable")?;
         let cash = fa_model::account_vid(context.book_id, &spec.cash_account);
         let offset = fa_model::account_vid(context.book_id, &spec.offset_account);
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"])
+            .map_err(|error| error.to_string())?;
         let mut seen = BTreeSet::new();
         for &(row, vid, recorded) in entries {
             let (entry, known_at) = book
-                .read_entry(vid)
+                .read_entry(&read_cap, vid)
                 .map_err(|error| error.to_string())?
+                .map_err(|refusal| refusal.to_string())?
                 .ok_or_else(|| format!("worksheet line {} has no native entry", row.line))?;
             let expected_day = fa_time::DateDay::parse(&row.reconstruction_day().to_string())
                 .map_err(|error| error.to_string())?;

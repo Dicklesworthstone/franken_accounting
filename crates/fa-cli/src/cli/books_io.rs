@@ -564,6 +564,21 @@ impl BookRef<'_> {
         }
         Book::rea_snapshot(self, capability, known_at)
     }
+
+    #[allow(dead_code)]
+    pub(crate) fn read_entry(
+        &self,
+        capability: &Capability,
+        vid: VId,
+    ) -> fa::Outcome<Option<(fa_model::Entry, CommitSeq)>> {
+        if matches!(self, Self::Replay { .. }) {
+            return match self.read_scope(capability.holder(), capability)? {
+                Ok(scope) => scope.read_entry(vid, None),
+                Err(refusal) => Ok(Err(refusal)),
+            };
+        }
+        Book::read_entry(self, capability, vid)
+    }
 }
 
 /// Helpers that resolve a report's defaults must keep the authorization

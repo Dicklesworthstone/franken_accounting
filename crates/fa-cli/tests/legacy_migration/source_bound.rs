@@ -695,7 +695,13 @@ fn historical_timestamp_packages_replay_and_stage_original_approved_bytes() {
             16,
         )
         .unwrap());
-        let (entry, _) = fixture.open().read_entry(vid).unwrap().unwrap();
+        let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+        let (entry, _) = fixture
+            .open()
+            .read_entry(&read_cap, vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(entry.proposal, proposals[0]);
         assert_eq!(fixture.cash(None), "0.00 USD");
         fixture.finalize("historical-timestamp-finalize.plan");
@@ -770,7 +776,13 @@ fn exact_timestamp_packages_reject_mixed_or_wrong_timestamp_interpretations() {
         stage_group(&fixture, &package, &[0, 1], &approved);
         let first = &rows(data(&shown), "chunks")[0];
         let vid = VId(u128::from_str_radix(text(first, "entry_vid"), 16).unwrap());
-        let (entry, _) = fixture.open().read_entry(vid).unwrap().unwrap();
+        let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+        let (entry, _) = fixture
+            .open()
+            .read_entry(&read_cap, vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let fa_model::EntryOrigin::Migration {
             source_recorded_at_ns,
             ..

@@ -433,11 +433,19 @@ impl Book {
                 Ok(scenario) => scenario,
                 Err(refusal) => return Ok(Err(refusal)),
             };
+        // Current planner authority was admitted on source. As in scenario
+        // replay, the isolated store uses an embedded rehearsal capability;
+        // a delegation issued after the fork need not exist in old history.
+        let scratch_capability = scratch_capability(capability, &[Op::Read, Op::Post])?;
         let mut request = request.clone();
         if let Some(targets) = targets {
             request.specific_ids.clear();
             for &(vid, ordinal) in targets {
-                let Some((entry, _)) = scenario.book.read_entry(vid)? else {
+                let stored = match scenario.book.read_entry(&scratch_capability, vid)? {
+                    Ok(stored) => stored,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                let Some((entry, _)) = stored else {
                     return Ok(Err(invalid(
                         "a selected lot is absent from the scenario's isolated history",
                     )));
@@ -451,10 +459,6 @@ impl Book {
                 ));
             }
         }
-        // Current planner authority was admitted on source. As in scenario
-        // replay, the isolated store uses an embedded rehearsal capability;
-        // a delegation issued after the fork need not exist in old history.
-        let scratch_capability = scratch_capability(capability, &[Op::Read, Op::Post])?;
         let prepared =
             match scenario
                 .book

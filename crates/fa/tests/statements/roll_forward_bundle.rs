@@ -92,7 +92,15 @@ fn request(fixture: &Fixture, accounts: &[&str], units: &[UnitId]) -> fa::RollFo
 }
 
 fn reverse(fixture: &mut Fixture, target: fa_model::EntryRef, date: DateDay, key: &[u8]) -> Posted {
-    let (source, _) = fixture.book.read_entry(target.vid).unwrap().unwrap();
+    let (source, _) = fixture
+        .book
+        .read_entry(
+            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+            target.vid,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let mut legs = source.proposal.legs.clone();
     for leg in &mut legs {
         leg.side = match leg.side {

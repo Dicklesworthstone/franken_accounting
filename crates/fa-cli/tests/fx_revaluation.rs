@@ -430,7 +430,9 @@ impl Fixture {
     fn entry(&self, vid: &str) -> Entry {
         let keys = BookKeys::load(&self.book.join("book.keys")).unwrap();
         let book = Book::open_dir(&self.book, keys, Entropy::production()).unwrap();
-        book.read_entry(VId(u128::from_str_radix(vid, 16).unwrap()))
+        let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
+        book.read_entry(&read_cap, VId(u128::from_str_radix(vid, 16).unwrap()))
+            .unwrap()
             .unwrap()
             .unwrap()
             .0
@@ -2258,6 +2260,7 @@ fn entity_revaluations_share_one_account_batch_and_replay_offline() {
         {
             let keys = BookKeys::load(&f.book.join("book.keys")).unwrap();
             let book = Book::open_dir(&f.book, keys, Entropy::production()).unwrap();
+            let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
             let sequence = integer(data(&promoted), "recorded_at");
             let amounts = BTreeMap::from([("A", 1000), ("B", 750)].map(|(code, delta)| {
                 (
@@ -2267,7 +2270,8 @@ fn entity_revaluations_share_one_account_batch_and_replay_offline() {
             }));
             for (entry, scope) in staged.iter().zip(scopes) {
                 let vid = VId(u128::from_str_radix(entry, 16).unwrap());
-                let (posted, recorded_at) = book.read_entry(vid).unwrap().unwrap();
+                let (posted, recorded_at) =
+                    book.read_entry(&read_cap, vid).unwrap().unwrap().unwrap();
                 assert_eq!(i128::from(recorded_at.0), sequence);
                 let expected = VId(u128::from_str_radix(text(scope, "entity"), 16).unwrap());
                 assert_eq!(posted.proposal.legs[0].amount.mantissa, amounts[&expected]);

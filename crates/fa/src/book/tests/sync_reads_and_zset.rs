@@ -4207,3 +4207,228 @@ fn doctrine_8_gates_all_five_mission_53_migrated_book_reads() {
         head
     );
 }
+
+#[test]
+fn doctrine_8_gates_mission_54_read_entry() {
+    let units = UnitRegistry::embedded().unwrap();
+    let usd = units.lookup("USD").unwrap();
+    let calendar = FiscalCalendar::monthly("cal", 1, 1).unwrap();
+    let book_id = Id128([0x54; 16]);
+    let principal = VId(1);
+    let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+    let spec = BookSpec {
+        book_id,
+        name: "Mission 54 Doctrine 8".into(),
+        base_unit: usd,
+        calendar,
+        time_zone_policy: None,
+        entities: Vec::new(),
+        opening_date: Some(DateDay::from_ymd(2026, 1, 1).unwrap()),
+    };
+    let mut book = Book::create_memory(
+        BookKeys::for_development(0x54),
+        spec,
+        Entropy::deterministic(0x54),
+    )
+    .unwrap();
+    let admin = Capability::embedded(
+        principal,
+        &["schema_change", "close", "reopen", "post", "read", "draft"],
+    )
+    .unwrap();
+    book.install_chart(
+        &[
+            AccountSpec {
+                code: "1000".into(),
+                name: "Cash".into(),
+                account_type: fa_model::AccountType::ASSET.0,
+                normal_balance: 0,
+                is_leaf: true,
+                unit_policy: UnitPolicy::Single(usd),
+                parent_code: None,
+                limit: None,
+            },
+            AccountSpec {
+                code: "4000".into(),
+                name: "Revenue".into(),
+                account_type: fa_model::AccountType::REVENUE.0,
+                normal_balance: 1,
+                is_leaf: true,
+                unit_policy: UnitPolicy::Single(usd),
+                parent_code: None,
+                limit: None,
+            },
+        ],
+        principal,
+        DateDay::from_ymd(2026, 1, 1).unwrap(),
+        b"m54-chart",
+        &admin,
+    )
+    .unwrap()
+    .unwrap();
+    book.create_periods(2026, principal, &admin)
+        .unwrap()
+        .unwrap();
+    let opened = book
+        .transition_period(
+            "FY2026-P03",
+            fa_time::PeriodTransition::Open,
+            principal,
+            1,
+            b"m54-open-p03",
+            &admin,
+        )
+        .unwrap()
+        .unwrap();
+    let earlier_seq = book.head().unwrap();
+    let doc = fa_journal::Document {
+        book_id,
+        kind: 1,
+        mime: "text/plain".into(),
+        grade: 3,
+        retrieved_by: principal,
+        bytes: b"mission 54 invoice".to_vec(),
+    };
+    book.add_document(&doc).unwrap().unwrap();
+    let cash = account_vid(book_id, "1000");
+    let rev = account_vid(book_id, "4000");
+    let legs = vec![
+        LegPayload::simple(Side::Debit, cash, Amount::new(usd, 10_000)),
+        LegPayload::simple(Side::Credit, rev, Amount::new(usd, 10_000)),
+    ];
+    let proposal = EntryPayload {
+        schema_minor: fa_model::entry::SCHEMA_MINOR,
+        book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::ORIGINAL,
+        effective_date: day,
+        document_date: Some(day),
+        description: book.seal_text("m54 sale").unwrap(),
+        effective_period: None,
+        unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+        legs,
+        control: None,
+        base_totals: None,
+        idempotency_key: b"m54-sale".to_vec(),
+        origin: EntryOrigin::Intent {
+            intent_oid: Oid([0x54; 32]),
+            intent_kind: 1,
+        },
+        principal_ref: principal,
+        session_ref: None,
+        evidence: vec![doc.evidence_ref(1)],
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        tags: Vec::new(),
+        extensions: Vec::new(),
+    };
+    let posted = book
+        .post(fa_journal::PostRequest {
+            proposal,
+            approvals: Vec::new(),
+            plan_certificate: None,
+            capability: admin.clone(),
+        })
+        .unwrap()
+        .unwrap();
+    let entry_vid = posted.entry_ref().vid;
+    let entry_digest = posted.entry_ref().entry_digest;
+    let draft_branch = fa_model::draft_branch(book_id, "m54-draft");
+
+    let read_cap = Capability::embedded(principal, &["read"]).unwrap();
+    let post_only_cap = Capability::embedded(principal, &["post"]).unwrap();
+    let close_only_cap = Capability::embedded(principal, &["close"]).unwrap();
+    let p03_read_cap = read_cap.clone().for_periods(&["FY2026-P03"]).unwrap();
+    let acct_read_cap = read_cap.clone().for_accounts(&["1000"]).unwrap();
+    let capped_read_cap = read_cap.clone().known_at_most(earlier_seq);
+    let draft_read_cap = read_cap.clone().on_branch(draft_branch).unwrap();
+    let draft_post_cap = post_only_cap.clone().on_branch(draft_branch).unwrap();
+    let capped_post_cap = post_only_cap.clone().known_at_most(earlier_seq);
+    let narrow_acct_post_cap = post_only_cap.clone().for_accounts(&["1000"]).unwrap();
+    let other_period_post_cap = post_only_cap.clone().for_periods(&["FY2026-P02"]).unwrap();
+
+    // 1. Book::read_entry refuses missing `read`, scope caveats, historical pin, and branch confinement.
+    for denied in [
+        &post_only_cap,
+        &p03_read_cap,
+        &acct_read_cap,
+        &capped_read_cap,
+        &draft_read_cap,
+    ] {
+        assert_eq!(
+            book.read_entry(denied, entry_vid)
+                .unwrap()
+                .unwrap_err()
+                .code,
+            "FA-REF-011"
+        );
+    }
+    let (entry, recorded_at) = book
+        .read_entry(&read_cap, entry_vid)
+        .unwrap()
+        .unwrap()
+        .expect("whole-book reader observes entry");
+    assert_eq!(entry.entry_digest, entry_digest);
+    assert_eq!(recorded_at, posted.recorded_at());
+
+    // 2. Book::read_posting_target enforces Op::Post, trunk/HEAD, and metadata scope before decode.
+    for denied in [&read_cap, &draft_post_cap, &capped_post_cap] {
+        assert_eq!(
+            book.read_posting_target(denied, entry_vid)
+                .unwrap()
+                .unwrap_err()
+                .code,
+            "FA-REF-011"
+        );
+    }
+    assert!(
+        book.read_posting_target(&narrow_acct_post_cap, entry_vid)
+            .unwrap()
+            .unwrap()
+            .is_none(),
+        "out-of-account posting target must look absent without decoding"
+    );
+    assert!(
+        book.read_posting_target(&other_period_post_cap, entry_vid)
+            .unwrap()
+            .unwrap()
+            .is_none(),
+        "out-of-period posting target must look absent without decoding"
+    );
+    let target = book
+        .read_posting_target(&post_only_cap, entry_vid)
+        .unwrap()
+        .unwrap()
+        .expect("Post-only trunk capability resolves in-scope target without Read");
+    assert_eq!(target.entry_digest, entry_digest);
+
+    // 3. Book::period_control_record enforces Close/Reopen authority and rejects non-control vids.
+    assert_eq!(
+        book.period_control_record(&read_cap, fa_time::PeriodTransition::Open, &opened)
+            .unwrap()
+            .unwrap_err()
+            .code,
+        "FA-REF-011"
+    );
+    let (ctrl_digest, ctrl_seq) = book
+        .period_control_record(&close_only_cap, fa_time::PeriodTransition::Open, &opened)
+        .unwrap()
+        .unwrap();
+    let (ctrl_entry, expected_seq) = book
+        .read_entry(&read_cap, opened.control_entry)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(ctrl_digest, ctrl_entry.entry_digest);
+    assert_eq!(ctrl_seq, expected_seq);
+
+    // Planted negative: a fabricated Transitioned pointing at a monetary entry is rejected.
+    let mut forged = opened.clone();
+    forged.control_entry = entry_vid;
+    assert!(
+        book.period_control_record(&close_only_cap, fa_time::PeriodTransition::Open, &forged)
+            .is_err(),
+        "period_control_record must reject non-PeriodControl targets"
+    );
+}

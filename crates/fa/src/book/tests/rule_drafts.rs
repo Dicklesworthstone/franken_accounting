@@ -94,7 +94,8 @@ fn fixture_with_rule(source_rule: &str) -> Fixture {
             instrument: None,
         }],
         evidence: book
-            .read_entry(source)
+            .read_entry(&Capability::embedded(VId(1), &["read"]).unwrap(), source)
+            .unwrap()
             .unwrap()
             .unwrap()
             .0
@@ -273,7 +274,15 @@ fn post_only_rule_sources_preserve_identity_and_promote_exact_reviewed_effects()
         .unwrap()
         .unwrap();
     assert_eq!(promoted.entries.len(), 1);
-    let (published, at) = f.book.read_entry(promoted.entries[0].vid).unwrap().unwrap();
+    let (published, at) = f
+        .book
+        .read_entry(
+            &Capability::embedded(VId(1), &["read"]).unwrap(),
+            promoted.entries[0].vid,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(published, reviewed);
     assert_eq!(at, promoted.recorded_at);
 }
@@ -603,8 +612,14 @@ fn post_only_automatic_group_preserves_keys_retries_and_independent_promotion() 
         .unwrap()
         .unwrap();
     assert_eq!(promoted.entries.len(), reviewed.len());
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
     for (published, expected) in promoted.entries.iter().zip(&reviewed) {
-        let (entry, at) = f.book.read_entry(published.vid).unwrap().unwrap();
+        let (entry, at) = f
+            .book
+            .read_entry(&reader, published.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(&entry, expected);
         assert_eq!(at, promoted.recorded_at);
     }
@@ -821,5 +836,11 @@ fn retained_automatic_draft_refuses_a_new_matching_rule_without_partial_promotio
         &proposal.principal_ref.0.to_le_bytes(),
         &proposal.idempotency_key,
     );
-    assert!(f.book.read_entry(target).unwrap().is_none());
+    assert!(
+        f.book
+            .read_entry(&Capability::embedded(VId(1), &["read"]).unwrap(), target)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
 }

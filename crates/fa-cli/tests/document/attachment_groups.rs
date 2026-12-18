@@ -231,10 +231,11 @@ impl Fixture {
 fn attachment_groups_preserve_order_native_identities_and_durable_evidence() {
     let fixture = Fixture::new(2);
     let mut book = fixture.open();
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     let original = fixture
         .targets()
         .iter()
-        .map(|entry| book.read_entry(vid(entry)).unwrap())
+        .map(|entry| book.read_entry(&read_cap, vid(entry)).unwrap().unwrap())
         .collect::<Vec<_>>();
     let before = book.head().unwrap().0;
     let targets = vec![
@@ -310,9 +311,11 @@ fn attachment_groups_preserve_order_native_identities_and_durable_evidence() {
     drop(book);
     let reopened = fixture.open();
     assert_eq!(reopened.head().unwrap().0, before + 2);
-    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
     for (index, (entry, digest)) in fixture.entries.iter().enumerate() {
-        assert_eq!(reopened.read_entry(vid(entry)).unwrap(), original[index]);
+        assert_eq!(
+            reopened.read_entry(&read_cap, vid(entry)).unwrap().unwrap(),
+            original[index]
+        );
         let explanation = reopened
             .explain_entry_evidence(&read_cap, vid(entry))
             .unwrap()

@@ -141,13 +141,19 @@ fn postfork_holder_bound_reader_reads_only_replay_data_without_importing_authori
     assert_eq!(scope.capability().commitment().unwrap(), reader_commitment);
     assert_eq!(scope.capability().possession(), f.reader.possession());
     assert_eq!(scope.capability().holder(), HOLDER);
+    let embedded = Capability::embedded(HOLDER, &["read"]).unwrap();
     assert_eq!(
         scope.read_entry(f.original, None).unwrap().unwrap(),
-        f.replay.read_entry(f.original).unwrap()
+        f.replay.read_entry(&embedded, f.original).unwrap().unwrap()
     );
     assert!(scope.read_entry(f.later, None).unwrap().unwrap().is_none());
-    assert!(f.source.read_entry(f.later).unwrap().is_some());
-    let embedded = Capability::embedded(HOLDER, &["read"]).unwrap();
+    assert!(
+        f.source
+            .read_entry(&embedded, f.later)
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
     let balance = scope.trial_balance_at(&periods, None).unwrap().unwrap();
     assert_eq!(
         balance,

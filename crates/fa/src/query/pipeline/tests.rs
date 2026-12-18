@@ -269,6 +269,7 @@ fn lineage_period_control_targets_match_the_independent_source_set() {
         .unwrap();
     let later = f.post(f.proposal("next-month", "2026-04-01", f.usd, "ar", "sales", 320));
     let at = f.book.head().unwrap();
+    let reader = cap(&["read"]);
     for (vid, class, date) in [
         (f.chart_control, EntryClass::SCHEMA_CONTROL, "2026-03-01"),
         (f.march_control, EntryClass::PERIOD_CONTROL, "2026-03-01"),
@@ -280,7 +281,7 @@ fn lineage_period_control_targets_match_the_independent_source_set() {
         ),
         (later.vid, EntryClass::ORIGINAL, "2026-04-01"),
     ] {
-        let (entry, seq) = f.book.read_entry(vid).unwrap().unwrap();
+        let (entry, seq) = f.book.read_entry(&reader, vid).unwrap().unwrap().unwrap();
         assert_eq!(entry.proposal.class, class);
         assert_eq!(entry.proposal.effective_date, day(date));
         assert!(seq <= at);

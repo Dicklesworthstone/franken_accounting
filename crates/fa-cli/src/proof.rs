@@ -229,7 +229,7 @@ pub(crate) fn proof_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let Some((stored_entry, _)) = book.read_entry(entry_vid)? else {
+        let Some((stored_entry, _)) = book.read_entry(&capability, entry_vid)?? else {
             return Err(usage(
                 format!("entry {:032x} is not in this book", entry_vid.0),
                 EXAMPLE,

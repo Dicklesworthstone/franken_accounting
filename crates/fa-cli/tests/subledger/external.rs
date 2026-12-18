@@ -308,13 +308,26 @@ fn external_feed_scenario_keeps_reviewed_sources_and_delivery_claims_off_trunk()
     );
     let vid = fgdb_types::VId(u128::from_str_radix(&text(&planned, "entry"), 16).unwrap());
     {
+        let read_cap = scenario_read_cap();
         let mut source = open_scenario_source(&f);
-        assert!(source.read_entry(vid).unwrap().is_none());
+        assert!(
+            source
+                .read_entry(&read_cap, vid)
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
         let materialized = source
-            .materialize_scenario(&scenario_read_cap(), "feed-forecast")
+            .materialize_scenario(&read_cap, "feed-forecast")
             .unwrap()
             .unwrap();
-        let entry = materialized.book.read_entry(vid).unwrap().unwrap().0;
+        let entry = materialized
+            .book
+            .read_entry(&read_cap, vid)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .0;
         assert_eq!(entry.proposal.legs.len(), 2);
         assert!(
             entry
@@ -402,9 +415,10 @@ fn external_feed_scenario_batch_is_atomic_and_retries_its_original_source_prefix
     assert_eq!(original.get("rehearsed"), Some(&Json::Bool(true)));
     assert_eq!(f.head(), (before + 1).to_string());
     {
+        let read_cap = scenario_read_cap();
         let mut source = open_scenario_source(&f);
         let scenario = source
-            .materialize_scenario(&scenario_read_cap(), "feed-batch")
+            .materialize_scenario(&read_cap, "feed-batch")
             .unwrap()
             .unwrap();
         assert_eq!(scenario.view.intents.len(), 2);
@@ -418,8 +432,21 @@ fn external_feed_scenario_batch_is_atomic_and_retries_its_original_source_prefix
         );
         for member in rows(&original, "members") {
             let vid = fgdb_types::VId(u128::from_str_radix(&text(member, "entry"), 16).unwrap());
-            assert!(source.read_entry(vid).unwrap().is_none());
-            assert!(scenario.book.read_entry(vid).unwrap().is_some());
+            assert!(
+                source
+                    .read_entry(&read_cap, vid)
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(
+                scenario
+                    .book
+                    .read_entry(&read_cap, vid)
+                    .unwrap()
+                    .unwrap()
+                    .is_some()
+            );
         }
     }
     scenario_amounts(&f, "feed-batch", "2.00 USD");

@@ -931,7 +931,13 @@ fn manual_sweep_preserves_progress_at_executor_expiry_without_advancing_index() 
         .unwrap()
         .unix_ns();
     certificate_tick(&mut book, anchor, true);
-    let mut proposal = book.read_entry(rent).unwrap().unwrap().0.proposal;
+    let mut proposal = book
+        .read_entry(&Capability::embedded(VId(1), &["read"]).unwrap(), rent)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .0
+        .proposal;
     proposal.class = EntryClass::PENDING;
     proposal.idempotency_key = b"finite-executor-hold".to_vec();
     proposal.pending = Some(fa_model::Pending {

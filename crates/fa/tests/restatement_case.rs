@@ -1025,7 +1025,11 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         case.transitions.last().map(|t| (t.from, t.to)),
         Some((Some(CaseState::Approved), CaseState::Posted))
     );
-    let (entry, recorded_at) = book.read_entry(case.posted[0].entry).unwrap().unwrap();
+    let (entry, recorded_at) = book
+        .read_entry(&reader, case.posted[0].entry)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(recorded_at, posted.recorded_at, "one commit");
     assert_eq!(
         entry.proposal.proposal_digest().unwrap(),
@@ -1499,7 +1503,11 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
         .is_err(),
         "one changed bundle byte cannot verify as the disclosed comparison"
     );
-    let (disclose_entry, _) = book.read_entry(disclosed.control_entry).unwrap().unwrap();
+    let (disclose_entry, _) = book
+        .read_entry(&read, disclosed.control_entry)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     expected_case.disclosure_document = Some(note.oid());
     expected_case.disclosure_digest = Some(disclose_entry.entry_digest);
     let statement_bytes = statement_before.canonical_bytes().unwrap();
@@ -1666,7 +1674,11 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
     let mut target = entry.entry_ref(posted.case.posted[0].entry);
     for (offset, expected_total, expected_movement) in [(0, 0, -50_000), (1, 50_000, 50_000)] {
         let effective = day(2026, 2, 13 + offset);
-        let (original, _) = book.read_entry(target.vid).unwrap().unwrap();
+        let (original, _) = book
+            .read_entry(&reader, target.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let mut reversal = original.proposal.clone();
         reversal.class = EntryClass::REVERSAL;
         reversal.principal_ref = PRINCIPAL;
@@ -2071,7 +2083,8 @@ fn a_revision_case_revises_a_closed_periods_posting_through_its_post() {
     let posted = book.post_case(poster, 1, date, b"post").unwrap().unwrap();
     assert_eq!(posted.case.state, CaseState::Posted);
     let (revision, _) = book
-        .read_entry(posted.case.posted[0].entry)
+        .read_entry(&reader, posted.case.posted[0].entry)
+        .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -2399,7 +2412,8 @@ fn a_restatement_case_restates_a_locked_periods_posting_under_independent_approv
     let posted = book.post_case(poster, 1, date, b"post").unwrap().unwrap();
     assert_eq!(posted.case.state, CaseState::Posted);
     let (restatement, _) = book
-        .read_entry(posted.case.posted[0].entry)
+        .read_entry(&reader, posted.case.posted[0].entry)
+        .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(restatement.proposal.class, EntryClass::RESTATEMENT);
@@ -2740,7 +2754,8 @@ fn a_policy_change_retrospective_case_restates_a_locked_periods_posting_under_in
         .unwrap();
     assert_eq!(posted.case.state, CaseState::Posted);
     let (restatement, _) = book
-        .read_entry(posted.case.posted[0].entry)
+        .read_entry(&reader, posted.case.posted[0].entry)
+        .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(restatement.proposal.class, EntryClass::RESTATEMENT);

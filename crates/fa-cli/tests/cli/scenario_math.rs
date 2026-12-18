@@ -256,7 +256,8 @@ fn large_scenario_plan_survives_reopen_retry_and_historical_certified_replay() -
         assert_eq!(view.intents.len(), 1);
         assert!(view.intents[0].intent.canonical_bytes().unwrap().len() > 16_384);
         let (control, _) = reopened
-            .read_entry(view.intents[0].record)
+            .read_entry(&reader, view.intents[0].record)
+            .unwrap()
             .unwrap()
             .unwrap();
         assert!(

@@ -290,7 +290,12 @@ fn retained_rate_values_a_real_invoice_without_revaluing_history() {
     }));
     let before_post = f.book.head().unwrap();
     let posted = f.book.post(post_request(valued.clone())).unwrap().unwrap();
-    let (entry, recorded_at) = f.book.read_entry(posted.entry_ref().vid).unwrap().unwrap();
+    let (entry, recorded_at) = f
+        .book
+        .read_entry(&cap(&["read"]), posted.entry_ref().vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(recorded_at, posted.recorded_at());
     assert_eq!(entry.proposal, valued);
     let historical = f.activity(Some(posted.recorded_at()));

@@ -1571,7 +1571,12 @@ fn functional_income_preserves_actual_closing_source_reversals_and_closing_perio
         .unwrap()
         .unwrap()
         .entry_ref();
-    let (original, _) = fixture.book.read_entry(closing.vid).unwrap().unwrap();
+    let (original, _) = fixture
+        .book
+        .read_entry(&read, closing.vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(original.proposal.class, EntryClass::CLOSING);
     assert!(!original.proposal.extensions.is_empty());
     let certified = fixture
@@ -1599,7 +1604,12 @@ fn functional_income_preserves_actual_closing_source_reversals_and_closing_perio
         (b"undo-functional-source".as_slice(), 10_000, 2_000),
         (b"restore-functional-source".as_slice(), 8_000, 0),
     ] {
-        let (source, _) = fixture.book.read_entry(target.vid).unwrap().unwrap();
+        let (source, _) = fixture
+            .book
+            .read_entry(&read, target.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let mut legs = source.proposal.legs.clone();
         for leg in &mut legs {
             leg.side = if leg.side == Side::Debit {

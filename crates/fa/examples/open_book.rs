@@ -176,7 +176,12 @@ fn run() -> Result<(), BookError> {
                 posted.recorded_at(),
                 posted.period()
             );
-            if let Some((entry, _)) = book.read_entry(r.vid)? {
+            let read_cap = Capability::embedded(principal, &["read"])
+                .map_err(|e| BookError::Runtime(e.to_string()))?;
+            if let Some((entry, _)) = book
+                .read_entry(&read_cap, r.vid)?
+                .map_err(|r| BookError::Runtime(r.to_string()))?
+            {
                 println!(
                     "read back: {} legs, class {:?}, digests verified",
                     entry.proposal.legs.len(),

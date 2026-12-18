@@ -174,11 +174,14 @@ impl Book {
                 Ok(proof) => proof,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-        let citation =
-            match select_citation(book, request, self.read_entry(request.entry)?, &inclusion)? {
-                Ok(citation) => citation,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
+        let stored_entry = match self.read_entry(capability, request.entry)? {
+            Ok(found) => found,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let citation = match select_citation(book, request, stored_entry, &inclusion)? {
+            Ok(citation) => citation,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         let disclosed = match self.export_document_disclosure(
             capability,
             &request.document,

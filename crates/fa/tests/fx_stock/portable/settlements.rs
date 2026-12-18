@@ -125,7 +125,12 @@ fn pay(
 }
 
 fn undo(fixture: &mut Fixture, target: EntryRef, key: &[u8], effective: DateDay) -> EntryRef {
-    let (entry, _) = fixture.book.read_entry(target.vid).unwrap().unwrap();
+    let (entry, _) = fixture
+        .book
+        .read_entry(&cap(&["read"]), target.vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let mut proposal = entry.proposal.clone();
     proposal.class = EntryClass::REVERSAL;
     proposal.idempotency_key = key.to_vec();

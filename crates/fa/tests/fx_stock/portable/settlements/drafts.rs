@@ -213,7 +213,14 @@ fn foreign_draft_review_preserves_carrying_reports_and_original_trunk() {
             original_items
         );
         for entry in &rehearsal.batch.entries {
-            assert!(fixture.book.read_entry(entry.vid).unwrap().is_none());
+            assert!(
+                fixture
+                    .book
+                    .read_entry(&read_cap, entry.vid)
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
         }
 
         let promoted = fixture
@@ -314,7 +321,14 @@ fn foreign_draft_review_refuses_current_drift_but_replays_the_certified_prefix()
             original
         );
         for entry in &certified.report.entries {
-            assert!(fixture.book.read_entry(entry.vid).unwrap().is_none());
+            assert!(
+                fixture
+                    .book
+                    .read_entry(&read_cap, entry.vid)
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
         }
         assert_eq!(
             fixture

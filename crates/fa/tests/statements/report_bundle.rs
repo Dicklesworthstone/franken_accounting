@@ -926,7 +926,15 @@ fn native_offline_income_excludes_real_closing_but_keeps_source_reversals_and_ad
     close_year(&mut fixture);
     // Closing is not itself reversible. Correct its underlying expense in a
     // lawful Normal period and include the resulting unclosed earnings.
-    let (source, _) = fixture.book.read_entry(expense.vid).unwrap().unwrap();
+    let (source, _) = fixture
+        .book
+        .read_entry(
+            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+            expense.vid,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let mut legs = source.proposal.legs.clone();
     for leg in &mut legs {
         leg.side = if leg.side == Side::Debit {
@@ -993,7 +1001,12 @@ fn native_offline_income_excludes_real_closing_but_keeps_source_reversals_and_ad
     }
     // Reverse the reversal as well. Its target has the kernel's target-derived
     // identity, not the caller's original key-derived Entry identity.
-    let (source, _) = fixture.book.read_entry(reversed.vid).unwrap().unwrap();
+    let (source, _) = fixture
+        .book
+        .read_entry(&read_cap, reversed.vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let mut legs = source.proposal.legs.clone();
     for leg in &mut legs {
         leg.side = if leg.side == Side::Debit {
@@ -1318,7 +1331,12 @@ fn resealed_statement_forgeries_and_missing_authenticated_records_are_refused() 
             "accepted legacy {corruption} forgery"
         );
     }
-    let (source, _) = fixture.book.read_entry(sale.vid).unwrap().unwrap();
+    let (source, _) = fixture
+        .book
+        .read_entry(&read_cap, sale.vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let source = source.encode().unwrap();
     let locations: Vec<_> = produced
         .bundle

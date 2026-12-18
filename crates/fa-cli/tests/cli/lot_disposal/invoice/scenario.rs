@@ -24,15 +24,19 @@ fn args(evidence: &str, number: &str, scenario: &str, lines: &[&str]) -> Vec<Str
 
 fn group_entries(book: &Path, name: &str, output: &Json) -> Vec<Entry> {
     let mut owner = open(book);
-    let materialized = owner
-        .materialize_scenario(&read_cap(), name)
-        .unwrap()
-        .unwrap();
+    let read = read_cap();
+    let materialized = owner.materialize_scenario(&read, name).unwrap().unwrap();
     arr(output, "members")
         .iter()
         .map(|member| {
             let entry = VId(u128::from_str_radix(text(member, "entry"), 16).unwrap());
-            materialized.book.read_entry(entry).unwrap().unwrap().0
+            materialized
+                .book
+                .read_entry(&read, entry)
+                .unwrap()
+                .unwrap()
+                .unwrap()
+                .0
         })
         .collect()
 }
@@ -76,11 +80,12 @@ fn assert_group(book: &Path, name: &str, output: &Json, sale: &str, cost: &str, 
         text(output, "control_entry")
     );
     assert_eq!(basis.scenario.unwrap().ordinal as usize, first + 2);
+    let read = read_cap();
     for (index, member) in arr(output, "members").iter().enumerate() {
         assert_eq!(int(member, "ordinal"), Some((first + index + 1) as i128));
         let vid = VId(u128::from_str_radix(text(member, "entry"), 16).unwrap());
         assert!(
-            owner.read_entry(vid).unwrap().is_none(),
+            owner.read_entry(&read, vid).unwrap().unwrap().is_none(),
             "a hypothetical invoice member escaped onto trunk"
         );
     }
@@ -397,9 +402,10 @@ fn foreign_scenario_inventory_invoice_keeps_native_cost_and_retries_after_cash_a
         .unwrap()
         .intents;
     assert_eq!(retained[0].record, retained[1].record);
+    let read = read_cap();
     for member in arr(&original, "members") {
         let vid = VId(u128::from_str_radix(text(member, "entry"), 16).unwrap());
-        assert!(owner.read_entry(vid).unwrap().is_none());
+        assert!(owner.read_entry(&read, vid).unwrap().unwrap().is_none());
     }
     drop(owner);
 
@@ -464,13 +470,15 @@ fn foreign_scenario_inventory_invoice_keeps_native_cost_and_retries_after_cash_a
     ));
     let receipt_vid = VId(u128::from_str_radix(text(&receipt, "entry"), 16).unwrap());
     let mut owner = open(&book);
+    let read = read_cap();
     let materialized = owner
-        .materialize_scenario(&read_cap(), "foreign-stock")
+        .materialize_scenario(&read, "foreign-stock")
         .unwrap()
         .unwrap();
     let receipt_entry = materialized
         .book
-        .read_entry(receipt_vid)
+        .read_entry(&read, receipt_vid)
+        .unwrap()
         .unwrap()
         .unwrap()
         .0;
@@ -490,7 +498,13 @@ fn foreign_scenario_inventory_invoice_keeps_native_cost_and_retries_after_cash_a
         .unwrap();
     assert_eq!(realized.amount.mantissa, 9_000);
     assert_eq!(realized.side, Side::Credit);
-    assert!(owner.read_entry(receipt_vid).unwrap().is_none());
+    assert!(
+        owner
+            .read_entry(&read, receipt_vid)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     drop(materialized);
     drop(owner);
 
@@ -776,12 +790,20 @@ fn service_scenario_invoice_does_not_reuse_a_real_invoice_identity() -> std::io:
         .unwrap();
     assert_eq!(view.intents.len(), 1);
     let entry = VId(u128::from_str_radix(text(&hypothetical, "entry"), 16).unwrap());
-    assert!(owner.read_entry(entry).unwrap().is_none());
+    let read = read_cap();
+    assert!(owner.read_entry(&read, entry).unwrap().unwrap().is_none());
     let scenario = owner
-        .materialize_scenario(&read_cap(), "service-forecast")
+        .materialize_scenario(&read, "service-forecast")
         .unwrap()
         .unwrap();
-    assert!(scenario.book.read_entry(entry).unwrap().is_some());
+    assert!(
+        scenario
+            .book
+            .read_entry(&read, entry)
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
     Ok(())
 }
 

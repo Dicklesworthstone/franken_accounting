@@ -1312,7 +1312,11 @@ fn posted_hold_adjustments_reconcile_partial_release_reversal_and_both_time_axes
     let (original, _) = f
         .layer
         .book
-        .read_entry(posted.entry_ref().vid)
+        .read_entry(
+            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+            posted.entry_ref().vid,
+        )
+        .unwrap()
         .unwrap()
         .unwrap();
     let mut reversal = original.proposal;

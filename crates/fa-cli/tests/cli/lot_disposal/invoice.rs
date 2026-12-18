@@ -89,11 +89,12 @@ fn refused(book: &Path, step: &str, args: &[String], exits: &[i32]) -> String {
 
 fn members(book: &Path, posted: &Json) -> Vec<(Entry, CommitSeq)> {
     let book = open(book);
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     arr(posted, "members")
         .iter()
         .map(|member| {
             let vid = VId(u128::from_str_radix(text(member, "vid"), 16).unwrap());
-            let (entry, at) = book.read_entry(vid).unwrap().unwrap();
+            let (entry, at) = book.read_entry(&read_cap, vid).unwrap().unwrap().unwrap();
             assert_eq!(int(posted, "recorded_at"), Some(i128::from(at.0)));
             (entry, at)
         })
@@ -746,10 +747,11 @@ fn post_only_agent_invoice_retries_preserve_reviewed_bytes_and_promotion_checks_
             ));
             assert_eq!(arr(&result, "entries").len(), 2);
             let owner = open(&book);
+            let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
             let mut actual = Vec::new();
             for (reference, expected) in arr(&result, "entries").iter().zip(&original) {
                 let vid = VId(u128::from_str_radix(reference.as_str().unwrap(), 16).unwrap());
-                let (entry, at) = owner.read_entry(vid).unwrap().unwrap();
+                let (entry, at) = owner.read_entry(&read_cap, vid).unwrap().unwrap().unwrap();
                 assert_eq!(entry, *expected);
                 assert_eq!(Some(i128::from(at.0)), int(&result, "recorded_at"));
                 actual.push((entry, at));

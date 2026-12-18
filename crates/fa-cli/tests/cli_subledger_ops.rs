@@ -4276,10 +4276,15 @@ fn accrue_defer_and_batch_post_through_the_post_path() -> std::io::Result<()> {
     ok(&["period", "open", "FY2026-P03", "--json"]);
     let ev = source_doc(&dir, &book);
     let keys = BookKeys::load(&book.join("book.keys")).unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let read = |vid: &str| {
         let handle = Book::open_dir(&book, keys.clone(), Entropy::production()).unwrap();
         let (entry, _) = handle
-            .read_entry(fgdb_types::VId(u128::from_str_radix(vid, 16).unwrap()))
+            .read_entry(
+                &read_cap,
+                fgdb_types::VId(u128::from_str_radix(vid, 16).unwrap()),
+            )
+            .unwrap()
             .unwrap()
             .expect("posted entry");
         entry

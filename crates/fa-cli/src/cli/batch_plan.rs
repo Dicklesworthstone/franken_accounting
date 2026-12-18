@@ -21,13 +21,18 @@ pub(super) type PriorEntries = BTreeMap<VId, Entry>;
 /// Otherwise only an earlier member can supply a target. No forward lookup or
 /// unchecked digest supplied by the caller is accepted here.
 pub(super) fn target_entry(
-    book: &Book,
+    book: &mut Book,
+    capability: &Capability,
     earlier: &PriorEntries,
     vid: VId,
 ) -> Result<Option<Entry>, Fail> {
+    if capability.branch().is_some()
+        && let Some(entry) = earlier.get(&vid)
+    {
+        return Ok(Some(entry.clone()));
+    }
     Ok(book
-        .read_entry(vid)?
-        .map(|(entry, _)| entry)
+        .read_posting_target(capability, vid)??
         .or_else(|| earlier.get(&vid).cloned()))
 }
 
@@ -134,7 +139,7 @@ pub(super) fn draft_entries(
     .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
     book.admit_current(capability)??;
     for target in targets {
-        if book.read_entry(target)?.is_none() {
+        if book.read_posting_target(capability, target)??.is_none() {
             let mut earlier = PriorEntries::new();
             for entry in book.draft_entries(capability, name)?? {
                 let vid = entry_vid(&entry)?;

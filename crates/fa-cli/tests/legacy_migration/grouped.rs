@@ -764,8 +764,9 @@ fn full_detail_declared_dmy_dates_bind_native_periods_and_replay_certified_activ
     assert_eq!(fixture.cash_at("FY2025-P05", None), "0.00 USD");
     {
         let book = fixture.open();
+        let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
         let vid = VId(u128::from_str_radix(text(may, "entry_vid"), 16).unwrap());
-        let (entry, _) = book.read_entry(vid).unwrap().unwrap();
+        let (entry, _) = book.read_entry(&read_cap, vid).unwrap().unwrap().unwrap();
         assert_eq!(entry.proposal.effective_date.render(), "2025-05-04");
         assert_eq!(
             entry.proposal.effective_period.as_ref().unwrap().code,

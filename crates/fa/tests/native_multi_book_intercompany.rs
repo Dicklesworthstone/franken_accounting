@@ -302,7 +302,12 @@ impl Ledger {
     }
 
     fn reverse(&mut self, key: &str, target: EntryRef, at: DateDay) {
-        let (entry, _) = self.book.read_entry(target.vid).unwrap().unwrap();
+        let (entry, _) = self
+            .book
+            .read_entry(&cap(&["read"]), target.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let mut proposal = entry.proposal;
         proposal.class = EntryClass::REVERSAL;
         proposal.effective_date = at;

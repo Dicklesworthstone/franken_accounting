@@ -71,7 +71,13 @@ fn payload_approvals_use_real_registered_keys_and_preserve_class_scope() {
     )
     .unwrap()
     .unwrap();
-    let mut proposal = book.read_entry(source).unwrap().unwrap().0.proposal;
+    let mut proposal = book
+        .read_entry(&Capability::embedded(VId(1), &["read"]).unwrap(), source)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .0
+        .proposal;
     proposal.idempotency_key = b"explicit-signed-scoped-post".to_vec();
     let mut wrong_class = proposal.clone();
     wrong_class.class = EntryClass::ADJUSTING;
@@ -205,7 +211,13 @@ fn scoped_entry_preflight_and_signed_approval_share_complete_payload_admission()
     )
     .unwrap()
     .unwrap();
-    let mut proposal = book.read_entry(source).unwrap().unwrap().0.proposal;
+    let mut proposal = book
+        .read_entry(&Capability::embedded(VId(1), &["read"]).unwrap(), source)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .0
+        .proposal;
     proposal.idempotency_key = b"departmental-signed-post".to_vec();
     let before = book.head().unwrap();
     book.admit_entry_approval(&capability, &proposal)
@@ -356,7 +368,13 @@ fn independently_valid_ed25519_signatures_do_not_make_a_shared_key_independent()
                 .unwrap();
             assert_eq!(rotated.generation, 1);
         }
-        let mut proposal = book.read_entry(source).unwrap().unwrap().0.proposal;
+        let mut proposal = book
+            .read_entry(&Capability::embedded(VId(1), &["read"]).unwrap(), source)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .0
+            .proposal;
         proposal.idempotency_key = b"independent-ed25519-approvals".to_vec();
         let mut approvals = Vec::new();
         for (principal, key, generation) in [
@@ -440,7 +458,13 @@ fn detached_approval_preparation_is_read_only_and_commit_preserves_the_exact_sig
     )
     .unwrap()
     .unwrap();
-    let proposal = book.read_entry(source).unwrap().unwrap().0.proposal;
+    let proposal = book
+        .read_entry(&Capability::embedded(VId(1), &["read"]).unwrap(), source)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .0
+        .proposal;
     let digest = proposal.proposal_digest().unwrap();
     let before = book.head().unwrap();
     let request = book
@@ -523,7 +547,8 @@ fn detached_approval_refuses_unadmitted_or_substituted_transcripts_without_writi
     let other_key = fa_notary::SigningKey::from_seed(&[233; 32]);
     let capability = Capability::embedded(principal, &["approve"]).unwrap();
     let digest = book
-        .read_entry(source)
+        .read_entry(&Capability::embedded(VId(1), &["read"]).unwrap(), source)
+        .unwrap()
         .unwrap()
         .unwrap()
         .0
@@ -634,7 +659,13 @@ fn detached_approval_rechecks_key_rotation_and_revocation_between_calls() {
         )
         .unwrap()
         .unwrap();
-        let proposal = book.read_entry(source).unwrap().unwrap().0.proposal;
+        let proposal = book
+            .read_entry(&Capability::embedded(VId(1), &["read"]).unwrap(), source)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .0
+            .proposal;
         let digest = proposal.proposal_digest().unwrap();
         let request = book
             .prepare_approval_signature(&capability, digest)

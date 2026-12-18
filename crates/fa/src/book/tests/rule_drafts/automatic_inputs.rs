@@ -107,8 +107,14 @@ fn private_automatic_inputs_preserve_member_identity_replay_and_exact_promotion(
         .unwrap()
         .unwrap();
     assert_eq!(promoted.entries.len(), 2);
+    let reader = Capability::embedded(VId(1), &["read"]).unwrap();
     for (published, expected) in promoted.entries.iter().zip(&reviewed) {
-        let (entry, at) = f.book.read_entry(published.vid).unwrap().unwrap();
+        let (entry, at) = f
+            .book
+            .read_entry(&reader, published.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(&entry, expected);
         assert_eq!(at, promoted.recorded_at);
     }

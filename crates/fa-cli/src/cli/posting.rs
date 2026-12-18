@@ -61,6 +61,7 @@ fn parse_settles(
     what: &str,
     ctx: &BookContext,
     book: &mut Book,
+    capability: &Capability,
     earlier: &batch_plan::PriorEntries,
     carrying_draft: Option<(&Capability, &str)>,
 ) -> Result<Vec<fa_model::Settlement>, Fail> {
@@ -79,7 +80,8 @@ fn parse_settles(
         let vid = parse_vid(req_str(item, "entry", &what)?, &format!("{what}.entry"))?;
         let target = match carrying_draft {
             Some((capability, name)) => book.draft_source_entry_ref(capability, name, vid)??,
-            None => batch_plan::target_entry(book, earlier, vid)?.map(|entry| entry.entry_ref(vid)),
+            None => batch_plan::target_entry(book, capability, earlier, vid)?
+                .map(|entry| entry.entry_ref(vid)),
         };
         let Some(target) = target else {
             return Err(if carrying_draft.is_some() {
@@ -135,6 +137,7 @@ fn parse_legs(
     doc: &Json,
     ctx: &BookContext,
     book: &mut Book,
+    capability: &Capability,
     earlier: &batch_plan::PriorEntries,
     carrying_draft: Option<(&Capability, &str)>,
 ) -> Result<Vec<(LegPayload, Option<u16>)>, Fail> {
@@ -202,7 +205,7 @@ fn parse_legs(
         };
         let mut leg = LegPayload::simple(side, account_vid(ctx.book_id, account), amount);
         leg.memo = memo;
-        leg.settles = parse_settles(l, &what, ctx, book, earlier, carrying_draft)?;
+        leg.settles = parse_settles(l, &what, ctx, book, capability, earlier, carrying_draft)?;
         // A leg names its legal entity (required in a multi-entity book)
         // and its counterparty by code; the kernel checks both exist
         // (plan §4.1, §4.5). Dimension ids ascend: entity 1, the registered
@@ -435,7 +438,28 @@ fn correction(
     let mut book = ctx.books.open_admitted(args, |book| {
         crate::fx::admit_intent_sources(book, &capability, &doc)
     })?;
-    let Some((target, _)) = book.read_entry(vid)? else {
+    let draft_name = args.flag("--draft");
+    let target = if let Some(name) = draft_name.filter(|_| capability.branch().is_some()) {
+        let effective_date = match doc.get("effective_date").and_then(Json::as_str) {
+            Some(date_s) => Some(DateDay::parse(date_s).map_err(|e| {
+                usage(
+                    format!("effective_date `{date_s}`: {e:?}"),
+                    "effective_date: \"YYYY-MM-DD\"",
+                )
+            })?),
+            None => None,
+        };
+        book.read_draft_reversal_source(
+            &capability,
+            name,
+            vid,
+            effective_date,
+            doc.get("effective_period").and_then(Json::as_str),
+        )??
+    } else {
+        book.read_posting_target(&capability, vid)??
+    };
+    let Some(target) = target else {
         return Err(usage(
             format!("reverse: no entry {:032x} in this book", vid.0),
             "fa entry show <vid> to check the identity",
@@ -460,11 +484,12 @@ fn correction(
             s(format!("replace:{:032x}", vid.0)),
         ));
     }
+    let empty_prior = batch_plan::PriorEntries::new();
     let BuiltPost {
         request: reversal_req,
         reversal_detail,
         ..
-    } = build_post_request(
+    } = build_post_request_with_prior(
         out,
         &mut book,
         args,
@@ -472,13 +497,15 @@ fn correction(
         reversal,
         who,
         capability.clone(),
+        &empty_prior,
+        draft_name,
     )?;
     let (_, reason) = reversal_detail
         .ok_or_else(|| Fail::Internal("a typed reversal was built without its reason".into()))?;
     let BuiltPost {
         request: mut replacement_req,
         ..
-    } = build_post_request(
+    } = build_post_request_with_prior(
         out,
         &mut book,
         args,
@@ -486,6 +513,8 @@ fn correction(
         &Json::Obj(fields),
         who,
         capability,
+        &empty_prior,
+        draft_name,
     )?;
     replacement_req
         .proposal
@@ -1473,7 +1502,7 @@ pub(super) fn build_post_request_with_prior(
             .into());
         }
         let vid = parse_vid(target_s, "reclassifies")?;
-        let Some(target) = batch_plan::target_entry(book, earlier, vid)? else {
+        let Some(target) = batch_plan::target_entry(book, &capability, earlier, vid)? else {
             return Err(usage(
                 format!("reclassifies: no entry {target_s} in this book"),
                 "fa entry show <vid> to check the identity",
@@ -1541,7 +1570,7 @@ pub(super) fn build_post_request_with_prior(
                 legs
             }
             (None, Some(_)) => {
-                let parsed = parse_legs(doc, &ctx, book, earlier, carrying_draft)?;
+                let parsed = parse_legs(doc, &ctx, book, &capability, earlier, carrying_draft)?;
                 if let Some(i) = parsed.iter().position(|(_, o)| o.is_some()) {
                     return Err(usage(
                         format!("legs[{i}]: `source_ordinal` belongs to a Resolution(Posts) only"),
@@ -1603,7 +1632,7 @@ pub(super) fn build_post_request_with_prior(
             .into());
         }
         let vid = parse_vid(target_s, field)?;
-        let Some(target) = batch_plan::target_entry(book, earlier, vid)? else {
+        let Some(target) = batch_plan::target_entry(book, &capability, earlier, vid)? else {
             return Err(usage(
                 format!("{field}: no entry {target_s} in this book"),
                 "fa entry show <vid> to check the identity",
@@ -1617,7 +1646,7 @@ pub(super) fn build_post_request_with_prior(
         target_date = Some(target.proposal.effective_date);
         target_period = target.proposal.effective_period.clone();
         target_evidence.clone_from(&target.proposal.evidence);
-        let parsed = parse_legs(doc, &ctx, book, earlier, carrying_draft)?;
+        let parsed = parse_legs(doc, &ctx, book, &capability, earlier, carrying_draft)?;
         if let Some(i) = parsed.iter().position(|(_, o)| o.is_some()) {
             return Err(usage(
                 format!("legs[{i}]: `source_ordinal` belongs to a Resolution(Posts) only"),
@@ -1667,19 +1696,17 @@ pub(super) fn build_post_request_with_prior(
             // grants no reusable Read authority to this Post-only capability.
             if let Some(target) = earlier.get(&vid) {
                 Some(target.clone())
-            } else if book.admit_draft_reversal_source(
-                &capability,
-                name,
-                vid,
-                supplied_date,
-                doc.get("effective_period").and_then(Json::as_str),
-            )?? {
-                book.read_entry(vid)?.map(|(entry, _)| entry)
             } else {
-                None
+                book.read_draft_reversal_source(
+                    &capability,
+                    name,
+                    vid,
+                    supplied_date,
+                    doc.get("effective_period").and_then(Json::as_str),
+                )??
             }
         } else {
-            batch_plan::target_entry(book, earlier, vid)?
+            batch_plan::target_entry(book, &capability, earlier, vid)?
         };
         let Some(target) = target else {
             return Err(usage(
@@ -1774,7 +1801,7 @@ pub(super) fn build_post_request_with_prior(
             )
         })?;
         let vid = parse_vid(target_s, "resolves")?;
-        let Some(hold) = batch_plan::target_entry(book, earlier, vid)? else {
+        let Some(hold) = batch_plan::target_entry(book, &capability, earlier, vid)? else {
             return Err(usage(
                 format!("resolves: no entry {target_s} in this book"),
                 "fa entry show <vid> to check the identity",
@@ -1891,7 +1918,7 @@ pub(super) fn build_post_request_with_prior(
                     }
                 }
                 let listed = if pairs.is_empty() {
-                    parse_legs(doc, &ctx, book, earlier, carrying_draft)?
+                    parse_legs(doc, &ctx, book, &capability, earlier, carrying_draft)?
                 } else {
                     Vec::new()
                 };
@@ -1978,7 +2005,7 @@ pub(super) fn build_post_request_with_prior(
                 disposition: None,
             });
         }
-        let parsed = parse_legs(doc, &ctx, book, earlier, carrying_draft)?;
+        let parsed = parse_legs(doc, &ctx, book, &capability, earlier, carrying_draft)?;
         if let Some(i) = parsed.iter().position(|(_, o)| o.is_some()) {
             return Err(usage(
                 format!("legs[{i}]: `source_ordinal` belongs to a Resolution(Posts) only"),

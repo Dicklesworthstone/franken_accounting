@@ -76,7 +76,7 @@ const NON_READ_BOOK_HELPERS: &[&str] = &[
 /// `impl Book` (`fa-zc5w`). Adding a new unscoped read fails the lint;
 /// removing/migrating an entry without deleting it from this list also fails
 /// the lint so the list can only shrink toward zero.
-const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &["head", "read_entry"];
+const LEGACY_UNSCOPED_BOOK_READS: &[&str] = &["head"];
 
 /// Strip comments and string/char literals while preserving line numbers so
 /// structural brace matching and signature scanning cannot be fooled by

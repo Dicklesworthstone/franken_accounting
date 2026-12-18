@@ -170,9 +170,14 @@ fn confined_automatic_qualified_inputs_rehearse_retry_and_promote_exact_effects(
         ],
     ));
     assert_eq!(arr(&promoted, "entries").len(), 2);
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     for (receipt, expected) in recorded.iter().zip(&reviewed) {
         let vid = fgdb_types::VId(u128::from_str_radix(text(receipt, "entry"), 16).unwrap());
-        let (actual, at) = open(&book).read_entry(vid).unwrap().unwrap();
+        let (actual, at) = open(&book)
+            .read_entry(&read_cap, vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(&actual, expected);
         assert_eq!(int(&promoted, "recorded_at"), Some(i128::from(at.0)));
     }

@@ -1112,7 +1112,11 @@ fn explicit_key_bootstrap_records_ticks_and_clean_stop_releases_the_timed_book()
         .unwrap()
         .unwrap()
         .expect("daemon journaled real TimeEvidence");
-    let (entry, _) = reopened.read_entry(tick.entry).unwrap().unwrap();
+    let (entry, _) = reopened
+        .read_entry(&reader, tick.entry)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(matches!(
         entry.proposal.control,
         Some(fa_model::ControlPayload::TimeTick {
@@ -2338,13 +2342,16 @@ fn token_sessions_through_fad_bind_each_request_to_its_holder() {
         fa::book::Book::open_dir(&book, keys, fa::book::Entropy::production()).expect("open book");
     let vid_a = fgdb_types::VId(u128::from_str_radix(&entry_a, 16).expect("entry_a vid"));
     let vid_b = fgdb_types::VId(u128::from_str_radix(&entry_b, 16).expect("entry_b vid"));
+    let reader = fa::Capability::embedded(fgdb_types::VId(1), &["read"]).expect("read cap");
     let (committed_a, _) = reopened
-        .read_entry(vid_a)
+        .read_entry(&reader, vid_a)
         .expect("read_entry a")
+        .expect("read_entry a admitted")
         .expect("entry a");
     let (committed_b, _) = reopened
-        .read_entry(vid_b)
+        .read_entry(&reader, vid_b)
         .expect("read_entry b")
+        .expect("read_entry b admitted")
         .expect("entry b");
     assert_eq!(
         committed_a.proposal.principal_ref,

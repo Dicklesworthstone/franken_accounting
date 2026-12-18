@@ -489,7 +489,9 @@ impl Fixture {
     fn entry(&self, vid: &str) -> Entry {
         let keys = BookKeys::load(&self.book.join("book.keys")).unwrap();
         let book = Book::open_dir(&self.book, keys, Entropy::production()).unwrap();
-        book.read_entry(VId(u128::from_str_radix(vid, 16).unwrap()))
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        book.read_entry(&read_cap, VId(u128::from_str_radix(vid, 16).unwrap()))
+            .unwrap()
             .unwrap()
             .unwrap()
             .0

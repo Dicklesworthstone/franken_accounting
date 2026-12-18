@@ -1023,7 +1023,8 @@ fn post_only_lot_review_workflow(law: &str) -> std::io::Result<()> {
     let vid = fgdb_types::VId(
         u128::from_str_radix(arr(&promoted, "entries")[0].as_str().unwrap(), 16).unwrap(),
     );
-    let (posted, at) = open().read_entry(vid).unwrap().unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let (posted, at) = open().read_entry(&read_cap, vid).unwrap().unwrap().unwrap();
     assert_eq!(posted, *reviewed_entry);
     assert_eq!(posted.proposal, *original.proposal());
     assert_eq!(Some(i128::from(at.0)), int(&promoted, "recorded_at"));
@@ -1196,9 +1197,10 @@ fn agent_lot_reviews_rehearse_in_a_draft_and_promote_with_original_bytes() -> st
         .filter_map(Json::as_str)
         .collect();
     assert_eq!(published, rehearsed);
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     for (vid, original) in arr(&promoted, "entries").iter().zip(&reviews) {
         let vid = fgdb_types::VId(u128::from_str_radix(vid.as_str().unwrap(), 16).unwrap());
-        let (entry, at) = open().read_entry(vid).unwrap().unwrap();
+        let (entry, at) = open().read_entry(&read_cap, vid).unwrap().unwrap().unwrap();
         assert_eq!(entry.proposal, *original.proposal());
         assert_eq!(Some(i128::from(at.0)), int(&promoted, "recorded_at"));
     }
@@ -1805,9 +1807,14 @@ fn inline_sales_and_lot_reviews_publish_exact_revenue_and_cost_together() -> std
             let keys = BookKeys::load(&book.join("book.keys")).unwrap();
             let reopened = Book::open_dir(&book, keys, Entropy::production()).unwrap();
             let usd = reopened.context().units.lookup("USD").unwrap();
+            let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
             for (index, member) in arr(&outcome, "members").iter().enumerate() {
                 let vid = fgdb_types::VId(u128::from_str_radix(text(member, "vid"), 16).unwrap());
-                let (entry, at) = reopened.read_entry(vid).unwrap().unwrap();
+                let (entry, at) = reopened
+                    .read_entry(&read_cap, vid)
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(i128::from(at.0), before_seq + 1);
                 if index == disposal_index {
                     assert_eq!(entry.proposal, *original.proposal());
@@ -1961,9 +1968,10 @@ fn a_post_only_confined_agent_drafts_sale_and_cost_for_independent_promotion() -
     };
     assert_eq!(int(&promoted, "recorded_at"), Some(before_seq + 1));
     assert_eq!(arr(&promoted, "entries").len(), 2);
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     for (reference, planned) in arr(&promoted, "entries").iter().zip(&retained.intents) {
         let vid = fgdb_types::VId(u128::from_str_radix(reference.as_str().unwrap(), 16).unwrap());
-        let (entry, at) = open().read_entry(vid).unwrap().unwrap();
+        let (entry, at) = open().read_entry(&read_cap, vid).unwrap().unwrap().unwrap();
         assert_eq!(entry, *planned.resolved_entry.as_ref().unwrap());
         assert_eq!(i128::from(at.0), before_seq + 1);
     }

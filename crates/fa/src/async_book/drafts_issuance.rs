@@ -172,6 +172,37 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// Admit and read an exact draft reversal's source entry under the confined
+    /// draft's current `Post` capability. Decodes the source entry only after
+    /// [`Self::admit_draft_reversal_source`] admits its complete footprint and
+    /// derived reversal effects.
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_draft_reversal_source(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        name: &str,
+        vid: VId,
+        effective_date: Option<DateDay>,
+        effective_period: Option<&str>,
+    ) -> Outcome<Option<fa_model::Entry>> {
+        let admitted = match self.admit_draft_reversal_source(
+            cx,
+            capability,
+            name,
+            vid,
+            effective_date,
+            effective_period,
+        )? {
+            Ok(admitted) => admitted,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        if !admitted {
+            return Ok(Ok(None));
+        }
+        Ok(Ok(self.read_entry(cx, vid)?.map(|(entry, _)| entry)))
+    }
+
     /// Rehearse this owner's retained draft members without publishing them.
     /// Returns their resolved entries, or `None` for an empty open draft.
     pub async fn preview_draft(

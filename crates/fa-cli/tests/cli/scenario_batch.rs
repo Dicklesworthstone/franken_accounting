@@ -84,9 +84,10 @@ fn batch(dir: &Path, key: &str, members: &[String]) -> String {
 
 fn assert_no_trunk_members(book: &Path, output: &Json) {
     let owner = open(book);
+    let read = read_cap();
     for member in arr(output, "members") {
         let vid = VId(u128::from_str_radix(text(member, "entry"), 16).unwrap());
-        assert!(owner.read_entry(vid).unwrap().is_none());
+        assert!(owner.read_entry(&read, vid).unwrap().unwrap().is_none());
     }
 }
 
@@ -115,8 +116,9 @@ fn scenario_batch_runs_dependent_invoice_and_settlement_in_one_record() -> std::
         trunk.get("rows")
     );
     let mut owner = open(&book);
+    let read = read_cap();
     let materialized = owner
-        .materialize_scenario(&read_cap(), SCENARIO)
+        .materialize_scenario(&read, SCENARIO)
         .unwrap()
         .unwrap();
     let view = &materialized.view;
@@ -125,7 +127,8 @@ fn scenario_batch_runs_dependent_invoice_and_settlement_in_one_record() -> std::
     assert_eq!(view.intents[0].recorded_at, view.intents[1].recorded_at);
     let invoice = materialized
         .book
-        .read_entry(invoice_vid)
+        .read_entry(&read, invoice_vid)
+        .unwrap()
         .unwrap()
         .unwrap()
         .0;
@@ -133,7 +136,8 @@ fn scenario_batch_runs_dependent_invoice_and_settlement_in_one_record() -> std::
         VId(u128::from_str_radix(text(&arr(&output, "members")[1], "entry"), 16).unwrap());
     let receipt = materialized
         .book
-        .read_entry(receipt_vid)
+        .read_entry(&read, receipt_vid)
+        .unwrap()
         .unwrap()
         .unwrap()
         .0;
@@ -174,7 +178,13 @@ fn scenario_batch_resolves_retained_scenario_targets_instead_of_later_trunk_entr
         &invoice(&evidence, "scenario-only-invoice", "50.00"),
     );
     ok(&book, &["post", "--scenario", SCENARIO, "--intent", &prior]);
-    assert!(open(&book).read_entry(invoice_vid).unwrap().is_none());
+    assert!(
+        open(&book)
+            .read_entry(&read_cap(), invoice_vid)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     // The same identity exists on trunk only after the fork, with a different
     // amount and seal. Parsing must use the scenario's retained target.
     let actual = write(
@@ -199,14 +209,21 @@ fn scenario_batch_resolves_retained_scenario_targets_instead_of_later_trunk_entr
     assert_eq!(open(&book).head().unwrap().0, before.0 + 1);
     assert_no_trunk_members(&book, &output);
     let mut owner = open(&book);
-    let trunk_target = owner.read_entry(invoice_vid).unwrap().unwrap().0;
+    let read = read_cap();
+    let trunk_target = owner
+        .read_entry(&read, invoice_vid)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .0;
     let materialized = owner
-        .materialize_scenario(&read_cap(), SCENARIO)
+        .materialize_scenario(&read, SCENARIO)
         .unwrap()
         .unwrap();
     let target = materialized
         .book
-        .read_entry(invoice_vid)
+        .read_entry(&read, invoice_vid)
+        .unwrap()
         .unwrap()
         .unwrap()
         .0;
@@ -215,7 +232,8 @@ fn scenario_batch_resolves_retained_scenario_targets_instead_of_later_trunk_entr
         VId(u128::from_str_radix(text(&arr(&output, "members")[0], "entry"), 16).unwrap());
     let receipt = materialized
         .book
-        .read_entry(receipt_vid)
+        .read_entry(&read, receipt_vid)
+        .unwrap()
         .unwrap()
         .unwrap()
         .0;
@@ -371,8 +389,9 @@ fn scenario_batch_prepares_proportional_resolution_with_authority_issued_after_i
     assert_eq!(arr(&original, "members").len(), 2);
     assert_eq!(open(&book).head().unwrap().0, before.0 + 1);
     let mut owner = open(&book);
+    let read = read_cap();
     let materialized = owner
-        .materialize_scenario(&read_cap(), SCENARIO)
+        .materialize_scenario(&read, SCENARIO)
         .unwrap()
         .unwrap();
     assert!(
@@ -382,12 +401,19 @@ fn scenario_batch_prepares_proportional_resolution_with_authority_issued_after_i
             .iter()
             .all(|member| member.capability == *token.capability())
     );
-    let hold = materialized.book.read_entry(hold_vid).unwrap().unwrap().0;
+    let hold = materialized
+        .book
+        .read_entry(&read, hold_vid)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .0;
     let resolution_vid =
         VId(u128::from_str_radix(text(&arr(&original, "members")[1], "entry"), 16).unwrap());
     let resolution = materialized
         .book
-        .read_entry(resolution_vid)
+        .read_entry(&read, resolution_vid)
+        .unwrap()
         .unwrap()
         .unwrap()
         .0;
@@ -465,7 +491,13 @@ fn scenario_batch_late_refusal_keeps_the_complete_group_out_of_history() -> std:
             .intents
             .is_empty()
     );
-    assert!(owner.read_entry(invoice_vid).unwrap().is_none());
+    assert!(
+        owner
+            .read_entry(&read_cap(), invoice_vid)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     assert!(
         owner
             .materialize_scenario(&read_cap(), SCENARIO)
@@ -596,15 +628,34 @@ fn single_receipt_uses_the_scenario_invoice_and_retries_after_discard() -> std::
     let run = ok(&book, &["scenario", "run", SCENARIO, "--intent", &path]);
     let receipt_vid = VId(u128::from_str_radix(text(&run, "entry"), 16).unwrap());
     let mut owner = open(&book);
-    assert!(owner.read_entry(receipt_vid).unwrap().is_none());
-    let actual = owner.read_entry(target).unwrap().unwrap().0;
+    let read = read_cap();
+    assert!(
+        owner
+            .read_entry(&read, receipt_vid)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
+    let actual = owner.read_entry(&read, target).unwrap().unwrap().unwrap().0;
     let scratch = owner
-        .materialize_scenario(&read_cap(), SCENARIO)
+        .materialize_scenario(&read, SCENARIO)
         .unwrap()
         .unwrap();
-    let hypothetical = scratch.book.read_entry(target).unwrap().unwrap().0;
+    let hypothetical = scratch
+        .book
+        .read_entry(&read, target)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .0;
     assert_ne!(actual.entry_digest, hypothetical.entry_digest);
-    let settled = scratch.book.read_entry(receipt_vid).unwrap().unwrap().0;
+    let settled = scratch
+        .book
+        .read_entry(&read, receipt_vid)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .0;
     assert_eq!(
         settled.proposal.legs[1].settles[0].target,
         hypothetical.entry_ref(target)
@@ -661,12 +712,25 @@ fn single_resolution_returns_the_entry_created_from_the_scenario_hold() -> std::
     let expected = fa_journal::rows::resolution_vid(VId(u128::from_str_radix(target, 16).unwrap()));
     assert_eq!(text(&posted, "entry"), format!("{:032x}", expected.0));
     let mut owner = open(&book);
-    assert!(owner.read_entry(expected).unwrap().is_none());
+    let read = read_cap();
+    assert!(
+        owner
+            .read_entry(&read, expected)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     let scratch = owner
-        .materialize_scenario(&read_cap(), SCENARIO)
+        .materialize_scenario(&read, SCENARIO)
         .unwrap()
         .unwrap();
-    let resolved = scratch.book.read_entry(expected).unwrap().unwrap().0;
+    let resolved = scratch
+        .book
+        .read_entry(&read, expected)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .0;
     assert_eq!(resolved.proposal.legs[0].amount.mantissa, 2_000);
     drop(scratch);
     drop(owner);
@@ -774,8 +838,9 @@ fn scenario_fx_batch_values_invoice_and_sequential_carrying_relief_atomically()
     assert_eq!(open(&book).head().unwrap().0, before.0 + 1);
     assert_no_trunk_members(&book, &output);
     let mut owner = open(&book);
+    let read = read_cap();
     let scratch = owner
-        .materialize_scenario(&read_cap(), SCENARIO)
+        .materialize_scenario(&read, SCENARIO)
         .unwrap()
         .unwrap();
     assert!(
@@ -785,7 +850,13 @@ fn scenario_fx_batch_values_invoice_and_sequential_carrying_relief_atomically()
             .iter()
             .all(|intent| intent.record == scratch.view.intents[0].record)
     );
-    let invoice = scratch.book.read_entry(invoice_vid).unwrap().unwrap().0;
+    let invoice = scratch
+        .book
+        .read_entry(&read, invoice_vid)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .0;
     assert_eq!(invoice.proposal.legs[0].amount.mantissa, 10_000);
     assert_eq!(
         invoice.proposal.legs[0].base_amount.unwrap().mantissa,
@@ -797,7 +868,13 @@ fn scenario_fx_batch_values_invoice_and_sequential_carrying_relief_atomically()
     for (index, expected_base) in [3_666, 3_666, 3_668].into_iter().enumerate() {
         let member = &arr(&output, "members")[index + 1];
         let vid = VId(u128::from_str_radix(text(member, "entry"), 16).unwrap());
-        let receipt = scratch.book.read_entry(vid).unwrap().unwrap().0;
+        let receipt = scratch
+            .book
+            .read_entry(&read, vid)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .0;
         let applying = receipt
             .proposal
             .legs
@@ -920,7 +997,13 @@ fn scenario_fx_batch_late_overapplication_publishes_no_invoice_or_receipt() -> s
     );
     let owner = open(&book);
     assert_eq!(owner.head().unwrap(), before);
-    assert!(owner.read_entry(target).unwrap().is_none());
+    assert!(
+        owner
+            .read_entry(&read_cap(), target)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     assert!(
         owner
             .scenario(&read_cap(), SCENARIO)

@@ -249,7 +249,14 @@ fn post_only_selected_rule_drafts_parse_inputs_retry_aliases_and_promote_exact_e
     let reviewed = member.resolved_entry.clone().unwrap();
     let entry =
         fgdb_types::VId(u128::from_str_radix(text(first.as_ref().unwrap(), "entry"), 16).unwrap());
-    assert!(open(&book).read_entry(entry).unwrap().is_none());
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert!(
+        open(&book)
+            .read_entry(&read_cap, entry)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
 
     for args in [
         vec!["rule", "show", &digest, "--json"],
@@ -290,7 +297,15 @@ fn post_only_selected_rule_drafts_parse_inputs_retry_aliases_and_promote_exact_e
             "--json",
         ],
     );
-    assert_eq!(open(&book).read_entry(entry).unwrap().unwrap().0, reviewed);
+    assert_eq!(
+        open(&book)
+            .read_entry(&read_cap, entry)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .0,
+        reviewed
+    );
     Ok(())
 }
 
@@ -438,7 +453,14 @@ fn selected_rule_and_business_aliases_retain_one_agent_draft_for_independent_pro
         fa_model::EntryOrigin::Rule { .. }
     ));
     let reviewed = member.resolved_entry.clone().expect("exact reviewed entry");
-    assert!(open(&book).read_entry(entry).unwrap().is_none());
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert!(
+        open(&book)
+            .read_entry(&read_cap, entry)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
 
     // Both business names share the selected rule's semantic key and retained
     // capability. Freshly sealed CLI proposals recover the same Plan record.
@@ -470,7 +492,13 @@ fn selected_rule_and_business_aliases_retain_one_agent_draft_for_independent_pro
                 .unwrap(),
             retained
         );
-        assert!(open(&book).read_entry(entry).unwrap().is_none());
+        assert!(
+            open(&book)
+                .read_entry(&read_cap, entry)
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
     }
 
     // A read-only launch cannot reuse the otherwise valid draft request.
@@ -511,7 +539,13 @@ fn selected_rule_and_business_aliases_retain_one_agent_draft_for_independent_pro
             .unwrap(),
         retained
     );
-    assert!(open(&book).read_entry(entry).unwrap().is_none());
+    assert!(
+        open(&book)
+            .read_entry(&read_cap, entry)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
 
     let promoted = doc(&ok(
         &book,
@@ -529,7 +563,11 @@ fn selected_rule_and_business_aliases_retain_one_agent_draft_for_independent_pro
         arr(&promoted, "entries"),
         &[Json::Str(format!("{:032x}", entry.0))]
     );
-    let (published, at) = open(&book).read_entry(entry).unwrap().unwrap();
+    let (published, at) = open(&book)
+        .read_entry(&read_cap, entry)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(published, reviewed);
     assert_eq!(Some(i128::from(at.0)), int(&promoted, "recorded_at"));
     let head = open(&book).head().unwrap();
@@ -584,7 +622,14 @@ fn selected_rule_draft_promotion_refuses_a_new_activation_even_with_equal_legs()
         .unwrap()
         .unwrap()
         .unwrap();
-    assert!(open(&book).read_entry(entry).unwrap().is_none());
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert!(
+        open(&book)
+            .read_entry(&read_cap, entry)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
 
     // The new version derives identical amounts, but the reviewed request
     // still binds v1. Promotion must not silently substitute the active v2.
@@ -621,7 +666,13 @@ fn selected_rule_draft_promotion_refuses_a_new_activation_even_with_equal_legs()
             .unwrap(),
         retained
     );
-    assert!(open(&book).read_entry(entry).unwrap().is_none());
+    assert!(
+        open(&book)
+            .read_entry(&read_cap, entry)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     Ok(())
 }
 

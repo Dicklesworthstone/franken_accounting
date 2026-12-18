@@ -109,8 +109,18 @@ fn scheduled_foreign_accrual_exports_replay_original_carrying_after_later_quotes
     assert_eq!(minted.len(), 1);
     assert_eq!(minted[0].0, target);
     assert!(swept.reversals.iter().all(|batch| batch.blocked.is_empty()));
-    let (original, _) = fixture.book.read_entry(target.vid).unwrap().unwrap();
-    let (reversal, _) = fixture.book.read_entry(minted[0].1.vid).unwrap().unwrap();
+    let (original, _) = fixture
+        .book
+        .read_entry(&cap(&["read"]), target.vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let (reversal, _) = fixture
+        .book
+        .read_entry(&cap(&["read"]), minted[0].1.vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(reversal.proposal.base_totals, original.proposal.base_totals);
     assert!(matches!(
         reversal.proposal.origin,
@@ -266,7 +276,12 @@ fn reverse_valued(
     key: &[u8],
     effective: DateDay,
 ) -> EntryRef {
-    let (original, _) = fixture.book.read_entry(target.vid).unwrap().unwrap();
+    let (original, _) = fixture
+        .book
+        .read_entry(&cap(&["read"]), target.vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let mut reversal = original.proposal.clone();
     reversal.class = EntryClass::REVERSAL;
     reversal.idempotency_key = key.to_vec();
@@ -293,7 +308,12 @@ fn reverse_valued(
         .unwrap()
         .unwrap()
         .entry_ref();
-    let (recorded, _) = fixture.book.read_entry(reversed.vid).unwrap().unwrap();
+    let (recorded, _) = fixture
+        .book
+        .read_entry(&cap(&["read"]), reversed.vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(recorded.proposal.base_totals, original.proposal.base_totals);
     assert_eq!(recorded.proposal.evidence, original.proposal.evidence);
     for (before, after) in original.proposal.legs.iter().zip(&recorded.proposal.legs) {

@@ -421,7 +421,7 @@ fn observe_month_snapshot(
     // (`leg.base_amount` for currency legs, `leg.amount` for USD legs; skipping quantity legs).
     let mut functional_tb: BTreeMap<String, i128> = BTreeMap::new();
     for &vid in posted_vids {
-        let Some((entry, _)) = book.read_entry(vid).unwrap() else {
+        let Some((entry, _)) = book.read_entry(&read_cap, vid).unwrap().unwrap() else {
             continue;
         };
         if entry.proposal.effective_date > month_end {
@@ -1663,7 +1663,10 @@ fn run_small_importer_workload(
             format!("close-accrual-m{:02}", m.month).as_bytes(),
         );
         assert!(
-            book.read_entry(accrual_vid).unwrap().is_some(),
+            book.read_entry(&post_cap, accrual_vid)
+                .unwrap()
+                .unwrap()
+                .is_some(),
             "promoted monthly close accrual entry must exist on trunk"
         );
         posted_vids.push(accrual_vid);

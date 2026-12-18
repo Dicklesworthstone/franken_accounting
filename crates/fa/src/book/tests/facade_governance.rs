@@ -337,7 +337,11 @@ fn memory_book_creates_installs_opens_posts_folds_and_refuses() {
         .expect("kernel")
         .expect("admitted");
     let (entry, seq) = book
-        .read_entry(posted.entry_ref().vid)
+        .read_entry(
+            &Capability::embedded(principal, &["read"]).unwrap(),
+            posted.entry_ref().vid,
+        )
+        .unwrap()
         .unwrap()
         .expect("row");
     assert_eq!(entry.entry_digest, posted.entry_ref().entry_digest);
@@ -1318,7 +1322,8 @@ fn directory_book_persists_across_reopen() {
     );
     assert_eq!(book.head().unwrap(), retained_certificate.recorded_at);
     let (entry, _) = book
-        .read_entry(entry_ref.vid)
+        .read_entry(&read_cap, entry_ref.vid)
+        .unwrap()
         .unwrap()
         .expect("the entry survived reopen");
     assert_eq!(entry.entry_digest, entry_ref.entry_digest);

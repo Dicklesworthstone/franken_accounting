@@ -96,7 +96,8 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
     );
     let (entry, recorded_at) = fixture
         .book
-        .read_entry(posted.entry_ref().vid)
+        .read_entry(&read_cap, posted.entry_ref().vid)
+        .unwrap()
         .unwrap()
         .unwrap();
     assert_eq!(
@@ -240,7 +241,11 @@ fn large_entry_certificates_bind_fragments_and_replay_offline_after_reopen() {
         Entropy::deterministic(u64::from(seed)),
     )
     .unwrap();
-    let (reopened, at) = book.read_entry(posted.entry_ref().vid).unwrap().unwrap();
+    let (reopened, at) = book
+        .read_entry(&read_cap, posted.entry_ref().vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(at, recorded_at);
     assert_eq!(reopened.encode().unwrap(), canonical);
     let loaded = book

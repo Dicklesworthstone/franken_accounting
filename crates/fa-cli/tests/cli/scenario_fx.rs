@@ -179,13 +179,15 @@ impl Fixture {
 
     fn entry(&self, output: &Json) -> Entry {
         let mut owner = open(&self.book);
+        let read = read_cap();
         let scenario = owner
-            .materialize_scenario(&read_cap(), SCENARIO)
+            .materialize_scenario(&read, SCENARIO)
             .unwrap()
             .unwrap();
         scenario
             .book
-            .read_entry(vid(output, "entry"))
+            .read_entry(&read, vid(output, "entry"))
+            .unwrap()
             .unwrap()
             .unwrap()
             .0
@@ -284,7 +286,8 @@ fn assert_cash_basis(
     );
     assert!(
         open(&f.book)
-            .read_entry(vid(output, "entry"))
+            .read_entry(&read_cap(), vid(output, "entry"))
+            .unwrap()
             .unwrap()
             .is_none()
     );
@@ -305,7 +308,13 @@ fn typed_cash_workflow(liability: bool) -> std::io::Result<()> {
         entry.proposal.base_totals.as_ref().unwrap().fx_law_oid,
         fa::FxLawId::SpotClose.oid()
     );
-    assert!(open(&f.book).read_entry(target).unwrap().is_none());
+    assert!(
+        open(&f.book)
+            .read_entry(&read_cap(), target)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(entry.proposal.legs[0].amount.mantissa, 10_000);
     assert_eq!(entry.proposal.legs[0].base_amount.unwrap().mantissa, 12_000);
     assert_eq!(
@@ -324,7 +333,8 @@ fn typed_cash_workflow(liability: bool) -> std::io::Result<()> {
     // fork. Its valuation must never replace the hypothetical source.
     let actual = f.run(&f.source_args(liability, "FOREIGN-1", "500.00"));
     let actual_entry = open(&f.book)
-        .read_entry(vid(&actual, "vid"))
+        .read_entry(&read_cap(), vid(&actual, "vid"))
+        .unwrap()
         .unwrap()
         .unwrap()
         .0;
@@ -414,7 +424,12 @@ fn typed_foreign_documents_value_period_average_and_reject_invalid_law_contracts
         let posted = f.run(&args);
         let owner = open(&f.book);
         assert_eq!(owner.head().unwrap().0, before.0 + 1);
-        let entry = owner.read_entry(vid(&posted, "vid")).unwrap().unwrap().0;
+        let entry = owner
+            .read_entry(&read_cap(), vid(&posted, "vid"))
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .0;
         let totals = entry.proposal.base_totals.as_ref().unwrap();
         assert_eq!(totals.fx_law_oid, fa::FxLawId::PeriodAverage.oid());
         assert_eq!(totals.debits, 13_000);

@@ -1601,6 +1601,23 @@ impl Book {
             &purposes, capability, name, vid, effective_date, effective_period,
         ))
     }
+
+    /// Admit and read a confined draft's exact reversal source entry under the
+    /// draft's current `Post` capability (Doctrine 8).
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_draft_reversal_source(
+        &mut self,
+        capability: &fa_policy::Capability,
+        name: &str,
+        vid: fgdb_types::VId,
+        effective_date: Option<DateDay>,
+        effective_period: Option<&str>,
+    ) -> Outcome<Option<fa_model::Entry>> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => core.read_draft_reversal_source(
+            &purposes, capability, name, vid, effective_date, effective_period,
+        ))
+    }
 }
 
 /// Reads of one book under one admitted capability (see [`Book::read_scope`]):

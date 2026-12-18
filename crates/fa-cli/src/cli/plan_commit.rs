@@ -229,6 +229,7 @@ pub(crate) fn write_post_plan(files: &Files, path: &str, bytes: &[u8]) -> Result
 /// every other class.
 fn reclass_net_effect(
     book: &Book,
+    reader: &Capability,
     proposal: &EntryPayload,
     accounts: &std::collections::BTreeMap<VId, fa_journal::AccountRow>,
 ) -> Result<Option<(Json, Vec<String>)>, Fail> {
@@ -236,7 +237,10 @@ fn reclass_net_effect(
         Some(link) if proposal.class == EntryClass::RECLASSIFICATION => link.target.vid,
         _ => return Ok(None),
     };
-    let Some((entry, _)) = book.read_entry(target)? else {
+    let Some((entry, _)) = (match book.read_entry(reader, target)? {
+        Ok(found) => found,
+        Err(_) => return Ok(None),
+    }) else {
         return Ok(None);
     };
     let overflow = || Fail::Internal("a reclassification's net effect overflows i128".into());
@@ -429,14 +433,10 @@ pub(crate) fn emit_post_plan(
     } else {
         Json::Null
     };
-    let net_effect = reclass_net_effect(book, proposal, &accounts)?;
-    let (application, application_lines) = crate::application::review(proposal)?;
-    let (fx_differences, fx_difference_lines) = crate::fx::settlement_difference_review(proposal)?;
-    // What journal-entry testing would flag, said before the commit (plan
-    // §5.1, fa-d5un): data only, never a refusal or a change to the plan.
-    // The duplicate scan reads other entries. A launch-bound session's own
-    // token decides whether it may; the embedded posture's operator acts
-    // with the owner's authority, so it reads as the planning principal.
+    // The duplicate scan and reclassification net-effect preview read other
+    // entries. A launch-bound session's own token decides whether it may; the
+    // embedded posture's operator acts with the owner's authority, so it reads
+    // as the planning principal.
     let embedded_reader;
     let reader = if out.is_bound() {
         capability
@@ -445,6 +445,11 @@ pub(crate) fn emit_post_plan(
             .map_err(|e| Fail::Internal(format!("the embedded read capability: {e}")))?;
         &embedded_reader
     };
+    let net_effect = reclass_net_effect(book, reader, proposal, &accounts)?;
+    let (application, application_lines) = crate::application::review(proposal)?;
+    let (fx_differences, fx_difference_lines) = crate::fx::settlement_difference_review(proposal)?;
+    // What journal-entry testing would flag, said before the commit (plan
+    // §5.1, fa-d5un): data only, never a refusal or a change to the plan.
     let warned = book.plan_warnings(plan, reader)?;
     let warnings = Json::Arr(
         warned

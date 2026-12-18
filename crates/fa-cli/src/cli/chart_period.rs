@@ -638,7 +638,11 @@ struct OpeningPreview {
 /// Render the actual prepared opening effects. The kernel has already run
 /// the same admission, availability and execution-budget checks as commit;
 /// this list is never inferred from merely due schedule candidates.
-fn opening_preview(book: &Book, plan: &fa_journal::TransitionPlan) -> Result<OpeningPreview, Fail> {
+fn opening_preview(
+    book: &Book,
+    capability: &Capability,
+    plan: &fa_journal::TransitionPlan,
+) -> Result<OpeningPreview, Fail> {
     let Some(effects) = &plan.opening_effects else {
         return Ok(OpeningPreview {
             scheduled: Vec::new(),
@@ -646,19 +650,19 @@ fn opening_preview(book: &Book, plan: &fa_journal::TransitionPlan) -> Result<Ope
             tick: None,
         });
     };
+    let schedule_dates = book.opening_preview_schedule_dates(capability, plan)??;
+    if schedule_dates.len() != effects.minted.len() {
+        return Err(Fail::Internal(
+            "prepared reversal schedule count drifted".into(),
+        ));
+    }
     let mut scheduled = Vec::with_capacity(effects.minted.len());
-    for (target, reversal) in &effects.minted {
-        let Some((entry, _)) = book.read_entry(target.vid)? else {
-            return Err(Fail::Internal("prepared reversal target is missing".into()));
-        };
-        if entry.entry_digest != target.entry_digest {
+    for ((target, reversal), (date_vid, reverse_on)) in effects.minted.iter().zip(schedule_dates) {
+        if date_vid != target.vid {
             return Err(Fail::Internal(
-                "prepared reversal target digest changed".into(),
+                "prepared reversal schedule order drifted".into(),
             ));
         }
-        let (reverse_on, _) = fa_journal::schedule::auto_reverse(&entry.proposal)
-            .map_err(Fail::Internal)?
-            .ok_or_else(|| Fail::Internal("prepared reversal target has no schedule".into()))?;
         scheduled.push(obj(vec![
             (
                 "schedule",
@@ -948,7 +952,7 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     scheduled,
                     blocked,
                     tick: reversal_tick,
-                } = opening_preview(&book, &plan)?;
+                } = opening_preview(&book, &capability, &plan)?;
                 let scope = if plan.opening_effects.is_some() {
                     "period-opening-effects"
                 } else {
@@ -1033,7 +1037,7 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     scheduled,
                     blocked,
                     tick: reversal_tick,
-                } = opening_preview(&book, &plan)?;
+                } = opening_preview(&book, &capability, &plan)?;
                 write_post_plan(&ctx.files, path, &bytes)?;
                 let actions = operator_plan_actions(path);
                 let guidance = actions
@@ -1121,18 +1125,13 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             if tr.already_recorded {
                 // An identical retry (fa-l93 D13): the request's recorded
                 // control entry, nothing new written.
-                let Some((entry, recorded_at)) = book.read_entry(tr.control_entry)? else {
-                    return Err(Fail::Book(BookError::Kernel(
-                        fa_journal::KernelError::Corrupt(
-                            "a recorded period control entry is absent".into(),
-                        ),
-                    )));
-                };
+                let (entry_digest, recorded_at) =
+                    book.period_control_record(&capability, transition, &tr)??;
                 out.event(
                     "recorded",
                     vec![
                         ("vid", s(format!("{:032x}", tr.control_entry.0))),
-                        ("entry_digest", s(hex(&entry.entry_digest))),
+                        ("entry_digest", s(hex(&entry_digest))),
                         ("recorded_at", Json::Int(i128::from(recorded_at.0))),
                         ("requested", Json::Null),
                         ("moved", Json::Null),

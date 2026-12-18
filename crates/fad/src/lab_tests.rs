@@ -313,7 +313,12 @@ fn issued_operator_sessions_admit_before_ticking_and_recheck_after_the_tick() {
     assert!(created.stdout.contains("\"checkpoint_created\""));
     let second = server.book.latest_tick(&reader).unwrap().unwrap().unwrap();
     assert!(second.observed_utc_ns > first.observed_utc_ns);
-    let (entry, tick_seq) = server.book.read_entry(second.entry).unwrap().unwrap();
+    let (entry, tick_seq) = server
+        .book
+        .read_entry(&reader, second.entry)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert!(matches!(
         entry.proposal.control,
         Some(ControlPayload::TimeTick {
@@ -554,7 +559,12 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
     let soft_close = &transitions[1];
     assert_eq!(soft_close.get("to"), Some(&Json::Str("SoftClosed".into())));
     let after = soft_close.get("recorded_after").unwrap();
-    let (_, tick_seq) = server.book.read_entry(second.entry).unwrap().unwrap();
+    let (_, tick_seq) = server
+        .book
+        .read_entry(&reader, second.entry)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(
         after.get("entry"),
         Some(&Json::Str(format!("{:032x}", second.entry.0)))

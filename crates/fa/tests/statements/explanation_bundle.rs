@@ -39,7 +39,15 @@ fn verify(
 }
 
 fn reverse(fixture: &mut Fixture, target: fa_model::EntryRef) -> Posted {
-    let (source, _) = fixture.book.read_entry(target.vid).unwrap().unwrap();
+    let (source, _) = fixture
+        .book
+        .read_entry(
+            &Capability::embedded(PRINCIPAL, &["read"]).unwrap(),
+            target.vid,
+        )
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let mut legs = source.proposal.legs.clone();
     for leg in &mut legs {
         leg.side = if leg.side == Side::Debit {

@@ -239,7 +239,12 @@ impl Fixture {
     }
 
     fn apply(&mut self, target: EntryRef, amount: i128, key: &[u8]) -> EntryRef {
-        let (entry, _) = self.book.read_entry(target.vid).unwrap().unwrap();
+        let (entry, _) = self
+            .book
+            .read_entry(&cap(&["read"]), target.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let mut proposal = entry.proposal;
         proposal.idempotency_key = key.to_vec();
         for leg in &mut proposal.legs {
@@ -259,7 +264,12 @@ impl Fixture {
     }
 
     fn reverse(&mut self, target: EntryRef, key: &[u8]) {
-        let (entry, _) = self.book.read_entry(target.vid).unwrap().unwrap();
+        let (entry, _) = self
+            .book
+            .read_entry(&cap(&["read"]), target.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let mut proposal = entry.proposal;
         proposal.class = EntryClass::REVERSAL;
         proposal.idempotency_key = key.to_vec();
@@ -279,7 +289,12 @@ impl Fixture {
     }
 
     fn resolve_after_cutoff(&mut self, target: EntryRef, amount: i128) -> EntryRef {
-        let (entry, _) = self.book.read_entry(target.vid).unwrap().unwrap();
+        let (entry, _) = self
+            .book
+            .read_entry(&cap(&["read"]), target.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let mut proposal = entry.proposal;
         proposal.class = EntryClass::RESOLUTION;
         proposal.idempotency_key = b"portable-future-resolution".to_vec();

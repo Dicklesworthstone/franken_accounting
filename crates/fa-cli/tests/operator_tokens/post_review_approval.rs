@@ -295,7 +295,13 @@ fn class_scoped_review_approval_completes_a_closed_period_post_through_the_binar
     let posted = client.ok(&post, None);
     assert_eq!(text(&posted, "event"), "posted");
     let vid = VId(u128::from_str_radix(text(&posted, "vid"), 16).unwrap());
-    let (entry, _) = client.book().read_entry(vid).unwrap().unwrap();
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+    let (entry, _) = client
+        .book()
+        .read_entry(&read_cap, vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(
         entry.proposal,
         *PostIntent::decode(&review.bytes).unwrap().proposal()
@@ -625,7 +631,13 @@ fn a_departmental_reviewer_signs_only_complete_in_scope_adjustments() {
     );
     assert_eq!(text(&posted, "event"), "posted");
     let vid = VId(u128::from_str_radix(text(&posted, "vid"), 16).unwrap());
-    let (entry, _) = client.book().read_entry(vid).unwrap().unwrap();
+    let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
+    let (entry, _) = client
+        .book()
+        .read_entry(&read_cap, vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(
         entry.proposal,
         *PostIntent::decode(&review.bytes).unwrap().proposal()

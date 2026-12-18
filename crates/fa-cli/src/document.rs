@@ -943,7 +943,7 @@ fn attach_entry(
     // before observing even the next target's existence, including retries.
     // The kernel independently rechecks authority before its idempotency read.
     admit_attachment(book, who, capability)?;
-    let Some((entry, _)) = book.read_entry(vid)? else {
+    let Some((entry, _)) = book.read_entry(capability, vid)?? else {
         return Err(usage(
             format!("no entry {:032x} in this book", vid.0),
             "pass a committed entry vid from `fa post` or `fa explain balance`",

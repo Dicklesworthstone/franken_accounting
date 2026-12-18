@@ -1692,9 +1692,15 @@ mod source_draft_tests {
             assert_eq!(text(&promoted, "event"), "draft_promoted");
             let entries = field(field(&promoted, "data"), "entries").as_arr().unwrap();
             assert_eq!(entries.len(), reviewed.len());
+            let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
             for (id, expected) in entries.iter().zip(reviewed) {
                 let vid = VId(u128::from_str_radix(id.as_str().unwrap(), 16).unwrap());
-                let (posted, _) = self.book.read_entry(vid).unwrap().unwrap();
+                let (posted, _) = self
+                    .book
+                    .read_entry(&read_cap, vid)
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(posted.proposal, expected.proposal);
                 assert_eq!(posted.entry_digest, expected.entry_digest);
                 assert_eq!(posted.proposal.principal_ref, cap.holder());
@@ -1720,8 +1726,13 @@ mod source_draft_tests {
         assert_eq!(text(&result, "event"), "draft_planned");
         let planned = text(field(&result, "data"), "entry");
         let vid = VId(u128::from_str_radix(planned, 16).unwrap());
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         assert!(
-            f.book.read_entry(vid).unwrap().is_none(),
+            f.book
+                .read_entry(&read_cap, vid)
+                .unwrap()
+                .unwrap()
+                .is_none(),
             "draft planning never posts its entry"
         );
         let reviewed = f.book.draft_entries(&cap, name).unwrap().unwrap();
@@ -1916,7 +1927,13 @@ mod source_draft_tests {
             assert_eq!(reviewed.len(), 1);
             assert_eq!(reviewed[0].proposal.class, fa_model::EntryClass::REVERSAL);
             let source_vid = VId(u128::from_str_radix(&target, 16).unwrap());
-            let (source, _) = f.book.read_entry(source_vid).unwrap().unwrap();
+            let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+            let (source, _) = f
+                .book
+                .read_entry(&read_cap, source_vid)
+                .unwrap()
+                .unwrap()
+                .unwrap();
             assert_eq!(reviewed[0].proposal.legs.len(), source.proposal.legs.len());
             for (undo, original) in reviewed[0].proposal.legs.iter().zip(&source.proposal.legs) {
                 assert_eq!(undo.account_ref, original.account_ref);
@@ -2193,7 +2210,13 @@ mod source_draft_tests {
         assert_eq!(exit, 0, "{planned:?}");
         assert_eq!(text(&planned, "event"), "draft_planned");
         let vid = VId(u128::from_str_radix(text(field(&planned, "data"), "entry"), 16).unwrap());
-        assert!(f.book.read_entry(vid).unwrap().is_none());
+        assert!(
+            f.book
+                .read_entry(&read_cap, vid)
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
         let reviewed = f.book.draft_entries(&cap, name).unwrap().unwrap();
         assert_eq!(reviewed[0].proposal.legs.len(), 2);
         assert!(
@@ -2452,7 +2475,14 @@ mod source_draft_tests {
         assert_eq!(realized.amount.mantissa, 1_000);
         assert_eq!(realized.side, fa_money::Side::Debit);
         let planned = VId(u128::from_str_radix(text(field(&result, "data"), "entry"), 16).unwrap());
-        assert!(f.book.read_entry(planned).unwrap().is_none());
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        assert!(
+            f.book
+                .read_entry(&read_cap, planned)
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
         let after = f.owner(&["tb", "--period", "FY2026-P03"], None);
         assert_eq!(
             field(field(&before, "data"), "rows"),
@@ -2558,7 +2588,14 @@ mod source_draft_tests {
             "rejected promotion commits no partial effects"
         );
         let vid = VId(u128::from_str_radix(text(field(&planned, "data"), "entry"), 16).unwrap());
-        assert!(f.book.read_entry(vid).unwrap().is_none());
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        assert!(
+            f.book
+                .read_entry(&read_cap, vid)
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -2571,7 +2608,13 @@ mod source_draft_tests {
         let posted = f.owner(&["post", "--intent", "-"], Some(&bill));
         let target = text(field(&posted, "data"), "vid").to_string();
         let target_vid = VId(u128::from_str_radix(&target, 16).unwrap());
-        let (source, _) = f.book.read_entry(target_vid).unwrap().unwrap();
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        let (source, _) = f
+            .book
+            .read_entry(&read_cap, target_vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let name = "payable-application";
         let (cap, authority) = f.agent("payment-agent", Some(name));
         f.open(&authority, name);
@@ -2619,7 +2662,13 @@ mod source_draft_tests {
             let posted = f.owner(&["post", "--intent", "-"], Some(&purchase));
             let target = text(field(&posted, "data"), "vid").to_string();
             let target_vid = VId(u128::from_str_radix(&target, 16).unwrap());
-            let (source, _) = f.book.read_entry(target_vid).unwrap().unwrap();
+            let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+            let (source, _) = f
+                .book
+                .read_entry(&read_cap, target_vid)
+                .unwrap()
+                .unwrap()
+                .unwrap();
             if allocated {
                 f.owner(&["chart", "import", "-"], Some(r#"{"accounts":[{"code":"2190","name":"Payable Valuation","type":"Liability","unit":"USD"},{"code":"6700","name":"Unrealized Loss","type":"Expense","unit":"USD"}]}"#));
                 f.owner(&["period", "open", "FY2026-P04"], None);
@@ -2782,7 +2831,14 @@ mod source_draft_tests {
         let target = text(field(&invoice, "data"), "entry").to_string();
         let target_vid = VId(u128::from_str_radix(&target, 16).unwrap());
         let source = f.book.draft_entries(&cap, name).unwrap().unwrap()[0].clone();
-        assert!(f.book.read_entry(target_vid).unwrap().is_none());
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        assert!(
+            f.book
+                .read_entry(&read_cap, target_vid)
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(source.proposal.legs[1].amount.mantissa, 10_000);
         assert_eq!(
             source.proposal.legs[1].base_amount.unwrap().mantissa,
@@ -2820,7 +2876,13 @@ mod source_draft_tests {
         assert_eq!(p.legs[4].amount.mantissa, 1_000);
         assert_eq!(p.legs[4].side, fa_money::Side::Debit);
         for vid in [target_vid, payment_vid] {
-            assert!(f.book.read_entry(vid).unwrap().is_none());
+            assert!(
+                f.book
+                    .read_entry(&read_cap, vid)
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
         }
         let after = f.owner(&["tb", "--period", "FY2026-P03"], None);
         assert_eq!(
@@ -2861,13 +2923,24 @@ mod source_draft_tests {
         assert_eq!(f.book.draft_entries(&cap, name).unwrap().unwrap(), reviewed);
 
         f.promote_exact(&cap, name, 2);
-        let source_at = f.book.read_entry(target_vid).unwrap().unwrap().1;
-        let settlement_at = f.book.read_entry(payment_vid).unwrap().unwrap().1;
+        let source_at = f
+            .book
+            .read_entry(&read_cap, target_vid)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .1;
+        let settlement_at = f
+            .book
+            .read_entry(&read_cap, payment_vid)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .1;
         assert_eq!(
             source_at, settlement_at,
             "one atomic accounting publication"
         );
-        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         let verified = f
             .book
             .verify_fx_conversions(&read_cap, None)
@@ -2959,7 +3032,14 @@ mod source_draft_tests {
         assert_eq!(f.book.head().unwrap(), head);
         assert_eq!(f.journal().rows, journal.rows);
         assert_eq!(f.book.draft_entries(&cap, name).unwrap().unwrap(), reviewed);
-        assert!(f.book.read_entry(planned_vid).unwrap().is_none());
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+        assert!(
+            f.book
+                .read_entry(&read_cap, planned_vid)
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -3107,7 +3187,9 @@ mod source_draft_tests {
             assert_eq!(basis.specific_ids.len(), usize::from(law == "SpecificId"));
             let vid = VId(u128::from_str_radix(&acquisition_id, 16).unwrap());
             if law == "SpecificId" {
-                let (entry, _) = f.book.read_entry(vid).unwrap().unwrap();
+                let read_cap =
+                    fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+                let (entry, _) = f.book.read_entry(&read_cap, vid).unwrap().unwrap().unwrap();
                 assert_eq!(basis.specific_ids, vec![(entry.entry_ref(vid), 0)]);
             }
             let (exit, denied) = f.bound(&authority, &["entry", "show", &acquisition_id], None);
@@ -3729,10 +3811,17 @@ mod source_draft_tests {
         );
         assert_eq!(exit, 0, "{planned:?}");
         assert_eq!(planned.len(), 2);
+        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         for member in &planned {
             assert_eq!(text(member, "event"), "draft_planned");
             let vid = VId(u128::from_str_radix(text(field(member, "data"), "entry"), 16).unwrap());
-            assert!(f.book.read_entry(vid).unwrap().is_none());
+            assert!(
+                f.book
+                    .read_entry(&read_cap, vid)
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
         }
         assert_eq!(f.book.draft_entries(&cap, name).unwrap().unwrap().len(), 2);
         let (_, other_authority) = f.agent("other-draft-owner", Some("another-draft"));

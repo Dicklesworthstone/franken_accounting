@@ -750,6 +750,222 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         self.query(cx, |db, _| Ok(fa_journal::post::read_entry(db, vid)?))
     }
 
+    /// Read one explicitly named trunk entry as a posting target under current
+    /// `Post` authority. Metadata scope (`entry_in_scope_by_metadata`) is
+    /// verified inside an explicitly aborted transaction before the payload is
+    /// decoded; absent, non-entry, and out-of-scope targets all return `None`.
+    pub fn read_posting_target(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
+        vid: VId,
+    ) -> Outcome<Option<Entry>> {
+        let query = cx.query();
+        query.checkpoint().map_err(BookError::Context)?;
+        if let Err(denial) = fa_policy::scope(capability, self.context.book_id)
+            .and_then(|()| {
+                fa_policy::require(capability, fa_policy::Op::Post, "reading a posting target")
+            })
+            .and_then(|()| fa_policy::admit::reach_recorded(capability, fa_policy::Observes::Head))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if capability.branch().is_some() {
+            return Ok(Err(fa_journal::policy::refusal(
+                &fa_policy::Denial::OutOfScope {
+                    caveat: "branch",
+                    value: "branch-confined capability cannot observe trunk posting targets".into(),
+                },
+            )));
+        }
+        query.with_restriction(|| {
+            let current = match fa_journal::policy::current_at(&self.db, &self.context, capability)?
+            {
+                Ok(current) => current,
+                Err(refusal) => return Ok(Err(refusal)),
+            };
+            let scope = fa_journal::policy::account_scope(&self.db, &self.context, &current)?;
+            let txn = self.db.begin(&cx.txn()).map_err(KernelError::from)?;
+            let admitted = fa_journal::policy::entry_in_scope_by_metadata(
+                &txn,
+                &self.db,
+                &self.context,
+                capability,
+                scope.as_ref(),
+                vid,
+            );
+            txn.abort();
+            if !admitted? {
+                return Ok(Ok(None));
+            }
+            let Some((entry, _)) = fa_journal::post::read_entry(&self.db, vid)? else {
+                return Ok(Ok(None));
+            };
+            if entry.proposal.book_id != self.context.book_id
+                || entry.proposal.branch_id != fa_model::Id128::TRUNK
+            {
+                return Ok(Ok(None));
+            }
+            Ok(Ok(Some(entry)))
+        })
+    }
+
+    /// Resolve the `(target_vid, reverse_on)` schedule dates for the minted
+    /// targets of an authenticated opening [`fa_journal::TransitionPlan`].
+    /// Requires current `Close` authority matching the plan's recorded opening
+    /// `capability_commitment`, authenticates the plan against this book, and
+    /// returns only schedule dates without disclosing monetary entry payloads.
+    pub fn opening_preview_schedule_dates(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
+        plan: &fa_journal::TransitionPlan,
+    ) -> Outcome<Vec<(VId, DateDay)>> {
+        let query = cx.query();
+        query.checkpoint().map_err(BookError::Context)?;
+        if let Err(denial) = fa_policy::scope(capability, self.context.book_id)
+            .and_then(|()| {
+                fa_policy::require(
+                    capability,
+                    fa_policy::Op::Close,
+                    "reading scheduled opening effects",
+                )
+            })
+            .and_then(|()| fa_policy::admit::reach_recorded(capability, fa_policy::Observes::Head))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if capability.branch().is_some() {
+            return Ok(Err(fa_journal::policy::refusal(
+                &fa_policy::Denial::OutOfScope {
+                    caveat: "branch",
+                    value: "branch-confined capability cannot inspect trunk period opening effects"
+                        .into(),
+                },
+            )));
+        }
+        query.with_restriction(|| {
+            if let Err(refusal) =
+                fa_journal::policy::current_at(&self.db, &self.context, capability)?
+            {
+                return Ok(Err(refusal));
+            }
+            if let Err(refusal) = plan.proposal_digest(&self.context)? {
+                return Ok(Err(refusal));
+            }
+            let Some(effects) = &plan.opening_effects else {
+                return Ok(Ok(Vec::new()));
+            };
+            let commitment = capability.commitment().map_err(|e| {
+                BookError::Kernel(KernelError::Corrupt(format!(
+                    "opening-plan capability commitment: {e}"
+                )))
+            })?;
+            if effects.capability_commitment != commitment {
+                return Ok(Err(fa_journal::policy::refusal(
+                    &fa_policy::Denial::OutOfScope {
+                        caveat: "capability",
+                        value: "opening effects belong to a different capability commitment".into(),
+                    },
+                )));
+            }
+            let mut out = Vec::with_capacity(effects.minted.len());
+            for (target, _) in &effects.minted {
+                let Some((entry, _)) = fa_journal::post::read_entry(&self.db, target.vid)? else {
+                    return Err(BookError::Kernel(KernelError::Corrupt(
+                        "prepared reversal target is missing".into(),
+                    )));
+                };
+                if entry.entry_digest != target.entry_digest {
+                    return Err(BookError::Kernel(KernelError::Corrupt(
+                        "prepared reversal target digest changed".into(),
+                    )));
+                }
+                let (reverse_on, _) = fa_journal::schedule::auto_reverse(&entry.proposal)
+                    .map_err(KernelError::Corrupt)?
+                    .ok_or_else(|| {
+                        BookError::Kernel(KernelError::Corrupt(
+                            "prepared reversal target has no schedule".into(),
+                        ))
+                    })?;
+                out.push((target.vid, reverse_on));
+            }
+            Ok(Ok(out))
+        })
+    }
+
+    /// Read the immutable `(entry_digest, recorded_at)` metadata of a recorded
+    /// period-control entry returned by [`fa_journal::Transitioned`]. Requires
+    /// current `Close` (or `Reopen` for `PeriodTransition::Reopen`) authority on
+    /// trunk and verifies the target is a `PeriodControl` entry for this book
+    /// and period before returning its digest and commit sequence.
+    pub fn period_control_record(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
+        transition: fa_time::PeriodTransition,
+        transitioned: &fa_journal::Transitioned,
+    ) -> Outcome<([u8; 32], CommitSeq)> {
+        let query = cx.query();
+        query.checkpoint().map_err(BookError::Context)?;
+        let required_op = match transition {
+            fa_time::PeriodTransition::Reopen => fa_policy::Op::Reopen,
+            _ => fa_policy::Op::Close,
+        };
+        let reached = [transitioned.period.as_str()];
+        let through = fa_journal::policy::calendar_period(&self.context, &transitioned.period)
+            .map(|period| period.last_day());
+        if let Err(denial) = fa_policy::admit_preparation(
+            capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: required_op,
+                book: self.context.book_id,
+                legs: &[],
+            },
+            &fa_policy::Reach {
+                branch: Some(fa_model::Id128::TRUNK),
+                observes: fa_policy::Observes::Head,
+                periods: Some(&reached),
+                through,
+                accounts: None,
+            },
+            None,
+            Some(fa_model::EntryClass::PERIOD_CONTROL),
+        ) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        query.with_restriction(|| {
+            if let Err(refusal) =
+                fa_journal::policy::current_at(&self.db, &self.context, capability)?
+            {
+                return Ok(Err(refusal));
+            }
+            let Some((entry, recorded_at)) =
+                fa_journal::post::read_entry(&self.db, transitioned.control_entry)?
+            else {
+                return Err(BookError::Kernel(KernelError::Corrupt(
+                    "a recorded period control entry is absent".into(),
+                )));
+            };
+            if entry.proposal.book_id != self.context.book_id
+                || entry.proposal.class != fa_model::EntryClass::PERIOD_CONTROL
+                || entry
+                    .proposal
+                    .effective_period
+                    .as_ref()
+                    .map(|p| p.code.as_str())
+                    != Some(transitioned.period.as_str())
+            {
+                return Err(BookError::Kernel(KernelError::Corrupt(
+                    "a recorded period control entry does not match its period".into(),
+                )));
+            }
+            Ok(Ok((entry.entry_digest, recorded_at)))
+        })
+    }
+
     /// Read one complete entry at HEAD under current, holder-bound authority.
     /// Account, period, effective-date and class caveats are checked against
     /// its projected footprint before its payload is read. An entry outside

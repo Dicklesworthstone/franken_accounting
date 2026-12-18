@@ -1645,11 +1645,8 @@ fn bind_source(book: &mut Book, cap: &Capability, loaded: &Loaded) -> Result<Run
         &cap.holder().0.to_le_bytes(),
         &proposal.idempotency_key,
     );
-    if let Some((original, _)) = existing
-        .as_ref()
-        .map(|_| book.read_entry(control))
-        .transpose()?
-        .flatten()
+    if existing.is_some()
+        && let Some((original, _)) = book.read_entry(cap, control)??
     {
         // Reuse the actual original control, including its sealed description
         // and digest, after response loss, staging, Finalize or Abandon. The

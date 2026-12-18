@@ -371,7 +371,8 @@ impl Fixture {
             .unwrap();
         let (entry, recorded_at) = self
             .book
-            .read_entry(posted.entry_ref().vid)
+            .read_entry(&cap(&["read"]), posted.entry_ref().vid)
+            .unwrap()
             .unwrap()
             .unwrap();
         assert_eq!(entry.proposal, proposal);
@@ -400,8 +401,18 @@ fn retained_asset_and_liability_revaluation_posts_only_the_signed_cumulative_del
     let mut f = Fixture::new();
     let asset_entry = f.post_source(b"customer-invoice", false, 10_000);
     let liability_entry = f.post_source(b"supplier-invoice", true, 10_000);
-    let original_asset = f.book.read_entry(asset_entry.vid).unwrap().unwrap();
-    let original_liability = f.book.read_entry(liability_entry.vid).unwrap().unwrap();
+    let original_asset = f
+        .book
+        .read_entry(&cap(&["read"]), asset_entry.vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let original_liability = f
+        .book
+        .read_entry(&cap(&["read"]), liability_entry.vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let closing = f.closing_rate(12);
     let document = f
         .book
@@ -503,11 +514,19 @@ fn retained_asset_and_liability_revaluation_posts_only_the_signed_cumulative_del
     assert_eq!(retried.recorded_at(), first_adjustment.recorded_at());
     assert_eq!(f.book.head().unwrap(), before_retry);
     assert_eq!(
-        f.book.read_entry(asset_entry.vid).unwrap().unwrap(),
+        f.book
+            .read_entry(&cap(&["read"]), asset_entry.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap(),
         original_asset
     );
     assert_eq!(
-        f.book.read_entry(liability_entry.vid).unwrap().unwrap(),
+        f.book
+            .read_entry(&cap(&["read"]), liability_entry.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap(),
         original_liability
     );
     let functional = f

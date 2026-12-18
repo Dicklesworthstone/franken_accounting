@@ -151,7 +151,8 @@ fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
     assert_eq!(ran.ordinal, 1);
     assert_eq!(book.head().unwrap().0, before.0 + 1);
     let retained_control = book
-        .read_entry(ran.recorded.control_entry)
+        .read_entry(&reader, ran.recorded.control_entry)
+        .unwrap()
         .unwrap()
         .unwrap();
     assert!(retained_control.0.encode().unwrap().len() > 16 * 1024);
@@ -167,11 +168,15 @@ fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
         baseline.rows
     );
     assert!(
-        book.read_entry(entry_vid(
-            book_id,
-            &principal.0.to_le_bytes(),
-            b"large-scenario-source",
-        ))
+        book.read_entry(
+            &reader,
+            entry_vid(
+                book_id,
+                &principal.0.to_le_bytes(),
+                b"large-scenario-source",
+            ),
+        )
+        .unwrap()
         .unwrap()
         .is_none(),
         "a scenario cannot publish its monetary proposal to trunk"
@@ -214,7 +219,8 @@ fn oversized_scenario_plan_reopens_and_replays_real_certified_accounting() {
     .unwrap();
     assert_eq!(book.head().unwrap(), saved_at);
     assert_eq!(
-        book.read_entry(ran.recorded.control_entry)
+        book.read_entry(&reader, ran.recorded.control_entry)
+            .unwrap()
             .unwrap()
             .unwrap(),
         retained_control

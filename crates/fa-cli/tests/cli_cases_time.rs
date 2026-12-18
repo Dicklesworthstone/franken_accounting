@@ -3373,7 +3373,13 @@ fn raw_reversal_retries_preserve_legacy_zero_reasons_without_admitting_new_ones(
     let handle = Book::open_dir(&book, keys.clone(), Entropy::deterministic(0x76)).unwrap();
     let context = handle.context().clone();
     let target_vid = VId(u128::from_str_radix(&targets[0], 16).unwrap());
-    let target = handle.read_entry(target_vid).unwrap().unwrap().0;
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let target = handle
+        .read_entry(&read_cap, target_vid)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .0;
     let mut proposal = target.proposal.clone();
     proposal.class = EntryClass::REVERSAL;
     proposal.effective_date = DateDay::parse("2026-03-16").unwrap();
@@ -3599,7 +3605,15 @@ fn raw_reversal_retries_preserve_legacy_zero_reasons_without_admitting_new_ones(
         recorded_at,
         "every retry/refusal is read-only"
     );
-    assert_eq!(reopened.read_entry(vid).unwrap().unwrap().0, legacy);
+    assert_eq!(
+        reopened
+            .read_entry(&read_cap, vid)
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .0,
+        legacy
+    );
     Ok(())
 }
 
@@ -3886,6 +3900,7 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
         assert_eq!(head(), before_invalid, "case {index} must publish nothing");
     }
     let vid = |out: &str| VId(u128::from_str_radix(text(&doc(out), "vid"), 16).unwrap());
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let mut holds = Vec::new();
     for (key, verb, extra, flag, timeout) in [
         ("hold-json", "reserve", r#","timeout_ns":5"#, None, 5),
@@ -3903,7 +3918,11 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
         assert_eq!(field(&ok(&plan_args), "event"), Some("plan"));
         assert_eq!(head(), before, "planning must not acquire a reservation");
         let out = ok(&args);
-        let (entry, seq) = open().read_entry(vid(&out)).unwrap().unwrap();
+        let (entry, seq) = open()
+            .read_entry(&read_cap, vid(&out))
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert!(seq > anchor.recorded_at);
         assert_eq!(entry.proposal.class, EntryClass::PENDING);
         assert_eq!(
@@ -3927,14 +3946,17 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
             args.extend(["--reverse-on", value]);
         }
         let out = ok(&args);
-        let (entry, _) = open().read_entry(vid(&out)).unwrap().unwrap();
+        let (entry, _) = open()
+            .read_entry(&read_cap, vid(&out))
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(
             fa_journal::schedule::auto_reverse(&entry.proposal).unwrap(),
             Some((reverse_day, fa_journal::schedule::RULE_EXACT_NEGATION))
         );
         adjustments.push(entry.entry_ref(vid(&out)));
     }
-    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert!(open().due_holds(&read_cap).unwrap().unwrap().is_empty());
     assert!(open().due_reversals(&read_cap).unwrap().unwrap().is_empty());
 
@@ -3989,7 +4011,11 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
                 expected
             );
             for (_, expiry) in batch.expired {
-                let (entry, _) = handle.read_entry(expiry.vid).unwrap().unwrap();
+                let (entry, _) = handle
+                    .read_entry(&read_cap, expiry.vid)
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(
                     entry.proposal.pending.as_ref().unwrap().disposition,
                     Some(Disposition::Expires {
@@ -4033,8 +4059,16 @@ fn timed_cli_intents_preserve_their_requests_and_execute_under_recorded_ticks()
     assert!(batch.blocked.is_empty());
     assert_eq!(batch.minted.len(), 2);
     for (target, reversal) in batch.minted {
-        let (original, _) = handle.read_entry(target.vid).unwrap().unwrap();
-        let (reversed, _) = handle.read_entry(reversal.vid).unwrap().unwrap();
+        let (original, _) = handle
+            .read_entry(&read_cap, target.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let (reversed, _) = handle
+            .read_entry(&read_cap, reversal.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(reversed.proposal.class, EntryClass::REVERSAL);
         assert_eq!(reversed.proposal.effective_date, reverse_day);
         for (source, actual) in original.proposal.legs.iter().zip(&reversed.proposal.legs) {
@@ -4358,7 +4392,14 @@ fn period_open_dry_run_lists_the_scheduled_reversals_the_open_mints() -> std::io
     // The open mints exactly the listed reversal.
     let target_vid = VId(u128::from_str_radix(&target, 16).unwrap());
     let reversal = fa_journal::rows::reversal_vid(target_vid);
-    assert!(open().read_entry(reversal).unwrap().is_none());
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert!(
+        open()
+            .read_entry(&read_cap, reversal)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         text(&scheduled[0], "reversal"),
         format!("{:032x}", reversal.0)
@@ -4372,7 +4413,8 @@ fn period_open_dry_run_lists_the_scheduled_reversals_the_open_mints() -> std::io
         "--json",
     ]));
     let (minted, _) = open()
-        .read_entry(reversal)
+        .read_entry(&read_cap, reversal)
+        .unwrap()
         .unwrap()
         .expect("minted at the open");
     assert_eq!(minted.proposal.effective_date.render(), "2026-04-01");
@@ -4384,7 +4426,6 @@ fn period_open_dry_run_lists_the_scheduled_reversals_the_open_mints() -> std::io
             .collect::<String>(),
         text(&scheduled[0], "reversal_digest"),
     );
-    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     assert!(open().due_reversals(&read_cap).unwrap().unwrap().is_empty());
     // A new clock observation after publication cannot rewrite the exact
     // retained opening outcome or cause the same reversal to post twice.

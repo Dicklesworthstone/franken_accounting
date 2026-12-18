@@ -914,8 +914,9 @@ fn stage_full_detail(fixture: &Fixture, prepared: &Json, period: &str) -> Vec<(S
         assert!(integer(data(&staged), "recorded_at") > before);
         assert_eq!(fixture.cash_at(period, None), "0.00 USD");
         let book = fixture.open();
+        let read_cap = Capability::embedded(VId(1), &["read"]).unwrap();
         let vid = VId(u128::from_str_radix(text(data(&staged), "entry_vid"), 16).unwrap());
-        let (entry, recorded) = book.read_entry(vid).unwrap().unwrap();
+        let (entry, recorded) = book.read_entry(&read_cap, vid).unwrap().unwrap().unwrap();
         assert_eq!(
             i128::from(recorded.0),
             integer(data(&staged), "recorded_at")

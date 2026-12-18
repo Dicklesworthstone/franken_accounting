@@ -276,7 +276,12 @@ impl Ledger {
     }
 
     fn reverse_adjustment(&mut self, target: EntryRef, key: &str, approved: bool) -> EntryRef {
-        let (entry, _) = self.book.read_entry(target.vid).unwrap().unwrap();
+        let (entry, _) = self
+            .book
+            .read_entry(&capability(&["read"]), target.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let mut proposal = entry.proposal;
         proposal.class = EntryClass::REVERSAL;
         proposal.idempotency_key = key.as_bytes().to_vec();

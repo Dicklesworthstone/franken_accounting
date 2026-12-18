@@ -1049,7 +1049,10 @@ fn recorded_after_tick(
     let Some(tick) = book.corroborated_tick_at(capability, CommitSeq(before))?? else {
         return Ok(Json::Null);
     };
-    let Some((entry, tick_seq)) = book.book().read_entry(tick.entry)? else {
+    let Some((entry, tick_seq)) = book
+        .read_scope(capability.holder(), capability)??
+        .read_entry(tick.entry, Some(CommitSeq(before)))??
+    else {
         return Err(Fail::Internal(format!(
             "the corroborated tick {:032x} has no entry",
             tick.entry.0

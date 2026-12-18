@@ -120,7 +120,12 @@ fn source_bound_fx_draft_rehearses_and_promotes_the_original_signed_delta_once()
     ] {
         let mut f = Fixture::new();
         let source_entry = f.post_source(b"draft-source-invoice", liability, 10_000);
-        let source_before = f.book.read_entry(source_entry.vid).unwrap().unwrap();
+        let source_before = f
+            .book
+            .read_entry(&cap(&["read"]), source_entry.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let rate = f.closing_rate(12);
         // Checkpoint maintenance must not move the original source coordinates
         // when the same journal is replayed into the separate rehearsal book.
@@ -211,12 +216,17 @@ fn source_bound_fx_draft_rehearses_and_promotes_the_original_signed_delta_once()
         );
         assert_open_unchanged(&f, before, &retained);
         assert_eq!(
-            f.book.read_entry(source_entry.vid).unwrap().unwrap(),
+            f.book
+                .read_entry(&cap(&["read"]), source_entry.vid)
+                .unwrap()
+                .unwrap()
+                .unwrap(),
             source_before
         );
         assert!(
             f.book
-                .read_entry(rehearsal.batch.entries[0].vid)
+                .read_entry(&cap(&["read"]), rehearsal.batch.entries[0].vid)
+                .unwrap()
                 .unwrap()
                 .is_none()
         );
@@ -234,7 +244,12 @@ fn source_bound_fx_draft_rehearses_and_promotes_the_original_signed_delta_once()
         let promoted = promote(&mut f).unwrap();
         assert_eq!(promoted.entries, rehearsal.batch.entries);
         assert_eq!(promoted.recorded_at, CommitSeq(before.0 + 1));
-        let (entry, recorded_at) = f.book.read_entry(promoted.entries[0].vid).unwrap().unwrap();
+        let (entry, recorded_at) = f
+            .book
+            .read_entry(&cap(&["read"]), promoted.entries[0].vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(entry.proposal, proposal);
         assert_eq!(recorded_at, promoted.recorded_at);
         assert_eq!(
@@ -370,7 +385,12 @@ fn fx_draft_and_native_batches_refuse_mixed_or_repeated_sources_without_partial_
             let promoted = promote(&mut f).unwrap();
             assert_eq!(promoted.entries.len(), 2, "{mode}");
             for entry in promoted.entries {
-                let (_, at) = f.book.read_entry(entry.vid).unwrap().unwrap();
+                let (_, at) = f
+                    .book
+                    .read_entry(&cap(&["read"]), entry.vid)
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(at, promoted.recorded_at, "{mode}");
             }
             continue;
@@ -419,7 +439,12 @@ fn fx_draft_and_native_batches_refuse_mixed_or_repeated_sources_without_partial_
             let posted = f.book.commit_batch_plan(plan, &author()).unwrap().unwrap();
             assert_eq!(posted.entries.len(), 2, "{mode}");
             for entry in &posted.entries {
-                let (_, at) = f.book.read_entry(entry.vid).unwrap().unwrap();
+                let (_, at) = f
+                    .book
+                    .read_entry(&cap(&["read"]), entry.vid)
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
                 assert_eq!(at, posted.recorded_at, "{mode}");
             }
             let retry = f.book.post_batch(batch, &author()).unwrap().unwrap();
@@ -454,7 +479,12 @@ fn source_bound_fx_singleton_batch_plans_without_writes_and_publishes_exactly_on
     for item_allocation in [false, true] {
         let mut f = Fixture::new();
         let source = f.post_source(b"native-singleton-exposure", false, 10_000);
-        let original = f.book.read_entry(source.vid).unwrap().unwrap();
+        let original = f
+            .book
+            .read_entry(&cap(&["read"]), source.vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         let rate = f.closing_rate(12);
         let intent = review_mode(
             &mut f,
@@ -477,7 +507,12 @@ fn source_bound_fx_singleton_batch_plans_without_writes_and_publishes_exactly_on
         assert!(!posted.already_recorded);
         assert_eq!(posted.entries.len(), 1);
         assert_eq!(posted.recorded_at, CommitSeq(before.0 + 1));
-        let (entry, recorded_at) = f.book.read_entry(posted.entries[0].vid).unwrap().unwrap();
+        let (entry, recorded_at) = f
+            .book
+            .read_entry(&cap(&["read"]), posted.entries[0].vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(entry.proposal, proposal);
         assert_eq!(recorded_at, posted.recorded_at);
         let repeated = f.book.post_batch(batch, &author()).unwrap().unwrap();
@@ -486,7 +521,14 @@ fn source_bound_fx_singleton_batch_plans_without_writes_and_publishes_exactly_on
         assert_eq!(repeated.entries, posted.entries);
         assert_eq!(repeated.recorded_at, posted.recorded_at);
         assert_eq!(f.book.head().unwrap(), posted.recorded_at);
-        assert_eq!(f.book.read_entry(source.vid).unwrap().unwrap(), original);
+        assert_eq!(
+            f.book
+                .read_entry(&cap(&["read"]), source.vid)
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            original
+        );
         let mut request = f.request("1200", rate.oid);
         request.item_allocation = item_allocation;
         assert!(

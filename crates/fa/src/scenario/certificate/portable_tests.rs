@@ -317,7 +317,12 @@ fn scenario_scratch_preserves_human_agent_and_system_sod_identity() {
 fn closed_period_scenario_reversal_keeps_agent_preparer_approval_requirement() {
     let mut f = Fixture::new();
     let source_vid = fa_model::entry_vid(BOOK, &PRINCIPAL.0.to_le_bytes(), b"source-sale");
-    let (source, _) = f.book.read_entry(source_vid).unwrap().unwrap();
+    let (source, _) = f
+        .book
+        .read_entry(&cap(&["read"]), source_vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     let source_ref = fa_model::EntryRef {
         vid: source_vid,
         entry_digest: source.entry_digest,

@@ -1149,7 +1149,13 @@ fn certificate_status_ignores_period_controls_but_tracks_later_reservation_relea
             "reservation changes do not alter posted roll-forward contributions"
         );
     };
-    let mut pending = book.read_entry(rent).unwrap().unwrap().0.proposal;
+    let mut pending = book
+        .read_entry(&read, rent)
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .0
+        .proposal;
     pending.class = EntryClass::PENDING;
     pending.idempotency_key = b"certified-pending".to_vec();
     pending.pending = Some(fa_model::Pending {

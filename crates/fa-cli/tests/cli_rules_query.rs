@@ -1130,15 +1130,15 @@ fn an_adjusting_rule_derives_into_a_soft_closed_period() -> std::io::Result<()> 
     // the kernel refuses a derivation whose reversal was moved.
     let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
     let mut lib = fa::Book::open_dir(&book, keys, fa::Entropy::deterministic(0xad)).unwrap();
+    let operator = fa_model::principal_vid("operator");
+    let cap = fa::Capability::embedded(operator, &["read", "post"]).unwrap();
     let vid = fgdb_types::VId(u128::from_str_radix(&entry, 16).unwrap());
-    let (posted_entry, _) = lib.read_entry(vid).unwrap().unwrap();
+    let (posted_entry, _) = lib.read_entry(&cap, vid).unwrap().unwrap().unwrap();
     let april = fa_time::DateDay::parse("2026-04-01").unwrap();
     assert_eq!(
         fa_journal::schedule::auto_reverse(&posted_entry.proposal).unwrap(),
         Some((april, fa_journal::schedule::RULE_EXACT_NEGATION))
     );
-    let operator = fa_model::principal_vid("operator");
-    let cap = fa::Capability::embedded(operator, &["read", "post"]).unwrap();
     let mut ir = [0u8; 32];
     for (i, byte) in ir.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&accrue[i * 2..i * 2 + 2], 16).unwrap();
@@ -1577,7 +1577,14 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
             .entry_digest,
         held.entry_digest
     );
-    assert!(open().read_entry(invoice_vid).unwrap().is_none());
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert!(
+        open()
+            .read_entry(&read_cap, invoice_vid)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     let before = open().head().unwrap();
     let (code, retry) = run(&append);
     assert_eq!(code, 0, "{retry}");
@@ -1701,7 +1708,11 @@ fn atomic_batches_enter_drafts_together_and_promote_with_retained_order() -> std
         "--yes",
     ]);
     assert_eq!(code, 0, "{promoted}");
-    let stored = open().read_entry(invoice_vid).unwrap().unwrap();
+    let stored = open()
+        .read_entry(&read_cap, invoice_vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(stored.0, *held);
     let after = open().head().unwrap();
     let (code, retry) = run(&append);
@@ -5337,11 +5348,13 @@ fn automatic_rule_derivation_is_atomic_reviewable_and_retryable_from_the_cli() -
             .map(|member| fgdb_types::VId(u128::from_str_radix(text(member, "vid"), 16).unwrap()))
             .collect::<Vec<_>>()
     };
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let assert_same_commit = |members: &[Json], recorded_at: i128| {
         let handle = open();
         for vid in member_vids(members) {
             let (entry, at) = handle
-                .read_entry(vid)
+                .read_entry(&read_cap, vid)
+                .unwrap()
                 .unwrap()
                 .expect("each derived entry was published");
             assert_eq!(i128::from(at.0), recorded_at);
@@ -5515,7 +5528,13 @@ fn automatic_rule_derivation_is_atomic_reviewable_and_retryable_from_the_cli() -
     {
         let handle = open();
         for vid in member_vids(preview) {
-            assert!(handle.read_entry(vid).unwrap().is_none());
+            assert!(
+                handle
+                    .read_entry(&read_cap, vid)
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
@@ -5906,6 +5925,7 @@ fn accrue_and_defer_derive_reviewed_adjustments_from_recorded_events() -> std::i
         );
     }
 
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
     let april = fa_time::DateDay::parse("2026-04-01").unwrap();
     for (verb, digest, event, _, debit, credit, amount) in verbs {
         let before_plan = head();
@@ -5963,7 +5983,6 @@ fn accrue_and_defer_derive_reviewed_adjustments_from_recorded_events() -> std::i
             text(preview_origin, "event"),
             format!("{:032x}", event_vid.0)
         );
-        let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
         let retained_event = open()
             .read_event(&read_cap, event_vid, None)
             .unwrap()
@@ -6017,7 +6036,11 @@ fn accrue_and_defer_derive_reviewed_adjustments_from_recorded_events() -> std::i
         assert_eq!(text(&committed, "plan_digest"), text(&data, "plan_digest"));
         let vid = text(&committed, "vid");
         let native_vid = fgdb_types::VId(u128::from_str_radix(vid, 16).unwrap());
-        let (entry, recorded_at) = open().read_entry(native_vid).unwrap().unwrap();
+        let (entry, recorded_at) = open()
+            .read_entry(&read_cap, native_vid)
+            .unwrap()
+            .unwrap()
+            .unwrap();
         assert_eq!(entry.entry_digest, plan.prepared_entry().entry_digest);
         assert_eq!(entry.proposal.origin, proposal.origin);
         assert_eq!(entry.proposal.extensions, proposal.extensions);
@@ -6091,7 +6114,11 @@ fn accrue_and_defer_derive_reviewed_adjustments_from_recorded_events() -> std::i
     let direct_data = doc(&direct);
     let vid = text(&direct_data, "vid");
     let native_vid = fgdb_types::VId(u128::from_str_radix(vid, 16).unwrap());
-    let (entry, _) = open().read_entry(native_vid).unwrap().unwrap();
+    let (entry, _) = open()
+        .read_entry(&read_cap, native_vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(entry.proposal.class, fa_model::EntryClass::ADJUSTING);
     assert!(matches!(
         &entry.proposal.origin,
@@ -6284,7 +6311,12 @@ fn large_canon_rule_survives_reopen_activation_posting_and_certified_replay() ->
     let posted = doc(&ok(&commit));
     let vid = text(&posted, "vid").to_string();
     let native_vid = fgdb_types::VId(u128::from_str_radix(&vid, 16).unwrap());
-    let (entry, _) = open().read_entry(native_vid).unwrap().unwrap();
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    let (entry, _) = open()
+        .read_entry(&read_cap, native_vid)
+        .unwrap()
+        .unwrap()
+        .unwrap();
     assert_eq!(entry.proposal.legs.len(), 320);
     assert!(
         entry

@@ -1067,7 +1067,14 @@ fn an_atomic_batch_plan_rehearses_in_order_and_commits_its_saved_bytes_once() ->
         invoice_vid
     );
     assert_eq!(open().head().unwrap(), before, "planning never publishes");
-    assert!(open().read_entry(invoice_vid).unwrap().is_none());
+    let read_cap = fa_policy::Capability::embedded(fgdb_types::VId(1), &["read"]).unwrap();
+    assert!(
+        open()
+            .read_entry(&read_cap, invoice_vid)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         doc(&ok(&["tb", "--period", "FY2026-P03", "--json"])).get("rows"),
         before_balance.get("rows"),
@@ -1108,7 +1115,13 @@ fn an_atomic_batch_plan_rehearses_in_order_and_commits_its_saved_bytes_once() ->
     );
     assert!(!Path::new(&refused_plan).exists());
     assert_eq!(open().head().unwrap(), before);
-    assert!(open().read_entry(invoice_vid).unwrap().is_none());
+    assert!(
+        open()
+            .read_entry(&read_cap, invoice_vid)
+            .unwrap()
+            .unwrap()
+            .is_none()
+    );
 
     // Commit the stdout hex transport in a fresh process, then retry the
     // canonical binary artifact. Both must name the same atomic outcome.
