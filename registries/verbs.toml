@@ -139,11 +139,7 @@ flags = ["--scale", "--kind", "--iso4217", "--rounding", "--effective-from", "--
 switches = []
 events = ["units", "unit_registered", "unit_versioned"]
 exits = [0, 2, 3, 4, 5, 6, 7]
-usage = [
-    "unit list   (lists embedded units, or the book's journaled units and precision cutovers when --book is given)",
-    "unit add <code> --scale <0..=38> --kind currency|commodity|share|time|count|custom [--iso4217 <u16>] [--rounding <law>] [--key <k>]   (journals a new v0 unit; requires schema_change)",
-    "unit version <code> --scale <0..=38> --effective-from <YYYY-MM-DD> [--law ExactPowerOfTen] [--rounding <law>] [--key <k>]   (journals the next higher-precision version of an existing unit; requires schema_change)",
-]
+usage = ["unit list   (lists embedded units, or the book's journaled units and precision cutovers when --book is given)", "unit add <code> --scale <0..=38> --kind currency|commodity|share|time|count|custom [--iso4217 <u16>] [--rounding <law>] [--key <k>]   (journals a new v0 unit; requires schema_change)", "unit version <code> --scale <0..=38> --effective-from <YYYY-MM-DD> [--law ExactPowerOfTen] [--rounding <law>] [--key <k>]   (journals the next higher-precision version of an existing unit; requires schema_change)"]
 example = "fa unit list --json"
 
 [[verb]]
