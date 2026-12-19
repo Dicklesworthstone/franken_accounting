@@ -139,7 +139,6 @@ impl UnitEvolutionSpec {
                 law,
             })
         })?;
-        r.finish()?;
         match &supersedes {
             None => {
                 if definition.unit.version != 0 {
@@ -163,6 +162,7 @@ impl UnitEvolutionSpec {
                 }
             }
         }
+        r.finish()?;
         Ok(Self {
             definition,
             supersedes,

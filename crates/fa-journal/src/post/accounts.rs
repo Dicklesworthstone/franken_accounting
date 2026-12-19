@@ -75,23 +75,36 @@ fn leaf_suggestions<V: asupersync::fs::Vfs + Clone>(
 /// How many leaves a NOT_A_LEAF refusal names.
 const LEAF_SUGGESTIONS: usize = 20;
 
+/// Whether two registered units are precision versions of the same unit
+/// family (identical `code` and `kind`, e.g. `USD@v0` and `USD@v1`).
+fn same_unit_family(book: &BookContext, a: fa_money::UnitId, b: fa_money::UnitId) -> bool {
+    a == b
+        || matches!(
+            (book.units.get(a), book.units.get(b)),
+            (Some(ua), Some(ub)) if ua.code == ub.code && ua.kind == ub.kind
+        )
+}
+
 /// Whether an account's unit policy admits `unit` (plan §4.3, §4.4).
 ///
-/// A `Single(u)` account admits `u` and any precision version of the same
-/// unit code and kind (for example, `USD@v0` and `USD@v1`); cutover
+/// An unlimited `Single(u)` account admits `u` and any precision version of
+/// the same unit code and kind (for example, `USD@v0` and `USD@v1`); cutover
 /// admissibility on `effective_date` is enforced separately by
 /// [`crate::unit_evolution::check_unit_cutover_with`].
-fn admits_unit(book: &BookContext, policy: UnitPolicy, unit: fa_money::UnitId) -> bool {
-    match policy {
+///
+/// A **balance-limited** `Single(u)` account (`account.limit.is_some()`)
+/// admits ONLY the exact unit version `u` because its bounds and `LimitCell`
+/// are denominated in `u`'s mantissas and must never silently mix scales.
+fn admits_unit(book: &BookContext, account: &AccountRow, unit: fa_money::UnitId) -> bool {
+    match account.unit_policy {
         UnitPolicy::Single(u) => {
             if u == unit {
-                return true;
+                true
+            } else if account.limit.is_some() {
+                false
+            } else {
+                same_unit_family(book, u, unit)
             }
-            matches!(
-                (book.units.get(u), book.units.get(unit)),
-                (Some(expected), Some(actual))
-                    if expected.code == actual.code && expected.kind == actual.kind
-            )
         }
         UnitPolicy::AnyCurrency => book
             .units
@@ -130,7 +143,7 @@ fn unit_account_suggestions<V: asupersync::fs::Vfs + Clone>(
         }
         let account = AccountRow::decode(&row)?;
         if !account.is_leaf
-            || !admits_unit(book, account.unit_policy, unit)
+            || !admits_unit(book, &account, unit)
             || !crate::chart::AccountEffectivity::decode_from_row(&row)?.is_effective_at(on)
         {
             continue;
@@ -353,7 +366,14 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
             )
             .at("leg", i)));
         }
-        if let Some(refusal) = crate::unit_evolution::check_unit_cutover_with(
+        // Dictated-leg classes (exact side-swap Reversal, Pending-hold
+        // Resolution, and year-end Closing) must match their historical
+        // source entry's exact UnitId and are therefore exempt from the
+        // precision-version cutover guard (plan §4.4).
+        if !matches!(
+            class,
+            EntryClass::REVERSAL | EntryClass::RESOLUTION | EntryClass::CLOSING
+        ) && let Some(refusal) = crate::unit_evolution::check_unit_cutover_with(
             book,
             leg.amount.unit,
             i,
@@ -362,38 +382,61 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
         )? {
             return Ok(Err(refusal));
         }
-        if !admits_unit(book, account.unit_policy, leg.amount.unit) {
-            let unit_code = |u: fa_money::UnitId| {
-                book.units
-                    .get(u)
-                    .map_or_else(|| u.0.to_string(), |unit| unit.code.clone())
+        if !admits_unit(book, &account, leg.amount.unit) {
+            let unit_spelling = |u: fa_money::UnitId| {
+                book.units.get(u).map_or_else(
+                    || u.0.to_string(),
+                    |unit| {
+                        if unit.version == 0 && book.units.lookup(&unit.code) != Some(u) {
+                            format!("{}@v0", unit.code)
+                        } else {
+                            unit.spelling()
+                        }
+                    },
+                )
             };
             let admits = match account.unit_policy {
-                UnitPolicy::Single(u) => unit_code(u),
+                UnitPolicy::Single(u) => unit_spelling(u),
                 UnitPolicy::AnyCurrency => "any currency".to_string(),
                 UnitPolicy::AnyUnit => "any unit".to_string(),
             };
+            let leg_spelling = unit_spelling(leg.amount.unit);
+            let is_limited_scale_mismatch = account.limit.is_some()
+                && matches!(account.unit_policy, UnitPolicy::Single(u) if u != leg.amount.unit && same_unit_family(book, u, leg.amount.unit));
             // Changing one leg's unit would unbalance the entry; the
             // field that fixes it is the leg's account.
             let accounts =
                 unit_account_suggestions(db, book, &account, leg.amount.unit, effective_date)?;
+            let message = if is_limited_scale_mismatch {
+                format!(
+                    "leg {i}: balance-limited account `{}` enforces bounds in `{admits}` and cannot mix scales with `{leg_spelling}`",
+                    account.code
+                )
+            } else {
+                format!(
+                    "leg {i}: account `{}` does not accept unit {leg_spelling}",
+                    account.code
+                )
+            };
+            let fix = if is_limited_scale_mismatch {
+                format!(
+                    "open a separate balance-limited leaf account denominated in `{leg_spelling}` (with bounds at `{leg_spelling}`'s scale), or post to an account whose policy admits `{leg_spelling}`"
+                )
+            } else {
+                format!(
+                    "post in the account's unit ({admits}) or choose an account whose policy admits {leg_spelling}"
+                )
+            };
             return Ok(Err(Refusal::new(
                 code::UNIT_POLICY,
                 exit::REFUSAL,
-                format!(
-                    "leg {i}: account `{}` does not accept unit {}",
-                    account.code,
-                    unit_code(leg.amount.unit)
-                ),
+                message,
                 "plan §4.3 unit_policy",
-                format!(
-                    "post in the account's unit ({admits}) or choose an account whose policy admits {}",
-                    unit_code(leg.amount.unit)
-                ),
+                fix,
             )
             .at("leg", i)
             .at("account", account.code.clone())
-            .at("unit", unit_code(leg.amount.unit))
+            .at("unit", leg_spelling)
             .because(Why::Law("FA-INV-01.unit-policy".to_string()))
             .or_field_change(format!("legs[{i}].account"), accounts)));
         }

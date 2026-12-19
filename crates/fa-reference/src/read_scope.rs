@@ -111,7 +111,7 @@ pub struct EntryScope {
     pub effective_through: Option<DateDay>,
     /// Upper bound on recorded `CommitSeq` (caveat tag 6).
     pub known_at_most: Option<u64>,
-    /// Authorized entry class names (caveat tag 11).
+    /// Authorized entry class names (caveat tag 13).
     pub classes: Option<BTreeSet<String>>,
 }
 

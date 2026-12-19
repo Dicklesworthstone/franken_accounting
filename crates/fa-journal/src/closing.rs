@@ -548,14 +548,23 @@ fn closing_entity(
     }
 }
 
-fn route_account(
-    chart: &ChartSnapshot,
+fn same_unit_family(units: &fa_money::UnitRegistry, a: UnitId, b: UnitId) -> bool {
+    a == b
+        || matches!(
+            (units.get(a), units.get(b)),
+            (Some(ua), Some(ub)) if ua.code == ub.code && ua.kind == ub.kind
+        )
+}
+
+fn route_account<'a>(
+    chart: &'a ChartSnapshot,
+    units: &fa_money::UnitRegistry,
     account: VId,
     nominal: bool,
     unit: Option<UnitId>,
     day: DateDay,
     require_posting: bool,
-) -> Result<&AccountRow, Refusal> {
+) -> Result<&'a AccountRow, Refusal> {
     let row = chart
         .accounts()
         .get(&account)
@@ -574,9 +583,9 @@ fn route_account(
             "closing a balance-limited account requires a separate implemented close law",
         ));
     }
-    if unit
-        .is_some_and(|unit| matches!(row.unit_policy, UnitPolicy::Single(fixed) if fixed != unit))
-    {
+    if unit.is_some_and(|unit| {
+        matches!(row.unit_policy, UnitPolicy::Single(fixed) if !same_unit_family(units, fixed, unit))
+    }) {
         return Err(unsupported(
             "a closing route account does not accept the source currency",
         ));
@@ -746,9 +755,11 @@ fn validate_sources<V: Vfs + Clone>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn append_pair(
     legs: &mut Vec<LegPayload>,
     chart: &ChartSnapshot,
+    units: &fa_money::UnitRegistry,
     end: DateDay,
     account: VId,
     closes_to: VId,
@@ -786,7 +797,7 @@ fn append_pair(
         (account, nominal_side, true),
         (closes_to, equity_side, false),
     ] {
-        route_account(chart, target, nominal, Some(unit), end, true)?;
+        route_account(chart, units, target, nominal, Some(unit), end, true)?;
         let mut leg = LegPayload::simple(side, target, Amount::new(unit, magnitude));
         if valued {
             leg.base_amount = Some(Amount::new(base_unit, base));
@@ -1051,7 +1062,7 @@ fn observe<V: Vfs + Clone>(
         let foreign_route = routes.routes.iter().any(|(account, destination)| {
             [account, destination].into_iter().any(|vid| {
                 chart.accounts().get(vid).is_some_and(|row| {
-                    matches!(row.unit_policy, UnitPolicy::Single(unit) if unit != spec.base_unit)
+                    matches!(row.unit_policy, UnitPolicy::Single(unit) if !same_unit_family(&book.units, unit, spec.base_unit))
                 })
             })
         });
@@ -1062,7 +1073,8 @@ fn observe<V: Vfs + Clone>(
                         .accounts()
                         .get(&leg.account_ref)
                         .is_some_and(|row| AccountType(row.account_type).is_flow())
-                        && (leg.amount.unit != spec.base_unit || leg.base_amount.is_some())
+                        && (!same_unit_family(&book.units, leg.amount.unit, spec.base_unit)
+                            || leg.base_amount.is_some())
                 })
             })
         {
@@ -1129,6 +1141,7 @@ fn observe<V: Vfs + Clone>(
         for (vid, nominal) in [(*account, true), (*destination, false)] {
             let row = match route_account(
                 &chart,
+                &book.units,
                 vid,
                 nominal,
                 if valued { None } else { Some(spec.base_unit) },
@@ -1160,7 +1173,10 @@ fn observe<V: Vfs + Clone>(
             if !AccountType(account.account_type).is_flow() {
                 continue;
             }
-            if !valued && (leg.amount.unit != spec.base_unit || leg.base_amount.is_some()) {
+            if !valued
+                && (!same_unit_family(&book.units, leg.amount.unit, spec.base_unit)
+                    || leg.base_amount.is_some())
+            {
                 return Ok(Err(unsupported(
                     "version 1 closes only unvalued native base-currency sources",
                 )));
@@ -1182,7 +1198,12 @@ fn observe<V: Vfs + Clone>(
                 {
                     base.mantissa
                 }
-                None if leg.amount.unit == spec.base_unit => leg.amount.mantissa,
+                None if (!valued
+                    && same_unit_family(&book.units, leg.amount.unit, spec.base_unit))
+                    || leg.amount.unit == spec.base_unit =>
+                {
+                    leg.amount.mantissa
+                }
                 None => {
                     return Ok(Err(unsupported(
                         "a foreign nominal source has no retained functional valuation",
@@ -1257,10 +1278,12 @@ fn observe<V: Vfs + Clone>(
         let closes_to = match routes.routes.get(&account) {
             Some(destination) => *destination,
             None if inactive && cell.total.is_zero() => {
-                let row = match route_account(&chart, account, true, Some(unit), end, false) {
-                    Ok(row) => row,
-                    Err(refusal) => return Ok(Err(refusal)),
-                };
+                let row =
+                    match route_account(&chart, &book.units, account, true, Some(unit), end, false)
+                    {
+                        Ok(row) => row,
+                        Err(refusal) => return Ok(Err(refusal)),
+                    };
                 if bound_unrouted.insert(account) {
                     source.update(b"fa:year-end-close-unrouted-zero:v1");
                     bind_account(&mut source, &chart, row)?;
@@ -1294,6 +1317,7 @@ fn observe<V: Vfs + Clone>(
                 if let Err(refusal) = append_pair(
                     &mut legs,
                     &chart,
+                    &book.units,
                     end,
                     account,
                     closes_to,
@@ -1310,6 +1334,7 @@ fn observe<V: Vfs + Clone>(
         } else if let Err(refusal) = append_pair(
             &mut legs,
             &chart,
+            &book.units,
             end,
             account,
             closes_to,

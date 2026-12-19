@@ -568,46 +568,22 @@ pub fn read_unit_evolution<V: Vfs + Clone>(
     read_unit_evolution_at(db, book_id, supported, head)
 }
 
-/// O(1) point-read cutover guard on the hot posting path (`post/accounts.rs`).
-///
-/// Witnesses `unit_vid(book_id, "{code}@v{version + 1}")` inside the posting
-/// `WriteTxn`. When absent (no precision upgrade exists), returns `Ok(None)`
-/// after a single point read. When present, reads the authoritative
-/// `SchemaControl` entry via `TARGET_REF`, decodes its canonical
-/// `UnitEvolutionSpec`, and refuses with `FA-REF-214 UNIT_SUPERSEDED` if
-/// `effective_date >= cut.effective_from`.
-pub(crate) fn check_unit_cutover_with(
-    book: &BookContext,
-    unit_id: UnitId,
-    leg_index: usize,
-    effective_date: DateDay,
+fn decode_unit_control_spec(
+    spelling: &str,
+    row: &VertexRow,
     mut read_vertex: impl FnMut(VId) -> Result<Option<VertexRow>, KernelError>,
-) -> Result<Option<Refusal>, KernelError> {
-    let Some(unit) = book.units.get(unit_id) else {
-        return Ok(None);
-    };
-    let Some(next_version) = unit.version.checked_add(1) else {
-        return Ok(None);
-    };
-    let next_spelling = format!("{}@v{next_version}", unit.code);
-    let next_vid = unit_vid(book.book_id, &next_spelling);
-    let Some(succ_row) = read_vertex(next_vid)? else {
-        return Ok(None);
-    };
-    if !succ_row.labels.contains(&label::UNIT) {
-        return Err(corrupt(format!(
-            "successor unit vertex {:032x} lacks Unit label",
-            next_vid.0
-        )));
+) -> Result<(UnitEvolutionSpec, UnitVersionCutover), KernelError> {
+    if !row.labels.contains(&label::UNIT) {
+        return Err(corrupt(format!("unit vertex {spelling} lacks Unit label")));
     }
-    let Some(ctrl_vid) = unit_control_vid(&succ_row)? else {
+    let Some(ctrl_vid) = unit_control_vid(row)? else {
         return Err(corrupt(format!(
-            "successor unit {next_spelling} lacks authoritative SchemaControl reference"
+            "unit {spelling} lacks authoritative SchemaControl reference"
         )));
     };
     let Some(ctrl_row) = read_vertex(ctrl_vid)? else {
         return Err(corrupt(format!(
-            "successor unit {next_spelling} references absent SchemaControl {:032x}",
+            "unit {spelling} references absent SchemaControl {:032x}",
             ctrl_vid.0
         )));
     };
@@ -635,9 +611,84 @@ pub(crate) fn check_unit_cutover_with(
         .map_err(|e| corrupt(format!("unit SchemaControl {:032x}: {e}", ctrl_vid.0)))?;
     let Some(cut) = spec.supersedes else {
         return Err(corrupt(format!(
-            "successor unit {next_spelling} SchemaControl lacks cutover metadata"
+            "unit {spelling} SchemaControl lacks cutover metadata"
         )));
     };
+    Ok((spec, cut))
+}
+
+/// O(1) point-read cutover guard on the hot posting path (`post/accounts.rs`).
+///
+/// 1. Forward check: witnesses `unit_vid(book_id, "{code}@v{version + 1}")`
+///    inside the posting `WriteTxn`. When present and `effective_date >=
+///    cut.effective_from`, refuses with `FA-REF-214 UNIT_SUPERSEDED` naming
+///    the successor version.
+/// 2. Backward check (only when `unit.version > 0`; zero extra reads for v0):
+///    witnesses `unit_vid(book_id, "{code}@v{version}")` and refuses if
+///    `effective_date < cut.effective_from`, preventing a newer precision
+///    version from leaking into dates before its effective cutover.
+pub(crate) fn check_unit_cutover_with(
+    book: &BookContext,
+    unit_id: UnitId,
+    leg_index: usize,
+    effective_date: DateDay,
+    mut read_vertex: impl FnMut(VId) -> Result<Option<VertexRow>, KernelError>,
+) -> Result<Option<Refusal>, KernelError> {
+    let Some(unit) = book.units.get(unit_id) else {
+        return Ok(None);
+    };
+    let cur_spelling = format!("{}@v{}", unit.code, unit.version);
+
+    // 1. Refuse a newer version posted strictly before its cutover date.
+    if unit.version > 0 {
+        let cur_vid = unit_vid(book.book_id, &cur_spelling);
+        let Some(cur_row) = read_vertex(cur_vid)? else {
+            return Err(corrupt(format!(
+                "registered unit {cur_spelling} vertex is absent"
+            )));
+        };
+        let (_, cut) = decode_unit_control_spec(&cur_spelling, &cur_row, &mut read_vertex)?;
+        if effective_date < cut.effective_from {
+            let prev_version = unit.version.saturating_sub(1);
+            let prev_spelling = format!("{}@v{prev_version}", unit.code);
+            return Ok(Some(
+                Refusal::new(
+                    code::UNIT_SUPERSEDED,
+                    exit::REFUSAL,
+                    format!(
+                        "leg {leg_index}: unit `{cur_spelling}` (scale {}) is effective from {} and cannot be posted on {}; use `{prev_spelling}` (scale {}) for dates before {}",
+                        unit.scale,
+                        cut.effective_from,
+                        effective_date,
+                        cut.previous_scale,
+                        cut.effective_from
+                    ),
+                    "plan §4.4; FA-INV-02.unit-version (a precision version is valid only on or after its journaled effective_from cutover)",
+                    format!(
+                        "run fa unit list --json to inspect active unit versions and cutovers, then post using `{prev_spelling}` for dates before {} or choose an effective date on or after {}",
+                        cut.effective_from, cut.effective_from
+                    ),
+                )
+                .at("leg", leg_index)
+                .at("unit", cur_spelling)
+                .at("predecessor", prev_spelling.clone())
+                .at("effective_from", cut.effective_from.to_string())
+                .because(Why::Law("FA-INV-02.unit-version".to_string()))
+                .or_field_change(format!("legs[{leg_index}].unit"), vec![prev_spelling]),
+            ));
+        }
+    }
+
+    // 2. Refuse a superseded version posted on or after its successor's cutover date.
+    let Some(next_version) = unit.version.checked_add(1) else {
+        return Ok(None);
+    };
+    let next_spelling = format!("{}@v{next_version}", unit.code);
+    let next_vid = unit_vid(book.book_id, &next_spelling);
+    let Some(succ_row) = read_vertex(next_vid)? else {
+        return Ok(None);
+    };
+    let (spec, cut) = decode_unit_control_spec(&next_spelling, &succ_row, &mut read_vertex)?;
     if cut.previous_unit_id != unit_id {
         return Err(corrupt(format!(
             "successor unit {next_spelling} supersedes unit id {}, not {}",
@@ -645,13 +696,12 @@ pub(crate) fn check_unit_cutover_with(
         )));
     }
     if effective_date >= cut.effective_from {
-        let old_spelling = format!("{}@v{}", unit.code, unit.version);
         return Ok(Some(
             Refusal::new(
                 code::UNIT_SUPERSEDED,
                 exit::REFUSAL,
                 format!(
-                    "leg {leg_index}: unit `{old_spelling}` (scale {}) was superseded on {} by `{next_spelling}` (scale {}, law {})",
+                    "leg {leg_index}: unit `{cur_spelling}` (scale {}) was superseded on {} by `{next_spelling}` (scale {}, law {})",
                     unit.scale,
                     cut.effective_from,
                     spec.definition.unit.scale,
@@ -664,7 +714,7 @@ pub(crate) fn check_unit_cutover_with(
                 ),
             )
             .at("leg", leg_index)
-            .at("unit", old_spelling)
+            .at("unit", cur_spelling)
             .at("successor", next_spelling.clone())
             .at("effective_from", cut.effective_from.to_string())
             .because(Why::Law("FA-INV-02.unit-version".to_string()))
@@ -1025,6 +1075,60 @@ async fn commit_unit_evolution<V: Vfs + Clone>(
             format!("unit `{spelling}` already exists in this book"),
             "fa unit list --book <path> shows registered unit versions",
         )));
+    }
+
+    // Refuse a backdated cutover when committed entries in the superseded unit
+    // already exist on or after `cut.effective_from` (witnessed inside this
+    // WriteTxn so a concurrent post on >= cut.effective_from triggers FCW).
+    if let Some(cut) = supersedes {
+        let head = db.frontier()?;
+        let mut latest_conflict: Option<DateDay> = None;
+        for row in crate::op_witness::txn_vertices(&txn, db)? {
+            if !row.labels.contains(&label::ENTRY) {
+                continue;
+            }
+            let entry = crate::entry_storage::decode_at(db, &row, head)?;
+            if entry.proposal.book_id != book.book_id
+                || entry.proposal.branch_id != Id128::TRUNK
+                || entry.proposal.class.is_book_scoped_control()
+                || entry.proposal.legs.is_empty()
+            {
+                continue;
+            }
+            let eff = entry.proposal.effective_date;
+            if eff >= cut.effective_from
+                && entry
+                    .proposal
+                    .legs
+                    .iter()
+                    .any(|leg| leg.amount.unit == cut.previous_unit_id)
+            {
+                latest_conflict = Some(latest_conflict.map_or(eff, |d| d.max(eff)));
+            }
+        }
+        if let Some(conflict_day) = latest_conflict {
+            txn.abort();
+            let prev = current_state
+                .units
+                .get(cut.previous_unit_id)
+                .ok_or_else(|| corrupt("superseded unit missing"))?;
+            return Ok(Err(Refusal::new(
+                code::UNIT_SUPERSEDED,
+                exit::REFUSAL,
+                format!(
+                    "cannot cut over `{}@v{}` on {}: committed entries in `{}@v{}` already exist through {}",
+                    prev.code, prev.version, cut.effective_from, prev.code, prev.version, conflict_day
+                ),
+                "plan §4.4; FA-INV-02.unit-version (a unit cutover cannot be backdated over already-committed postings in the superseded unit)",
+                format!(
+                    "choose --effective-from strictly after {conflict_day}"
+                ),
+            )
+            .at("unit", format!("{}@v{}", prev.code, prev.version))
+            .at("effective_from", cut.effective_from.to_string())
+            .at("latest_existing_entry", conflict_day.to_string())
+            .because(Why::Law("FA-INV-02.unit-version".to_string()))));
+        }
     }
 
     let next_id = UnitId(
@@ -1713,7 +1817,451 @@ mod tests {
         // Chart replay tolerates SCHEMA_CHANGE_UNIT_REGISTER controls.
         crate::chart::read_at(&h.db, &h.book, head).unwrap();
 
-        // 10. Planted tamper on evolved UNIT vertex (SCALE mirror mismatch) is refused as Corrupt.
+        // 10. Question 1: posting USD@v1 strictly BEFORE its cutover (2026-03-20 < 2026-04-01)
+        // is refused with FA-REF-214 naming USD@v0 and zero writes.
+        let before_q1 = h.db.frontier().unwrap();
+        let early_v1 = h
+            .post_two_leg(
+                DateDay::parse("2026-03-20").unwrap(),
+                usd_v1,
+                100_000,
+                b"early-v1",
+                &post_cap,
+            )
+            .unwrap_err();
+        assert_eq!(early_v1.code, code::UNIT_SUPERSEDED, "{early_v1:?}");
+        assert_eq!(early_v1.exit, exit::REFUSAL);
+        assert!(early_v1.message.contains("USD@v0"), "{}", early_v1.message);
+        assert!(
+            early_v1.message.contains("2026-04-01"),
+            "{}",
+            early_v1.message
+        );
+        assert_eq!(h.db.frontier().unwrap(), before_q1);
+
+        // 11. Question 2: backdating a cutover over already-committed USD@v1 entries
+        // (we posted USD@v1 on 2026-04-05) is refused with zero writes.
+        let before_q2 = h.db.frontier().unwrap();
+        let backdated = h
+            .runtime
+            .block_on(version_unit(
+                &mut h.db,
+                &cx,
+                &h.book,
+                &VersionUnitRequest {
+                    code: "USD".into(),
+                    new_scale: 6,
+                    effective_from: DateDay::parse("2026-04-02").unwrap(),
+                    rounding_default: None,
+                    law: ScaleConversionLaw::ExactPowerOfTen,
+                },
+                PRINCIPAL,
+                b"ver-usd-v2-backdated",
+                h.desc("backdated v2"),
+                &schema_cap,
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(backdated.code, code::UNIT_SUPERSEDED, "{backdated:?}");
+        assert_eq!(backdated.exit, exit::REFUSAL);
+        assert!(
+            backdated.message.contains("2026-04-05"),
+            "{}",
+            backdated.message
+        );
+        assert_eq!(h.db.frontier().unwrap(), before_q2);
+
+        // 12. Blocker 1: a balance-limited Single(USD@v0) account REFUSES USD@v1
+        // so LimitCell bounds (in USD@v0 mantissas) can never mix scales or allow overdrafts.
+        let limited_spec = crate::genesis::AccountSpec {
+            code: "1050".into(),
+            name: "Restricted Cash".into(),
+            account_type: AccountType::ASSET.0,
+            normal_balance: 0,
+            is_leaf: true,
+            parent_code: None,
+            unit_policy: crate::genesis::UnitPolicy::Single(usd_v0),
+            limit: Some(crate::limit::BalanceLimit {
+                lower: Some(0),
+                upper: None,
+                scope: crate::limit::LimitScope::Lifetime,
+            }),
+        };
+        let limited_vid = account_vid(h.book.book_id, "1050");
+        h.runtime
+            .block_on(crate::chart::open_account(
+                &mut h.db,
+                &cx,
+                &h.book,
+                &limited_spec,
+                DateDay::parse("2026-01-01").unwrap(),
+                None,
+                PRINCIPAL,
+                DateDay::parse("2026-01-01").unwrap(),
+                b"open-1050",
+                h.desc("open restricted cash"),
+                &schema_cap,
+            ))
+            .unwrap()
+            .unwrap();
+        let before_lim = h.db.frontier().unwrap();
+        let limited_legs = vec![
+            LegPayload::simple(Side::Debit, limited_vid, Amount::new(usd_v1, 10_000)),
+            LegPayload::simple(Side::Credit, h.revenue, Amount::new(usd_v1, 10_000)),
+        ];
+        let lim_proposal = EntryPayload {
+            schema_minor: 0,
+            book_id: h.book.book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::ORIGINAL,
+            effective_date: april_day,
+            document_date: Some(april_day),
+            description: h.desc("v1 into limited v0 account"),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&limited_legs).unwrap(),
+            legs: limited_legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: b"lim-v1".to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([0x56; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: PRINCIPAL,
+            session_ref: None,
+            evidence: vec![h.evidence.clone()],
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        let lim_err = h
+            .runtime
+            .block_on(crate::post::post(
+                &mut h.db,
+                &cx,
+                &h.book,
+                crate::post::PostRequest {
+                    proposal: lim_proposal,
+                    approvals: Vec::new(),
+                    capability: post_cap.clone(),
+                    plan_certificate: None,
+                },
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(lim_err.code, code::UNIT_POLICY, "{lim_err:?}");
+        assert_eq!(lim_err.exit, exit::REFUSAL);
+        assert!(
+            lim_err.message.contains("balance-limited"),
+            "{}",
+            lim_err.message
+        );
+        assert_eq!(h.db.frontier().unwrap(), before_lim);
+
+        // 13. Blocker 2A: exact side-swap REVERSAL of a March USD@v0 entry dated AFTER
+        // the 2026-04-01 cutover (2026-04-05) is ADMITTED.
+        let rev_legs = vec![
+            LegPayload::simple(Side::Credit, h.cash, Amount::new(usd_v0, 10_000)),
+            LegPayload::simple(Side::Debit, h.revenue, Amount::new(usd_v0, 10_000)),
+        ];
+        let rev_proposal = EntryPayload {
+            schema_minor: 0,
+            book_id: h.book.book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::REVERSAL,
+            effective_date: april_day,
+            document_date: Some(april_day),
+            description: h.desc("reverse march sale in april"),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&rev_legs).unwrap(),
+            legs: rev_legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: b"rev-march-in-april".to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([0x57; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: PRINCIPAL,
+            session_ref: None,
+            evidence: vec![h.evidence.clone()],
+            supersession: vec![fa_model::Supersession {
+                target: march_ref,
+                kind: fa_model::SupersessionKind::Reverses,
+                reason_code: 1,
+            }],
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        h.runtime
+            .block_on(crate::post::post(
+                &mut h.db,
+                &cx,
+                &h.book,
+                crate::post::PostRequest {
+                    proposal: rev_proposal,
+                    approvals: Vec::new(),
+                    capability: post_cap.clone(),
+                    plan_certificate: None,
+                },
+            ))
+            .unwrap()
+            .unwrap();
+
+        // 14. Blocker 2B: resolving a March USD@v0 Pending hold ON 2026-04-05 (after cutover)
+        // is ADMITTED.
+        let hold_legs = vec![
+            LegPayload::simple(Side::Debit, h.cash, Amount::new(usd_v0, 1_500)),
+            LegPayload::simple(Side::Credit, h.revenue, Amount::new(usd_v0, 1_500)),
+        ];
+        let hold_proposal = EntryPayload {
+            schema_minor: 0,
+            book_id: h.book.book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::PENDING,
+            effective_date: pre_cutover_day,
+            document_date: Some(pre_cutover_day),
+            description: h.desc("march hold"),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&hold_legs).unwrap(),
+            legs: hold_legs.clone(),
+            control: None,
+            base_totals: None,
+            idempotency_key: b"march-hold".to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([0x58; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: PRINCIPAL,
+            session_ref: None,
+            evidence: vec![h.evidence.clone()],
+            supersession: Vec::new(),
+            pending: Some(fa_model::Pending {
+                timeout_ns: None,
+                resolution_of: None,
+                disposition: None,
+            }),
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        let crate::post::Posted::Committed {
+            entry_ref: hold_ref,
+            ..
+        } = h
+            .runtime
+            .block_on(crate::post::post(
+                &mut h.db,
+                &cx,
+                &h.book,
+                crate::post::PostRequest {
+                    proposal: hold_proposal,
+                    approvals: Vec::new(),
+                    capability: post_cap.clone(),
+                    plan_certificate: None,
+                },
+            ))
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("expected committed pending hold");
+        };
+        let res_proposal = EntryPayload {
+            schema_minor: 0,
+            book_id: h.book.book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::RESOLUTION,
+            effective_date: april_day,
+            document_date: Some(april_day),
+            description: h.desc("resolve march hold in april"),
+            effective_period: None,
+            unit_totals: EntryPayload::fold_unit_totals(&hold_legs).unwrap(),
+            legs: hold_legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: b"resolve-march-hold".to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([0x59; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: PRINCIPAL,
+            session_ref: None,
+            evidence: vec![h.evidence.clone()],
+            supersession: vec![fa_model::Supersession {
+                target: hold_ref,
+                kind: fa_model::SupersessionKind::Resolves,
+                reason_code: 1,
+            }],
+            pending: Some(fa_model::Pending {
+                timeout_ns: None,
+                resolution_of: Some(hold_ref),
+                disposition: Some(fa_model::Disposition::Posts {
+                    source_ordinals: vec![0, 1],
+                }),
+            }),
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        h.runtime
+            .block_on(crate::post::post(
+                &mut h.db,
+                &cx,
+                &h.book,
+                crate::post::PostRequest {
+                    proposal: res_proposal,
+                    approvals: Vec::new(),
+                    capability: post_cap.clone(),
+                    plan_certificate: None,
+                },
+            ))
+            .unwrap()
+            .unwrap();
+
+        // 15. Blocker 3: year-end close spans BOTH USD@v0 (net 40.00 = 25.00 + 15.00)
+        // AND USD@v1 (50.1234) revenue balances and commits cleanly at year-end.
+        let retained_vid = account_vid(h.book.book_id, "3100");
+        let close_cap = h.cap(&[Op::Read, Op::SchemaChange, Op::Close, Op::Post]);
+        h.runtime
+            .block_on(crate::chart::open_account(
+                &mut h.db,
+                &cx,
+                &h.book,
+                &crate::genesis::AccountSpec {
+                    code: "3100".into(),
+                    name: "Retained Earnings".into(),
+                    account_type: AccountType::EQUITY.0,
+                    normal_balance: 1,
+                    is_leaf: true,
+                    parent_code: None,
+                    unit_policy: crate::genesis::UnitPolicy::Single(usd_v0),
+                    limit: None,
+                },
+                DateDay::parse("2026-01-01").unwrap(),
+                None,
+                PRINCIPAL,
+                DateDay::parse("2026-01-01").unwrap(),
+                b"open-3100",
+                h.desc("open retained earnings"),
+                &close_cap,
+            ))
+            .unwrap()
+            .unwrap();
+        h.runtime
+            .block_on(crate::chart::set_closing_routes(
+                &mut h.db,
+                &cx,
+                &h.book,
+                &close_cap,
+                crate::chart::ClosingRoutesRequest {
+                    principal: PRINCIPAL,
+                    effective_from: DateDay::parse("2026-01-01").unwrap(),
+                    routes: BTreeMap::from([(h.revenue, retained_vid)]),
+                    idempotency_key: b"routes-2026".to_vec(),
+                    description: h.desc("close revenue to retained earnings"),
+                },
+            ))
+            .unwrap()
+            .unwrap();
+        let closing_code = h
+            .book
+            .calendar
+            .periods_for_year(2026)
+            .unwrap()
+            .into_iter()
+            .find(|p| p.kind == fa_time::PeriodKind::Closing)
+            .expect("FY2026 Closing period")
+            .code;
+        h.runtime
+            .block_on(crate::period::transition_period(
+                &mut h.db,
+                &cx,
+                &h.book,
+                &closing_code,
+                fa_time::PeriodTransition::Open,
+                PRINCIPAL,
+                1,
+                b"open-closing",
+                h.desc("open closing period"),
+                &close_cap,
+                &[],
+            ))
+            .unwrap()
+            .unwrap();
+        let prepared = crate::closing::prepare_year_end_close(
+            &h.db,
+            &cx,
+            &h.book,
+            &close_cap,
+            &crate::closing::YearEndCloseRequest {
+                fiscal_year: 2026,
+                closing_period: closing_code.clone(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            prepared.legs.iter().any(|l| l.amount.unit == usd_v0),
+            "closing must include USD@v0 legs: {:?}",
+            prepared.legs
+        );
+        assert!(
+            prepared.legs.iter().any(|l| l.amount.unit == usd_v1),
+            "closing must include USD@v1 legs: {:?}",
+            prepared.legs
+        );
+        let close_day = prepared.closing_date();
+        let close_template = EntryPayload {
+            schema_minor: fa_model::entry::EXTENSIONS_MINOR,
+            book_id: h.book.book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::CLOSING,
+            effective_date: close_day,
+            document_date: Some(close_day),
+            description: h.desc("FY2026 year-end close across USD@v0 and USD@v1"),
+            effective_period: Some(fa_model::PeriodRef {
+                calendar: h.book.calendar.id.clone(),
+                code: closing_code,
+            }),
+            legs: Vec::new(),
+            control: None,
+            unit_totals: Vec::new(),
+            base_totals: None,
+            idempotency_key: b"ye-close-2026".to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([0x5A; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: PRINCIPAL,
+            session_ref: None,
+            evidence: vec![h.evidence.clone()],
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        let close_proposal = prepared.proposal(close_template).unwrap();
+        h.runtime
+            .block_on(crate::post::post(
+                &mut h.db,
+                &cx,
+                &h.book,
+                crate::post::PostRequest {
+                    proposal: close_proposal,
+                    approvals: Vec::new(),
+                    capability: close_cap,
+                    plan_certificate: None,
+                },
+            ))
+            .unwrap()
+            .unwrap();
+
+        // 16. Planted tamper on evolved UNIT vertex (SCALE mirror mismatch) is refused as Corrupt.
         let usd_v1_vid = unit_vid(h.book.book_id, "USD@v1");
         let mut tamper = WriteBatch::new(relation::IN_BOOK);
         tamper.set_vertex_property(usd_v1_vid, property::SCALE, Some(CanonicalScalar::Int(6)));

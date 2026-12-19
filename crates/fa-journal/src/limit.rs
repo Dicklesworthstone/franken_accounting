@@ -632,6 +632,13 @@ pub fn judge<V: asupersync::fs::Vfs + Clone>(
             let admissible_amount = match account.limit {
                 None => None,
                 Some(limit) => {
+                    if !matches!(account.unit_policy, UnitPolicy::Single(u) if u == target.amount.unit)
+                    {
+                        return Err(KernelError::Corrupt(format!(
+                            "balancing leg unit {} differs from limited account `{}` declared unit",
+                            target.amount.unit.0, account.code
+                        )));
+                    }
                     let cell_period = match limit.scope {
                         LimitScope::Lifetime => None,
                         LimitScope::Period => Some(period),
@@ -704,6 +711,12 @@ pub fn judge<V: asupersync::fs::Vfs + Clone>(
         let Some(limit) = account.limit else {
             continue;
         };
+        if !matches!(account.unit_policy, UnitPolicy::Single(u) if u == leg.amount.unit) {
+            return Err(KernelError::Corrupt(format!(
+                "limited account `{}` received leg in unit {}, which differs from its declared unit",
+                account.code, leg.amount.unit.0
+            )));
+        }
         let cell_period = match (limit.scope, is_release) {
             (LimitScope::Lifetime, _) => None,
             (LimitScope::Period, false) => Some(period.to_string()),
