@@ -997,7 +997,6 @@ fn differential_whole_entry_visibility_agrees_with_reference_oracle_across_gener
         footprint: EntryFootprint,
     }
     let mut corpus: Vec<CorpusEntry> = Vec::new();
-    let adjust_cap = human(PREPARER, &["post", "adjust"]);
 
     // Helper to build, commit, and record both kernel entry and plain-data oracle footprint.
     let mut add_monetary =
@@ -1035,12 +1034,7 @@ fn differential_whole_entry_visibility_agrees_with_reference_oracle_across_gener
             }
             prop.legs = kernel_legs;
             prop.unit_totals = EntryPayload::fold_unit_totals(&prop.legs).unwrap();
-            let cap = if class == EntryClass::ADJUSTING {
-                adjust_cap.clone()
-            } else {
-                controller()
-            };
-            let entry_ref = h.commit(prop, cap);
+            let entry_ref = h.commit(prop, controller());
             corpus.push(CorpusEntry {
                 label,
                 vid: entry_ref.vid,
