@@ -969,9 +969,11 @@ fn differential_whole_entry_visibility_agrees_with_reference_oracle_across_gener
     let alpha_vid = dimension_value_vid(h.book.book_id, "project", "ALPHA");
     let beta_vid = dimension_value_vid(h.book.book_id, "project", "BETA");
 
+    let cash_vid = h.cash;
+    let rent_vid = h.rent;
     let account_vid_for = |code: &str| match code {
-        "1000" => h.cash,
-        "6000" => h.rent,
+        "1000" => cash_vid,
+        "6000" => rent_vid,
         "6110" => a6110,
         "6120" => a6120,
         other => panic!("unexpected test account {other}"),
