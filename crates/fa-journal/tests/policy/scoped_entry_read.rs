@@ -698,9 +698,15 @@ fn entities_and_dimensions_caveats_enforce_post_approval_metadata_read_and_forge
         .for_dimensions(&[("cost_center", &["ENG"][..])])
         .unwrap();
 
-    let posted_us_eng = h
+    let Posted::Committed {
+        entry_ref: posted_us_eng,
+        ..
+    } = h
         .post(prop_us_eng, cap_us_eng.clone(), Vec::new())
-        .expect("(US, ENG) post must be admitted");
+        .expect("(US, ENG) post must be admitted")
+    else {
+        panic!("expected fresh Committed outcome");
+    };
 
     for (label_name, proposal, expected_caveat) in [
         ("wrong entity", prop_eu_eng.clone(), "`entities`"),
@@ -764,9 +770,9 @@ fn entities_and_dimensions_caveats_enforce_post_approval_metadata_read_and_forge
     }
 
     // 4. Scoped head read admits (US, ENG) intact and hides EU, OPS, mixed, and untagged entries.
-    let expected = read_entry(&h.db, posted_us_eng.entry.vid).unwrap();
+    let expected = read_entry(&h.db, posted_us_eng.vid).unwrap();
     assert_eq!(
-        read_scoped(&mut h, &cap_us_eng, posted_us_eng.entry.vid)
+        read_scoped(&mut h, &cap_us_eng, posted_us_eng.vid)
             .unwrap()
             .unwrap(),
         expected
