@@ -14,7 +14,7 @@ use crate::cli::{Ctx, Fail, hex, usage};
 use crate::json::{Json, obj, s};
 
 const LAW_EXAMPLE: &str = "fa law list [--family rounding|allocation|proportional-post|commodity|conversion|fx|lot|tracing] --json; fa law show <name> [--family <family>] --json";
-const UNIT_EXAMPLE: &str = "fa unit list [--book <dir>] --json; fa unit add <code> --scale <0..=38> --kind currency|commodity|share|time|count|custom [--iso4217 <u16>] --book <dir> --json; fa unit version <code> --scale <0..=38> --effective-from YYYY-MM-DD --book <dir> --json";
+const UNIT_EXAMPLE: &str = "fa unit list [--book <dir>] --json; fa unit add <code> --scale <0..=38> --kind currency|commodity|share|time|count|custom [--iso-code <u16>] --book <dir> --json; fa unit version <code> --scale <0..=38> --effective-from YYYY-MM-DD --book <dir> --json";
 
 /// One registered law: its family, id, name and version, and every other
 /// field of its registry row as text, in key order.
@@ -268,18 +268,18 @@ fn parse_unit_kind(args: &Args) -> Result<UnitKind, Fail> {
             UNIT_EXAMPLE,
         )
     })?;
-    let iso_flag = args.flag("--iso4217");
+    let iso_flag = args.flag("--iso-code");
     match raw {
         "currency" => {
             let iso_str = iso_flag.ok_or_else(|| {
                 usage(
-                    "--iso4217 <u16> is required when --kind currency",
+                    "--iso-code <u16> is required when --kind currency",
                     UNIT_EXAMPLE,
                 )
             })?;
             let iso4217 = iso_str.parse::<u16>().map_err(|_| {
                 usage(
-                    format!("invalid --iso4217 `{iso_str}`: expected numeric ISO 4217 code"),
+                    format!("invalid --iso-code `{iso_str}`: expected numeric ISO 4217 code"),
                     UNIT_EXAMPLE,
                 )
             })?;
@@ -288,7 +288,7 @@ fn parse_unit_kind(args: &Args) -> Result<UnitKind, Fail> {
         "commodity" | "share" | "time" | "count" | "custom" => {
             if iso_flag.is_some() {
                 return Err(usage(
-                    format!("--iso4217 is only valid with --kind currency, not `{raw}`"),
+                    format!("--iso-code is only valid with --kind currency, not `{raw}`"),
                     UNIT_EXAMPLE,
                 ));
             }
@@ -517,9 +517,9 @@ fn unit_version_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.positional.len() != 3 {
         return Err(usage("unexpected argument to unit version", UNIT_EXAMPLE));
     }
-    if args.flag("--kind").is_some() || args.flag("--iso4217").is_some() {
+    if args.flag("--kind").is_some() || args.flag("--iso-code").is_some() {
         return Err(usage(
-            "unit version inherits kind and ISO 4217 code from its predecessor; omit --kind and --iso4217",
+            "unit version inherits kind and ISO 4217 code from its predecessor; omit --kind and --iso-code",
             UNIT_EXAMPLE,
         ));
     }
