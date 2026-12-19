@@ -308,6 +308,21 @@ fn issued_json(i: &fa_journal::IssuedCapability) -> Json {
                 .map_or(Json::Null, |roots| Json::Arr(roots.iter().map(s).collect())),
         ),
         (
+            "entities",
+            cap.entities().map_or(Json::Null, |entities| {
+                Json::Arr(entities.iter().map(s).collect())
+            }),
+        ),
+        (
+            "dimensions",
+            cap.dimensions().map_or(Json::Null, |dims| {
+                obj(dims
+                    .iter()
+                    .map(|(dim, vals)| (dim.as_str(), Json::Arr(vals.iter().map(s).collect())))
+                    .collect())
+            }),
+        ),
+        (
             "periods",
             cap.periods().map_or(Json::Null, |periods| {
                 Json::Arr(periods.iter().map(s).collect())
@@ -432,7 +447,7 @@ fn capability_issuer(ctx: &Ctx<'_>, args: &Args) -> Result<Capability, Fail> {
 /// With `--plan <file> --approval <vid>... --out <new-file>`, commits that
 /// prepared issuance under current issuer authority and dual control.
 fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    const FIX: &str = "fa capability issue --holder <principal> --profile agent|preparer|approver|controller|auditor|regulator|investigator|receiver|production|witness|human [--op <op>]... [--ceiling \"1000.00 USD\"]... [--daily-total \"1000.00 USD\"]... [--expires-at <seq>] [--period <code>]... [--effective-through YYYY-MM-DD] [--known-at-most <seq>] [--redaction <contract>] [--account <code>]... [--branch <32-hex>] [--class <EntryClass>]... [--operator-kind human|agent] [--requires-dry-run] [--book-scope] (--out <new-file> | --dry-run [--plan-out <new-file>]) (--issuer-token <file> or --as <issuer> --grant issue_capability --grant <each issued op>)  OR  fa capability issue --plan <file> --approval <vid> --approval <vid> --out <new-file> (--issuer-token <file> or --as <issuer> --grant issue_capability --grant <each issued op>)";
+    const FIX: &str = "fa capability issue --holder <principal> --profile agent|preparer|approver|controller|auditor|regulator|investigator|receiver|production|witness|human [--op <op>]... [--ceiling \"1000.00 USD\"]... [--daily-total \"1000.00 USD\"]... [--expires-at <seq>] [--period <code>]... [--effective-through YYYY-MM-DD] [--known-at-most <seq>] [--redaction <contract>] [--account <code>]... [--entity <code>]... [--dimension <dim=value>]... [--branch <32-hex>] [--class <EntryClass>]... [--operator-kind human|agent] [--requires-dry-run] [--book-scope] (--out <new-file> | --dry-run [--plan-out <new-file>]) (--issuer-token <file> or --as <issuer> --grant issue_capability --grant <each issued op>)  OR  fa capability issue --plan <file> --approval <vid> --approval <vid> --out <new-file> (--issuer-token <file> or --as <issuer> --grant issue_capability --grant <each issued op>)";
     let dry_run = args.switch("--dry-run");
     let plan_out = args.flag("--plan-out");
     let raw_approvals = args.flag_all("--approval");
@@ -456,6 +471,8 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "--known-at-most",
             "--redaction",
             "--account",
+            "--entity",
+            "--dimension",
             "--branch",
             "--class",
             "--operator-kind",
@@ -769,6 +786,39 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         issued = issued
             .for_accounts(&accounts)
             .map_err(|e| usage(format!("--account: {e}"), FIX))?;
+    }
+    let entities = args.flag_all("--entity");
+    if !entities.is_empty() {
+        issued = issued
+            .for_entities(&entities)
+            .map_err(|e| usage(format!("--entity: {e}"), FIX))?;
+    }
+    let raw_dimensions = args.flag_all("--dimension");
+    if !raw_dimensions.is_empty() {
+        let mut grouped: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+        for item in &raw_dimensions {
+            let Some((dim, val)) = item.split_once('=') else {
+                return Err(usage(
+                    format!("--dimension `{item}` must use `<dimension>=<value>` form"),
+                    "--dimension cost_center=ENG [--dimension project=P1]",
+                ));
+            };
+            if dim.is_empty() || val.is_empty() {
+                return Err(usage(
+                    format!("--dimension `{item}` must name both a non-empty dimension and value"),
+                    "--dimension cost_center=ENG [--dimension project=P1]",
+                ));
+            }
+            grouped.entry(dim).or_default().push(val);
+        }
+        let entries: Vec<(&str, &[&str])> = grouped
+            .iter()
+            .map(|(dim, vals)| (*dim, vals.as_slice()))
+            .collect();
+        issued = issued
+            .for_dimensions(&entries)
+            .map_err(|e| usage(format!("--dimension: {e}"), FIX))?;
     }
     if let Some(text) = args.flag("--branch") {
         let branch = if text.len() == 32 && text.is_ascii() {

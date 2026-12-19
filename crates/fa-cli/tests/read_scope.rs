@@ -4311,3 +4311,301 @@ fn account_subtree_token_serves_certified_period_activity_and_replays_cli_and_re
     assert_eq!(rb_exit, 8, "{rb_events:?}");
     assert_eq!(rb_events[0].get("book"), Some(&Json::Null));
 }
+
+#[test]
+fn entities_and_dimensions_tokens_issue_show_admitted_entries_and_refuse_outside_scope() {
+    let f = Fixture::new();
+
+    // 1. Add legal entities (US, EU) and cost_center dimension values (ENG, OPS).
+    for (code, name, jur) in [
+        ("US", "US Operating Co", "US"),
+        ("EU", "EU Operating GmbH", "DE"),
+    ] {
+        let path = format!("entity-{code}.json");
+        std::fs::write(
+            f.dir.join(&path),
+            format!(
+                r#"{{"code":"{code}","name":"{name}","jurisdiction":"{jur}","functional_unit":"USD","formed":"2020-01-01","dissolved":null,"external_ids":[]}}"#
+            ),
+        )
+        .unwrap();
+        f.ok(&["entity", "add", &path]);
+    }
+    f.ok(&[
+        "dimension",
+        "add",
+        "cost_center",
+        "ENG",
+        "--name",
+        "Engineering",
+    ]);
+    f.ok(&[
+        "dimension",
+        "add",
+        "cost_center",
+        "OPS",
+        "--name",
+        "Operations",
+    ]);
+
+    std::fs::write(
+        f.dir.join("dim-doc.txt"),
+        b"Tagged entity/dimension invoice",
+    )
+    .unwrap();
+    let doc = f.ok(&[
+        "document",
+        "add",
+        "dim-doc.txt",
+        "--kind",
+        "Receipt",
+        "--grade",
+        "HumanUpload",
+    ]);
+    let evidence = text(data(&doc), "oid").to_string();
+
+    let post_tagged = |key: &str, ent0: &str, cc0: &str, ent1: &str, cc1: &str| -> String {
+        let name = format!("{key}.json");
+        std::fs::write(
+            f.dir.join(&name),
+            format!(
+                r#"{{"idempotency_key":"{key}","effective_date":"2026-03-15","legs":[{{"side":"debit","account":"1000","amount":"10.00 USD","entity":"{ent0}","dimensions":{{"cost_center":"{cc0}"}}}},{{"side":"credit","account":"4000","amount":"10.00 USD","entity":"{ent1}","dimensions":{{"cost_center":"{cc1}"}}}}]}}"#
+            ),
+        )
+        .unwrap();
+        let posted = f.ok(&["post", "--intent", &name, "--evidence", &evidence]);
+        text(data(&posted), "vid").to_string()
+    };
+    let vid_us_eng = post_tagged("cli-us-eng", "US", "ENG", "US", "ENG");
+    let vid_eu_eng = post_tagged("cli-eu-eng", "EU", "ENG", "EU", "ENG");
+    let vid_us_ops = post_tagged("cli-us-ops", "US", "OPS", "US", "OPS");
+    let vid_mixed = post_tagged("cli-mixed-ent", "US", "ENG", "EU", "ENG");
+
+    // 2. CLI issuance with --entity and --dimension; verify capability show JSON + syntax guards.
+    let (us_tok, us_commit) = f.issue("ent-us-reader", &["--entity", "US"]);
+    let (eng_tok, eng_commit) = f.issue("dim-eng-reader", &["--dimension", "cost_center=ENG"]);
+    let (both_tok, both_commit) = f.issue(
+        "ent-us-dim-eng-reader",
+        &["--entity", "US", "--dimension", "cost_center=ENG"],
+    );
+    let (acc_ent_tok, _) = f.issue(
+        "acc-and-ent-reader",
+        &["--account", "1000", "--account", "4000", "--entity", "US"],
+    );
+
+    let us_scope = f.scope_of(&us_commit);
+    assert_eq!(
+        us_scope.get("entities"),
+        Some(&Json::Arr(vec![Json::Str("US".into())]))
+    );
+    assert_eq!(us_scope.get("dimensions"), Some(&Json::Null));
+
+    let eng_scope = f.scope_of(&eng_commit);
+    assert_eq!(eng_scope.get("entities"), Some(&Json::Null));
+    assert_eq!(
+        eng_scope
+            .get("dimensions")
+            .and_then(|d| d.get("cost_center")),
+        Some(&Json::Arr(vec![Json::Str("ENG".into())]))
+    );
+
+    let both_scope = f.scope_of(&both_commit);
+    assert_eq!(
+        both_scope.get("entities"),
+        Some(&Json::Arr(vec![Json::Str("US".into())]))
+    );
+    assert_eq!(
+        both_scope
+            .get("dimensions")
+            .and_then(|d| d.get("cost_center")),
+        Some(&Json::Arr(vec![Json::Str("ENG".into())]))
+    );
+
+    for bad_dim in ["cost_center", "=ENG", "cost_center=", "bogus_dim=X"] {
+        let (exit, err) = f.run(&[
+            "capability",
+            "issue",
+            "--holder",
+            "bad-dim",
+            "--profile",
+            "human",
+            "--op",
+            "read",
+            "--dimension",
+            bad_dim,
+            "--out",
+            "never-created.token",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "read",
+        ]);
+        assert_eq!(exit, 2, "bad_dim={bad_dim}: {err:?}");
+        assert!(!f.dir.join("never-created.token").exists());
+    }
+
+    // 3. Whole-entry visibility via `fa entry show`: admits complete match, hides partial/outside.
+    let owner_us_eng = f.ok(&["entry", "show", &vid_us_eng]);
+    let owner_us_ops = f.ok(&["entry", "show", &vid_us_ops]);
+    let owner_eu_eng = f.ok(&["entry", "show", &vid_eu_eng]);
+    let owner_mixed = f.ok(&["entry", "show", &vid_mixed]);
+
+    assert_eq!(
+        data(&f.ok(&["--token", &us_tok, "entry", "show", &vid_us_eng])),
+        data(&owner_us_eng)
+    );
+    assert_eq!(
+        data(&f.ok(&["--token", &us_tok, "entry", "show", &vid_us_ops])),
+        data(&owner_us_ops)
+    );
+    assert_entry_absent(
+        &f.ok(&["--token", &us_tok, "entry", "show", &vid_eu_eng]),
+        &vid_eu_eng,
+    );
+    assert_entry_absent(
+        &f.ok(&["--token", &us_tok, "entry", "show", &vid_mixed]),
+        &vid_mixed,
+    );
+
+    assert_eq!(
+        data(&f.ok(&["--token", &eng_tok, "entry", "show", &vid_us_eng])),
+        data(&owner_us_eng)
+    );
+    assert_eq!(
+        data(&f.ok(&["--token", &eng_tok, "entry", "show", &vid_eu_eng])),
+        data(&owner_eu_eng)
+    );
+    assert_eq!(
+        data(&f.ok(&["--token", &eng_tok, "entry", "show", &vid_mixed])),
+        data(&owner_mixed)
+    );
+    assert_entry_absent(
+        &f.ok(&["--token", &eng_tok, "entry", "show", &vid_us_ops]),
+        &vid_us_ops,
+    );
+
+    assert_eq!(
+        data(&f.ok(&["--token", &both_tok, "entry", "show", &vid_us_eng])),
+        data(&owner_us_eng)
+    );
+    for hidden in [&vid_eu_eng, &vid_us_ops, &vid_mixed] {
+        assert_entry_absent(
+            &f.ok(&["--token", &both_tok, "entry", "show", hidden]),
+            hidden,
+        );
+    }
+
+    // 4. Whole-book & account-subtree reads refuse unstamped BEFORE observation with zero AccessEvents.
+    let before_refusals = number(
+        f.ok(&["book", "info"]).get("coordinate").unwrap(),
+        "known_at",
+    );
+    f.out_of_scope_unstamped(
+        &["--token", &us_tok, "tb", "--period", "FY2026-P03"],
+        "`entities`",
+    );
+    f.out_of_scope_unstamped(
+        &["--token", &eng_tok, "tb", "--period", "FY2026-P03"],
+        "`dimensions`",
+    );
+    f.out_of_scope_unstamped(
+        &[
+            "--token",
+            &acc_ent_tok,
+            "tb",
+            "--period",
+            "FY2026-P03",
+            "--activity",
+        ],
+        "`entities`",
+    );
+    assert_eq!(
+        number(
+            f.ok(&["book", "info"]).get("coordinate").unwrap(),
+            "known_at"
+        ),
+        before_refusals,
+        "pre-open entity/dimension refusals must record zero AccessEvents"
+    );
+
+    // 5. Draft write scope via `fa post --draft` with entity/dimension-confined Agent token.
+    let opened = f.ok(&["draft", "new", "ent-draft", "--as", "ent-agent"]);
+    let draft_branch = text(data(&opened), "draft").to_string();
+    let draft_tok = "ent-agent-draft.token";
+    f.ok(&[
+        "capability",
+        "issue",
+        "--holder",
+        "ent-agent",
+        "--profile",
+        "agent",
+        "--op",
+        "post",
+        "--branch",
+        &draft_branch,
+        "--entity",
+        "US",
+        "--dimension",
+        "cost_center=ENG",
+        "--out",
+        draft_tok,
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "post",
+    ]);
+    let write_intent = |name: &str, ent: &str, cc: &str| {
+        std::fs::write(
+            f.dir.join(name),
+            format!(
+                r#"{{"idempotency_key":"{name}","effective_date":"2026-03-15","legs":[{{"side":"debit","account":"1000","amount":"3.00 USD","entity":"{ent}","dimensions":{{"cost_center":"{cc}"}}}},{{"side":"credit","account":"4000","amount":"3.00 USD","entity":"{ent}","dimensions":{{"cost_center":"{cc}"}}}}]}}"#
+            ),
+        )
+        .unwrap();
+    };
+    write_intent("draft-good.json", "US", "ENG");
+    write_intent("draft-bad-ent.json", "EU", "ENG");
+    write_intent("draft-bad-dim.json", "US", "OPS");
+
+    let planned = f.ok(&[
+        "--token",
+        draft_tok,
+        "post",
+        "--draft",
+        "ent-draft",
+        "--intent",
+        "draft-good.json",
+        "--evidence",
+        &evidence,
+    ]);
+    assert_eq!(text(&planned, "event"), "draft_planned");
+
+    f.out_of_scope(
+        &[
+            "--token",
+            draft_tok,
+            "post",
+            "--draft",
+            "ent-draft",
+            "--intent",
+            "draft-bad-ent.json",
+            "--evidence",
+            &evidence,
+        ],
+        "`entities`",
+    );
+    f.out_of_scope(
+        &[
+            "--token",
+            draft_tok,
+            "post",
+            "--draft",
+            "ent-draft",
+            "--intent",
+            "draft-bad-dim.json",
+            "--evidence",
+            &evidence,
+        ],
+        "`dimensions`",
+    );
+}

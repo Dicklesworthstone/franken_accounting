@@ -12,14 +12,14 @@
 //! A class-scoped act additionally uses [`admit_within_class`] or
 //! [`reach_class`] with the class derived from its actual payload.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use fa_model::{EntryClass, Id128};
+use fa_model::{EntryClass, Id128, LEGAL_ENTITY_DIMENSION, dimension_value_vid, entity_value_vid};
 use fa_money::UnitId;
 use fa_time::DateDay;
 use fgdb_types::{CommitSeq, VId};
 
-use crate::capability::{Capability, Profile};
+use crate::capability::{Capability, Profile, resolve_dimension_id};
 use crate::denial::Denial;
 use crate::op::Op;
 
@@ -87,6 +87,159 @@ impl AccountScope {
     #[must_use]
     pub fn members(&self) -> &BTreeSet<VId> {
         &self.members
+    }
+}
+
+/// The `entities` and `dimensions` caveats compiled deterministically for one
+/// book (plan §14.2, `fa-0x0`): maps each constrained `dimension_id` to the
+/// exact allowed `DimensionValue` VIds derived purely from `book_id` and the
+/// caveat's registered codes (zero storage observation).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DimensionScope {
+    required: BTreeMap<u32, BTreeSet<VId>>,
+    has_entities: bool,
+    has_dimensions: bool,
+    unsatisfiable: bool,
+}
+
+impl DimensionScope {
+    /// Compile `cap`'s `entities` and `dimensions` caveats for `book`.
+    /// Returns `None` when the capability carries neither caveat.
+    #[must_use]
+    pub fn compile(book: Id128, cap: &Capability) -> Option<Self> {
+        if cap.entities().is_none() && cap.dimensions().is_none() {
+            return None;
+        }
+        let mut required: BTreeMap<u32, BTreeSet<VId>> = BTreeMap::new();
+        let mut unsatisfiable = false;
+        let has_entities = cap.entities().is_some();
+        let has_dimensions = cap.dimensions().is_some();
+        if let Some(entities) = cap.entities() {
+            let allowed: BTreeSet<VId> = entities
+                .iter()
+                .map(|code| entity_value_vid(book, code))
+                .collect();
+            if allowed.is_empty() {
+                unsatisfiable = true;
+            }
+            required.insert(LEGAL_ENTITY_DIMENSION, allowed);
+        }
+        if let Some(dimensions) = cap.dimensions() {
+            for (dim, values) in dimensions {
+                let Some(dim_id) = resolve_dimension_id(dim) else {
+                    unsatisfiable = true;
+                    continue;
+                };
+                let allowed: BTreeSet<VId> = values
+                    .iter()
+                    .map(|val| dimension_value_vid(book, dim, val))
+                    .collect();
+                if let Some(existing) = required.get_mut(&dim_id) {
+                    existing.retain(|v| allowed.contains(v));
+                    if existing.is_empty() {
+                        unsatisfiable = true;
+                    }
+                } else {
+                    if allowed.is_empty() {
+                        unsatisfiable = true;
+                    }
+                    required.insert(dim_id, allowed);
+                }
+            }
+        }
+        Some(Self {
+            required,
+            has_entities,
+            has_dimensions,
+            unsatisfiable,
+        })
+    }
+
+    /// The required `(dimension_id -> allowed DimensionValue VIds)` constraints.
+    #[must_use]
+    pub fn required(&self) -> &BTreeMap<u32, BTreeSet<VId>> {
+        &self.required
+    }
+
+    /// True when the conjunction of `entities` and `dimensions` admits no leg.
+    #[must_use]
+    pub fn is_unsatisfiable(&self) -> bool {
+        self.unsatisfiable
+    }
+
+    /// Whether a single leg's `(dimension_id, dimension_value_vid)` tags satisfy
+    /// every compiled `entities` and `dimensions` constraint.
+    pub fn admits_leg(&self, leg_dims: &[(u32, VId)]) -> Result<(), Denial> {
+        if self.unsatisfiable {
+            let caveat = if self.has_entities {
+                "entities"
+            } else {
+                "dimensions"
+            };
+            return Err(out_of_scope(
+                caveat,
+                "disjoint entity/dimension scope admits no entry".into(),
+            ));
+        }
+        for (dim_id, allowed) in &self.required {
+            let caveat = if *dim_id == LEGAL_ENTITY_DIMENSION && self.has_entities {
+                "entities"
+            } else {
+                "dimensions"
+            };
+            let mut matched_any = false;
+            for (d, v) in leg_dims {
+                if d == dim_id {
+                    matched_any = true;
+                    if !allowed.contains(v) {
+                        return Err(out_of_scope(
+                            caveat,
+                            format!("dimension {dim_id} value {:032x}", v.0),
+                        ));
+                    }
+                }
+            }
+            if !matched_any {
+                return Err(out_of_scope(
+                    caveat,
+                    format!("a leg missing required dimension {dim_id}"),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a leg's metadata `relation::FOR` neighbours satisfy this scope.
+    /// `for_targets` maps each `FOR`-linked `DimensionValue` VId to its
+    /// `property::DIMENSION_ID` (when known). Any target lacking a known
+    /// `DIMENSION_ID` fails closed.
+    #[must_use]
+    pub fn admits_metadata_leg(&self, for_targets: &[(Option<u32>, VId)]) -> bool {
+        if self.unsatisfiable {
+            return false;
+        }
+        if for_targets.iter().any(|(edge_dim, _)| edge_dim.is_none()) {
+            return false;
+        }
+        for (dim_id, allowed) in &self.required {
+            let mut matched_allowed = false;
+            for (edge_dim, vid) in for_targets {
+                let d = edge_dim.expect("checked none above");
+                if d == *dim_id {
+                    if allowed.contains(vid) {
+                        matched_allowed = true;
+                    } else {
+                        return false;
+                    }
+                } else if allowed.contains(vid) {
+                    return false;
+                }
+            }
+            if !matched_allowed {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -278,6 +431,92 @@ pub fn reach_class(
     reach_coordinates(cap, r, accounts)
 }
 
+/// Judge every reach caveat when the request determines one entry class and
+/// every leg's explicit `(dimension_id, dimension_value_vid)` tags (`fa-0x0`).
+pub fn reach_for_legs(
+    cap: &Capability,
+    r: &Reach<'_>,
+    accounts: Option<&AccountScope>,
+    class: EntryClass,
+    book: Id128,
+    leg_dimensions: &[&[(u32, VId)]],
+) -> Result<(), Denial> {
+    require_class(cap, Some(class))?;
+    reach_base_coordinates(cap, r, accounts)?;
+    require_entities_and_dimensions(cap, book, Some(leg_dimensions))
+}
+
+/// Judge every reach caveat from pre-decode leg metadata (`relation::FOR`
+/// targets per leg) before loading an entry's canonical payload (`fa-0x0`).
+pub fn reach_for_metadata_legs(
+    cap: &Capability,
+    r: &Reach<'_>,
+    accounts: Option<&AccountScope>,
+    class: Option<EntryClass>,
+    book: Id128,
+    leg_for_targets: &[&[(Option<u32>, VId)]],
+) -> Result<(), Denial> {
+    require_class(cap, class)?;
+    reach_base_coordinates(cap, r, accounts)?;
+    let Some(scope) = DimensionScope::compile(book, cap) else {
+        return Ok(());
+    };
+    let caveat = if cap.entities().is_some() {
+        "entities"
+    } else {
+        "dimensions"
+    };
+    if leg_for_targets.is_empty() {
+        return Err(out_of_scope(
+            caveat,
+            "an entry with no legs cannot satisfy an entity or dimension scope".into(),
+        ));
+    }
+    for targets in leg_for_targets {
+        if !scope.admits_metadata_leg(targets) {
+            return Err(out_of_scope(
+                caveat,
+                "a leg outside the capability's entity or dimension scope".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Admit `entities` and `dimensions` caveats before observing storage (`fa-0x0`).
+/// `None` means the act does not establish leg dimensions before reading and
+/// fails closed whenever either caveat is present.
+pub fn require_entities_and_dimensions(
+    cap: &Capability,
+    book: Id128,
+    leg_dimensions: Option<&[&[(u32, VId)]]>,
+) -> Result<(), Denial> {
+    let Some(scope) = DimensionScope::compile(book, cap) else {
+        return Ok(());
+    };
+    let caveat = if cap.entities().is_some() {
+        "entities"
+    } else {
+        "dimensions"
+    };
+    let Some(legs) = leg_dimensions else {
+        return Err(out_of_scope(
+            caveat,
+            "an act whose entities and dimensions are not established before observation".into(),
+        ));
+    };
+    if legs.is_empty() {
+        return Err(out_of_scope(
+            caveat,
+            "an entry with no legs cannot satisfy an entity or dimension scope".into(),
+        ));
+    }
+    for leg in legs {
+        scope.admits_leg(leg)?;
+    }
+    Ok(())
+}
+
 /// Admit a class from explicit request data before observing storage.
 /// `None` means the act does not establish its class, including approvals
 /// over opaque digests and global controls whose effects are not named.
@@ -299,6 +538,27 @@ pub fn require_class(cap: &Capability, class: Option<EntryClass>) -> Result<(), 
 }
 
 fn reach_coordinates(
+    cap: &Capability,
+    r: &Reach<'_>,
+    accounts: Option<&AccountScope>,
+) -> Result<(), Denial> {
+    reach_base_coordinates(cap, r, accounts)?;
+    if cap.entities().is_some() {
+        return Err(out_of_scope(
+            "entities",
+            "an act whose legal entities are not established before observation".into(),
+        ));
+    }
+    if cap.dimensions().is_some() {
+        return Err(out_of_scope(
+            "dimensions",
+            "an act whose dimensions are not established before observation".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn reach_base_coordinates(
     cap: &Capability,
     r: &Reach<'_>,
     accounts: Option<&AccountScope>,

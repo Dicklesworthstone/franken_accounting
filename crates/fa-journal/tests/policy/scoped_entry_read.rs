@@ -578,3 +578,284 @@ fn head_reader_rejects_pins_foreign_branches_and_misidentified_books_before_payl
     assert_eq!(planted, absent);
     assert_eq!(ctx.outstanding_obligations(), 0);
 }
+
+#[test]
+fn entities_and_dimensions_caveats_enforce_post_approval_metadata_read_and_forged_edges() {
+    use fa_journal::dimension::{DimensionValueSpec, create_dimension_value};
+    use fa_journal::policy::{
+        ApprovalRequest, admit_account_scoped_reads, record_approval, record_approval_for,
+    };
+    use fa_journal::rea::create_legal_entity;
+    use fa_model::{
+        LEGAL_ENTITY_DIMENSION, LegalEntityFullSpec, dimension_value_vid, entity_value_vid,
+    };
+
+    let mut h = harness();
+    let schema_cap = human(ALICE, &["schema_change"]);
+    let day = DateDay::from_ymd(2026, 3, 15).unwrap();
+
+    // 1. Register real LegalEntities (US, EU) and cost_center dimension values (ENG, OPS).
+    for (code, name, jurisdiction) in [
+        ("US", "US Operating Co", "US"),
+        ("EU", "EU Operating GmbH", "DE"),
+    ] {
+        let spec = LegalEntityFullSpec {
+            code: code.into(),
+            name: name.into(),
+            jurisdiction: jurisdiction.into(),
+            functional_unit: h.usd,
+            formed: Some(DateDay::from_ymd(2020, 1, 1).unwrap()),
+            dissolved: None,
+            external_ids: Vec::new(),
+        };
+        let desc = h.period_description();
+        let ctx = h.ctx();
+        let db = &mut h.db;
+        let book = &h.book;
+        let key = format!("le-{code}");
+        h.runtime
+            .block_on(async {
+                create_legal_entity(
+                    db,
+                    &ctx,
+                    book,
+                    &spec,
+                    ALICE,
+                    day,
+                    key.as_bytes(),
+                    desc,
+                    &schema_cap,
+                )
+                .await
+            })
+            .unwrap()
+            .unwrap();
+    }
+    for (code, name) in [("ENG", "Engineering"), ("OPS", "Operations")] {
+        let spec = DimensionValueSpec {
+            dimension: "cost_center".into(),
+            code: code.into(),
+            name: name.into(),
+            parent: None,
+            valid_from: None,
+            valid_to: None,
+        };
+        let desc = h.period_description();
+        let ctx = h.ctx();
+        let db = &mut h.db;
+        let book = &h.book;
+        let key = format!("cc-{code}");
+        h.runtime
+            .block_on(async {
+                create_dimension_value(
+                    db,
+                    &ctx,
+                    book,
+                    &spec,
+                    ALICE,
+                    key.as_bytes(),
+                    desc,
+                    &schema_cap,
+                )
+                .await
+            })
+            .unwrap()
+            .unwrap();
+    }
+
+    let us_vid = entity_value_vid(h.book.book_id, "US");
+    let eu_vid = entity_value_vid(h.book.book_id, "EU");
+    let cc_id = fa_policy::capability::resolve_dimension_id("cost_center").unwrap();
+    let eng_vid = dimension_value_vid(h.book.book_id, "cost_center", "ENG");
+    let ops_vid = dimension_value_vid(h.book.book_id, "cost_center", "OPS");
+
+    let make_tagged =
+        |h: &Harness, key: &[u8], leg0_dims: Vec<(u32, VId)>, leg1_dims: Vec<(u32, VId)>| {
+            let mut prop = h.proposal(PREPARER, 1_000, key, EntryClass::ORIGINAL);
+            let mut d0 = leg0_dims;
+            d0.sort();
+            let mut d1 = leg1_dims;
+            d1.sort();
+            prop.legs[0].dimension_set = d0;
+            prop.legs[1].dimension_set = d1;
+            prop
+        };
+
+    let us_eng_dims = vec![(LEGAL_ENTITY_DIMENSION, us_vid), (cc_id, eng_vid)];
+    let eu_eng_dims = vec![(LEGAL_ENTITY_DIMENSION, eu_vid), (cc_id, eng_vid)];
+    let us_ops_dims = vec![(LEGAL_ENTITY_DIMENSION, us_vid), (cc_id, ops_vid)];
+
+    let prop_us_eng = make_tagged(&h, b"dim-us-eng", us_eng_dims.clone(), us_eng_dims.clone());
+    let prop_eu_eng = make_tagged(&h, b"dim-eu-eng", eu_eng_dims.clone(), eu_eng_dims.clone());
+    let prop_us_ops = make_tagged(&h, b"dim-us-ops", us_ops_dims.clone(), us_ops_dims.clone());
+    let prop_mixed = make_tagged(&h, b"dim-mixed", us_eng_dims.clone(), eu_eng_dims.clone());
+    let prop_untagged = h.proposal(PREPARER, 1_000, b"dim-untagged", EntryClass::ORIGINAL);
+
+    // 2. Posting under entity + dimension scope: admits (US, ENG), refuses all others with zero writes.
+    let cap_us_eng = human(PREPARER, &["post", "read"])
+        .for_entities(&["US"])
+        .unwrap()
+        .for_dimensions(&[("cost_center", &["ENG"][..])])
+        .unwrap();
+
+    let posted_us_eng = h
+        .post(prop_us_eng, cap_us_eng.clone(), Vec::new())
+        .expect("(US, ENG) post must be admitted");
+
+    for (label_name, proposal, expected_caveat) in [
+        ("wrong entity", prop_eu_eng.clone(), "`entities`"),
+        ("wrong dimension", prop_us_ops.clone(), "`dimensions`"),
+        (
+            "mixed entities across legs",
+            prop_mixed.clone(),
+            "`entities`",
+        ),
+        (
+            "missing entity/dimension",
+            prop_untagged.clone(),
+            "`entities`",
+        ),
+    ] {
+        let before = h.db.frontier().unwrap();
+        let refusal = h
+            .post(proposal, cap_us_eng.clone(), Vec::new())
+            .expect_err(&format!("{label_name} must be refused"));
+        assert_eq!((refusal.code, refusal.exit), ("FA-REF-011", exit::SAFETY));
+        assert!(
+            refusal.message.contains(expected_caveat),
+            "{label_name}: {}",
+            refusal.message
+        );
+        assert_eq!(
+            h.db.frontier().unwrap(),
+            before,
+            "{label_name} wrote to journal"
+        );
+    }
+
+    // Commit the out-of-scope entries under unrestricted controller authority for read-scope checks.
+    let eu_eng_ref = h.commit(prop_eu_eng.clone(), controller());
+    let us_ops_ref = h.commit(prop_us_ops.clone(), controller());
+    let mixed_ref = h.commit(prop_mixed.clone(), controller());
+    let untagged_ref = h.commit(prop_untagged, controller());
+
+    // 3. Whole-book read & account-subtree read refuse entity/dimension-scoped tokens before observation.
+    let acc_and_ent = human(PREPARER, &["read"])
+        .for_accounts(&["1000", "6000"])
+        .unwrap()
+        .for_entities(&["US"])
+        .unwrap();
+    let acc_and_dim = human(PREPARER, &["read"])
+        .for_accounts(&["1000", "6000"])
+        .unwrap()
+        .for_dimensions(&[("cost_center", &["ENG"][..])])
+        .unwrap();
+    for cap in [&cap_us_eng, &acc_and_ent, &acc_and_dim] {
+        let r1 = admit_reads(&h.db, &h.book, PREPARER, cap)
+            .unwrap()
+            .expect_err("admit_reads must refuse entity/dimension-scoped capability");
+        assert_eq!((r1.code, r1.exit), ("FA-REF-011", exit::SAFETY));
+        let r2 = admit_account_scoped_reads(&h.db, &h.book, PREPARER, cap)
+            .unwrap()
+            .expect_err(
+                "admit_account_scoped_reads must refuse entity/dimension-scoped capability",
+            );
+        assert_eq!((r2.code, r2.exit), ("FA-REF-011", exit::SAFETY));
+    }
+
+    // 4. Scoped head read admits (US, ENG) intact and hides EU, OPS, mixed, and untagged entries.
+    let expected = read_entry(&h.db, posted_us_eng.entry.vid).unwrap();
+    assert_eq!(
+        read_scoped(&mut h, &cap_us_eng, posted_us_eng.entry.vid)
+            .unwrap()
+            .unwrap(),
+        expected
+    );
+    for hidden in [
+        eu_eng_ref.vid,
+        us_ops_ref.vid,
+        mixed_ref.vid,
+        untagged_ref.vid,
+    ] {
+        assert_invisible(&mut h, &cap_us_eng, hidden);
+    }
+
+    // Poisoning EU entry's payload must stay invisible (metadata-only FOR rejection precedes decode).
+    poison_payload(&mut h, eu_eng_ref.vid);
+    assert_invisible(&mut h, &cap_us_eng, eu_eng_ref.vid);
+
+    // 5. Planted negative: forging relation::FOR edges on (US, OPS) to point at ENG instead of OPS
+    //    must STILL be caught post-decode by canonical reach_for_legs and return None.
+    let mut forge = WriteBatch::new(relation::FOR);
+    for ordinal in 0..2u16 {
+        let leg = fa_journal::rows::leg_vid(us_ops_ref.vid, ordinal);
+        forge.delete_edge(fa_journal::rows::edge_id(relation::FOR, leg, ops_vid));
+        forge.add_edge(
+            fa_journal::rows::edge_id(relation::FOR, leg, eng_vid),
+            leg,
+            eng_vid,
+            vec![(
+                property::DIMENSION_ID,
+                CanonicalScalar::Int(i64::from(cc_id)),
+            )],
+        );
+    }
+    write(&mut h, forge);
+    assert_invisible(&mut h, &cap_us_eng, us_ops_ref.vid);
+
+    // 6. Approvals under entity/dimension scope: opaque digest refused, out-of-scope proposal refused,
+    //    in-scope proposal succeeds.
+    let approver_cap = human(ALICE, &["approve"])
+        .for_entities(&["US"])
+        .unwrap()
+        .for_dimensions(&[("cost_center", &["ENG"][..])])
+        .unwrap();
+    let prop_approve_ok = make_tagged(&h, b"dim-approve-ok", us_eng_dims.clone(), us_eng_dims);
+    let opaque_refusal = {
+        let ctx = h.ctx();
+        let db = &mut h.db;
+        let book = &h.book;
+        let req = ApprovalRequest {
+            capability: approver_cap.clone(),
+            approved_proposal_digest: prop_approve_ok.proposal_digest().unwrap(),
+            role: 0,
+        };
+        h.runtime
+            .block_on(async { record_approval(db, &ctx, book, req).await })
+            .unwrap()
+            .expect_err(
+                "opaque digest approval must be refused for entity/dimension-scoped approver",
+            )
+    };
+    assert_eq!(
+        (opaque_refusal.code, opaque_refusal.exit),
+        ("FA-REF-011", exit::SAFETY)
+    );
+    let wrong_approval = {
+        let ctx = h.ctx();
+        let db = &mut h.db;
+        let book = &h.book;
+        h.runtime
+            .block_on(async {
+                record_approval_for(db, &ctx, book, approver_cap.clone(), &prop_eu_eng, 0).await
+            })
+            .unwrap()
+            .expect_err("out-of-scope entity proposal approval must be refused")
+    };
+    assert_eq!(
+        (wrong_approval.code, wrong_approval.exit),
+        ("FA-REF-011", exit::SAFETY)
+    );
+    let ok_approval = {
+        let ctx = h.ctx();
+        let db = &mut h.db;
+        let book = &h.book;
+        h.runtime
+            .block_on(async {
+                record_approval_for(db, &ctx, book, approver_cap, &prop_approve_ok, 0).await
+            })
+            .unwrap()
+            .expect("in-scope entity/dimension proposal approval must succeed")
+    };
+    assert!(matches!(ok_approval, Approved::Recorded { .. }));
+}

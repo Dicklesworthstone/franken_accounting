@@ -1127,7 +1127,10 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // Account-subtree capabilities replay ONLY scoped period-activity
     // certificates matching their authorized reach, admitted pre-stamp before
     // any AccessEvent or HEAD exposure (plan §14.2, bead fa-0x0.1).
-    if capability.accounts().is_some() {
+    if capability.accounts().is_some()
+        && capability.entities().is_none()
+        && capability.dimensions().is_none()
+    {
         if workpaper_requested {
             return Err(usage(
                 "scoped period-activity certificates do not export a workpaper",

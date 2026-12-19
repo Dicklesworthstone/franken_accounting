@@ -3,7 +3,7 @@
 # Every operation the admissibility matrix, SoD policy, or verb registry cites
 # resolves to `[[op]]` in durable tag order (`0..=21`). Every caveat carried by
 # `fa:capability:v1` / v2 is declared in `[[caveat]]` (`status = "live"` for
-# active header fields and v2 tags `1..=10`; `status = "dormant"` with
+# active header fields and v2 tags `1..=15`; `status = "dormant"` with
 # `tracking_bead` for planned caveats). Every §14.4 profile template is
 # declared in `[[profile]]` over one of the three base kernel profiles
 # (`Human`, `Agent`, `System`).
@@ -314,19 +314,19 @@ attenuation_law = "subset"
 summary = "Admissible EntryClass subset (classes subset_of EntryClass)."
 
 [[caveat]]
+tag = 14
 name = "entities"
-encoding = "planned"
-status = "dormant"
-tracking_bead = "fa-0x0"
+encoding = "tagged"
+status = "live"
 payload_type = "list(str entity_code, ascending)"
 attenuation_law = "subset"
 summary = "Legal-entity scope (entities subset_of {...}) for multi-entity books."
 
 [[caveat]]
+tag = 15
 name = "dimensions"
-encoding = "planned"
-status = "dormant"
-tracking_bead = "fa-0x0"
+encoding = "tagged"
+status = "live"
 payload_type = "map(str dim, list(str value))"
 attenuation_law = "subset"
 summary = "Dimension-value scope (dimensions subset_of {...})."

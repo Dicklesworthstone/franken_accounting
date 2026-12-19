@@ -33,7 +33,11 @@ use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
-use fa_model::{DecodeError, EncodeError, EntryClass, Id128, Reader, Writer, domain_digest};
+use fa_model::{
+    DecodeError, EncodeError, EntryClass, Id128, LEGAL_ENTITY_DIMENSION,
+    LEGAL_ENTITY_DIMENSION_CODE, PARTY_DIMENSION, PARTY_DIMENSION_CODE, Reader, Writer,
+    dimension_kind, domain_digest,
+};
 use fa_money::UnitId;
 use fa_registry::redaction_contracts::RedactionContracts;
 use fa_time::DateDay;
@@ -85,6 +89,10 @@ pub const CAVEAT_OPERATOR_KIND: u8 = 11;
 pub const CAVEAT_REQUIRES_DRY_RUN: u8 = 12;
 /// `classes ⊆ EntryClass`: non-empty `list(u16 class_tag, ascending)` (plan §14.2).
 pub const CAVEAT_CLASSES: u8 = 13;
+/// `entities ⊆ {…}`: non-empty `list(str entity_code, ascending)` (plan §14.2, fa-0x0).
+pub const CAVEAT_ENTITIES: u8 = 14;
+/// `dimensions ⊆ {dim -> {…}}`: non-empty `map(str dim, list(str value))` (plan §14.2, fa-0x0).
+pub const CAVEAT_DIMENSIONS: u8 = 15;
 /// Domain of [`possession_digest`].
 pub const POSSESSION_DOMAIN: &[u8] = b"fa:capability-possession:v1";
 
@@ -111,6 +119,26 @@ pub const MAX_CEILINGS: usize = 256;
 pub const MAX_DAILY_TOTALS: usize = 256;
 /// Classes a `classes` caveat may name, checked before decoder allocation.
 pub const MAX_CLASSES: usize = 64;
+/// Legal-entity codes an `entities` caveat may name, and bytes per entity code.
+pub const MAX_ENTITIES: usize = 64;
+pub const MAX_ENTITY_CODE_BYTES: usize = 64;
+/// Dimension keys and values a `dimensions` caveat may name, and bytes per code.
+pub const MAX_DIMENSION_KEYS: usize = 16;
+pub const MAX_DIMENSION_VALUES: usize = 64;
+pub const MAX_DIMENSION_CODE_BYTES: usize = 64;
+
+/// Resolve a registered dimension code (`legal_entity`, `party`, or any
+/// [`fa_model::DIMENSION_KINDS`] code) to its durable `dimension_id`.
+#[must_use]
+pub fn resolve_dimension_id(code: &str) -> Option<u32> {
+    if code == LEGAL_ENTITY_DIMENSION_CODE {
+        Some(LEGAL_ENTITY_DIMENSION)
+    } else if code == PARTY_DIMENSION_CODE {
+        Some(PARTY_DIMENSION)
+    } else {
+        dimension_kind(code).map(|kind| kind.id)
+    }
+}
 
 /// Whether a capability's operator is a human or an AI agent (plan §14.4).
 ///
@@ -582,6 +610,12 @@ pub enum CapabilityError {
     BadRequiresDryRun,
     /// A `classes` caveat names no class, more than [`MAX_CLASSES`], or an unknown class tag.
     BadClasses,
+    /// An `entities` caveat names no entity, more than [`MAX_ENTITIES`], a code
+    /// outside 1..=[`MAX_ENTITY_CODE_BYTES`] bytes, or an empty narrowing.
+    BadEntities,
+    /// A `dimensions` caveat names no dimension, an unregistered dimension code,
+    /// empty/oversized value lists, or an empty narrowing.
+    BadDimensions,
     /// A ceiling must be a positive mantissa.
     BadCeiling {
         unit: UnitId,
@@ -665,6 +699,18 @@ impl fmt::Display for CapabilityError {
                 write!(
                     f,
                     "a classes caveat names 1..={MAX_CLASSES} registered EntryClass values, and narrowing keeps at least one held class"
+                )
+            }
+            Self::BadEntities => {
+                write!(
+                    f,
+                    "an entities caveat names 1..={MAX_ENTITIES} legal-entity codes of 1..={MAX_ENTITY_CODE_BYTES} bytes, and narrowing keeps at least one held entity"
+                )
+            }
+            Self::BadDimensions => {
+                write!(
+                    f,
+                    "a dimensions caveat maps 1..={MAX_DIMENSION_KEYS} registered dimension codes to 1..={MAX_DIMENSION_VALUES} values of 1..={MAX_DIMENSION_CODE_BYTES} bytes, and narrowing keeps at least one held value per key"
                 )
             }
             Self::BadCeiling { unit, max_mantissa } => write!(
@@ -773,6 +819,11 @@ pub struct Capability {
     requires_dry_run: bool,
     /// `classes ⊆ EntryClass` caveat (`None` admits every class).
     classes: Option<BTreeSet<EntryClass>>,
+    /// `entities ⊆ {…}` legal-entity scope by entity code (`None` admits every entity).
+    entities: Option<BTreeSet<String>>,
+    /// `dimensions ⊆ {dim -> {…}}` dimension-value scope by registered dimension code
+    /// (`None` admits every dimension value).
+    dimensions: Option<BTreeMap<String, BTreeSet<String>>>,
 }
 
 impl Capability {
@@ -820,6 +871,8 @@ impl Capability {
             operator_kind,
             requires_dry_run: false,
             classes: None,
+            entities: None,
+            dimensions: None,
         })
     }
 
@@ -1110,6 +1163,8 @@ impl Capability {
             || self.known_at.is_some()
             || self.branch.is_some()
             || self.classes.is_some()
+            || self.entities.is_some()
+            || self.dimensions.is_some()
     }
 
     #[must_use]
@@ -1218,6 +1273,79 @@ impl Capability {
     #[must_use]
     pub fn admits_class(&self, class: EntryClass) -> bool {
         self.classes.as_ref().is_none_or(|c| c.contains(&class))
+    }
+
+    /// Confine the capability to the legal entities named by `codes`; a second
+    /// call intersects, and an empty result is refused.
+    pub fn for_entities(mut self, codes: &[&str]) -> Result<Self, CapabilityError> {
+        let named = bounded_codes(codes, MAX_ENTITIES, MAX_ENTITY_CODE_BYTES)
+            .ok_or(CapabilityError::BadEntities)?;
+        self.entities =
+            Some(narrow(self.entities.take(), named).ok_or(CapabilityError::BadEntities)?);
+        Ok(self)
+    }
+
+    /// The `entities` caveat, when the capability carries one.
+    #[must_use]
+    pub fn entities(&self) -> Option<&BTreeSet<String>> {
+        self.entities.as_ref()
+    }
+
+    /// Whether the capability admits legal-entity `code`.
+    #[must_use]
+    pub fn admits_entity(&self, code: &str) -> bool {
+        self.entities.as_ref().is_none_or(|e| e.contains(code))
+    }
+
+    /// Confine the capability to the registered dimension values named by
+    /// `dimensions`. Repeating an existing dimension key intersects its value
+    /// set (empty intersection is refused); adding a new dimension key narrows
+    /// scope conjunctively.
+    pub fn for_dimensions(
+        mut self,
+        dimensions: &BTreeMap<String, BTreeSet<String>>,
+    ) -> Result<Self, CapabilityError> {
+        if dimensions.is_empty() || dimensions.len() > MAX_DIMENSION_KEYS {
+            return Err(CapabilityError::BadDimensions);
+        }
+        let mut merged = self.dimensions.take().unwrap_or_default();
+        for (dim, values) in dimensions {
+            if dim.is_empty()
+                || dim.len() > MAX_DIMENSION_CODE_BYTES
+                || resolve_dimension_id(dim).is_none()
+                || values.is_empty()
+                || values.len() > MAX_DIMENSION_VALUES
+                || values
+                    .iter()
+                    .any(|v| v.is_empty() || v.len() > MAX_DIMENSION_CODE_BYTES)
+            {
+                return Err(CapabilityError::BadDimensions);
+            }
+            let next =
+                narrow(merged.remove(dim), values.clone()).ok_or(CapabilityError::BadDimensions)?;
+            merged.insert(dim.clone(), next);
+        }
+        if merged.len() > MAX_DIMENSION_KEYS {
+            return Err(CapabilityError::BadDimensions);
+        }
+        self.dimensions = Some(merged);
+        Ok(self)
+    }
+
+    /// The `dimensions` caveat (`dim_code -> allowed value codes`), when the
+    /// capability carries one.
+    #[must_use]
+    pub fn dimensions(&self) -> Option<&BTreeMap<String, BTreeSet<String>>> {
+        self.dimensions.as_ref()
+    }
+
+    /// Whether the capability admits `(dim, value)` when `dim` is constrained.
+    #[must_use]
+    pub fn admits_dimension_value(&self, dim: &str, value: &str) -> bool {
+        self.dimensions
+            .as_ref()
+            .and_then(|map| map.get(dim))
+            .is_none_or(|vals| vals.contains(value))
     }
 
     #[must_use]
@@ -1385,6 +1513,12 @@ impl Capability {
                 payload.finish().map_err(CapabilityError::Encode)?,
             ));
         }
+        if let Some(entities) = &self.entities {
+            out.push((CAVEAT_ENTITIES, encode_codes(entities)?));
+        }
+        if let Some(dimensions) = &self.dimensions {
+            out.push((CAVEAT_DIMENSIONS, encode_dimensions(dimensions)?));
+        }
         Ok(out)
     }
 
@@ -1457,6 +1591,8 @@ impl Capability {
         let mut operator_kind = None;
         let mut requires_dry_run = false;
         let mut classes = None;
+        let mut entities = None;
+        let mut dimensions = None;
         if version == CAPABILITY_VERSION_CAVEATS {
             let caveats = r
                 .list(MAX_CAVEATS, "capability.caveats", |r| {
@@ -1562,6 +1698,18 @@ impl Capability {
                     CAVEAT_CLASSES => {
                         classes = Some(decode_classes(payload)?);
                     }
+                    CAVEAT_ENTITIES => {
+                        entities = Some(decode_codes(
+                            payload,
+                            MAX_ENTITIES,
+                            MAX_ENTITY_CODE_BYTES,
+                            "capability.entities",
+                            CapabilityError::BadEntities,
+                        )?);
+                    }
+                    CAVEAT_DIMENSIONS => {
+                        dimensions = Some(decode_dimensions(payload)?);
+                    }
                     tag => return Err(CapabilityError::UnknownCaveat { tag }),
                 }
             }
@@ -1612,6 +1760,13 @@ impl Capability {
         }
         if let Some(classes) = classes {
             cap = cap.for_classes(&classes)?;
+        }
+        if let Some(codes) = entities {
+            let codes: Vec<&str> = codes.iter().map(String::as_str).collect();
+            cap = cap.for_entities(&codes)?;
+        }
+        if let Some(dimensions) = dimensions {
+            cap = cap.for_dimensions(&dimensions)?;
         }
         Ok(cap)
     }
@@ -1720,6 +1875,66 @@ fn decode_codes(
     }
     r.finish().map_err(CapabilityError::Decode)?;
     Ok(codes)
+}
+
+/// The `dimensions` caveat payload: `list(str dim_code, list(str value_code, ascending))`,
+/// non-empty and strictly ascending at both levels.
+fn encode_dimensions(
+    dimensions: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<Vec<u8>, CapabilityError> {
+    let entries: Vec<(&String, Vec<&String>)> = dimensions
+        .iter()
+        .map(|(dim, vals)| (dim, vals.iter().collect()))
+        .collect();
+    let mut payload = Writer::with_capacity(64);
+    payload.list(&entries, |w, (dim, vals)| {
+        w.str(dim).list(vals, |w, v| {
+            w.str(v);
+        });
+    });
+    payload.finish().map_err(CapabilityError::Encode)
+}
+
+fn decode_dimensions(
+    payload: &[u8],
+) -> Result<BTreeMap<String, BTreeSet<String>>, CapabilityError> {
+    let mut r = Reader::new(payload);
+    let raw = r
+        .list(MAX_DIMENSION_KEYS, "capability.dimensions", |r| {
+            let dim = r
+                .str(MAX_DIMENSION_CODE_BYTES, "capability.dimension.key")?
+                .to_string();
+            let vals = r.list(MAX_DIMENSION_VALUES, "capability.dimension.values", |r| {
+                r.str(MAX_DIMENSION_CODE_BYTES, "capability.dimension.value")
+                    .map(str::to_string)
+            })?;
+            Ok((dim, vals))
+        })
+        .map_err(CapabilityError::Decode)?;
+    if raw.is_empty() {
+        return Err(CapabilityError::BadDimensions);
+    }
+    if !raw.windows(2).all(|w| w[0].0 < w[1].0) {
+        return Err(CapabilityError::Decode(r.unsorted("capability.dimensions")));
+    }
+    let mut out = BTreeMap::new();
+    for (dim, vals) in raw {
+        if dim.is_empty()
+            || resolve_dimension_id(&dim).is_none()
+            || vals.is_empty()
+            || vals.iter().any(String::is_empty)
+        {
+            return Err(CapabilityError::BadDimensions);
+        }
+        if !vals.windows(2).all(|w| w[0] < w[1]) {
+            return Err(CapabilityError::Decode(
+                r.unsorted("capability.dimension.values"),
+            ));
+        }
+        out.insert(dim, vals.into_iter().collect());
+    }
+    r.finish().map_err(CapabilityError::Decode)?;
+    Ok(out)
 }
 
 /// The `books` caveat payload: `list(id128 book, ascending)`, non-empty.

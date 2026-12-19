@@ -209,9 +209,12 @@ pub(super) fn bound_scope_refusal(
                 || capability.known_at_pin().is_some());
         // Account-subtree capabilities judge their own scoped period-activity
         // certificate reach inside `notary::replay`; tokens without an
-        // `accounts` caveat still reach whole-book HEAD and refuse pre-open.
+        // `accounts` caveat (or carrying `entities`/`dimensions`) still reach
+        // whole-book HEAD and refuse pre-open.
         let non_account_replay = args.positional.first().map(String::as_str) == Some("replay")
-            && capability.accounts().is_none();
+            && (capability.accounts().is_none()
+                || capability.entities().is_some()
+                || capability.dimensions().is_some());
         if !unbranched_draft_read && !invalid_draft_promote && !non_account_replay {
             return Ok(());
         }

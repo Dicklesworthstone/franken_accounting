@@ -632,6 +632,8 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // summaries, branches, restatement views, and document renders keep their
     // existing whole-book fail-closed gates.
     if read_cap.accounts().is_some()
+        && read_cap.entities().is_none()
+        && read_cap.dimensions().is_none()
         && args.switch("--activity")
         && !args.switch("--summary")
         && !is_scenario_branch

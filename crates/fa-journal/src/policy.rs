@@ -958,10 +958,14 @@ fn witness_approvals<V: asupersync::fs::Vfs + Clone>(
 }
 
 /// These caveats require an actual monetary payload. A digest or a control's
-/// class establishes neither the accounts reached nor the approved amount.
+/// class establishes neither the accounts/dimensions reached nor the approved amount.
 fn approval_payload_caveat(capability: &Capability) -> Option<&'static str> {
     if capability.accounts().is_some() {
         Some("accounts")
+    } else if capability.entities().is_some() {
+        Some("entities")
+    } else if capability.dimensions().is_some() {
+        Some("dimensions")
     } else if capability.periods().is_some() {
         Some("periods")
     } else if capability.effective_bound().is_some() {
@@ -1112,6 +1116,13 @@ fn approval_base(
                 ),
             }));
         }
+        let leg_dims: Vec<&[(u32, VId)]> = proposal
+            .legs
+            .iter()
+            .map(|leg| leg.dimension_set.as_slice())
+            .collect();
+        fa_policy::require_entities_and_dimensions(capability, book.book_id, Some(&leg_dims))
+            .map_err(|denial| refusal(&denial))?;
     }
     Ok(())
 }
@@ -2356,7 +2367,12 @@ pub(crate) fn payload_reach_in_branch(
         through = through.max(reverse_on);
     }
     let codes: Vec<&str> = periods.iter().map(String::as_str).collect();
-    fa_policy::reach_class(
+    let leg_dims: Vec<&[(u32, VId)]> = proposal
+        .legs
+        .iter()
+        .map(|l| l.dimension_set.as_slice())
+        .collect();
+    fa_policy::reach_for_legs(
         capability,
         &Reach {
             branch: Some(branch),
@@ -2367,6 +2383,8 @@ pub(crate) fn payload_reach_in_branch(
         },
         accounts,
         proposal.class,
+        book.book_id,
+        &leg_dims,
     )
 }
 
@@ -2591,10 +2609,12 @@ pub fn entry_in_scope_by_metadata<V: asupersync::fs::Vfs + Clone>(
                     "entry _fa_effective_day mirror: None".into(),
                 ));
             }
-            // Undated Book-scoped controls never satisfy account, period, or
-            // effective-date posting caveats; they require whole-book (or
-            // class-only) read authority.
+            // Undated Book-scoped controls never satisfy account, entity,
+            // dimension, period, or effective-date posting caveats; they
+            // require whole-book (or class-only) read authority.
             return Ok(capability.accounts().is_none()
+                && capability.entities().is_none()
+                && capability.dimensions().is_none()
                 && capability.periods().is_none()
                 && capability.effective_bound().is_none());
         }
@@ -2605,7 +2625,9 @@ pub fn entry_in_scope_by_metadata<V: asupersync::fs::Vfs + Clone>(
         }
     };
     let day = day.expect("returned early for undated Book-scoped controls");
+    let need_dims = capability.entities().is_some() || capability.dimensions().is_some();
     let mut legs: Vec<VId> = Vec::new();
+    let mut leg_for_targets: Vec<Vec<(Option<u32>, VId)>> = Vec::new();
     for ordinal in 0..=u16::MAX {
         let leg = crate::rows::leg_vid(vid, ordinal);
         match txn.vertex_property(db, leg, property::ACCOUNT_REF)? {
@@ -2615,6 +2637,9 @@ pub fn entry_in_scope_by_metadata<V: asupersync::fs::Vfs + Clone>(
                     KernelError::Corrupt(format!("leg {ordinal} account_ref mirror width"))
                 })?;
                 legs.push(VId(u128::from_le_bytes(raw)));
+                if need_dims {
+                    leg_for_targets.push(leg_for_metadata(txn, db, leg)?);
+                }
             }
             Some(other) => {
                 return Err(KernelError::Corrupt(format!(
@@ -2623,24 +2648,56 @@ pub fn entry_in_scope_by_metadata<V: asupersync::fs::Vfs + Clone>(
             }
         }
     }
+    let for_slices: Vec<&[(Option<u32>, VId)]> =
+        leg_for_targets.iter().map(Vec::as_slice).collect();
     Ok(footprint_in_scope(
-        capability, accounts, book, &legs, day, class,
+        capability,
+        accounts,
+        book,
+        &legs,
+        &for_slices,
+        day,
+        class,
     ))
 }
 
-/// The class, accounts, period and effective-date caveats admit an entry with
-/// these legs on `day`, its period resolved from the date alone. Branch and
-/// `known_at` are the act's own and were judged at its admission, so they
-/// pass here.
+/// Metadata-only `relation::FOR` targets for one leg vertex: returns each
+/// target's `(property::DIMENSION_ID, target_vid)` without decoding any
+/// entry payload (`fa-0x0`).
+fn leg_for_metadata<V: asupersync::fs::Vfs + Clone>(
+    txn: &WriteTxn,
+    db: &Database<V>,
+    leg: VId,
+) -> Result<Vec<(Option<u32>, VId)>, KernelError> {
+    let mut targets = Vec::new();
+    for target in txn.neighbours(db, leg, relation::FOR)? {
+        let dim_id = match txn.vertex_property(db, target, property::DIMENSION_ID)? {
+            Some(CanonicalScalar::Int(id)) => u32::try_from(id).ok(),
+            _ => None,
+        };
+        targets.push((dim_id, target));
+    }
+    Ok(targets)
+}
+
+/// The class, accounts, entities, dimensions, period and effective-date caveats
+/// admit an entry with these legs on `day`, its period resolved from the date
+/// alone. Branch and `known_at` are the act's own and were judged at its
+/// admission, so they pass here.
 fn footprint_in_scope(
     capability: &Capability,
     accounts: Option<&AccountScope>,
     book: &BookContext,
     legs: &[VId],
+    leg_for_targets: &[&[(Option<u32>, VId)]],
     day: DateDay,
     class: Option<EntryClass>,
 ) -> bool {
-    if capability.accounts().is_some() && legs.is_empty() {
+    if (capability.accounts().is_some()
+        || capability.entities().is_some()
+        || capability.dimensions().is_some())
+        && legs.is_empty()
+    {
         return false;
     }
     // A date a special period shares with a normal one names no period
@@ -2663,10 +2720,14 @@ fn footprint_in_scope(
         through: Some(day),
         accounts: Some(legs),
     };
-    match class {
-        Some(class) => fa_policy::reach_class(capability, &reach, accounts, class),
-        None => fa_policy::reach(capability, &reach, accounts),
-    }
+    fa_policy::reach_for_metadata_legs(
+        capability,
+        &reach,
+        accounts,
+        class,
+        book.book_id,
+        leg_for_targets,
+    )
     .is_ok()
 }
 
@@ -2869,22 +2930,34 @@ fn read_selected_entry_at_head<V: asupersync::fs::Vfs + Clone>(
         else {
             return Ok(None);
         };
-        if capability.accounts().is_some() && footprint.legs.is_empty() {
-            // A book control has no account footprint to confine to a subtree.
+        if (capability.accounts().is_some()
+            || capability.entities().is_some()
+            || capability.dimensions().is_some())
+            && footprint.legs.is_empty()
+        {
+            // A book control has no account/entity/dimension footprint to confine.
             return Ok(None);
         }
+        let for_slices: Vec<&[(Option<u32>, VId)]> = footprint
+            .leg_for_targets
+            .iter()
+            .map(Vec::as_slice)
+            .collect();
         if let Some(day) = footprint.day {
             if !footprint_in_scope(
                 capability,
                 accounts.as_ref(),
                 &book,
                 &footprint.legs,
+                &for_slices,
                 day,
                 Some(footprint.class),
             ) {
                 return Ok(None);
             }
         } else if capability.accounts().is_some()
+            || capability.entities().is_some()
+            || capability.dimensions().is_some()
             || capability.periods().is_some()
             || capability.effective_bound().is_some()
         {
@@ -2929,7 +3002,12 @@ fn read_selected_entry_at_head<V: asupersync::fs::Vfs + Clone>(
             return Ok(None);
         }
         let codes: Vec<&str> = period.iter().map(String::as_str).collect();
-        if fa_policy::reach_class(
+        let canonical_leg_dims: Vec<&[(u32, VId)]> = p
+            .legs
+            .iter()
+            .map(|leg| leg.dimension_set.as_slice())
+            .collect();
+        if fa_policy::reach_for_legs(
             capability,
             &Reach {
                 branch: Some(p.branch_id),
@@ -2940,6 +3018,8 @@ fn read_selected_entry_at_head<V: asupersync::fs::Vfs + Clone>(
             },
             accounts.as_ref(),
             p.class,
+            book.book_id,
+            &canonical_leg_dims,
         )
         .is_err()
         {
@@ -3002,6 +3082,7 @@ struct ScopedEntryMetadata {
     class: EntryClass,
     day: Option<DateDay>,
     legs: Vec<VId>,
+    leg_for_targets: Vec<Vec<(Option<u32>, VId)>>,
 }
 
 /// No full entry or leg rows are loaded here. Missing or malformed selection
@@ -3050,7 +3131,8 @@ fn scoped_entry_metadata<V: asupersync::fs::Vfs + Clone>(
     if linked.len() > fa_model::limits::MAX_LEGS_PER_ENTRY {
         return Ok(None);
     }
-    let mut ordered = vec![None; linked.len()];
+    let need_dims = capability.entities().is_some() || capability.dimensions().is_some();
+    let mut ordered: Vec<Option<(VId, Vec<(Option<u32>, VId)>)>> = vec![None; linked.len()];
     for leg in linked {
         query.checkpoint().map_err(WriteTxnError::Interrupted)?;
         if txn.vertex_has_label(db, leg, label::LEG)? != Some(true) {
@@ -3081,7 +3163,12 @@ fn scoped_entry_metadata<V: asupersync::fs::Vfs + Clone>(
         let Ok(raw) = <[u8; 16]>::try_from(bytes.as_slice()) else {
             return Ok(None);
         };
-        *slot = Some(VId(u128::from_le_bytes(raw)));
+        let for_targets = if need_dims {
+            leg_for_metadata(txn, db, leg)?
+        } else {
+            Vec::new()
+        };
+        *slot = Some((VId(u128::from_le_bytes(raw)), for_targets));
     }
     // A missing trailing edge must not hide a surviving leg vertex. A
     // completely erased projection is additionally caught by the canonical
@@ -3097,10 +3184,20 @@ fn scoped_entry_metadata<V: asupersync::fs::Vfs + Clone>(
     {
         return Ok(None);
     }
-    let Some(legs) = ordered.into_iter().collect::<Option<Vec<_>>>() else {
+    let Some(pairs) = ordered.into_iter().collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
-    Ok(Some(ScopedEntryMetadata { class, day, legs }))
+    let (legs, leg_for_targets) = if need_dims {
+        pairs.into_iter().unzip()
+    } else {
+        (pairs.into_iter().map(|(acc, _)| acc).collect(), Vec::new())
+    };
+    Ok(Some(ScopedEntryMetadata {
+        class,
+        day,
+        legs,
+        leg_for_targets,
+    }))
 }
 
 /// Admit `principal`'s reads of this book under `capability`: the pure
@@ -3124,6 +3221,18 @@ pub fn admit_reads<V: asupersync::fs::Vfs + Clone>(
             value: "a read in this build (whole-entry visibility is not implemented, so a scoped read is refused, never filtered)".into(),
         })));
     }
+    if capability.entities().is_some() {
+        return Ok(Err(refusal(&Denial::OutOfScope {
+            caveat: "entities",
+            value: "a whole-book read under an entity-scoped capability is refused before observation, never filtered".into(),
+        })));
+    }
+    if capability.dimensions().is_some() {
+        return Ok(Err(refusal(&Denial::OutOfScope {
+            caveat: "dimensions",
+            value: "a whole-book read under a dimension-scoped capability is refused before observation, never filtered".into(),
+        })));
+    }
     if let Err(r) = current_read(db, book.book_id, capability)? {
         return Ok(Err(r));
     }
@@ -3138,7 +3247,9 @@ pub fn admit_reads<V: asupersync::fs::Vfs + Clone>(
 /// revocation at current head without refusing an `accounts` caveat. Only
 /// operations that project the authorized account reach before loading
 /// payloads (such as scoped period activity) may use this admission; every
-/// whole-book and unscoped read keeps [`admit_reads`].
+/// whole-book and unscoped read keeps [`admit_reads`]. Entity and dimension
+/// caveats still refuse before observation because period-activity projections
+/// scope by account subtree alone.
 pub fn admit_account_scoped_reads<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
@@ -3147,6 +3258,18 @@ pub fn admit_account_scoped_reads<V: asupersync::fs::Vfs + Clone>(
 ) -> Outcome<ReadAuthority> {
     if let Err(d) = fa_policy::admit_read(capability, principal, book.book_id) {
         return Ok(Err(refusal(&d)));
+    }
+    if capability.entities().is_some() {
+        return Ok(Err(refusal(&Denial::OutOfScope {
+            caveat: "entities",
+            value: "account-subtree period activity does not project legal-entity scope; refused before observation".into(),
+        })));
+    }
+    if capability.dimensions().is_some() {
+        return Ok(Err(refusal(&Denial::OutOfScope {
+            caveat: "dimensions",
+            value: "account-subtree period activity does not project dimension scope; refused before observation".into(),
+        })));
     }
     if let Err(r) = current_read(db, book.book_id, capability)? {
         return Ok(Err(r));
@@ -3927,6 +4050,23 @@ fn grant_refusal(issuer: &Capability, issued: &Capability) -> Option<Refusal> {
         match issued.classes() {
             Some(own) if own.is_subset(classes) => {}
             _ => return widen("it admits an EntryClass the issuer cannot".to_string()),
+        }
+    }
+    if let Some(entities) = issuer.entities() {
+        match issued.entities() {
+            Some(own) if own.is_subset(entities) => {}
+            _ => return widen("it admits a legal entity the issuer cannot".to_string()),
+        }
+    }
+    if let Some(dimensions) = issuer.dimensions() {
+        let narrowed = issued.dimensions().is_some_and(|own| {
+            dimensions.iter().all(|(dim, allowed)| {
+                own.get(dim)
+                    .is_some_and(|own_vals| own_vals.is_subset(allowed))
+            })
+        });
+        if !narrowed {
+            return widen("it admits a dimension value the issuer cannot".to_string());
         }
     }
     None

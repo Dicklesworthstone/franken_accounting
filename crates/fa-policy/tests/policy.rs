@@ -4,9 +4,9 @@
 
 use fa_policy::capability::{
     CAVEAT_ACCOUNTS, CAVEAT_BOOKS, CAVEAT_BRANCH, CAVEAT_CLASSES, CAVEAT_DAILY_ROOT,
-    CAVEAT_DAILY_TOTALS, CAVEAT_EFFECTIVE, CAVEAT_KNOWN_AT, CAVEAT_OPERATOR_KIND, CAVEAT_PERIODS,
-    CAVEAT_POSSESSION, CAVEAT_REDACTION, CAVEAT_REQUIRES_DRY_RUN, Capability, OperatorKind,
-    ProfileTemplate,
+    CAVEAT_DAILY_TOTALS, CAVEAT_DIMENSIONS, CAVEAT_EFFECTIVE, CAVEAT_ENTITIES, CAVEAT_KNOWN_AT,
+    CAVEAT_OPERATOR_KIND, CAVEAT_PERIODS, CAVEAT_POSSESSION, CAVEAT_REDACTION,
+    CAVEAT_REQUIRES_DRY_RUN, Capability, OperatorKind, ProfileTemplate,
 };
 use fa_policy::denial::{code, exit};
 use fa_policy::{Op, Profile, Steward};
@@ -121,6 +121,8 @@ fn capability_caveats_registry_agrees_with_op_caveat_and_profile_laws() {
         (CAVEAT_OPERATOR_KIND, "operator_kind"),
         (CAVEAT_REQUIRES_DRY_RUN, "requires_dry_run"),
         (CAVEAT_CLASSES, "classes"),
+        (CAVEAT_ENTITIES, "entities"),
+        (CAVEAT_DIMENSIONS, "dimensions"),
     ] {
         let cav = reg
             .caveat_by_tag(tag)
@@ -825,5 +827,294 @@ fn profile_templates_matrix_and_caveat_round_trip() {
     assert_eq!(
         narrowed.for_classes(&[EntryClass::CLOSING]),
         Err(CapabilityError::BadClasses)
+    );
+}
+
+#[test]
+fn entities_and_dimensions_caveats_round_trip_narrow_and_enforce_scope() {
+    use fa_model::{
+        EntryClass, Id128, LEGAL_ENTITY_DIMENSION, dimension_value_vid, entity_value_vid,
+    };
+    use fa_policy::{
+        CapabilityError, Denial, DimensionScope, Observes, Reach, reach, reach_class,
+        reach_for_legs, reach_for_metadata_legs,
+    };
+    use fa_time::DateDay;
+
+    let holder = VId(91);
+    let issuer = VId(1);
+    let book = Id128([0x42; 16]);
+    let base = Capability::new(holder, Profile::Human, &[Op::Read, Op::Post], issuer).unwrap();
+    assert!(!base.is_scoped());
+
+    // 1. Entities caveat: round-trip, commitment change, monotonic narrowing, validation.
+    let ent_two = base.clone().for_entities(&["US", "EU"]).unwrap();
+    assert!(ent_two.is_scoped());
+    assert!(ent_two.admits_entity("US"));
+    assert!(ent_two.admits_entity("EU"));
+    assert!(!ent_two.admits_entity("APAC"));
+    let ent_bytes = ent_two.canonical_bytes().unwrap();
+    assert_eq!(Capability::decode(&ent_bytes).unwrap(), ent_two);
+    assert_ne!(base.commitment().unwrap(), ent_two.commitment().unwrap());
+
+    let ent_one = ent_two.clone().for_entities(&["US", "APAC"]).unwrap();
+    assert!(ent_one.admits_entity("US"));
+    assert!(!ent_one.admits_entity("EU"));
+    assert!(!ent_one.admits_entity("APAC"));
+    assert_eq!(
+        ent_one.clone().for_entities(&["EU"]),
+        Err(CapabilityError::BadEntities),
+        "disjoint entity narrowing must fail closed"
+    );
+    assert_eq!(
+        base.clone().for_entities(&[]),
+        Err(CapabilityError::BadEntities)
+    );
+    assert_eq!(
+        base.clone().for_entities(&[""]),
+        Err(CapabilityError::BadEntities)
+    );
+
+    // 2. Dimensions caveat: round-trip, conjunctive narrowing, unknown dimension refusal.
+    let dims_wide = base
+        .clone()
+        .for_dimensions(&[
+            ("cost_center", &["ENG", "OPS"][..]),
+            ("project", &["P1", "P2"][..]),
+        ])
+        .unwrap();
+    assert!(dims_wide.is_scoped());
+    assert!(dims_wide.admits_dimension_value("cost_center", "ENG"));
+    assert!(dims_wide.admits_dimension_value("project", "P2"));
+    assert!(!dims_wide.admits_dimension_value("cost_center", "SALES"));
+    assert!(dims_wide.admits_dimension_value("department", "ANY"));
+    let dims_bytes = dims_wide.canonical_bytes().unwrap();
+    assert_eq!(Capability::decode(&dims_bytes).unwrap(), dims_wide);
+    assert_ne!(base.commitment().unwrap(), dims_wide.commitment().unwrap());
+
+    let dims_narrow = dims_wide
+        .clone()
+        .for_dimensions(&[
+            ("cost_center", &["ENG", "SALES"][..]),
+            ("department", &["RND"][..]),
+        ])
+        .unwrap();
+    assert!(dims_narrow.admits_dimension_value("cost_center", "ENG"));
+    assert!(!dims_narrow.admits_dimension_value("cost_center", "OPS"));
+    assert!(dims_narrow.admits_dimension_value("project", "P1"));
+    assert!(dims_narrow.admits_dimension_value("department", "RND"));
+    assert!(!dims_narrow.admits_dimension_value("department", "FIN"));
+    assert_eq!(
+        dims_narrow
+            .clone()
+            .for_dimensions(&[("cost_center", &["OPS"][..])]),
+        Err(CapabilityError::BadDimensions),
+        "disjoint dimension value narrowing must fail closed"
+    );
+    assert_eq!(
+        base.clone()
+            .for_dimensions(&[("not_a_real_dimension", &["X"][..])]),
+        Err(CapabilityError::BadDimensions),
+        "unregistered dimension name must be refused"
+    );
+    assert_eq!(
+        base.clone().for_dimensions(&[("cost_center", &[][..])]),
+        Err(CapabilityError::BadDimensions)
+    );
+
+    // 3. Combined entities + dimensions wire round-trip and DimensionScope overlap.
+    let combined = ent_two
+        .clone()
+        .for_dimensions(&[
+            ("legal_entity", &["US", "JP"][..]),
+            ("cost_center", &["ENG"][..]),
+        ])
+        .unwrap();
+    let comb_bytes = combined.canonical_bytes().unwrap();
+    assert_eq!(Capability::decode(&comb_bytes).unwrap(), combined);
+    let scope = DimensionScope::compile(book, &combined).unwrap();
+    assert!(!scope.is_unsatisfiable());
+    let us_vid = entity_value_vid(book, "US");
+    let eu_vid = entity_value_vid(book, "EU");
+    let jp_vid = entity_value_vid(book, "JP");
+    let cc_id = fa_policy::capability::resolve_dimension_id("cost_center").unwrap();
+    let eng_vid = dimension_value_vid(book, "cost_center", "ENG");
+    let ops_vid = dimension_value_vid(book, "cost_center", "OPS");
+    assert_eq!(scope.required()[&LEGAL_ENTITY_DIMENSION].len(), 1);
+    assert!(scope.required()[&LEGAL_ENTITY_DIMENSION].contains(&us_vid));
+    assert!(!scope.required()[&LEGAL_ENTITY_DIMENSION].contains(&eu_vid));
+    assert!(!scope.required()[&LEGAL_ENTITY_DIMENSION].contains(&jp_vid));
+
+    // Disjoint entities + dimensions["legal_entity"] compiles unsatisfiable and fails closed.
+    let disjoint = ent_one
+        .clone()
+        .for_dimensions(&[("legal_entity", &["EU"][..])])
+        .unwrap();
+    let disjoint_scope = DimensionScope::compile(book, &disjoint).unwrap();
+    assert!(disjoint_scope.is_unsatisfiable());
+    assert!(
+        disjoint_scope
+            .admits_leg(&[(LEGAL_ENTITY_DIMENSION, us_vid)])
+            .is_err()
+    );
+    assert!(
+        disjoint_scope
+            .admits_leg(&[(LEGAL_ENTITY_DIMENSION, eu_vid)])
+            .is_err()
+    );
+
+    // 4. Fail-closed reach / reach_class and positive/negative reach_for_legs + reach_for_metadata_legs.
+    let r = Reach {
+        branch: Some(Id128::TRUNK),
+        observes: Observes::Head,
+        periods: Some(&["FY2026-P03"]),
+        through: Some(DateDay::from_ymd(2026, 3, 15).unwrap()),
+        accounts: None,
+    };
+    assert!(matches!(
+        reach(&ent_one, &r, None),
+        Err(Denial::OutOfScope {
+            caveat: "entities",
+            ..
+        })
+    ));
+    assert!(matches!(
+        reach_class(&dims_wide, &r, None, EntryClass::ORIGINAL),
+        Err(Denial::OutOfScope {
+            caveat: "dimensions",
+            ..
+        })
+    ));
+
+    let good_leg = [(LEGAL_ENTITY_DIMENSION, us_vid), (cc_id, eng_vid)];
+    let wrong_cc_leg = [(LEGAL_ENTITY_DIMENSION, us_vid), (cc_id, ops_vid)];
+    let wrong_ent_leg = [(LEGAL_ENTITY_DIMENSION, eu_vid), (cc_id, eng_vid)];
+    let missing_cc_leg = [(LEGAL_ENTITY_DIMENSION, us_vid)];
+
+    assert_eq!(
+        reach_for_legs(
+            &combined,
+            &r,
+            None,
+            EntryClass::ORIGINAL,
+            book,
+            &[&good_leg, &good_leg],
+        ),
+        Ok(())
+    );
+    assert!(
+        reach_for_legs(&combined, &r, None, EntryClass::ORIGINAL, book, &[]).is_err(),
+        "empty legs cannot satisfy entity/dimension scope"
+    );
+    assert!(matches!(
+        reach_for_legs(
+            &combined,
+            &r,
+            None,
+            EntryClass::ORIGINAL,
+            book,
+            &[&good_leg, &wrong_cc_leg],
+        ),
+        Err(Denial::OutOfScope {
+            caveat: "dimensions",
+            ..
+        })
+    ));
+    assert!(matches!(
+        reach_for_legs(
+            &combined,
+            &r,
+            None,
+            EntryClass::ORIGINAL,
+            book,
+            &[&good_leg, &wrong_ent_leg],
+        ),
+        Err(Denial::OutOfScope {
+            caveat: "entities",
+            ..
+        })
+    ));
+    assert!(matches!(
+        reach_for_legs(
+            &combined,
+            &r,
+            None,
+            EntryClass::ORIGINAL,
+            book,
+            &[&good_leg, &missing_cc_leg],
+        ),
+        Err(Denial::OutOfScope {
+            caveat: "dimensions",
+            ..
+        })
+    ));
+
+    // Metadata-only leg checks fail closed on unknown (None) or mismatched DIMENSION_ID.
+    let meta_good = [
+        (Some(LEGAL_ENTITY_DIMENSION), us_vid),
+        (Some(cc_id), eng_vid),
+    ];
+    let meta_missing_dim_id = [
+        (Some(LEGAL_ENTITY_DIMENSION), us_vid),
+        (Some(cc_id), eng_vid),
+        (None, ops_vid),
+    ];
+    let meta_swapped_dim_id = [
+        (Some(cc_id), us_vid),
+        (Some(LEGAL_ENTITY_DIMENSION), eng_vid),
+    ];
+    assert_eq!(
+        reach_for_metadata_legs(
+            &combined,
+            &r,
+            None,
+            Some(EntryClass::ORIGINAL),
+            book,
+            &[&meta_good, &meta_good],
+        ),
+        Ok(())
+    );
+    assert!(
+        reach_for_metadata_legs(
+            &combined,
+            &r,
+            None,
+            Some(EntryClass::ORIGINAL),
+            book,
+            &[&meta_good, &meta_missing_dim_id],
+        )
+        .is_err(),
+        "missing DIMENSION_ID metadata must fail closed"
+    );
+    assert!(
+        reach_for_metadata_legs(
+            &combined,
+            &r,
+            None,
+            Some(EntryClass::ORIGINAL),
+            book,
+            &[&meta_swapped_dim_id],
+        )
+        .is_err(),
+        "swapped DIMENSION_ID metadata must fail closed"
+    );
+
+    // 5. Wire-format non-canonical rejection: corrupt entity sort order and unregistered dim name.
+    let mut non_canonical_ent = ent_two.canonical_bytes().unwrap();
+    // Canonical order is ["EU", "US"]; swapping the two 2-byte codes yields ["US", "EU"].
+    let eu_pos = non_canonical_ent
+        .windows(2)
+        .position(|w| w == b"EU")
+        .unwrap();
+    let us_pos = non_canonical_ent
+        .windows(2)
+        .position(|w| w == b"US")
+        .unwrap();
+    non_canonical_ent[eu_pos..eu_pos + 2].copy_from_slice(b"US");
+    non_canonical_ent[us_pos..us_pos + 2].copy_from_slice(b"EU");
+    assert_eq!(
+        Capability::decode(&non_canonical_ent),
+        Err(CapabilityError::BadEntities),
+        "non-canonical unsorted entities wire bytes must be refused"
     );
 }

@@ -416,8 +416,20 @@ mod tests {
             Some("classes")
         );
         assert_eq!(
+            reg.caveat_by_tag(14).map(|c| c.name.as_str()),
+            Some("entities")
+        );
+        assert_eq!(
             reg.caveat_by_name("entities").map(|c| c.status),
-            Some(CaveatStatus::Dormant)
+            Some(CaveatStatus::Live)
+        );
+        assert_eq!(
+            reg.caveat_by_tag(15).map(|c| c.name.as_str()),
+            Some("dimensions")
+        );
+        assert_eq!(
+            reg.caveat_by_name("dimensions").map(|c| c.status),
+            Some(CaveatStatus::Live)
         );
         assert_eq!(reg.profiles.len(), 10);
         for expected in [
@@ -459,7 +471,9 @@ mod tests {
             ),
             (
                 "planned caveat without tracking_bead",
-                good.replacen("tracking_bead = \"fa-0x0\"\n", "", 1),
+                format!(
+                    "{good}\n[[caveat]]\nname = \"future_scope\"\nencoding = \"planned\"\nstatus = \"dormant\"\npayload_type = \"str\"\nattenuation_law = \"subset\"\nsummary = \"Synthetic dormant caveat missing tracking_bead.\"\n"
+                ),
                 "planned",
             ),
             (
@@ -482,10 +496,13 @@ mod tests {
             ),
             (
                 "required_caveats citing dormant caveat",
-                good.replacen(
-                    "required_caveats = [\"ops\", \"books\"]",
-                    "required_caveats = [\"ops\", \"entities\"]",
-                    1,
+                format!(
+                    "{}\n[[caveat]]\nname = \"future_scope\"\nencoding = \"planned\"\nstatus = \"dormant\"\ntracking_bead = \"fa-0x0\"\npayload_type = \"str\"\nattenuation_law = \"subset\"\nsummary = \"Synthetic dormant caveat for planted control.\"\n",
+                    good.replacen(
+                        "required_caveats = [\"ops\", \"books\"]",
+                        "required_caveats = [\"ops\", \"future_scope\"]",
+                        1,
+                    )
                 ),
                 "dormant caveat",
             ),
