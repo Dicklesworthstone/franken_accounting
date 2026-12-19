@@ -921,6 +921,22 @@ fn entities_and_dimensions_caveats_round_trip_narrow_and_enforce_scope() {
         base.clone().for_dimensions(&[("cost_center", &[][..])]),
         Err(CapabilityError::BadDimensions)
     );
+    // Repeated key inside one slice intersects monotonically; disjoint repetition is refused.
+    let repeated = base
+        .clone()
+        .for_dimensions(&[
+            ("cost_center", &["ENG", "OPS"][..]),
+            ("cost_center", &["ENG", "SALES"][..]),
+        ])
+        .unwrap();
+    assert!(repeated.admits_dimension_value("cost_center", "ENG"));
+    assert!(!repeated.admits_dimension_value("cost_center", "OPS"));
+    assert!(!repeated.admits_dimension_value("cost_center", "SALES"));
+    assert_eq!(
+        base.clone()
+            .for_dimensions(&[("cost_center", &["ENG"][..]), ("cost_center", &["OPS"][..]),]),
+        Err(CapabilityError::BadDimensions)
+    );
 
     // 3. Combined entities + dimensions wire round-trip and DimensionScope overlap.
     let combined = ent_two

@@ -424,6 +424,7 @@ pub(super) fn plans<'a>(
                                 })
                                 .ok_or_else(|| failed("scenario_period", "missing fork period"))?,
                             legs: &assumption.legs,
+                            leg_dimensions: &assumption.leg_dimensions,
                             schema: fork_schema,
                         },
                     )?);

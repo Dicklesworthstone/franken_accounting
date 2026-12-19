@@ -32,6 +32,7 @@ pub(super) struct Effect<'a> {
     pub period: &'a str,
     pub period_state: u8,
     pub legs: &'a [Leg],
+    pub leg_dimensions: &'a [Vec<(u32, u128)>],
     pub schema: &'a Schema,
 }
 
@@ -98,6 +99,46 @@ fn check_accounts(effect: &Effect<'_>, roots: &BTreeSet<&str>) -> Result<(), Rep
     Ok(())
 }
 
+fn resolve_dimension_id(dim: &str) -> Option<u32> {
+    match dim {
+        "legal_entity" => Some(1),
+        "party" => Some(12),
+        other => crate::report::dimension::dimension_id(other),
+    }
+}
+
+fn check_dimension_constraint(
+    effect: &Effect<'_>,
+    dim_id: u32,
+    allowed: &BTreeSet<u128>,
+    what: &str,
+) -> Result<(), ReportError> {
+    if effect.legs.is_empty() || effect.leg_dimensions.len() != effect.legs.len() {
+        return Err(scope_error(&format!(
+            "assumed entry lacks leg dimensions required by declared {what} scope"
+        )));
+    }
+    for leg_dims in effect.leg_dimensions {
+        let mut matched_any = false;
+        for &(d, v) in leg_dims {
+            if d == dim_id {
+                matched_any = true;
+                if !allowed.contains(&v) {
+                    return Err(scope_error(&format!(
+                        "assumed leg lies outside declared {what} scope"
+                    )));
+                }
+            }
+        }
+        if !matched_any {
+            return Err(scope_error(&format!(
+                "assumed leg omits required {what} tag"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn check_effect_scope(
     tag: u8,
     bytes: &[u8],
@@ -157,6 +198,43 @@ fn check_effect_scope(
                 ));
             }
             "classes"
+        }
+        14 => {
+            let entities = ordered_set(&mut r, 64, 4, code)?;
+            let allowed: BTreeSet<u128> = entities
+                .iter()
+                .map(|c| crate::report::dimension::value_vid(&effect.book, "legal_entity", c))
+                .collect();
+            check_dimension_constraint(effect, 1, &allowed, "legal entity")?;
+            "entities"
+        }
+        15 => {
+            let count = r.count(16, 8, "scope.dimensions")?;
+            if count == 0 {
+                return Err(scope_error("empty dimensions capability scope"));
+            }
+            let mut prev_dim: Option<&str> = None;
+            for _ in 0..count {
+                let dim = code(&mut r)?;
+                if prev_dim.is_some_and(|prev| prev >= dim) {
+                    return Err(scope_error(
+                        "dimensions capability scope keys are not strictly ascending",
+                    ));
+                }
+                prev_dim = Some(dim);
+                let Some(dim_id) = resolve_dimension_id(dim) else {
+                    return Err(scope_error(
+                        "unsupported dimension name in capability scope",
+                    ));
+                };
+                let values = ordered_set(&mut r, 64, 4, code)?;
+                let allowed: BTreeSet<u128> = values
+                    .iter()
+                    .map(|val| crate::report::dimension::value_vid(&effect.book, dim, val))
+                    .collect();
+                check_dimension_constraint(effect, dim_id, &allowed, "dimension")?;
+            }
+            "dimensions"
         }
         // Other caveats require additional evidence or concern a different
         // operation. Their retained bytes remain bound to the commitment.
@@ -259,7 +337,7 @@ pub(super) fn check(
         let mut previous = 0;
         for _ in 0..count {
             let tag = r.u8("capability.caveat.tag")?;
-            if tag <= previous || tag > 13 {
+            if tag <= previous || tag > 15 {
                 return Err(refuse("unsupported or unordered planner caveat"));
             }
             let payload = r.bytes(8192, "capability.caveat.payload")?;
@@ -315,12 +393,14 @@ mod tests {
             mantissa: 87,
         };
         let legs = [leg, leg];
+        let leg_dimensions = [Vec::new(), Vec::new()];
         let effect = Effect {
             book: [17; 16],
             day: 100,
             period: "FY2026-P01",
             period_state: 1,
             legs: &legs,
+            leg_dimensions: &leg_dimensions,
             schema: &Schema::default(),
         };
         for version_two in [false, true] {
@@ -369,6 +449,7 @@ mod tests {
                 day: 0,
                 book: [1; 16],
                 legs: &[],
+                leg_dimensions: &[],
                 schema: &schema,
             };
             for (ops, softclosed) in [(&[1][..], false), (&[1, 2][..], true)] {
@@ -420,12 +501,20 @@ mod tests {
                 ..cash
             },
         ];
+        let book = [9; 16];
+        let us_vid = crate::report::dimension::value_vid(&book, "legal_entity", "US");
+        let eng_vid = crate::report::dimension::value_vid(&book, "cost_center", "ENG");
+        let leg_dims = [
+            vec![(1, us_vid), (2, eng_vid)],
+            vec![(1, us_vid), (2, eng_vid)],
+        ];
         let effect = Effect {
-            book: [9; 16],
+            book,
             day: 31,
             period: "January",
             period_state: 1,
             legs: &legs,
+            leg_dimensions: &leg_dims,
             schema: &schema,
         };
         let codes = |items: &[&str]| {
@@ -433,6 +522,17 @@ mod tests {
             w.count(items.len());
             for item in items {
                 w.bytes(item.as_bytes());
+            }
+            w.buf
+        };
+        let dims_payload = |entries: &[(&str, &[&str])]| {
+            let mut w = Writer::default();
+            w.count(entries.len());
+            for (dim, vals) in entries {
+                w.bytes(dim.as_bytes()).count(vals.len());
+                for val in *vals {
+                    w.bytes(val.as_bytes());
+                }
             }
             w.buf
         };
@@ -447,6 +547,11 @@ mod tests {
             (5, 31i32.to_le_bytes().to_vec()),
             (7, vec![0; 16]),
             (13, classes.buf),
+            (14, codes(&["EU", "US"])),
+            (
+                15,
+                dims_payload(&[("cost_center", &["ENG", "OPS"]), ("legal_entity", &["US"])]),
+            ),
         ] {
             assert!(check_effect_scope(tag, &valid, &effect).unwrap().is_some());
             let mut trailing = valid;
@@ -473,6 +578,17 @@ mod tests {
             (7, vec![1; 16]),
             (13, only_control.buf),
             (13, only_original.buf),
+            (14, codes(&["EU"])),
+            (14, codes(&[])),
+            (14, codes(&["US", "EU"])),
+            (15, dims_payload(&[])),
+            (15, dims_payload(&[("cost_center", &["OPS"])])),
+            (15, dims_payload(&[("department", &["RND"])])),
+            (15, dims_payload(&[("bogus_dim", &["X"])])),
+            (
+                15,
+                dims_payload(&[("legal_entity", &["US"]), ("cost_center", &["ENG"])]),
+            ),
         ] {
             assert_eq!(
                 check_effect_scope(tag, &invalid, &effect)
@@ -481,5 +597,60 @@ mod tests {
                 "scenario_planner_scope"
             );
         }
+
+        // Full capability decode exercises tags 14 & 15 together, rejects disjoint
+        // entities + dimensions["legal_entity"], and refuses unknown tag 16.
+        let build_v2 = |caveats: &[(u8, Vec<u8>)]| {
+            let mut w = Writer::default();
+            w.u16(2)
+                .u128(7)
+                .u8(0)
+                .count(1)
+                .u8(1)
+                .count(0)
+                .u8(0)
+                .u128(9)
+                .count(caveats.len());
+            for (tag, payload) in caveats {
+                w.u8(*tag).bytes(payload);
+            }
+            w.buf
+        };
+        let verified = check(
+            &build_v2(&[
+                (14, codes(&["US"])),
+                (15, dims_payload(&[("cost_center", &["ENG"])])),
+            ]),
+            7,
+            8,
+            10,
+            &effect,
+        )
+        .unwrap();
+        assert_eq!(
+            verified.checked_effect_scopes,
+            vec!["entities", "dimensions"]
+        );
+        assert_eq!(
+            check(
+                &build_v2(&[
+                    (14, codes(&["US"])),
+                    (15, dims_payload(&[("legal_entity", &["EU"])])),
+                ]),
+                7,
+                8,
+                10,
+                &effect,
+            )
+            .unwrap_err()
+            .predicate,
+            "scenario_planner_scope"
+        );
+        assert_eq!(
+            check(&build_v2(&[(16, vec![0])]), 7, 8, 10, &effect)
+                .unwrap_err()
+                .predicate,
+            "scenario_planner_declaration"
+        );
     }
 }

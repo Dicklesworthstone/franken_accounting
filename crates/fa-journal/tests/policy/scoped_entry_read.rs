@@ -788,14 +788,47 @@ fn entities_and_dimensions_caveats_enforce_post_approval_metadata_read_and_forge
     write(&mut h, forge);
     assert_invisible(&mut h, &cap_us_eng, us_ops_ref.vid);
 
-    // 6. Approvals under entity/dimension scope: opaque digest refused, out-of-scope proposal refused,
-    //    in-scope proposal succeeds.
-    let approver_cap = human(ALICE, &["approve"])
+    // 6. Approvals under entity/dimension scope:
+    //    - an unissued scoped approver is refused for lacking a retained issuance body;
+    //    - an issued holder-bound scoped approver refuses opaque digests and out-of-scope
+    //      proposals, and succeeds on an in-scope (US, ENG) proposal.
+    let unissued_approver = human(ALICE, &["approve"])
         .for_entities(&["US"])
         .unwrap()
         .for_dimensions(&[("cost_center", &["ENG"][..])])
         .unwrap();
     let prop_approve_ok = make_tagged(&h, b"dim-approve-ok", us_eng_dims);
+    let unissued_refusal = {
+        let ctx = h.ctx();
+        let db = &mut h.db;
+        let book = &h.book;
+        h.runtime
+            .block_on(async {
+                record_approval_for(db, &ctx, book, unissued_approver, &prop_approve_ok, 0).await
+            })
+            .unwrap()
+            .expect_err("unissued entity/dimension-scoped approver must be refused")
+    };
+    assert_eq!(
+        (unissued_refusal.code, unissued_refusal.exit),
+        ("FA-REF-011", exit::SAFETY)
+    );
+    assert!(
+        unissued_refusal
+            .message
+            .contains("no retained issuance body")
+    );
+
+    let approver_issuer = human(BOB, &["approve", "issue_capability"]);
+    let approver_cap = Capability::new(ALICE, Profile::Human, &[Op::Approve], BOB)
+        .unwrap()
+        .for_entities(&["US"])
+        .unwrap()
+        .for_dimensions(&[("cost_center", &["ENG"][..])])
+        .unwrap()
+        .holder_bound(possession_digest(&[0x77; 32]));
+    h.issue(&approver_issuer, &approver_cap, b"issue-dim-approver")
+        .unwrap();
     let opaque_refusal = {
         let ctx = h.ctx();
         let db = &mut h.db;
