@@ -209,12 +209,31 @@ pub(super) fn bound_scope_refusal(
                 || capability.known_at_pin().is_some());
         // Account-subtree capabilities judge their own scoped period-activity
         // certificate reach inside `notary::replay`; tokens without an
-        // `accounts` caveat (or carrying `entities`/`dimensions`) still reach
-        // whole-book HEAD and refuse pre-open.
+        // `accounts` caveat still reach whole-book HEAD and refuse pre-open.
+        // Tokens combining `accounts` with `entities` or `dimensions` refuse
+        // pre-open naming the unsupported entity/dimension caveat directly.
+        if args.positional.first().map(String::as_str) == Some("replay")
+            && capability.accounts().is_some()
+        {
+            if capability.entities().is_some() {
+                return Err(fa_journal::policy::refusal(
+                    &fa_policy::Denial::OutOfScope {
+                        caveat: "entities",
+                        value: "scoped certificate replay does not project legal-entity scope; refused before observation".into(),
+                    },
+                ));
+            }
+            if capability.dimensions().is_some() {
+                return Err(fa_journal::policy::refusal(
+                    &fa_policy::Denial::OutOfScope {
+                        caveat: "dimensions",
+                        value: "scoped certificate replay does not project dimension scope; refused before observation".into(),
+                    },
+                ));
+            }
+        }
         let non_account_replay = args.positional.first().map(String::as_str) == Some("replay")
-            && (capability.accounts().is_none()
-                || capability.entities().is_some()
-                || capability.dimensions().is_some());
+            && capability.accounts().is_none();
         if !unbranched_draft_read && !invalid_draft_promote && !non_account_replay {
             return Ok(());
         }

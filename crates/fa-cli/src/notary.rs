@@ -1127,10 +1127,23 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     // Account-subtree capabilities replay ONLY scoped period-activity
     // certificates matching their authorized reach, admitted pre-stamp before
     // any AccessEvent or HEAD exposure (plan §14.2, bead fa-0x0.1).
-    if capability.accounts().is_some()
-        && capability.entities().is_none()
-        && capability.dimensions().is_none()
-    {
+    if capability.accounts().is_some() {
+        if capability.entities().is_some() {
+            return Err(Fail::Refusal(fa_journal::policy::refusal(
+                &fa_policy::Denial::OutOfScope {
+                    caveat: "entities",
+                    value: "scoped certificate replay does not project legal-entity scope; refused before observation".into(),
+                },
+            )));
+        }
+        if capability.dimensions().is_some() {
+            return Err(Fail::Refusal(fa_journal::policy::refusal(
+                &fa_policy::Denial::OutOfScope {
+                    caveat: "dimensions",
+                    value: "scoped certificate replay does not project dimension scope; refused before observation".into(),
+                },
+            )));
+        }
         if workpaper_requested {
             return Err(usage(
                 "scoped period-activity certificates do not export a workpaper",
