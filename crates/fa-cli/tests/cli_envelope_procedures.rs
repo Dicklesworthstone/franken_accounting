@@ -3871,3 +3871,304 @@ fn a_custom_thirteen_period_calendar_posts_and_closes() -> std::io::Result<()> {
     assert_eq!(code, 0, "{out}\n{err}");
     Ok(())
 }
+
+/// fa-thp + fa-waow (plan §4.4, FA-INV-02.unit-version): `fa unit add` and
+/// `fa unit version` journal immutable unit definitions and exact
+/// `ExactPowerOfTen` precision cutovers; posting a superseded unit version
+/// on/after cutover refuses `FA-REF-214`; historical pre-cutover trial
+/// balances replay byte-for-byte unchanged; and a spanning stock trial
+/// balance folds `USD@v0 + USD@v1` losslessly into exact scale-4 `USD@v1`.
+#[test]
+fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std::io::Result<()> {
+    let dir = tmp("unit-evolution-e2e")?;
+    let book = dir.join("book");
+    assert_eq!(
+        fa(
+            Some(&book),
+            &["book", "create", "--name", "Precision Co", "--json"]
+        )
+        .0,
+        0
+    );
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD"},
+            {"code":"1400","name":"Bullion","type":"Asset","leaf":true,"unit":"any"},
+            {"code":"3000","name":"Capital","type":"Equity","leaf":true,"unit":"any"},
+            {"code":"4000","name":"Revenue","type":"Revenue","leaf":true,"unit":"USD"}
+        ]}"#,
+    );
+    assert_eq!(fa(Some(&book), &["chart", "import", &chart, "--json"]).0, 0);
+    assert_eq!(
+        fa(
+            Some(&book),
+            &["period", "create", "--fiscal-year", "2026", "--json"]
+        )
+        .0,
+        0
+    );
+    for p in ["FY2026-P03", "FY2026-P04"] {
+        assert_eq!(fa(Some(&book), &["period", "open", p, "--json"]).0, 0);
+    }
+    let ev = source_doc(&dir, &book);
+
+    // 1. Historical March entry in USD@v0 (100.00 USD).
+    let march_intent = write(
+        &dir,
+        "march.json",
+        r#"{"effective_date":"2026-03-15","description":"march sale","idempotency_key":"m-1","legs":[{"side":"debit","account":"1000","amount":"100.00 USD"},{"side":"credit","account":"4000","amount":"100.00 USD"}]}"#,
+    );
+    let (code, out, err) = fa(
+        Some(&book),
+        &[
+            "post",
+            "--intent",
+            &march_intent,
+            "--evidence",
+            &ev,
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let march_tb_before = report(&book, &["tb", "--period", "FY2026-P03", "--json"]);
+    let march_before_seq = int(&doc(&march_tb_before), "known_at")
+        .expect("march known_at")
+        .to_string();
+
+    // 2. Register a new custom commodity unit `XAU` at scale 6 + idempotent retry.
+    let (code, out, err) = fa(
+        Some(&book),
+        &[
+            "unit",
+            "add",
+            "XAU",
+            "--scale",
+            "6",
+            "--kind",
+            "commodity",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(field(&out, "event"), Some("unit_registered"), "{out}");
+    assert_eq!(doc(&out).get("already_recorded"), Some(&Json::Bool(false)));
+    let (code, retry_out, err) = fa(
+        Some(&book),
+        &[
+            "unit",
+            "add",
+            "XAU",
+            "--scale",
+            "6",
+            "--kind",
+            "commodity",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{retry_out}\n{err}");
+    assert_eq!(
+        doc(&retry_out).get("already_recorded"),
+        Some(&Json::Bool(true))
+    );
+
+    // 3. Non-power-of-ten law and non-increasing scale are refused with exit 2.
+    let (code, bad_law, _) = fa(
+        Some(&book),
+        &[
+            "unit",
+            "version",
+            "USD",
+            "--scale",
+            "4",
+            "--effective-from",
+            "2026-04-01",
+            "--law",
+            "Redenominate",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 2, "{bad_law}");
+    assert!(bad_law.contains("ExactPowerOfTen"), "{bad_law}");
+
+    let (code, bad_scale, _) = fa(
+        Some(&book),
+        &[
+            "unit",
+            "version",
+            "USD",
+            "--scale",
+            "2",
+            "--effective-from",
+            "2026-04-01",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 2, "{bad_scale}");
+
+    // 4. Version USD -> USD@v1 (scale 4) effective 2026-04-01 under ExactPowerOfTen + retry.
+    let (code, out, err) = fa(
+        Some(&book),
+        &[
+            "unit",
+            "version",
+            "USD",
+            "--scale",
+            "4",
+            "--effective-from",
+            "2026-04-01",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(field(&out, "event"), Some("unit_versioned"), "{out}");
+    assert_eq!(doc(&out).get("already_recorded"), Some(&Json::Bool(false)));
+    let (code, retry_ver, err) = fa(
+        Some(&book),
+        &[
+            "unit",
+            "version",
+            "USD",
+            "--scale",
+            "4",
+            "--effective-from",
+            "2026-04-01",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{retry_ver}\n{err}");
+    assert_eq!(
+        doc(&retry_ver).get("already_recorded"),
+        Some(&Json::Bool(true))
+    );
+
+    // 5. `fa unit list --book` lists XAU, USD@v0, USD@v1 and the cutover.
+    let (code, list_out, err) = fa(Some(&book), &["unit", "list", "--json"]);
+    assert_eq!(code, 0, "{list_out}\n{err}");
+    assert_eq!(field(&list_out, "event"), Some("units"), "{list_out}");
+    let list_data = doc(&list_out);
+    assert!(
+        arr(&list_data, "units")
+            .iter()
+            .any(|u| text(u, "code") == "XAU" && int(u, "scale") == Some(6)),
+        "{list_out}"
+    );
+    assert!(
+        arr(&list_data, "units")
+            .iter()
+            .any(|u| text(u, "code") == "USD"
+                && int(u, "version") == Some(1)
+                && int(u, "scale") == Some(4)),
+        "{list_out}"
+    );
+    let cutovers = arr(&list_data, "cutovers");
+    assert_eq!(cutovers.len(), 1, "{list_out}");
+    assert_eq!(text(&cutovers[0], "from_unit"), "USD@v0");
+    assert_eq!(text(&cutovers[0], "to_unit"), "USD@v1");
+    assert_eq!(text(&cutovers[0], "effective_from"), "2026-04-01");
+    assert_eq!(text(&cutovers[0], "law"), "ExactPowerOfTen");
+
+    // 6. Post in newly added unit XAU succeeds.
+    let xau_intent = write(
+        &dir,
+        "xau.json",
+        r#"{"effective_date":"2026-04-02","description":"gold contribution","idempotency_key":"xau-1","legs":[{"side":"debit","account":"1400","amount":"10.000000 XAU"},{"side":"credit","account":"3000","amount":"10.000000 XAU"}]}"#,
+    );
+    let (code, out, err) = fa(
+        Some(&book),
+        &["post", "--intent", &xau_intent, "--evidence", &ev, "--json"],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    // 7. Posting USD@v0 on/after 2026-04-01 is refused with FA-REF-214.
+    let old_usd_intent = write(
+        &dir,
+        "old-usd.json",
+        r#"{"effective_date":"2026-04-05","description":"stale scale","idempotency_key":"old-1","legs":[{"side":"debit","account":"1000","amount":"50.00 USD@v0"},{"side":"credit","account":"4000","amount":"50.00 USD@v0"}]}"#,
+    );
+    let (code, refused_out, _) = fa(
+        Some(&book),
+        &[
+            "post",
+            "--intent",
+            &old_usd_intent,
+            "--evidence",
+            &ev,
+            "--json",
+        ],
+    );
+    assert_eq!(code, 3, "{refused_out}");
+    assert_eq!(
+        field(&refused_out, "refusal_id"),
+        Some("FA-REF-214"),
+        "{refused_out}"
+    );
+    assert!(refused_out.contains("USD@v1"), "{refused_out}");
+
+    // 8. Posting USD@v1 on 2026-04-05 into USD single-unit accounts succeeds.
+    let new_usd_intent = write(
+        &dir,
+        "new-usd.json",
+        r#"{"effective_date":"2026-04-05","description":"april precision sale","idempotency_key":"a-1","legs":[{"side":"debit","account":"1000","amount":"50.1234 USD@v1"},{"side":"credit","account":"4000","amount":"50.1234 USD@v1"}]}"#,
+    );
+    let (code, out, err) = fa(
+        Some(&book),
+        &[
+            "post",
+            "--intent",
+            &new_usd_intent,
+            "--evidence",
+            &ev,
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+
+    // 9. Historical March TB at its pre-evolution known_at replays identically
+    // (same amounts, same `"100.00 USD"` spelling, null unit_conversions).
+    let march_tb_after = report(
+        &book,
+        &[
+            "tb",
+            "--period",
+            "FY2026-P03",
+            "--as-known-at",
+            &march_before_seq,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        doc(&march_tb_after).get("rows"),
+        doc(&march_tb_before).get("rows"),
+        "historical March TB must remain byte-for-byte invariant:\nbefore={march_tb_before}\nafter={march_tb_after}"
+    );
+    assert_eq!(
+        doc(&march_tb_after).get("unit_conversions"),
+        Some(&Json::Null),
+        "{march_tb_after}"
+    );
+
+    // 10. Spanning stock TB through April folds 100.00 USD@v0 + 50.1234 USD@v1
+    // losslessly into exact 150.1234 USD@v1 under ExactPowerOfTen.
+    let april_tb = report(&book, &["tb", "--period", "FY2026-P04", "--json"]);
+    let april_data = doc(&april_tb);
+    assert_eq!(
+        april_data.get("balanced"),
+        Some(&Json::Bool(true)),
+        "{april_tb}"
+    );
+    let cash_row = arr(&april_data, "rows")
+        .iter()
+        .find(|r| text(r, "code") == "1000")
+        .expect("cash row");
+    assert_eq!(text(cash_row, "debits"), "150.1234 USD@v1", "{april_tb}");
+    let conversions = arr(&april_data, "unit_conversions");
+    assert_eq!(conversions.len(), 1, "{april_tb}");
+    assert_eq!(text(&conversions[0], "from_unit"), "USD@v0");
+    assert_eq!(text(&conversions[0], "to_unit"), "USD@v1");
+    assert_eq!(text(&conversions[0], "factor"), "100");
+    assert_eq!(text(&conversions[0], "law"), "ExactPowerOfTen");
+    assert_eq!(text(&conversions[0], "effective_from"), "2026-04-01");
+    Ok(())
+}

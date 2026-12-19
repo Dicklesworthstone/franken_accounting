@@ -469,6 +469,16 @@ pub fn read_at<V: asupersync::fs::Vfs + Clone>(
                 crate::rule::validate_control(canonical_bytes)?;
                 continue;
             }
+            // A journaled unit registration or precision upgrade changes the
+            // unit table (verified by unit_evolution), not accounts.
+            Some(ControlPayload::SchemaChange {
+                kind: fa_model::SCHEMA_CHANGE_UNIT_REGISTER,
+                canonical_bytes,
+            }) => {
+                fa_model::UnitEvolutionSpec::decode(canonical_bytes)
+                    .map_err(|error| corrupt(format!("control {:032x}: {error}", row.vid.0)))?;
+                continue;
+            }
             Some(ControlPayload::SchemaChange {
                 kind,
                 canonical_bytes,

@@ -18,8 +18,8 @@ use crate::notary;
 
 use super::{
     BookRef, Ctx, Fail, Files, Out, ReadSource, admit_whole_book_read, hex, parse_digest,
-    registered_unit_code, render_amount, render_scoped_trial_balance, render_trial_balance, usage,
-    write_new_output_file,
+    registered_unit_code, render_amount, render_scoped_trial_balance,
+    render_trial_balance_with_conversions, usage, write_new_output_file,
 };
 
 /// The envelope's effective selector for a period selection (plan §4.8).
@@ -849,7 +849,7 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .read_scope(who, &read_cap)??
         .admit_report(&selection.clone().into(), known_at)??;
     out.at_prefix(&book, admitted_at);
-    let (tb, certificate, served) = if let Some(capability) = certify_cap.as_ref() {
+    let (mut tb, certificate, served) = if let Some(capability) = certify_cap.as_ref() {
         book.prepare_native_certificate_history(capability, known_at)?;
         let certified = match requested_utc_ns {
             Some(instant) => {
@@ -900,7 +900,20 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         };
         (report, None, Some(served))
     };
-    validate_trial_balance_units(&tb, &book.context().units)?;
+    let (render_units, unit_conversions) = if !is_scenario_branch {
+        let state = book.unit_evolution_state_at(who, &read_cap, Some(tb.known_at))??;
+        let conversions = if certificate.is_none() && !state.cutovers.is_empty() {
+            fa_registers::consolidate_trial_balance_unit_versions(&mut tb, &state)
+                .map_err(BookError::from)?
+        } else {
+            Vec::new()
+        };
+        (Some(state.units), conversions)
+    } else {
+        (None, Vec::new())
+    };
+    let units_for_render = render_units.as_ref().unwrap_or(&book.context().units);
+    validate_trial_balance_units(&tb, units_for_render)?;
     // A requested document is rendered (a missing clock tick refused) and
     // written before a certificate is retained or the report emitted.
     let rendering = render
@@ -923,13 +936,14 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let digest = certificate
         .as_ref()
         .map(|certificate| hex(&certificate.digest));
-    render_trial_balance(
+    render_trial_balance_with_conversions(
         out,
-        &book,
+        units_for_render,
         &tb,
         &selection,
         digest.as_deref(),
         served.as_ref(),
+        &unit_conversions,
     )?;
     if let (Some(certificate), Some((bytes, retained))) = (certificate.as_ref(), retained) {
         notary::emit_report_certificate(out, args, certificate, &bytes, &retained);

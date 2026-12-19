@@ -1362,6 +1362,14 @@ exit = "refusal"
 cite = "plan §10.4; fa-d5un (possible duplicate posting within duplicates.same_same_different window requires explicit --allow-duplicate <reason> opt-in)"
 fix = "inspect the cited entry with `fa entry show <vid>`; if this records the same event, reuse its idempotency key, or rerun `fa post` with `--allow-duplicate <reason>` if distinct"
 
+[[refusal]]
+code = "FA-REF-214"
+name = "UNIT_SUPERSEDED"
+owners = ["fa-journal"]
+exit = "refusal"
+cite = "plan §4.4; FA-INV-02.unit-version (posting into a superseded unit version on or after its successor's effective date is refused)"
+fix = "post using the successor unit version `{successor}` (effective {effective_from}), or choose an effective date before {effective_from}"
+
 # ---- Proof export (145–146) ---
 [[refusal]]
 code = "FA-REF-145"

@@ -1,15 +1,20 @@
-//! `fa law list|show` and `fa unit list` (plan §6.2–§6.4, Appendix D
-//! "Chart and registries"): the registered laws and unit versions this
-//! build embeds, so an agent can discover a law's or a unit's registered
-//! name before an intent names it. They read no book.
+//! `fa law list|show` and `fa unit list|add|version` (plan §4.4, §6.2–§6.4,
+//! Appendix D "Chart and registries"): registered laws and embedded or
+//! book-journaled unit versions, plus journaled unit registration and
+//! lossless precision-version evolution (`fa-thp`, `fa-waow`).
 
+use fa_journal::{AddUnitRequest, VersionUnitRequest};
+use fa_model::ScaleConversionLaw;
+use fa_money::{RoundingLaw, Unit, UnitId, UnitKind};
 use fa_registry::toml::{self, Table, Value};
+use fa_time::DateDay;
 
 use crate::args::Args;
-use crate::cli::{Ctx, Fail, usage};
+use crate::cli::{Ctx, Fail, hex, usage};
 use crate::json::{Json, obj, s};
 
 const LAW_EXAMPLE: &str = "fa law list [--family rounding|allocation|proportional-post|commodity|conversion|fx|lot|tracing] --json; fa law show <name> [--family <family>] --json";
+const UNIT_EXAMPLE: &str = "fa unit list [--book <dir>] --json; fa unit add <code> --scale <0..=38> --kind currency|commodity|share|time|count|custom [--iso4217 <u16>] --book <dir> --json; fa unit version <code> --scale <0..=38> --effective-from YYYY-MM-DD --book <dir> --json";
 
 /// One registered law: its family, id, name and version, and every other
 /// field of its registry row as text, in key order.
@@ -204,10 +209,193 @@ pub(crate) fn law_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
 }
 
-pub(crate) fn unit_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    if args.positional.get(1).map(String::as_str) != Some("list") || args.positional.len() != 2 {
-        return Err(usage("unit needs list", "fa unit list --json"));
+fn unit_kind_name(kind: UnitKind) -> &'static str {
+    match kind {
+        UnitKind::Currency { .. } => "currency",
+        UnitKind::Commodity => "commodity",
+        UnitKind::Share => "share",
+        UnitKind::Time => "time",
+        UnitKind::Count => "count",
+        UnitKind::Custom => "custom",
     }
+}
+
+fn unit_iso4217(kind: UnitKind) -> Option<u16> {
+    match kind {
+        UnitKind::Currency { iso4217 } => Some(iso4217),
+        _ => None,
+    }
+}
+
+fn unit_row_json(id: UnitId, unit: &Unit) -> Json {
+    obj(vec![
+        ("id", Json::Int(i128::from(id.0))),
+        ("code", s(&unit.code)),
+        ("version", Json::Int(i128::from(unit.version))),
+        ("scale", Json::Int(i128::from(unit.scale))),
+        ("kind", s(unit_kind_name(unit.kind))),
+        (
+            "iso4217",
+            unit_iso4217(unit.kind).map_or(Json::Null, |n| Json::Int(i128::from(n))),
+        ),
+        ("rounding_default", s(unit.rounding_default.name())),
+    ])
+}
+
+fn parse_unit_scale(args: &Args) -> Result<u8, Fail> {
+    let raw = args
+        .flag("--scale")
+        .ok_or_else(|| usage("--scale is required (0..=38)", UNIT_EXAMPLE))?;
+    let scale = raw.parse::<u8>().map_err(|_| {
+        usage(
+            format!("invalid --scale `{raw}`: must be an integer in 0..=38"),
+            UNIT_EXAMPLE,
+        )
+    })?;
+    if scale > 38 {
+        return Err(usage(
+            format!("--scale {scale} exceeds maximum 38"),
+            UNIT_EXAMPLE,
+        ));
+    }
+    Ok(scale)
+}
+
+fn parse_unit_kind(args: &Args) -> Result<UnitKind, Fail> {
+    let raw = args.flag("--kind").ok_or_else(|| {
+        usage(
+            "--kind is required (currency|commodity|share|time|count|custom)",
+            UNIT_EXAMPLE,
+        )
+    })?;
+    let iso_flag = args.flag("--iso4217");
+    match raw {
+        "currency" => {
+            let iso_str = iso_flag.ok_or_else(|| {
+                usage(
+                    "--iso4217 <u16> is required when --kind currency",
+                    UNIT_EXAMPLE,
+                )
+            })?;
+            let iso4217 = iso_str.parse::<u16>().map_err(|_| {
+                usage(
+                    format!("invalid --iso4217 `{iso_str}`: expected numeric ISO 4217 code"),
+                    UNIT_EXAMPLE,
+                )
+            })?;
+            Ok(UnitKind::Currency { iso4217 })
+        }
+        "commodity" | "share" | "time" | "count" | "custom" => {
+            if iso_flag.is_some() {
+                return Err(usage(
+                    format!("--iso4217 is only valid with --kind currency, not `{raw}`"),
+                    UNIT_EXAMPLE,
+                ));
+            }
+            Ok(match raw {
+                "commodity" => UnitKind::Commodity,
+                "share" => UnitKind::Share,
+                "time" => UnitKind::Time,
+                "count" => UnitKind::Count,
+                "custom" => UnitKind::Custom,
+                _ => unreachable!(),
+            })
+        }
+        other => Err(usage(
+            format!(
+                "unknown --kind `{other}`; expected currency, commodity, share, time, count or custom"
+            ),
+            UNIT_EXAMPLE,
+        )),
+    }
+}
+
+fn parse_rounding(args: &Args) -> Result<Option<RoundingLaw>, Fail> {
+    let Some(name) = args.flag("--rounding") else {
+        return Ok(None);
+    };
+    RoundingLaw::from_name(name).map(Some).ok_or_else(|| {
+        usage(
+            format!("unknown rounding law `{name}` (run `fa law list --family rounding --json`)"),
+            UNIT_EXAMPLE,
+        )
+    })
+}
+
+pub(crate) fn unit_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    match args.positional.get(1).map(String::as_str) {
+        Some("list") => unit_list_cmd(ctx, args),
+        Some("add") => unit_add_cmd(ctx, args),
+        Some("version") => unit_version_cmd(ctx, args),
+        _ => Err(usage(
+            "unit needs list, add <code>, or version <code>",
+            UNIT_EXAMPLE,
+        )),
+    }
+}
+
+fn unit_list_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if args.positional.len() != 2 {
+        return Err(usage(
+            "unit list takes no positional arguments",
+            UNIT_EXAMPLE,
+        ));
+    }
+    if args.flag("--book").is_some() || ctx.books.is_held() {
+        let who = ctx.principal(args);
+        let cap = ctx.capability(args, &["read"])?;
+        let book = ctx.books.open_admitted_unstamped(args, |book| {
+            book.read_scope(who, &cap)??;
+            Ok(())
+        })?;
+        let state = book.unit_evolution_state(who, &cap)??;
+        ctx.out.at_book(&book)?;
+        let mut units = Vec::new();
+        let mut human = Vec::new();
+        for (id, unit) in state.units.iter() {
+            human.push(format!(
+                "{:>3} {:<10} v{} scale {} {}",
+                id.0,
+                unit.code,
+                unit.version,
+                unit.scale,
+                unit_kind_name(unit.kind)
+            ));
+            units.push(unit_row_json(id, unit));
+        }
+        let mut cutovers = Vec::new();
+        for cut in state.cutovers.values() {
+            let from_spelling = format!("{}@v{}", cut.previous_code, cut.previous_version);
+            let to_spelling = format!("{}@v{}", cut.previous_code, cut.successor_version);
+            human.push(format!(
+                "cutover {from_spelling} (scale {}) -> {to_spelling} (scale {}) effective {} law {}",
+                cut.previous_scale,
+                cut.successor_scale,
+                cut.effective_from,
+                cut.law.name()
+            ));
+            cutovers.push(obj(vec![
+                ("from_unit", s(from_spelling)),
+                ("from_scale", Json::Int(i128::from(cut.previous_scale))),
+                ("to_unit", s(to_spelling)),
+                ("to_scale", Json::Int(i128::from(cut.successor_scale))),
+                ("effective_from", s(cut.effective_from.render())),
+                ("law", s(cut.law.name())),
+                ("control_entry", s(format!("{:032x}", cut.control_entry.0))),
+                ("recorded_at", Json::Int(i128::from(cut.recorded_at.0))),
+            ]));
+        }
+        ctx.out.event(
+            "units",
+            vec![
+                ("units", Json::Arr(units)),
+                ("cutovers", Json::Arr(cutovers)),
+            ],
+            &human.join("\n"),
+        );
+        return Ok(());
+    }
+
     let doc = toml::parse(fa_registry::UNITS_REGISTRY).map_err(|e| registry_error("units", e))?;
     let laws = law_rows()?;
     let rounding_name = |id: i128| {
@@ -251,8 +439,181 @@ pub(crate) fn unit_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     ctx.out.event(
         "units",
-        vec![("units", Json::Arr(units))],
+        vec![("units", Json::Arr(units)), ("cutovers", Json::Null)],
         &human.join("\n"),
+    );
+    Ok(())
+}
+
+fn unit_add_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    let Some(code) = args.positional.get(2) else {
+        return Err(usage("unit add requires <code>", UNIT_EXAMPLE));
+    };
+    if args.positional.len() != 3 {
+        return Err(usage("unexpected argument to unit add", UNIT_EXAMPLE));
+    }
+    if args.flag("--effective-from").is_some() || args.flag("--law").is_some() {
+        return Err(usage(
+            "unit add creates a v0 unit and does not accept --effective-from or --law (use `fa unit version` for precision upgrades)",
+            UNIT_EXAMPLE,
+        ));
+    }
+    let scale = parse_unit_scale(args)?;
+    let kind = parse_unit_kind(args)?;
+    let rounding_default = parse_rounding(args)?.unwrap_or(RoundingLaw::HalfEven);
+    let key = args.flag("--key").map_or_else(
+        || format!("unit-add:{code}@v0:scale={scale}"),
+        str::to_string,
+    );
+    let description = args.flag("--description");
+    let who = ctx.principal(args);
+    let cap = ctx.capability(args, &["read", "schema_change"])?;
+    let mut book = ctx.books.open(args)?;
+    let req = AddUnitRequest {
+        code: code.clone(),
+        scale,
+        kind,
+        rounding_default,
+    };
+    let recorded = book.add_unit(&req, who, key.as_bytes(), description, &cap)??;
+    ctx.out.at_book(&book)?;
+    let unit = &recorded.spec.definition.unit;
+    let id = recorded.spec.definition.id;
+    let human = format!(
+        "unit {}@v{} (id {}, scale {}, {}) recorded at {}{}",
+        unit.code,
+        unit.version,
+        id.0,
+        unit.scale,
+        unit_kind_name(unit.kind),
+        recorded.recorded_at.0,
+        if recorded.already_recorded {
+            " (already recorded)"
+        } else {
+            ""
+        }
+    );
+    ctx.out.event(
+        "unit_registered",
+        vec![
+            ("unit", unit_row_json(id, unit)),
+            (
+                "control_entry",
+                s(format!("{:032x}", recorded.control_entry.0)),
+            ),
+            ("recorded_at", Json::Int(i128::from(recorded.recorded_at.0))),
+            ("unit_table_digest", s(hex(&recorded.unit_table_digest))),
+            ("already_recorded", Json::Bool(recorded.already_recorded)),
+        ],
+        &human,
+    );
+    Ok(())
+}
+
+fn unit_version_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    let Some(code) = args.positional.get(2) else {
+        return Err(usage("unit version requires <code>", UNIT_EXAMPLE));
+    };
+    if args.positional.len() != 3 {
+        return Err(usage("unexpected argument to unit version", UNIT_EXAMPLE));
+    }
+    if args.flag("--kind").is_some() || args.flag("--iso4217").is_some() {
+        return Err(usage(
+            "unit version inherits kind and ISO 4217 code from its predecessor; omit --kind and --iso4217",
+            UNIT_EXAMPLE,
+        ));
+    }
+    let new_scale = parse_unit_scale(args)?;
+    let eff_raw = args.flag("--effective-from").ok_or_else(|| {
+        usage(
+            "--effective-from YYYY-MM-DD is required for unit version",
+            UNIT_EXAMPLE,
+        )
+    })?;
+    let effective_from = DateDay::parse(eff_raw).map_err(|e| {
+        usage(
+            format!("invalid --effective-from `{eff_raw}`: {e}"),
+            UNIT_EXAMPLE,
+        )
+    })?;
+    let law_name = args.flag("--law").unwrap_or("ExactPowerOfTen");
+    let law = ScaleConversionLaw::parse(law_name).ok_or_else(|| {
+        usage(
+            format!(
+                "unsupported scale conversion law `{law_name}`; precision versioning admits only `ExactPowerOfTen` (economic redenomination requires a distinct unit and Rate document)"
+            ),
+            UNIT_EXAMPLE,
+        )
+    })?;
+    let rounding_default = parse_rounding(args)?;
+    let key = args.flag("--key").map_or_else(
+        || format!("unit-version:{code}:scale={new_scale}:from={effective_from}"),
+        str::to_string,
+    );
+    let description = args.flag("--description");
+    let who = ctx.principal(args);
+    let cap = ctx.capability(args, &["read", "schema_change"])?;
+    let mut book = ctx.books.open(args)?;
+    let req = VersionUnitRequest {
+        code: code.clone(),
+        new_scale,
+        effective_from,
+        rounding_default,
+        law,
+    };
+    let recorded = book.version_unit(&req, who, key.as_bytes(), description, &cap)??;
+    ctx.out.at_book(&book)?;
+    let unit = &recorded.spec.definition.unit;
+    let id = recorded.spec.definition.id;
+    let cut = recorded.spec.supersedes.ok_or_else(|| {
+        Fail::Internal("version_unit returned specification without cutover metadata".into())
+    })?;
+    let from_version = unit.version.saturating_sub(1);
+    let from_spelling = format!("{}@v{from_version}", unit.code);
+    let to_spelling = format!("{}@v{}", unit.code, unit.version);
+    let human = format!(
+        "unit {from_spelling} (scale {}) -> {to_spelling} (id {}, scale {}) effective {} law {} recorded at {}{}",
+        cut.previous_scale,
+        id.0,
+        unit.scale,
+        cut.effective_from,
+        cut.law.name(),
+        recorded.recorded_at.0,
+        if recorded.already_recorded {
+            " (already recorded)"
+        } else {
+            ""
+        }
+    );
+    ctx.out.event(
+        "unit_versioned",
+        vec![
+            ("unit", unit_row_json(id, unit)),
+            (
+                "cutover",
+                obj(vec![
+                    ("from_unit", s(from_spelling)),
+                    ("from_scale", Json::Int(i128::from(cut.previous_scale))),
+                    ("to_unit", s(to_spelling)),
+                    ("to_scale", Json::Int(i128::from(unit.scale))),
+                    ("effective_from", s(cut.effective_from.render())),
+                    ("law", s(cut.law.name())),
+                    (
+                        "control_entry",
+                        s(format!("{:032x}", recorded.control_entry.0)),
+                    ),
+                    ("recorded_at", Json::Int(i128::from(recorded.recorded_at.0))),
+                ]),
+            ),
+            (
+                "control_entry",
+                s(format!("{:032x}", recorded.control_entry.0)),
+            ),
+            ("recorded_at", Json::Int(i128::from(recorded.recorded_at.0))),
+            ("unit_table_digest", s(hex(&recorded.unit_table_digest))),
+            ("already_recorded", Json::Bool(recorded.already_recorded)),
+        ],
+        &human,
     );
     Ok(())
 }

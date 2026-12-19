@@ -1589,6 +1589,33 @@ const MORE_CASES: &[Case] = &[
             ),
         )],
     },
+    Case {
+        name: "unit-superseded",
+        entities: &[],
+        setup: &[&[
+            "unit",
+            "version",
+            "USD",
+            "--scale",
+            "4",
+            "--effective-from",
+            "2026-04-01",
+            "--json",
+        ]],
+        base: None,
+        prepare: None,
+        trigger: |_| {
+            post(intent(
+                "old-usd-after-cutover",
+                "2026-04-05",
+                vec![
+                    leg("debit", "6000", "50.00 USD@v0"),
+                    leg("credit", "1000", "50.00 USD@v0"),
+                ],
+            ))
+        },
+        steps: &[("FA-REF-214", Apply::Inform)],
+    },
 ];
 
 /// Catalog codes not triggered by the single-command CLI harness, with the

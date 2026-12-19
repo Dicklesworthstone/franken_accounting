@@ -3132,8 +3132,9 @@ fn scoped_entry_metadata<V: asupersync::fs::Vfs + Clone>(
     if linked.len() > fa_model::limits::MAX_LEGS_PER_ENTRY {
         return Ok(None);
     }
+    type LinkedLegSlot = (VId, Vec<(Option<u32>, VId)>);
     let need_dims = capability.entities().is_some() || capability.dimensions().is_some();
-    let mut ordered: Vec<Option<(VId, Vec<(Option<u32>, VId)>)>> = vec![None; linked.len()];
+    let mut ordered: Vec<Option<LinkedLegSlot>> = vec![None; linked.len()];
     for leg in linked {
         query.checkpoint().map_err(WriteTxnError::Interrupted)?;
         if txn.vertex_has_label(db, leg, label::LEG)? != Some(true) {

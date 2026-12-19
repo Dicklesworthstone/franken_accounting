@@ -388,6 +388,136 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
+    /// Journal a new v0 book unit (`fa unit add`, plan §4.4, `fa-thp`/`fa-waow`).
+    pub async fn add_unit(
+        &mut self,
+        cx: &PurposeContexts,
+        request: &fa_journal::AddUnitRequest,
+        principal: VId,
+        idempotency_key: &[u8],
+        description: Option<&str>,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::UnitRegistered> {
+        let default_desc = format!(
+            "register unit `{}`@v0 (scale {})",
+            request.code, request.scale
+        );
+        let sealed = self.seal_text(cx, description.unwrap_or(&default_desc))?;
+        let outcome = fa_journal::add_unit(
+            &mut self.db,
+            cx,
+            &self.context,
+            request,
+            principal,
+            idempotency_key,
+            sealed,
+            capability,
+        )
+        .await?;
+        if outcome.is_ok() {
+            let query = cx.query();
+            query.checkpoint().map_err(BookError::Context)?;
+            let updated = query.with_restriction(|| {
+                fa_journal::read_unit_evolution(&self.db, self.context.book_id, &self.context.units)
+            })?;
+            self.context.units = updated.units;
+        }
+        Ok(outcome)
+    }
+
+    /// Journal the next lossless precision version of an existing unit
+    /// (`fa unit version`, plan §4.4, `fa-thp`).
+    pub async fn version_unit(
+        &mut self,
+        cx: &PurposeContexts,
+        request: &fa_journal::VersionUnitRequest,
+        principal: VId,
+        idempotency_key: &[u8],
+        description: Option<&str>,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::UnitRegistered> {
+        let default_desc = format!(
+            "version unit `{}` to scale {} effective {} ({})",
+            request.code,
+            request.new_scale,
+            request.effective_from,
+            request.law.name()
+        );
+        let sealed = self.seal_text(cx, description.unwrap_or(&default_desc))?;
+        let outcome = fa_journal::version_unit(
+            &mut self.db,
+            cx,
+            &self.context,
+            request,
+            principal,
+            idempotency_key,
+            sealed,
+            capability,
+        )
+        .await?;
+        if outcome.is_ok() {
+            let query = cx.query();
+            query.checkpoint().map_err(BookError::Context)?;
+            let updated = query.with_restriction(|| {
+                fa_journal::read_unit_evolution(&self.db, self.context.book_id, &self.context.units)
+            })?;
+            self.context.units = updated.units;
+        }
+        Ok(outcome)
+    }
+
+    /// Read the complete journaled unit table and precision-version cutovers at
+    /// `known_at` (or HEAD when `None`), admitted under `read` authority
+    /// before observation (Doctrine 8).
+    pub fn unit_evolution_state_at(
+        &self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &fa_journal::Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<fa_journal::UnitEvolutionState> {
+        let query = cx.query();
+        query.checkpoint().map_err(BookError::Context)?;
+        if let Err(denial) = fa_policy::admit_read(capability, principal, self.context.book_id) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        let head = match query.with_restriction(|| {
+            fa_journal::policy::current_at(&self.db, &self.context, capability)
+        })? {
+            Ok(head) => head,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let at = known_at.unwrap_or(head);
+        if at > head {
+            return Ok(Err(fa_journal::Refusal::new(
+                fa_journal::refusal::code::STRUCTURE,
+                fa_journal::exit::USAGE,
+                format!("known_at {} is beyond book head {}", at.0, head.0),
+                "plan §7.1",
+                format!("use --as-known-at <= {}", head.0),
+            )));
+        }
+        let state = query.with_restriction(|| {
+            fa_journal::read_unit_evolution_at(
+                &self.db,
+                self.context.book_id,
+                &self.context.units,
+                at,
+            )
+        })?;
+        Ok(Ok(state))
+    }
+
+    /// Read the complete journaled unit evolution state at HEAD.
+    pub fn unit_evolution_state(
+        &self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::UnitEvolutionState> {
+        self.unit_evolution_state_at(cx, principal, capability, None)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn create_party(
         &mut self,

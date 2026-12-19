@@ -286,6 +286,10 @@ pub use fa_journal::{
     document_signature_message, external_evidence_policy_proposal,
     external_evidence_policy_slot_vid, witness_policy_proposal, witness_policy_slot_vid,
 };
+pub use fa_journal::{
+    AddUnitRequest, UnitEvolutionState, UnitRegistered, UnitVersionCutoverRecord,
+    VersionUnitRequest,
+};
 pub use fa_lantern::conformal::{
     DetectorThresholdCard, E_VALUE_SCALE, EValueCalibrator, EbhFindingInput, EbhFindingOutcome,
     EbhFindingsCard, LabeledDetectorMetrics, SplitConformalBound, ThresholdCandidateEvaluation,
@@ -295,6 +299,9 @@ pub use fa_lantern::conformal::{
 pub use fa_model::{
     EventKind, EventResource, EventSpec, Id128, InstrumentKind, InstrumentSpec, PartyKind,
     PartySpec, draft_branch, event_vid, instrument_vid, party_vid,
+};
+pub use fa_model::{
+    SCHEMA_CHANGE_UNIT_REGISTER, ScaleConversionLaw, UnitEvolutionSpec, UnitVersionCutover,
 };
 pub use fa_money::allocation::{
     AllocationBracket, AllocationMethod, AllocationOutcome, AllocationRequest, AllocationTarget,
@@ -323,6 +330,7 @@ pub use fa_registers::{
     Advance, EntityCell, EntityCellKey, EntityFold, EntityVerification, LotDisposalPlan,
     LotDisposalRequest, LotDisposalSlice, LotItem, LotReliefEdge, LotsReport, RegisterEquals,
 };
+pub use fa_registers::{UnitVersionConversion, consolidate_trial_balance_unit_versions};
 pub use fa_statements::cash_flow::{
     EquityActivityKind, EquityMovement, EquityRollForward, EquityRollForwardUnit,
 };

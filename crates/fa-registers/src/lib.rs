@@ -2289,6 +2289,181 @@ impl TrialBalance {
     }
 }
 
+/// A lossless precision-version scale conversion applied when folding a trial
+/// balance that spans multiple precision versions of the same unit (plan §4.4,
+/// `FA-INV-02.unit-version`, bead `fa-thp`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitVersionConversion {
+    pub from_unit: fa_money::UnitId,
+    pub from_code: String,
+    pub from_version: u16,
+    pub from_scale: u8,
+    pub to_unit: fa_money::UnitId,
+    pub to_version: u16,
+    pub to_scale: u8,
+    pub factor: i128,
+    pub law: &'static str,
+    pub effective_from: DateDay,
+    pub control_entry: VId,
+}
+
+/// Fold trial-balance rows that span multiple precision versions of the same
+/// unit (for example, historical `USD@v0` at scale 2 plus post-cutover
+/// `USD@v1` at scale 4 in a cumulative stock trial balance) into the highest
+/// present version using the journaled lossless `ScaleConversionLaw`
+/// (`ExactPowerOfTen`).
+///
+/// Single-version trial balances (such as historical pre-cutover reports that
+/// contain only `USD@v0`) are never rescaled and return an empty conversion
+/// list, preserving historical mantissas and canonical bytes bit-for-bit.
+pub fn consolidate_trial_balance_unit_versions(
+    tb: &mut TrialBalance,
+    evolution: &fa_journal::UnitEvolutionState,
+) -> Result<Vec<UnitVersionConversion>, RegisterError> {
+    if evolution.cutovers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut present: BTreeSet<fa_money::UnitId> = BTreeSet::new();
+    for row in &tb.rows {
+        present.insert(fa_money::UnitId(row.unit_id));
+    }
+    for &u in tb.unit_totals.keys().chain(tb.pending_unit_totals.keys()) {
+        present.insert(fa_money::UnitId(u));
+    }
+    let chain_root = |mut u: fa_money::UnitId| {
+        while let Some(&pred) = evolution.predecessor_of.get(&u) {
+            u = pred;
+        }
+        u
+    };
+    let mut by_chain: BTreeMap<fa_money::UnitId, Vec<fa_money::UnitId>> = BTreeMap::new();
+    for u in present {
+        by_chain.entry(chain_root(u)).or_default().push(u);
+    }
+
+    let mut mapping: BTreeMap<u32, (u32, i128)> = BTreeMap::new();
+    let mut conversions: Vec<UnitVersionConversion> = Vec::new();
+
+    for members in by_chain.into_values() {
+        if members.len() < 2 {
+            continue;
+        }
+        let Some(&target_id) = members
+            .iter()
+            .max_by_key(|u| evolution.units.get(**u).map_or(0, |unit| unit.version))
+        else {
+            continue;
+        };
+        let target_unit = evolution.units.get(target_id).ok_or_else(|| {
+            KernelError::Corrupt(format!("missing target unit id {}", target_id.0))
+        })?;
+        for from_id in members {
+            if from_id == target_id {
+                continue;
+            }
+            let from_unit = evolution.units.get(from_id).ok_or_else(|| {
+                KernelError::Corrupt(format!("missing source unit id {}", from_id.0))
+            })?;
+            let (factor, steps) = evolution
+                .scale_chain(from_id, target_id)
+                .ok_or(RegisterError::Overflow)?;
+            let first_step = steps.first().ok_or_else(|| {
+                KernelError::Corrupt("non-trivial scale chain had no steps".into())
+            })?;
+            let last_step = steps.last().ok_or_else(|| {
+                KernelError::Corrupt("non-trivial scale chain had no steps".into())
+            })?;
+            mapping.insert(from_id.0, (target_id.0, factor));
+            conversions.push(UnitVersionConversion {
+                from_unit: from_id,
+                from_code: from_unit.code.clone(),
+                from_version: from_unit.version,
+                from_scale: from_unit.scale,
+                to_unit: target_id,
+                to_version: target_unit.version,
+                to_scale: target_unit.scale,
+                factor,
+                law: last_step.law.name(),
+                effective_from: first_step.effective_from,
+                control_entry: last_step.control_entry,
+            });
+        }
+    }
+
+    if mapping.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let scale_val = |v: i128, factor: i128| v.checked_mul(factor).ok_or(RegisterError::Overflow);
+
+    let mut merged_rows: BTreeMap<(VId, u32), TbRow> = BTreeMap::new();
+    for row in tb.rows.drain(..) {
+        let (unit_id, factor) = mapping
+            .get(&row.unit_id)
+            .copied()
+            .unwrap_or((row.unit_id, 1));
+        let debits = scale_val(row.debits, factor)?;
+        let credits = scale_val(row.credits, factor)?;
+        let debits_pending = scale_val(row.debits_pending, factor)?;
+        let credits_pending = scale_val(row.credits_pending, factor)?;
+        match merged_rows.entry((row.account, unit_id)) {
+            btree_map::Entry::Vacant(slot) => {
+                slot.insert(TbRow {
+                    account: row.account,
+                    code: row.code,
+                    name: row.name,
+                    account_type: row.account_type,
+                    unit_id,
+                    debits,
+                    credits,
+                    debits_pending,
+                    credits_pending,
+                });
+            }
+            btree_map::Entry::Occupied(mut slot) => {
+                let existing = slot.get_mut();
+                existing.debits = existing
+                    .debits
+                    .checked_add(debits)
+                    .ok_or(RegisterError::Overflow)?;
+                existing.credits = existing
+                    .credits
+                    .checked_add(credits)
+                    .ok_or(RegisterError::Overflow)?;
+                existing.debits_pending = existing
+                    .debits_pending
+                    .checked_add(debits_pending)
+                    .ok_or(RegisterError::Overflow)?;
+                existing.credits_pending = existing
+                    .credits_pending
+                    .checked_add(credits_pending)
+                    .ok_or(RegisterError::Overflow)?;
+            }
+        }
+    }
+    let mut rows: Vec<TbRow> = merged_rows.into_values().collect();
+    rows.sort_by(|a, b| a.code.cmp(&b.code).then(a.unit_id.cmp(&b.unit_id)));
+    tb.rows = rows;
+
+    let merge_totals = |totals: &mut BTreeMap<u32, (i128, i128)>| -> Result<(), RegisterError> {
+        let old = std::mem::take(totals);
+        for (u, (d, c)) in old {
+            let (target_u, factor) = mapping.get(&u).copied().unwrap_or((u, 1));
+            let sd = scale_val(d, factor)?;
+            let sc = scale_val(c, factor)?;
+            let entry = totals.entry(target_u).or_insert((0, 0));
+            entry.0 = entry.0.checked_add(sd).ok_or(RegisterError::Overflow)?;
+            entry.1 = entry.1.checked_add(sc).ok_or(RegisterError::Overflow)?;
+        }
+        Ok(())
+    };
+    merge_totals(&mut tb.unit_totals)?;
+    merge_totals(&mut tb.pending_unit_totals)?;
+
+    conversions.sort_by_key(|c| (c.from_unit.0, c.to_unit.0));
+    Ok(conversions)
+}
+
 /// Balances from inception through the latest selected period's inclusive end
 /// (`fa-a57x`: stock and flow accounts fold inception-to-date so unclosed
 /// prior-year nominal balances preserve `debits == credits` until `YearEndClose`
@@ -3877,5 +4052,158 @@ mod tests {
             entry_count: 2,
         };
         assert_eq!(overflow.net(), None);
+    }
+
+    #[test]
+    fn unit_version_consolidation_preserves_single_version_and_folds_spanning_versions_exact() {
+        let mut units = fa_money::UnitRegistry::with_defaults();
+        let usd_v0 = units.lookup("USD@v0").unwrap();
+        let usd_v1 = units
+            .register(fa_money::Unit {
+                code: "USD".into(),
+                scale: 4,
+                version: 1,
+                kind: fa_money::UnitKind::Currency { iso4217: 840 },
+                rounding_default: fa_money::RoundingLaw::HalfEven,
+            })
+            .unwrap();
+        let mut cutovers = BTreeMap::new();
+        cutovers.insert(
+            usd_v0,
+            fa_journal::UnitVersionCutoverRecord {
+                previous_unit_id: usd_v0,
+                previous_code: "USD".into(),
+                previous_version: 0,
+                previous_scale: 2,
+                successor_unit_id: usd_v1,
+                successor_version: 1,
+                successor_scale: 4,
+                effective_from: DateDay(20544),
+                law: fa_model::ScaleConversionLaw::ExactPowerOfTen,
+                control_entry: VId(77),
+                recorded_at: CommitSeq(9),
+            },
+        );
+        let mut predecessor_of = BTreeMap::new();
+        predecessor_of.insert(usd_v1, usd_v0);
+        let evo = fa_journal::UnitEvolutionState {
+            units,
+            cutovers,
+            predecessor_of,
+            added_by: BTreeMap::new(),
+        };
+
+        // 1. Historical single-version TB (only USD@v0) is untouched bit-for-bit.
+        let mut march_tb = TrialBalance {
+            periods: vec!["FY2026-P03".into()],
+            known_at: CommitSeq(10),
+            effective_through: Some(DateDay(20543)),
+            activity: false,
+            rows: vec![
+                TbRow {
+                    account: VId(1),
+                    code: "1000".into(),
+                    name: "Cash".into(),
+                    account_type: AccountType::ASSET,
+                    unit_id: usd_v0.0,
+                    debits: 10_000, // 100.00 USD@v0
+                    credits: 0,
+                    debits_pending: 0,
+                    credits_pending: 0,
+                },
+                TbRow {
+                    account: VId(2),
+                    code: "4000".into(),
+                    name: "Revenue".into(),
+                    account_type: AccountType::REVENUE,
+                    unit_id: usd_v0.0,
+                    debits: 0,
+                    credits: 10_000,
+                    debits_pending: 0,
+                    credits_pending: 0,
+                },
+            ],
+            unit_totals: BTreeMap::from([(usd_v0.0, (10_000, 10_000))]),
+            pending_unit_totals: BTreeMap::new(),
+        };
+        let march_before = march_tb.canonical_bytes().unwrap();
+        let conv_march = consolidate_trial_balance_unit_versions(&mut march_tb, &evo).unwrap();
+        assert!(conv_march.is_empty());
+        assert_eq!(march_tb.canonical_bytes().unwrap(), march_before);
+
+        // 2. Spanning stock TB (100.00 USD@v0 + 50.1234 USD@v1) folds exact to 150.1234 USD@v1.
+        let mut april_tb = TrialBalance {
+            periods: vec!["FY2026-P04".into()],
+            known_at: CommitSeq(12),
+            effective_through: Some(DateDay(20573)),
+            activity: false,
+            rows: vec![
+                TbRow {
+                    account: VId(1),
+                    code: "1000".into(),
+                    name: "Cash".into(),
+                    account_type: AccountType::ASSET,
+                    unit_id: usd_v0.0,
+                    debits: 10_000, // 100.00 USD@v0
+                    credits: 0,
+                    debits_pending: 0,
+                    credits_pending: 0,
+                },
+                TbRow {
+                    account: VId(1),
+                    code: "1000".into(),
+                    name: "Cash".into(),
+                    account_type: AccountType::ASSET,
+                    unit_id: usd_v1.0,
+                    debits: 501_234, // 50.1234 USD@v1
+                    credits: 0,
+                    debits_pending: 0,
+                    credits_pending: 0,
+                },
+                TbRow {
+                    account: VId(2),
+                    code: "4000".into(),
+                    name: "Revenue".into(),
+                    account_type: AccountType::REVENUE,
+                    unit_id: usd_v0.0,
+                    debits: 0,
+                    credits: 10_000,
+                    debits_pending: 0,
+                    credits_pending: 0,
+                },
+                TbRow {
+                    account: VId(2),
+                    code: "4000".into(),
+                    name: "Revenue".into(),
+                    account_type: AccountType::REVENUE,
+                    unit_id: usd_v1.0,
+                    debits: 0,
+                    credits: 501_234,
+                    debits_pending: 0,
+                    credits_pending: 0,
+                },
+            ],
+            unit_totals: BTreeMap::from([
+                (usd_v0.0, (10_000, 10_000)),
+                (usd_v1.0, (501_234, 501_234)),
+            ]),
+            pending_unit_totals: BTreeMap::new(),
+        };
+        let conv_april = consolidate_trial_balance_unit_versions(&mut april_tb, &evo).unwrap();
+        assert_eq!(conv_april.len(), 1);
+        assert_eq!(conv_april[0].from_unit, usd_v0);
+        assert_eq!(conv_april[0].to_unit, usd_v1);
+        assert_eq!(conv_april[0].factor, 100);
+        assert_eq!(conv_april[0].law, "ExactPowerOfTen");
+        assert!(april_tb.is_balanced());
+        assert_eq!(april_tb.rows.len(), 2);
+        assert_eq!(april_tb.rows[0].unit_id, usd_v1.0);
+        assert_eq!(april_tb.rows[0].debits, 1_501_234);
+        assert_eq!(april_tb.rows[1].credits, 1_501_234);
+        assert_eq!(
+            april_tb.unit_totals.get(&usd_v1.0),
+            Some(&(1_501_234, 1_501_234))
+        );
+        assert!(!april_tb.unit_totals.contains_key(&usd_v0.0));
     }
 }

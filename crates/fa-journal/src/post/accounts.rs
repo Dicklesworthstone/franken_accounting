@@ -75,10 +75,24 @@ fn leaf_suggestions<V: asupersync::fs::Vfs + Clone>(
 /// How many leaves a NOT_A_LEAF refusal names.
 const LEAF_SUGGESTIONS: usize = 20;
 
-/// Whether an account's unit policy admits `unit` (plan §4.3).
+/// Whether an account's unit policy admits `unit` (plan §4.3, §4.4).
+///
+/// A `Single(u)` account admits `u` and any precision version of the same
+/// unit code and kind (for example, `USD@v0` and `USD@v1`); cutover
+/// admissibility on `effective_date` is enforced separately by
+/// [`crate::unit_evolution::check_unit_cutover_with`].
 fn admits_unit(book: &BookContext, policy: UnitPolicy, unit: fa_money::UnitId) -> bool {
     match policy {
-        UnitPolicy::Single(u) => u == unit,
+        UnitPolicy::Single(u) => {
+            if u == unit {
+                return true;
+            }
+            matches!(
+                (book.units.get(u), book.units.get(unit)),
+                (Some(expected), Some(actual))
+                    if expected.code == actual.code && expected.kind == actual.kind
+            )
+        }
         UnitPolicy::AnyCurrency => book
             .units
             .get(unit)
@@ -338,6 +352,15 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
                 "post in a unit registered in registries/units.toml (fa book info --json reports units_registered)",
             )
             .at("leg", i)));
+        }
+        if let Some(refusal) = crate::unit_evolution::check_unit_cutover_with(
+            book,
+            leg.amount.unit,
+            i,
+            effective_date,
+            &mut read_vertex,
+        )? {
+            return Ok(Err(refusal));
         }
         if !admits_unit(book, account.unit_policy, leg.amount.unit) {
             let unit_code = |u: fa_money::UnitId| {

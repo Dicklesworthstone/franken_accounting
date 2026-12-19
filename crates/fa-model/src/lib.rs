@@ -97,4 +97,7 @@ pub use revaluation::{
     FxSettlementValuationRelease,
 };
 pub use symbols::SymbolTable;
-pub use unit::UnitDefinition;
+pub use unit::{
+    SCHEMA_CHANGE_UNIT_REGISTER, ScaleConversionLaw, UnitDefinition, UnitEvolutionSpec,
+    UnitVersionCutover,
+};

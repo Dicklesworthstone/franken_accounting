@@ -367,6 +367,23 @@ pub(crate) fn registered_unit_code(
         .ok_or_else(|| amount_corruption(fa_money::AmountError::UnknownUnit(unit.to_string())))
 }
 
+/// Unambiguous unit spelling for trial-balance totals: `USD` when version 0 is
+/// the only/latest version in `units`, `USD@v0` once a successor exists, and
+/// `USD@vN` for later versions (matching `Amount::try_render`).
+pub(crate) fn registered_unit_spelling(
+    unit: fa_money::UnitId,
+    units: &fa_money::UnitRegistry,
+) -> Result<String, Fail> {
+    let def = units
+        .get(unit)
+        .ok_or_else(|| amount_corruption(fa_money::AmountError::UnknownUnit(unit.to_string())))?;
+    if def.version == 0 && units.lookup(&def.code) != Some(unit) {
+        Ok(format!("{}@v0", def.code))
+    } else {
+        Ok(def.spelling())
+    }
+}
+
 /// Where a command's output goes.
 #[derive(Debug)]
 pub enum Sink {
@@ -2287,6 +2304,30 @@ pub(crate) fn render_scoped_trial_balance(
         Some(&served),
         None,
         Some((&report.subtree, scope_commitment)),
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_trial_balance_with_conversions(
+    out: &Out,
+    units: &fa_money::UnitRegistry,
+    tb: &fa_registers::TrialBalance,
+    selection: &TrialBalanceSelection,
+    certificate: Option<&str>,
+    served: Option<&fa_registers::Served>,
+    conversions: &[fa_registers::UnitVersionConversion],
+) -> Result<(), Fail> {
+    render_trial_balance_inner(
+        out,
+        units,
+        tb,
+        selection,
+        certificate,
+        served,
+        None,
+        None,
+        conversions,
     )
 }
 
@@ -2384,6 +2425,7 @@ fn render_trial_balance_filtered(
         served,
         dimension,
         None,
+        &[],
     )
 }
 
@@ -2432,6 +2474,7 @@ fn render_trial_balance_inner(
     served: Option<&fa_registers::Served>,
     dimension: Option<&TbDimension<'_>>,
     scoped: Option<(&fa_registers::ResolvedAccountSubtree, &[u8; 32])>,
+    unit_conversions: &[fa_registers::UnitVersionConversion],
 ) -> Result<(), Fail> {
     validate_trial_balance_units(tb, units)?;
     let periods: &[String] = match selection {
@@ -2454,7 +2497,7 @@ fn render_trial_balance_inner(
             Ok(obj(vec![
                 (
                     "unit",
-                    s(registered_unit_code(fa_money::UnitId(*u), units)?),
+                    s(registered_unit_spelling(fa_money::UnitId(*u), units)?),
                 ),
                 ("debits_pending", s(render(*u, *d)?)),
                 ("credits_pending", s(render(*u, *c)?)),
@@ -2468,13 +2511,37 @@ fn render_trial_balance_inner(
             Ok(obj(vec![
                 (
                     "unit",
-                    s(registered_unit_code(fa_money::UnitId(*u), units)?),
+                    s(registered_unit_spelling(fa_money::UnitId(*u), units)?),
                 ),
                 ("debits", s(render(*u, *d)?)),
                 ("credits", s(render(*u, *c)?)),
             ]))
         })
         .collect::<Result<_, Fail>>()?;
+    let conversions_json = if unit_conversions.is_empty() {
+        Json::Null
+    } else {
+        Json::Arr(
+            unit_conversions
+                .iter()
+                .map(|c| {
+                    obj(vec![
+                        (
+                            "from_unit",
+                            s(format!("{}@v{}", c.from_code, c.from_version)),
+                        ),
+                        ("from_scale", Json::Int(i128::from(c.from_scale))),
+                        ("to_unit", s(format!("{}@v{}", c.from_code, c.to_version))),
+                        ("to_scale", Json::Int(i128::from(c.to_scale))),
+                        ("factor", s(c.factor.to_string())),
+                        ("law", s(c.law)),
+                        ("effective_from", s(c.effective_from.render())),
+                        ("control_entry", s(format!("{:032x}", c.control_entry.0))),
+                    ])
+                })
+                .collect(),
+        )
+    };
     if out.json {
         out.event_with_certificate(
             "trial_balance",
@@ -2514,6 +2581,7 @@ fn render_trial_balance_inner(
                         ])
                     }),
                 ),
+                ("unit_conversions", conversions_json),
             ],
             "",
             certificate,

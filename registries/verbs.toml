@@ -132,14 +132,18 @@ example = "fa law show HalfEven --json"
 
 [[verb]]
 name = "unit"
-summary = "The unit versions this build embeds (plan §4.4): code, version, immutable scale, kind, ISO 4217 number and default rounding law. Reads no book."
-writes = false
-subcommands = ["list"]
-flags = []
+summary = "List embedded or book-journaled unit versions, add a new book unit at v0, or register a higher-precision unit version with an exact cutover and lossless ScaleConversion law (plan §4.4)."
+writes = true
+subcommands = ["list", "add", "version"]
+flags = ["--scale", "--kind", "--iso4217", "--rounding", "--effective-from", "--law", "--key", "--description"]
 switches = []
-events = ["units"]
-exits = [0, 2]
-usage = ["unit list   (a precision change is a new unit version, never an edit of an existing row)"]
+events = ["units", "unit_registered", "unit_versioned"]
+exits = [0, 2, 3, 4, 5, 6, 7]
+usage = [
+    "unit list   (lists embedded units, or the book's journaled units and precision cutovers when --book is given)",
+    "unit add <code> --scale <0..=38> --kind currency|commodity|share|time|count|custom [--iso4217 <u16>] [--rounding <law>] [--key <k>]   (journals a new v0 unit; requires schema_change)",
+    "unit version <code> --scale <0..=38> --effective-from <YYYY-MM-DD> [--law ExactPowerOfTen] [--rounding <law>] [--key <k>]   (journals the next higher-precision version of an existing unit; requires schema_change)",
+]
 example = "fa unit list --json"
 
 [[verb]]
@@ -1855,8 +1859,20 @@ fields = ["law:law_row"]
 [[event]]
 name = "units"
 book = false
-doc = "Every unit version this build embeds: id, code, version, immutable scale, kind, ISO 4217 number (null when none) and default rounding law."
-fields = ["units:[unit_row]"]
+doc = "Every embedded unit version (when no book is selected) or every journaled unit version and precision-version cutover of the selected book: id, code, version, immutable scale, kind, ISO 4217 number (null when none) and default rounding law. cutovers is null when no book was opened."
+fields = ["units:[unit_row]", "cutovers:[unit_cutover]?"]
+
+[[event]]
+name = "unit_registered"
+book = true
+doc = "A brand-new v0 unit journaled into the book via a SchemaControl entry (FA-INV-02.unit-version, fa-thp/fa-waow)."
+fields = ["unit:unit_row", "control_entry:hex", "recorded_at:seq", "unit_table_digest:hex", "already_recorded:bool"]
+
+[[event]]
+name = "unit_versioned"
+book = true
+doc = "A higher-precision successor version of an existing book unit journaled with an effective cutover and lossless ExactPowerOfTen conversion law (FA-INV-02.unit-version, fa-thp). Historical mantissas are never rewritten."
+fields = ["unit:unit_row", "cutover:unit_cutover", "control_entry:hex", "recorded_at:seq", "unit_table_digest:hex", "already_recorded:bool"]
 
 [[event]]
 name = "chart_templates"
@@ -2203,8 +2219,8 @@ fields = ["vid:hex", "entry_digest:hex", "recorded_at:seq", "requested:amount?",
 [[event]]
 name = "trial_balance"
 book = true
-doc = "Stock (through `effective_through`) or activity (the selected periods), at the `known_at` snapshot. dimension is null except for fa tb --dimension, whose report folds only the legs tagged with that value or one of its descendants (values lists them); the other legs of those entries are left out, so balanced is usually false."
-fields = ["periods:[string]", "known_at:seq", "effective_through:date?", "activity:bool", "mode:string", "rows:[tb_row]", "unit_totals:[unit_total]", "pending_unit_totals:[pending_unit_total]", "balanced:bool", "served:tb_served?", "dimension:tb_dimension?"]
+doc = "Stock (through `effective_through`) or activity (the selected periods), at the `known_at` snapshot. dimension is null except for fa tb --dimension, whose report folds only the legs tagged with that value or one of its descendants (values lists them); the other legs of those entries are left out, so balanced is usually false. unit_conversions is null unless the fold spans multiple precision versions of the same unit and losslessly consolidates older versions via a journaled ExactPowerOfTen cutover."
+fields = ["periods:[string]", "known_at:seq", "effective_through:date?", "activity:bool", "mode:string", "rows:[tb_row]", "unit_totals:[unit_total]", "pending_unit_totals:[pending_unit_total]", "balanced:bool", "served:tb_served?", "dimension:tb_dimension?", "unit_conversions:[unit_conversion]?"]
 
 [[event]]
 name = "functional_trial_balance"
@@ -6327,13 +6343,14 @@ mistakes = ["Passing a law id as target: action show takes the law's name (HalfE
 cluster = "fa.registry"
 name = "unit"
 verb = "unit"
-subcommands = ["list"]
-positionals = []
-flags = []
+subcommands = ["list", "add", "version"]
+selector = "action"
+positionals = ["code?"]
+flags = ["--scale", "--kind", "--iso4217", "--rounding", "--effective-from", "--law", "--key", "--description"]
 switches = []
 required = []
-dont = ["Call it before writing an amount to see each unit version's immutable scale; an amount's mantissa is at the unit's scale."]
-mistakes = ["Expecting a unit's scale to change: a precision change is a new unit version."]
+dont = ["Use action list to see the book's journaled unit versions and precision cutovers before writing an amount; an amount's mantissa is at the unit's immutable scale.", "Use action add (requiring schema_change) to register a new v0 unit, or action version (requiring schema_change) to register the next higher-precision version with an effective cutover and ExactPowerOfTen conversion law.", "Don't expect a unit's scale to change in place: a precision change is a new unit version, and historical mantissas are never rewritten."]
+mistakes = ["Expecting a unit's scale to change in place: a precision change is a new unit version.", "Passing a non-increasing scale or a non-power-of-ten conversion law to action version: economic redenomination requires a distinct unit and Rate document."]
 
 [[mcp.tool]]
 cluster = "fa.registry"
@@ -6715,6 +6732,16 @@ doc = "A unit version: id, code, version, immutable scale, kind, ISO 4217 number
 fields = ["id:int", "code:string", "version:int", "scale:int", "kind:string", "iso4217:int?", "rounding_default:string?"]
 
 [[shape]]
+name = "unit_cutover"
+doc = "A journaled precision-version cutover linking a superseded unit version to its lossless higher-precision successor starting on effective_from."
+fields = ["from_unit:string", "from_scale:int", "to_unit:string", "to_scale:int", "effective_from:date", "law:string", "control_entry:hex", "recorded_at:seq"]
+
+[[shape]]
+name = "unit_conversion"
+doc = "An exact lossless scale conversion applied when a trial balance spans multiple precision versions of the same unit."
+fields = ["from_unit:string", "from_scale:int", "to_unit:string", "to_scale:int", "factor:string", "law:string", "effective_from:date", "control_entry:hex"]
+
+[[shape]]
 name = "restatement_case"
 doc = "A restatement case (plan §8.3): its number and vertex, kind, state, the periods it affects, its optional narrative document, its determination (day and authority document), its rehearsal, its approved manifest, the entries it posted, its disclosure and every journaled transition in commit order."
 fields = ["case:int", "vid:hex", "kind:string", "state:string", "periods:[string]", "narrative:hex?", "determination:case_determination?", "rehearsal:case_rehearsal?", "approval:case_approval?", "posted:[case_posted_entry]", "disclosure:case_disclosure?", "transitions:[case_transition]"]
@@ -6998,8 +7025,18 @@ ops = ["read", "reconcile", "privileged", "produce"]
 
 # Data embedded in this build: nothing is read from the book.
 [[bound]]
-verbs = ["capabilities", "robot-docs", "help", "law", "unit"]
+verbs = ["capabilities", "robot-docs", "help", "law"]
 ops = []
+
+[[bound]]
+verbs = ["unit"]
+subcommands = ["list"]
+ops = ["read"]
+
+[[bound]]
+verbs = ["unit"]
+subcommands = ["add", "version"]
+ops = ["read", "schema_change"]
 
 [[bound]]
 verbs = ["chart"]

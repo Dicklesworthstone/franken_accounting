@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use asupersync::fs::Vfs;
 use fa_journal::genesis::{BookContext, BookSpec};
 use fa_journal::refusal::{Refusal, exit};
-use fa_journal::rows::{AccountRow, book_root, bytes, int, text};
+use fa_journal::rows::{AccountRow, book_root, bytes};
 use fa_model::symbols::{label, property};
 use fa_model::{ControlPayload, Entry, EntryClass, EntryOrigin, Id128, Reader, Writer};
 use fa_notary::journal::Journal;
@@ -2307,41 +2307,28 @@ pub(crate) fn context_at<V: Vfs + Clone>(
         || spec.calendar != book.calendar
         || bytes(&row, property::BOOK_ID, "certified book id")? != book.book_id.0
         || !symbols_match_at(db, book, &row, at)?
-        || bytes(
-            &row,
-            property::UNIT_TABLE_DIGEST,
-            "certified unit table digest",
-        )? != fa_model::unit::unit_table_digest(&book.units).map_err(encoding)?
     {
         return Err(fa_journal::KernelError::Corrupt(
             "report context differs from the book and calendar at its selected sequence".into(),
         )
         .into());
     }
-    for (id, unit) in book.units.iter() {
-        let vid = fa_model::unit_vid(book.book_id, &format!("{}@v{}", unit.code, unit.version));
-        let row = db
-            .vertex_at(vid, at)
-            .map_err(fa_journal::KernelError::from)?
-            .filter(|row| row.labels.contains(&label::UNIT))
-            .ok_or_else(|| {
-                fa_journal::KernelError::Corrupt(format!(
-                    "registered unit {} is absent at sequence {}",
-                    unit.code, at.0
-                ))
-            })?;
-        let definition = fa_model::UnitDefinition {
-            id,
-            unit: unit.clone(),
-        }
-        .canonical_bytes()
-        .map_err(encoding)?;
-        if bytes(&row, property::FA_PAYLOAD, "certified unit definition")? != definition
-            || int(&row, property::UNIT_ID, "certified unit id")? != i64::from(id.0)
-            || text(&row, property::CODE, "certified unit code")? != unit.code
-            || int(&row, property::SCALE, "certified unit scale")? != i64::from(unit.scale)
-            || int(&row, property::VERSION, "certified unit version")? != i64::from(unit.version)
-        {
+    let unit_state = fa_journal::read_unit_evolution_at(db, book.book_id, &book.units, at)?;
+    let historical_digest =
+        fa_model::unit::unit_table_digest(&unit_state.units).map_err(encoding)?;
+    if bytes(
+        &row,
+        property::UNIT_TABLE_DIGEST,
+        "certified unit table digest",
+    )? != historical_digest
+    {
+        return Err(fa_journal::KernelError::Corrupt(
+            "report context differs from the book and calendar at its selected sequence".into(),
+        )
+        .into());
+    }
+    for (id, unit) in unit_state.units.iter() {
+        if book.units.get(id) != Some(unit) {
             return Err(fa_journal::KernelError::Corrupt(format!(
                 "registered unit {} differs from its certified historical definition",
                 unit.code

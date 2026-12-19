@@ -81,6 +81,7 @@ pub mod scratch;
 pub mod subledger;
 pub mod sweep;
 pub mod temporal;
+pub mod unit_evolution;
 pub mod upload;
 pub mod usage;
 pub mod witness_policy;
@@ -309,6 +310,10 @@ pub use sweep::{
     verify_sweep_index,
 };
 pub use temporal::{InstantSelection, resolve_instant_at};
+pub use unit_evolution::{
+    AddUnitRequest, UnitEvolutionState, UnitRegistered, UnitVersionCutoverRecord,
+    VersionUnitRequest, add_unit, read_unit_evolution, read_unit_evolution_at, version_unit,
+};
 pub use upload::{
     PreparedUpload, UploadPreparation, UploadRequest, prepare_upload, upload_document,
     upload_verified_document, upload_verified_document_in_store,

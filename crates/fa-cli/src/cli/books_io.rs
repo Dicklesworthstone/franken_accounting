@@ -986,6 +986,11 @@ impl BookSource<'_> {
         Ok(())
     }
 
+    /// True when the command runs inside a daemon or MCP host holding an open book.
+    pub(crate) fn is_held(&self) -> bool {
+        matches!(self.books, Books::Held { .. })
+    }
+
     /// The book directory and key file `args` name, resolved as `open`
     /// resolves them, without opening anything.
     pub(crate) fn locate(&self, args: &Args) -> Result<(PathBuf, PathBuf), Fail> {

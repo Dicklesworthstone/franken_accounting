@@ -91,6 +91,59 @@ impl Book {
         )))
     }
 
+    /// Journal a new v0 book unit (`fa unit add`, plan §4.4, `fa-thp`/`fa-waow`).
+    pub fn add_unit(
+        &mut self,
+        request: &fa_journal::AddUnitRequest,
+        principal: VId,
+        idempotency_key: &[u8],
+        description: Option<&str>,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::UnitRegistered> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.add_unit(
+            &purposes, request, principal, idempotency_key, description, capability,
+        )))
+    }
+
+    /// Journal the next lossless precision version of an existing unit
+    /// (`fa unit version`, plan §4.4, `fa-thp`).
+    pub fn version_unit(
+        &mut self,
+        request: &fa_journal::VersionUnitRequest,
+        principal: VId,
+        idempotency_key: &[u8],
+        description: Option<&str>,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::UnitRegistered> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.version_unit(
+            &purposes, request, principal, idempotency_key, description, capability,
+        )))
+    }
+
+    /// Read the complete journaled unit evolution state at `known_at` (or HEAD).
+    pub fn unit_evolution_state_at(
+        &self,
+        principal: VId,
+        capability: &fa_journal::Capability,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<fa_journal::UnitEvolutionState> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.unit_evolution_state_at(
+            &purposes, principal, capability, known_at,
+        ))
+    }
+
+    /// Read the complete journaled unit evolution state at HEAD.
+    pub fn unit_evolution_state(
+        &self,
+        principal: VId,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::UnitEvolutionState> {
+        self.unit_evolution_state_at(principal, capability, None)
+    }
+
     /// Derive a native summary from a retained external-detail Workpaper.
     /// The real posting kernel independently verifies its review, gross effects,
     /// and unique feed/batch identity at publication.

@@ -774,7 +774,6 @@ fn every_plan_leaf_present_or_registered() {
             "fa-waow: today fa finding review --action dismiss; fa.findings is at its 7-tool cluster cap and MCP parity admits only host-only exclusions, so a CLI-only subcommand cannot land",
         ),
         ("fa gen book", "fa-ykbp"),
-        ("fa unit add", "fa-waow"),
         (
             "fa verify bundle",
             "fa-waow: the standalone fa-verify verifies a bundle (fa-cli is surface, and workspace_topology.toml admits no normal edge into fa-verify's verification layer)",

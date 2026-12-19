@@ -516,6 +516,9 @@ pub mod code {
     /// legs and dimensions within the registered duplicate window and lacks an
     /// explicit `--allow-duplicate <reason>` opt-in (plan §10.4; bead fa-d5un).
     pub const POSSIBLE_DUPLICATE: &str = "FA-REF-213";
+    /// A posting leg uses a unit version on or after its registered precision
+    /// successor's effective cutover date (plan §4.4; bead fa-thp).
+    pub const UNIT_SUPERSEDED: &str = "FA-REF-214";
     /// A Canon rule source the checker refuses (a parse, unit, law, name or
     /// balance-proof failure), or an evaluation that cannot be computed
     /// exactly over the event it was given (plan §10.3).
