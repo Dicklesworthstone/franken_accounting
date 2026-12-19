@@ -1,0 +1,16 @@
+tier0 v1
+verdict=pass
+commit=ffcd55036b3c58c33de03a93d5d38f41a14fd4e2
+tree=eb1d819e4a4c80c3f37bac85a0e84ca9a8381e4a
+lane=remote
+host=mac-studio:Darwin-arm64
+worker=ovh-a
+toolchain=rustc 1.100.0-nightly (908501772 2026-08-30)
+fmt_status=PASS
+fmt_seconds=8
+check_status=PASS
+check_seconds=2308
+g0_status=PASS
+g0_duration_ms=22786
+log_dir=/private/tmp/claude-501/s/311358818987/scratchpad/tier0-r7-5
+recorded_utc=2026-12-19T15:21:56Z
