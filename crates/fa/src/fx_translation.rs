@@ -516,7 +516,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         }
 
         let computed = self.query(cx, |db, book| {
-            crate::certificate::context_at(db, book, selected)?;
+            let historical = crate::certificate::context_at(db, book, selected)?;
+            let book = historical.book();
             fa_journal::entry_history::verify_entry_history(db, cx, book, Some(selected))?;
 
             let period_row = db
@@ -998,7 +999,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         }
 
         let computed = self.query(cx, |db, book| {
-            crate::certificate::context_at(db, book, selected)?;
+            let historical = crate::certificate::context_at(db, book, selected)?;
+            let book = historical.book();
             fa_journal::entry_history::verify_entry_history(db, cx, book, Some(selected))?;
 
             let period_row = db

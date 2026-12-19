@@ -191,7 +191,7 @@ fn selected_account<V: Vfs + Clone, B: Vfs + Clone>(
     let query = cx.query();
     query.checkpoint().map_err(BookError::Context)?;
     query.with_restriction(|| {
-        crate::certificate::context_at(&book.db, book.context(), at)?;
+        let historical = crate::certificate::context_at(&book.db, book.context(), at)?;
         // This comparison reads Account vertices, already inside both native
         // certificate closures. It does not depend on unauthenticated chart
         // hierarchy edges or reinterpret the selection as a subtree.
@@ -206,7 +206,7 @@ fn selected_account<V: Vfs + Clone, B: Vfs + Clone>(
             )));
         };
         let selected = AccountRow::decode(&row)?;
-        if AccountRow::vid_for(book.context().book_id, &selected.code) != account {
+        if AccountRow::vid_for(historical.book().book_id, &selected.code) != account {
             return Err(corruption(
                 "reconciliation account identity disagrees with its historical code",
             ));

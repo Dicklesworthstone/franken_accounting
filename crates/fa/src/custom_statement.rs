@@ -151,7 +151,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Ok(at) => at,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            crate::certificate::context_at(db, book, at)?;
+            let historical = crate::certificate::context_at(db, book, at)?;
+            let book = historical.book();
             if selection.functional
                 && let Err(refusal) =
                     crate::certificate::verify_functional_sources(db, cx, book, at)?

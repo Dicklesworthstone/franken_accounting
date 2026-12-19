@@ -576,7 +576,8 @@ fn consolidate_at_basis<V: Vfs + Clone>(
     functional: bool,
     declared: bool,
 ) -> Outcome<(UnitId, Consolidation)> {
-    crate::certificate::context_at(db, book, at)?;
+    let historical = crate::certificate::context_at(db, book, at)?;
+    let book = historical.book();
     let spec = fa_journal::genesis::read_book_spec_at(db, at)?.ok_or(BookError::NoBook)?;
     if functional && let Err(refusal) = spec.validate_functional_units(&book.units) {
         return Ok(Err(refusal));
@@ -1211,7 +1212,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let result = self.query(cx, |db, book| {
-            crate::certificate::context_at(db, book, at)?;
+            let historical = crate::certificate::context_at(db, book, at)?;
+            let book = historical.book();
             if let Err(refusal) = crate::certificate::verify_functional_sources(db, cx, book, at)? {
                 return Ok(Err(refusal));
             }
@@ -1387,7 +1389,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     "select a native cumulative trial balance or an as-of stock certificate",
                 )));
             }
-            crate::certificate::context_at(db, book, at)?;
+            let historical = crate::certificate::context_at(db, book, at)?;
+            let book = historical.book();
             if matches!(
                 book_kind_at_db(db, book, at)?,
                 BookKind::AdjustmentLayer { .. }
@@ -1450,6 +1453,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     "select native cumulative trial balances with the same civil cutoff in every book",
                 )));
             };
+            let historical = crate::certificate::context_at(db, book, at)?;
+            let book = historical.book();
             let Some(anchor) = fa_journal::adjustment_layer::anchor_at(db, book, at)? else {
                 return Ok(Err(refusal_book_to_book(
                     "the selected book prefix is not an adjustment layer",
@@ -1758,7 +1763,8 @@ fn reconcile_book_to_book_at<V: Vfs + Clone>(
     as_of: Option<DateDay>,
     replayed_own: Option<&fa_registers::TrialBalance>,
 ) -> Outcome<(BookToBookReconciliation, fa_registers::TrialBalance)> {
-    crate::certificate::context_at(db, book, at)?;
+    let historical = crate::certificate::context_at(db, book, at)?;
+    let book = historical.book();
     let (through, resolved_period) = match (period, as_of) {
         (Some(p), None) => {
             let Some(period_row) = db

@@ -384,7 +384,8 @@ pub(super) fn assemble<V: Vfs + Clone>(
     let at = request
         .known_at
         .ok_or_else(|| KernelError::Corrupt("external report has no fixed prefix".into()))?;
-    crate::certificate::context_at(db, book, at)?;
+    let historical = crate::certificate::context_at(db, book, at)?;
+    let book = historical.book();
     let Some(account) = db
         .vertex_at(request.control_account, at)
         .map_err(KernelError::from)?

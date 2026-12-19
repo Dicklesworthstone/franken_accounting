@@ -198,20 +198,17 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let query = cx.query();
         query.checkpoint().map_err(BookError::Context)?;
         let result = query.with_restriction(|| {
-            crate::certificate::context_at(&self.db, &self.context, at)?;
+            let historical = crate::certificate::context_at(&self.db, &self.context, at)?;
+            let book = historical.book();
             fa_journal::entry_history::verify_entry_history_carried(
                 &self.db,
                 cx,
-                &self.context,
+                book,
                 Some(at),
                 &mut self.functional_history,
             )?;
             crate::functional_trial_balance::report_at_with_context(
-                &self.db,
-                &query,
-                &self.context,
-                &selection,
-                at,
+                &self.db, &query, book, &selection, at,
             )
         })?;
         if let Err(refusal) =
@@ -609,7 +606,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Ok(selected) => selected,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-        self.query(cx, |db, book| {
+        let historical = self.query(cx, |db, book| {
             crate::certificate::context_at(db, book, selected)
         })?;
         let spec = self.spec(cx)?;
@@ -669,7 +666,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Ok(rate) => rate,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-            if let Err(refusal) = currency_units(&rate, &self.context().units) {
+            if let Err(refusal) = currency_units(&rate, historical.units()) {
                 return Ok(Err(refusal));
             }
             if rate.rounding.name() != registered_law.rounding_law {
@@ -708,14 +705,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let evaluation = cx.merge_eval();
         evaluation.checkpoint().map_err(BookError::Context)?;
         let result = evaluation.with_restriction(|| {
-            fa_journal::fx::value_proposal(
-                budget,
-                proposal,
-                &spec,
-                &self.context().units,
-                law,
-                &rates,
-            )
+            fa_journal::fx::value_proposal(budget, proposal, &spec, historical.units(), law, &rates)
         });
         evaluation.checkpoint().map_err(BookError::Context)?;
         if let Err(refusal) =
@@ -1034,9 +1024,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Ok(selected) => selected,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-        self.query(cx, |db, book| {
+        let historical = self.query(cx, |db, book| {
             crate::certificate::context_at(db, book, selected)
         })?;
+        if let Err(refusal) = currency_units(&rate, historical.units()) {
+            return Ok(Err(refusal));
+        }
         Ok(Ok(()))
     }
 
@@ -1080,7 +1073,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             return Ok(Err(refusal));
         }
         let result = self.query(cx, |db, book| {
-            crate::certificate::context_at(db, book, selected)?;
+            let historical = crate::certificate::context_at(db, book, selected)?;
+            let book = historical.book();
             fa_journal::entry_history::verify_entry_history(db, cx, book, Some(selected))?;
             Ok(fa_registers::fold_period_functional(
                 db,
@@ -1135,7 +1129,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             return Ok(Err(refusal));
         }
         let result = self.query(cx, |db, book| {
-            crate::certificate::context_at(db, book, selected)?;
+            let historical = crate::certificate::context_at(db, book, selected)?;
+            let book = historical.book();
             fa_journal::entry_history::verify_entry_history(db, cx, book, Some(selected))?;
             Ok(fa_registers::fold_functional_stock(
                 db,
@@ -1276,7 +1271,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Ok(selected) => selected,
                 Err(refusal) => return Ok(Err(refusal)),
             };
-        self.query(cx, |db, book| {
+        let historical = self.query(cx, |db, book| {
             crate::certificate::context_at(db, book, selected)
         })?;
         let rate = match self
@@ -1295,7 +1290,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 foreign_invoice,
                 &rate,
                 &spec,
-                &self.context().units,
+                historical.units(),
             )
         });
         evaluation.checkpoint().map_err(BookError::Context)?;
@@ -1436,7 +1431,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(selected) => selected,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        self.query(cx, |db, book| {
+        let historical = self.query(cx, |db, book| {
             crate::certificate::context_at(db, book, selected)
         })?;
         let rate = match self
@@ -1468,7 +1463,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 request,
                 &rate,
                 &spec,
-                &self.context().units,
+                historical.units(),
             )
         });
         evaluation.checkpoint().map_err(BookError::Context)?;
@@ -1665,7 +1660,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(selected) => selected,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        self.query(cx, |db, book| {
+        let historical = self.query(cx, |db, book| {
             crate::certificate::context_at(db, book, selected)
         })?;
         let spec = self.spec(cx)?;
@@ -1764,7 +1759,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                             spec.base_unit,
                             &rate,
                             prepay_rate.rounding,
-                            &self.context().units,
+                            historical.units(),
                         )
                         .map_err(|error| invalid(error.to_string()))
                 });
@@ -1796,7 +1791,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 request,
                 rate.as_ref(),
                 &spec,
-                &self.context().units,
+                historical.units(),
             )
         });
         evaluation.checkpoint().map_err(BookError::Context)?;

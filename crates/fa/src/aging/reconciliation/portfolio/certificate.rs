@@ -313,8 +313,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let at = request.known_at.unwrap_or(head);
         let query = cx.query();
         let chart = query.with_restriction(|| {
-            crate::certificate::context_at(&self.db, self.context(), at)?;
-            fa_journal::chart::read_at(&self.db, self.context(), at).map_err(BookError::from)
+            let historical = crate::certificate::context_at(&self.db, self.context(), at)?;
+            fa_journal::chart::read_at(&self.db, historical.book(), at).map_err(BookError::from)
         })?;
         let chosen = match selected(&chart, &request.scope) {
             Ok(ids) => ids,

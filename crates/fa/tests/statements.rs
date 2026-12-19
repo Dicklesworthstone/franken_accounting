@@ -1780,3 +1780,243 @@ fn xbrl_activity_omits_foreign_pending_only_rows_and_requires_read_authority() {
         .unwrap_err();
     assert_eq!(refusal.code, fa_journal::refusal::code::CAPABILITY);
 }
+
+#[test]
+fn statement_and_trial_balance_certificates_across_add_unit_and_version_unit() {
+    let mut fixture = Fixture::new(0x99);
+    let usd = fixture.usd;
+    fixture.transfer(day(2026, 1, 10), b"capital", usd, ("1000", "3000"), 1_000);
+    fixture.transfer(day(2026, 1, 15), b"sale", usd, ("1000", "4000"), 300);
+    let before = book_head(&fixture.book);
+    let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
+    let produce_cap = Capability::embedded(PRINCIPAL, &["read", "produce"]).unwrap();
+    let reconcile_cap = Capability::embedded(PRINCIPAL, &["read", "reconcile"]).unwrap();
+    let witness_cap = Capability::embedded(PRINCIPAL, &["read", "produce", "witness"]).unwrap();
+    let schema_cap = Capability::embedded(PRINCIPAL, &["read", "schema_change"]).unwrap();
+
+    let bs_sel = selection("balance-sheet", FEBRUARY, JANUARY);
+    let is_sel = selection("income-statement", FEBRUARY, JANUARY);
+    let bs_cert = fixture
+        .book
+        .certify_statement(&read_cap, bs_sel.clone(), Some(before))
+        .unwrap()
+        .unwrap();
+    let is_cert = fixture
+        .book
+        .certify_statement(&read_cap, is_sel.clone(), Some(before))
+        .unwrap()
+        .unwrap();
+    let func_bs_cert = fixture
+        .book
+        .certify_functional_statement(PRINCIPAL, &produce_cap, bs_sel.clone(), Some(before))
+        .unwrap()
+        .unwrap();
+    let tb_sel = fa::TrialBalanceSelection::AsOf(day(2026, 2, 28));
+    let tb_cert = fixture
+        .book
+        .certify_report(&read_cap, tb_sel.into(), Some(before))
+        .unwrap()
+        .unwrap();
+
+    let bs_bytes_before = bs_cert.certificate.canonical_bytes().unwrap();
+    let tb_bytes_before = tb_cert.certificate.canonical_bytes().unwrap();
+    // Retain both a TrialBalance certificate and a native Statement certificate
+    // before unit evolution so registry_epoch::stage runs on the pre-evolution
+    // 17-unit table.
+    let saved_bs_ref = fixture
+        .book
+        .retain_certificate(PRINCIPAL, &produce_cap, &bs_cert.certificate)
+        .unwrap()
+        .unwrap();
+    let saved_tb_ref = fixture
+        .book
+        .retain_certificate(PRINCIPAL, &produce_cap, &tb_cert.certificate)
+        .unwrap()
+        .unwrap();
+    let parent_before = fixture
+        .book
+        .replay_parent_trial_balance(&reconcile_cap, &tb_cert.certificate)
+        .unwrap()
+        .unwrap();
+    let units_before_len = fixture.book.context().units.len();
+    assert_eq!(parent_before.units.len(), units_before_len);
+
+    let added = fixture
+        .book
+        .add_unit(
+            &fa::AddUnitRequest {
+                code: "XAU".into(),
+                scale: 6,
+                kind: fa_money::UnitKind::Commodity,
+                rounding_default: fa_money::RoundingLaw::HalfEven,
+            },
+            PRINCIPAL,
+            b"stmt-cert-add-xau",
+            None,
+            &schema_cap,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!added.already_recorded);
+
+    let versioned = fixture
+        .book
+        .version_unit(
+            &fa::VersionUnitRequest {
+                code: "USD".into(),
+                new_scale: 4,
+                effective_from: day(2026, 4, 1),
+                rounding_default: None,
+                law: fa::ScaleConversionLaw::ExactPowerOfTen,
+            },
+            PRINCIPAL,
+            b"stmt-cert-version-usd",
+            None,
+            &schema_cap,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!versioned.already_recorded);
+    assert_eq!(fixture.book.context().units.len(), units_before_len + 2);
+
+    // Retaining a pre-evolution certificate *after* add_unit + version_unit must
+    // also stage its registry epoch against the historical unit table.
+    let saved_is_after_ref = fixture
+        .book
+        .retain_certificate(PRINCIPAL, &produce_cap, &is_cert.certificate)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_is_after_ref.digest, is_cert.certificate.digest);
+
+    // Read both pre-evolution saved certificates back: bytes and replay match
+    // byte-for-byte after unit evolution.
+    let loaded_bs = fixture
+        .book
+        .read_certificate(&read_cap, &saved_bs_ref.digest)
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_bs.canonical_bytes().unwrap(), bs_bytes_before);
+    assert_eq!(replay(&fixture.book, &loaded_bs), bs_cert.statement);
+
+    let loaded_tb = fixture
+        .book
+        .read_certificate(&read_cap, &saved_tb_ref.digest)
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_tb.canonical_bytes().unwrap(), tb_bytes_before);
+    assert_eq!(
+        fixture
+            .book
+            .replay_report(&read_cap, &loaded_tb)
+            .unwrap()
+            .unwrap(),
+        tb_cert.report
+    );
+    assert_eq!(
+        replay(&fixture.book, &is_cert.certificate),
+        is_cert.statement
+    );
+    assert_eq!(
+        fixture
+            .book
+            .replay_report(&read_cap, &func_bs_cert.certificate)
+            .unwrap()
+            .unwrap()
+            .canonical_bytes()
+            .unwrap(),
+        func_bs_cert.certificate.output
+    );
+
+    // Direct historical statement reads and re-certification at `before` must
+    // preserve the exact pre-evolution unit table (no leaked XAU or USD@v1).
+    assert_eq!(
+        fixture
+            .book
+            .statement(&read_cap, bs_sel.clone(), Some(before))
+            .unwrap()
+            .unwrap(),
+        bs_cert.statement
+    );
+    assert_eq!(
+        fixture
+            .book
+            .certify_statement(&read_cap, bs_sel, Some(before))
+            .unwrap()
+            .unwrap()
+            .certificate,
+        loaded_bs
+    );
+
+    // Parent stock digest must stay invariant across later unit evolution
+    // (hashing the historical unit table at `known_at`, not HEAD's).
+    let parent_after = fixture
+        .book
+        .replay_parent_trial_balance(&reconcile_cap, &loaded_tb)
+        .unwrap()
+        .unwrap();
+    assert_eq!(parent_after.source_digest, parent_before.source_digest);
+    assert_eq!(parent_after.units.len(), units_before_len);
+
+    // Export an offline bundle for the pre-evolution saved statement under a
+    // post-evolution checkpoint and verify it independently with fa-verify.
+    fixture
+        .book
+        .checkpoint(PRINCIPAL, &witness_cap)
+        .unwrap()
+        .unwrap();
+    let produced = fixture
+        .book
+        .produce_report_bundle(PRINCIPAL, &witness_cap, None, &loaded_bs)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let verified = fa_verify::report::verify_report_expected(
+        &produced.bundle.bytes,
+        &[fixture.book.checkpoint_public_key()],
+        None,
+        Some(&produced.receipt),
+        Some(&loaded_bs.digest),
+    )
+    .unwrap();
+    assert_eq!(verified.output, bs_cert.certificate.output);
+    assert_eq!(verified.known_at, before.0);
+
+    // Status at HEAD: native statements emit zero-valued lines for every
+    // registered book unit, so add_unit + version_unit supersede them (matching
+    // install_chart); TrialBalance and FunctionalStatement remain Current.
+    let head = book_head(&fixture.book);
+    for (name, cert) in [
+        ("balance-sheet", &loaded_bs),
+        ("income-statement", &is_cert.certificate),
+    ] {
+        let status = fixture
+            .book
+            .certificate_status(&read_cap, cert)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status,
+            CertificateStatus::SupersededBy {
+                checked_at: head,
+                later_entries: vec![added.control_entry, versioned.control_entry],
+                cases: Vec::new(),
+            },
+            "{name}: expected SupersededBy([add_unit, version_unit])"
+        );
+    }
+    for (name, cert) in [
+        ("trial-balance", &loaded_tb),
+        ("functional-balance-sheet", &func_bs_cert.certificate),
+    ] {
+        let status = fixture
+            .book
+            .certificate_status(&read_cap, cert)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            status,
+            CertificateStatus::Current { checked_at: head },
+            "{name}: expected Current after add_unit + version_unit"
+        );
+    }
+}

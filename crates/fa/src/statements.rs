@@ -421,8 +421,8 @@ pub(crate) fn read<V: Vfs + Clone>(
             at.0, head.0
         ))));
     }
-    crate::certificate::context_at(db, book, at)?;
-    report_at(db, book, &selection, at)
+    let historical = crate::certificate::context_at(db, book, at)?;
+    report_at(db, historical.book(), &selection, at)
 }
 
 /// All values originate in the literal fold at `at`. Register cells, cached
@@ -599,8 +599,8 @@ pub(crate) fn read_regulatory<V: Vfs + Clone>(
             at.0, head.0
         ))));
     }
-    crate::certificate::context_at(db, book, at)?;
-    regulatory_at(db, book, &selection, at)
+    let historical = crate::certificate::context_at(db, book, at)?;
+    regulatory_at(db, historical.book(), &selection, at)
 }
 
 /// The schedule over the same exact columns a statement of its kind folds
@@ -1041,7 +1041,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             return Ok(Err(invalid("select nonempty, bounded statement periods")));
         }
         let result = self.query(cx, |db, book| {
-            crate::certificate::context_at(db, book, at)?;
+            let historical = crate::certificate::context_at(db, book, at)?;
+            let book = historical.book();
             if let Err(refusal) = crate::certificate::verify_functional_sources(db, cx, book, at)? {
                 return Ok(Err(refusal));
             }

@@ -431,7 +431,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     "access-log interval exceeds the selected book prefix",
                 )));
             }
-            crate::certificate::context_at(db, book, at)?;
+            let historical = crate::certificate::context_at(db, book, at)?;
+            let book = historical.book();
             let mut events = super::log_at(db, book, request.since, at)?;
             events.retain(|event| request.selects(event));
             Ok(Ok(AccessLogReport {

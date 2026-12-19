@@ -140,7 +140,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             return Ok(Err(refusal));
         }
         let result = self.query(cx, |db, book| {
-            crate::certificate::context_at(db, book, selected)?;
+            let historical = crate::certificate::context_at(db, book, selected)?;
+            let book = historical.book();
             fa_journal::entry_history::verify_entry_history(db, cx, book, Some(selected))?;
             Ok(fa_journal::chart::fx_revaluation_routes_at(
                 db,
@@ -395,13 +396,13 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(selected) => selected,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        self.query(cx, |db, book| {
+        let historical = self.query(cx, |db, book| {
             crate::certificate::context_at(db, book, known_at.unwrap_or(selected))
         })?;
         let prepared = fa_journal::revaluation::prepare_fx_revaluation_at(
             &self.db,
             cx,
-            &self.context,
+            historical.book(),
             capability,
             request,
             known_at,

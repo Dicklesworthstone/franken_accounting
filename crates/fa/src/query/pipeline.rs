@@ -385,7 +385,8 @@ fn derive_parameters<V: Vfs + Clone>(
             Ok(parameters(book, procedure, rows, &snapshot.items))
         }
         Procedure::LineageNet(procedure) => {
-            crate::certificate::context_at(db, book, seq)?;
+            let historical = crate::certificate::context_at(db, book, seq)?;
+            let book = historical.book();
             let entries = fa_registers::entries_at(db, book, seq)?;
             let additional_metadata =
                 supersession::authenticate_endpoints(db, book, procedure, &rows, &entries, seq)?;

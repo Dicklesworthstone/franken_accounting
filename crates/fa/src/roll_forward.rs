@@ -227,8 +227,9 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     "roll-forward known-at is beyond the book head",
                 )));
             }
-            crate::certificate::context_at(&self.db, self.context(), at)?;
-            let chart = fa_journal::chart::read_at(&self.db, self.context(), at)?;
+            let historical = crate::certificate::context_at(&self.db, self.context(), at)?;
+            let book = historical.book();
+            let chart = fa_journal::chart::read_at(&self.db, book, at)?;
             let mut accounts = Vec::new();
             for id in &account_ids {
                 let Some(account) = chart.accounts().get(id) else {
@@ -244,14 +245,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 accounts.push(as_account(account));
             }
             for unit in &units {
-                if self.context().units.get(UnitId(*unit)).is_none() {
+                if book.units.get(UnitId(*unit)).is_none() {
                     return Ok(Err(invalid("roll-forward unit is not registered")));
                 }
             }
             let window = match fa_registers::stock_window(
                 &self.db,
                 &query,
-                self.context(),
+                book,
                 request.effective_from,
                 request.effective_through,
                 at,
@@ -557,8 +558,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     "equity roll-forward known-at is beyond the book head",
                 )));
             }
-            crate::certificate::context_at(&self.db, self.context(), at)?;
-            let chart = fa_journal::chart::read_at(&self.db, self.context(), at)?;
+            let historical = crate::certificate::context_at(&self.db, self.context(), at)?;
+            let chart = fa_journal::chart::read_at(&self.db, historical.book(), at)?;
             let mut named = BTreeSet::new();
             for (role, ids) in [
                 ("issuance", &request.issuance_accounts),

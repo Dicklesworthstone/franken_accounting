@@ -1551,3 +1551,153 @@ fn unsupported_pair_categories_refuse_only_when_the_declaration_is_effective() {
     group.checkpoint();
     assert_declared_portable(&mut group.book, &january.certificate);
 }
+
+#[test]
+fn consolidation_certificates_replay_and_status_across_add_unit_and_version_unit() {
+    let mut group = Group::with_tier(0xc9, true);
+    let producer = capability(&["read", "produce"]);
+    let schema_cap = capability(&["read", "schema_change"]);
+    let pin = book_head(&group.book);
+    let native = group
+        .book
+        .certify_report(
+            &producer,
+            ReportSelection::Consolidation {
+                period: PERIOD.into(),
+            },
+            Some(pin),
+        )
+        .unwrap()
+        .unwrap();
+    let functional = group
+        .book
+        .certify_functional_consolidation(PRINCIPAL, &producer, PERIOD, Some(pin))
+        .unwrap()
+        .unwrap();
+    let native_saved = group
+        .book
+        .retain_certificate(PRINCIPAL, &producer, &native.certificate)
+        .unwrap()
+        .unwrap();
+    let functional_saved = group
+        .book
+        .retain_certificate(PRINCIPAL, &producer, &functional.certificate)
+        .unwrap()
+        .unwrap();
+    let native_bytes = native.certificate.canonical_bytes().unwrap();
+    let functional_bytes = functional.certificate.canonical_bytes().unwrap();
+
+    let added = group
+        .book
+        .add_unit(
+            &fa::AddUnitRequest {
+                code: "XAU".into(),
+                scale: 6,
+                kind: fa_money::UnitKind::Commodity,
+                rounding_default: RoundingLaw::HalfEven,
+            },
+            PRINCIPAL,
+            b"consol-add-xau",
+            None,
+            &schema_cap,
+        )
+        .unwrap()
+        .unwrap();
+    let versioned = group
+        .book
+        .version_unit(
+            &fa::VersionUnitRequest {
+                code: "USD".into(),
+                new_scale: 4,
+                effective_from: DateDay::from_ymd(2026, 4, 1).unwrap(),
+                rounding_default: None,
+                law: fa::ScaleConversionLaw::ExactPowerOfTen,
+            },
+            PRINCIPAL,
+            b"consol-version-usd",
+            None,
+            &schema_cap,
+        )
+        .unwrap()
+        .unwrap();
+
+    let loaded_native = group
+        .book
+        .read_certificate(&producer, &native_saved.digest)
+        .unwrap()
+        .unwrap();
+    let loaded_functional = group
+        .book
+        .read_certificate(&producer, &functional_saved.digest)
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_native.canonical_bytes().unwrap(), native_bytes);
+    assert_eq!(
+        loaded_functional.canonical_bytes().unwrap(),
+        functional_bytes
+    );
+
+    // Direct historical consolidation at `pin` must use the pre-evolution unit table.
+    let direct_native = group
+        .book
+        .consolidation(PERIOD, Some(pin), &producer)
+        .unwrap()
+        .unwrap();
+    let ReportOutput::Consolidation(expected_native) = &native.report else {
+        panic!("expected native consolidation output");
+    };
+    assert_eq!(direct_native, **expected_native);
+
+    // Status at HEAD: native consolidation lists every registered book unit so
+    // unit evolution supersedes it; functional consolidation emits only the
+    // group base unit and stays Current.
+    let head = book_head(&group.book);
+    assert_eq!(
+        group
+            .book
+            .certificate_status(&producer, &loaded_native)
+            .unwrap()
+            .unwrap(),
+        fa::CertificateStatus::SupersededBy {
+            checked_at: head,
+            later_entries: vec![added.control_entry, versioned.control_entry],
+            cases: Vec::new(),
+        }
+    );
+    assert_eq!(
+        group
+            .book
+            .certificate_status(&producer, &loaded_functional)
+            .unwrap()
+            .unwrap(),
+        fa::CertificateStatus::Current { checked_at: head }
+    );
+
+    // Replay and export portable bundles for both saved certificates under a
+    // post-evolution checkpoint and verify them independently with fa-verify.
+    group.checkpoint();
+    for certificate in [&loaded_native, &loaded_functional] {
+        let replayed = group
+            .book
+            .replay_report(&producer, certificate)
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed.canonical_bytes().unwrap(), certificate.output);
+        let produced = group
+            .book
+            .produce_report_bundle(PRINCIPAL, &producer, None, certificate)
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let verified = fa_verify::report::verify_report_expected(
+            &produced.bundle.bytes,
+            &[group.book.checkpoint_public_key()],
+            None,
+            Some(&produced.receipt),
+            Some(&certificate.digest),
+        )
+        .unwrap();
+        assert_eq!(verified.output, certificate.output);
+        assert_eq!(verified.known_at, pin.0);
+    }
+}

@@ -194,7 +194,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         // unchanged and need a second fold.
         let head = self.head(cx)?;
         if let Err(error) = self.query(cx, |db, book| {
-            Ok(crate::certificate::context_at(db, book, head))
+            Ok(crate::certificate::context_at(db, book, head).map(|_| ()))
         })? {
             return Ok(Err(invalid(format!(
                 "the current {} context no longer matches the certified context: {error}",
@@ -216,7 +216,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         // The first check already covers an unchanged immutable prefix.
         if checked_at != head
             && let Err(error) = self.query(cx, |db, book| {
-                Ok(crate::certificate::context_at(db, book, checked_at))
+                Ok(crate::certificate::context_at(db, book, checked_at).map(|_| ()))
             })?
         {
             return Ok(Err(invalid(format!(

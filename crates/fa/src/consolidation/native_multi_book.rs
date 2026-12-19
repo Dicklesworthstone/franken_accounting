@@ -319,7 +319,8 @@ fn source_at<V: Vfs + Clone>(
     at: CommitSeq,
     selections: &[NativeIntercompanySelection],
 ) -> Outcome<NativeConsolidationSource> {
-    crate::certificate::context_at(db, book, at)?;
+    let historical = crate::certificate::context_at(db, book, at)?;
+    let book = historical.book();
     if let Err(refusal) = crate::certificate::verify_functional_sources(db, cx, book, at)? {
         return Ok(Err(refusal));
     }
@@ -513,7 +514,8 @@ fn group_at<V: Vfs + Clone>(
     selection: &NativeGroupSelection,
     acquisitions: Vec<NativeAcquisition>,
 ) -> Outcome<NativeMultiBookConsolidation> {
-    crate::certificate::context_at(db, book, at)?;
+    let historical = crate::certificate::context_at(db, book, at)?;
+    let book = historical.book();
     if let Err(refusal) = crate::certificate::verify_functional_sources(db, cx, book, at)? {
         return Ok(Err(refusal));
     }

@@ -623,7 +623,9 @@ pub(crate) fn stage<V: Vfs + Clone>(
     if !supports(&certificate.selection) {
         return Ok(Ok(()));
     }
-    let root = vid(book.book_id, &certificate.registry_digest);
+    let historical = crate::certificate::context_at(db, book, certificate.known_at)?;
+    let historical_book = historical.book();
+    let root = vid(historical_book.book_id, &certificate.registry_digest);
     if let Some(row) = txn
         .vertex(db, root)
         .map_err(fa_journal::KernelError::from)?
@@ -631,16 +633,16 @@ pub(crate) fn stage<V: Vfs + Clone>(
         return Ok(read_row(
             db,
             cx,
-            book,
+            historical_book,
             &certificate.registry_digest,
             &row,
             txn.basis(),
         )?
-        .and_then(|epoch| epoch.admit_for(&certificate.selection, &book.units)));
+        .and_then(|epoch| epoch.admit_for(&certificate.selection, historical.units())));
     }
     let epoch = match Epoch::from_sources(
-        book.book_id,
-        report_registries_for_book(&certificate.selection, &book.units),
+        historical_book.book_id,
+        report_registries_for_book(&certificate.selection, historical.units()),
     ) {
         Ok(epoch) => epoch,
         Err(refusal) => return Ok(Err(refusal)),
@@ -648,7 +650,7 @@ pub(crate) fn stage<V: Vfs + Clone>(
     // Historical legacy closures keep their original contract. We cannot
     // reconstruct a source epoch this binary never held. Custom unit tables
     // likewise retain the old native-context replay without a false epoch.
-    let matching_units = match epoch.units_match(&book.units, false) {
+    let matching_units = match epoch.units_match(historical.units(), false) {
         Ok(matches) => matches,
         Err(refusal) => return Ok(Err(refusal)),
     };

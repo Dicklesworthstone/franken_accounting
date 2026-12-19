@@ -1515,3 +1515,228 @@ fn query_and_replay_preserve_cancellation_and_nested_read_errors_without_false_t
         "expected ReplayRefusal::ResultMismatch on tampered digest, got {tamper_outcome:?}"
     );
 }
+
+#[test]
+fn thirteen_unit_genesis_book_replays_and_exports_after_add_unit_and_version_unit() {
+    let runtime = RuntimeBuilder::new().build().unwrap();
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let cx = PurposeContexts::narrow_runtime_root(&root);
+    let vfs = cx.commit().with_restriction(MemVfs::new).unwrap();
+    let directory = Path::new("legacy-13-unit-book");
+
+    // Materialize a genuine 13-unit genesis book matching UnitRegistry::with_defaults().
+    let legacy_units = UnitRegistry::with_defaults();
+    assert_eq!(legacy_units.len(), 13);
+    let legacy_digest = fa_model::unit::unit_table_digest(&legacy_units).unwrap();
+    let template = runtime
+        .block_on(AsyncBook::create_with_vfs(
+            &cx,
+            vfs.clone(),
+            &directory.with_extension("template"),
+            BookKeys::for_development(SEED),
+            spec(),
+            Entropy::deterministic(u64::from(SEED)),
+        ))
+        .unwrap();
+    let at = template.head(&cx).unwrap();
+    let mut rows = template.db.vertices_at(at).unwrap();
+    rows.sort_by_key(|row| row.birth_ordinal);
+    let edges = template.db.edges_at(at).unwrap();
+    let mut kept = std::collections::BTreeSet::new();
+    let mut genesis = WriteBatch::new(relation::IN_BOOK);
+    for mut row in rows {
+        if row.labels.as_slice() == [label::UNIT] {
+            let unit_id = fa_journal::rows::int(&row, property::UNIT_ID, "unit id").unwrap();
+            if unit_id >= 13 {
+                continue;
+            }
+        }
+        if row.vid == book_root() {
+            let (_, value) = row
+                .props
+                .iter_mut()
+                .find(|(key, _)| *key == property::UNIT_TABLE_DIGEST)
+                .unwrap();
+            *value = scalar_bytes("legacy genesis units", legacy_digest.to_vec()).unwrap();
+        }
+        kept.insert(row.vid);
+        genesis.create_vertex(row.vid, row.labels, row.props);
+    }
+    for edge in edges {
+        if kept.contains(&edge.entry.src) && kept.contains(&edge.entry.dst) {
+            genesis.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+        }
+    }
+    let commit = cx.commit();
+    let durable = runtime
+        .block_on(DurableDirectory::create(&commit, vfs.clone(), directory))
+        .unwrap();
+    runtime.block_on(durable.child(&commit, "blobs")).unwrap();
+    let mut db = runtime
+        .block_on(Database::create_with_vfs(
+            &commit,
+            vfs.clone(),
+            durable.path().join("store"),
+            BookKeys::for_development(SEED).inner,
+        ))
+        .unwrap();
+    assert_eq!(
+        runtime.block_on(db.write(&commit, genesis)).unwrap(),
+        CommitSeq(1)
+    );
+    drop(db);
+    drop(template);
+    let book = runtime
+        .block_on(AsyncBook::open_with_vfs(
+            &cx,
+            vfs,
+            directory,
+            BookKeys::for_development(SEED),
+            Entropy::deterministic(u64::from(SEED) + 1),
+        ))
+        .unwrap();
+    assert_eq!(book.context().units.len(), 13);
+    assert!(super::uses_original_units(&book.context().units));
+
+    let mut h = Harness {
+        runtime,
+        root,
+        book,
+    };
+    h.populate();
+    let cx = h.cx();
+    let before = h.head();
+    let produce_cap = cap(&["read", "produce"]);
+    let schema_cap = cap(&["read", "schema_change"]);
+
+    let tb_cert = h
+        .book
+        .certify_report(
+            &cx,
+            super::TrialBalanceSelection::AsOf(day()).into(),
+            Some(before),
+        )
+        .unwrap()
+        .unwrap();
+    let bs_cert = h
+        .book
+        .certify_report(
+            &cx,
+            crate::ReportSelection::Statement(Box::new(crate::StatementSelection {
+                definition: crate::StatementDefinition::embedded("balance-sheet").unwrap(),
+                periods: vec![PERIOD.into()],
+                comparative: Vec::new(),
+            })),
+            Some(before),
+        )
+        .unwrap()
+        .unwrap();
+    let saved_tb = h
+        .runtime
+        .block_on(
+            h.book
+                .retain_certificate(&cx, PRINCIPAL, &produce_cap, &tb_cert.certificate),
+        )
+        .unwrap()
+        .unwrap();
+    let saved_bs = h
+        .runtime
+        .block_on(
+            h.book
+                .retain_certificate(&cx, PRINCIPAL, &produce_cap, &bs_cert.certificate),
+        )
+        .unwrap()
+        .unwrap();
+
+    // Adding a unit flips book.units.len() from 13 to 14, flipping
+    // uses_original_units from true to false at HEAD.
+    let added = h
+        .runtime
+        .block_on(h.book.add_unit(
+            &cx,
+            &fa_journal::AddUnitRequest {
+                code: "XAU".into(),
+                scale: 6,
+                kind: fa_money::UnitKind::Commodity,
+                rounding_default: fa_money::RoundingLaw::HalfEven,
+            },
+            PRINCIPAL,
+            b"legacy-13-add-xau",
+            None,
+            &schema_cap,
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(h.book.context().units.len(), 14);
+    assert!(!super::uses_original_units(&h.book.context().units));
+
+    let versioned = h
+        .runtime
+        .block_on(h.book.version_unit(
+            &cx,
+            &fa_journal::VersionUnitRequest {
+                code: "USD".into(),
+                new_scale: 4,
+                effective_from: DateDay::from_ymd(2026, 4, 1).unwrap(),
+                rounding_default: None,
+                law: fa_model::ScaleConversionLaw::ExactPowerOfTen,
+            },
+            PRINCIPAL,
+            b"legacy-13-version-usd",
+            None,
+            &schema_cap,
+        ))
+        .unwrap()
+        .unwrap();
+    assert_eq!(h.book.context().units.len(), 15);
+
+    // Read back and replay both pre-evolution certificates, plus export their
+    // offline registries: both must resolve the original 13-unit genesis epoch.
+    let expected_genesis_units = fa_registry::toml::parse(super::GENESIS_UNITS_SOURCE)
+        .unwrap()
+        .canonical_bytes();
+    for (digest, original) in [(saved_tb.digest, &tb_cert), (saved_bs.digest, &bs_cert)] {
+        let loaded = h
+            .runtime
+            .block_on(h.book.read_certificate(&cx, &digest))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            loaded.canonical_bytes().unwrap(),
+            original.certificate.canonical_bytes().unwrap()
+        );
+        assert_eq!(
+            h.book.replay_report(&cx, &loaded).unwrap().unwrap(),
+            original.report
+        );
+        let offline =
+            super::offline_report_registries_at(&h.book.db, &cx.query(), h.book.context(), &loaded)
+                .unwrap()
+                .unwrap();
+        let (_, units_doc) = offline
+            .iter()
+            .find(|(name, _)| name == "units")
+            .expect("offline registries must include units");
+        assert_eq!(units_doc, &expected_genesis_units);
+    }
+
+    let head = h.head();
+    assert_eq!(
+        h.book
+            .certificate_status(&cx, &tb_cert.certificate)
+            .unwrap()
+            .unwrap(),
+        super::CertificateStatus::Current { checked_at: head }
+    );
+    assert_eq!(
+        h.book
+            .certificate_status(&cx, &bs_cert.certificate)
+            .unwrap()
+            .unwrap(),
+        super::CertificateStatus::SupersededBy {
+            checked_at: head,
+            later_entries: vec![added.control_entry, versioned.control_entry],
+            cases: Vec::new(),
+        }
+    );
+}

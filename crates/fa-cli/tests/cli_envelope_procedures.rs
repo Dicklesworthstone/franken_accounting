@@ -3974,6 +3974,75 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
         Some(&Json::Bool(true))
     );
 
+    // 2b. Currency registration with --iso-code and all --iso-code usage guards (#52290).
+    let (code, nzd_out, err) = fa(
+        Some(&book),
+        &[
+            "unit",
+            "add",
+            "NZD",
+            "--scale",
+            "2",
+            "--kind",
+            "currency",
+            "--iso-code",
+            "554",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{nzd_out}\n{err}");
+    assert_eq!(
+        field(&nzd_out, "event"),
+        Some("unit_registered"),
+        "{nzd_out}"
+    );
+    let nzd_data = doc(&nzd_out);
+    let nzd_unit = nzd_data.get("unit").expect("unit object");
+    assert_eq!(int(nzd_unit, "iso4217"), Some(554), "{nzd_out}");
+
+    let (code, missing_iso, _) = fa(
+        Some(&book),
+        &[
+            "unit", "add", "SGD", "--scale", "2", "--kind", "currency", "--json",
+        ],
+    );
+    assert_eq!(code, 2, "{missing_iso}");
+    assert!(missing_iso.contains("--iso-code"), "{missing_iso}");
+
+    let (code, commodity_iso, _) = fa(
+        Some(&book),
+        &[
+            "unit",
+            "add",
+            "XAG",
+            "--scale",
+            "6",
+            "--kind",
+            "commodity",
+            "--iso-code",
+            "554",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 2, "{commodity_iso}");
+
+    let (code, bad_iso, _) = fa(
+        Some(&book),
+        &[
+            "unit",
+            "add",
+            "SGD",
+            "--scale",
+            "2",
+            "--kind",
+            "currency",
+            "--iso-code",
+            "abc",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 2, "{bad_iso}");
+
     // 3. Non-power-of-ten law and non-increasing scale are refused with exit 2.
     let (code, bad_law, _) = fa(
         Some(&book),

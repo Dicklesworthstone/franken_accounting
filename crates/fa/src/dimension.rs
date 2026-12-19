@@ -559,7 +559,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Err(refusal) => return Ok(Err(refusal)),
         };
         let result = self.query(cx, |db, book| {
-            crate::certificate::context_at(db, book, at)?;
+            let historical = crate::certificate::context_at(db, book, at)?;
+            let book = historical.book();
             fa_journal::entry_history::verify_entry_history(db, cx, book, Some(at))?;
             functional_trial_balance_at(db, book, &selection, dimension, value, at)
         })?;

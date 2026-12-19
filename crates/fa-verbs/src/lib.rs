@@ -2221,6 +2221,15 @@ mod bound_tests {
     fn the_first_matching_rule_decides_and_an_undecided_command_is_not_admitted() {
         assert_eq!(ops("post", None, None, &[], &[]), names(&["post"]));
         assert_eq!(ops("help", None, None, &[], &[]), names(&[]));
+        assert_eq!(ops("unit", Some("list"), None, &[], &[]), names(&["read"]));
+        assert_eq!(
+            ops("unit", Some("add"), Some("XAU"), &[], &[]),
+            names(&["read", "schema_change"])
+        );
+        assert_eq!(
+            ops("unit", Some("version"), Some("USD"), &[], &[]),
+            names(&["read", "schema_change"])
+        );
         assert_eq!(
             ops("draft", Some("promote"), None, &[], &[]),
             names(&["approve"])
@@ -2572,8 +2581,8 @@ mod bound_tests {
             (
                 "a judged rule without ops",
                 planted(
-                    "verbs = [\"capabilities\", \"robot-docs\", \"help\", \"law\", \"unit\"]\nops = []",
-                    "verbs = [\"capabilities\", \"robot-docs\", \"help\", \"law\", \"unit\"]\nops = []\nreach = \"judged\"",
+                    "verbs = [\"capabilities\", \"robot-docs\", \"help\", \"law\"]\nops = []",
+                    "verbs = [\"capabilities\", \"robot-docs\", \"help\", \"law\"]\nops = []\nreach = \"judged\"",
                 ),
                 "has no reach to judge",
             ),

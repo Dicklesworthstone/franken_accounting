@@ -424,7 +424,8 @@ impl ReadScope<'_> {
         };
         let purposes = self.book.purposes();
         with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
-            crate::certificate::context_at(db, book, at)?;
+            let historical = crate::certificate::context_at(db, book, at)?;
+            let book = historical.book();
             fa_journal::entry_history::verify_entry_history(db, &purposes, book, Some(at))?;
             crate::functional_trial_balance::report_at_with_context(
                 db, &purposes.query(), book, selection, at,
@@ -449,7 +450,8 @@ impl ReadScope<'_> {
         };
         let purposes = self.book.purposes();
         with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
-            crate::certificate::context_at(db, book, at)?;
+            let historical = crate::certificate::context_at(db, book, at)?;
+            let book = historical.book();
             fa_journal::entry_history::verify_entry_history(db, &purposes, book, Some(at))?;
             crate::consolidation::declared_consolidation_at(db, book, period, at)
         }))
@@ -472,7 +474,8 @@ impl ReadScope<'_> {
         };
         let purposes = self.book.purposes();
         with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
-            crate::certificate::context_at(db, book, at)?;
+            let historical = crate::certificate::context_at(db, book, at)?;
+            let book = historical.book();
             fa_journal::entry_history::verify_entry_history(db, &purposes, book, Some(at))?;
             if let Err(refusal) = crate::certificate::verify_functional_sources(
                 db, &purposes, book, at,
@@ -546,8 +549,15 @@ impl ReadScope<'_> {
         };
         let purposes = self.book.purposes();
         with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
-            crate::certificate::context_at(db, book, at)?;
-            crate::statement_definition::resolve_at(db, &purposes.query(), book, name, day, at)
+            let historical = crate::certificate::context_at(db, book, at)?;
+            crate::statement_definition::resolve_at(
+                db,
+                &purposes.query(),
+                historical.book(),
+                name,
+                day,
+                at,
+            )
         }))
     }
 
@@ -568,7 +578,8 @@ impl ReadScope<'_> {
         };
         let purposes = self.book.purposes();
         with_store!(&self.book.store, core => core.query(&purposes, |db, book| {
-            crate::certificate::context_at(db, book, at)?;
+            let historical = crate::certificate::context_at(db, book, at)?;
+            let book = historical.book();
             fa_journal::entry_history::verify_entry_history(db, &purposes, book, Some(at))?;
             if selection.is_functional()
                 && let Err(refusal) = crate::certificate::verify_functional_sources(

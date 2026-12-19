@@ -1353,8 +1353,17 @@ pub(crate) fn offline_report_registries_at<V: Vfs + Clone>(
             "portable report registries require a native statement, dimension-filtered trial-balance, open-item, balance-explanation, sequence-selected native trial-balance, functional trial-balance or statement, sequence-selected custom or regulatory statement, or one-book consolidation certificate",
         )));
     }
-    match registry_epoch::resolve(db, cx, book, certificate)? {
-        Ok(Some(epoch)) => Ok(epoch.offline_documents(&book.units)),
+    let historical = match context_at(db, book, certificate.known_at) {
+        Ok(historical) => historical,
+        Err(error) => {
+            return Ok(Err(invalid(format!(
+                "the certified historical book context is unavailable: {error}"
+            ))));
+        }
+    };
+    let historical = historical.book();
+    match registry_epoch::resolve(db, cx, historical, certificate)? {
+        Ok(Some(epoch)) => Ok(epoch.offline_documents(&historical.units)),
         Ok(None)
             if matches!(
                 &certificate.selection,
@@ -1369,7 +1378,7 @@ pub(crate) fn offline_report_registries_at<V: Vfs + Clone>(
                 "retain the certificate with its original registry sources before exporting it; never substitute a newer reason-code registry",
             )))
         }
-        Ok(None) => Ok(offline_report_registries(certificate, &book.units)),
+        Ok(None) => Ok(offline_report_registries(certificate, &historical.units)),
         Err(refusal) => Ok(Err(refusal)),
     }
 }
@@ -1384,7 +1393,15 @@ pub(crate) fn check_explanation_reasons_at<V: Vfs + Clone>(
     certificate: &ReportCertificate,
     explanation: &BalanceExplanation,
 ) -> Outcome<()> {
-    match registry_epoch::resolve(db, cx, book, certificate)? {
+    let historical = match context_at(db, book, certificate.known_at) {
+        Ok(historical) => historical,
+        Err(error) => {
+            return Ok(Err(invalid(format!(
+                "the certified historical book context is unavailable: {error}"
+            ))));
+        }
+    };
+    match registry_epoch::resolve(db, cx, historical.book(), certificate)? {
         Ok(Some(epoch)) => Ok(epoch.check_explanation_reasons(explanation)),
         Ok(None) => Ok(Err(Refusal::new(
             code::CERTIFICATE_REGISTRY_UNAVAILABLE,
@@ -2283,11 +2300,33 @@ pub(crate) fn certify_report_instant<V: Vfs + Clone>(
     )
 }
 
+/// Historical book context reconstructed at one `CommitSeq` by [`context_at`].
+///
+/// Carries the exact `UnitRegistry` that existed at `at` (genesis plus every
+/// journaled unit-evolution control committed at or before `at`) so historical
+/// statement, consolidation, registry-epoch, and certificate reads never leak
+/// units added or versioned after `at`.
+#[must_use = "use the returned historical BookContext for reads at `at` so later unit registrations do not leak into historical reports"]
+#[derive(Clone, Debug)]
+pub(crate) struct HistoricalContext {
+    book: BookContext,
+}
+
+impl HistoricalContext {
+    pub(crate) fn book(&self) -> &BookContext {
+        &self.book
+    }
+
+    pub(crate) fn units(&self) -> &fa_money::UnitRegistry {
+        &self.book.units
+    }
+}
+
 pub(crate) fn context_at<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
     at: CommitSeq,
-) -> Result<(), BookError> {
+) -> Result<HistoricalContext, BookError> {
     let row = db
         .vertex_at(book_root(), at)
         .map_err(fa_journal::KernelError::from)?
@@ -2336,7 +2375,9 @@ pub(crate) fn context_at<V: Vfs + Clone>(
             .into());
         }
     }
-    Ok(())
+    let mut historical = book.clone();
+    historical.units = unit_state.units;
+    Ok(HistoricalContext { book: historical })
 }
 
 /// Additive label IDs do not reinterpret a prior binding. The retained
@@ -2487,13 +2528,14 @@ fn certify_selected_with_policy<V: Vfs + Clone>(
     }
     // Empty as-of/open-item folds must not certify a coordinate before genesis,
     // or fold with a calendar/units context that the native closure never read.
-    context_at(db, book, at)?;
+    let historical = context_at(db, book, at)?;
+    let historical_book = historical.book();
     if selection.uses_functional_valuations()
-        && let Err(refusal) = functional::verify_sources(db, cx, book, at)?
+        && let Err(refusal) = functional::verify_sources(db, cx, historical_book, at)?
     {
         return Ok(Err(refusal));
     }
-    let report = match selection.report(db, &query, book, at)? {
+    let report = match selection.report(db, &query, historical_book, at)? {
         Ok(report) => report,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -2508,28 +2550,36 @@ fn certify_selected_with_policy<V: Vfs + Clone>(
     for statement in source_queries {
         query.checkpoint().map_err(BookError::Context)?;
         let certificate =
-            match execute_certified_bounded(db, &query, book, &statement, query_policy)? {
+            match execute_certified_bounded(db, &query, historical_book, &statement, query_policy)?
+            {
                 Ok(certificate) => certificate,
                 Err(refusal) => return Ok(Err(refusal)),
             };
         inputs.push(certificate);
     }
-    let journal = match Journal::read(db, book, Some(at), None)? {
+    let journal = match Journal::read(db, historical_book, Some(at), None)? {
         Ok(journal) => journal,
         Err(refusal) => return Ok(Err(refusal)),
     };
     if let Err(refusal) = unchanged_entries(db, &query, &journal)? {
         return Ok(Err(refusal));
     }
-    let completeness_grade =
-        evaluate_completeness_grade(db, &query, book, &selection, &report, &journal, at)?;
+    let completeness_grade = evaluate_completeness_grade(
+        db,
+        &query,
+        historical_book,
+        &selection,
+        &report,
+        &journal,
+        at,
+    )?;
     let output = report.canonical_bytes().map_err(encoding)?;
     let mut certificate = ReportCertificate {
-        book_id: book.book_id,
+        book_id: historical_book.book_id,
         branch_id: Id128::TRUNK,
         known_at: at,
         time_selection,
-        registry_digest: match book_report_registry_digest(&selection, &book.units) {
+        registry_digest: match book_report_registry_digest(&selection, historical.units()) {
             Ok(closure) => closure,
             Err(refusal) => return Ok(Err(refusal)),
         },
@@ -2640,11 +2690,13 @@ pub(crate) fn replay_report<V: Vfs + Clone>(
             "native input closure omits canonical entry or migration storage at the certified prefix",
         )));
     }
-    let current = match book_report_registry_digest(&certificate.selection, &book.units) {
+    let historical = context_at(db, book, certificate.known_at);
+    let registry_book = historical.as_ref().map_or(book, HistoricalContext::book);
+    let current = match book_report_registry_digest(&certificate.selection, &registry_book.units) {
         Ok(closure) => closure,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let archived_epoch = match registry_epoch::resolve(db, &query, book, certificate)? {
+    let archived_epoch = match registry_epoch::resolve(db, &query, registry_book, certificate)? {
         Ok(epoch) => epoch,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -2736,12 +2788,16 @@ pub(crate) fn replay_report<V: Vfs + Clone>(
             ))));
         }
     }
-    if let Err(error) = context_at(db, book, certificate.known_at) {
-        return Ok(Err(invalid(format!(
-            "the certified historical book context is unavailable: {error}"
-        ))));
-    }
-    let journal = match Journal::read(db, book, Some(certificate.known_at), None)? {
+    let historical = match historical {
+        Ok(historical) => historical,
+        Err(error) => {
+            return Ok(Err(invalid(format!(
+                "the certified historical book context is unavailable: {error}"
+            ))));
+        }
+    };
+    let historical_book = historical.book();
+    let journal = match Journal::read(db, historical_book, Some(certificate.known_at), None)? {
         Ok(journal) => journal,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -2767,22 +2823,24 @@ pub(crate) fn replay_report<V: Vfs + Clone>(
         }
     }
     if certificate.selection.uses_functional_valuations()
-        && let Err(refusal) = functional::verify_sources(db, cx, book, certificate.known_at)?
+        && let Err(refusal) =
+            functional::verify_sources(db, cx, historical_book, certificate.known_at)?
     {
         return Ok(Err(refusal));
     }
-    let report = match certificate
-        .selection
-        .report(db, &query, book, certificate.known_at)?
-    {
-        Ok(report) => report,
-        Err(refusal) => {
-            return Ok(Err(invalid(format!(
-                "the selected report no longer evaluates: {}",
-                refusal.message
-            ))));
-        }
-    };
+    let report =
+        match certificate
+            .selection
+            .report(db, &query, historical_book, certificate.known_at)?
+        {
+            Ok(report) => report,
+            Err(refusal) => {
+                return Ok(Err(invalid(format!(
+                    "the selected report no longer evaluates: {}",
+                    refusal.message
+                ))));
+            }
+        };
     let output = report.canonical_bytes().map_err(encoding)?;
     if output != certificate.output {
         let first = output
@@ -2798,7 +2856,7 @@ pub(crate) fn replay_report<V: Vfs + Clone>(
     let expected_grade = evaluate_completeness_grade(
         db,
         &query,
-        book,
+        historical_book,
         &certificate.selection,
         &report,
         &journal,
@@ -2959,12 +3017,16 @@ pub(crate) fn status<V: Vfs + Clone>(
         Err(refusal) => return Ok(Err(refusal)),
     };
     let head = db.frontier().map_err(fa_journal::KernelError::from)?;
-    if let Err(error) = context_at(db, book, head) {
-        return Ok(Err(invalid(format!(
-            "the current book context no longer matches the certified context: {error}"
-        ))));
-    }
-    let journal = match Journal::read(db, book, Some(head), None)? {
+    let head_context = match context_at(db, book, head) {
+        Ok(context) => context,
+        Err(error) => {
+            return Ok(Err(invalid(format!(
+                "the current book context no longer matches the certified context: {error}"
+            ))));
+        }
+    };
+    let head_book = head_context.book();
+    let journal = match Journal::read(db, head_book, Some(head), None)? {
         Ok(journal) => journal,
         Err(refusal) => return Ok(Err(refusal)),
     };
@@ -2978,7 +3040,7 @@ pub(crate) fn status<V: Vfs + Clone>(
     let (additional_report, chart_entries) = match statement_chart_additions(
         db,
         &query,
-        book,
+        head_book,
         certificate,
         &report,
         &journal,
@@ -3099,7 +3161,7 @@ pub(crate) fn status<V: Vfs + Clone>(
         // can expose an old migration chunk. Never label an unexplained
         // change Current merely because the entry scan found no new cause.
         query.checkpoint().map_err(BookError::Context)?;
-        let mut current = match certificate.selection.report(db, &query, book, head) {
+        let mut current = match certificate.selection.report(db, &query, head_book, head) {
             Ok(Ok(report)) => report,
             Ok(Err(refusal)) => {
                 return Ok(Err(invalid(format!(
@@ -3158,15 +3220,17 @@ fn statement_chart_additions<V: Vfs + Clone>(
     entries: &BTreeMap<VId, Entry>,
 ) -> Outcome<(Option<ReportOutput>, BTreeSet<VId>)> {
     type Wrap = fn(Box<fa_statements::Statement>) -> ReportOutput;
-    let (partition, statement, wrap): (
+    let (partition, statement, wrap, is_native_statement): (
         StatementPartition<'_>,
         &fa_statements::Statement,
         Option<Wrap>,
+        bool,
     ) = match (&certificate.selection, report) {
         (ReportSelection::Statement(selection), ReportOutput::Statement(statement)) => (
             StatementPartition::ByType(&selection.definition),
             statement.as_ref(),
             Some(ReportOutput::Statement),
+            true,
         ),
         (
             ReportSelection::FunctionalStatement(selection),
@@ -3175,6 +3239,7 @@ fn statement_chart_additions<V: Vfs + Clone>(
             StatementPartition::ByType(&selection.definition),
             statement.as_ref(),
             Some(ReportOutput::FunctionalStatement),
+            false,
         ),
         (
             ReportSelection::RegulatorySchedule(selection),
@@ -3183,11 +3248,13 @@ fn statement_chart_additions<V: Vfs + Clone>(
             StatementPartition::ByCode(&selection.schedule.statement_definition),
             statement.as_ref(),
             Some(ReportOutput::RegulatorySchedule),
+            true,
         ),
         (ReportSelection::CustomStatement(selection), ReportOutput::CustomStatement(report)) => (
             StatementPartition::ByCode(&selection.definition),
             &report.statement,
             None,
+            !selection.functional,
         ),
         _ => return Ok(Ok((None, BTreeSet::new()))),
     };
@@ -3240,18 +3307,39 @@ fn statement_chart_additions<V: Vfs + Clone>(
                     12
                     | 14..=22
                     | fa_journal::dimension::SCHEMA_CHANGE_DIMENSION_CONSTRAINT
-                    | fa_journal::acquisition_allocation::SCHEMA_CHANGE_ACQUISITION_ALLOCATION
-                    | fa_model::SCHEMA_CHANGE_UNIT_REGISTER,
+                    | fa_journal::acquisition_allocation::SCHEMA_CHANGE_ACQUISITION_ALLOCATION,
                 ..
             }) => {
                 // Closing and FX routes, native subledger designations,
                 // account roles, dimension values, requirements, closes and
-                // constraints, Canon rule versions, lot policies, asset
-                // schedules and unit registrations change no account
-                // membership. Validate the complete canonical chart history
-                // before treating one as an unrelated control; a malformed
-                // control is not skippable.
+                // constraints, Canon rule versions, lot policies and asset
+                // schedules change no account membership. Validate the
+                // complete canonical chart history before treating one as an
+                // unrelated control; a malformed control is not skippable.
                 fa_journal::chart::read_at(db, book, journal.through_seq)?;
+                continue;
+            }
+            Some(ControlPayload::SchemaChange {
+                kind: fa_model::SCHEMA_CHANGE_UNIT_REGISTER,
+                ..
+            }) => {
+                // Validate both the canonical chart history and the complete
+                // unit-evolution chain before trusting this control. Native
+                // statements emit zero-valued lines for every registered book
+                // unit, so a later unit addition or precision version changes
+                // HEAD's output and supersedes the certificate (just like a
+                // covered chart install). Functional statements emit only the
+                // functional unit and stay Current.
+                fa_journal::chart::read_at(db, book, journal.through_seq)?;
+                fa_journal::read_unit_evolution_at(
+                    db,
+                    book.book_id,
+                    &book.units,
+                    journal.through_seq,
+                )?;
+                if is_native_statement {
+                    chart_entries.insert(leaf.vid);
+                }
                 continue;
             }
             _ => {
@@ -3781,6 +3869,7 @@ impl AccountMetadata {
 fn consolidation_control_selected(
     effective_through: DateDay,
     entity_codes: &BTreeMap<Id128, String>,
+    functional: bool,
     control: Option<&ControlPayload>,
 ) -> Result<bool, BookError> {
     let Some(ControlPayload::SchemaChange {
@@ -3794,6 +3883,11 @@ fn consolidation_control_selected(
         // Chart membership and lifecycle controls remain relevant: even a
         // zero balance account can change the statements' mandatory mapping.
         1..=4 => Ok(true),
+        // Native consolidations render zero-valued lines for every registered
+        // book unit, so a later unit registration or precision version changes
+        // HEAD's output and supersedes the certificate. Functional
+        // consolidations emit only the group base unit and remain Current.
+        fa_model::SCHEMA_CHANGE_UNIT_REGISTER => Ok(!functional),
         fa_model::rea::SCHEMA_CHANGE_RECORD_RELATIONSHIP => {
             let relationship =
                 fa_model::RelationshipSpec::decode(canonical_bytes).map_err(|error| {
@@ -3844,6 +3938,7 @@ pub(crate) fn selected(
             ) => consolidation_control_selected(
                 report.effective_through,
                 &report.entity_codes,
+                false,
                 entry.proposal.control.as_ref(),
             ),
             (
@@ -3853,6 +3948,7 @@ pub(crate) fn selected(
             ) => consolidation_control_selected(
                 report.group.effective_through,
                 &report.group.entity_codes,
+                true,
                 entry.proposal.control.as_ref(),
             ),
             // A value created under the reported one: its rerun folds it.
