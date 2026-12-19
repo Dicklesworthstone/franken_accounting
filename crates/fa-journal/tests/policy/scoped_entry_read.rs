@@ -585,52 +585,11 @@ fn entities_and_dimensions_caveats_enforce_post_approval_metadata_read_and_forge
     use fa_journal::policy::{
         ApprovalRequest, admit_account_scoped_reads, record_approval, record_approval_for,
     };
-    use fa_journal::rea::create_legal_entity;
-    use fa_model::{
-        LEGAL_ENTITY_DIMENSION, LegalEntityFullSpec, dimension_value_vid, entity_value_vid,
-    };
+    use fa_model::{LEGAL_ENTITY_DIMENSION, dimension_value_vid, entity_value_vid};
 
-    let mut h = harness();
+    // 1. Create a multi-entity book (US, EU declared at genesis) and cost_center values (ENG, OPS).
+    let mut h = harness_with_entities(vec![("US", "US Operating Co"), ("EU", "EU Operating GmbH")]);
     let schema_cap = human(ALICE, &["schema_change"]);
-    let day = DateDay::from_ymd(2026, 3, 15).unwrap();
-
-    // 1. Register real LegalEntities (US, EU) and cost_center dimension values (ENG, OPS).
-    for (code, name, jurisdiction) in [
-        ("US", "US Operating Co", "US"),
-        ("EU", "EU Operating GmbH", "DE"),
-    ] {
-        let spec = LegalEntityFullSpec {
-            code: code.into(),
-            name: name.into(),
-            jurisdiction: jurisdiction.into(),
-            functional_unit: h.usd,
-            formed: Some(DateDay::from_ymd(2020, 1, 1).unwrap()),
-            dissolved: None,
-            external_ids: Vec::new(),
-        };
-        let desc = h.period_description();
-        let ctx = h.ctx();
-        let db = &mut h.db;
-        let book = &h.book;
-        let key = format!("le-{code}");
-        h.runtime
-            .block_on(async {
-                create_legal_entity(
-                    db,
-                    &ctx,
-                    book,
-                    &spec,
-                    ALICE,
-                    day,
-                    key.as_bytes(),
-                    desc,
-                    &schema_cap,
-                )
-                .await
-            })
-            .unwrap()
-            .unwrap();
-    }
     for (code, name) in [("ENG", "Engineering"), ("OPS", "Operations")] {
         let spec = DimensionValueSpec {
             dimension: "cost_center".into(),
@@ -669,27 +628,42 @@ fn entities_and_dimensions_caveats_enforce_post_approval_metadata_read_and_forge
     let eng_vid = dimension_value_vid(h.book.book_id, "cost_center", "ENG");
     let ops_vid = dimension_value_vid(h.book.book_id, "cost_center", "OPS");
 
-    let make_tagged =
-        |h: &Harness, key: &[u8], leg0_dims: Vec<(u32, VId)>, leg1_dims: Vec<(u32, VId)>| {
-            let mut prop = h.proposal(PREPARER, 1_000, key, EntryClass::ORIGINAL);
-            let mut d0 = leg0_dims;
-            d0.sort();
-            let mut d1 = leg1_dims;
-            d1.sort();
-            prop.legs[0].dimension_set = d0;
-            prop.legs[1].dimension_set = d1;
-            prop
-        };
+    let make_tagged = |h: &Harness, key: &[u8], dims: Vec<(u32, VId)>| {
+        let mut prop = h.proposal(PREPARER, 1_000, key, EntryClass::ORIGINAL);
+        let mut sorted = dims;
+        sorted.sort();
+        prop.legs[0].dimension_set = sorted.clone();
+        prop.legs[1].dimension_set = sorted;
+        prop
+    };
 
-    let us_eng_dims = vec![(LEGAL_ENTITY_DIMENSION, us_vid), (cc_id, eng_vid)];
-    let eu_eng_dims = vec![(LEGAL_ENTITY_DIMENSION, eu_vid), (cc_id, eng_vid)];
-    let us_ops_dims = vec![(LEGAL_ENTITY_DIMENSION, us_vid), (cc_id, ops_vid)];
+    let mut us_eng_dims = vec![(LEGAL_ENTITY_DIMENSION, us_vid), (cc_id, eng_vid)];
+    us_eng_dims.sort();
+    let mut eu_eng_dims = vec![(LEGAL_ENTITY_DIMENSION, eu_vid), (cc_id, eng_vid)];
+    eu_eng_dims.sort();
+    let mut us_ops_dims = vec![(LEGAL_ENTITY_DIMENSION, us_vid), (cc_id, ops_vid)];
+    us_ops_dims.sort();
+    let us_only_dims = vec![(LEGAL_ENTITY_DIMENSION, us_vid)];
 
-    let prop_us_eng = make_tagged(&h, b"dim-us-eng", us_eng_dims.clone(), us_eng_dims.clone());
-    let prop_eu_eng = make_tagged(&h, b"dim-eu-eng", eu_eng_dims.clone(), eu_eng_dims.clone());
-    let prop_us_ops = make_tagged(&h, b"dim-us-ops", us_ops_dims.clone(), us_ops_dims.clone());
-    let prop_mixed = make_tagged(&h, b"dim-mixed", us_eng_dims.clone(), eu_eng_dims.clone());
+    let prop_us_eng = make_tagged(&h, b"dim-us-eng", us_eng_dims.clone());
+    let prop_eu_eng = make_tagged(&h, b"dim-eu-eng", eu_eng_dims.clone());
+    let prop_us_ops = make_tagged(&h, b"dim-us-ops", us_ops_dims);
+    let prop_missing_cc = make_tagged(&h, b"dim-missing-cc", us_only_dims);
     let prop_untagged = h.proposal(PREPARER, 1_000, b"dim-untagged", EntryClass::ORIGINAL);
+
+    // Balanced 4-leg multi-entity entry (2 balanced US legs + 2 balanced EU legs):
+    // legal under FA-INV-01.per-entity, but crosses `entities = ["US"]` scope.
+    let mut prop_mixed = h.proposal(PREPARER, 1_000, b"dim-mixed", EntryClass::ORIGINAL);
+    let mut leg_us_d = LegPayload::simple(Side::Debit, h.rent, Amount::new(h.usd, 1_000));
+    leg_us_d.dimension_set = us_eng_dims.clone();
+    let mut leg_us_c = LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, 1_000));
+    leg_us_c.dimension_set = us_eng_dims.clone();
+    let mut leg_eu_d = LegPayload::simple(Side::Debit, h.rent, Amount::new(h.usd, 1_000));
+    leg_eu_d.dimension_set = eu_eng_dims.clone();
+    let mut leg_eu_c = LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, 1_000));
+    leg_eu_c.dimension_set = eu_eng_dims;
+    prop_mixed.legs = vec![leg_us_d, leg_us_c, leg_eu_d, leg_eu_c];
+    prop_mixed.unit_totals = EntryPayload::fold_unit_totals(&prop_mixed.legs).unwrap();
 
     // 2. Posting under entity + dimension scope: admits (US, ENG), refuses all others with zero writes.
     let cap_us_eng = human(PREPARER, &["post", "read"])
@@ -717,8 +691,13 @@ fn entities_and_dimensions_caveats_enforce_post_approval_metadata_read_and_forge
             "`entities`",
         ),
         (
-            "missing entity/dimension",
-            prop_untagged.clone(),
+            "missing required dimension",
+            prop_missing_cc.clone(),
+            "`dimensions`",
+        ),
+        (
+            "untagged pre-accounting refusal",
+            prop_untagged,
             "`entities`",
         ),
     ] {
@@ -741,9 +720,9 @@ fn entities_and_dimensions_caveats_enforce_post_approval_metadata_read_and_forge
 
     // Commit the out-of-scope entries under unrestricted controller authority for read-scope checks.
     let eu_eng_ref = h.commit(prop_eu_eng.clone(), controller());
-    let us_ops_ref = h.commit(prop_us_ops.clone(), controller());
-    let mixed_ref = h.commit(prop_mixed.clone(), controller());
-    let untagged_ref = h.commit(prop_untagged, controller());
+    let us_ops_ref = h.commit(prop_us_ops, controller());
+    let mixed_ref = h.commit(prop_mixed, controller());
+    let missing_cc_ref = h.commit(prop_missing_cc, controller());
 
     // 3. Whole-book read & account-subtree read refuse entity/dimension-scoped tokens before observation.
     let acc_and_ent = human(PREPARER, &["read"])
@@ -769,7 +748,7 @@ fn entities_and_dimensions_caveats_enforce_post_approval_metadata_read_and_forge
         assert_eq!((r2.code, r2.exit), ("FA-REF-011", exit::SAFETY));
     }
 
-    // 4. Scoped head read admits (US, ENG) intact and hides EU, OPS, mixed, and untagged entries.
+    // 4. Scoped head read admits (US, ENG) intact and hides EU, OPS, mixed, and missing-cc entries.
     let expected = read_entry(&h.db, posted_us_eng.vid).unwrap();
     assert_eq!(
         read_scoped(&mut h, &cap_us_eng, posted_us_eng.vid)
@@ -781,7 +760,7 @@ fn entities_and_dimensions_caveats_enforce_post_approval_metadata_read_and_forge
         eu_eng_ref.vid,
         us_ops_ref.vid,
         mixed_ref.vid,
-        untagged_ref.vid,
+        missing_cc_ref.vid,
     ] {
         assert_invisible(&mut h, &cap_us_eng, hidden);
     }
@@ -816,7 +795,7 @@ fn entities_and_dimensions_caveats_enforce_post_approval_metadata_read_and_forge
         .unwrap()
         .for_dimensions(&[("cost_center", &["ENG"][..])])
         .unwrap();
-    let prop_approve_ok = make_tagged(&h, b"dim-approve-ok", us_eng_dims.clone(), us_eng_dims);
+    let prop_approve_ok = make_tagged(&h, b"dim-approve-ok", us_eng_dims);
     let opaque_refusal = {
         let ctx = h.ctx();
         let db = &mut h.db;

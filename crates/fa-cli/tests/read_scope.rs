@@ -4314,23 +4314,30 @@ fn account_subtree_token_serves_certified_period_activity_and_replays_cli_and_re
 
 #[test]
 fn entities_and_dimensions_tokens_issue_show_admitted_entries_and_refuse_outside_scope() {
-    let f = Fixture::new();
-
-    // 1. Add legal entities (US, EU) and cost_center dimension values (ENG, OPS).
-    for (code, name, jur) in [
-        ("US", "US Operating Co", "US"),
-        ("EU", "EU Operating GmbH", "DE"),
-    ] {
-        let path = format!("entity-{code}.json");
-        std::fs::write(
-            f.dir.join(&path),
-            format!(
-                r#"{{"code":"{code}","name":"{name}","jurisdiction":"{jur}","functional_unit":"USD","formed":"2020-01-01","dissolved":null,"external_ids":[]}}"#
-            ),
-        )
-        .unwrap();
-        f.ok(&["entity", "add", &path]);
-    }
+    // 1. Create a multi-entity book (US, EU declared at genesis) and cost_center values (ENG, OPS).
+    let f = Fixture {
+        dir: temporary(),
+        march: Json::Null,
+        april: Json::Null,
+    };
+    f.ok(&[
+        "book",
+        "create",
+        "--name",
+        "Entity dimension scope",
+        "--entity",
+        "US:US Operating Co",
+        "--entity",
+        "EU:EU Operating GmbH",
+    ]);
+    std::fs::write(
+        f.dir.join("chart.json"),
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","leaf":true,"unit":"USD"}]}"#,
+    )
+    .unwrap();
+    f.ok(&["chart", "import", "chart.json"]);
+    f.ok(&["period", "create", "--fiscal-year", "2026"]);
+    f.ok(&["period", "open", "FY2026-P03"]);
     f.ok(&[
         "dimension",
         "add",
@@ -4364,22 +4371,39 @@ fn entities_and_dimensions_tokens_issue_show_admitted_entries_and_refuse_outside
     ]);
     let evidence = text(data(&doc), "oid").to_string();
 
-    let post_tagged = |key: &str, ent0: &str, cc0: &str, ent1: &str, cc1: &str| -> String {
+    let post_tagged = |key: &str, ent: &str, cc: &str| -> String {
         let name = format!("{key}.json");
         std::fs::write(
             f.dir.join(&name),
             format!(
-                r#"{{"idempotency_key":"{key}","effective_date":"2026-03-15","legs":[{{"side":"debit","account":"1000","amount":"10.00 USD","entity":"{ent0}","dimensions":{{"cost_center":"{cc0}"}}}},{{"side":"credit","account":"4000","amount":"10.00 USD","entity":"{ent1}","dimensions":{{"cost_center":"{cc1}"}}}}]}}"#
+                r#"{{"idempotency_key":"{key}","effective_date":"2026-03-15","legs":[{{"side":"debit","account":"1000","amount":"10.00 USD","entity":"{ent}","dimensions":{{"cost_center":"{cc}"}}}},{{"side":"credit","account":"4000","amount":"10.00 USD","entity":"{ent}","dimensions":{{"cost_center":"{cc}"}}}}]}}"#
             ),
         )
         .unwrap();
         let posted = f.ok(&["post", "--intent", &name, "--evidence", &evidence]);
         text(data(&posted), "vid").to_string()
     };
-    let vid_us_eng = post_tagged("cli-us-eng", "US", "ENG", "US", "ENG");
-    let vid_eu_eng = post_tagged("cli-eu-eng", "EU", "ENG", "EU", "ENG");
-    let vid_us_ops = post_tagged("cli-us-ops", "US", "OPS", "US", "OPS");
-    let vid_mixed = post_tagged("cli-mixed-ent", "US", "ENG", "EU", "ENG");
+    let vid_us_eng = post_tagged("cli-us-eng", "US", "ENG");
+    let vid_eu_eng = post_tagged("cli-eu-eng", "EU", "ENG");
+    let vid_us_ops = post_tagged("cli-us-ops", "US", "OPS");
+
+    // Balanced 4-leg multi-entity entry (balanced per entity for FA-INV-01.per-entity).
+    std::fs::write(
+        f.dir.join("cli-mixed-ent.json"),
+        r#"{"idempotency_key":"cli-mixed-ent","effective_date":"2026-03-15","legs":[{"side":"debit","account":"1000","amount":"10.00 USD","entity":"US","dimensions":{"cost_center":"ENG"}},{"side":"credit","account":"4000","amount":"10.00 USD","entity":"US","dimensions":{"cost_center":"ENG"}},{"side":"debit","account":"1000","amount":"10.00 USD","entity":"EU","dimensions":{"cost_center":"ENG"}},{"side":"credit","account":"4000","amount":"10.00 USD","entity":"EU","dimensions":{"cost_center":"ENG"}}]}"#,
+    )
+    .unwrap();
+    let vid_mixed = text(
+        data(&f.ok(&[
+            "post",
+            "--intent",
+            "cli-mixed-ent.json",
+            "--evidence",
+            &evidence,
+        ])),
+        "vid",
+    )
+    .to_string();
 
     // 2. CLI issuance with --entity and --dimension; verify capability show JSON + syntax guards.
     let (us_tok, us_commit) = f.issue("ent-us-reader", &["--entity", "US"]);

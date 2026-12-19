@@ -393,6 +393,10 @@ fn period_cap() -> Capability {
 }
 
 fn harness() -> Harness {
+    harness_with_entities(Vec::new())
+}
+
+fn harness_with_entities(entities: Vec<(&str, &str)>) -> Harness {
     let runtime = RuntimeBuilder::new().build().expect("runtime");
     let root = runtime.request_cx_with_budget(Budget::INFINITE);
     let ctx = PurposeContexts::narrow_runtime_root(&root);
@@ -414,7 +418,14 @@ fn harness() -> Harness {
         base_unit: usd,
         calendar: calendar.clone(),
         time_zone_policy: None,
-        entities: Vec::new(),
+        entities: entities
+            .into_iter()
+            .map(|(code, name)| LegalEntitySpec {
+                code: code.into(),
+                name: name.into(),
+                functional_unit: usd,
+            })
+            .collect(),
         opening_date: None,
     };
     let symbols = SymbolTable::compiled();
