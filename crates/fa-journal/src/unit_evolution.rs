@@ -27,6 +27,7 @@ use fa_model::{
     entry_vid, unit_vid,
 };
 use fa_money::{RoundingLaw, Unit, UnitId, UnitKind, UnitRegistry};
+use fa_policy::Capability;
 use fa_time::DateDay;
 use fgdb::{Database, VertexRow, WriteBatch, WriteMismatchPolicy, WriteTxnError};
 use fgdb_types::context::PurposeContexts;
@@ -34,7 +35,6 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
 use crate::chart::{admit_schema_change, schema_control_proposal};
 use crate::genesis::BookContext;
-use crate::policy::Capability;
 use crate::refusal::{KernelError, Outcome, Refusal, Why, code, exit};
 use crate::rows::{book_root, bytes, edge_id, int, prop, scalar_bytes, scalar_text, text};
 
@@ -1246,7 +1246,7 @@ async fn commit_unit_evolution<V: Vfs + Clone>(
         root,
         property::UNIT_TABLE_DIGEST,
         witnessed_digest,
-        Some(scalar_bytes("unit_table_digest", next_digest.to_vec())?),
+        scalar_bytes("unit_table_digest", next_digest.to_vec())?,
         WriteMismatchPolicy::AbortWrite,
     );
 

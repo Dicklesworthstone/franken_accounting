@@ -4235,7 +4235,8 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
         Some("closing_reviewed"),
         "{close_review}"
     );
-    let close_residuals = arr(&doc(&close_review), "residuals");
+    let close_data = doc(&close_review);
+    let close_residuals = arr(&close_data, "residuals");
     assert_eq!(close_residuals.len(), 2, "{close_review}");
     let v0_res = close_residuals
         .iter()

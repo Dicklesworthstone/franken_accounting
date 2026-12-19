@@ -484,7 +484,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         let head = match query.with_restriction(|| {
             fa_journal::policy::current_at(&self.db, &self.context, capability)
         })? {
-            Ok(head) => head,
+            Ok(current) => current.at(),
             Err(refusal) => return Ok(Err(refusal)),
         };
         let at = known_at.unwrap_or(head);
