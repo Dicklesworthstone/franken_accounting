@@ -928,7 +928,7 @@ fn differential_whole_entry_visibility_agrees_with_reference_oracle_across_gener
             dimension: dim.into(),
             code: code.into(),
             name: name.into(),
-            parent_code: None,
+            parent: None,
             valid_from: None,
             valid_to: None,
         };
