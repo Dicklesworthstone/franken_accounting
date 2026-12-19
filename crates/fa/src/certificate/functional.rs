@@ -8,6 +8,7 @@
 use super::*;
 use fa_journal::evidence::{DocumentRecord, Storage, document_vid};
 use fa_journal::fx::{RATE_DOCUMENT_KIND, RATE_EVIDENCE_ROLE};
+use fa_journal::rows::text;
 
 pub(crate) fn verify_sources<V: Vfs + Clone>(
     db: &Database<V>,
