@@ -1288,172 +1288,172 @@ fn differential_whole_entry_visibility_agrees_with_reference_oracle_across_gener
         let mut cap = human(PREPARER, &["read"]);
         let mut scope = EntryScope::default();
 
-        // 1. Accounts caveat (including summary root `6100` -> expands to {6100, 6110, 6120}).
-        match next_u64() % 6 {
-            0 => {}
-            1 => {
-                cap = cap.for_accounts(&["6100"]).unwrap();
-                scope.accounts = Some(
-                    ["6100", "6110", "6120"]
-                        .into_iter()
-                        .map(Into::into)
-                        .collect(),
-                );
-            }
-            2 => {
-                cap = cap.for_accounts(&["1000", "6000"]).unwrap();
-                scope.accounts = Some(["1000", "6000"].into_iter().map(Into::into).collect());
-            }
-            3 => {
-                cap = cap.for_accounts(&["6100", "1000"]).unwrap();
-                scope.accounts = Some(
-                    ["6100", "6110", "6120", "1000"]
-                        .into_iter()
-                        .map(Into::into)
-                        .collect(),
-                );
-            }
-            4 => {
-                cap = cap.for_accounts(&["6110"]).unwrap();
-                scope.accounts = Some(["6110"].into_iter().map(Into::into).collect());
-            }
-            _ => {
-                cap = cap.for_accounts(&["1000", "6000", "6100"]).unwrap();
-                scope.accounts = Some(
-                    ["1000", "6000", "6100", "6110", "6120"]
-                        .into_iter()
-                        .map(Into::into)
-                        .collect(),
-                );
-            }
-        }
-
-        // 2. Entities caveat (tag 14).
-        match next_u64() % 4 {
-            0 => {}
-            1 => {
-                cap = cap.for_entities(&["US"]).unwrap();
-                scope.entities = Some(["US".into()].into_iter().collect());
-            }
-            2 => {
-                cap = cap.for_entities(&["EU"]).unwrap();
-                scope.entities = Some(["EU".into()].into_iter().collect());
-            }
-            _ => {
-                cap = cap.for_entities(&["US", "EU"]).unwrap();
-                scope.entities = Some(["US".into(), "EU".into()].into_iter().collect());
+        // 1. Accounts caveat (~50% present; summary root `6100` expands to {6100, 6110, 6120}).
+        if next_u64() & 1 == 1 {
+            match next_u64() % 5 {
+                0 => {
+                    cap = cap.for_accounts(&["6100"]).unwrap();
+                    scope.accounts = Some(
+                        ["6100", "6110", "6120"]
+                            .into_iter()
+                            .map(Into::into)
+                            .collect(),
+                    );
+                }
+                1 => {
+                    cap = cap.for_accounts(&["1000", "6000"]).unwrap();
+                    scope.accounts = Some(["1000", "6000"].into_iter().map(Into::into).collect());
+                }
+                2 => {
+                    cap = cap.for_accounts(&["6100", "1000"]).unwrap();
+                    scope.accounts = Some(
+                        ["6100", "6110", "6120", "1000"]
+                            .into_iter()
+                            .map(Into::into)
+                            .collect(),
+                    );
+                }
+                3 => {
+                    cap = cap.for_accounts(&["6110"]).unwrap();
+                    scope.accounts = Some(["6110"].into_iter().map(Into::into).collect());
+                }
+                _ => {
+                    cap = cap.for_accounts(&["1000", "6000", "6100"]).unwrap();
+                    scope.accounts = Some(
+                        ["1000", "6000", "6100", "6110", "6120"]
+                            .into_iter()
+                            .map(Into::into)
+                            .collect(),
+                    );
+                }
             }
         }
 
-        // 3. Dimensions caveat (tag 15) over cost_center and/or project.
-        let mut dim_entries: Vec<(&str, &[&str])> = Vec::new();
-        let mut dim_oracle: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        match next_u64() % 4 {
-            0 => {}
-            1 => {
-                dim_entries.push(("cost_center", &["ENG"][..]));
-                dim_oracle.insert("cost_center".into(), ["ENG".into()].into_iter().collect());
-            }
-            2 => {
-                dim_entries.push(("cost_center", &["OPS"][..]));
-                dim_oracle.insert("cost_center".into(), ["OPS".into()].into_iter().collect());
-            }
-            _ => {
-                dim_entries.push(("cost_center", &["ENG", "OPS"][..]));
-                dim_oracle.insert(
-                    "cost_center".into(),
-                    ["ENG".into(), "OPS".into()].into_iter().collect(),
-                );
+        // 2. Entities caveat (tag 14, ~50% present).
+        if next_u64() & 1 == 1 {
+            match next_u64() % 3 {
+                0 => {
+                    cap = cap.for_entities(&["US"]).unwrap();
+                    scope.entities = Some(["US".into()].into_iter().collect());
+                }
+                1 => {
+                    cap = cap.for_entities(&["EU"]).unwrap();
+                    scope.entities = Some(["EU".into()].into_iter().collect());
+                }
+                _ => {
+                    cap = cap.for_entities(&["US", "EU"]).unwrap();
+                    scope.entities = Some(["US".into(), "EU".into()].into_iter().collect());
+                }
             }
         }
-        match next_u64() % 4 {
-            0 => {}
-            1 => {
-                dim_entries.push(("project", &["ALPHA"][..]));
-                dim_oracle.insert("project".into(), ["ALPHA".into()].into_iter().collect());
+
+        // 3. Dimensions caveat (tag 15, ~50% present overall, selecting cost_center and/or project).
+        if next_u64() & 1 == 1 {
+            let mut dim_entries: Vec<(&str, &[&str])> = Vec::new();
+            let mut dim_oracle: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let which = next_u64() % 3;
+            if which == 0 || which == 2 {
+                match next_u64() % 3 {
+                    0 => {
+                        dim_entries.push(("cost_center", &["ENG"][..]));
+                        dim_oracle
+                            .insert("cost_center".into(), ["ENG".into()].into_iter().collect());
+                    }
+                    1 => {
+                        dim_entries.push(("cost_center", &["OPS"][..]));
+                        dim_oracle
+                            .insert("cost_center".into(), ["OPS".into()].into_iter().collect());
+                    }
+                    _ => {
+                        dim_entries.push(("cost_center", &["ENG", "OPS"][..]));
+                        dim_oracle.insert(
+                            "cost_center".into(),
+                            ["ENG".into(), "OPS".into()].into_iter().collect(),
+                        );
+                    }
+                }
             }
-            2 => {
-                dim_entries.push(("project", &["BETA"][..]));
-                dim_oracle.insert("project".into(), ["BETA".into()].into_iter().collect());
+            if which == 1 || which == 2 {
+                match next_u64() % 3 {
+                    0 => {
+                        dim_entries.push(("project", &["ALPHA"][..]));
+                        dim_oracle.insert("project".into(), ["ALPHA".into()].into_iter().collect());
+                    }
+                    1 => {
+                        dim_entries.push(("project", &["BETA"][..]));
+                        dim_oracle.insert("project".into(), ["BETA".into()].into_iter().collect());
+                    }
+                    _ => {
+                        dim_entries.push(("project", &["ALPHA", "BETA"][..]));
+                        dim_oracle.insert(
+                            "project".into(),
+                            ["ALPHA".into(), "BETA".into()].into_iter().collect(),
+                        );
+                    }
+                }
             }
-            _ => {
-                dim_entries.push(("project", &["ALPHA", "BETA"][..]));
-                dim_oracle.insert(
-                    "project".into(),
-                    ["ALPHA".into(), "BETA".into()].into_iter().collect(),
-                );
-            }
-        }
-        if !dim_entries.is_empty() {
             cap = cap.for_dimensions(&dim_entries).unwrap();
             scope.dimensions = Some(dim_oracle);
         }
 
-        // 4. Periods caveat (tag 4).
-        match next_u64() % 4 {
-            0 => {}
-            1 => {
-                cap = cap.for_periods(&["FY2026-P03"]).unwrap();
-                scope.periods = Some(["FY2026-P03".into()].into_iter().collect());
-            }
-            2 => {
-                cap = cap.for_periods(&["FY2026-P04"]).unwrap();
-                scope.periods = Some(["FY2026-P04".into()].into_iter().collect());
-            }
-            _ => {
-                cap = cap.for_periods(&["FY2026-P03", "FY2026-P04"]).unwrap();
-                scope.periods = Some(
-                    ["FY2026-P03".into(), "FY2026-P04".into()]
-                        .into_iter()
-                        .collect(),
-                );
-            }
-        }
-
-        // 5. Effective-through bound (tag 5).
-        match next_u64() % 4 {
-            0 => {}
-            1 => {
-                let d = DateDay::from_ymd(2026, 3, 17).unwrap();
-                cap = cap.effective_through(d);
-                scope.effective_through = Some(d);
-            }
-            2 => {
-                let d = DateDay::from_ymd(2026, 3, 31).unwrap();
-                cap = cap.effective_through(d);
-                scope.effective_through = Some(d);
-            }
-            _ => {
-                let d = DateDay::from_ymd(2026, 4, 15).unwrap();
-                cap = cap.effective_through(d);
-                scope.effective_through = Some(d);
+        // 4. Periods caveat (tag 4, ~50% present).
+        if next_u64() & 1 == 1 {
+            match next_u64() % 3 {
+                0 => {
+                    cap = cap.for_periods(&["FY2026-P03"]).unwrap();
+                    scope.periods = Some(["FY2026-P03".into()].into_iter().collect());
+                }
+                1 => {
+                    cap = cap.for_periods(&["FY2026-P04"]).unwrap();
+                    scope.periods = Some(["FY2026-P04".into()].into_iter().collect());
+                }
+                _ => {
+                    cap = cap.for_periods(&["FY2026-P03", "FY2026-P04"]).unwrap();
+                    scope.periods = Some(
+                        ["FY2026-P03".into(), "FY2026-P04".into()]
+                            .into_iter()
+                            .collect(),
+                    );
+                }
             }
         }
 
-        // 6. EntryClass caveat (tag 11).
-        match next_u64() % 5 {
-            0 => {}
-            1 => {
-                cap = cap.for_classes(&[EntryClass::ORIGINAL]).unwrap();
-                scope.classes = Some(["Original".into()].into_iter().collect());
-            }
-            2 => {
-                cap = cap.for_classes(&[EntryClass::ADJUSTING]).unwrap();
-                scope.classes = Some(["Adjusting".into()].into_iter().collect());
-            }
-            3 => {
-                cap = cap.for_classes(&[EntryClass::SCHEMA_CONTROL]).unwrap();
-                scope.classes = Some(["SchemaControl".into()].into_iter().collect());
-            }
-            _ => {
-                cap = cap
-                    .for_classes(&[EntryClass::ORIGINAL, EntryClass::ADJUSTING])
-                    .unwrap();
-                scope.classes = Some(
-                    ["Original".into(), "Adjusting".into()]
-                        .into_iter()
-                        .collect(),
-                );
+        // 5. Effective-through bound (tag 5, ~50% present).
+        if next_u64() & 1 == 1 {
+            let d = match next_u64() % 3 {
+                0 => DateDay::from_ymd(2026, 3, 17).unwrap(),
+                1 => DateDay::from_ymd(2026, 3, 31).unwrap(),
+                _ => DateDay::from_ymd(2026, 4, 15).unwrap(),
+            };
+            cap = cap.effective_through(d);
+            scope.effective_through = Some(d);
+        }
+
+        // 6. EntryClass caveat (tag 11, ~50% present).
+        if next_u64() & 1 == 1 {
+            match next_u64() % 4 {
+                0 => {
+                    cap = cap.for_classes(&[EntryClass::ORIGINAL]).unwrap();
+                    scope.classes = Some(["Original".into()].into_iter().collect());
+                }
+                1 => {
+                    cap = cap.for_classes(&[EntryClass::ADJUSTING]).unwrap();
+                    scope.classes = Some(["Adjusting".into()].into_iter().collect());
+                }
+                2 => {
+                    cap = cap.for_classes(&[EntryClass::SCHEMA_CONTROL]).unwrap();
+                    scope.classes = Some(["SchemaControl".into()].into_iter().collect());
+                }
+                _ => {
+                    cap = cap
+                        .for_classes(&[EntryClass::ORIGINAL, EntryClass::ADJUSTING])
+                        .unwrap();
+                    scope.classes = Some(
+                        ["Original".into(), "Adjusting".into()]
+                            .into_iter()
+                            .collect(),
+                    );
+                }
             }
         }
 
@@ -1576,15 +1576,21 @@ fn differential_whole_entry_visibility_agrees_with_reference_oracle_across_gener
         }
     }
 
-    // Non-vacuity floor: every outcome branch must actually fire across the 128 generated scopes.
-    assert!(admitted_pairs > 0, "seed={SEED:#x}: zero admitted pairs");
-    assert!(hidden_pairs > 0, "seed={SEED:#x}: zero hidden pairs");
+    // Non-vacuity floor: every outcome branch must fire substantially across the 128 generated scopes.
     assert!(
-        known_at_refusals > 0,
-        "seed={SEED:#x}: zero known_at refusals"
+        admitted_pairs >= 50,
+        "seed={SEED:#x}: too few admitted pairs ({admitted_pairs})"
     );
     assert!(
-        whole_book_refusals > 0 && whole_book_admits > 0,
+        hidden_pairs >= 400,
+        "seed={SEED:#x}: too few hidden pairs ({hidden_pairs})"
+    );
+    assert!(
+        known_at_refusals >= 10,
+        "seed={SEED:#x}: too few known_at refusals ({known_at_refusals})"
+    );
+    assert!(
+        whole_book_refusals >= 50 && whole_book_admits >= 4,
         "seed={SEED:#x}: whole-book admit={whole_book_admits} refuse={whole_book_refusals}"
     );
 
