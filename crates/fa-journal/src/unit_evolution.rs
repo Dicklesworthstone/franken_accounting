@@ -2097,11 +2097,7 @@ mod tests {
             principal_ref: PRINCIPAL,
             session_ref: None,
             evidence: vec![h.evidence.clone()],
-            supersession: vec![fa_model::Supersession {
-                target: hold_ref,
-                kind: fa_model::SupersessionKind::Resolves,
-                reason_code: 1,
-            }],
+            supersession: Vec::new(),
             pending: Some(fa_model::Pending {
                 timeout_ns: None,
                 resolution_of: Some(hold_ref),
