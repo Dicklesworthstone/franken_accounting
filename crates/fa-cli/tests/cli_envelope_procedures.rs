@@ -3897,6 +3897,7 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
             {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD"},
             {"code":"1400","name":"Bullion","type":"Asset","leaf":true,"unit":"any"},
             {"code":"3000","name":"Capital","type":"Equity","leaf":true,"unit":"any"},
+            {"code":"3100","name":"Retained Earnings","type":"Equity","leaf":true,"unit":"USD"},
             {"code":"4000","name":"Revenue","type":"Revenue","leaf":true,"unit":"USD"}
         ]}"#,
     );
@@ -4170,5 +4171,85 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
     assert_eq!(text(&conversions[0], "factor"), "100");
     assert_eq!(text(&conversions[0], "law"), "ExactPowerOfTen");
     assert_eq!(text(&conversions[0], "effective_from"), "2026-04-01");
+
+    // 11. Year-end close review across the USD@v0 -> USD@v1 cutover renders
+    // each residual's `base_net` in its exact native unit (`-100.00 USD@v0`
+    // and `-50.1234 USD@v1`, never mislabeling v1 mantissas as `USD@v0`).
+    let (code, out, err) = fa(Some(&book), &["period", "open", "FY2026-CLOSE", "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let (code, out, err) = fa(
+        Some(&book),
+        &[
+            "close",
+            "map",
+            "--route",
+            "4000:3100",
+            "--effective-from",
+            "2026-01-01",
+            "--key",
+            "routes-2026",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{out}\n{err}");
+    let wp_path = write(
+        &dir,
+        "close-wp.txt",
+        "Year-end closing workpaper across USD@v0 and USD@v1",
+    );
+    let (code, wp_out, err) = fa(
+        Some(&book),
+        &[
+            "document",
+            "add",
+            &wp_path,
+            "--kind",
+            "Workpaper",
+            "--grade",
+            "HumanUpload",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{wp_out}\n{err}");
+    let close_ev = text(&doc(&wp_out), "oid").to_string();
+    let (code, close_review, err) = fa(
+        Some(&book),
+        &[
+            "close",
+            "year-end",
+            "--fiscal-year",
+            "2026",
+            "--period",
+            "FY2026-CLOSE",
+            "--key",
+            "ye-2026-review",
+            "--evidence",
+            &close_ev,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{close_review}\n{err}");
+    assert_eq!(
+        field(&close_review, "event"),
+        Some("closing_reviewed"),
+        "{close_review}"
+    );
+    let close_residuals = arr(&doc(&close_review), "residuals");
+    assert_eq!(close_residuals.len(), 2, "{close_review}");
+    let v0_res = close_residuals
+        .iter()
+        .find(|r| text(r, "net") == "-100.00 USD@v0")
+        .unwrap_or_else(|| panic!("missing USD@v0 residual: {close_review}"));
+    assert_eq!(text(v0_res, "base_net"), "-100.00 USD@v0", "{close_review}");
+    let v1_res = close_residuals
+        .iter()
+        .find(|r| text(r, "net") == "-50.1234 USD@v1")
+        .unwrap_or_else(|| panic!("missing USD@v1 residual: {close_review}"));
+    assert_eq!(
+        text(v1_res, "base_net"),
+        "-50.1234 USD@v1",
+        "{close_review}"
+    );
     Ok(())
 }

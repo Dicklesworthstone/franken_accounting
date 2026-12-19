@@ -61,7 +61,11 @@ pub struct ClosingResidual {
     /// The exact original fund, never inferred from a route or another leg.
     pub fund: Option<VId>,
     pub net: i128,
-    /// Retained functional debit-minus-credit amount, in the book's base unit.
+    /// Unit of `base_net`: `spec.base_unit` for valued functional closes, and
+    /// `unit` for unvalued native closes (so precision versions such as
+    /// `USD@v1` are never mislabeled in `USD@v0` on review output).
+    pub base_unit: UnitId,
+    /// Retained functional debit-minus-credit amount, in [`Self::base_unit`].
     pub base_net: i128,
 }
 
@@ -755,7 +759,6 @@ fn validate_sources<V: Vfs + Clone>(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn append_pair(
     legs: &mut Vec<LegPayload>,
     chart: &ChartSnapshot,
@@ -1305,6 +1308,7 @@ fn observe<V: Vfs + Clone>(
             entity,
             fund,
             net: cell.total.native,
+            base_unit: if valued { spec.base_unit } else { unit },
             base_net: cell.total.base,
         });
         // Opposing valuation cohorts can cancel both measures. Such an

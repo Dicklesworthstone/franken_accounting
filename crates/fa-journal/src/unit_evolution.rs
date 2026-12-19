@@ -2192,6 +2192,21 @@ mod tests {
             ))
             .unwrap()
             .unwrap();
+        let close_wp = crate::evidence::Document {
+            book_id: h.book.book_id,
+            kind: 21, // Workpaper (required by evidence_policy.toml for Closing)
+            mime: "text/plain".into(),
+            grade: 3,
+            retrieved_by: PRINCIPAL,
+            bytes: b"FY2026 year-end close workpaper across USD@v0 and USD@v1".to_vec(),
+        };
+        let close_ev = close_wp.evidence_ref(1);
+        h.runtime
+            .block_on(crate::evidence::add_document(
+                &mut h.db, &cx, &h.book, &close_wp,
+            ))
+            .unwrap()
+            .unwrap();
         let prepared = crate::closing::prepare_year_end_close(
             &h.db,
             &cx,
@@ -2214,6 +2229,12 @@ mod tests {
             "closing must include USD@v1 legs: {:?}",
             prepared.legs
         );
+        for res in prepared.residuals() {
+            assert_eq!(
+                res.base_unit, res.unit,
+                "unvalued native close residual base_unit must match native unit: {res:?}"
+            );
+        }
         let close_day = prepared.closing_date();
         let close_template = EntryPayload {
             schema_minor: fa_model::entry::EXTENSIONS_MINOR,
@@ -2238,7 +2259,7 @@ mod tests {
             },
             principal_ref: PRINCIPAL,
             session_ref: None,
-            evidence: vec![h.evidence.clone()],
+            evidence: vec![close_ev],
             supersession: Vec::new(),
             pending: None,
             external_ids: Vec::new(),

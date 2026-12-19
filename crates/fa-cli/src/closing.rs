@@ -19,7 +19,7 @@ use fa_model::{
     ApprovalRef, EntryClass, EntryOrigin, EntryPayload, Id128, Oid, PeriodRef, account_vid,
     domain_digest,
 };
-use fa_money::{Amount, Side, UnitId};
+use fa_money::{Amount, Side};
 use fa_time::DateDay;
 use fgdb_types::{CommitSeq, VId};
 
@@ -451,7 +451,7 @@ fn show_routes(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     Ok(())
 }
 
-fn residuals(rows: &[ClosingResidual], base_unit: UnitId, book: &Book) -> Result<Json, Fail> {
+fn residuals(rows: &[ClosingResidual], book: &Book) -> Result<Json, Fail> {
     Ok(Json::Arr(
         rows.iter()
             .map(|row| {
@@ -480,7 +480,7 @@ fn residuals(rows: &[ClosingResidual], base_unit: UnitId, book: &Book) -> Result
                     (
                         "base_net",
                         s(render_amount(
-                            Amount::new(base_unit, row.base_net),
+                            Amount::new(row.base_unit, row.base_net),
                             &book.context().units,
                         )?),
                     ),
@@ -815,7 +815,7 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .proposal_digest()
             .map_err(|error| Fail::Internal(error.to_string()))?;
         let legs = leg_preview(intent.proposal(), &book, &capability)?;
-        let balances = residuals(prepared.residuals(), prepared.unit(), &book)?;
+        let balances = residuals(prepared.residuals(), &book)?;
         if let Some(path) = args.flag("--review-out") {
             write_review_file(&ctx.files, path, &bytes)?;
         }
@@ -1081,10 +1081,7 @@ pub(crate) fn verify_close(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .map_or(Json::Null, Json::Bool),
         ),
         ("needs_reclose", Json::Bool(verification.needs_reclose)),
-        (
-            "residuals",
-            residuals(&verification.residuals, verification.base_unit, &book)?,
-        ),
+        ("residuals", residuals(&verification.residuals, &book)?),
     ];
     if !verification.is_green() || verification.needs_reclose {
         return Err(Fail::Verification {
