@@ -877,3 +877,732 @@ fn entities_and_dimensions_caveats_enforce_post_approval_metadata_read_and_forge
     };
     assert!(matches!(ok_approval, Approved::Recorded { .. }));
 }
+
+/// Differential + zero-decode / zero-read probe for whole-entry visibility
+/// across all seven read-scope caveats (`accounts`, `entities`, `dimensions`,
+/// `periods`, `effective_through`, `classes`, `known_at_most`) against the
+/// independent `fa_reference::read_scope` oracle (`fa-0x0`, plan §14.2,
+/// `FA-INV-10.whole-entry`).
+#[test]
+fn differential_whole_entry_visibility_agrees_with_reference_oracle_across_generated_scopes() {
+    use fa_journal::dimension::{DimensionValueSpec, create_dimension_value};
+    use fa_journal::op_witness;
+    use fa_model::{LEGAL_ENTITY_DIMENSION, dimension_value_vid, entity_value_vid};
+    use fa_money::{Amount, Side};
+    use fa_reference::read_scope::{
+        EntryFootprint, EntryFootprintLeg, EntryScope, admit_whole_book_read, entry_visible_at_head,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const SEED: u64 = 0xFA00_0014_0015_2026;
+    const GENERATED_SCOPES: usize = 128;
+
+    let mut state = SEED;
+    let mut next_u64 = || -> u64 {
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    };
+
+    let mut h = harness_with_entities(vec![("US", "US Entity"), ("EU", "EU Entity")]);
+    let (a6110, a6120) = h.install_subtree();
+    // Open FY2026-P04 as well so entries span two distinct periods and dates.
+    {
+        let saved = std::mem::replace(&mut h.march, "FY2026-P04".into());
+        h.transition(PeriodTransition::Open, b"diff-open-april");
+        h.march = saved;
+    }
+
+    // Register cost_center (ENG, OPS) and project (ALPHA, BETA) dimension values.
+    let schema_cap = Capability::embedded(ALICE, &["schema_change"]).unwrap();
+    let mut control_vid = None;
+    for (dim, code, name) in [
+        ("cost_center", "ENG", "Engineering"),
+        ("cost_center", "OPS", "Operations"),
+        ("project", "ALPHA", "Alpha"),
+        ("project", "BETA", "Beta"),
+    ] {
+        let spec = DimensionValueSpec {
+            dimension: dim.into(),
+            code: code.into(),
+            name: name.into(),
+            parent_code: None,
+            valid_from: None,
+            valid_to: None,
+        };
+        let desc = h.period_description();
+        let ctx = h.ctx();
+        let db = &mut h.db;
+        let book = &h.book;
+        let key = format!("diff-dim-{dim}-{code}");
+        let recorded = h
+            .runtime
+            .block_on(async {
+                create_dimension_value(
+                    db,
+                    &ctx,
+                    book,
+                    &spec,
+                    ALICE,
+                    key.as_bytes(),
+                    desc,
+                    &schema_cap,
+                )
+                .await
+            })
+            .unwrap()
+            .unwrap();
+        if control_vid.is_none() {
+            control_vid = Some(recorded.control_entry);
+        }
+    }
+    let schema_control_vid = control_vid.expect("schema control entry vid");
+
+    let us_vid = entity_value_vid(h.book.book_id, "US");
+    let eu_vid = entity_value_vid(h.book.book_id, "EU");
+    let cc_id = fa_policy::capability::resolve_dimension_id("cost_center").unwrap();
+    let proj_id = fa_policy::capability::resolve_dimension_id("project").unwrap();
+    let eng_vid = dimension_value_vid(h.book.book_id, "cost_center", "ENG");
+    let ops_vid = dimension_value_vid(h.book.book_id, "cost_center", "OPS");
+    let alpha_vid = dimension_value_vid(h.book.book_id, "project", "ALPHA");
+    let beta_vid = dimension_value_vid(h.book.book_id, "project", "BETA");
+
+    let account_vid_for = |code: &str| match code {
+        "1000" => h.cash,
+        "6000" => h.rent,
+        "6110" => a6110,
+        "6120" => a6120,
+        other => panic!("unexpected test account {other}"),
+    };
+    let entity_vid_for = |code: &str| match code {
+        "US" => us_vid,
+        "EU" => eu_vid,
+        other => panic!("unexpected test entity {other}"),
+    };
+    let dim_pair = |dim: &str, val: &str| match (dim, val) {
+        ("cost_center", "ENG") => (cc_id, eng_vid),
+        ("cost_center", "OPS") => (cc_id, ops_vid),
+        ("project", "ALPHA") => (proj_id, alpha_vid),
+        ("project", "BETA") => (proj_id, beta_vid),
+        other => panic!("unexpected dimension pair {other:?}"),
+    };
+
+    struct CorpusEntry {
+        label: &'static str,
+        vid: VId,
+        footprint: EntryFootprint,
+    }
+    let mut corpus: Vec<CorpusEntry> = Vec::new();
+    let adjust_cap = human(PREPARER, &["post", "adjust"]);
+
+    // Helper to build, commit, and record both kernel entry and plain-data oracle footprint.
+    let mut add_monetary =
+        |label: &'static str,
+         class: EntryClass,
+         class_name: &str,
+         day_ymd: (i32, u8, u8),
+         period: &str,
+         legs_spec: Vec<(&str, Side, i128, Option<&str>, Vec<(&str, &str)>)>| {
+            let day = DateDay::from_ymd(day_ymd.0, day_ymd.1, day_ymd.2).unwrap();
+            let mut prop = h.between(h.rent, h.cash, 1_000, label.as_bytes(), day);
+            prop.class = class;
+            let mut kernel_legs = Vec::with_capacity(legs_spec.len());
+            let mut oracle_legs = Vec::with_capacity(legs_spec.len());
+            for (acc, side, cents, ent, dims) in legs_spec {
+                let mut leg =
+                    LegPayload::simple(side, account_vid_for(acc), Amount::new(h.usd, cents));
+                let mut dim_set = Vec::new();
+                let mut oracle_dims = BTreeMap::new();
+                if let Some(e) = ent {
+                    dim_set.push((LEGAL_ENTITY_DIMENSION, entity_vid_for(e)));
+                }
+                for (d, v) in dims {
+                    dim_set.push(dim_pair(d, v));
+                    oracle_dims.insert(d.to_string(), v.to_string());
+                }
+                dim_set.sort();
+                leg.dimension_set = dim_set;
+                kernel_legs.push(leg);
+                oracle_legs.push(EntryFootprintLeg {
+                    account: acc.to_string(),
+                    entity: ent.map(str::to_string),
+                    dimensions: oracle_dims,
+                });
+            }
+            prop.legs = kernel_legs;
+            prop.unit_totals = EntryPayload::fold_unit_totals(&prop.legs).unwrap();
+            let cap = if class == EntryClass::ADJUSTING {
+                adjust_cap.clone()
+            } else {
+                controller()
+            };
+            let entry_ref = h.commit(prop, cap);
+            corpus.push(CorpusEntry {
+                label,
+                vid: entry_ref.vid,
+                footprint: EntryFootprint {
+                    class: class_name.to_string(),
+                    period: Some(period.to_string()),
+                    effective_date: Some(day),
+                    legs: oracle_legs,
+                },
+            });
+        };
+
+    // 1. Pure (US, ENG, ALPHA) inside summary subtree 6100 in P03.
+    add_monetary(
+        "diff-us-eng-alpha-sub",
+        EntryClass::ORIGINAL,
+        "Original",
+        (2026, 3, 10),
+        "FY2026-P03",
+        vec![
+            (
+                "6110",
+                Side::Debit,
+                500,
+                Some("US"),
+                vec![("cost_center", "ENG"), ("project", "ALPHA")],
+            ),
+            (
+                "6120",
+                Side::Credit,
+                500,
+                Some("US"),
+                vec![("cost_center", "ENG"), ("project", "ALPHA")],
+            ),
+        ],
+    );
+    // 2. Pure (EU, OPS, BETA) in 1000/6000 in P03.
+    add_monetary(
+        "diff-eu-ops-beta-root",
+        EntryClass::ORIGINAL,
+        "Original",
+        (2026, 3, 20),
+        "FY2026-P03",
+        vec![
+            (
+                "6000",
+                Side::Debit,
+                700,
+                Some("EU"),
+                vec![("cost_center", "OPS"), ("project", "BETA")],
+            ),
+            (
+                "1000",
+                Side::Credit,
+                700,
+                Some("EU"),
+                vec![("cost_center", "OPS"), ("project", "BETA")],
+            ),
+        ],
+    );
+    // 3. Pure (US, ENG, BETA) crossing 6110/1000 in P04.
+    add_monetary(
+        "diff-us-eng-beta-p04",
+        EntryClass::ORIGINAL,
+        "Original",
+        (2026, 4, 12),
+        "FY2026-P04",
+        vec![
+            (
+                "6110",
+                Side::Debit,
+                900,
+                Some("US"),
+                vec![("cost_center", "ENG"), ("project", "BETA")],
+            ),
+            (
+                "1000",
+                Side::Credit,
+                900,
+                Some("US"),
+                vec![("cost_center", "ENG"), ("project", "BETA")],
+            ),
+        ],
+    );
+    // 4. Pure (EU, ENG, ALPHA) inside subtree 6100 in P04.
+    add_monetary(
+        "diff-eu-eng-alpha-p04",
+        EntryClass::ORIGINAL,
+        "Original",
+        (2026, 4, 18),
+        "FY2026-P04",
+        vec![
+            (
+                "6110",
+                Side::Debit,
+                400,
+                Some("EU"),
+                vec![("cost_center", "ENG"), ("project", "ALPHA")],
+            ),
+            (
+                "6120",
+                Side::Credit,
+                400,
+                Some("EU"),
+                vec![("cost_center", "ENG"), ("project", "ALPHA")],
+            ),
+        ],
+    );
+    // 5. Balanced 4-leg mixed-entity (US + EU) entry inside subtree 6100 in P03.
+    add_monetary(
+        "diff-mixed-entity",
+        EntryClass::ORIGINAL,
+        "Original",
+        (2026, 3, 15),
+        "FY2026-P03",
+        vec![
+            (
+                "6110",
+                Side::Debit,
+                300,
+                Some("US"),
+                vec![("cost_center", "ENG"), ("project", "ALPHA")],
+            ),
+            (
+                "6120",
+                Side::Credit,
+                300,
+                Some("US"),
+                vec![("cost_center", "ENG"), ("project", "ALPHA")],
+            ),
+            (
+                "6110",
+                Side::Debit,
+                300,
+                Some("EU"),
+                vec![("cost_center", "ENG"), ("project", "ALPHA")],
+            ),
+            (
+                "6120",
+                Side::Credit,
+                300,
+                Some("EU"),
+                vec![("cost_center", "ENG"), ("project", "ALPHA")],
+            ),
+        ],
+    );
+    // 6. Mixed-dimension (ENG on debit, OPS on credit) entry in US in P03.
+    add_monetary(
+        "diff-mixed-dim",
+        EntryClass::ORIGINAL,
+        "Original",
+        (2026, 3, 16),
+        "FY2026-P03",
+        vec![
+            (
+                "6110",
+                Side::Debit,
+                250,
+                Some("US"),
+                vec![("cost_center", "ENG"), ("project", "ALPHA")],
+            ),
+            (
+                "6120",
+                Side::Credit,
+                250,
+                Some("US"),
+                vec![("cost_center", "OPS"), ("project", "ALPHA")],
+            ),
+        ],
+    );
+    // 7. Partial-dimension (cost_center=ENG, no project tag) in US in P03.
+    add_monetary(
+        "diff-partial-dim",
+        EntryClass::ORIGINAL,
+        "Original",
+        (2026, 3, 18),
+        "FY2026-P03",
+        vec![
+            (
+                "6000",
+                Side::Debit,
+                600,
+                Some("US"),
+                vec![("cost_center", "ENG")],
+            ),
+            (
+                "1000",
+                Side::Credit,
+                600,
+                Some("US"),
+                vec![("cost_center", "ENG")],
+            ),
+        ],
+    );
+    // 8. Entity-only (US, no non-entity dimensions) in P04.
+    add_monetary(
+        "diff-entity-only",
+        EntryClass::ORIGINAL,
+        "Original",
+        (2026, 4, 5),
+        "FY2026-P04",
+        vec![
+            ("6000", Side::Debit, 450, Some("US"), vec![]),
+            ("1000", Side::Credit, 450, Some("US"), vec![]),
+        ],
+    );
+    // 9. Adjusting entry (distinct EntryClass) in US/ENG/ALPHA in P03.
+    add_monetary(
+        "diff-adjusting",
+        EntryClass::ADJUSTING,
+        "Adjusting",
+        (2026, 3, 25),
+        "FY2026-P03",
+        vec![
+            (
+                "6110",
+                Side::Debit,
+                150,
+                Some("US"),
+                vec![("cost_center", "ENG"), ("project", "ALPHA")],
+            ),
+            (
+                "6120",
+                Side::Credit,
+                150,
+                Some("US"),
+                vec![("cost_center", "ENG"), ("project", "ALPHA")],
+            ),
+        ],
+    );
+    // 10. Undated book-scoped SchemaControl entry (zero legs).
+    corpus.push(CorpusEntry {
+        label: "diff-schema-control",
+        vid: schema_control_vid,
+        footprint: EntryFootprint {
+            class: "SchemaControl".to_string(),
+            period: None,
+            effective_date: None,
+            legs: Vec::new(),
+        },
+    });
+
+    let head = h.db.frontier().unwrap();
+    let mut admitted_pairs = 0usize;
+    let mut hidden_pairs = 0usize;
+    let mut known_at_refusals = 0usize;
+    let mut whole_book_refusals = 0usize;
+    let mut whole_book_admits = 0usize;
+
+    for idx in 0..GENERATED_SCOPES {
+        let mut cap = human(PREPARER, &["read"]);
+        let mut scope = EntryScope::default();
+
+        // 1. Accounts caveat (including summary root `6100` -> expands to {6100, 6110, 6120}).
+        match next_u64() % 6 {
+            0 => {}
+            1 => {
+                cap = cap.for_accounts(&["6100"]).unwrap();
+                scope.accounts = Some(
+                    ["6100", "6110", "6120"]
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                );
+            }
+            2 => {
+                cap = cap.for_accounts(&["1000", "6000"]).unwrap();
+                scope.accounts = Some(["1000", "6000"].into_iter().map(Into::into).collect());
+            }
+            3 => {
+                cap = cap.for_accounts(&["6100", "1000"]).unwrap();
+                scope.accounts = Some(
+                    ["6100", "6110", "6120", "1000"]
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                );
+            }
+            4 => {
+                cap = cap.for_accounts(&["6110"]).unwrap();
+                scope.accounts = Some(["6110"].into_iter().map(Into::into).collect());
+            }
+            _ => {
+                cap = cap.for_accounts(&["1000", "6000", "6100"]).unwrap();
+                scope.accounts = Some(
+                    ["1000", "6000", "6100", "6110", "6120"]
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                );
+            }
+        }
+
+        // 2. Entities caveat (tag 14).
+        match next_u64() % 4 {
+            0 => {}
+            1 => {
+                cap = cap.for_entities(&["US"]).unwrap();
+                scope.entities = Some(["US".into()].into_iter().collect());
+            }
+            2 => {
+                cap = cap.for_entities(&["EU"]).unwrap();
+                scope.entities = Some(["EU".into()].into_iter().collect());
+            }
+            _ => {
+                cap = cap.for_entities(&["US", "EU"]).unwrap();
+                scope.entities = Some(["US".into(), "EU".into()].into_iter().collect());
+            }
+        }
+
+        // 3. Dimensions caveat (tag 15) over cost_center and/or project.
+        let mut dim_entries: Vec<(&str, &[&str])> = Vec::new();
+        let mut dim_oracle: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        match next_u64() % 4 {
+            0 => {}
+            1 => {
+                dim_entries.push(("cost_center", &["ENG"][..]));
+                dim_oracle.insert("cost_center".into(), ["ENG".into()].into_iter().collect());
+            }
+            2 => {
+                dim_entries.push(("cost_center", &["OPS"][..]));
+                dim_oracle.insert("cost_center".into(), ["OPS".into()].into_iter().collect());
+            }
+            _ => {
+                dim_entries.push(("cost_center", &["ENG", "OPS"][..]));
+                dim_oracle.insert(
+                    "cost_center".into(),
+                    ["ENG".into(), "OPS".into()].into_iter().collect(),
+                );
+            }
+        }
+        match next_u64() % 4 {
+            0 => {}
+            1 => {
+                dim_entries.push(("project", &["ALPHA"][..]));
+                dim_oracle.insert("project".into(), ["ALPHA".into()].into_iter().collect());
+            }
+            2 => {
+                dim_entries.push(("project", &["BETA"][..]));
+                dim_oracle.insert("project".into(), ["BETA".into()].into_iter().collect());
+            }
+            _ => {
+                dim_entries.push(("project", &["ALPHA", "BETA"][..]));
+                dim_oracle.insert(
+                    "project".into(),
+                    ["ALPHA".into(), "BETA".into()].into_iter().collect(),
+                );
+            }
+        }
+        if !dim_entries.is_empty() {
+            cap = cap.for_dimensions(&dim_entries).unwrap();
+            scope.dimensions = Some(dim_oracle);
+        }
+
+        // 4. Periods caveat (tag 4).
+        match next_u64() % 4 {
+            0 => {}
+            1 => {
+                cap = cap.for_periods(&["FY2026-P03"]).unwrap();
+                scope.periods = Some(["FY2026-P03".into()].into_iter().collect());
+            }
+            2 => {
+                cap = cap.for_periods(&["FY2026-P04"]).unwrap();
+                scope.periods = Some(["FY2026-P04".into()].into_iter().collect());
+            }
+            _ => {
+                cap = cap.for_periods(&["FY2026-P03", "FY2026-P04"]).unwrap();
+                scope.periods = Some(
+                    ["FY2026-P03".into(), "FY2026-P04".into()]
+                        .into_iter()
+                        .collect(),
+                );
+            }
+        }
+
+        // 5. Effective-through bound (tag 5).
+        match next_u64() % 4 {
+            0 => {}
+            1 => {
+                let d = DateDay::from_ymd(2026, 3, 17).unwrap();
+                cap = cap.effective_through(d);
+                scope.effective_through = Some(d);
+            }
+            2 => {
+                let d = DateDay::from_ymd(2026, 3, 31).unwrap();
+                cap = cap.effective_through(d);
+                scope.effective_through = Some(d);
+            }
+            _ => {
+                let d = DateDay::from_ymd(2026, 4, 15).unwrap();
+                cap = cap.effective_through(d);
+                scope.effective_through = Some(d);
+            }
+        }
+
+        // 6. EntryClass caveat (tag 11).
+        match next_u64() % 5 {
+            0 => {}
+            1 => {
+                cap = cap.for_classes(&[EntryClass::ORIGINAL]).unwrap();
+                scope.classes = Some(["Original".into()].into_iter().collect());
+            }
+            2 => {
+                cap = cap.for_classes(&[EntryClass::ADJUSTING]).unwrap();
+                scope.classes = Some(["Adjusting".into()].into_iter().collect());
+            }
+            3 => {
+                cap = cap.for_classes(&[EntryClass::SCHEMA_CONTROL]).unwrap();
+                scope.classes = Some(["SchemaControl".into()].into_iter().collect());
+            }
+            _ => {
+                cap = cap
+                    .for_classes(&[EntryClass::ORIGINAL, EntryClass::ADJUSTING])
+                    .unwrap();
+                scope.classes = Some(
+                    ["Original".into(), "Adjusting".into()]
+                        .into_iter()
+                        .collect(),
+                );
+            }
+        }
+
+        // 7. Occasional known_at pin (tag 6, ~1/8 of generated scopes).
+        if next_u64() % 8 == 0 {
+            cap = cap.known_at_most(head);
+            scope.known_at_most = Some(head.0);
+        }
+
+        // Differential A: whole-book `admit_reads` vs `admit_whole_book_read`, with zero-read check on refusal.
+        let guard = op_witness::begin();
+        let whole_book = admit_reads(&h.db, &h.book, PREPARER, &cap).unwrap();
+        let census = guard.finish();
+        match admit_whole_book_read(&scope) {
+            Ok(()) => {
+                assert!(
+                    whole_book.is_ok(),
+                    "seed={SEED:#x} scope={idx}: expected whole-book admit for {scope:?}, got {whole_book:?}"
+                );
+                whole_book_admits += 1;
+            }
+            Err(expected_caveat) => {
+                let refusal = whole_book.expect_err(&format!(
+                    "seed={SEED:#x} scope={idx}: expected whole-book refusal naming `{expected_caveat}` for {scope:?}"
+                ));
+                assert_eq!((refusal.code, refusal.exit), ("FA-REF-011", exit::SAFETY));
+                assert!(
+                    refusal.message.contains(&format!("`{expected_caveat}`")),
+                    "seed={SEED:#x} scope={idx}: expected `{expected_caveat}` in `{}`",
+                    refusal.message
+                );
+                assert_eq!(
+                    census.rows_read(),
+                    0,
+                    "seed={SEED:#x} scope={idx}: whole-book refusal performed substrate reads: {census:?}"
+                );
+                assert_eq!(
+                    census.rows_hashed, 0,
+                    "seed={SEED:#x} scope={idx}: whole-book refusal decoded payloads: {census:?}"
+                );
+                whole_book_refusals += 1;
+            }
+        }
+
+        // Differential B: whole-entry HEAD visibility across every corpus entry, with live-counter
+        // proof that admitted entries decode payloads (`rows_hashed >= 1`) and excluded/refused
+        // entries decode ZERO payloads (`rows_hashed == 0`).
+        for item in &corpus {
+            let guard = op_witness::begin();
+            let actual = read_scoped(&mut h, &cap, item.vid).unwrap();
+            let census = guard.finish();
+            match entry_visible_at_head(&scope, &item.footprint) {
+                Err(expected_caveat) => {
+                    let refusal = actual.expect_err(&format!(
+                        "seed={SEED:#x} scope={idx} entry={}: expected HEAD refusal naming `{expected_caveat}`",
+                        item.label
+                    ));
+                    assert_eq!((refusal.code, refusal.exit), ("FA-REF-011", exit::SAFETY));
+                    assert!(
+                        refusal.message.contains(&format!("`{expected_caveat}`")),
+                        "seed={SEED:#x} scope={idx} entry={}: `{}`",
+                        item.label,
+                        refusal.message
+                    );
+                    assert_eq!(
+                        census.rows_read(),
+                        0,
+                        "seed={SEED:#x} scope={idx} entry={}: pre-observation HEAD refusal read substrate: {census:?}",
+                        item.label
+                    );
+                    assert_eq!(
+                        census.rows_hashed, 0,
+                        "seed={SEED:#x} scope={idx} entry={}: pre-observation HEAD refusal decoded payload: {census:?}",
+                        item.label
+                    );
+                    known_at_refusals += 1;
+                }
+                Ok(true) => {
+                    let (entry, _) = actual
+                        .unwrap_or_else(|r| {
+                            panic!(
+                                "seed={SEED:#x} scope={idx} entry={}: unexpected refusal {r:?} for {scope:?}",
+                                item.label
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "seed={SEED:#x} scope={idx} entry={}: expected visible entry for {scope:?}",
+                                item.label
+                            )
+                        });
+                    assert_eq!(entry.proposal.book_id, h.book.book_id);
+                    assert!(
+                        census.rows_hashed >= 1,
+                        "seed={SEED:#x} scope={idx} entry={}: op_witness must record payload decode on admitted read (non-vacuity check)",
+                        item.label
+                    );
+                    admitted_pairs += 1;
+                }
+                Ok(false) => {
+                    let got = actual.unwrap_or_else(|r| {
+                        panic!(
+                            "seed={SEED:#x} scope={idx} entry={}: expected Ok(None), got refusal {r:?} for {scope:?}",
+                            item.label
+                        )
+                    });
+                    assert!(
+                        got.is_none(),
+                        "seed={SEED:#x} scope={idx} entry={}: out-of-scope entry leaked under {scope:?}",
+                        item.label
+                    );
+                    assert_eq!(
+                        census.rows_hashed, 0,
+                        "seed={SEED:#x} scope={idx} entry={}: hidden entry decoded payload bytes under {scope:?}: {census:?}",
+                        item.label
+                    );
+                    hidden_pairs += 1;
+                }
+            }
+        }
+    }
+
+    // Non-vacuity floor: every outcome branch must actually fire across the 128 generated scopes.
+    assert!(admitted_pairs > 0, "seed={SEED:#x}: zero admitted pairs");
+    assert!(hidden_pairs > 0, "seed={SEED:#x}: zero hidden pairs");
+    assert!(
+        known_at_refusals > 0,
+        "seed={SEED:#x}: zero known_at refusals"
+    );
+    assert!(
+        whole_book_refusals > 0 && whole_book_admits > 0,
+        "seed={SEED:#x}: whole-book admit={whole_book_admits} refuse={whole_book_refusals}"
+    );
+
+    // Planted negative: poisoning the undated SchemaControl payload stays invisible with zero
+    // payload decodes under an Original-only class scope (proving pre-decode class enforcement).
+    poison_payload(&mut h, schema_control_vid);
+    let original_only = human(PREPARER, &["read"])
+        .for_classes(&[EntryClass::ORIGINAL])
+        .unwrap();
+    let guard = op_witness::begin();
+    assert_invisible(&mut h, &original_only, schema_control_vid);
+    let census = guard.finish();
+    assert_eq!(
+        census.rows_hashed, 0,
+        "class-excluded undated control must never decode poisoned payload bytes"
+    );
+}

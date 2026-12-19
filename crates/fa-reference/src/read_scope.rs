@@ -90,6 +90,139 @@ pub fn judge(
     Ok(())
 }
 
+/// Complete plain-data read-scope caveats for whole-entry visibility at HEAD
+/// and whole-book read admission (plan §14.2, `FA-INV-10.whole-entry`,
+/// `fa-0x0`), covering all seven scope dimensions without engine or substrate
+/// types. `None` means no caveat on that dimension.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EntryScope {
+    /// Expanded set of authorized account codes (all descendants of the
+    /// capability's `accounts` roots at the admitted chart epoch).
+    pub accounts: Option<BTreeSet<String>>,
+    /// Authorized legal entity codes (caveat tag 14).
+    pub entities: Option<BTreeSet<String>>,
+    /// Required dimension-code -> authorized value-codes map (caveat tag 15).
+    /// Conjunctive across dimension keys; every leg must carry every required
+    /// dimension with an admitted value.
+    pub dimensions: Option<BTreeMap<String, BTreeSet<String>>>,
+    /// Authorized period codes (caveat tag 4).
+    pub periods: Option<BTreeSet<String>>,
+    /// Upper bound on effective civil day (caveat tag 5).
+    pub effective_through: Option<DateDay>,
+    /// Upper bound on recorded `CommitSeq` (caveat tag 6).
+    pub known_at_most: Option<u64>,
+    /// Authorized entry class names (caveat tag 11).
+    pub classes: Option<BTreeSet<String>>,
+}
+
+/// Plain-data footprint of one entry leg for the whole-entry visibility oracle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryFootprintLeg {
+    pub account: String,
+    pub entity: Option<String>,
+    pub dimensions: BTreeMap<String, String>,
+}
+
+/// Plain-data footprint of one committed entry for the whole-entry visibility
+/// oracle (`FA-INV-10.whole-entry`). Undated book-scoped controls have
+/// `period = None`, `effective_date = None`, and empty `legs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntryFootprint {
+    pub class: String,
+    pub period: Option<String>,
+    pub effective_date: Option<DateDay>,
+    pub legs: Vec<EntryFootprintLeg>,
+}
+
+/// Whole-book read admission (`admit_reads`, doctrine 8): any leg-level scope
+/// caveat (`accounts`, `entities`, `dimensions`) refuses a whole-book read
+/// before storage observation, naming the first blocking caveat in kernel
+/// order (`accounts`, then `entities`, then `dimensions`).
+pub fn admit_whole_book_read(scope: &EntryScope) -> Result<(), &'static str> {
+    if scope.accounts.is_some() {
+        return Err("accounts");
+    }
+    if scope.entities.is_some() {
+        return Err("entities");
+    }
+    if scope.dimensions.is_some() {
+        return Err("dimensions");
+    }
+    Ok(())
+}
+
+/// Whole-entry visibility oracle at the trunk HEAD (`read_entry_scoped_at_head`,
+/// plan §14.2, `FA-INV-10.whole-entry`):
+/// - a `known_at` pin refuses HEAD reads before storage observation
+///   (`Err("known_at")`);
+/// - otherwise an entry is visible (`Ok(true)`) iff its class, period,
+///   effective date, and **every** leg's account, legal entity, and required
+///   dimensions lie inside the scope;
+/// - an undated book-scoped control (`legs.is_empty()` / `effective_date = None`)
+///   is invisible whenever any leg-scoped or temporal caveat is present.
+pub fn entry_visible_at_head(
+    scope: &EntryScope,
+    entry: &EntryFootprint,
+) -> Result<bool, &'static str> {
+    if scope.known_at_most.is_some() {
+        return Err("known_at");
+    }
+    if let Some(allowed_classes) = &scope.classes
+        && !allowed_classes.contains(&entry.class)
+    {
+        return Ok(false);
+    }
+    if let Some(allowed_periods) = &scope.periods {
+        let Some(period) = &entry.period else {
+            return Ok(false);
+        };
+        if !allowed_periods.contains(period) {
+            return Ok(false);
+        }
+    }
+    if let Some(bound) = scope.effective_through {
+        let Some(day) = entry.effective_date else {
+            return Ok(false);
+        };
+        if day > bound {
+            return Ok(false);
+        }
+    }
+    let has_leg_scope =
+        scope.accounts.is_some() || scope.entities.is_some() || scope.dimensions.is_some();
+    if has_leg_scope {
+        if entry.legs.is_empty() {
+            return Ok(false);
+        }
+        for leg in &entry.legs {
+            if let Some(allowed_accounts) = &scope.accounts
+                && !allowed_accounts.contains(&leg.account)
+            {
+                return Ok(false);
+            }
+            if let Some(allowed_entities) = &scope.entities {
+                let Some(entity) = &leg.entity else {
+                    return Ok(false);
+                };
+                if !allowed_entities.contains(entity) {
+                    return Ok(false);
+                }
+            }
+            if let Some(required_dims) = &scope.dimensions {
+                for (dim, allowed_vals) in required_dims {
+                    let Some(val) = leg.dimensions.get(dim) else {
+                        return Ok(false);
+                    };
+                    if !allowed_vals.contains(val) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// One plain leg input for the reference scoped period-activity fold
 /// (plan §14.2, FA-INV-10.whole-entry, bead fa-0x0.1).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -381,6 +514,124 @@ mod tests {
         assert_eq!(
             partial.observable_entries[1].visible_legs[0].account,
             "1010"
+        );
+    }
+
+    #[test]
+    fn whole_entry_visibility_and_whole_book_admission_enforce_every_caveat() {
+        let leg = |account: &str, entity: Option<&str>, dims: &[(&str, &str)]| EntryFootprintLeg {
+            account: account.into(),
+            entity: entity.map(Into::into),
+            dimensions: dims
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect(),
+        };
+        let pure_us_eng = EntryFootprint {
+            class: "Original".into(),
+            period: Some("FY2026-P03".into()),
+            effective_date: DateDay::parse("2026-03-15").ok(),
+            legs: vec![
+                leg(
+                    "6110",
+                    Some("US"),
+                    &[("cost_center", "ENG"), ("project", "ALPHA")],
+                ),
+                leg(
+                    "6120",
+                    Some("US"),
+                    &[("cost_center", "ENG"), ("project", "ALPHA")],
+                ),
+            ],
+        };
+        let mixed_entity = EntryFootprint {
+            class: "Original".into(),
+            period: Some("FY2026-P03".into()),
+            effective_date: DateDay::parse("2026-03-15").ok(),
+            legs: vec![
+                leg("6110", Some("US"), &[("cost_center", "ENG")]),
+                leg("6120", Some("EU"), &[("cost_center", "ENG")]),
+            ],
+        };
+        let missing_dim = EntryFootprint {
+            class: "Original".into(),
+            period: Some("FY2026-P03".into()),
+            effective_date: DateDay::parse("2026-03-15").ok(),
+            legs: vec![leg("6110", Some("US"), &[]), leg("6120", Some("US"), &[])],
+        };
+        let book_control = EntryFootprint {
+            class: "SchemaControl".into(),
+            period: None,
+            effective_date: None,
+            legs: Vec::new(),
+        };
+
+        let us_eng = EntryScope {
+            accounts: Some(
+                ["6100", "6110", "6120"]
+                    .into_iter()
+                    .map(Into::into)
+                    .collect(),
+            ),
+            entities: Some(["US".into()].into_iter().collect()),
+            dimensions: Some(BTreeMap::from([(
+                "cost_center".into(),
+                BTreeSet::from(["ENG".into()]),
+            )])),
+            periods: Some(["FY2026-P03".into()].into_iter().collect()),
+            effective_through: DateDay::parse("2026-03-31").ok(),
+            classes: Some(["Original".into()].into_iter().collect()),
+            known_at_most: None,
+        };
+        assert_eq!(admit_whole_book_read(&us_eng), Err("accounts"));
+        assert_eq!(
+            admit_whole_book_read(&EntryScope {
+                entities: Some(["US".into()].into_iter().collect()),
+                ..EntryScope::default()
+            }),
+            Err("entities")
+        );
+        assert_eq!(
+            admit_whole_book_read(&EntryScope {
+                dimensions: Some(BTreeMap::from([(
+                    "cost_center".into(),
+                    BTreeSet::from(["ENG".into()]),
+                )])),
+                ..EntryScope::default()
+            }),
+            Err("dimensions")
+        );
+        assert_eq!(admit_whole_book_read(&EntryScope::default()), Ok(()));
+
+        assert_eq!(entry_visible_at_head(&us_eng, &pure_us_eng), Ok(true));
+        assert_eq!(entry_visible_at_head(&us_eng, &mixed_entity), Ok(false));
+        assert_eq!(entry_visible_at_head(&us_eng, &missing_dim), Ok(false));
+        assert_eq!(entry_visible_at_head(&us_eng, &book_control), Ok(false));
+
+        let pinned = EntryScope {
+            known_at_most: Some(5),
+            ..us_eng.clone()
+        };
+        assert_eq!(
+            entry_visible_at_head(&pinned, &pure_us_eng),
+            Err("known_at")
+        );
+
+        let class_only_original = EntryScope {
+            classes: Some(["Original".into()].into_iter().collect()),
+            ..EntryScope::default()
+        };
+        assert_eq!(
+            entry_visible_at_head(&class_only_original, &book_control),
+            Ok(false)
+        );
+        let class_only_schema = EntryScope {
+            classes: Some(["SchemaControl".into()].into_iter().collect()),
+            ..EntryScope::default()
+        };
+        assert_eq!(
+            entry_visible_at_head(&class_only_schema, &book_control),
+            Ok(true)
         );
     }
 }

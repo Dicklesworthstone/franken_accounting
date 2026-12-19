@@ -2960,6 +2960,7 @@ fn read_selected_entry_at_head<V: asupersync::fs::Vfs + Clone>(
             || capability.dimensions().is_some()
             || capability.periods().is_some()
             || capability.effective_bound().is_some()
+            || !capability.admits_class(footprint.class)
         {
             return Ok(None);
         }
