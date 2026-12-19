@@ -5477,6 +5477,7 @@ mod tests {
             consolidation_control_selected(
                 through,
                 &members,
+                false,
                 Some(&ControlPayload::SchemaChange {
                     kind: fa_model::rea::SCHEMA_CHANGE_RECORD_RELATIONSHIP,
                     canonical_bytes: relationship.encode().unwrap(),
@@ -5518,6 +5519,7 @@ mod tests {
             consolidation_control_selected(
                 through,
                 &members,
+                false,
                 Some(&ControlPayload::SchemaChange {
                     kind: fa_model::rea::SCHEMA_CHANGE_RECORD_RELATIONSHIP,
                     canonical_bytes: malformed,
@@ -5555,7 +5557,8 @@ mod tests {
                     .unwrap(),
                 };
                 assert_eq!(
-                    consolidation_control_selected(through, &members, Some(&control)).unwrap(),
+                    consolidation_control_selected(through, &members, false, Some(&control))
+                        .unwrap(),
                     relevant,
                     "role {role}, assigned {assigned}"
                 );
@@ -5565,6 +5568,7 @@ mod tests {
             consolidation_control_selected(
                 through,
                 &members,
+                false,
                 Some(&ControlPayload::SchemaChange {
                     kind: fa_journal::account_role::SCHEMA_CHANGE_ACCOUNT_ROLE,
                     canonical_bytes: Vec::new(),

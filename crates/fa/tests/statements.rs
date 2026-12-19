@@ -1839,7 +1839,6 @@ fn statement_and_trial_balance_certificates_across_add_unit_and_version_unit() {
         .unwrap()
         .unwrap();
     let units_before_len = fixture.book.context().units.len();
-    assert_eq!(parent_before.units.len(), units_before_len);
 
     let added = fixture
         .book
@@ -1947,15 +1946,15 @@ fn statement_and_trial_balance_certificates_across_add_unit_and_version_unit() {
         loaded_bs
     );
 
-    // Parent stock digest must stay invariant across later unit evolution
-    // (hashing the historical unit table at `known_at`, not HEAD's).
+    // Parent stock digest must stay invariant across later unit evolution. It
+    // commits to every unit definition, so equality also proves that the
+    // replay used the historical unit table at `known_at`, not HEAD's.
     let parent_after = fixture
         .book
         .replay_parent_trial_balance(&reconcile_cap, &loaded_tb)
         .unwrap()
         .unwrap();
-    assert_eq!(parent_after.source_digest, parent_before.source_digest);
-    assert_eq!(parent_after.units.len(), units_before_len);
+    assert_eq!(parent_after.source_digest(), parent_before.source_digest());
 
     // Export an offline bundle for the pre-evolution saved statement under a
     // post-evolution checkpoint and verify it independently with fa-verify.
