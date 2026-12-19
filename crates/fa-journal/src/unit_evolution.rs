@@ -1329,6 +1329,19 @@ mod tests {
     use fgdb_types::ids::DatabaseSecurityNamespaceId;
 
     const PRINCIPAL: VId = VId(7);
+    const SEAL_KEY: [u8; 32] = [0x84; 32];
+
+    /// Seal `text` under the harness book's key. A free function, so a call
+    /// that already borrows `h.db` mutably can take it as an argument.
+    fn desc(text: &str) -> Erasable<String> {
+        Erasable::seal(
+            &text.to_string(),
+            None,
+            &SealKey(SEAL_KEY),
+            [0x22; 32],
+            [0x33; 24],
+        )
+    }
 
     struct Harness {
         runtime: Runtime,
@@ -1375,7 +1388,7 @@ mod tests {
                 book_id: spec.book_id,
                 calendar,
                 units,
-                seal_key: SealKey([0x84; 32]),
+                seal_key: SealKey(SEAL_KEY),
                 symbols,
             };
             let schema_cap = Capability::new(
@@ -1407,7 +1420,6 @@ mod tests {
                     limit: None,
                 },
             ];
-            let desc = |s: &str| Erasable::seal(&book.seal_key, None, s.as_bytes()).unwrap();
             runtime
                 .block_on(crate::genesis::install_chart_undated(
                     &mut db,
@@ -1421,14 +1433,12 @@ mod tests {
                 ))
                 .unwrap()
                 .unwrap();
-            let periods = book.calendar.periods_for_year(2026).unwrap();
             runtime
                 .block_on(crate::period_creation::create_periods(
                     &mut db,
                     &ctx,
                     &book,
                     2026,
-                    &periods,
                     PRINCIPAL,
                     desc("fy2026"),
                     &schema_cap,
@@ -1483,10 +1493,6 @@ mod tests {
             PurposeContexts::narrow_runtime_root(&self.root)
         }
 
-        fn desc(&self, s: &str) -> Erasable<String> {
-            Erasable::seal(&self.book.seal_key, None, s.as_bytes()).unwrap()
-        }
-
         fn cap(&self, ops: &[Op]) -> Capability {
             Capability::new(PRINCIPAL, Profile::Human, ops, PRINCIPAL).unwrap()
         }
@@ -1516,7 +1522,7 @@ mod tests {
                 class: EntryClass::ORIGINAL,
                 effective_date: day,
                 document_date: Some(day),
-                description: self.desc("sale"),
+                description: desc("sale"),
                 effective_period: None,
                 legs,
                 control: None,
@@ -1593,7 +1599,7 @@ mod tests {
                 },
                 PRINCIPAL,
                 b"add-xau-unauth",
-                h.desc("unauth"),
+                desc("unauth"),
                 &post_cap,
             ))
             .unwrap()
@@ -1617,7 +1623,7 @@ mod tests {
                 &add_req,
                 PRINCIPAL,
                 b"add-xau",
-                h.desc("add XAU"),
+                desc("add XAU"),
                 &schema_cap,
             ))
             .unwrap()
@@ -1635,7 +1641,7 @@ mod tests {
                 &add_req,
                 PRINCIPAL,
                 b"add-xau",
-                h.desc("add XAU"),
+                desc("add XAU"),
                 &schema_cap,
             ))
             .unwrap()
@@ -1658,7 +1664,7 @@ mod tests {
                 },
                 PRINCIPAL,
                 b"dup-usd",
-                h.desc("dup"),
+                desc("dup"),
                 &schema_cap,
             ))
             .unwrap()
@@ -1683,7 +1689,7 @@ mod tests {
                     },
                     PRINCIPAL,
                     format!("bad-scale-{bad_scale}").as_bytes(),
-                    h.desc("bad scale"),
+                    desc("bad scale"),
                     &schema_cap,
                 ))
                 .unwrap()
@@ -1708,7 +1714,7 @@ mod tests {
                 &ver_req,
                 PRINCIPAL,
                 b"ver-usd-v1",
-                h.desc("USD@v1"),
+                desc("USD@v1"),
                 &schema_cap,
             ))
             .unwrap()
@@ -1727,7 +1733,7 @@ mod tests {
                 &ver_req,
                 PRINCIPAL,
                 b"ver-usd-v1",
-                h.desc("USD@v1"),
+                desc("USD@v1"),
                 &schema_cap,
             ))
             .unwrap()
@@ -1747,7 +1753,7 @@ mod tests {
                 },
                 PRINCIPAL,
                 b"ver-usd-v1",
-                h.desc("USD@v1 conflict"),
+                desc("USD@v1 conflict"),
                 &schema_cap,
             ))
             .unwrap()
@@ -1857,7 +1863,7 @@ mod tests {
                 },
                 PRINCIPAL,
                 b"ver-usd-v2-backdated",
-                h.desc("backdated v2"),
+                desc("backdated v2"),
                 &schema_cap,
             ))
             .unwrap()
@@ -1899,7 +1905,7 @@ mod tests {
                 PRINCIPAL,
                 DateDay::parse("2026-01-01").unwrap(),
                 b"open-1050",
-                h.desc("open restricted cash"),
+                desc("open restricted cash"),
                 &schema_cap,
             ))
             .unwrap()
@@ -1916,7 +1922,7 @@ mod tests {
             class: EntryClass::ORIGINAL,
             effective_date: april_day,
             document_date: Some(april_day),
-            description: h.desc("v1 into limited v0 account"),
+            description: desc("v1 into limited v0 account"),
             effective_period: None,
             unit_totals: EntryPayload::fold_unit_totals(&limited_legs).unwrap(),
             legs: limited_legs,
@@ -1973,7 +1979,7 @@ mod tests {
             class: EntryClass::REVERSAL,
             effective_date: april_day,
             document_date: Some(april_day),
-            description: h.desc("reverse march sale in april"),
+            description: desc("reverse march sale in april"),
             effective_period: None,
             unit_totals: EntryPayload::fold_unit_totals(&rev_legs).unwrap(),
             legs: rev_legs,
@@ -2025,7 +2031,7 @@ mod tests {
             class: EntryClass::PENDING,
             effective_date: pre_cutover_day,
             document_date: Some(pre_cutover_day),
-            description: h.desc("march hold"),
+            description: desc("march hold"),
             effective_period: None,
             unit_totals: EntryPayload::fold_unit_totals(&hold_legs).unwrap(),
             legs: hold_legs.clone(),
@@ -2077,7 +2083,7 @@ mod tests {
             class: EntryClass::RESOLUTION,
             effective_date: april_day,
             document_date: Some(april_day),
-            description: h.desc("resolve march hold in april"),
+            description: desc("resolve march hold in april"),
             effective_period: None,
             unit_totals: EntryPayload::fold_unit_totals(&hold_legs).unwrap(),
             legs: hold_legs,
@@ -2146,7 +2152,7 @@ mod tests {
                 PRINCIPAL,
                 DateDay::parse("2026-01-01").unwrap(),
                 b"open-3100",
-                h.desc("open retained earnings"),
+                desc("open retained earnings"),
                 &close_cap,
             ))
             .unwrap()
@@ -2162,7 +2168,7 @@ mod tests {
                     effective_from: DateDay::parse("2026-01-01").unwrap(),
                     routes: BTreeMap::from([(h.revenue, retained_vid)]),
                     idempotency_key: b"routes-2026".to_vec(),
-                    description: h.desc("close revenue to retained earnings"),
+                    description: desc("close revenue to retained earnings"),
                 },
             ))
             .unwrap()
@@ -2186,7 +2192,7 @@ mod tests {
                 PRINCIPAL,
                 1,
                 b"open-closing",
-                h.desc("open closing period"),
+                desc("open closing period"),
                 &close_cap,
                 &[],
             ))
@@ -2220,14 +2226,14 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(
-            prepared.legs.iter().any(|l| l.amount.unit == usd_v0),
+            prepared.legs().iter().any(|l| l.amount.unit == usd_v0),
             "closing must include USD@v0 legs: {:?}",
-            prepared.legs
+            prepared.legs()
         );
         assert!(
-            prepared.legs.iter().any(|l| l.amount.unit == usd_v1),
+            prepared.legs().iter().any(|l| l.amount.unit == usd_v1),
             "closing must include USD@v1 legs: {:?}",
-            prepared.legs
+            prepared.legs()
         );
         for res in prepared.residuals() {
             assert_eq!(
@@ -2243,7 +2249,7 @@ mod tests {
             class: EntryClass::CLOSING,
             effective_date: close_day,
             document_date: Some(close_day),
-            description: h.desc("FY2026 year-end close across USD@v0 and USD@v1"),
+            description: desc("FY2026 year-end close across USD@v0 and USD@v1"),
             effective_period: Some(fa_model::PeriodRef {
                 calendar: h.book.calendar.id.clone(),
                 code: closing_code,

@@ -908,12 +908,11 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         } else {
             Vec::new()
         };
-        (Some(state.units), conversions)
+        (state.units, conversions)
     } else {
-        (None, Vec::new())
+        (book.context().units.clone(), Vec::new())
     };
-    let units_for_render = render_units.as_ref().unwrap_or(&book.context().units);
-    validate_trial_balance_units(&tb, units_for_render)?;
+    validate_trial_balance_units(&tb, &render_units)?;
     // A requested document is rendered (a missing clock tick refused) and
     // written before a certificate is retained or the report emitted.
     let rendering = render
@@ -938,7 +937,7 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .map(|certificate| hex(&certificate.digest));
     render_trial_balance_with_conversions(
         out,
-        units_for_render,
+        &render_units,
         &tb,
         &selection,
         digest.as_deref(),
