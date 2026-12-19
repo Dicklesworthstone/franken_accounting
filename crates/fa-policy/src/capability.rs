@@ -1303,7 +1303,7 @@ impl Capability {
     /// scope conjunctively.
     pub fn for_dimensions(
         mut self,
-        dimensions: &BTreeMap<String, BTreeSet<String>>,
+        dimensions: &[(&str, &[&str])],
     ) -> Result<Self, CapabilityError> {
         if dimensions.is_empty() || dimensions.len() > MAX_DIMENSION_KEYS {
             return Err(CapabilityError::BadDimensions);
@@ -1313,17 +1313,14 @@ impl Capability {
             if dim.is_empty()
                 || dim.len() > MAX_DIMENSION_CODE_BYTES
                 || resolve_dimension_id(dim).is_none()
-                || values.is_empty()
-                || values.len() > MAX_DIMENSION_VALUES
-                || values
-                    .iter()
-                    .any(|v| v.is_empty() || v.len() > MAX_DIMENSION_CODE_BYTES)
             {
                 return Err(CapabilityError::BadDimensions);
             }
+            let values_set = bounded_codes(values, MAX_DIMENSION_VALUES, MAX_DIMENSION_CODE_BYTES)
+                .ok_or(CapabilityError::BadDimensions)?;
             let next =
-                narrow(merged.remove(dim), values.clone()).ok_or(CapabilityError::BadDimensions)?;
-            merged.insert(dim.clone(), next);
+                narrow(merged.remove(*dim), values_set).ok_or(CapabilityError::BadDimensions)?;
+            merged.insert((*dim).to_string(), next);
         }
         if merged.len() > MAX_DIMENSION_KEYS {
             return Err(CapabilityError::BadDimensions);
@@ -1766,7 +1763,15 @@ impl Capability {
             cap = cap.for_entities(&codes)?;
         }
         if let Some(dimensions) = dimensions {
-            cap = cap.for_dimensions(&dimensions)?;
+            let owned: Vec<(&str, Vec<&str>)> = dimensions
+                .iter()
+                .map(|(dim, vals)| (dim.as_str(), vals.iter().map(String::as_str).collect()))
+                .collect();
+            let refs: Vec<(&str, &[&str])> = owned
+                .iter()
+                .map(|(dim, vals)| (*dim, vals.as_slice()))
+                .collect();
+            cap = cap.for_dimensions(&refs)?;
         }
         Ok(cap)
     }
@@ -2654,9 +2659,13 @@ mod tests {
         ] {
             assert!(Capability::decode(&caveated(&caveats)).is_err());
         }
+        assert!(Capability::decode(&caveated(&[(CAVEAT_ENTITIES, Vec::new())])).is_err());
+        assert!(Capability::decode(&caveated(&[(CAVEAT_DIMENSIONS, Vec::new())])).is_err());
         assert_eq!(
-            Capability::decode(&caveated(&[(14, Vec::new())])),
-            Err(CapabilityError::UnknownCaveat { tag: 14 })
+            Capability::decode(&caveated(&[(CAVEAT_DIMENSIONS + 1, Vec::new())])),
+            Err(CapabilityError::UnknownCaveat {
+                tag: CAVEAT_DIMENSIONS + 1
+            })
         );
     }
 

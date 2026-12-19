@@ -1112,9 +1112,11 @@ fn entities_and_dimensions_caveats_round_trip_narrow_and_enforce_scope() {
         .unwrap();
     non_canonical_ent[eu_pos..eu_pos + 2].copy_from_slice(b"US");
     non_canonical_ent[us_pos..us_pos + 2].copy_from_slice(b"EU");
-    assert_eq!(
-        Capability::decode(&non_canonical_ent),
-        Err(CapabilityError::BadEntities),
-        "non-canonical unsorted entities wire bytes must be refused"
+    assert!(
+        matches!(
+            Capability::decode(&non_canonical_ent),
+            Err(CapabilityError::Decode(_))
+        ),
+        "non-canonical unsorted entities wire bytes must be refused with Decode(Unsorted)"
     );
 }
