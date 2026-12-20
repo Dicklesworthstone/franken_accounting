@@ -4762,7 +4762,8 @@ fn pre_cutover_certified_reports_and_historical_reads_replay_identically_after_u
         "--as-known-at",
         &seq_before_str,
     ]);
-    let ex_cells = arr(&doc(&hist_ex), "cells");
+    let ex_doc = doc(&hist_ex);
+    let ex_cells = arr(&ex_doc, "cells");
     assert_eq!(ex_cells.len(), 1, "{hist_ex}");
     assert_eq!(text(&ex_cells[0], "debits"), "100.00 USD", "{hist_ex}");
     assert!(!hist_ex.contains("USD@v0"), "{hist_ex}");
