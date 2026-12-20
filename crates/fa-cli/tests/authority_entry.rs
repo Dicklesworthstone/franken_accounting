@@ -210,9 +210,11 @@ fn planning_and_plan_commit_cannot_add_post_to_a_read_only_launch() {
 fn a_missing_lease_directory_is_not_an_unleased_execution_fallback() {
     let book = fixture("missing-lease").join("missing-book");
     let authority = authority(book.clone());
-    // `--as` is the value of --period, not an identity override. The parsed
-    // request reaches lease admission, which must fail closed before open.
-    let (exit, out) = run(&authority, &["tb", "--period", "--as", "--json"]);
+    // `--as` is the value of --period, not an identity override. Since
+    // 65bb411d a typed selector refuses a separate flag-like value, so the
+    // literal is passed inline. The parsed request reaches lease admission,
+    // which must fail closed before open.
+    let (exit, out) = run(&authority, &["tb", "--period=--as", "--json"]);
     assert_eq!(exit, 4, "{out:?}");
     let line = line(&out);
     assert!(

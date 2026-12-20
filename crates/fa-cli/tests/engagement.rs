@@ -262,7 +262,12 @@ fn an_engagement_proposes_books_and_passes_adjustments_and_posts_nothing_itself(
     assert_eq!(text(proposal, "state"), "proposed");
     assert_eq!(proposal.get("decision"), Some(&Json::Null));
     assert_eq!(rows(proposal, "legs").len(), 2);
-    assert_eq!(text(&rows(proposal, "legs")[0], "account"), "6000");
+    // A produce-only proposer cannot read the chart (9c201c91, Doctrine 8), so
+    // its echo names the account by vertex id alone; `show`, which reads,
+    // names the same account by code below.
+    let first_leg = &rows(proposal, "legs")[0];
+    assert_eq!(first_leg.get("account"), Some(&Json::Null));
+    let first_account_vid = text(first_leg, "account_vid").to_string();
     let head = f.head();
     let retry = f.ok(&[
         "adjustment",
@@ -645,6 +650,13 @@ fn an_engagement_proposes_books_and_passes_adjustments_and_posts_nothing_itself(
         .map(|p| text(p, "state"))
         .collect();
     assert_eq!(states, ["booked", "passed", "proposed"]);
+    let first_shown = rows(data(&shown), "proposals")
+        .iter()
+        .find(|p| int(p, "number") == 1)
+        .expect("proposal 1 is shown");
+    let shown_leg = &rows(first_shown, "legs")[0];
+    assert_eq!(text(shown_leg, "account"), "6000");
+    assert_eq!(text(shown_leg, "account_vid"), first_account_vid);
     let listed = f.ok(&["engagement", "list"]);
     assert_eq!(rows(data(&listed), "engagements").len(), 1);
 }
