@@ -2599,9 +2599,13 @@ fn attest_doc(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     let party_code = args.require("--party", "the confirming party's code")?;
                     let balance_text = args.require("--balance", "\"<amount> <UNIT>\"")?;
                     balance = Some(
-                        fa_money::Amount::parse(balance_text, &book.context().units).map_err(
-                            |e| usage(format!("--balance `{balance_text}`: {e}"), example),
-                        )?,
+                        fa_journal::parse_amount_on(
+                            &book.context().units,
+                            book.unit_cutovers(),
+                            balance_text,
+                            as_of,
+                        )
+                        .map_err(|e| usage(format!("--balance `{balance_text}`: {e}"), example))?,
                     );
                     party = Some(party_code);
                     Ok(())

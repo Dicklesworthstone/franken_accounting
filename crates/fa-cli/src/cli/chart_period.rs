@@ -271,8 +271,11 @@ fn parse_chart_specs_fail(
                     "unit: \"USD\" (a balance bound is stated in one registered unit)",
                 ));
             };
-            let code = units.get(unit).map(|u| u.code.clone()).unwrap_or_default();
-            Amount::parse(&format!("{text} {code}"), units)
+            let unit_spec = units
+                .get(unit)
+                .map(|u| format!("{}@v{}", u.code, u.version))
+                .unwrap_or_default();
+            Amount::parse(&format!("{text} {unit_spec}"), units)
                 .map(|a| Some(a.mantissa))
                 .map_err(|e| {
                     usage(

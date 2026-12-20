@@ -691,8 +691,17 @@ pub(crate) fn dispose_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 return Err(usage("--digest requires --review", DISPOSE_USAGE));
             }
             let units = &book.context().units;
-            let quantity = fa_money::Amount::parse(required(args, "--quantity")?, units)
-                .map_err(|error| usage(format!("--quantity: {error}"), DISPOSE_USAGE))?;
+            let qty_text = required(args, "--quantity")?;
+            let quantity = match args.flag("--date").and_then(|d| DateDay::parse(d).ok()) {
+                Some(effective_date) => fa_journal::parse_amount_on(
+                    units,
+                    book.unit_cutovers(),
+                    qty_text,
+                    effective_date,
+                ),
+                None => fa_money::Amount::parse(qty_text, units),
+            }
+            .map_err(|error| usage(format!("--quantity: {error}"), DISPOSE_USAGE))?;
             let mut targets = Vec::new();
             for raw in args.flag_all("--target") {
                 let (id, ordinal) = raw.rsplit_once(':').ok_or_else(|| {

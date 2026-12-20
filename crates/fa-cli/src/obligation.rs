@@ -16,7 +16,7 @@ use fa_model::entry::{EXTENSIONS_MINOR, OBLIGATION_MATURITY_EXTENSION};
 use fa_model::obligation::{
     InlineObligationTerms, ObligationInstallment, ObligationStatus, validate_terms,
 };
-use fa_money::{Amount, Side};
+use fa_money::Side;
 use fa_time::DateDay;
 
 use crate::cli::{Fail, usage};
@@ -142,8 +142,13 @@ pub(crate) fn declare_terms(
                             USAGE,
                         )
                     })?;
-                let amount = Amount::parse(amount_text, units)
-                    .map_err(|e| usage(format!("{at}: amount `{amount_text}`: {e}"), USAGE))?;
+                let amount = fa_journal::parse_amount_on(
+                    units,
+                    book.unit_cutovers(),
+                    amount_text,
+                    proposal.effective_date,
+                )
+                .map_err(|e| usage(format!("{at}: amount `{amount_text}`: {e}"), USAGE))?;
                 if amount.unit != leg_unit {
                     return Err(usage(
                         format!("{at}: amount `{amount_text}` is not in leg {ordinal}'s unit"),

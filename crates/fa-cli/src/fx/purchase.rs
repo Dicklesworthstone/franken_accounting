@@ -344,9 +344,11 @@ pub(super) fn purchase(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 book_id,
                 super::required_string(&doc, "conversion_account", "purchase", PURCHASE_USAGE)?,
             );
-            let foreign_amount = Amount::parse(
-                super::required_string(&doc, "foreign_amount", "purchase", PURCHASE_USAGE)?,
+            let foreign_amount = fa_journal::parse_amount_on(
                 &book.context().units,
+                book.unit_cutovers(),
+                super::required_string(&doc, "foreign_amount", "purchase", PURCHASE_USAGE)?,
+                effective_date,
             )
             .map_err(|error| usage(format!("purchase.foreign_amount: {error}"), PURCHASE_USAGE))?;
             let rate_oid = parse_doc_oid(
@@ -475,9 +477,11 @@ pub(super) fn purchase(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 book_id,
                 super::required_string(&doc, "conversion_account", "purchase", PURCHASE_USAGE)?,
             );
-            let total_foreign_invoice = Amount::parse(
-                super::required_string(&doc, "total_foreign_invoice", "purchase", PURCHASE_USAGE)?,
+            let total_foreign_invoice = fa_journal::parse_amount_on(
                 &book.context().units,
+                book.unit_cutovers(),
+                super::required_string(&doc, "total_foreign_invoice", "purchase", PURCHASE_USAGE)?,
+                effective_date,
             )
             .map_err(|error| {
                 usage(

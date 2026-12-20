@@ -4548,3 +4548,89 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
     assert_eq!(text(&conversions[0], "factor"), "100", "{tb}");
     Ok(())
 }
+
+#[test]
+fn dated_obligation_and_versioned_account_bounds_respect_unit_evolution() -> Result<(), String> {
+    let dir = tmp("fa-unit-obligation-bounds").map_err(|e| e.to_string())?;
+    let book = dir.join("book");
+    let ok = |args: &[&str]| -> String {
+        let mut argv = args.to_vec();
+        argv.push("--json");
+        let (code, out, err) = fa(Some(&book), &argv);
+        assert_eq!(code, 0, "{argv:?}\n{out}\n{err}");
+        out
+    };
+    ok(&["book", "create", "--name", "Obligation Bounds Co"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"6000","name":"Expense","type":"Expense","unit":"USD"}
+        ]}"#,
+    );
+    ok(&["chart", "import", &chart]);
+    ok(&["period", "create", "--fiscal-year", "2026"]);
+    ok(&["period", "open", "FY2026-P03"]);
+    ok(&["period", "open", "FY2026-P04"]);
+    let ev = source_doc(&dir, &book);
+
+    // Register USD@v1 (scale 4) effective 2026-04-01 before opening a USD@v0
+    // payable account with a 500.00 ceiling.
+    ok(&[
+        "unit",
+        "version",
+        "USD",
+        "--scale",
+        "4",
+        "--effective-from",
+        "2026-04-01",
+        "--law",
+        "ExactPowerOfTen",
+        "--key",
+        "ver-usd-v1",
+    ]);
+
+    // Opening a USD@v0 account with upper_bound "500.00" MUST parse at USD@v0's
+    // scale (2 -> 50,000), NOT silently 100x-scale at USD@v1's scale (4 -> 5,000,000).
+    let ap_acct = write(
+        &dir,
+        "ap-2000.json",
+        r#"{"code":"2000","name":"Accounts Payable","type":"Liability","unit":"USD@v0","lower_bound":"0.00","upper_bound":"500.00"}"#,
+    );
+    ok(&[
+        "chart",
+        "open",
+        &ap_acct,
+        "--opened",
+        "2026-01-01",
+        "--key",
+        "open-2000",
+    ]);
+
+    // Posting 200.00 USD pre-cutover with bare-unit obligation_maturity
+    // installments MUST resolve both leg and installment to USD@v0 and succeed.
+    let ok_ob = write(
+        &dir,
+        "mar-payable.json",
+        r#"{"effective_date":"2026-03-20","idempotency_key":"mar-ap-200","legs":[{"side":"debit","account":"6000","amount":"200.00 USD"},{"side":"credit","account":"2000","amount":"200.00 USD"}],"obligation_maturity":[{"ordinal":1,"status":"contractual","installments":[{"due_date":"2026-04-15","amount":"200.00 USD"}]}],"description":"March payable with obligation maturity"}"#,
+    );
+    let posted = ok(&["post", "--intent", &ok_ob, "--evidence", &ev]);
+    assert_eq!(field(&posted, "event"), Some("posted"), "{posted}");
+
+    // Posting another 400.00 USD brings AP to 600.00 > 500.00 upper_bound and
+    // MUST be refused with FA-REF-091 naming 500.00 USD@v0 (proving upper_bound
+    // was NOT silently 100x-scaled to 50000.00 USD@v0).
+    let over_cap = write(
+        &dir,
+        "mar-payable-over.json",
+        r#"{"effective_date":"2026-03-21","idempotency_key":"mar-ap-over","legs":[{"side":"debit","account":"6000","amount":"400.00 USD"},{"side":"credit","account":"2000","amount":"400.00 USD"}],"description":"Exceeds 500.00 USD@v0 ceiling"}"#,
+    );
+    let (code, out, err) = fa(
+        Some(&book),
+        &["post", "--intent", &over_cap, "--evidence", &ev, "--json"],
+    );
+    assert_eq!(code, 3, "{out}\n{err}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-091"), "{out}");
+    assert!(out.contains("above the upper bound 500.00 USD@v0"), "{out}");
+    Ok(())
+}

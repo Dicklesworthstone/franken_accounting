@@ -4,7 +4,7 @@ mod manifest;
 
 use fa::{Book, ExternalSubledgerBatch, ExternalSubledgerDetail};
 use fa_model::{EntryClass, EntryPayload, Oid, account_vid};
-use fa_money::{Amount, Side};
+use fa_money::Side;
 use fa_policy::Capability;
 use fa_time::DateDay;
 
@@ -123,8 +123,13 @@ fn parse_batch(value: &Json, book: &Book) -> Result<ExternalSubledgerBatch, Fail
             "credit" | "Credit" => Side::Credit,
             _ => return Err(usage("a detail side must be debit or credit", HELP)),
         };
-        let amount = Amount::parse(text(row, "amount")?, &book.context().units)
-            .map_err(|error| usage(format!("detail amount: {error}"), HELP))?;
+        let amount = fa_journal::parse_amount_on(
+            &book.context().units,
+            book.unit_cutovers(),
+            text(row, "amount")?,
+            effective_date,
+        )
+        .map_err(|error| usage(format!("detail amount: {error}"), HELP))?;
         let mut dimensions = crate::dimension::leg_dimensions(row, "detail row", book_id)?;
         if row.get("entity").is_some() {
             dimensions.push((
