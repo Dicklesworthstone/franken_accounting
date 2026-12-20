@@ -1204,6 +1204,27 @@ fn rows(document: &str, entry: &str) -> Vec<Row> {
             &[Op::Read, Op::SchemaChange],
             Succeeds,
         ),
+        // fa-thp: a unit and a unit version are journaled schema controls
+        // (kind 32). The cutover is after every dated row here, so no later
+        // row posts the superseded USD@v0 on or after it.
+        row(
+            &["unit", "add", "XAU", "--scale", "6", "--kind", "commodity"],
+            &[Op::Read, Op::SchemaChange],
+            Succeeds,
+        ),
+        row(
+            &[
+                "unit",
+                "version",
+                "USD",
+                "--scale",
+                "4",
+                "--effective-from",
+                "2026-12-01",
+            ],
+            &[Op::Read, Op::SchemaChange],
+            Succeeds,
+        ),
         // fa-ficc: a dimension value is a schema control legs then tag.
         row(
             &["dimension", "add", "cost_center", "CC10", "--name", "Ops"],

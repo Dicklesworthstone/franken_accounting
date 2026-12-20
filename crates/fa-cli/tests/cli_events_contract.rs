@@ -1665,6 +1665,32 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         0
     );
     assert_eq!(run(true, &["dimension", "list"]).0, 0);
+    // fa-thp: a book unit, then a precision version of it. Nothing below posts
+    // XAU, so its cutover constrains no later command.
+    assert_eq!(
+        run(
+            true,
+            &["unit", "add", "XAU", "--scale", "6", "--kind", "commodity"]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        run(
+            true,
+            &[
+                "unit",
+                "version",
+                "XAU",
+                "--scale",
+                "8",
+                "--effective-from",
+                "2026-06-01"
+            ]
+        )
+        .0,
+        0
+    );
     // fa-waow: no drafts or scenarios yet; trunk is implicit.
     let (code, out) = run(true, &["branch", "list"]);
     assert_eq!(code, 0, "{out}");
