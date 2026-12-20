@@ -2166,11 +2166,17 @@ fn functional_consolidation_replays_exact_valuations_and_refuses_unvalued_or_rew
     let legacy_file = f.dir.join("legacy-functional-consolidation.cert");
     {
         let keys = BookKeys::load(&f.book.join("book.keys")).unwrap();
-        let book = Book::open_dir(&f.book, keys, Entropy::production()).unwrap();
+        let mut book = Book::open_dir(&f.book, keys, Entropy::production()).unwrap();
         let read_cap = fa_policy::Capability::embedded(VId(1), &["read"]).unwrap();
+        // A reopened book's resident window starts after the certified
+        // prefix, so a functional report there needs entry births from
+        // genesis: since c3041a43 that is certify_report_with_history
+        // (FA-REF-134 otherwise), which reads the retained sources.
+        let producer = fa_policy::Capability::embedded(VId(1), &["read", "produce"]).unwrap();
         let legacy = book
-            .certify_report(
-                &read_cap,
+            .certify_report_with_history(
+                VId(1),
+                &producer,
                 fa::ReportSelection::FunctionalConsolidation {
                     period: "FY2026-P03".to_string(),
                 },
