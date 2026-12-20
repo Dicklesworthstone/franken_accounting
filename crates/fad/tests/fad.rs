@@ -3332,14 +3332,30 @@ fn hosted_agent_seals_march_and_reviewer_reopens_the_same_twenty_lines() {
         assert_eq!(first.get("already_recorded"), Some(&Json::Bool(false)));
         let mut entries = Vec::new();
         for i in [19, 20] {
-            let planned = call(tool(
-                "fa_post_post",
-                obj(vec![
+            let mut post = |allow_duplicate: Option<String>| {
+                let mut args = vec![
                     ("draft", s("march")),
                     ("evidence", Json::Arr(vec![s(&evidence)])),
                     ("intent", parse(&intent(i)).unwrap()),
-                ]),
-            ));
+                ];
+                if let Some(reason) = allow_duplicate {
+                    args.push(("allow_duplicate", s(reason)));
+                }
+                tool("fa_post_post", obj(args))
+            };
+            // Each new line repeats the amount, accounts, date and evidence of
+            // the eighteen posted rent lines, so the Agent must explain why it
+            // is a distinct event before it can record it (fa-d5un).
+            let refused = post(None);
+            assert_eq!(
+                refused.get("isError"),
+                Some(&Json::Bool(true)),
+                "{refused:?}"
+            );
+            assert!(format!("{refused:?}").contains("FA-REF-213"), "{refused:?}");
+            let planned = call(post(Some(format!(
+                "distinct bank line RENT-{i} on the March statement"
+            ))));
             entries.push(planned.get("entry").unwrap().clone());
         }
         let retry = call(tool("fa_bank_import", args));

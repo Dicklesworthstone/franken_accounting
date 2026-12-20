@@ -14,7 +14,7 @@ fa-mcp --book <book> --cluster fa.forensics --cluster fa.findings --cluster fa.c
 
 | Step | Section | Tool | Outcome | Projection |
 |---|---|---|---|---|
-| 1 | Audit program | `fa_forensics_jet` | `ok` | parity=equal jet_ran=11 |
+| 1 | Audit program | `fa_forensics_jet` | `ok` | parity=equal jet_ran=12 |
 | 2 | Audit program | `fa_forensics_procedure` | `ok` | parity=equal procedure=expense.capitalization@2 entry=F4 cite=1500,6100,6110,6120 severity=High statistic_name=capitalized_expense_amount statistic=56000000000 scale=2 |
 | 3 | Audit program | `fa_findings_record` | `ok` | recorded=ok procedure=expense.capitalization@2 |
 | 4 | Audit program | `fa_findings_list` | `ok` | listed_findings=6 procedure=expense.capitalization@2 |
@@ -45,7 +45,7 @@ Arguments (redacted):
 {}
 ```
 
-Projection: `parity=equal jet_ran=11`
+Projection: `parity=equal jet_ran=12`
 
 ### Step 2: `fa_forensics_procedure` (`ok`)
 

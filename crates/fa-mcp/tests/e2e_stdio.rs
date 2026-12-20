@@ -8421,3 +8421,313 @@ fn fa_notary_bundle_produces_privilege_safe_scenario_package_and_refuses_overstr
     );
     assert_eq!(mcp.finish(), 0);
 }
+
+#[test]
+fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
+    let dir = tmp("mcp-unit-evolution");
+    let book = dir.join("book");
+    let b = book.display().to_string();
+
+    cli_data(&[
+        "book",
+        "create",
+        "--name",
+        "MCP Unit Evolution Co",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    let chart = dir.join("chart.json");
+    std::fs::write(
+        &chart,
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"}]}"#,
+    )
+    .unwrap();
+    cli_data(&[
+        "chart",
+        "import",
+        &chart.display().to_string(),
+        "--book",
+        &b,
+        "--json",
+    ]);
+    cli_data(&[
+        "period",
+        "create",
+        "--fiscal-year",
+        "2026",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    cli_data(&["period", "open", "FY2026-P03", "--book", &b, "--json"]);
+    cli_data(&["period", "open", "FY2026-P04", "--book", &b, "--json"]);
+
+    let ev_path = dir.join("invoice.txt");
+    std::fs::write(&ev_path, b"MCP unit evolution supporting invoice").unwrap();
+    let ev_doc: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+        "document",
+        "add",
+        &ev_path.display().to_string(),
+        "--kind",
+        "Invoice",
+        "--grade",
+        "HumanUpload",
+        "--book",
+        &b,
+        "--json",
+    ]))
+    .unwrap();
+    let ev_oid = format!("D:{}", ev_doc["oid"].as_str().unwrap());
+
+    // 1. An MCP session lacking schema_change MUST be refused on unit add with
+    //    exit 7 and leave the book head unchanged.
+    let head_before = head(&b);
+    let mut reader = Mcp::start_with(&book, &["--cluster", "fa.registry", "--grant", "read"]);
+    reader.discover();
+    let (is_error, denied_text, _) = call_tool(
+        &mut reader,
+        "fa_registry_unit",
+        json!({
+            "action": "add",
+            "code": "XAU",
+            "scale": "6",
+            "kind": "commodity",
+            "key": "mcp-denied-xau"
+        }),
+    );
+    assert!(
+        is_error,
+        "read-only session must not add unit: {denied_text}"
+    );
+    let denied = structured_error(&denied_text);
+    assert_eq!(denied["exit"], json!(7), "{denied}");
+    assert_eq!(head(&b), head_before);
+    assert_eq!(reader.finish(), 0);
+
+    // 2. MCP enforces the preparer session ceiling: even an issued Controller
+    //    token carrying `schema_change` MUST be refused at server launch (exit 7).
+    let token_path = dir.join("controller.token");
+    let t = token_path.display().to_string();
+    cli_data(&[
+        "capability",
+        "issue",
+        "--book",
+        &b,
+        "--holder",
+        "controller-1",
+        "--profile",
+        "controller",
+        "--op",
+        "read",
+        "--op",
+        "post",
+        "--op",
+        "schema_change",
+        "--out",
+        &t,
+        "--grant",
+        "issue_capability",
+        "--grant",
+        "read",
+        "--grant",
+        "post",
+        "--grant",
+        "schema_change",
+        "--json",
+    ]);
+    let ceiling_refusal = Command::new(env!("CARGO_BIN_EXE_fa-mcp"))
+        .args(["--book", &b, "--token", &t, "--cluster", "fa.registry"])
+        .env_remove("FA_BOOK")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run fa-mcp with schema_change token");
+    assert_eq!(
+        ceiling_refusal.status.code(),
+        Some(7),
+        "{ceiling_refusal:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&ceiling_refusal.stderr).contains("schema_change"),
+        "{ceiling_refusal:?}"
+    );
+
+    // 3. The host Controller records `unit add XAU` and `unit version USD`
+    //    (scale 2 -> 4 effective 2026-04-01).
+    let added: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+        "unit",
+        "add",
+        "XAU",
+        "--scale",
+        "6",
+        "--kind",
+        "commodity",
+        "--key",
+        "host-add-xau",
+        "--book",
+        &b,
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(added["unit"]["code"], json!("XAU"), "{added}");
+    assert_eq!(added["unit"]["scale"], json!(6), "{added}");
+
+    let versioned: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
+        "unit",
+        "version",
+        "USD",
+        "--scale",
+        "4",
+        "--effective-from",
+        "2026-04-01",
+        "--law",
+        "ExactPowerOfTen",
+        "--key",
+        "host-ver-usd-v1",
+        "--book",
+        &b,
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(versioned["unit"]["code"], json!("USD"), "{versioned}");
+    assert_eq!(versioned["unit"]["version"], json!(1), "{versioned}");
+    assert_eq!(versioned["unit"]["scale"], json!(4), "{versioned}");
+    assert_eq!(
+        versioned["cutover"]["law"],
+        json!("ExactPowerOfTen"),
+        "{versioned}"
+    );
+
+    // 4. A Preparer MCP session with read + post inspects the journaled units
+    //    and cutovers via `fa_registry_unit list`, posts pre/post-cutover bare
+    //    "USD" entries, hits FA-REF-214 on explicit superseded USD@v0, and
+    //    reads the exact spanning trial balance over MCP stdio.
+    let mut mcp = Mcp::start_with(
+        &book,
+        &[
+            "--profile",
+            "preparer",
+            "--principal",
+            "operator",
+            "--cluster",
+            "fa.registry",
+            "--grant",
+            "read",
+            "--grant",
+            "post",
+        ],
+    );
+    mcp.discover();
+
+    let (is_error, list_text, _) =
+        call_tool(&mut mcp, "fa_registry_unit", json!({"action": "list"}));
+    assert!(!is_error, "fa_registry_unit list failed: {list_text}");
+    let listed: JsonValue = fastmcp_rust::serde_json::from_str(&list_text).unwrap();
+    assert_eq!(listed["cutovers"].as_array().unwrap().len(), 1, "{listed}");
+    assert!(
+        listed["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["code"] == json!("XAU") && u["scale"] == json!(6)),
+        "{listed}"
+    );
+    assert!(
+        listed["units"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["code"] == json!("USD")
+                && u["version"] == json!(1)
+                && u["scale"] == json!(4)),
+        "{listed}"
+    );
+
+    // Pre-cutover bare "USD" resolves to USD@v0.
+    let (is_error, mar_text, _) = call_tool(
+        &mut mcp,
+        "fa_post_post",
+        json!({
+            "intent": {
+                "effective_date": "2026-03-20",
+                "idempotency_key": "mcp-mar-usd",
+                "description": "March bare USD over MCP",
+                "legs": [
+                    {"side": "debit", "account": "1000", "amount": "100.00 USD"},
+                    {"side": "credit", "account": "4000", "amount": "100.00 USD"}
+                ]
+            },
+            "evidence": [ev_oid]
+        }),
+    );
+    assert!(!is_error, "March bare USD post over MCP failed: {mar_text}");
+
+    // Post-cutover bare "USD" resolves to USD@v1 (4 decimal places).
+    let (is_error, apr_text, _) = call_tool(
+        &mut mcp,
+        "fa_post_post",
+        json!({
+            "intent": {
+                "effective_date": "2026-04-05",
+                "idempotency_key": "mcp-apr-usd",
+                "description": "April bare 4dp USD over MCP",
+                "legs": [
+                    {"side": "debit", "account": "1000", "amount": "50.1234 USD"},
+                    {"side": "credit", "account": "4000", "amount": "50.1234 USD"}
+                ]
+            },
+            "evidence": [ev_oid]
+        }),
+    );
+    assert!(
+        !is_error,
+        "April bare 4dp USD post over MCP failed: {apr_text}"
+    );
+
+    // Explicit USD@v0 after cutover MUST be refused with FA-REF-214 (exit 3).
+    let (is_error, ref_text, _) = call_tool(
+        &mut mcp,
+        "fa_post_post",
+        json!({
+            "intent": {
+                "effective_date": "2026-04-10",
+                "idempotency_key": "mcp-apr-v0-refused",
+                "description": "Superseded USD@v0 after cutover",
+                "legs": [
+                    {"side": "debit", "account": "1000", "amount": "10.00 USD@v0"},
+                    {"side": "credit", "account": "4000", "amount": "10.00 USD@v0"}
+                ]
+            },
+            "evidence": [ev_oid]
+        }),
+    );
+    assert!(
+        is_error,
+        "explicit USD@v0 post-cutover must refuse: {ref_text}"
+    );
+    let refusal = structured_error(&ref_text);
+    assert_eq!(refusal["exit"], json!(3), "{refusal}");
+    assert_eq!(refusal["refusal_id"], json!("FA-REF-214"), "{refusal}");
+
+    // Spanning Trial Balance folds March USD@v0 + April USD@v1 into exact USD@v1.
+    let (is_error, tb_text, _) = call_tool(
+        &mut mcp,
+        "fa_read_trial_balance",
+        json!({"as_of": "2026-04-30"}),
+    );
+    assert!(
+        !is_error,
+        "spanning fa_read_trial_balance failed: {tb_text}"
+    );
+    let tb: JsonValue = fastmcp_rust::serde_json::from_str(&tb_text).unwrap();
+    let rows = tb["rows"].as_array().unwrap();
+    let cash = rows.iter().find(|r| r["code"] == json!("1000")).unwrap();
+    let rev = rows.iter().find(|r| r["code"] == json!("4000")).unwrap();
+    assert_eq!(cash["debits"], json!("150.1234 USD@v1"), "{tb}");
+    assert_eq!(rev["credits"], json!("150.1234 USD@v1"), "{tb}");
+    let conversions = tb["unit_conversions"].as_array().unwrap();
+    assert_eq!(conversions.len(), 1, "{tb}");
+    assert_eq!(conversions[0]["law"], json!("ExactPowerOfTen"), "{tb}");
+    assert_eq!(conversions[0]["factor"], json!("100"), "{tb}");
+    assert_eq!(mcp.finish(), 0);
+}
