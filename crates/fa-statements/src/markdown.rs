@@ -2378,7 +2378,7 @@ mod tests {
             "expected MAX_IR_ROWS refusal, got {over_tb_err:?}"
         );
 
-        let many_units: Vec<UnitFormatSpec> = (1..=(MAX_IR_TABLES + 1) as u32)
+        let many_units: Vec<UnitFormatSpec> = (1..=u32::try_from(MAX_IR_TABLES + 1).unwrap())
             .map(|id| UnitFormatSpec {
                 unit_id: id,
                 code: format!("U{id:03}"),
@@ -2391,7 +2391,7 @@ mod tests {
             known_at: 10,
             effective_label: "FY2026-P01".into(),
             activity_only: false,
-            rows: (1..=unit_count as u32)
+            rows: (1..=u32::try_from(unit_count).unwrap())
                 .map(|unit_id| TrialBalanceIrRow {
                     account_code: "1000".into(),
                     account_name: "Cash".into(),

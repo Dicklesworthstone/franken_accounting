@@ -998,54 +998,62 @@ fn differential_whole_entry_visibility_agrees_with_reference_oracle_across_gener
     }
     let mut corpus: Vec<CorpusEntry> = Vec::new();
 
+    // One leg: account code, side, cents, optional entity code, and
+    // (dimension, value) tags.
+    type LegSpec = (
+        &'static str,
+        Side,
+        i128,
+        Option<&'static str>,
+        Vec<(&'static str, &'static str)>,
+    );
+
     // Helper to build, commit, and record both kernel entry and plain-data oracle footprint.
-    let mut add_monetary =
-        |label: &'static str,
-         class: EntryClass,
-         class_name: &str,
-         day_ymd: (i32, u8, u8),
-         period: &str,
-         legs_spec: Vec<(&str, Side, i128, Option<&str>, Vec<(&str, &str)>)>| {
-            let day = DateDay::from_ymd(day_ymd.0, day_ymd.1, day_ymd.2).unwrap();
-            let mut prop = h.between(h.rent, h.cash, 1_000, label.as_bytes(), day);
-            prop.class = class;
-            let mut kernel_legs = Vec::with_capacity(legs_spec.len());
-            let mut oracle_legs = Vec::with_capacity(legs_spec.len());
-            for (acc, side, cents, ent, dims) in legs_spec {
-                let mut leg =
-                    LegPayload::simple(side, account_vid_for(acc), Amount::new(h.usd, cents));
-                let mut dim_set = Vec::new();
-                let mut oracle_dims = BTreeMap::new();
-                if let Some(e) = ent {
-                    dim_set.push((LEGAL_ENTITY_DIMENSION, entity_vid_for(e)));
-                }
-                for (d, v) in dims {
-                    dim_set.push(dim_pair(d, v));
-                    oracle_dims.insert(d.to_string(), v.to_string());
-                }
-                dim_set.sort();
-                leg.dimension_set = dim_set;
-                kernel_legs.push(leg);
-                oracle_legs.push(EntryFootprintLeg {
-                    account: acc.to_string(),
-                    entity: ent.map(str::to_string),
-                    dimensions: oracle_dims,
-                });
+    let mut add_monetary = |label: &'static str,
+                            class: EntryClass,
+                            class_name: &str,
+                            day_ymd: (i32, u8, u8),
+                            period: &str,
+                            legs_spec: Vec<LegSpec>| {
+        let day = DateDay::from_ymd(day_ymd.0, day_ymd.1, day_ymd.2).unwrap();
+        let mut prop = h.between(h.rent, h.cash, 1_000, label.as_bytes(), day);
+        prop.class = class;
+        let mut kernel_legs = Vec::with_capacity(legs_spec.len());
+        let mut oracle_legs = Vec::with_capacity(legs_spec.len());
+        for (acc, side, cents, ent, dims) in legs_spec {
+            let mut leg = LegPayload::simple(side, account_vid_for(acc), Amount::new(h.usd, cents));
+            let mut dim_set = Vec::new();
+            let mut oracle_dims = BTreeMap::new();
+            if let Some(e) = ent {
+                dim_set.push((LEGAL_ENTITY_DIMENSION, entity_vid_for(e)));
             }
-            prop.legs = kernel_legs;
-            prop.unit_totals = EntryPayload::fold_unit_totals(&prop.legs).unwrap();
-            let entry_ref = h.commit(prop, controller());
-            corpus.push(CorpusEntry {
-                label,
-                vid: entry_ref.vid,
-                footprint: EntryFootprint {
-                    class: class_name.to_string(),
-                    period: Some(period.to_string()),
-                    effective_date: Some(day),
-                    legs: oracle_legs,
-                },
+            for (d, v) in dims {
+                dim_set.push(dim_pair(d, v));
+                oracle_dims.insert(d.to_string(), v.to_string());
+            }
+            dim_set.sort();
+            leg.dimension_set = dim_set;
+            kernel_legs.push(leg);
+            oracle_legs.push(EntryFootprintLeg {
+                account: acc.to_string(),
+                entity: ent.map(str::to_string),
+                dimensions: oracle_dims,
             });
-        };
+        }
+        prop.legs = kernel_legs;
+        prop.unit_totals = EntryPayload::fold_unit_totals(&prop.legs).unwrap();
+        let entry_ref = h.commit(prop, controller());
+        corpus.push(CorpusEntry {
+            label,
+            vid: entry_ref.vid,
+            footprint: EntryFootprint {
+                class: class_name.to_string(),
+                period: Some(period.to_string()),
+                effective_date: Some(day),
+                legs: oracle_legs,
+            },
+        });
+    };
 
     // 1. Pure (US, ENG, ALPHA) inside summary subtree 6100 in P03.
     add_monetary(
