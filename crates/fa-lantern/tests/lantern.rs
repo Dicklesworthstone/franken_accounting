@@ -328,7 +328,9 @@ fn undeclared_procedures_ignore_the_effective_date() {
             .effective_through,
         EffectiveThrough::NotTaken
     );
-    assert_eq!(declared, 27);
+    // 28 since jet.weekend_holiday (c897ff9f), which falls back to the
+    // effective date when no time tick precedes an entry.
+    assert_eq!(declared, 28);
     assert!(undeclared >= 40, "{undeclared}");
     // The comparison can see a date: declared procedures do move with it here.
     assert!(!moved.is_empty(), "the corpus exercises no effective date");
