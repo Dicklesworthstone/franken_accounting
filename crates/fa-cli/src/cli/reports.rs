@@ -1945,7 +1945,9 @@ pub(crate) fn render_open_items(
     report: &fa_registers::open_items::OpenItemsReport,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
-    validate_open_items_report(report, &book.context().units)?;
+    let render_units = super::units_at_known_at(book, report.known_at);
+    let units = render_units.as_ref();
+    validate_open_items_report(report, units)?;
     out.known_at(report.known_at);
     let items = &report.items;
     let code_of = |vid: VId| {
@@ -1961,12 +1963,7 @@ pub(crate) fn render_open_items(
             })
     };
     let filter = report.account_filter.map(code_of).transpose()?;
-    let render = |unit: u32, m: i128| {
-        render_amount(
-            Amount::new(fa_money::UnitId(unit), m),
-            &book.context().units,
-        )
-    };
+    let render = |unit: u32, m: i128| render_amount(Amount::new(fa_money::UnitId(unit), m), units);
     let rows: Vec<Json> = items
         .iter()
         .map(|i| {

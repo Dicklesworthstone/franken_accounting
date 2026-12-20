@@ -806,7 +806,8 @@ fn functional_selected(
     };
     // Validate every displayed cell and amount before publishing retention or
     // emitting success. Replay uses the same presentation and historical names.
-    let presentation = functional_presentation(&report, &book.context().units)?;
+    let render_units = crate::cli::units_at_known_at(&book, report.known_at);
+    let presentation = functional_presentation(&report, &render_units)?;
     let retained = certificate
         .as_ref()
         .map(|certificate| {
@@ -993,7 +994,8 @@ pub(crate) fn render_functional_trial_balance(
     report: &fa::FunctionalTrialBalance,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
-    let presentation = functional_presentation(report, &book.context().units)?;
+    let units = crate::cli::units_at_known_at(book, report.known_at);
+    let presentation = functional_presentation(report, &units)?;
     emit_functional_trial_balance(out, report, presentation, certificate);
     Ok(())
 }
@@ -1046,7 +1048,8 @@ pub(crate) fn render_functional_dimension_trial_balance(
     report: &fa::FunctionalDimensionTrialBalance,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
-    let presentation = functional_dimension_presentation(report, &book.context().units)?;
+    let units = crate::cli::units_at_known_at(book, report.trial_balance.known_at);
+    let presentation = functional_dimension_presentation(report, &units)?;
     emit_functional_trial_balance(out, &report.trial_balance, presentation, certificate);
     Ok(())
 }

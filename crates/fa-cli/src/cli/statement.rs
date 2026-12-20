@@ -645,16 +645,17 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
     };
     // Render every amount, column and mapping before retaining a certificate
     // or emitting a success. Missing units never become printable fallbacks.
-    let rendered = statement_presentation_basis(&statement, &book.context().units, functional)?;
+    let render_units = crate::cli::units_at_known_at(&book, CommitSeq(statement.known_at));
+    let rendered = statement_presentation_basis(&statement, &render_units, functional)?;
     let presented = presentation
-        .map(|request| present_statement(&statement, &book.context().units, request))
+        .map(|request| present_statement(&statement, &render_units, request))
         .transpose()?;
     // A requested document is rendered (a missing clock tick refused) and
     // written before a certificate is retained or the report emitted.
     let rendering = match (render.as_ref(), render_definition.as_ref()) {
         (Some(request), Some(definition)) => {
             let specs = unit_format_specs(
-                &book.context().units,
+                &render_units,
                 statement.lines.iter().map(|line| line.unit_id),
             )?;
             let mut ir = fa::render_statement_ir(&statement, definition, &specs)
@@ -665,7 +666,7 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     .map_err(|e| statement_render_fail("presented statement IR", e))?;
             }
             if functional {
-                let unit = functional_statement_unit(&statement, &book.context().units)?;
+                let unit = functional_statement_unit(&statement, &render_units)?;
                 ir.definition_name
                     .push_str(&format!(" (functional {unit}; retained base amounts)"));
                 ir.markdown.push_str(&format!("\nValuation basis: functional currency {unit}, from retained base amounts verified under their original laws.\n"));
@@ -1758,7 +1759,8 @@ pub(crate) fn render_statement(
     statement: &Statement,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
-    let rendered = statement_presentation(statement, &book.context().units)?;
+    let units = crate::cli::units_at_known_at(book, CommitSeq(statement.known_at));
+    let rendered = statement_presentation(statement, &units)?;
     emit_statement(out, statement, rendered, certificate);
     Ok(())
 }
@@ -1771,7 +1773,8 @@ pub(crate) fn render_functional_statement(
     statement: &Statement,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
-    let rendered = statement_presentation_basis(statement, &book.context().units, true)?;
+    let units = crate::cli::units_at_known_at(book, CommitSeq(statement.known_at));
+    let rendered = statement_presentation_basis(statement, &units, true)?;
     emit_statement(out, statement, rendered, certificate);
     Ok(())
 }

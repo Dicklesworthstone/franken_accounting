@@ -184,6 +184,38 @@ fn confined_automatic_qualified_inputs_rehearse_retry_and_promote_exact_effects(
     Ok(())
 }
 
+/// The text with every run of 16 or more hex digits removed. The envelope
+/// names the book and any digest by a random hex identifier, which can spell a
+/// hidden word such as "fee" (book `32053410adfee4b4...` did); the disclosure
+/// checks apply to everything else.
+fn without_hex_identifiers(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    let mut run = String::new();
+    for c in text.chars() {
+        if c.is_ascii_hexdigit() {
+            run.push(c);
+            continue;
+        }
+        if run.len() < 16 {
+            kept.push_str(&run);
+        }
+        run.clear();
+        kept.push(c);
+    }
+    if run.len() < 16 {
+        kept.push_str(&run);
+    }
+    kept
+}
+
+#[test]
+fn hex_identifiers_are_masked_but_words_are_kept() {
+    let masked =
+        without_hex_identifiers(r#"{"book":"32053410adfee4b44bf4be854dab4967","x":"fee"}"#);
+    assert_eq!(masked, r#"{"book":"","x":"fee"}"#);
+    assert!(without_hex_identifiers("a decaf fee").contains("fee"));
+}
+
 #[test]
 fn automatic_input_refusals_are_atomic_and_private_and_duplicates_never_overwrite()
 -> std::io::Result<()> {
@@ -233,8 +265,9 @@ fn automatic_input_refusals_are_atomic_and_private_and_duplicates_never_overwrit
         let (code, out) = bound_rule(&authority, &command);
         assert_eq!(code, 3, "{command:?}: {out:?}");
         assert_eq!(field(&out.stdout, "refusal_id"), Some("FA-REF-196"));
+        let disclosed = without_hex_identifiers(&out.stdout);
         for hidden in ["private_draft_fee", "unknown_rule", "as_of", "fee"] {
-            assert!(!out.stdout.contains(hidden), "{out:?}");
+            assert!(!disclosed.contains(hidden), "{out:?}");
         }
         assert_eq!(book_head(&book), before);
         assert_eq!(

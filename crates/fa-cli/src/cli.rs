@@ -367,6 +367,36 @@ pub(crate) fn registered_unit_code(
         .ok_or_else(|| amount_corruption(fa_money::AmountError::UnknownUnit(unit.to_string())))
 }
 
+/// Historical unit registry as of `known_at`, excluding precision-version
+/// successors recorded after `known_at` so historical reports and `fa replay`
+/// of pre-cutover certificates reproduce exact `"100.00 USD"` spellings
+/// instead of leaking later `"100.00 USD@v0"` disambiguation
+/// (`FA-INV-02.unit-version`, `FA-INV-11`).
+///
+/// Unit evolution appends strictly monotonically in commit order, so
+/// truncating at the smallest successor `UnitId` with `recorded_at > known_at`
+/// preserves every earlier `UnitId` index identically with zero DB reads.
+pub(crate) fn units_at_known_at(
+    book: &Book,
+    known_at: CommitSeq,
+) -> std::borrow::Cow<'_, fa_money::UnitRegistry> {
+    let units = &book.context().units;
+    let Some(min_future_id) = book
+        .unit_cutovers()
+        .values()
+        .filter(|cut| cut.recorded_at > known_at)
+        .map(|cut| cut.successor_unit_id.0)
+        .min()
+    else {
+        return std::borrow::Cow::Borrowed(units);
+    };
+    let mut historical = fa_money::UnitRegistry::empty();
+    for (_, unit) in units.iter().take(min_future_id as usize) {
+        let _ = historical.register(unit.clone());
+    }
+    std::borrow::Cow::Owned(historical)
+}
+
 /// Unambiguous unit spelling for trial-balance totals: `USD` when version 0 is
 /// the only/latest version in `units`, `USD@v0` once a successor exists, and
 /// `USD@vN` for later versions (matching `Amount::try_render`).
@@ -2268,14 +2298,8 @@ pub(crate) fn render_trial_balance(
     certificate: Option<&str>,
     served: Option<&fa_registers::Served>,
 ) -> Result<(), Fail> {
-    render_trial_balance_with_units(
-        out,
-        &book.context().units,
-        tb,
-        selection,
-        certificate,
-        served,
-    )
+    let units = units_at_known_at(book, tb.known_at);
+    render_trial_balance_with_units(out, &units, tb, selection, certificate, served)
 }
 
 /// Render an account-subtree period-activity fold (bead fa-0x0.1), explicitly

@@ -4634,3 +4634,137 @@ fn dated_obligation_and_versioned_account_bounds_respect_unit_evolution() -> Res
     assert!(out.contains("above the upper bound 500.00 USD@v0"), "{out}");
     Ok(())
 }
+
+#[test]
+fn pre_cutover_certified_reports_and_historical_reads_replay_identically_after_unit_version()
+-> Result<(), String> {
+    let dir = tmp("fa-unit-replay-invariance").map_err(|e| e.to_string())?;
+    let book = dir.join("book");
+    let ok = |args: &[&str]| -> String {
+        let mut argv = args.to_vec();
+        argv.push("--json");
+        let (code, out, err) = fa(Some(&book), &argv);
+        assert_eq!(code, 0, "{argv:?}\n{out}\n{err}");
+        out
+    };
+    ok(&["book", "create", "--name", "Replay Invariance Co"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+            {"code":"3000","name":"Capital","type":"Equity","unit":"USD"}
+        ]}"#,
+    );
+    ok(&["chart", "import", &chart]);
+    ok(&["period", "create", "--fiscal-year", "2026"]);
+    ok(&["period", "open", "FY2026-P03"]);
+    ok(&["period", "open", "FY2026-P04"]);
+    let ev = source_doc(&dir, &book);
+
+    let post_file = write(
+        &dir,
+        "mar-cap.json",
+        r#"{"effective_date":"2026-03-15","idempotency_key":"mar-cap-100","legs":[{"side":"debit","account":"1000","amount":"100.00 USD"},{"side":"credit","account":"3000","amount":"100.00 USD"}],"description":"March capital contribution"}"#,
+    );
+    let posted = ok(&["post", "--intent", &post_file, "--evidence", &ev]);
+    let seq_before = int(&doc(&posted), "recorded_at").expect("recorded_at");
+    let seq_before_str = seq_before.to_string();
+
+    // Certify TB, ExplainBalance, OpenItems, and BalanceSheet BEFORE `unit version USD`.
+    let mut certified: Vec<(&str, String, String)> = Vec::new();
+    for (label, argv) in [
+        ("tb", vec!["tb", "--period", "FY2026-P03", "--certify"]),
+        (
+            "explain",
+            vec![
+                "explain",
+                "balance",
+                "1000",
+                "--period",
+                "FY2026-P03",
+                "--certify",
+            ],
+        ),
+        (
+            "open-items",
+            vec!["open-items", "--account", "1000", "--certify"],
+        ),
+        (
+            "balance-sheet",
+            vec![
+                "statement",
+                "balance-sheet",
+                "--for",
+                "FY2026-P03",
+                "--certify",
+            ],
+        ),
+    ] {
+        let out = ok(&argv);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{label}: {out}");
+        assert!(lines[0].contains("100.00 USD"), "{label}: {}", lines[0]);
+        assert!(!lines[0].contains("USD@v0"), "{label}: {}", lines[0]);
+        let oid = text(&doc(lines[1]), "oid").to_string();
+        certified.push((label, format!("{}\n", lines[0]), oid));
+    }
+
+    // Now evolve USD from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
+    ok(&[
+        "unit",
+        "version",
+        "USD",
+        "--scale",
+        "4",
+        "--effective-from",
+        "2026-04-01",
+        "--law",
+        "ExactPowerOfTen",
+        "--key",
+        "ver-usd-v1",
+    ]);
+
+    // 1. Every pre-cutover certificate MUST replay byte-for-byte identically
+    //    (still rendering "100.00 USD", never leaking later "USD@v0").
+    for (label, original, oid) in &certified {
+        let replayed = ok(&["replay", &format!("C:{oid}")]);
+        assert_eq!(
+            replayed, *original,
+            "{label} replay drifted after unit version"
+        );
+    }
+
+    // 2. Historical `fa statement balance-sheet --as-known-at <seq_before>`
+    //    MUST preserve "100.00 USD" spelling (no "USD@v0" leak).
+    let hist_bs = ok(&[
+        "statement",
+        "balance-sheet",
+        "--for",
+        "FY2026-P03",
+        "--as-known-at",
+        &seq_before_str,
+    ]);
+    assert!(hist_bs.contains("100.00 USD"), "{hist_bs}");
+    assert!(!hist_bs.contains("USD@v0"), "{hist_bs}");
+
+    // 3. Historical `fa explain balance 1000 --unit USD --as-known-at <seq_before>`
+    //    MUST resolve `--unit USD` to USD@v0 (returning the 100.00 USD cell, not
+    //    empty `[]`) and render "100.00 USD" without "USD@v0".
+    let hist_ex = ok(&[
+        "explain",
+        "balance",
+        "1000",
+        "--period",
+        "FY2026-P03",
+        "--unit",
+        "USD",
+        "--as-known-at",
+        &seq_before_str,
+    ]);
+    let ex_cells = arr(&doc(&hist_ex), "cells");
+    assert_eq!(ex_cells.len(), 1, "{hist_ex}");
+    assert_eq!(text(&ex_cells[0], "debits"), "100.00 USD", "{hist_ex}");
+    assert!(!hist_ex.contains("USD@v0"), "{hist_ex}");
+    Ok(())
+}

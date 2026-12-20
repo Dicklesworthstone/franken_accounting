@@ -1253,10 +1253,14 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     } else {
         out.at_book(&book)?;
     }
+    let filter_units = match known_at {
+        Some(seq) => super::units_at_known_at(&book, seq),
+        None => std::borrow::Cow::Borrowed(&book.context().units),
+    };
     let unit_filter: Option<(u32, String)> = match args.flag("--unit") {
         None => None,
         Some(ucode) => {
-            let uid = book.context().units.lookup(ucode).ok_or_else(|| {
+            let uid = filter_units.lookup(ucode).ok_or_else(|| {
                 usage(
                     format!("unknown unit `{ucode}`"),
                     "pass a registered unit code such as USD",
@@ -1271,12 +1275,13 @@ fn explain_register_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let ex = book
         .explain_balance(&read_cap, account, period, known_at)
         .map_err(explain_error)??;
-    validate_balance_explanation_units(&ex, &book.context().units)?;
+    let render_units = super::units_at_known_at(&book, ex.known_at);
+    validate_balance_explanation_units(&ex, &render_units)?;
     let v = book.verify_registers(&read_cap, period)??;
     out.known_at(ex.known_at);
     out.effective(format!("period:{}", ex.period));
 
-    let units = &book.context().units;
+    let units = render_units.as_ref();
     let render = |unit: u32, m: i128| render_amount(Amount::new(fa_money::UnitId(unit), m), units);
     let unit_code = |unit: u32| registered_unit_code(fa_money::UnitId(unit), units);
     let account_row = &ex.account_row;
@@ -1868,11 +1873,12 @@ pub(crate) fn render_balance_explanation(
     capability: &Capability,
     page: Option<usize>,
 ) -> Result<(), Fail> {
-    validate_balance_explanation_units(ex, &book.context().units)?;
+    let render_units = super::units_at_known_at(book, ex.known_at);
+    let units = render_units.as_ref();
+    validate_balance_explanation_units(ex, units)?;
     out.known_at(ex.known_at);
     out.effective(format!("period:{}", ex.period));
     let account = &ex.account_row;
-    let units = &book.context().units;
     let render = |unit: u32, m: i128| render_amount(Amount::new(fa_money::UnitId(unit), m), units);
     let unit_code = |unit: u32| registered_unit_code(fa_money::UnitId(unit), units);
     let type_name = AccountType(account.account_type).name().unwrap_or("?");
