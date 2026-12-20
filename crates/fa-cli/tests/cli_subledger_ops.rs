@@ -3387,8 +3387,12 @@ fn parties_instruments_and_relationships_are_recorded_from_the_cli() -> std::io:
         "unmirrored.json",
         r#"{"code":"BA-2","name":"Nowhere","kind":"BankAccount","unit":"USD","held_at":"BANK-1","mirrors":"9999"}"#,
     );
+    // The write kernel checks the mirrored account under its own write
+    // authority (9c201c91 removed the CLI's unscoped chart pre-read), so an
+    // unknown account is the registered FA-REF-004 refusal, not a usage error.
     let (code, out) = run(&["instrument", "add", &unmirrored, "--json"]);
-    assert_eq!(code, 2, "{out}");
+    assert_eq!(code, 3, "{out}");
+    assert_eq!(text(&doc(&out), "refusal_id"), "FA-REF-004", "{out}");
 
     let (code, out) = run(&["party", "list", "--json"]);
     assert_eq!(code, 0, "{out}");

@@ -501,7 +501,6 @@ fn functional_issued_statement_views_refuse_changed_questions_and_native_basis()
         ],
         vec!["--as-originally-reported", "--as-issued-to", "board"],
         vec!["--as-currently-stated", "--known-at", "1"],
-        vec!["--branch", "scenario:not-a-trunk-statement"],
     ] {
         let mut args = vec![
             "statement",
@@ -515,6 +514,23 @@ fn functional_issued_statement_views_refuse_changed_questions_and_native_basis()
         assert_eq!(status, 2, "{args:?}: {}", refused.render());
         assert_eq!(text(data(&refused), "class"), "usage");
     }
+    // Functional statements read draft and scenario branches since e91bcfea,
+    // so a scenario this book does not have is the registered FA-REF-162
+    // refusal rather than a usage error.
+    let (status, refused) = run(
+        &fixture.book,
+        &[
+            "statement",
+            "income-statement",
+            "--functional",
+            "--for",
+            "FY2026-P02",
+            "--branch",
+            "scenario:not-a-trunk-statement",
+        ],
+    );
+    assert_eq!(status, 3, "{}", refused.render());
+    assert_eq!(text(data(&refused), "refusal_id"), "FA-REF-162");
     assert_eq!(head(&fixture.book), before);
 }
 

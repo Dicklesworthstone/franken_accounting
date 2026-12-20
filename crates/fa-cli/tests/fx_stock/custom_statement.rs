@@ -127,11 +127,13 @@ fn company_branch_statements_keep_the_fork_layout_and_exact_functional_comparati
     // Later activity and an approved layout version belong to a draft's
     // current-trunk review, while the scenario preserves its original fork.
     fixture.post("branch-later", "2026-02-05", "10.00", 90);
+    // A later version must also start later (statement_definition: "version
+    // and effective date must both advance"); February is still in P02.
     for (builtin, name) in [
         ("balance-sheet", "branch-balance"),
         ("income-statement", "branch-income"),
     ] {
-        activate_layout(&fixture, builtin, name, 2, "2026-01-01");
+        activate_layout(&fixture, builtin, name, 2, "2026-02-01");
     }
     let before = head(&fixture.book);
     for (branch, version, assets, income, native_assets, native_income) in [
@@ -268,11 +270,13 @@ fn scenario_statements_use_current_issued_authority_without_changing_the_fork() 
     // Trunk advances independently: neither these amounts nor the newer
     // approved layouts belong to the scenario's financial question.
     fixture.post("reader-later", "2026-02-05", "30.00", 90);
+    // A later version must also start later (statement_definition: "version
+    // and effective date must both advance").
     for (builtin, name) in [
         ("balance-sheet", "reader-balance"),
         ("income-statement", "reader-income"),
     ] {
-        activate_layout(&fixture, builtin, name, 2, "2026-01-01");
+        activate_layout(&fixture, builtin, name, 2, "2026-02-01");
     }
     let mut questions = Vec::new();
     let mut original_reports = Vec::new();
@@ -442,6 +446,8 @@ fn scenario_statements_use_current_issued_authority_without_changing_the_fork() 
             text(data(&issued), "commitment"),
             "--grant",
             "issue_capability",
+            // Revocation is irreversible, so it must be confirmed (FA-REF-007).
+            "--yes",
         ],
     );
     // Historical replay never resurrects a reader revoked on current trunk.

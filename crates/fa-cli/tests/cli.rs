@@ -3670,11 +3670,15 @@ fn chart_open_close_and_promote_are_journaled_lifecycle_controls() -> std::io::R
     assert_eq!(code, 3, "{out}");
     assert_eq!(field(&out, "refusal_id"), Some("FA-REF-002"), "{out}");
     assert!(out.contains("outside its effective interval"), "{out}");
+    // The write kernel checks the account under its own write authority
+    // (9c201c91 removed the CLI's unscoped chart pre-read), so an unknown
+    // account is the registered FA-REF-004 refusal, not a usage error.
     let (code, out, _) = fa(
         Some(&book),
         &["chart", "close", "9999", "--on", "2026-03-20", "--json"],
     );
-    assert_eq!(code, 2, "{out}");
+    assert_eq!(code, 3, "{out}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-004"), "{out}");
 
     // Promotion makes the leaf a summary: it takes no legs from that day.
     let (code, out, _) = fa(

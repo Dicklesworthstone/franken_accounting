@@ -568,15 +568,9 @@ fn forged_period_end_cannot_extend_current_stock_but_does_not_rewrite_an_earlier
 fn ambiguous_stock_and_activity_selections_refuse_before_opening_a_book() {
     let absent = std::env::temp_dir().join(format!("fa-fx-stock-absent-{}", std::process::id()));
     assert!(!absent.exists());
+    // Repeated --period stock selections are valid since 8e03326a, so they
+    // reach the book; only a period or activity mixed with --as-of is ambiguous.
     for selection in [
-        vec![
-            "tb",
-            "--functional",
-            "--period",
-            "FY2026-P01",
-            "--period",
-            "FY2026-P02",
-        ],
         vec![
             "tb",
             "--functional",
