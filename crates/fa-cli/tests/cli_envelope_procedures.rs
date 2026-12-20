@@ -3043,7 +3043,7 @@ fn procedures_run_over_a_persisted_book_and_cite_resolving_handles() -> std::io:
     let listed = ok(&["procedure", "list"]);
     let listed_doc = doc(&listed);
     let rows = arr(&listed_doc, "procedures");
-    assert_eq!(rows.len(), 71, "{listed}");
+    assert_eq!(rows.len(), 72, "{listed}");
     for id in [
         "graph.kiting",
         "graph.party_concentration",
@@ -3052,6 +3052,7 @@ fn procedures_run_over_a_persisted_book_and_cite_resolving_handles() -> std::io:
         "graph.party_circular_flows",
         "graph.party_layering",
         "jet.round_amounts",
+        "jet.weekend_holiday",
         "solvency.balance_sheet_test",
         "ponzi.net_investment",
         "damages.attested_baseline",
@@ -4294,7 +4295,7 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
             "ye-2026-review",
             "--evidence",
             &close_ev,
-            "--dry-run",
+            "--review-only",
             "--json",
         ],
     );
@@ -4320,6 +4321,40 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
         text(v1_res, "base_net"),
         "-50.1234 USD@v1",
         "{close_review}"
+    );
+
+    let (code, close_plan, err) = fa(
+        Some(&book),
+        &[
+            "close",
+            "year-end",
+            "--fiscal-year",
+            "2026",
+            "--period",
+            "FY2026-CLOSE",
+            "--key",
+            "ye-2026-plan",
+            "--evidence",
+            &close_ev,
+            "--dry-run",
+            "--json",
+        ],
+    );
+    assert_eq!(code, 0, "{close_plan}\n{err}");
+    assert_eq!(field(&close_plan, "event"), Some("plan"), "{close_plan}");
+    let plan_legs = arr(&doc(&close_plan), "legs");
+    assert_eq!(plan_legs.len(), 4, "{close_plan}");
+    assert!(
+        plan_legs
+            .iter()
+            .any(|l| text(l, "account") == "4000" && text(l, "amount") == "100.00 USD@v0"),
+        "{close_plan}"
+    );
+    assert!(
+        plan_legs
+            .iter()
+            .any(|l| text(l, "account") == "4000" && text(l, "amount") == "50.1234 USD@v1"),
+        "{close_plan}"
     );
     Ok(())
 }

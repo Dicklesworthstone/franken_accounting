@@ -1616,6 +1616,84 @@ const MORE_CASES: &[Case] = &[
         },
         steps: &[("FA-REF-214", Apply::Inform)],
     },
+    Case {
+        name: "fiscal-scope-unavailable",
+        entities: &[],
+        setup: &[],
+        base: None,
+        prepare: None,
+        trigger: |_| {
+            Request::Argv(argv(&[
+                "jet",
+                "--period",
+                "FY2027",
+                "--known-at",
+                "6",
+                "--json",
+            ]))
+        },
+        steps: &[(
+            "FA-REF-210",
+            Apply::Judgment(
+                "which registered fiscal year and retained sequence to audit is the reviewer's scope choice; a mechanical fix cannot invent the period under test",
+            ),
+        )],
+    },
+    Case {
+        name: "fiscal-replay-mismatch",
+        entities: &[],
+        setup: &[],
+        base: None,
+        prepare: None,
+        trigger: |_| {
+            Request::Argv(argv(&[
+                "jet",
+                "--period",
+                "FY2026",
+                "--known-at",
+                "6",
+                "--expect-population",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "--json",
+            ]))
+        },
+        steps: &[(
+            "FA-REF-211",
+            Apply::Judgment(
+                "resolving a fiscal population commitment mismatch requires verifying the checkpoint and replaying the original reviewed scope; a mechanical fix cannot overwrite the expected digest",
+            ),
+        )],
+    },
+    Case {
+        name: "by-reference-policy-required",
+        entities: &[],
+        setup: &[],
+        base: None,
+        prepare: None,
+        trigger: |_| {
+            Request::Argv(argv(&[
+                "document",
+                "add-by-reference",
+                "--doc-commit",
+                "0000000000000000000000000000000000000000000000000000000000000000",
+                "--size",
+                "10",
+                "--kind",
+                "Invoice",
+                "--mime",
+                "application/pdf",
+                "--grade",
+                "HumanUpload",
+                "--json",
+            ]))
+        },
+        steps: &[(
+            "FA-REF-212",
+            Apply::Judgment(
+                "choosing between retaining canonical document bytes locally or activating a dual-human ByReferenceOnly policy is a governance decision",
+            ),
+        )],
+    },
 ];
 
 /// Catalog codes not triggered by the single-command CLI harness, with the
@@ -1995,6 +2073,10 @@ const UNTRIGGERED_WITH_REASON: &[(&str, &str)] = &[
     (
         "FA-REF-208",
         "library/wire EntryPayload claiming schema_minor > SCHEMA_MINOR; CLI JSON intents stamp known schema minors; exercised in fa-journal/tests/genesis.rs",
+    ),
+    (
+        "FA-REF-213",
+        "Agent-profile capability token / MCP session PossibleDuplicate opt-in gate; exercised in plans.rs and fa-mcp/tests/e2e_stdio.rs",
     ),
 ];
 
