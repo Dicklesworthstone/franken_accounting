@@ -4342,7 +4342,8 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
     );
     assert_eq!(code, 0, "{close_plan}\n{err}");
     assert_eq!(field(&close_plan, "event"), Some("plan"), "{close_plan}");
-    let plan_legs = arr(&doc(&close_plan), "legs");
+    let plan_data = doc(&close_plan);
+    let plan_legs = arr(&plan_data, "legs");
     assert_eq!(plan_legs.len(), 4, "{close_plan}");
     assert!(
         plan_legs
