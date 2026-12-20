@@ -941,6 +941,23 @@ struct Period {
     kind: u8,
     state: u8,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct EvolvedUnitCutover {
+    pub previous_unit_id: u32,
+    pub previous_scale: u8,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct EvolvedUnit {
+    pub code: String,
+    pub version: u16,
+    pub scale: u8,
+    pub kind: u8,
+    pub iso4217: Option<u16>,
+    pub rounding_default: u16,
+    pub supersedes: Option<EvolvedUnitCutover>,
+}
+
 #[derive(Default)]
 pub(super) struct Schema {
     pub accounts: BTreeMap<u128, Account>,
@@ -954,6 +971,11 @@ pub(super) struct Schema {
     /// authenticated lifecycle distinguishes those rows from accounts that
     /// were declared as summaries.
     pub(super) promoted_accounts: BTreeSet<u128>,
+    /// Post-genesis units and precision-version cutovers registered through
+    /// authenticated `SchemaChange` kind 32 controls (`FA-INV-02.unit-version`).
+    pub(super) evolved_units: BTreeMap<u32, EvolvedUnit>,
+    evolved_unit_identities: BTreeSet<(String, u16)>,
+    evolved_unit_superseded: BTreeSet<u32>,
     calendar: Option<String>,
     periods: BTreeMap<String, Period>,
     native_control_accounts: BTreeSet<u128>,
@@ -1378,6 +1400,127 @@ impl Schema {
                         ));
                     }
                 }
+            }
+            // Journaled unit addition or lossless precision-version cutover
+            // (`SCHEMA_CHANGE_UNIT_REGISTER` = 32, plan §4.4, FA-INV-02.unit-version).
+            // Independently validate the FAUE/FAU canonical frames, lossless
+            // ExactPowerOfTen conversion bounds, and append-only uniqueness.
+            32 => {
+                if &r.fixed::<4>("unit_evolution.magic")? != b"FAUE"
+                    || r.u16("unit_evolution.schema_major")? != 1
+                    || r.u16("unit_evolution.schema_minor")? != 0
+                {
+                    return Err(failed(
+                        "schema_history",
+                        "unsupported unit-evolution control format",
+                    ));
+                }
+                let def_bytes = r.bytes(256, "unit_evolution.definition")?;
+                let mut dr = Reader::new(def_bytes);
+                if &dr.fixed::<4>("unit.magic")? != b"FAU\0"
+                    || dr.u16("unit.schema_major")? != 1
+                    || dr.u16("unit.schema_minor")? != 0
+                {
+                    return Err(failed(
+                        "schema_history",
+                        "unsupported evolved unit definition format",
+                    ));
+                }
+                let id = dr.u32("unit.id")?;
+                let code = text(&mut dr, 64, "unit.code")?.to_string();
+                let version = dr.u16("unit.version")?;
+                let scale = dr.u8("unit.scale")?;
+                let kind = dr.u8("unit.kind")?;
+                let iso4217 = dr
+                    .present("unit.iso4217")?
+                    .then(|| dr.u16("unit.iso4217"))
+                    .transpose()?;
+                let rounding_default = dr.u16("unit.rounding_default")?;
+                dr.finish("unit definition")?;
+                if code.is_empty()
+                    || code.trim() != code
+                    || code.contains(' ')
+                    || code.contains("@v")
+                    || scale > 38
+                    || !(1..=6).contains(&kind)
+                    || ((kind == 1) != iso4217.is_some())
+                    || !(1..=9).contains(&rounding_default)
+                {
+                    return Err(failed(
+                        "schema_history",
+                        "invalid evolved unit definition fields",
+                    ));
+                }
+                let supersedes = if r.present("unit_evolution.supersedes")? {
+                    let previous_unit_id = r.u32("unit_evolution.previous_unit_id")?;
+                    let previous_scale = r.u8("unit_evolution.previous_scale")?;
+                    let _effective_from = r.i32("unit_evolution.effective_from")?;
+                    let law = r.u8("unit_evolution.law")?;
+                    if version == 0
+                        || previous_unit_id == id
+                        || law != 1
+                        || previous_scale >= scale
+                        || 10_i128
+                            .checked_pow(u32::from(scale - previous_scale))
+                            .is_none()
+                    {
+                        return Err(failed(
+                            "schema_history",
+                            "invalid unit-version scale conversion cutover",
+                        ));
+                    }
+                    if !self.evolved_unit_superseded.insert(previous_unit_id) {
+                        return Err(failed(
+                            "schema_history",
+                            "unit version supersedes an already-superseded unit id",
+                        ));
+                    }
+                    if let Some(prev) = self.evolved_units.get(&previous_unit_id)
+                        && (prev.code != code
+                            || prev.version.checked_add(1) != Some(version)
+                            || prev.scale != previous_scale
+                            || prev.kind != kind
+                            || prev.iso4217 != iso4217)
+                    {
+                        return Err(failed(
+                            "schema_history",
+                            "unit version disagrees with its journaled predecessor",
+                        ));
+                    }
+                    Some(EvolvedUnitCutover {
+                        previous_unit_id,
+                        previous_scale,
+                    })
+                } else {
+                    if version != 0 {
+                        return Err(failed(
+                            "schema_history",
+                            "added unit without cutover must have version 0",
+                        ));
+                    }
+                    None
+                };
+                if self.evolved_units.len() >= 4096
+                    || self.evolved_units.contains_key(&id)
+                    || !self.evolved_unit_identities.insert((code.clone(), version))
+                {
+                    return Err(failed(
+                        "schema_history",
+                        "duplicate or bounded-exceeding evolved unit registration",
+                    ));
+                }
+                self.evolved_units.insert(
+                    id,
+                    EvolvedUnit {
+                        code,
+                        version,
+                        scale,
+                        kind,
+                        iso4217,
+                        rounding_default,
+                        supersedes,
+                    },
+                );
             }
             // Existing REA controls, role/closing/FX declarations,
             // dimension values (17), requirements (18) and closes (19), and

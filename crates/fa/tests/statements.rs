@@ -2019,3 +2019,245 @@ fn statement_and_trial_balance_certificates_across_add_unit_and_version_unit() {
         );
     }
 }
+
+#[test]
+fn post_evolution_trial_balance_and_statement_bundles_verify_offline_with_fa_verify() {
+    let mut fixture = Fixture::new(0x9a);
+    let usd = fixture.usd;
+    fixture.transfer(day(2026, 1, 10), b"capital", usd, ("1000", "3000"), 1_000);
+    fixture.transfer(day(2026, 2, 15), b"sale-v0", usd, ("1000", "4000"), 300);
+
+    let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
+    let produce_cap = Capability::embedded(PRINCIPAL, &["read", "produce"]).unwrap();
+    let witness_cap = Capability::embedded(PRINCIPAL, &["read", "produce", "witness"]).unwrap();
+    let schema_cap = Capability::embedded(PRINCIPAL, &["read", "schema_change"]).unwrap();
+
+    let units_before = fixture.book.context().units.len();
+
+    // Add a new currency (NZD), a custom single-sided unit (PTS), and a
+    // precision version of USD (scale 2 -> 4 effective 2026-03-01).
+    let nzd = fixture
+        .book
+        .add_unit(
+            &fa::AddUnitRequest {
+                code: "NZD".into(),
+                scale: 2,
+                kind: fa_money::UnitKind::Currency { iso4217: 554 },
+                rounding_default: fa_money::RoundingLaw::HalfEven,
+            },
+            PRINCIPAL,
+            b"post-ev-add-nzd",
+            None,
+            &schema_cap,
+        )
+        .unwrap()
+        .unwrap();
+    let pts = fixture
+        .book
+        .add_unit(
+            &fa::AddUnitRequest {
+                code: "PTS".into(),
+                scale: 2,
+                kind: fa_money::UnitKind::Custom,
+                rounding_default: fa_money::RoundingLaw::HalfEven,
+            },
+            PRINCIPAL,
+            b"post-ev-add-pts",
+            None,
+            &schema_cap,
+        )
+        .unwrap()
+        .unwrap();
+    let usd_v1 = fixture
+        .book
+        .version_unit(
+            &fa::VersionUnitRequest {
+                code: "USD".into(),
+                new_scale: 4,
+                effective_from: day(2026, 3, 1),
+                rounding_default: None,
+                law: fa::ScaleConversionLaw::ExactPowerOfTen,
+            },
+            PRINCIPAL,
+            b"post-ev-ver-usd",
+            None,
+            &schema_cap,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(fixture.book.context().units.len(), units_before + 3);
+
+    // Certify and retain a post-evolution functional statement BEFORE posting
+    // foreign-currency entries so its 6-registry closure commits to the evolved
+    // unit table (including currency NZD, custom PTS, and USD@v1).
+    let func_sel = selection("balance-sheet", FEBRUARY, JANUARY);
+    let func_after = fixture
+        .book
+        .certify_functional_statement(PRINCIPAL, &produce_cap, func_sel, None)
+        .unwrap()
+        .unwrap();
+    let saved_func = fixture
+        .book
+        .retain_certificate(PRINCIPAL, &produce_cap, &func_after.certificate)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved_func.digest, func_after.certificate.digest);
+
+    // Post entries in both NZD (added currency) and USD@v1 (post-cutover scale 4).
+    fixture.transfer(
+        day(2026, 3, 5),
+        b"nzd-sale",
+        nzd.spec.definition.id,
+        ("1000", "4000"),
+        25_000,
+    );
+    fixture.transfer(
+        day(2026, 3, 10),
+        b"usd-v1-sale",
+        usd_v1.spec.definition.id,
+        ("1000", "4000"),
+        501_234,
+    );
+
+    let after = book_head(&fixture.book);
+    let tb_after = fixture
+        .book
+        .certify_report(
+            &read_cap,
+            fa::TrialBalanceSelection::AsOf(day(2026, 3, 31)).into(),
+            Some(after),
+        )
+        .unwrap()
+        .unwrap();
+    let bs_sel = selection("balance-sheet", MARCH, FEBRUARY);
+    let bs_after = fixture
+        .book
+        .certify_statement(&read_cap, bs_sel, Some(after))
+        .unwrap()
+        .unwrap();
+
+    // Retain both post-evolution certificates so RegistryEpoch archives the
+    // rendered evolved units TOML, then verify reload + replay byte-for-byte.
+    let saved_tb = fixture
+        .book
+        .retain_certificate(PRINCIPAL, &produce_cap, &tb_after.certificate)
+        .unwrap()
+        .unwrap();
+    let saved_bs = fixture
+        .book
+        .retain_certificate(PRINCIPAL, &produce_cap, &bs_after.certificate)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fixture
+            .book
+            .read_certificate(&read_cap, &saved_tb.digest)
+            .unwrap()
+            .unwrap(),
+        tb_after.certificate
+    );
+    assert_eq!(
+        fixture
+            .book
+            .read_certificate(&read_cap, &saved_bs.digest)
+            .unwrap()
+            .unwrap(),
+        bs_after.certificate
+    );
+    assert_eq!(
+        replay(&fixture.book, &bs_after.certificate),
+        bs_after.statement
+    );
+
+    // Checkpoint and export offline bundles for all three post-evolution
+    // reports, then verify every one independently with standalone fa-verify.
+    fixture
+        .book
+        .checkpoint(PRINCIPAL, &witness_cap)
+        .unwrap()
+        .unwrap();
+    let pk = [fixture.book.checkpoint_public_key()];
+
+    let tb_bundle = fixture
+        .book
+        .produce_report_bundle(PRINCIPAL, &witness_cap, None, &tb_after.certificate)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let verified_tb = fa_verify::report::verify_report_expected(
+        &tb_bundle.bundle.bytes,
+        &pk,
+        None,
+        Some(&tb_bundle.receipt),
+        Some(&tb_after.certificate.digest),
+    )
+    .unwrap();
+    assert_eq!(verified_tb.output, tb_after.certificate.output);
+    assert!(verified_tb.rows.iter().any(|r| r.unit == usd.0));
+    assert!(
+        verified_tb
+            .rows
+            .iter()
+            .any(|r| r.unit == nzd.spec.definition.id.0 && r.debits == 25_000)
+    );
+    assert!(
+        verified_tb
+            .rows
+            .iter()
+            .any(|r| r.unit == usd_v1.spec.definition.id.0 && r.debits == 501_234)
+    );
+
+    let bs_bundle = fixture
+        .book
+        .produce_report_bundle(PRINCIPAL, &witness_cap, None, &bs_after.certificate)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let verified_bs = fa_verify::report::verify_report_expected(
+        &bs_bundle.bundle.bytes,
+        &pk,
+        None,
+        Some(&bs_bundle.receipt),
+        Some(&bs_after.certificate.digest),
+    )
+    .unwrap();
+    assert_eq!(verified_bs.output, bs_after.certificate.output);
+    assert_eq!(verified_bs.unit_universe_source, "authenticated-registry");
+    let stmt = verified_bs.statement.as_ref().unwrap();
+    assert_eq!(stmt.units.len(), units_before + 3);
+    assert!(stmt.units.contains(&nzd.spec.definition.id.0));
+    assert!(stmt.units.contains(&pts.spec.definition.id.0));
+    assert!(stmt.units.contains(&usd_v1.spec.definition.id.0));
+
+    let func_bundle = fixture
+        .book
+        .produce_report_bundle(PRINCIPAL, &witness_cap, None, &func_after.certificate)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let verified_func = fa_verify::report::verify_report_expected(
+        &func_bundle.bundle.bytes,
+        &pk,
+        None,
+        Some(&func_bundle.receipt),
+        Some(&func_after.certificate.digest),
+    )
+    .unwrap();
+    assert_eq!(verified_func.output, func_after.certificate.output);
+
+    // Planted negative: tampering one byte in the post-evolution statement
+    // bundle must fail offline verification.
+    let mut tampered = bs_bundle.bundle.bytes.clone();
+    let mid = tampered.len() / 2;
+    tampered[mid] ^= 0x01;
+    assert!(
+        fa_verify::report::verify_report_expected(
+            &tampered,
+            &pk,
+            None,
+            Some(&bs_bundle.receipt),
+            Some(&bs_after.certificate.digest),
+        )
+        .is_err()
+    );
+}

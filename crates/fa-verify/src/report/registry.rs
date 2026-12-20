@@ -601,7 +601,7 @@ fn units(doc: &Document) -> Result<Vec<u32>, ReportError> {
             || !identities.insert((code, version))
             || !matches!(
                 string(row, "kind")?,
-                "currency" | "commodity" | "share" | "time" | "count"
+                "currency" | "commodity" | "share" | "time" | "count" | "custom"
             )
         {
             return Err(invalid(
@@ -611,6 +611,78 @@ fn units(doc: &Document) -> Result<Vec<u32>, ReportError> {
         ids.push(id);
     }
     Ok(ids)
+}
+
+fn unit_kind_tag(name: &str) -> Option<u8> {
+    match name {
+        "currency" => Some(1),
+        "commodity" => Some(2),
+        "share" => Some(3),
+        "time" => Some(4),
+        "count" => Some(5),
+        "custom" => Some(6),
+        _ => None,
+    }
+}
+
+/// Cross-check every journaled kind-32 unit addition and precision-version
+/// cutover in the authenticated prefix against the bundled `units` registry
+/// document so a producer cannot omit, alter, or decouple evolved unit facts
+/// from the certificate's registry closure (`FA-INV-02.unit-version`).
+pub(super) fn verify_evolved_units(
+    units_bytes: &[u8],
+    evolved: &BTreeMap<u32, super::metadata::EvolvedUnit>,
+) -> Result<(), ReportError> {
+    if evolved.is_empty() {
+        return Ok(());
+    }
+    let doc = document(units_bytes)?;
+    let mut by_id = BTreeMap::new();
+    for row in rows(&doc, "unit")? {
+        let id = u32::try_from(integer(row, "id")?).map_err(|_| invalid("invalid unit id"))?;
+        by_id.insert(id, row);
+    }
+    let row_iso = |row: &Table| -> Result<Option<u16>, ReportError> {
+        match row.get("iso4217") {
+            None => Ok(None),
+            Some(Value::Int(n)) => u16::try_from(*n)
+                .map(Some)
+                .map_err(|_| invalid("invalid unit iso4217")),
+            Some(_) => Err(invalid("unit iso4217 must be an integer")),
+        }
+    };
+    for (id, ev) in evolved {
+        let row = by_id.get(id).ok_or_else(|| {
+            invalid("bundled unit registry omits a journaled evolved unit definition")
+        })?;
+        if string(row, "code")? != ev.code
+            || integer(row, "version")? != i128::from(ev.version)
+            || integer(row, "scale")? != i128::from(ev.scale)
+            || unit_kind_tag(string(row, "kind")?) != Some(ev.kind)
+            || row_iso(row)? != ev.iso4217
+            || integer(row, "rounding_default")? != i128::from(ev.rounding_default)
+        {
+            return Err(invalid(
+                "bundled unit registry disagrees with a journaled evolved unit definition",
+            ));
+        }
+        if let Some(cut) = &ev.supersedes {
+            let prev = by_id.get(&cut.previous_unit_id).ok_or_else(|| {
+                invalid("bundled unit registry omits the predecessor of a journaled unit version")
+            })?;
+            if string(prev, "code")? != ev.code
+                || integer(prev, "version")? + 1 != i128::from(ev.version)
+                || integer(prev, "scale")? != i128::from(cut.previous_scale)
+                || unit_kind_tag(string(prev, "kind")?) != Some(ev.kind)
+                || row_iso(prev)? != ev.iso4217
+            {
+                return Err(invalid(
+                    "bundled unit registry predecessor disagrees with a journaled unit version cutover",
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn reasons(doc: &Document) -> Result<BTreeMap<u16, Reason>, ReportError> {
@@ -1093,7 +1165,7 @@ pub(super) fn lot_units(inputs: &[(&str, &[u8])]) -> Result<LotUnits, ReportErro
             Some(Value::Text(value)) => value.as_str(),
             _ => return Err(invalid("unit balance policy must be text")),
         };
-        let expected = if matches!(kind, "time" | "count") {
+        let expected = if matches!(kind, "time" | "count" | "custom") {
             "single_sided"
         } else {
             "balanced"
@@ -1653,6 +1725,7 @@ fn functional_unit_table_digest(doc: &Document) -> Result<[u8; 32], ReportError>
             "share" => 3,
             "time" => 4,
             "count" => 5,
+            "custom" => 6,
             _ => return Err(invalid("unsupported immutable unit kind")),
         };
         let mut definition = Writer::default();

@@ -1156,15 +1156,115 @@ fn uses_original_units(units: &fa_money::UnitRegistry) -> bool {
     units.len() == 13 && units.iter().eq(genesis.iter())
 }
 
+/// Whether `units` is a strictly append-only journaled extension of either the
+/// 13-unit genesis table or the current embedded unit registry (plan §4.4,
+/// `FA-INV-02.unit-version`, `fa-thp`). A subset or mutated genesis/embedded
+/// prefix returns `false` so `offline_report_registries` keeps refusing it as
+/// `SCOPE_UNSUPPORTED`.
+fn is_valid_evolved_units(units: &fa_money::UnitRegistry) -> bool {
+    let embedded = fa_money::UnitRegistry::embedded();
+    if embedded
+        .as_ref()
+        .is_ok_and(|base| units.iter().eq(base.iter()))
+    {
+        return false;
+    }
+    let matches_prefix = |base: &fa_money::UnitRegistry| {
+        units.len() > base.len() && units.iter().take(base.len()).eq(base.iter())
+    };
+    let genesis = fa_money::UnitRegistry::with_defaults();
+    let base_ok =
+        matches_prefix(&genesis) || embedded.as_ref().is_ok_and(|base| matches_prefix(base));
+    if !base_ok || units.len() > 4096 {
+        return false;
+    }
+    let mut seen = BTreeSet::new();
+    for (index, (id, unit)) in units.iter().enumerate() {
+        if usize::try_from(id.0).ok() != Some(index)
+            || !fa_registry::is_valid_unit_code(&unit.code)
+            || unit.scale > 38
+            || !seen.insert((unit.code.as_str(), unit.version))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn escape_toml_basic_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04X}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Deterministically render an evolved `UnitRegistry` as a canonical `units`
+/// TOML document compatible with `fa_registry::parse_units`, `RegistryEpoch`,
+/// and standalone `fa-verify`.
+fn render_units_toml(units: &fa_money::UnitRegistry) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::from("schema_version = 1\n");
+    for (id, unit) in units.iter() {
+        let (kind, iso4217) = match unit.kind {
+            fa_money::UnitKind::Currency { iso4217 } => ("currency", Some(iso4217)),
+            fa_money::UnitKind::Commodity => ("commodity", None),
+            fa_money::UnitKind::Share => ("share", None),
+            fa_money::UnitKind::Time => ("time", None),
+            fa_money::UnitKind::Count => ("count", None),
+            fa_money::UnitKind::Custom => ("custom", None),
+        };
+        let _ = write!(
+            out,
+            "\n[[unit]]\nid = {}\ncode = \"{}\"\nversion = {}\nscale = {}\nkind = \"{kind}\"\n",
+            id.0,
+            escape_toml_basic_string(&unit.code),
+            unit.version,
+            unit.scale,
+        );
+        if let Some(iso) = iso4217 {
+            let _ = writeln!(out, "iso4217 = {iso}");
+        }
+        let _ = writeln!(out, "rounding_default = {}", unit.rounding_default.id());
+        if unit.allows_single_sided() {
+            out.push_str("balance_policy = \"single_sided\"\n");
+        }
+    }
+    out
+}
+
 fn report_registries_for_book(
     selection: &ReportSelection,
     units: &fa_money::UnitRegistry,
-) -> Vec<(&'static str, &'static str)> {
-    let mut sources = report_registries(selection);
+) -> Vec<(&'static str, std::borrow::Cow<'static, str>)> {
+    let mut sources: Vec<(&'static str, std::borrow::Cow<'static, str>)> =
+        report_registries(selection)
+            .into_iter()
+            .map(|(name, text)| (name, std::borrow::Cow::Borrowed(text)))
+            .collect();
     if uses_original_units(units) {
         for (name, source) in &mut sources {
             if *name == "units" {
-                *source = GENESIS_UNITS_SOURCE;
+                *source = std::borrow::Cow::Borrowed(GENESIS_UNITS_SOURCE);
+            }
+        }
+    } else if is_valid_evolved_units(units) {
+        let rendered = render_units_toml(units);
+        for (name, source) in &mut sources {
+            if *name == "units" {
+                *source = std::borrow::Cow::Owned(rendered.clone());
             }
         }
     }
@@ -1175,10 +1275,12 @@ fn book_report_registry_digest(
     selection: &ReportSelection,
     units: &fa_money::UnitRegistry,
 ) -> Result<[u8; 32], Refusal> {
-    canonical_closure(
-        b"fa:report-registry-closure:v2",
-        &report_registries_for_book(selection, units),
-    )
+    let sources = report_registries_for_book(selection, units);
+    let refs: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(name, text)| (*name, text.as_ref()))
+        .collect();
+    canonical_closure(b"fa:report-registry-closure:v2", &refs)
 }
 
 fn legacy_report_registries(selection: &ReportSelection) -> Vec<(&'static str, &'static str)> {
@@ -1308,18 +1410,25 @@ pub(crate) fn offline_report_registries(
         ));
     }
     let sources = report_registries_for_book(&certificate.selection, units);
-    let current = canonical_closure(b"fa:report-registry-closure:v2", &sources)?;
+    let source_refs: Vec<(&str, &str)> = sources
+        .iter()
+        .map(|(name, text)| (*name, text.as_ref()))
+        .collect();
+    let current = canonical_closure(b"fa:report-registry-closure:v2", &source_refs)?;
     if certificate.registry_digest != current {
         return Err(registry_unavailable(
             "offline report certificate",
             &certificate.registry_digest,
             &current,
-            &sources,
+            &source_refs,
         ));
     }
     let declared = fa_money::UnitRegistry::embedded()
         .map_err(|error| invalid(format!("embedded unit registry cannot be loaded: {error}")))?;
-    if !units.iter().eq(declared.iter()) && !uses_original_units(units) {
+    if !units.iter().eq(declared.iter())
+        && !uses_original_units(units)
+        && !is_valid_evolved_units(units)
+    {
         return Err(Refusal::new(
             fa_notary::code::SCOPE_UNSUPPORTED,
             exit::REFUSAL,
@@ -1331,7 +1440,7 @@ pub(crate) fn offline_report_registries(
     sources
         .into_iter()
         .map(|(name, text)| {
-            let document = fa_registry::toml::parse(text).map_err(|error| {
+            let document = fa_registry::toml::parse(text.as_ref()).map_err(|error| {
                 invalid(format!("embedded registry {name} does not parse: {error}"))
             })?;
             Ok((name.to_string(), document.canonical_bytes()))

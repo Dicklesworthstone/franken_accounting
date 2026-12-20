@@ -1355,6 +1355,7 @@ fn verify_report_with_subledger_inputs(
     let mut consolidation_registry = None;
     let mut lot_units = None;
     let mut procedure_registry = None;
+    let mut units_registry_bytes = None;
     let (units, supersession_reasons) = if major >= 2 {
         let n = r.count(
             if external_feed.is_some() {
@@ -1439,6 +1440,10 @@ fn verify_report_with_subledger_inputs(
                 "recipient unit identifiers differ from the authenticated complete registry universe",
             ));
         }
+        units_registry_bytes = inputs
+            .iter()
+            .find(|(name, _)| *name == "units")
+            .map(|(_, bytes)| *bytes);
         let class_limit = registry::entry_class_limit(&inputs)?;
         // A checkpoint may extend beyond this report's historical cut. Its
         // later records still undergo full envelope derivation, but a newly
@@ -1496,6 +1501,20 @@ fn verify_report_with_subledger_inputs(
         )?;
     }
     let historical = historical_inputs(&cert, &prefix.envelopes, &records, &bodies)?;
+    if let Some(units_bytes) = units_registry_bytes {
+        registry::verify_evolved_units(units_bytes, &historical.schema.evolved_units)?;
+    } else if recipient_units.is_some()
+        && historical
+            .schema
+            .evolved_units
+            .keys()
+            .any(|id| units.binary_search(id).is_err())
+    {
+        return Err(failed(
+            "statement_units",
+            "recipient unit identifiers omit a journaled evolved unit",
+        ));
+    }
     let dimension = cert
         .dimension
         .as_ref()

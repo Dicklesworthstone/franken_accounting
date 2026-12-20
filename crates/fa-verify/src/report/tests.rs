@@ -967,6 +967,266 @@ fn consolidation_certificate_method_versions_bind_their_exact_digest_domain() {
     }
 }
 
+#[test]
+fn unit_evolution_schema_change_kind_32_validates_and_rejects_malformed_controls() {
+    let encode_unit_def = |id: u32,
+                           code: &str,
+                           version: u16,
+                           scale: u8,
+                           kind: u8,
+                           iso4217: Option<u16>,
+                           rounding: u16| {
+        let mut w = Writer::default();
+        w.fixed(b"FAU\0")
+            .u16(1)
+            .u16(0)
+            .u32(id)
+            .bytes(code.as_bytes())
+            .u16(version)
+            .u8(scale)
+            .u8(kind)
+            .u8(u8::from(iso4217.is_some()));
+        if let Some(iso) = iso4217 {
+            w.u16(iso);
+        }
+        w.u16(rounding);
+        w.buf
+    };
+    let encode_spec = |magic: &[u8; 4], def: &[u8], cut: Option<(u32, u8, i32, u8)>| {
+        let mut w = Writer::default();
+        w.fixed(magic)
+            .u16(1)
+            .u16(0)
+            .bytes(def)
+            .u8(u8::from(cut.is_some()));
+        if let Some((prev_id, prev_scale, effective_from, law)) = cut {
+            w.u32(prev_id).u8(prev_scale).i32(effective_from).u8(law);
+        }
+        w.buf
+    };
+
+    // Positive: v1 TrialBalance prefix containing kind-32 add_unit (XAU@v0,
+    // id 21) and version_unit (USD@v1, id 22 superseding id 0) verifies cleanly.
+    let mut records = schema();
+    let xau_def = encode_unit_def(21, "XAU", 0, 6, 2, None, 3);
+    let xau_spec = encode_spec(b"FAUE", &xau_def, None);
+    records.push(record(
+        17,
+        3,
+        0,
+        b"add-xau",
+        0,
+        Some((32, &xau_spec)),
+        None,
+        None,
+    ));
+    let usd_v1_def = encode_unit_def(22, "USD", 1, 4, 1, Some(840), 3);
+    let usd_v1_spec = encode_spec(b"FAUE", &usd_v1_def, Some((0, 2, 20_544, 1)));
+    records.push(record(
+        17,
+        4,
+        0,
+        b"ver-usd",
+        0,
+        Some((32, &usd_v1_spec)),
+        None,
+        None,
+    ));
+    records.push(record(1, 5, 10, b"post-1", 100, None, None, Some("P1")));
+    let expected = rows(100, 0);
+    let (bytes, anchor) = bundle(&records, 5, Selection::AsOf(30), &expected);
+    let verified = verify_fixture(&bytes, anchor).unwrap();
+    assert_eq!(verified.rows, expected);
+
+    // Planted negatives: every malformed kind-32 control must be refused as
+    // `schema_history` rather than silently skipped.
+    let bad_cases: Vec<(&str, Vec<u8>)> = vec![
+        ("bad_magic", encode_spec(b"FAUX", &xau_def, None)),
+        (
+            "non_increasing_scale",
+            encode_spec(
+                b"FAUE",
+                &encode_unit_def(23, "USD", 1, 2, 1, Some(840), 3),
+                Some((0, 2, 20_544, 1)),
+            ),
+        ),
+        (
+            "unknown_conversion_law",
+            encode_spec(b"FAUE", &usd_v1_def, Some((0, 2, 20_544, 2))),
+        ),
+        (
+            "missing_iso_for_currency",
+            encode_spec(b"FAUE", &encode_unit_def(23, "NZD", 0, 2, 1, None, 3), None),
+        ),
+        (
+            "v1_without_cutover",
+            encode_spec(b"FAUE", &usd_v1_def, None),
+        ),
+    ];
+    for (name, bad_spec) in bad_cases {
+        let mut bad_records = schema();
+        bad_records.push(record(
+            17,
+            3,
+            0,
+            b"bad-unit-ctrl",
+            0,
+            Some((32, &bad_spec)),
+            None,
+            None,
+        ));
+        let (bad_bytes, bad_anchor) = bundle(&bad_records, 3, Selection::AsOf(30), &[]);
+        let err = verify_fixture(&bad_bytes, bad_anchor)
+            .err()
+            .unwrap_or_else(|| panic!("{name} must fail"));
+        assert_eq!(err.predicate, "schema_history", "{name}: {err}");
+    }
+
+    // Planted duplicate predecessor supersession must also refuse.
+    let mut dup_records = schema();
+    dup_records.push(record(
+        17,
+        3,
+        0,
+        b"ver-usd-a",
+        0,
+        Some((32, &usd_v1_spec)),
+        None,
+        None,
+    ));
+    let usd_v2_dup = encode_spec(
+        b"FAUE",
+        &encode_unit_def(23, "USD", 2, 6, 1, Some(840), 3),
+        Some((0, 2, 20_545, 1)),
+    );
+    dup_records.push(record(
+        17,
+        4,
+        0,
+        b"ver-usd-b",
+        0,
+        Some((32, &usd_v2_dup)),
+        None,
+        None,
+    ));
+    let (dup_bytes, dup_anchor) = bundle(&dup_records, 4, Selection::AsOf(30), &[]);
+    let err = verify_fixture(&dup_bytes, dup_anchor).unwrap_err();
+    assert_eq!(err.predicate, "schema_history");
+
+    // Cross-check registry::verify_evolved_units directly on canonical units
+    // bytes: matching passes; omitting or altering scale/predecessor fails.
+    let mut evolved = BTreeMap::new();
+    evolved.insert(
+        21,
+        metadata::EvolvedUnit {
+            code: "XAU".into(),
+            version: 0,
+            scale: 6,
+            kind: 2,
+            iso4217: None,
+            rounding_default: 3,
+            supersedes: None,
+        },
+    );
+    evolved.insert(
+        22,
+        metadata::EvolvedUnit {
+            code: "USD".into(),
+            version: 1,
+            scale: 4,
+            kind: 1,
+            iso4217: Some(840),
+            rounding_default: 3,
+            supersedes: Some(metadata::EvolvedUnitCutover {
+                previous_unit_id: 0,
+                previous_scale: 2,
+            }),
+        },
+    );
+    let encode_reg_table = |fields: &[(&str, u8, i128, &str)]| {
+        let mut w = Writer::default();
+        w.u64(fields.len() as u64);
+        for &(k, tag, num, txt) in fields {
+            w.u64(k.len() as u64).fixed(k.as_bytes()).u8(tag);
+            match tag {
+                1 => {
+                    w.u64(txt.len() as u64).fixed(txt.as_bytes());
+                }
+                2 => {
+                    w.i128(num);
+                }
+                _ => unreachable!(),
+            }
+        }
+        w.buf
+    };
+    let encode_units_doc = |rows: &[Vec<u8>]| {
+        let mut w = Writer::default();
+        w.fixed(b"fa:registry-document:v1");
+        // root table: schema_version = 1
+        w.u64(1).u64(14).fixed(b"schema_version").u8(2).i128(1);
+        // named tables: 0
+        w.u64(0);
+        // arrays: 1 ("unit")
+        w.u64(1).u64(4).fixed(b"unit").u64(rows.len() as u64);
+        for row in rows {
+            w.fixed(row);
+        }
+        w.buf
+    };
+    let usd0_row = encode_reg_table(&[
+        ("code", 1, 0, "USD"),
+        ("id", 2, 0, ""),
+        ("iso4217", 2, 840, ""),
+        ("kind", 1, 0, "currency"),
+        ("rounding_default", 2, 3, ""),
+        ("scale", 2, 2, ""),
+        ("version", 2, 0, ""),
+    ]);
+    let xau_row = encode_reg_table(&[
+        ("code", 1, 0, "XAU"),
+        ("id", 2, 21, ""),
+        ("kind", 1, 0, "commodity"),
+        ("rounding_default", 2, 3, ""),
+        ("scale", 2, 6, ""),
+        ("version", 2, 0, ""),
+    ]);
+    let usd1_row = encode_reg_table(&[
+        ("code", 1, 0, "USD"),
+        ("id", 2, 22, ""),
+        ("iso4217", 2, 840, ""),
+        ("kind", 1, 0, "currency"),
+        ("rounding_default", 2, 3, ""),
+        ("scale", 2, 4, ""),
+        ("version", 2, 1, ""),
+    ]);
+    let usd1_bad_scale = encode_reg_table(&[
+        ("code", 1, 0, "USD"),
+        ("id", 2, 22, ""),
+        ("iso4217", 2, 840, ""),
+        ("kind", 1, 0, "currency"),
+        ("rounding_default", 2, 3, ""),
+        ("scale", 2, 5, ""),
+        ("version", 2, 1, ""),
+    ]);
+    let good_doc = encode_units_doc(&[usd0_row.clone(), xau_row.clone(), usd1_row]);
+    registry::verify_evolved_units(&good_doc, &evolved).unwrap();
+    let missing_doc = encode_units_doc(&[usd0_row.clone(), xau_row.clone()]);
+    assert_eq!(
+        registry::verify_evolved_units(&missing_doc, &evolved)
+            .unwrap_err()
+            .predicate,
+        "registry_closure"
+    );
+    let altered_doc = encode_units_doc(&[usd0_row, xau_row, usd1_bad_scale]);
+    assert_eq!(
+        registry::verify_evolved_units(&altered_doc, &evolved)
+            .unwrap_err()
+            .predicate,
+        "registry_closure"
+    );
+}
+
 #[path = "tests/dimension.rs"]
 mod dimension_tests;
 

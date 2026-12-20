@@ -640,9 +640,13 @@ pub(crate) fn stage<V: Vfs + Clone>(
         )?
         .and_then(|epoch| epoch.admit_for(&certificate.selection, historical.units())));
     }
+    let owned_sources = report_registries_for_book(&certificate.selection, historical.units());
     let epoch = match Epoch::from_sources(
         historical_book.book_id,
-        report_registries_for_book(&certificate.selection, historical.units()),
+        owned_sources
+            .iter()
+            .map(|(name, text)| (*name, text.as_ref()))
+            .collect(),
     ) {
         Ok(epoch) => epoch,
         Err(refusal) => return Ok(Err(refusal)),
