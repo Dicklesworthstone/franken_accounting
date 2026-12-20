@@ -1173,8 +1173,7 @@ fn is_valid_evolved_units(units: &fa_money::UnitRegistry) -> bool {
         units.len() > base.len() && units.iter().take(base.len()).eq(base.iter())
     };
     let genesis = fa_money::UnitRegistry::with_defaults();
-    let base_ok =
-        matches_prefix(&genesis) || embedded.as_ref().is_ok_and(|base| matches_prefix(base));
+    let base_ok = matches_prefix(&genesis) || embedded.as_ref().is_ok_and(matches_prefix);
     if !base_ok || units.len() > 4096 {
         return false;
     }
