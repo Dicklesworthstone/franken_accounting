@@ -762,9 +762,30 @@ fn mixed_revaluation_drafts_keep_each_planners_authority_and_refuse_changed_sour
             ];
             if reverse {
                 members.reverse();
+                // A narrower token cannot join after a broader one: planning
+                // returns the whole draft, so a later token must admit every
+                // retained member first (plan §15.2; authorization precedes
+                // observation). The refusal writes nothing, and the broader
+                // token then plans the companion.
+                f.h.plan_draft(agent.clone(), name, members[0].1.clone())
+                    .unwrap();
+                let head = f.h.db.frontier().unwrap();
+                let retained = f.h.draft(name);
+                let refused =
+                    f.h.plan_draft(write_only.clone(), name, members[1].1.clone())
+                        .unwrap_err();
+                assert_eq!(refused.code, "FA-REF-011", "{refused}");
+                assert_eq!(refused.exit, 7);
+                assert_eq!(
+                    refused.message,
+                    "the current capability does not admit the complete draft"
+                );
+                assert_eq!(f.h.db.frontier().unwrap(), head);
+                assert_eq!(f.h.draft(name), retained);
+                members[1].0 = agent.clone();
             }
             let mut preview = None;
-            for (capability, proposal) in &members {
+            for (capability, proposal) in members.iter().skip(usize::from(reverse)) {
                 preview =
                     f.h.plan_draft(capability.clone(), name, proposal.clone())
                         .unwrap()

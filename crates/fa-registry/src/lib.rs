@@ -978,8 +978,8 @@ pub fn parse_units(text: &str) -> Result<Vec<UnitRow>, RegistryError> {
             .map_err(|_| invalid(R, "version out of range"))?;
         let scale =
             u8::try_from(req_int(R, t, "scale")?).map_err(|_| invalid(R, "scale out of range"))?;
-        if scale > 18 {
-            return Err(invalid(R, format!("`{code}` scale {scale} exceeds 18")));
+        if scale > 38 {
+            return Err(invalid(R, format!("`{code}` scale {scale} exceeds 38")));
         }
         let kind = req_str(R, t, "kind")?;
         let iso4217 = match kind {

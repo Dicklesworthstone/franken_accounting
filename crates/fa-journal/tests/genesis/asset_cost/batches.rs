@@ -453,12 +453,10 @@ fn asset_draft_rehearsal_and_promotion_preserve_sources_and_reviewed_effects() {
     let agent = f.h.agent_capability();
     let name = "month-end-assets";
     f.h.open_draft(agent.clone(), name).unwrap();
-    let first = f.charge_for(&f.schedule, &agent, b"draft-first");
-    let first_basis = first.asset_charge_basis().unwrap().unwrap().known_at;
-    f.h.plan_draft(agent.clone(), name, first).unwrap();
-    let second = f.charge_for(&other, &agent, b"draft-second");
-    assert!(second.asset_charge_basis().unwrap().unwrap().known_at > first_basis);
-    f.h.plan_draft(agent.clone(), name, second).unwrap();
+    // The write-only companion token plans first. Planning returns the whole
+    // draft, so a later token must admit every retained member (plan §15.2;
+    // authorization precedes observation): the broader agent token covers the
+    // companion, but the companion token cannot cover the asset charges.
     let companion_capability = Capability::new(
         AGENT,
         fa_policy::Profile::Agent,
@@ -471,9 +469,28 @@ fn asset_draft_rehearsal_and_promotion_preserve_sources_and_reviewed_effects() {
     .for_accounts(&["1000", "6000"])
     .unwrap();
     let companion = f.h.agent_rent(250, b"draft-ordinary-companion");
-    let planned =
-        f.h.plan_draft(companion_capability.clone(), name, companion.clone())
-            .unwrap();
+    f.h.plan_draft(companion_capability.clone(), name, companion.clone())
+        .unwrap();
+    let first = f.charge_for(&f.schedule, &agent, b"draft-first");
+    let first_basis = first.asset_charge_basis().unwrap().unwrap().known_at;
+    f.h.plan_draft(agent.clone(), name, first).unwrap();
+    let second = f.charge_for(&other, &agent, b"draft-second");
+    assert!(second.asset_charge_basis().unwrap().unwrap().known_at > first_basis);
+    let planned = f.h.plan_draft(agent.clone(), name, second).unwrap();
+    let head = f.h.db.frontier().unwrap();
+    let retained = f.h.draft(name);
+    let late = f.h.agent_rent(125, b"draft-late-companion");
+    let refused =
+        f.h.plan_draft(companion_capability.clone(), name, late)
+            .unwrap_err();
+    assert_eq!(refused.code, "FA-REF-011", "{refused}");
+    assert_eq!(refused.exit, 7);
+    assert_eq!(
+        refused.message,
+        "the current capability does not admit the complete draft"
+    );
+    assert_eq!(f.h.db.frontier().unwrap(), head);
+    assert_eq!(f.h.draft(name), retained);
     let entries = planned
         .plan
         .unwrap()
@@ -496,9 +513,9 @@ fn asset_draft_rehearsal_and_promotion_preserve_sources_and_reviewed_effects() {
     assert_eq!(recognized(&f.h.db, &f.h), [0, 0]);
     let view = f.h.draft(name);
     assert_eq!(view.intents.len(), 3);
-    assert_eq!(view.intents[2].capability, companion_capability);
-    assert!(!view.intents[2].capability.holds(fa_policy::Op::Read));
-    assert_eq!(view.intents[2].intent.proposal(), &companion);
+    assert_eq!(view.intents[0].capability, companion_capability);
+    assert!(!view.intents[0].capability.holds(fa_policy::Op::Read));
+    assert_eq!(view.intents[0].intent.proposal(), &companion);
     let before = f.h.db.frontier().unwrap();
     let rows = f.h.db.vertices().unwrap();
     let direct_companion = PostRequest {
@@ -509,7 +526,7 @@ fn asset_draft_rehearsal_and_promotion_preserve_sources_and_reviewed_effects() {
     };
     assert_eq!(f.h.post(direct_companion).unwrap_err().exit, 7);
     let direct = PostRequest {
-        proposal: view.intents[0].intent.proposal().clone(),
+        proposal: view.intents[1].intent.proposal().clone(),
         approvals: Vec::new(),
         plan_certificate: None,
         capability: agent,

@@ -407,9 +407,6 @@ pub fn read_unit_evolution_at<V: Vfs + Clone>(
             if vid != unit_vid(book_id, &format!("{}@v{}", unit.code, unit.version)) {
                 return Err(mismatch("vertex identity"));
             }
-            if row.created_at != CommitSeq(1) {
-                return Err(mismatch("genesis commit sequence"));
-            }
             let Some(binary) = supported.get(id) else {
                 return Err(mismatch("binary registry id (unsupported unit)"));
             };
@@ -427,6 +424,9 @@ pub fn read_unit_evolution_at<V: Vfs + Clone>(
             }
             if binary.rounding_default != unit.rounding_default {
                 return Err(mismatch("binary default rounding law"));
+            }
+            if row.created_at != CommitSeq(1) {
+                return Err(mismatch("genesis commit sequence"));
             }
             if genesis_defs.insert(id, definition.unit).is_some() {
                 return Err(KernelError::Corrupt(format!(
