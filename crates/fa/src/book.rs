@@ -1115,6 +1115,14 @@ impl Book {
         with_store!(&self.store, core => core.context())
     }
 
+    /// Journaled precision-version cutovers active in this book (`FA-INV-02.unit-version`).
+    #[must_use]
+    pub fn unit_cutovers(
+        &self,
+    ) -> &std::collections::BTreeMap<fa_money::UnitId, fa_journal::UnitVersionCutoverRecord> {
+        with_store!(&self.store, core => core.unit_cutovers())
+    }
+
     /// The book's immutable genesis functional currency unit.
     #[must_use]
     pub fn base_unit(&self) -> fa_money::UnitId {

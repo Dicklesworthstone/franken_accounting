@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use fa::{Book, LotDisposalPostRequest, PostBatch, PostIntent};
 use fa_model::lot_disposal::LotDisposalBasis;
 use fa_model::{Entry, EntryClass, EntryOrigin, EntryPayload, EntryRef, Id128, Oid, account_vid};
-use fa_money::{Amount, LotLaw, UnitKind};
+use fa_money::{LotLaw, UnitKind};
 use fa_policy::{Capability, Op, Reach};
 use fgdb_types::VId;
 
@@ -187,9 +187,11 @@ fn group_lines(
             .legs
             .get(ordinal)
             .ok_or_else(|| Fail::Internal("inventory line lost its ordinary invoice leg".into()))?;
-        let quantity = Amount::parse(
-            &format!("{} {}", line.quantity, line.quantity_unit),
+        let quantity = fa_journal::parse_amount_on(
             &book.context().units,
+            book.unit_cutovers(),
+            &format!("{} {}", line.quantity, line.quantity_unit),
+            invoice.effective_date,
         )
         .map_err(|error| usage(format!("--line {ordinal}: inventory qty: {error}"), EXAMPLE))?;
         if quantity.mantissa <= 0

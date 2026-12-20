@@ -52,10 +52,23 @@ pub(crate) fn parse_vid(text: &str, what: &str) -> Result<VId, Fail> {
     })
 }
 
+fn parse_amount_for_date(
+    ctx: &BookContext,
+    book: &Book,
+    text: &str,
+    effective_date: Option<DateDay>,
+) -> Result<Amount, fa_money::AmountError> {
+    match effective_date {
+        Some(day) => fa_journal::parse_amount_on(&ctx.units, book.unit_cutovers(), text, day),
+        None => Amount::parse(text, &ctx.units),
+    }
+}
+
 /// The `legs` array of an intent: each leg with its optional `source_ordinal`
 /// (meaningful only for a Resolution(Posts)).
 /// A leg's `settles` array: `{entry, ordinal, amount}` per application; the
 /// entry's current digest is read from the book so the handle self-verifies.
+#[allow(clippy::too_many_arguments)]
 fn parse_settles(
     leg_doc: &Json,
     what: &str,
@@ -64,6 +77,7 @@ fn parse_settles(
     capability: &Capability,
     earlier: &batch_plan::PriorEntries,
     carrying_draft: Option<(&Capability, &str)>,
+    effective_date: Option<DateDay>,
 ) -> Result<Vec<fa_model::Settlement>, Fail> {
     let Some(list) = leg_doc.get("settles") else {
         return Ok(Vec::new());
@@ -120,7 +134,7 @@ fn parse_settles(
             None => 0,
         };
         let amount_s = req_str(item, "amount", &what)?;
-        let amount = Amount::parse(amount_s, &ctx.units).map_err(|e| {
+        let amount = parse_amount_for_date(ctx, book, amount_s, effective_date).map_err(|e| {
             usage(
                 format!("{what}: amount `{amount_s}`: {e:?}"),
                 "amount: \"300.00 USD\" (exact, in the leg's unit)",
@@ -135,6 +149,7 @@ fn parse_settles(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_legs(
     doc: &Json,
     ctx: &BookContext,
@@ -142,6 +157,7 @@ fn parse_legs(
     capability: &Capability,
     earlier: &batch_plan::PriorEntries,
     carrying_draft: Option<(&Capability, &str)>,
+    effective_date: Option<DateDay>,
 ) -> Result<Vec<(LegPayload, Option<u16>)>, Fail> {
     let legs_doc = doc.get("legs").and_then(Json::as_arr).ok_or_else(|| {
         usage(
@@ -170,7 +186,7 @@ fn parse_legs(
         };
         let account = req_str(l, "account", &what)?;
         let amount_s = req_str(l, "amount", &what)?;
-        let amount = Amount::parse(amount_s, &ctx.units).map_err(|e| {
+        let amount = parse_amount_for_date(ctx, book, amount_s, effective_date).map_err(|e| {
             usage(
                 format!("{what}: amount `{amount_s}`: {e:?}"),
                 "amount: \"1500.00 USD\" (exact, at the unit's scale, non-negative)",
@@ -207,7 +223,16 @@ fn parse_legs(
         };
         let mut leg = LegPayload::simple(side, account_vid(ctx.book_id, account), amount);
         leg.memo = memo;
-        leg.settles = parse_settles(l, &what, ctx, book, capability, earlier, carrying_draft)?;
+        leg.settles = parse_settles(
+            l,
+            &what,
+            ctx,
+            book,
+            capability,
+            earlier,
+            carrying_draft,
+            effective_date,
+        )?;
         // A leg names its legal entity (required in a multi-entity book)
         // and its counterparty by code; the kernel checks both exist
         // (plan §4.1, §4.5). Dimension ids ascend: entity 1, the registered
@@ -1512,12 +1537,14 @@ pub(super) fn build_post_request_with_prior(
                     let from = req_str(m, "from", &what)?;
                     let to = req_str(m, "to", &what)?;
                     let amount_s = req_str(m, "amount", &what)?;
-                    let amount = Amount::parse(amount_s, &ctx.units).map_err(|e| {
-                        usage(
-                            format!("{what}: amount `{amount_s}`: {e:?}"),
-                            "amount: \"300.00 USD\" (exact, at the unit's scale, positive)",
-                        )
-                    })?;
+                    let amount =
+                        parse_amount_for_date(&ctx, book, amount_s, supplied_date.or(target_date))
+                            .map_err(|e| {
+                                usage(
+                                    format!("{what}: amount `{amount_s}`: {e:?}"),
+                                    "amount: \"300.00 USD\" (exact, at the unit's scale, positive)",
+                                )
+                            })?;
                     let from_vid = account_vid(ctx.book_id, from);
                     let sources: Vec<&LegPayload> = target
                         .proposal
@@ -1558,7 +1585,15 @@ pub(super) fn build_post_request_with_prior(
                 legs
             }
             (None, Some(_)) => {
-                let parsed = parse_legs(doc, &ctx, book, &capability, earlier, carrying_draft)?;
+                let parsed = parse_legs(
+                    doc,
+                    &ctx,
+                    book,
+                    &capability,
+                    earlier,
+                    carrying_draft,
+                    supplied_date.or(target_date),
+                )?;
                 if let Some(i) = parsed.iter().position(|(_, o)| o.is_some()) {
                     return Err(usage(
                         format!("legs[{i}]: `source_ordinal` belongs to a Resolution(Posts) only"),
@@ -1634,7 +1669,15 @@ pub(super) fn build_post_request_with_prior(
         target_date = Some(target.proposal.effective_date);
         target_period = target.proposal.effective_period.clone();
         target_evidence.clone_from(&target.proposal.evidence);
-        let parsed = parse_legs(doc, &ctx, book, &capability, earlier, carrying_draft)?;
+        let parsed = parse_legs(
+            doc,
+            &ctx,
+            book,
+            &capability,
+            earlier,
+            carrying_draft,
+            supplied_date.or(target_date),
+        )?;
         if let Some(i) = parsed.iter().position(|(_, o)| o.is_some()) {
             return Err(usage(
                 format!("legs[{i}]: `source_ordinal` belongs to a Resolution(Posts) only"),
@@ -1890,8 +1933,9 @@ pub(super) fn build_post_request_with_prior(
                             "name each posted leg in `legs`",
                         ));
                     }
-                    let amount = Amount::parse(text, &ctx.units)
-                        .map_err(|e| usage(format!("amount: {e}"), "amount: \"60.00 USD\""))?;
+                    let amount =
+                        parse_amount_for_date(&ctx, book, text, Some(hold.proposal.effective_date))
+                            .map_err(|e| usage(format!("amount: {e}"), "amount: \"60.00 USD\""))?;
                     if amount.unit != first.amount.unit {
                         return Err(usage(
                             "amount is not in the hold's unit",
@@ -1906,7 +1950,15 @@ pub(super) fn build_post_request_with_prior(
                     }
                 }
                 let listed = if pairs.is_empty() {
-                    parse_legs(doc, &ctx, book, &capability, earlier, carrying_draft)?
+                    parse_legs(
+                        doc,
+                        &ctx,
+                        book,
+                        &capability,
+                        earlier,
+                        carrying_draft,
+                        Some(hold.proposal.effective_date),
+                    )?
                 } else {
                     Vec::new()
                 };
@@ -1993,7 +2045,15 @@ pub(super) fn build_post_request_with_prior(
                 disposition: None,
             });
         }
-        let parsed = parse_legs(doc, &ctx, book, &capability, earlier, carrying_draft)?;
+        let parsed = parse_legs(
+            doc,
+            &ctx,
+            book,
+            &capability,
+            earlier,
+            carrying_draft,
+            supplied_date,
+        )?;
         if let Some(i) = parsed.iter().position(|(_, o)| o.is_some()) {
             return Err(usage(
                 format!("legs[{i}]: `source_ordinal` belongs to a Resolution(Posts) only"),
@@ -2211,7 +2271,7 @@ pub(super) fn build_post_request_with_prior(
             })
             .map_err(|error| Fail::Internal(error.to_string()))?;
     }
-    let proposal = apply_valuation_adjustments(doc, &ctx, proposal)?;
+    let proposal = apply_valuation_adjustments(doc, &ctx, book, proposal)?;
     let proposal = crate::obligation::declare_terms(book, doc, proposal)?;
     let proposal = crate::application::declare_terms(doc, proposal)?;
     Ok(BuiltPost {
@@ -2234,6 +2294,7 @@ pub(super) fn build_post_request_with_prior(
 fn apply_valuation_adjustments(
     doc: &Json,
     ctx: &fa_journal::BookContext,
+    book: &Book,
     mut proposal: EntryPayload,
 ) -> Result<EntryPayload, Fail> {
     use fa_model::valuation::{
@@ -2322,7 +2383,11 @@ fn apply_valuation_adjustments(
                 ValuationApplicabilityLaw::ExactAsOf { effective_date }
             };
             let amt_s = req_str(item, "amount", &where_s)?;
-            let amt = Amount::parse(amt_s, &ctx.units).map_err(|e| {
+            let adj_date = match applicability {
+                ValuationApplicabilityLaw::EffectiveWindow { effective_from, .. } => effective_from,
+                ValuationApplicabilityLaw::ExactAsOf { effective_date } => effective_date,
+            };
+            let amt = parse_amount_for_date(ctx, book, amt_s, Some(adj_date)).map_err(|e| {
                 usage(
                     format!("{where_s}.amount `{amt_s}`: {e:?}"),
                     "amount: \"22.00 USD\" (or \"-10.00 USD\")",

@@ -312,7 +312,8 @@ pub use sweep::{
 pub use temporal::{InstantSelection, resolve_instant_at};
 pub use unit_evolution::{
     AddUnitRequest, UnitEvolutionState, UnitRegistered, UnitVersionCutoverRecord,
-    VersionUnitRequest, add_unit, read_unit_evolution, read_unit_evolution_at, version_unit,
+    VersionUnitRequest, active_unit_for_code_on, add_unit, parse_amount_on, read_unit_evolution,
+    read_unit_evolution_at, version_unit,
 };
 pub use upload::{
     PreparedUpload, UploadPreparation, UploadRequest, prepare_upload, upload_document,

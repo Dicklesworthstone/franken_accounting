@@ -361,7 +361,18 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ));
         }
         let unit = match doc.get("unit").and_then(Json::as_str) {
-            Some(code) => book_ctx.units.lookup(code).ok_or_else(|| {
+            Some(code) => if code.contains("@v") {
+                book_ctx.units.lookup(code)
+            } else {
+                fa_journal::active_unit_for_code_on(
+                    &book_ctx.units,
+                    book.unit_cutovers(),
+                    code,
+                    effective_date,
+                )
+                .or_else(|| book_ctx.units.lookup(code))
+            }
+            .ok_or_else(|| {
                 usage(
                     format!("unknown unit `{code}`"),
                     "use a registered unit code such as USD",
@@ -483,7 +494,13 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "total",
             "explicit allocation intent (or supply source_period/--period)",
         )?;
-        let total = Amount::parse(total_s, &book_ctx.units).map_err(|e| {
+        let total = fa_journal::parse_amount_on(
+            &book_ctx.units,
+            book.unit_cutovers(),
+            total_s,
+            effective_date,
+        )
+        .map_err(|e| {
             usage(
                 format!("total `{total_s}`: {e:?}"),
                 "total: \"100.00 USD\" (positive amount in a registered unit)",

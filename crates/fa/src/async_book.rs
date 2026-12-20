@@ -115,6 +115,8 @@ pub struct AsyncBook<V: Vfs + Clone, B: Vfs + Clone = V> {
     pub(crate) db: Database<V>,
     pub(crate) blobs: fa_journal::BlobStore<B>,
     pub(crate) context: BookContext,
+    pub(crate) unit_cutovers:
+        std::collections::BTreeMap<fa_money::UnitId, fa_journal::UnitVersionCutoverRecord>,
     pub(crate) base_unit: fa_money::UnitId,
     pub(crate) opening_date: Option<fa_time::DateDay>,
     entropy: Entropy,
@@ -194,6 +196,7 @@ impl<V: Vfs + Clone> AsyncBook<V> {
                 seal_key: keys.seal_key(),
                 symbols,
             },
+            unit_cutovers: std::collections::BTreeMap::new(),
             base_unit: spec.base_unit,
             opening_date: spec.opening_date,
             entropy,
@@ -232,9 +235,11 @@ impl<V: Vfs + Clone> AsyncBook<V> {
             .with_restriction(|| fa_journal::genesis::read_book_spec(&db))?
             .ok_or(BookError::NoBook)?;
         let supported_units = fa_money::UnitRegistry::embedded()?;
-        let units = query.with_restriction(|| {
-            fa_journal::genesis::read_units(&db, spec.book_id, &supported_units)
+        let unit_state = query.with_restriction(|| {
+            fa_journal::read_unit_evolution(&db, spec.book_id, &supported_units)
         })?;
+        let units = unit_state.units;
+        let unit_cutovers = unit_state.cutovers;
         if units.get(spec.base_unit).is_none() {
             return Err(KernelError::Corrupt(format!(
                 "book.base_unit {} is absent from its journaled unit table",
@@ -256,6 +261,7 @@ impl<V: Vfs + Clone> AsyncBook<V> {
                 seal_key: keys.seal_key(),
                 symbols: SymbolTable::compiled(),
             },
+            unit_cutovers,
             base_unit: spec.base_unit,
             opening_date: spec.opening_date,
             entropy,
@@ -274,6 +280,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     #[must_use]
     pub fn context(&self) -> &BookContext {
         &self.context
+    }
+
+    /// Journaled precision-version cutovers active in this book (`FA-INV-02.unit-version`).
+    #[must_use]
+    pub fn unit_cutovers(
+        &self,
+    ) -> &std::collections::BTreeMap<fa_money::UnitId, fa_journal::UnitVersionCutoverRecord> {
+        &self.unit_cutovers
     }
 
     /// The book's immutable genesis functional currency unit.

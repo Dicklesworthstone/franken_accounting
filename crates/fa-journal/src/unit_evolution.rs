@@ -106,11 +106,17 @@ impl UnitEvolutionState {
     /// `code` and walks forward across cutovers whose `effective_from <= effective_date`.
     #[must_use]
     pub fn active_unit_for_code_on(&self, code: &str, effective_date: DateDay) -> Option<UnitId> {
-        let mut current = self.units.lookup(&format!("{code}@v0"))?;
-        while let Some(cut) = self.effective_successor(current, effective_date) {
-            current = cut.successor_unit_id;
-        }
-        Some(current)
+        active_unit_for_code_on(&self.units, &self.cutovers, code, effective_date)
+    }
+
+    /// Parse an exact decimal amount string (`"100.00 USD"` or `"100.00 USD@v0"`),
+    /// resolving bare unit codes to the version active on `effective_date`.
+    pub fn parse_amount_on(
+        &self,
+        text: &str,
+        effective_date: DateDay,
+    ) -> Result<fa_money::Amount, fa_money::AmountError> {
+        parse_amount_on(&self.units, &self.cutovers, text, effective_date)
     }
 
     /// Walk forward along precision successors to the latest version in
@@ -148,6 +154,60 @@ impl UnitEvolutionState {
         }
         Some((factor, chain))
     }
+}
+
+/// Resolve the active `UnitId` for a bare unit code on `effective_date` by
+/// walking from version 0 along registered cutovers whose
+/// `effective_from <= effective_date` (`FA-INV-02.unit-version`, `fa-thp`).
+#[must_use]
+pub fn active_unit_for_code_on(
+    units: &UnitRegistry,
+    cutovers: &BTreeMap<UnitId, UnitVersionCutoverRecord>,
+    code: &str,
+    effective_date: DateDay,
+) -> Option<UnitId> {
+    let mut current = units.lookup(&format!("{code}@v0"))?;
+    while let Some(cut) = cutovers
+        .get(&current)
+        .filter(|cut| cut.effective_from <= effective_date)
+    {
+        current = cut.successor_unit_id;
+    }
+    Some(current)
+}
+
+/// Parse an exact decimal amount string (`"100.00 USD"` or `"100.00 USD@v0"`)
+/// using the unit version active on `effective_date` when the unit token omits
+/// an explicit `@v<N>` suffix (plan §4.4, `FA-INV-02.unit-version`, `fa-thp`).
+///
+/// Explicit `@v<N>` spellings are always honored verbatim via `Amount::parse`
+/// so cutover refusals (`FA-REF-214`) stay explicit and exact.
+pub fn parse_amount_on(
+    units: &UnitRegistry,
+    cutovers: &BTreeMap<UnitId, UnitVersionCutoverRecord>,
+    text: &str,
+    effective_date: DateDay,
+) -> Result<fa_money::Amount, fa_money::AmountError> {
+    if cutovers.is_empty() {
+        return fa_money::Amount::parse(text, units);
+    }
+    let trimmed = text.trim();
+    let Some((num, unit_s)) = trimmed.rsplit_once(' ') else {
+        return fa_money::Amount::parse(text, units);
+    };
+    let unit_token = unit_s.trim();
+    if unit_token.contains("@v") {
+        return fa_money::Amount::parse(text, units);
+    }
+    let Some(resolved_id) = active_unit_for_code_on(units, cutovers, unit_token, effective_date)
+    else {
+        return fa_money::Amount::parse(text, units);
+    };
+    let Some(resolved_unit) = units.get(resolved_id) else {
+        return fa_money::Amount::parse(text, units);
+    };
+    let pinned = format!("{num} {}@v{}", resolved_unit.code, resolved_unit.version);
+    fa_money::Amount::parse(&pinned, units)
 }
 
 /// Result of a committed (or idempotently retried) `add_unit` or `version_unit`.
@@ -1770,6 +1830,38 @@ mod tests {
         assert_eq!(
             state.active_unit_for_code_on("USD", cutover_day),
             Some(usd_v1)
+        );
+        assert_eq!(
+            state
+                .parse_amount_on("100.00 USD", DateDay::parse("2026-03-31").unwrap())
+                .unwrap(),
+            fa_money::Amount::new(usd_v0, 10_000)
+        );
+        assert!(
+            state
+                .parse_amount_on("50.1234 USD", DateDay::parse("2026-03-31").unwrap())
+                .is_err()
+        );
+        assert_eq!(
+            state.parse_amount_on("100.00 USD", cutover_day).unwrap(),
+            fa_money::Amount::new(usd_v1, 1_000_000)
+        );
+        assert_eq!(
+            state
+                .parse_amount_on("50.1234 USD", DateDay::parse("2026-04-05").unwrap())
+                .unwrap(),
+            fa_money::Amount::new(usd_v1, 501_234)
+        );
+        // Explicit @vN always stays pinned to the named version so cutover refusals remain exact.
+        assert_eq!(
+            state.parse_amount_on("50.00 USD@v0", cutover_day).unwrap(),
+            fa_money::Amount::new(usd_v0, 5_000)
+        );
+        assert_eq!(
+            state
+                .parse_amount_on("50.0000 USD@v1", DateDay::parse("2026-03-31").unwrap())
+                .unwrap(),
+            fa_money::Amount::new(usd_v1, 500_000)
         );
         assert_eq!(state.scale_chain(usd_v0, usd_v1).map(|(f, _)| f), Some(100));
 

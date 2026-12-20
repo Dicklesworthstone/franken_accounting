@@ -4359,3 +4359,192 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
     );
     Ok(())
 }
+
+#[test]
+fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std::io::Result<()> {
+    let dir = tmp("bare-unit-date-resolution")?;
+    let book = dir.join("book");
+    let ok = |args: &[&str]| -> String {
+        let mut argv = args.to_vec();
+        argv.push("--json");
+        let (code, out, err) = fa(Some(&book), &argv);
+        assert_eq!(code, 0, "{argv:?}\n{out}\n{err}");
+        out
+    };
+    ok(&["book", "create", "--name", "Date-Resolved Units Co"]);
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+            {"code":"1200","name":"Accounts Receivable","type":"Asset","unit":"USD"},
+            {"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"}
+        ]}"#,
+    );
+    ok(&["chart", "import", &chart]);
+    ok(&["period", "create", "--fiscal-year", "2026"]);
+    ok(&["period", "open", "FY2026-P03"]);
+    ok(&["period", "open", "FY2026-P04"]);
+    let ev = source_doc(&dir, &book);
+
+    // Schedule precision upgrade USD@v0 (scale 2) -> USD@v1 (scale 4) effective
+    // 2026-04-01 BEFORE posting March entries, so bare "USD" in March MUST
+    // resolve to USD@v0 while bare "USD" in April MUST resolve to USD@v1.
+    ok(&[
+        "unit",
+        "version",
+        "USD",
+        "--scale",
+        "4",
+        "--effective-from",
+        "2026-04-01",
+        "--law",
+        "ExactPowerOfTen",
+        "--key",
+        "ver-usd-v1",
+    ]);
+
+    // 1. Bare "USD" on 2026-03-20 (before cutover) posts cleanly as USD@v0.
+    let mar_post = write(
+        &dir,
+        "mar-post.json",
+        r#"{"effective_date":"2026-03-20","idempotency_key":"mar-bare-usd","legs":[{"side":"debit","account":"1000","amount":"100.00 USD"},{"side":"credit","account":"4000","amount":"100.00 USD"}],"description":"March bare USD"}"#,
+    );
+    let posted_mar = ok(&["post", "--intent", &mar_post, "--evidence", &ev]);
+    assert_eq!(field(&posted_mar, "event"), Some("posted"), "{posted_mar}");
+
+    // 2. Typed `fa invoice` on 2026-03-22 with bare "USD" posts cleanly as USD@v0.
+    let party = write(
+        &dir,
+        "cust-1.json",
+        r#"{"code":"CUST-1","kind":"Customer","name":"Customer One"}"#,
+    );
+    ok(&["party", "add", &party]);
+    let mar_inv = ok(&[
+        "invoice",
+        "--party",
+        "CUST-1",
+        "--number",
+        "INV-MAR-1",
+        "--date",
+        "2026-03-22",
+        "--receivable",
+        "1200",
+        "--revenue",
+        "4000",
+        "--line",
+        "qty=2 unit_price=\"25.00 USD\" item=Widget",
+        "--evidence",
+        &ev,
+    ]);
+    assert_eq!(field(&mar_inv, "event"), Some("posted"), "{mar_inv}");
+
+    // 3. Bare "50.1234 USD" on 2026-03-25 (before cutover) resolves to USD@v0
+    // (scale 2) and is refused with exit 2 (ExceedsScale) rather than silently
+    // jumping to USD@v1.
+    let mar_overscale = write(
+        &dir,
+        "mar-overscale.json",
+        r#"{"effective_date":"2026-03-25","idempotency_key":"mar-overscale","legs":[{"side":"debit","account":"1000","amount":"50.1234 USD"},{"side":"credit","account":"4000","amount":"50.1234 USD"}],"description":"March 4dp bare USD"}"#,
+    );
+    let (code, out, err) = fa(
+        Some(&book),
+        &[
+            "post",
+            "--intent",
+            &mar_overscale,
+            "--evidence",
+            &ev,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        code, 2,
+        "4dp bare USD before cutover must refuse exit 2: {out}\n{err}"
+    );
+
+    // 4. Bare "50.1234 USD" on 2026-04-05 (after cutover) resolves to USD@v1.
+    let apr_post = write(
+        &dir,
+        "apr-post.json",
+        r#"{"effective_date":"2026-04-05","idempotency_key":"apr-bare-usd","legs":[{"side":"debit","account":"1000","amount":"50.1234 USD"},{"side":"credit","account":"4000","amount":"50.1234 USD"}],"description":"April bare USD"}"#,
+    );
+    let posted_apr = ok(&["post", "--intent", &apr_post, "--evidence", &ev]);
+    assert_eq!(field(&posted_apr, "event"), Some("posted"), "{posted_apr}");
+
+    // 5. Typed `fa invoice` on 2026-04-06 with bare 4dp "USD" posts cleanly as USD@v1.
+    let apr_inv = ok(&[
+        "invoice",
+        "--party",
+        "CUST-1",
+        "--number",
+        "INV-APR-1",
+        "--date",
+        "2026-04-06",
+        "--receivable",
+        "1200",
+        "--revenue",
+        "4000",
+        "--line",
+        "qty=1 unit_price=\"12.3456 USD\" item=Widget",
+        "--evidence",
+        &ev,
+    ]);
+    assert_eq!(field(&apr_inv, "event"), Some("posted"), "{apr_inv}");
+
+    // 6. Explicit `@v0` on/after cutover and `@v1` before cutover STILL refuse
+    // with FA-REF-214 UNIT_SUPERSEDED (never silently overridden).
+    let bad_v0 = write(
+        &dir,
+        "explicit-v0-apr.json",
+        r#"{"effective_date":"2026-04-07","idempotency_key":"bad-v0","legs":[{"side":"debit","account":"1000","amount":"10.00 USD@v0"},{"side":"credit","account":"4000","amount":"10.00 USD@v0"}],"description":"Explicit v0 after cutover"}"#,
+    );
+    let (code, out, err) = fa(
+        Some(&book),
+        &["post", "--intent", &bad_v0, "--evidence", &ev, "--json"],
+    );
+    assert_eq!(code, 3, "{out}\n{err}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-214"), "{out}");
+
+    let bad_v1 = write(
+        &dir,
+        "explicit-v1-mar.json",
+        r#"{"effective_date":"2026-03-26","idempotency_key":"bad-v1","legs":[{"side":"debit","account":"1000","amount":"10.0000 USD@v1"},{"side":"credit","account":"4000","amount":"10.0000 USD@v1"}],"description":"Explicit v1 before cutover"}"#,
+    );
+    let (code, out, err) = fa(
+        Some(&book),
+        &["post", "--intent", &bad_v1, "--evidence", &ev, "--json"],
+    );
+    assert_eq!(code, 3, "{out}\n{err}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-214"), "{out}");
+
+    // 7. Spanning Trial Balance folds March USD@v0 (100.00 cash + 50.00 AR =
+    // 150.00 revenue) + April USD@v1 (50.1234 cash + 12.3456 AR = 62.4690
+    // revenue) into exact USD@v1 totals (150.1234 cash, 62.3456 AR, 212.4690 rev)
+    // naming ExactPowerOfTen.
+    let tb = ok(&["tb", "--as-of", "2026-04-30"]);
+    let tb_data = doc(&tb);
+    let tb_rows = arr(&tb_data, "rows");
+    let cash = tb_rows
+        .iter()
+        .find(|r| text(r, "code") == "1000")
+        .unwrap_or_else(|| panic!("missing folded 1000 row: {tb}"));
+    assert_eq!(text(cash, "debits"), "150.1234 USD@v1", "{tb}");
+    let ar = tb_rows
+        .iter()
+        .find(|r| text(r, "code") == "1200")
+        .unwrap_or_else(|| panic!("missing folded 1200 row: {tb}"));
+    assert_eq!(text(ar, "debits"), "62.3456 USD@v1", "{tb}");
+    let rev = tb_rows
+        .iter()
+        .find(|r| text(r, "code") == "4000")
+        .unwrap_or_else(|| panic!("missing folded 4000 row: {tb}"));
+    assert_eq!(text(rev, "credits"), "212.4690 USD@v1", "{tb}");
+    let conversions = arr(&tb_data, "unit_conversions");
+    assert_eq!(conversions.len(), 1, "{tb}");
+    assert_eq!(text(&conversions[0], "law"), "ExactPowerOfTen", "{tb}");
+    assert_eq!(text(&conversions[0], "from_unit"), "USD@v0", "{tb}");
+    assert_eq!(text(&conversions[0], "to_unit"), "USD@v1", "{tb}");
+    assert_eq!(text(&conversions[0], "factor"), "100", "{tb}");
+    Ok(())
+}

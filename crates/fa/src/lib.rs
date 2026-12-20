@@ -288,7 +288,7 @@ pub use fa_journal::{
 };
 pub use fa_journal::{
     AddUnitRequest, UnitEvolutionState, UnitRegistered, UnitVersionCutoverRecord,
-    VersionUnitRequest,
+    VersionUnitRequest, active_unit_for_code_on, parse_amount_on,
 };
 pub use fa_lantern::conformal::{
     DetectorThresholdCard, E_VALUE_SCALE, EValueCalibrator, EbhFindingInput, EbhFindingOutcome,

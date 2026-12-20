@@ -421,6 +421,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 fa_journal::read_unit_evolution(&self.db, self.context.book_id, &self.context.units)
             })?;
             self.context.units = updated.units;
+            self.unit_cutovers = updated.cutovers;
         }
         Ok(outcome)
     }
@@ -462,6 +463,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 fa_journal::read_unit_evolution(&self.db, self.context.book_id, &self.context.units)
             })?;
             self.context.units = updated.units;
+            self.unit_cutovers = updated.cutovers;
         }
         Ok(outcome)
     }
