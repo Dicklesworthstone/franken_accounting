@@ -115,6 +115,11 @@ consumer = "crates/fa-registers/tests/registers.rs"
 reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa-registers/tests/registers.rs."
 
 [[verification_item]]
+path = "fa_journal::genesis::read_units"
+consumer = "crates/fa-journal/tests/genesis.rs"
+reason = "Verification/test-harness convenience wrapper (fn) over fa_journal::unit_evolution::read_unit_evolution exercised by crates/fa-journal/tests/genesis.rs; production book open calls read_unit_evolution directly to retain both the unit registry and cutover map (fa-thp)."
+
+[[verification_item]]
 path = "fa_journal::import::bank::read_bank_statement_link"
 consumer = "crates/fa/src/bank/provenance_tests.rs"
 reason = "Verification/test-harness entrypoint (fn) exercised by crates/fa/src/bank/provenance_tests.rs."
