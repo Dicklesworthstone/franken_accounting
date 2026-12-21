@@ -223,7 +223,7 @@ fn emit_review<R: RetainedReview>(
     Ok(())
 }
 
-fn spec_json(spec: &AssetScheduleSpec, book: &Book) -> Result<Json, Fail> {
+fn spec_json(spec: &AssetScheduleSpec, units: &fa_money::UnitRegistry) -> Result<Json, Fail> {
     Ok(obj(vec![
         ("name", s(&spec.name)),
         ("kind", s(spec.kind.name())),
@@ -233,10 +233,7 @@ fn spec_json(spec: &AssetScheduleSpec, book: &Book) -> Result<Json, Fail> {
         ("calendar", s(&spec.first_period.calendar)),
         ("first_period", s(&spec.first_period.code)),
         ("periods", Json::Int(i128::from(spec.useful_life_periods))),
-        (
-            "salvage",
-            s(render_amount(spec.salvage, &book.context().units)?),
-        ),
+        ("salvage", s(render_amount(spec.salvage, units)?)),
         (
             "expense_account",
             s(format!("{:032x}", spec.expense_account.0)),
@@ -249,12 +246,15 @@ fn spec_json(spec: &AssetScheduleSpec, book: &Book) -> Result<Json, Fail> {
     ]))
 }
 
-fn stored_json(schedule: &StoredAssetSchedule, book: &Book) -> Result<Json, Fail> {
+fn stored_json(
+    schedule: &StoredAssetSchedule,
+    units: &fa_money::UnitRegistry,
+) -> Result<Json, Fail> {
     Ok(obj(vec![
         ("entry", s(format!("{:032x}", schedule.entry.vid.0))),
         ("entry_digest", s(hex(&schedule.entry.entry_digest))),
         ("recorded_at", Json::Int(i128::from(schedule.recorded_at.0))),
-        ("terms", spec_json(&schedule.spec, book)?),
+        ("terms", spec_json(&schedule.spec, units)?),
     ]))
 }
 
@@ -315,18 +315,20 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .admit_whole_book(None)??,
     };
     let schedules = book.asset_schedules(Some(at), &capability)??;
+    let units = crate::cli::units_at_known_at(&book, at);
+    let units = units.as_ref();
     let mut rows = Vec::new();
     let mut human = Vec::new();
     for schedule in &schedules {
         if selected.is_none_or(|name| name == schedule.spec.name) {
-            rows.push(stored_json(schedule, &book)?);
+            rows.push(stored_json(schedule, units)?);
             human.push(format!(
                 "{}: {}, {} periods from {}, salvage {}",
                 schedule.spec.name,
                 schedule.spec.kind.name(),
                 schedule.spec.useful_life_periods,
                 schedule.spec.first_period.code,
-                render_amount(schedule.spec.salvage, &book.context().units)?
+                render_amount(schedule.spec.salvage, units)?
             ));
         }
     }
@@ -382,13 +384,14 @@ fn register(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             .admit_whole_book(None)??,
     };
     let register = book.asset_register(Some(at), &capability)??;
+    let units = crate::cli::units_at_known_at(&book, register.known_at);
+    let units = units.as_ref();
     let mut rows = Vec::with_capacity(register.rows.len());
     let mut human = vec![format!(
         "Asset register at recorded prefix {} ({REGISTER_BASIS}).",
         register.known_at.0
     )];
     for row in &register.rows {
-        let units = &book.context().units;
         let original_cost = render_amount(row.original_cost, units)?;
         let recognized = render_amount(row.recognized, units)?;
         let carrying = render_amount(row.carrying_amount, units)?;
@@ -402,7 +405,7 @@ fn register(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .map_or("none", |period| period.code.as_str()),
         ));
         rows.push(obj(vec![
-            ("schedule", stored_json(&row.schedule, &book)?),
+            ("schedule", stored_json(&row.schedule, units)?),
             ("original_cost", s(original_cost)),
             ("source_live", Json::Bool(row.source_live)),
             ("recognized", s(recognized)),
@@ -623,7 +626,7 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             &book,
             &intent,
             "asset_schedule_review",
-            vec![("terms", spec_json(&spec, &book)?)],
+            vec![("terms", spec_json(&spec, &book.context().units)?)],
         );
     }
     let recorded = book.create_asset_schedule_proposal(
@@ -640,7 +643,7 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     ctx.out.event(
         "asset_schedule_recorded",
         vec![
-            ("schedule", stored_json(&stored, &book)?),
+            ("schedule", stored_json(&stored, &book.context().units)?),
             ("already_recorded", Json::Bool(recorded.already_recorded)),
         ],
         &format!(

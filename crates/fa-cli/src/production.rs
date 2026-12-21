@@ -693,7 +693,13 @@ pub(crate) fn produce_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             )??
         }
         Some(scope) => {
-            let request = crate::proof::bundle_request(scope, args, &book, BUNDLE_PRODUCE_EXAMPLE)?;
+            let request = crate::proof::bundle_request(
+                scope,
+                args,
+                &book,
+                &capability,
+                BUNDLE_PRODUCE_EXAMPLE,
+            )?;
             book.produce_bundle_volume(
                 principal,
                 &capability,

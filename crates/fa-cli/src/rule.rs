@@ -685,7 +685,7 @@ fn derive_selected(
         } else {
             fa_model::event_vid(book.context().book_id, target)
         };
-        let given = supplied_inputs(&args.flag_all("--input"), &book.context().units)?;
+        let given = supplied_inputs(&args.flag_all("--input"), &book)?;
         let key = args.flag("--key").map(str::as_bytes);
         let intent = match kind {
             Some(kind) => {
@@ -724,7 +724,13 @@ fn derive_selected(
         kind.validate_rule(&rule)
             .map_err(|error| rule_intent_refusal(&rule, &error))?;
     }
-    let given = inputs(&rule, &args.flag_all("--input"), &book.context().units)?;
+    let given = inputs(
+        &rule,
+        &args.flag_all("--input"),
+        &book,
+        Some(event.spec.occurred_on),
+        &book.context().units,
+    )?;
     let key = match args.flag("--key") {
         Some(key) => key.to_string(),
         None => default_key(event_vid, &rule, &given)?,
@@ -799,7 +805,7 @@ fn derive_all(ctx: &mut Ctx<'_>, args: &Args, target: &str) -> Result<(), Fail> 
         } else {
             fa_model::event_vid(book.context().book_id, target)
         };
-        let inputs = automatic_inputs(&supplied, &book.context().units)?;
+        let inputs = automatic_inputs(&supplied, &book, None)?;
         let batch = if supplied.is_empty() {
             book.prepare_rule_batch_in_draft(&cap, name, event)??
         } else {
@@ -822,7 +828,7 @@ fn derive_all(ctx: &mut Ctx<'_>, args: &Args, target: &str) -> Result<(), Fail> 
             "fa event list --book <dir> --json",
         )
     })?;
-    let inputs = automatic_inputs(&supplied, &book.context().units)?;
+    let inputs = automatic_inputs(&supplied, &book, Some(event.spec.occurred_on))?;
     let prepared = if supplied.is_empty() {
         book.prepare_rule_batch(&cap, event.vid)??
     } else {
@@ -1006,20 +1012,24 @@ fn show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 fn supplied_input_value(
     name: &str,
     value: &str,
-    units: &fa_money::UnitRegistry,
+    book: &fa::Book,
+    on_date: Option<DateDay>,
 ) -> Result<InputValue, Fail> {
     match DateDay::parse(value) {
         Ok(date) => Ok(InputValue::Date(date)),
-        Err(_) => Amount::parse(value, units)
-            .map(InputValue::Amount)
-            .map_err(|error| {
-                usage(
-                    format!(
-                        "--input {name}: `{value}` is neither a date nor an exact amount: {error}"
-                    ),
-                    "supply YYYY-MM-DD or an exact amount with its unit, such as \"10.00 USD\"",
-                )
-            }),
+        Err(_) => match on_date {
+            Some(day) => {
+                fa_journal::parse_amount_on(&book.context().units, book.unit_cutovers(), value, day)
+            }
+            None => Amount::parse(value, &book.context().units),
+        }
+        .map(InputValue::Amount)
+        .map_err(|error| {
+            usage(
+                format!("--input {name}: `{value}` is neither a date nor an exact amount: {error}"),
+                "supply YYYY-MM-DD or an exact amount with its unit, such as \"10.00 USD\"",
+            )
+        }),
     }
 }
 
@@ -1028,7 +1038,8 @@ fn supplied_input_value(
 /// that each rule receives exactly its declared inputs.
 fn automatic_inputs(
     given: &[&str],
-    units: &fa_money::UnitRegistry,
+    book: &fa::Book,
+    on_date: Option<DateDay>,
 ) -> Result<RuleBatchInputs, Fail> {
     let mut out = RuleBatchInputs::new();
     let mut names = std::collections::BTreeSet::new();
@@ -1057,7 +1068,7 @@ fn automatic_inputs(
                 "supply each rule's input exactly once",
             ));
         }
-        let value = supplied_input_value(qualified, value, units)?;
+        let value = supplied_input_value(qualified, value, book, on_date)?;
         out.entry(rule.to_string()).or_default().set(name, value);
     }
     Ok(out)
@@ -1065,7 +1076,7 @@ fn automatic_inputs(
 
 /// Parse only caller-supplied values for a source-only draft. The native
 /// factory checks the selected rule's declarations without exposing them.
-fn supplied_inputs(given: &[&str], units: &fa_money::UnitRegistry) -> Result<Inputs, Fail> {
+fn supplied_inputs(given: &[&str], book: &fa::Book) -> Result<Inputs, Fail> {
     let mut out = Inputs::new();
     let mut names = std::collections::BTreeSet::new();
     for &raw in given {
@@ -1081,7 +1092,7 @@ fn supplied_inputs(given: &[&str], units: &fa_money::UnitRegistry) -> Result<Inp
                 "supply each input exactly once",
             ));
         }
-        out.set(name, supplied_input_value(name, value, units)?);
+        out.set(name, supplied_input_value(name, value, book, None)?);
     }
     Ok(out)
 }
@@ -1089,7 +1100,9 @@ fn supplied_inputs(given: &[&str], units: &fa_money::UnitRegistry) -> Result<Inp
 fn inputs(
     rule: &CompiledRule,
     given: &[&str],
-    units: &fa_money::UnitRegistry,
+    book: &fa::Book,
+    on_date: Option<DateDay>,
+    fallback_units: &fa_money::UnitRegistry,
 ) -> Result<Inputs, Fail> {
     let mut out = Inputs::new();
     let mut names = std::collections::BTreeSet::new();
@@ -1124,7 +1137,16 @@ fn inputs(
                 )
             })?,
             InputType::Amount(unit) => {
-                let amount = Amount::parse(value, units).map_err(|e| {
+                let amount = match on_date {
+                    Some(day) => fa_journal::parse_amount_on(
+                        &book.context().units,
+                        book.unit_cutovers(),
+                        value,
+                        day,
+                    ),
+                    None => Amount::parse(value, fallback_units),
+                }
+                .map_err(|e| {
                     usage(
                         format!("--input {name}: `{value}`: {e}"),
                         format!("--input {name}=\"12.50 <UNIT>\""),
@@ -1226,14 +1248,21 @@ fn eval(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         }
         (None, None) => return Err(Fail::Internal("rule eval selected no rule".into())),
     };
-    let units = &book.context().units;
-    let given = inputs(&rule, &args.flag_all("--input"), units)?;
     let event = find_event(&rea, book.context().book_id, target).ok_or_else(|| {
         usage(
             format!("no event `{target}` in this book at {}", rea.known_at.0),
             "fa event list --book <dir> --json",
         )
     })?;
+    let units = crate::cli::units_at_known_at(&book, rea.known_at);
+    let units = units.as_ref();
+    let given = inputs(
+        &rule,
+        &args.flag_all("--input"),
+        &book,
+        Some(event.spec.occurred_on),
+        units,
+    )?;
     let derived: Derivation =
         fa::rule::evaluate(&rule, &event.spec, &given).map_err(|error| match &error {
             EvalError::MissingInput { name } => usage(
@@ -1371,9 +1400,10 @@ fn backtest(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         (None, Some(digest)) => held(&digest)?,
         (None, None) => return Err(Fail::Internal("rule backtest selected no rule".into())),
     };
-    let units = &book.context().units;
+    let units = crate::cli::units_at_known_at(&book, rea.known_at);
+    let units = units.as_ref();
     let raw = args.flag_all("--input");
-    let given = inputs(&candidate, &raw, units)?;
+    let given = inputs(&candidate, &raw, &book, None, units)?;
     let mut versions = std::collections::BTreeMap::new();
     if let Some(digest) = compare {
         let rule = held(&digest)?;
@@ -1447,7 +1477,7 @@ fn backtest(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 Some(fa::rule::evaluate(
                     rule,
                     &event.spec,
-                    &inputs(rule, &declared, units)?,
+                    &inputs(rule, &declared, &book, Some(event.spec.occurred_on), units)?,
                 ))
             }
             None => None,
@@ -1668,7 +1698,7 @@ fn test(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let mut rows = Vec::new();
     let mut human = Vec::new();
     for (file, text) in &cases {
-        let case = golden_case(file, text, &rule, units, &book.context().seal_key)?;
+        let case = golden_case(file, text, &rule, &book)?;
         let derived = fa::rule::evaluate(&rule, &case.event, &case.inputs);
         let failure = match (&derived, &case.expect) {
             (
@@ -1859,10 +1889,11 @@ fn golden_case(
     file: &str,
     text: &str,
     rule: &CompiledRule,
-    units: &fa_money::UnitRegistry,
-    seal: &fa_model::SealKey,
+    book: &fa::Book,
 ) -> Result<GoldenCase, Fail> {
     use fa_registry::toml::Value;
+    let units = &book.context().units;
+    let seal = &book.context().seal_key;
     let bad = |what: String| usage(format!("golden case {file}: {what}"), GOLDEN);
     let doc = fa_registry::toml::parse(text).map_err(|e| bad(e.to_string()))?;
     let table = |name: &str| {
@@ -1910,8 +1941,8 @@ fn golden_case(
         let (label, amount) = raw
             .split_once(':')
             .ok_or_else(|| bad(format!("resource `{raw}` is not `<label>:<amount>`")))?;
-        let amount =
-            Amount::parse(amount, units).map_err(|e| bad(format!("resource `{raw}`: {e}")))?;
+        let amount = fa_journal::parse_amount_on(units, book.unit_cutovers(), amount, occurred_on)
+            .map_err(|e| bad(format!("resource `{raw}`: {e}")))?;
         resources.push(fa_model::EventResource {
             label: label.to_string(),
             amount,
@@ -1943,7 +1974,7 @@ fn golden_case(
         }
     }
     let given: Vec<&str> = given.iter().map(String::as_str).collect();
-    let inputs = inputs(rule, &given, units)?;
+    let inputs = inputs(rule, &given, book, Some(occurred_on), units)?;
     let expect = table("expect")?;
     let expect = match (expect.get("legs"), string(expect, "refused").map_err(bad)?) {
         (Some(legs), None) => {
@@ -1956,7 +1987,8 @@ fn golden_case(
                     .as_str()
                     .ok_or_else(|| bad("[expect] legs are strings".into()))?;
                 keys.push(
-                    golden_leg(raw, units).map_err(|why| bad(format!("leg `{raw}`: {why}")))?,
+                    golden_leg(raw, book, occurred_on)
+                        .map_err(|why| bad(format!("leg `{raw}`: {why}")))?,
                 );
             }
             keys.sort();
@@ -1987,7 +2019,8 @@ fn golden_case(
 }
 
 /// `debit 1000 40.00 USD [dimension=code]...`.
-fn golden_leg(raw: &str, units: &fa_money::UnitRegistry) -> Result<LegKey, String> {
+fn golden_leg(raw: &str, book: &fa::Book, occurred_on: DateDay) -> Result<LegKey, String> {
+    let units = &book.context().units;
     let words: Vec<&str> = raw.split_whitespace().collect();
     let [side, account, number, unit, tags @ ..] = words.as_slice() else {
         return Err(
@@ -1999,7 +2032,13 @@ fn golden_leg(raw: &str, units: &fa_money::UnitRegistry) -> Result<LegKey, Strin
         "credit" => side_name(Side::Credit),
         other => return Err(format!("side `{other}` is not debit or credit")),
     };
-    let amount = Amount::parse(&format!("{number} {unit}"), units).map_err(|e| e.to_string())?;
+    let amount = fa_journal::parse_amount_on(
+        units,
+        book.unit_cutovers(),
+        &format!("{number} {unit}"),
+        occurred_on,
+    )
+    .map_err(|e| e.to_string())?;
     let mut dims = Vec::new();
     for tag in tags {
         let (dimension, code) = tag

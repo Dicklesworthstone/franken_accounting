@@ -167,7 +167,8 @@ pub(crate) fn diff_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             periods_selector(periods)
         }
     });
-    let units = &book.context().units;
+    let units = crate::cli::units_at_known_at(&book, diff.to);
+    let units = units.as_ref();
     let money =
         |unit: u32, mantissa: i128| render_amount(Amount::new(UnitId(unit), mantissa), units);
     let reasons =

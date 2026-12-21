@@ -151,7 +151,10 @@ fn presentation(
     let before = expected.before.known_at.ok_or_else(|| {
         Fail::Internal("case equity request lost its fixed before frontier".into())
     })?;
-    let registry = &book.context().units;
+    let before_units =
+        crate::cli::units_at_known_at(book, fgdb_types::CommitSeq(report.before().known_at));
+    let after_units =
+        crate::cli::units_at_known_at(book, fgdb_types::CommitSeq(report.after().known_at));
     Ok((
         vec![
             ("case", Json::Int(i128::from(ordinal))),
@@ -170,12 +173,15 @@ fn presentation(
                 "before_movements",
                 Json::Arr(crate::cli::equity_movements_json(
                     report.before(),
-                    registry,
+                    before_units.as_ref(),
                 )?),
             ),
             (
                 "after_movements",
-                Json::Arr(crate::cli::equity_movements_json(report.after(), registry)?),
+                Json::Arr(crate::cli::equity_movements_json(
+                    report.after(),
+                    after_units.as_ref(),
+                )?),
             ),
             ("verification_request_hex", s(hex(request_bytes))),
             ("request_file", request_file.map_or(Json::Null, s)),

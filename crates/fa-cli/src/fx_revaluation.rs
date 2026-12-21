@@ -338,6 +338,8 @@ fn render_closing_rates<'a>(
         .into_iter()
         .map(|account| (account.vid, account.code))
         .collect();
+    let units = crate::cli::units_at_known_at(book, at);
+    let units = units.as_ref();
     let mut rendered = Vec::new();
     let mut human = format!("FX closing rates for {period} at sequence {}", at.0);
     let mut evaluated = false;
@@ -345,9 +347,7 @@ fn render_closing_rates<'a>(
         let account = accounts
             .get(&scope.source_account)
             .ok_or_else(|| Fail::Internal("FX close scope has no account".into()))?;
-        let unit = book
-            .context()
-            .units
+        let unit = units
             .get(unit)
             .ok_or_else(|| Fail::Internal("FX close scope has no registered unit".into()))?;
         let account_vid = format!("{:032x}", scope.source_account.0);
@@ -359,7 +359,7 @@ fn render_closing_rates<'a>(
         let (rate, digest, delta, noop) = if let Some(item) = prepared {
             evaluated = true;
             let rate = hex(&item.request().rate_document.0);
-            let delta = render_amount(item.delta(), &book.context().units)?;
+            let delta = render_amount(item.delta(), units)?;
             human.push_str(&format!("\n{account}  {coordinate}=D:{rate}  {delta}"));
             (
                 s(rate),
@@ -516,6 +516,8 @@ fn leg_preview(
         .into_iter()
         .map(|row| (row.vid, row.code))
         .collect();
+    let units = crate::cli::units_at_known_at(book, prepared.known_at());
+    let units = units.as_ref();
     Ok(Json::Arr(
         proposal
             .legs
@@ -536,10 +538,7 @@ fn leg_preview(
                             Side::Credit => "credit",
                         }),
                     ),
-                    (
-                        "amount",
-                        s(render_amount(leg.amount, &book.context().units)?),
-                    ),
+                    ("amount", s(render_amount(leg.amount, units)?)),
                     (
                         "dimensions",
                         crate::cli::plan_dimensions_json(&leg.dimension_set),
@@ -1086,7 +1085,8 @@ fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), 
                 return Err(stale_fx_noop());
             }
         }
-        let render = |amount| render_amount(amount, &book.context().units).map(s);
+        let units = crate::cli::units_at_known_at(&book, prepared.known_at());
+        let render = |amount| render_amount(amount, units.as_ref()).map(s);
         ctx.out.event(
             "fx_revaluation_noop",
             vec![
@@ -1140,7 +1140,9 @@ fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), 
             .proposal_digest()
             .map_err(|error| Fail::Internal(error.to_string()))?;
         let legs = leg_preview(intent.proposal(), &book, &capability, &prepared)?;
-        let render = |amount| render_amount(amount, &book.context().units).map(s);
+        let units = crate::cli::units_at_known_at(&book, prepared.known_at());
+        let units = units.as_ref();
+        let render = |amount| render_amount(amount, units).map(s);
         let fields = vec![
             ("period", s(period)),
             ("closing_date", s(prepared.closing_date().to_string())),
@@ -1172,7 +1174,7 @@ fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), 
             ("delta", render(prepared.delta())?),
             (
                 "item_allocation",
-                item_allocation_preview(&prepared, &book.context().units)?,
+                item_allocation_preview(&prepared, units)?,
             ),
             ("legs", legs),
             ("review_digest", s(hex(&review_digest))),
@@ -1188,7 +1190,6 @@ fn revalue_mode(ctx: &mut Ctx<'_>, args: &Args, stage_only: bool) -> Result<(), 
                 }),
             ),
         ];
-        let units = &book.context().units;
         let mut human = format!(
             "FX revaluation for {source_code} in {period}, closing {} at sequence {}\nForeign exposure: {}\nOriginal functional carrying: {}; prior adjustments: {}\nCurrent carrying: {}; closing-rate target: {}; adjustment: {}\nProposal {}\nReview {}\nNothing was published; retain the complete review bytes or file to approve, plan or post this unchanged proposal.",
             prepared.closing_date(),

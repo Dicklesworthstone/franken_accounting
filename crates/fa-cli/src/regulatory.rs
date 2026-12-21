@@ -191,7 +191,9 @@ pub(crate) fn statement_regulatory(ctx: &mut Ctx<'_>, args: &Args) -> Result<(),
     };
     // Present every amount and run the edits before retaining a certificate
     // or emitting a success.
-    statement_presentation(&statement, &book.context().units)?;
+    let render_units =
+        crate::cli::units_at_known_at(&book, fgdb_types::CommitSeq(statement.known_at));
+    statement_presentation(&statement, render_units.as_ref())?;
     let edits = edits_event(&book, &schedule, &statement, &only)?;
     let retained = certificate
         .as_ref()

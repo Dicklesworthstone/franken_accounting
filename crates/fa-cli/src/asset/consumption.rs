@@ -161,7 +161,7 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let remaining = render_amount(schedule.remaining_cost().into(), units)?;
     ctx.out.known_at(at);
     ctx.out.event("asset_consumption_forecast", vec![
-        ("schedule", stored_json(&asset.schedule, &book)?),
+        ("schedule", stored_json(&asset.schedule, units)?),
         ("known_at", Json::Int(i128::from(at.0))),
         ("covered_through", asset.covered_through.as_ref().map_or(Json::Null, |period| s(&period.code))),
         ("booked_recognition", s(render_amount(asset.recognized, units)?)),

@@ -5545,3 +5545,304 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
     );
     Ok(())
 }
+
+#[test]
+fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), String> {
+    let dir = tmp("unit-ver-proof-diff-asset-rule").map_err(|e| e.to_string())?;
+    let book = dir.join("book");
+    let ok = |argv: &[&str]| -> String {
+        let mut full = argv.to_vec();
+        full.push("--json");
+        let (code, out, err) = fa(Some(&book), &full);
+        assert_eq!(code, 0, "fa {argv:?} failed ({code}): {out}{err}");
+        out
+    };
+
+    ok(&["book", "create", "--name", "Unit Proof Diff Asset Rule Co"]);
+    let chart_file = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD"},
+            {"code":"1500","name":"Equipment","type":"Asset","leaf":true,"unit":"USD"},
+            {"code":"1510","name":"Accum Depr","type":"Asset","leaf":true,"unit":"USD"},
+            {"code":"4000","name":"Revenue","type":"Revenue","leaf":true,"unit":"USD"},
+            {"code":"6000","name":"Depr Expense","type":"Expense","leaf":true,"unit":"USD"}
+        ]}"#,
+    );
+    ok(&["chart", "import", &chart_file]);
+    ok(&["period", "create", "--fiscal-year", "2026"]);
+    ok(&["period", "open", "FY2026-P03"]);
+    ok(&["period", "open", "FY2026-P04"]);
+    let ev = source_doc(&dir, &book);
+
+    // 1. Pre-cutover acquisition, asset schedule, checkpoint, event, and Canon rule.
+    let acq_intent = write(
+        &dir,
+        "acq.json",
+        r#"{"effective_date":"2026-03-05","idempotency_key":"acq-laptop","legs":[{"side":"debit","account":"1500","amount":"1000.00 USD"},{"side":"credit","account":"1000","amount":"1000.00 USD"}],"description":"Buy laptop"}"#,
+    );
+    let acq_out = ok(&["post", "--intent", &acq_intent, "--evidence", &ev]);
+    let acq_doc = doc(&acq_out);
+    let acq_vid = text(&acq_doc, "vid").to_string();
+    let seq_after_post = int(&acq_doc, "recorded_at")
+        .expect("acq recorded_at")
+        .to_string();
+
+    let review_path = dir.join("laptop.review").display().to_string();
+    let sched_rev = ok(&[
+        "schedule",
+        "asset",
+        "create",
+        "laptop",
+        "--kind",
+        "depreciation",
+        "--acquisition",
+        &acq_vid,
+        "--leg",
+        "0",
+        "--first-period",
+        "FY2026-P03",
+        "--periods",
+        "3",
+        "--salvage",
+        "100.00 USD",
+        "--expense",
+        "6000",
+        "--accumulated",
+        "1510",
+        "--rounding-law",
+        "HalfEven",
+        "--date",
+        "2026-03-05",
+        "--key",
+        "sched-laptop",
+        "--review-out",
+        &review_path,
+    ]);
+    let review_digest = text(&doc(&sched_rev), "review_digest").to_string();
+    let sched_rec = ok(&[
+        "schedule",
+        "asset",
+        "create",
+        "laptop",
+        "--review",
+        &review_path,
+        "--digest",
+        &review_digest,
+    ]);
+    let seq_after_sched = int(&doc(&sched_rec), "recorded_at")
+        .or_else(|| {
+            doc(&sched_rec)
+                .get("schedule")
+                .and_then(|s| int(s, "recorded_at"))
+        })
+        .expect("schedule recorded_at")
+        .to_string();
+
+    let old_cp = ok(&["checkpoint", "create", "--grant", "witness"]);
+    let old_state_oid = text(&doc(&old_cp), "oid").to_string();
+
+    ok(&[
+        "event",
+        "record",
+        "--code",
+        "EV-PRE",
+        "--kind",
+        "sale",
+        "--occurred-on",
+        "2026-03-15",
+        "--resource",
+        "cash:100.00 USD",
+        "--evidence",
+        &ev,
+    ]);
+    let rule_file = write(
+        &dir,
+        "sale_fee.rule",
+        r#"rule sale_fee v1 for event Sale {
+  inputs { fee: amount("USD") }
+  let cash = event.resource("cash", "USD")
+  debit "1000" cash + fee
+  credit "4000" cash + fee
+}"#,
+    );
+    let proposed = ok(&["rule", "propose", &rule_file]);
+    let rule_digest = text(&doc(&proposed), "ir_digest").to_string();
+
+    // 2. Evolve USD from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
+    ok(&[
+        "unit",
+        "version",
+        "USD",
+        "--scale",
+        "4",
+        "--effective-from",
+        "2026-04-01",
+        "--law",
+        "ExactPowerOfTen",
+        "--key",
+        "ver-usd-v1",
+    ]);
+    ok(&["checkpoint", "create", "--grant", "witness"]);
+
+    // 3. Historical `fa diff` at pre-cutover `--to` preserves "USD" without "USD@v0".
+    let hist_diff = ok(&[
+        "diff",
+        "--from",
+        "1",
+        "--to",
+        &seq_after_post,
+        "--period",
+        "FY2026-P03",
+    ]);
+    assert!(hist_diff.contains("1000.00 USD"), "{hist_diff}");
+    assert!(!hist_diff.contains("USD@v0"), "{hist_diff}");
+
+    // 4. Historical `schedule asset show` and `register` preserve "USD" without "USD@v0".
+    let hist_show = ok(&[
+        "schedule",
+        "asset",
+        "show",
+        "laptop",
+        "--as-known-at",
+        &seq_after_sched,
+    ]);
+    assert!(hist_show.contains("100.00 USD"), "{hist_show}");
+    assert!(!hist_show.contains("USD@v0"), "{hist_show}");
+
+    let hist_reg = ok(&[
+        "schedule",
+        "asset",
+        "register",
+        "--as-known-at",
+        &seq_after_sched,
+    ]);
+    assert!(hist_reg.contains("1000.00 USD"), "{hist_reg}");
+    assert!(!hist_reg.contains("USD@v0"), "{hist_reg}");
+
+    // 5. `fa proof balance`: pre-cutover `--state` resolves bare USD to v0 (unit 0);
+    //    latest checkpoint with `--as-of 2026-03-31` resolves bare USD to v0 (unit 0);
+    //    latest checkpoint with `--as-of 2026-04-30` resolves bare USD to v1 (unit > 0).
+    let old_proof = ok(&[
+        "proof",
+        "balance",
+        "--state",
+        &old_state_oid,
+        "--account",
+        "1500",
+        "--unit",
+        "USD",
+    ]);
+    let old_unit = doc(&old_proof)
+        .get("parameters")
+        .and_then(|p| int(p, "unit"))
+        .expect("old proof unit");
+    assert_eq!(
+        old_unit, 0,
+        "pre-cutover checkpoint must resolve USD@v0: {old_proof}"
+    );
+
+    let dated_pre_proof = ok(&[
+        "proof",
+        "balance",
+        "--account",
+        "1500",
+        "--unit",
+        "USD",
+        "--as-of",
+        "2026-03-31",
+    ]);
+    let dated_pre_unit = doc(&dated_pre_proof)
+        .get("parameters")
+        .and_then(|p| int(p, "unit"))
+        .expect("dated pre proof unit");
+    assert_eq!(
+        dated_pre_unit, 0,
+        "pre-cutover --as-of must resolve USD@v0: {dated_pre_proof}"
+    );
+
+    let dated_post_proof = ok(&[
+        "proof",
+        "balance",
+        "--account",
+        "1500",
+        "--unit",
+        "USD",
+        "--as-of",
+        "2026-04-30",
+    ]);
+    let dated_post_unit = doc(&dated_post_proof)
+        .get("parameters")
+        .and_then(|p| int(p, "unit"))
+        .expect("dated post proof unit");
+    assert!(
+        dated_post_unit > 0,
+        "post-cutover --as-of must resolve USD@v1: {dated_post_proof}"
+    );
+
+    // 6. `fa rule eval` and `fa rule test` resolve bare USD inputs/resources/legs
+    //    on the event's `occurred_on` date after USD@v1 cutover, and reject 4 decimals.
+    let eval_ok = ok(&[
+        "rule",
+        "eval",
+        "--rule",
+        &rule_digest,
+        "--event",
+        "EV-PRE",
+        "--input",
+        "fee=10.00 USD",
+    ]);
+    assert_eq!(
+        field(&eval_ok, "event"),
+        Some("rule_evaluated"),
+        "{eval_ok}"
+    );
+    assert!(eval_ok.contains("110.00"), "{eval_ok}");
+
+    let (eval_bad_code, eval_bad_out, eval_bad_err) = fa(
+        Some(&book),
+        &[
+            "rule",
+            "eval",
+            "--rule",
+            &rule_digest,
+            "--event",
+            "EV-PRE",
+            "--input",
+            "fee=10.0001 USD",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        eval_bad_code, 2,
+        "pre-cutover rule eval input must reject 4 decimals: {eval_bad_out}{eval_bad_err}"
+    );
+
+    let golden_file = write(
+        &dir,
+        "pre_cutover_sale.toml",
+        r#"[event]
+kind = "Sale"
+occurred_on = "2026-03-15"
+resources = ["cash:100.00 USD"]
+
+[inputs]
+fee = "10.00 USD"
+
+[expect]
+legs = ["debit 1000 110.00 USD", "credit 4000 110.00 USD"]
+"#,
+    );
+    let test_ok = ok(&[
+        "rule",
+        "test",
+        "--rule",
+        &rule_digest,
+        "--golden",
+        &golden_file,
+    ]);
+    assert_eq!(int(&doc(&test_ok), "passed"), Some(1), "{test_ok}");
+    assert_eq!(int(&doc(&test_ok), "failed"), Some(0), "{test_ok}");
+    Ok(())
+}

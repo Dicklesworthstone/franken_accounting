@@ -6,7 +6,7 @@ use std::io::Write;
 
 use fa::{Book, ProofKind, ProofRequest};
 use fa_model::{Oid, account_vid};
-use fa_policy::Op;
+use fa_policy::{Capability, Op};
 use fa_time::DateDay;
 use fgdb_types::VId;
 
@@ -356,12 +356,7 @@ pub(crate) fn proof_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         "balance" => {
             let code = account.ok_or_else(|| usage("--account is required", EXAMPLE))?;
             let unit_code = unit.ok_or_else(|| usage("--unit is required", EXAMPLE))?;
-            let unit = book.context().units.lookup(unit_code).ok_or_else(|| {
-                usage(
-                    format!("unit {unit_code} is not registered in this book"),
-                    "use an exact unit code from this book's canonical registry",
-                )
-            })?;
+            let unit = resolve_proof_unit(&book, &capability, state, unit_code, cutoff)?;
             ProofKind::Balance {
                 account: account_vid(book.context().book_id, code),
                 unit,
@@ -845,12 +840,50 @@ pub(crate) fn bundle_scope_args<'a>(
     })
 }
 
+/// Resolve a unit code for a balance proof or bundle balance request against
+/// the selected checkpoint's historical unit table (when `--state` names a
+/// recorded checkpoint) and effective cutoff date (when supplied).
+fn resolve_proof_unit(
+    book: &Book,
+    capability: &Capability,
+    state: Option<Oid>,
+    unit_code: &str,
+    effective_through: Option<DateDay>,
+) -> Result<fa_money::UnitId, Fail> {
+    let hist_units = state
+        .and_then(|oid| {
+            book.checkpoints(capability)
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|states| states.into_iter().find(|stored| stored.oid == oid))
+                .map(|stored| crate::cli::units_at_known_at(book, stored.state.through_seq))
+        })
+        .unwrap_or_else(|| std::borrow::Cow::Borrowed(&book.context().units));
+    let resolved = match effective_through {
+        Some(day) if !unit_code.contains("@v") => fa_journal::active_unit_for_code_on(
+            hist_units.as_ref(),
+            book.unit_cutovers(),
+            unit_code,
+            day,
+        )
+        .or_else(|| hist_units.lookup(unit_code)),
+        _ => hist_units.lookup(unit_code),
+    };
+    resolved.ok_or_else(|| {
+        usage(
+            format!("unit {unit_code} is not registered in this book"),
+            "use an exact unit code from this book's canonical registry",
+        )
+    })
+}
+
 /// The bundle request over `book`: its scope, each `--balance
 /// <code>:<UNIT>[:YYYY-MM-DD]`, and `--inline-documents`.
 pub(crate) fn bundle_request(
     scope: &BundleScopeArgs<'_>,
     args: &Args,
     book: &Book,
+    capability: &Capability,
     example: &str,
 ) -> Result<fa::BundleRequest, Fail> {
     let book_id = book.context().book_id;
@@ -891,12 +924,13 @@ pub(crate) fn bundle_request(
         if parts.next().is_some() || code.is_empty() {
             return Err(malformed());
         }
-        let unit = book.context().units.lookup(unit_code).ok_or_else(|| {
-            usage(
-                format!("unit {unit_code} is not registered in this book"),
-                "use an exact unit code from this book's canonical registry",
-            )
-        })?;
+        let unit = resolve_proof_unit(
+            book,
+            capability,
+            scope.state,
+            unit_code,
+            effective_through.map(DateDay),
+        )?;
         balances.push(fa::BalanceRequest {
             account: account_vid(book_id, code),
             unit: unit.0,
@@ -991,7 +1025,7 @@ pub(crate) fn bundle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.admit_current(&capability)??;
         Ok(())
     })?;
-    let mut request = bundle_request(&scope_args, args, &book, BUNDLE_EXAMPLE)?;
+    let mut request = bundle_request(&scope_args, args, &book, &capability, BUNDLE_EXAMPLE)?;
     let mut scope_name = if report_source.is_some() {
         "report"
     } else {
