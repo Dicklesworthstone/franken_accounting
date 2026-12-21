@@ -10,7 +10,7 @@ use fa::{
 };
 use fa_journal::Capability;
 use fa_model::{EntryPayload, Id128, Oid, account_vid};
-use fa_money::Amount;
+use fa_time::DateDay;
 use fgdb_types::VId;
 
 use crate::args::Args;
@@ -492,12 +492,14 @@ pub(super) struct ParsedAllocationTargets {
 
 pub(super) fn parse_allocation_targets(
     doc: &Json,
-    book_id: Id128,
+    book: &Book,
+    effective_date: DateDay,
     method: AllocationMethod,
-    units: &fa_money::UnitRegistry,
     unit: fa_money::UnitId,
     source_dimensions: &[(u32, VId)],
 ) -> Result<ParsedAllocationTargets, Fail> {
+    let book_id = book.context().book_id;
+    let units = &book.context().units;
     let targets_arr = doc
         .get("targets")
         .and_then(Json::as_arr)
@@ -574,7 +576,13 @@ pub(super) fn parse_allocation_targets(
                     if let Ok(n) = text.parse::<u128>() {
                         n
                     } else {
-                        let amt = Amount::parse(text, units).map_err(|e| {
+                        let amt = fa_journal::parse_amount_on(
+                            units,
+                            book.unit_cutovers(),
+                            text,
+                            effective_date,
+                        )
+                        .map_err(|e| {
                             usage(
                                 format!("{what}: basis `{text}`: {e:?}"),
                                 "basis: non-negative integer weight, or exact amount string for waterfall cap",
@@ -617,7 +625,7 @@ pub(super) fn parse_allocation_targets(
     let method = match method {
         AllocationMethod::ByUnitsThenValue { .. } => AllocationMethod::ByUnitsThenValue { values },
         AllocationMethod::Tiered { .. } => AllocationMethod::Tiered {
-            brackets: parse_allocation_brackets(doc, units, unit, out.len())?,
+            brackets: parse_allocation_brackets(doc, book, effective_date, unit, out.len())?,
         },
         AllocationMethod::ProRataResidualToNamed {
             rounding,
@@ -671,10 +679,12 @@ pub(super) fn parse_allocation_targets(
 
 fn parse_allocation_brackets(
     doc: &Json,
-    units: &fa_money::UnitRegistry,
+    book: &Book,
+    effective_date: DateDay,
     unit: fa_money::UnitId,
     target_count: usize,
 ) -> Result<Vec<fa::AllocationBracket>, Fail> {
+    let units = &book.context().units;
     let rows = doc.get("brackets").and_then(Json::as_arr).ok_or_else(|| {
         usage(
             "tiered allocation requires an ordered brackets array",
@@ -725,7 +735,13 @@ fn parse_allocation_brackets(
             Some(Json::Str(value)) => match value.parse::<u128>() {
                 Ok(value) => value,
                 Err(_) => {
-                    let amount = Amount::parse(value, units).map_err(|error| {
+                    let amount = fa_journal::parse_amount_on(
+                        units,
+                        book.unit_cutovers(),
+                        value,
+                        effective_date,
+                    )
+                    .map_err(|error| {
                         usage(format!("{what}: upper_bound `{value}`: {error:?}"), "use an exact amount in the source unit, an integer magnitude or unbounded")
                     })?;
                     if amount.unit != unit || amount.mantissa < 0 {

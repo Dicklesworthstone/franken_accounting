@@ -919,8 +919,10 @@ fn posted_statements(ctx: &mut Ctx<'_>, args: &Args, ordinal: u32) -> Result<(),
                     ));
                 }
             };
+            let render_units =
+                crate::cli::units_at_known_at(book, fgdb_types::CommitSeq(diff.after().known_at));
             let specs = crate::cli::unit_format_specs(
-                &book.context().units,
+                &render_units,
                 diff.lines().iter().map(|line| line.unit_id),
             )?;
             let diff_ir = fa::render_restatement_diff_ir(diff.before(), diff.after(), def, &specs)

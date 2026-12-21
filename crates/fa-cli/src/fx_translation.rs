@@ -550,7 +550,7 @@ pub(crate) fn translate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         admitted_at.ok_or_else(|| Fail::Internal("FX translation prefix is missing".into()))?;
     ctx.out.at_prefix(&book, at);
 
-    let units = book.context().units.clone();
+    let units = crate::cli::units_at_known_at(&book, at).into_owned();
     let functional_unit = book.base_unit();
     let reporting_unit = parse_unit(
         reporting_unit_code,
@@ -955,7 +955,7 @@ pub(crate) fn remeasure(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         admitted_at.ok_or_else(|| Fail::Internal("FX remeasurement prefix is missing".into()))?;
     ctx.out.at_prefix(&book, at);
 
-    let units = book.context().units.clone();
+    let units = crate::cli::units_at_known_at(&book, at).into_owned();
     let functional_unit = book.base_unit();
     let record_unit = parse_unit(record_unit_code, &units, "--record-unit", REMEASURE_USAGE)?;
     let prior_re_rec = parse_signed_carryover(

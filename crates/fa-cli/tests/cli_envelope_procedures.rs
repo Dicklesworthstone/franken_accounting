@@ -5361,3 +5361,187 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
     );
     Ok(())
 }
+
+#[test]
+fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), String> {
+    let dir = tmp("unit-ver-alloc-render").map_err(|e| e.to_string())?;
+    let book = dir.join("book");
+    let ok = |argv: &[&str]| -> String {
+        let mut full = argv.to_vec();
+        full.push("--json");
+        let (code, out, err) = fa(Some(&book), &full);
+        assert_eq!(code, 0, "fa {argv:?} failed ({code}): {out}{err}");
+        out
+    };
+
+    ok(&["book", "create", "--name", "Unit Alloc Render Co"]);
+    let chart_file = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD"},
+            {"code":"3000","name":"Capital","type":"Equity","leaf":true,"unit":"USD"},
+            {"code":"6000","name":"Rent Pool","type":"Expense","leaf":true,"unit":"USD"},
+            {"code":"6010","name":"Dept A","type":"Expense","leaf":true,"unit":"USD"},
+            {"code":"6020","name":"Dept B","type":"Expense","leaf":true,"unit":"USD"}
+        ]}"#,
+    );
+    ok(&["chart", "import", &chart_file]);
+    ok(&["period", "create", "--fiscal-year", "2026"]);
+    ok(&["period", "open", "FY2026-P03"]);
+    ok(&["period", "open", "FY2026-P04"]);
+    let ev = source_doc(&dir, &book);
+
+    let post_rent = write(
+        &dir,
+        "mar-rent.json",
+        r#"{"effective_date":"2026-03-10","idempotency_key":"mar-rent-100","legs":[{"side":"debit","account":"6000","amount":"100.00 USD"},{"side":"credit","account":"1000","amount":"100.00 USD"}],"description":"March rent pool"}"#,
+    );
+    let posted = ok(&["post", "--intent", &post_rent, "--evidence", &ev]);
+    let seq_before = int(&doc(&posted), "recorded_at")
+        .expect("recorded_at")
+        .to_string();
+
+    // Evolve USD from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
+    ok(&[
+        "unit",
+        "version",
+        "USD",
+        "--scale",
+        "4",
+        "--effective-from",
+        "2026-04-01",
+        "--law",
+        "ExactPowerOfTen",
+        "--key",
+        "ver-usd-v1",
+    ]);
+
+    // 1. Pre-cutover waterfall allocation with bare `"cap": "60.00 USD"` MUST resolve
+    //    both `total` and `cap` to USD@v0 (scale 2), succeeding cleanly.
+    let waterfall_ok = write(
+        &dir,
+        "alloc-waterfall.json",
+        r#"{
+            "source": "6000",
+            "source_side": "debit",
+            "total": "100.00 USD",
+            "effective_date": "2026-03-20",
+            "idempotency_key": "alloc-wf-ok",
+            "description": "Pre-cutover waterfall allocation",
+            "method": "waterfall",
+            "targets": [
+                {"account": "6010", "cap": "60.00 USD"},
+                {"account": "6020", "cap": "100.00 USD"}
+            ]
+        }"#,
+    );
+    let wf_rev = ok(&["allocate", "--intent", &waterfall_ok, "--review-only"]);
+    assert_eq!(
+        field(&wf_rev, "event"),
+        Some("allocation_reviewed"),
+        "{wf_rev}"
+    );
+
+    // Planted negative: pre-cutover waterfall `"cap": "60.0001 USD"` MUST fail usage
+    // (exit 2) because bare USD on 2026-03-20 resolves to scale-2 USD@v0, not USD@v1.
+    let waterfall_bad = write(
+        &dir,
+        "alloc-waterfall-bad.json",
+        r#"{
+            "source": "6000",
+            "source_side": "debit",
+            "total": "100.00 USD",
+            "effective_date": "2026-03-20",
+            "idempotency_key": "alloc-wf-bad",
+            "description": "Pre-cutover invalid scale waterfall cap",
+            "method": "waterfall",
+            "targets": [
+                {"account": "6010", "cap": "60.0001 USD"},
+                {"account": "6020", "cap": "100.00 USD"}
+            ]
+        }"#,
+    );
+    let (wf_bad_code, wf_bad_out, wf_bad_err) = fa(
+        Some(&book),
+        &[
+            "allocate",
+            "--intent",
+            &waterfall_bad,
+            "--review-only",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        wf_bad_code, 2,
+        "pre-cutover waterfall cap must reject 4 decimals: {wf_bad_out}{wf_bad_err}"
+    );
+
+    // 2. Pre-cutover tiered balance allocation with omitted `"unit"` and bare
+    //    `"upper_bound": "40.00 USD"` MUST resolve to USD@v0 cleanly.
+    let tiered_ok = write(
+        &dir,
+        "alloc-tiered.json",
+        r#"{
+            "source": "6000",
+            "source_period": "FY2026-P03",
+            "effective_date": "2026-03-25",
+            "idempotency_key": "alloc-tiered-ok",
+            "description": "Pre-cutover tiered balance allocation",
+            "method": "tiered",
+            "targets": [
+                {"account": "6010"},
+                {"account": "6020"}
+            ],
+            "brackets": [
+                {"upper_bound": "40.00 USD", "weights": [1, 1]},
+                {"upper_bound": "unbounded", "weights": [3, 1]}
+            ]
+        }"#,
+    );
+    let tiered_rev = ok(&["allocate", "--intent", &tiered_ok, "--review-only"]);
+    assert_eq!(
+        field(&tiered_rev, "event"),
+        Some("allocation_reviewed"),
+        "{tiered_rev}"
+    );
+
+    // 3. Historical Markdown TB exhibit at `seq_before` MUST preserve clean "USD"
+    //    spelling without leaking later "USD@v0" into the rendered document.
+    let hist_md_out = ok(&[
+        "tb",
+        "--period",
+        "FY2026-P03",
+        "--as-known-at",
+        &seq_before,
+        "--render",
+        "md",
+    ]);
+    let hist_md_lines: Vec<&str> = hist_md_out.lines().collect();
+    assert_eq!(hist_md_lines.len(), 2, "hist md: {hist_md_out}");
+    let hist_md = text(&doc(hist_md_lines[1]), "markdown");
+    assert!(hist_md.contains("100.00"), "hist md: {hist_md}");
+    assert!(hist_md.contains("USD"), "hist md: {hist_md}");
+    assert!(
+        !hist_md.contains("USD@v0"),
+        "historical TB exhibit leaked USD@v0: {hist_md}"
+    );
+
+    // 4. Post-cutover Markdown TB exhibit (with both USD@v0 and USD@v1 in the book)
+    //    MUST disambiguate USD@v0 vs USD@v1 explicitly when rendering both versions.
+    let post_apr = write(
+        &dir,
+        "apr-rent.json",
+        r#"{"effective_date":"2026-04-10","idempotency_key":"apr-rent-25","legs":[{"side":"debit","account":"6000","amount":"25.1250 USD"},{"side":"credit","account":"1000","amount":"25.1250 USD"}],"description":"April precision rent"}"#,
+    );
+    ok(&["post", "--intent", &post_apr, "--evidence", &ev]);
+    let post_md_out = ok(&["tb", "--period", "FY2026-P04", "--render", "md"]);
+    let post_md_lines: Vec<&str> = post_md_out.lines().collect();
+    assert_eq!(post_md_lines.len(), 2, "post md: {post_md_out}");
+    let post_md = text(&doc(post_md_lines[1]), "markdown");
+    assert!(
+        post_md.contains("25.1250") && post_md.contains("USD@v1"),
+        "post-cutover TB exhibit must show USD@v1: {post_md}"
+    );
+    Ok(())
+}

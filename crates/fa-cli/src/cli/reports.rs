@@ -18,7 +18,7 @@ use crate::notary;
 
 use super::{
     BookRef, Ctx, Fail, Files, Out, ReadSource, admit_whole_book_read, hex, parse_digest,
-    registered_unit_code, render_amount, render_scoped_trial_balance,
+    registered_unit_code, registered_unit_spelling, render_amount, render_scoped_trial_balance,
     render_trial_balance_with_conversions, units_at_known_at, usage, write_new_output_file,
 };
 
@@ -910,7 +910,10 @@ pub(crate) fn tb_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         };
         (state.units, conversions)
     } else {
-        (book.context().units.clone(), Vec::new())
+        (
+            units_at_known_at(&book, tb.known_at).into_owned(),
+            Vec::new(),
+        )
     };
     validate_trial_balance_units(&tb, &render_units)?;
     // A requested document is rendered (a missing clock tick refused) and
@@ -1116,8 +1119,9 @@ fn render_trial_balance_document(
     selection: &TrialBalanceSelection,
     request: &RenderRequest<'_>,
 ) -> Result<Rendering, Fail> {
+    let render_units = units_at_known_at(book.book(), tb.known_at);
     let specs = unit_format_specs(
-        &book.book().context().units,
+        &render_units,
         tb.rows
             .iter()
             .map(|row| row.unit_id)
@@ -1399,7 +1403,7 @@ pub(crate) fn unit_format_specs(
         if specs.iter().any(|spec| spec.unit_id == id) {
             continue;
         }
-        let code = registered_unit_code(fa_money::UnitId(id), units)?;
+        let code = registered_unit_spelling(fa_money::UnitId(id), units)?;
         let scale = units
             .get(fa_money::UnitId(id))
             .map(|unit| unit.scale)

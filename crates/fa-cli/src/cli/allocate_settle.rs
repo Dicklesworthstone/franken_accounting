@@ -23,8 +23,8 @@ use super::{
     build_proposal_from_intent, check_post_planning_options, emit_allocation_reviewed,
     emit_draft_intent_planned, emit_post_plan, emit_posted, hex, parse_allocation_dimensions,
     parse_allocation_method, parse_allocation_targets, parse_digest, parse_json, parse_vid,
-    plan_intent_into_draft, read_review_bytes, render_amount, render_proposal_legs, req_str, usage,
-    with_driver_evidence, write_review_file,
+    plan_intent_into_draft, read_review_bytes, render_amount, render_proposal_legs, req_str,
+    resolve_unit_on, usage, with_driver_evidence, write_review_file,
 };
 
 fn stage_allocation_review(ctx: &mut Ctx<'_>, args: &Args, draft: &str) -> Result<(), Fail> {
@@ -361,33 +361,22 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ));
         }
         let unit = match doc.get("unit").and_then(Json::as_str) {
-            Some(code) => if code.contains("@v") {
-                book_ctx.units.lookup(code)
-            } else {
-                fa_journal::active_unit_for_code_on(
-                    &book_ctx.units,
-                    book.unit_cutovers(),
-                    code,
-                    effective_date,
-                )
+            Some(code) => resolve_unit_on(&book, code, effective_date)
                 .or_else(|| book_ctx.units.lookup(code))
-            }
-            .ok_or_else(|| {
-                usage(
-                    format!("unknown unit `{code}`"),
-                    "use a registered unit code such as USD",
-                )
-            })?,
-            None => book.base_unit(),
+                .ok_or_else(|| {
+                    usage(
+                        format!("unknown unit `{code}`"),
+                        "use a registered unit code such as USD",
+                    )
+                })?,
+            None => book_ctx
+                .units
+                .get(book.base_unit())
+                .and_then(|u| resolve_unit_on(&book, &u.code, effective_date))
+                .unwrap_or_else(|| book.base_unit()),
         };
-        let parsed = parse_allocation_targets(
-            &doc,
-            book_ctx.book_id,
-            method,
-            &book_ctx.units,
-            unit,
-            &dimensions,
-        )?;
+        let parsed =
+            parse_allocation_targets(&doc, &book, effective_date, method, unit, &dimensions)?;
         let bal_req = BalanceAllocationRequest {
             source: source_vid,
             period: period.clone(),
@@ -516,14 +505,8 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ));
             }
         };
-        let parsed = parse_allocation_targets(
-            &doc,
-            book_ctx.book_id,
-            method,
-            &book_ctx.units,
-            total.unit,
-            &dimensions,
-        )?;
+        let parsed =
+            parse_allocation_targets(&doc, &book, effective_date, method, total.unit, &dimensions)?;
         let posting = AllocationPosting {
             source: source_vid,
             source_side,

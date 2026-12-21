@@ -2532,7 +2532,16 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let units = units.as_ref();
 
             let disposal_plan = if let Some(relieve_str) = args.flag("--relieve") {
-                let quantity = Amount::parse(relieve_str, units).map_err(|e| {
+                let quantity = match effective_through {
+                    Some(day) => fa_journal::parse_amount_on(
+                        &book.context().units,
+                        book.unit_cutovers(),
+                        relieve_str,
+                        day,
+                    ),
+                    None => Amount::parse(relieve_str, units),
+                }
+                .map_err(|e| {
                     usage(
                         format!("invalid --relieve amount `{relieve_str}`: {e}"),
                         "--relieve \"10.00000000 BTC\"",
