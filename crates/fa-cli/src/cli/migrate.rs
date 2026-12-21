@@ -12,8 +12,9 @@ use crate::document;
 
 use super::{
     Args, Ctx, Fail, Json, MAX_PLAN_BYTES, Out, build_proposal_from_intent, emit_posted, hex,
-    known_at_flag, obj, parse_json, parse_vid, read_plan_bytes, reject_future_whole_book_prefix,
-    render_amount, req_str, s, unhandled, usage, write_post_plan,
+    known_at_flag, obj, parse_json, parse_vid, read_plan_bytes, registered_unit_spelling,
+    reject_future_whole_book_prefix, render_amount, req_str, resolve_unit_on, s, unhandled,
+    units_at_known_at, usage, write_post_plan,
 };
 
 const MIGRATE_PLAN_DOMAIN: &[u8; 16] = b"FA-MIGRATE-PLAN\0";
@@ -91,17 +92,24 @@ fn decode_migrate_plan(
 
 fn parse_tb_amount_str(
     raw: &str,
-    unit_code: &str,
-    units: &fa_money::UnitRegistry,
+    unit_spelling: &str,
+    book: &Book,
+    effective_date: DateDay,
     what: &str,
 ) -> Result<Amount, Fail> {
     let trimmed = raw.trim();
     let candidate = if trimmed.contains(' ') {
         trimmed.to_string()
     } else {
-        format!("{trimmed} {unit_code}")
+        format!("{trimmed} {unit_spelling}")
     };
-    Amount::parse(&candidate, units).map_err(|e| {
+    fa_journal::parse_amount_on(
+        &book.context().units,
+        book.unit_cutovers(),
+        &candidate,
+        effective_date,
+    )
+    .map_err(|e| {
         usage(
             format!("{what}: invalid amount `{raw}`: {e}"),
             "\"10.00\" or \"10.00 USD\"",
@@ -112,6 +120,7 @@ fn parse_tb_amount_str(
 fn parse_migration_tb_lines(
     book: &Book,
     value: Option<&Json>,
+    effective_date: DateDay,
     what: &str,
 ) -> Result<Vec<fa_journal::TrialBalanceLine>, Fail> {
     let Some(Json::Arr(items)) = value else {
@@ -120,13 +129,14 @@ fn parse_migration_tb_lines(
             "lines: [{\"account\": \"1000\", \"unit\": \"USD\", \"debit\": \"10.00\"}]",
         ));
     };
-    let default_unit = book.base_unit();
     let ctx = book.context();
-    let default_unit_code = ctx
+    let base_code = ctx
         .units
-        .get(default_unit)
+        .get(book.base_unit())
         .map(|u| u.code.as_str())
         .unwrap_or("USD");
+    let default_unit =
+        resolve_unit_on(book, base_code, effective_date).unwrap_or_else(|| book.base_unit());
     let mut out = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
         let acct = item
@@ -141,33 +151,31 @@ fn parse_migration_tb_lines(
             })?;
         let unit = match item.get("unit").and_then(Json::as_str) {
             None => default_unit,
-            Some(code) => ctx.units.lookup(code).ok_or_else(|| {
+            Some(code) => resolve_unit_on(book, code, effective_date).ok_or_else(|| {
                 usage(
                     format!("{what}[{idx}]: unknown unit `{code}`"),
                     "use a registered unit code such as USD",
                 )
             })?,
         };
-        let unit_code = ctx
-            .units
-            .get(unit)
-            .map(|u| u.code.as_str())
-            .unwrap_or(default_unit_code);
+        let unit_spelling = registered_unit_spelling(unit, &ctx.units)?;
         let (line_unit, mantissa) = if let Some(Json::Int(m)) = item.get("mantissa") {
             (unit, *m)
         } else if let Some(d_str) = item.get("debit").and_then(Json::as_str) {
             let amt = parse_tb_amount_str(
                 d_str,
-                unit_code,
-                &ctx.units,
+                &unit_spelling,
+                book,
+                effective_date,
                 &format!("{what}[{idx}].debit"),
             )?;
             (amt.unit, amt.mantissa)
         } else if let Some(c_str) = item.get("credit").and_then(Json::as_str) {
             let amt = parse_tb_amount_str(
                 c_str,
-                unit_code,
-                &ctx.units,
+                &unit_spelling,
+                book,
+                effective_date,
                 &format!("{what}[{idx}].credit"),
             )?;
             let neg = amt.mantissa.checked_neg().ok_or_else(|| {
@@ -178,8 +186,13 @@ fn parse_migration_tb_lines(
             })?;
             (amt.unit, neg)
         } else if let Some(n_str) = item.get("net").and_then(Json::as_str) {
-            let amt =
-                parse_tb_amount_str(n_str, unit_code, &ctx.units, &format!("{what}[{idx}].net"))?;
+            let amt = parse_tb_amount_str(
+                n_str,
+                &unit_spelling,
+                book,
+                effective_date,
+                &format!("{what}[{idx}].net"),
+            )?;
             (amt.unit, amt.mantissa)
         } else {
             return Err(usage(
@@ -268,7 +281,7 @@ fn parse_migration_run_body(
     let lines = if doc.get("lines").is_none() && sole_opening_source {
         Vec::new()
     } else {
-        parse_migration_tb_lines(book, doc.get("lines"), "lines")?
+        parse_migration_tb_lines(book, doc.get("lines"), opening_date, "lines")?
     };
     let periods = match doc.get("periods") {
         None => Vec::new(),
@@ -290,8 +303,12 @@ fn parse_migration_run_body(
                     Some(s_oid) => Oid(document::hex32(s_oid, "period.trial_balance")?),
                     None => trial_balance,
                 };
-                let p_lines =
-                    parse_migration_tb_lines(book, p.get("lines"), &format!("periods[{i}].lines"))?;
+                let p_lines = parse_migration_tb_lines(
+                    book,
+                    p.get("lines"),
+                    opening_date,
+                    &format!("periods[{i}].lines"),
+                )?;
                 ps.push(fa_journal::PeriodBalance {
                     period_code: code,
                     trial_balance: p_tb,
@@ -309,7 +326,7 @@ fn parse_migration_run_body(
     };
     let detail_base = match doc.get("detail_base") {
         None => Vec::new(),
-        Some(v) => parse_migration_tb_lines(book, Some(v), "detail_base")?,
+        Some(v) => parse_migration_tb_lines(book, Some(v), opening_date, "detail_base")?,
     };
     Ok(fa_journal::RunBody {
         book_id: book.context().book_id,
@@ -951,7 +968,8 @@ pub(super) fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .into());
             };
             let tie = book.migration_tie_out(&capability, &run, known_at)??;
-            let units = &book.context().units;
+            let hist_units = known_at.map(|seq| units_at_known_at(&book, seq));
+            let units = hist_units.as_deref().unwrap_or(&book.context().units);
             let run_hex = format!("{:032x}", run.vid.0);
             let chunks_json: Vec<Json> = tie
                 .chunks

@@ -10,7 +10,6 @@ use fa_journal::external_subledger::manifest::{
     MAX_EXTERNAL_MANIFEST_TOTALS,
 };
 use fa_model::{Oid, account_vid};
-use fa_money::Amount;
 use fa_time::DateDay;
 
 const HELP: &str = "fa subledger manifest --input <source.json|-> [--out <new-file>]; fa subledger verify-manifest D:<reviewed-manifest-oid> [--as-known-at HEAD|<seq>]";
@@ -49,6 +48,10 @@ fn parse(value: &Json, book: &fa::Book) -> Result<ExternalFeedManifest, Fail> {
         ],
         "manifest",
     )?;
+    let date =
+        |key| DateDay::parse(text(value, key)?).map_err(|e| usage(format!("{key}: {e}"), HELP));
+    let effective_from = date("from")?;
+    let effective_through = date("through")?;
     let mut children = Vec::new();
     for child in array(value, "children", MAX_EXTERNAL_MANIFEST_CHILDREN)? {
         fields(child, &["batch_key", "doc_commit"], "manifest child")?;
@@ -66,8 +69,13 @@ fn parse(value: &Json, book: &fa::Book) -> Result<ExternalFeedManifest, Fail> {
             "manifest total",
         )?;
         let gross = |key| {
-            Amount::parse(text(cell, key)?, &book.context().units)
-                .map_err(|error| usage(format!("{key}: {error}"), HELP))
+            fa_journal::parse_amount_on(
+                &book.context().units,
+                book.unit_cutovers(),
+                text(cell, key)?,
+                effective_through,
+            )
+            .map_err(|error| usage(format!("{key}: {error}"), HELP))
         };
         let debits = gross("debits")?;
         let credits = gross("credits")?;
@@ -102,14 +110,12 @@ fn parse(value: &Json, book: &fa::Book) -> Result<ExternalFeedManifest, Fail> {
     totals.sort_by(|a, b| {
         (a.account, a.unit, &a.dimensions).cmp(&(b.account, b.unit, &b.dimensions))
     });
-    let date =
-        |key| DateDay::parse(text(value, key)?).map_err(|e| usage(format!("{key}: {e}"), HELP));
     Ok(ExternalFeedManifest {
         book_id: book.context().book_id,
         feed: text(value, "feed")?.to_owned(),
         extract_id: text(value, "extract_id")?.to_owned(),
-        effective_from: date("from")?,
-        effective_through: date("through")?,
+        effective_from,
+        effective_through,
         detail_rows: u64::try_from(integer(value, "detail_rows")?)
             .map_err(|_| usage("detail_rows must fit u64", HELP))?,
         children,

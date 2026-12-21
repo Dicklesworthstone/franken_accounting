@@ -122,9 +122,15 @@ fn req_u128(doc: &Json, field: &str, what: &str) -> Result<u128, Fail> {
     })
 }
 
-fn parse_unit(doc: &Json, field: &str, what: &str, units: &UnitRegistry) -> Result<UnitId, Fail> {
+fn parse_unit(
+    doc: &Json,
+    field: &str,
+    what: &str,
+    book: &Book,
+    effective_date: DateDay,
+) -> Result<UnitId, Fail> {
     let code = req_str(doc, field, what)?;
-    units.lookup(code).ok_or_else(|| {
+    crate::cli::resolve_unit_on(book, code, effective_date).ok_or_else(|| {
         usage(
             format!("{what}.{field}: unknown unit `{code}`"),
             LANDED_COST,
@@ -311,7 +317,8 @@ fn parse_allocation_spec(doc: &Json, what: &str) -> Result<LandedCostAllocationS
 fn parse_landed_cost_rule(
     doc: &Json,
     what: &str,
-    units: &UnitRegistry,
+    book: &Book,
+    effective_date: DateDay,
 ) -> Result<LandedCostRule, Fail> {
     strict_object(
         doc,
@@ -328,7 +335,7 @@ fn parse_landed_cost_rule(
     )?;
     let name = req_str(doc, "name", what)?.to_string();
     let version = req_u32(doc, "version", what)?;
-    let unit = parse_unit(doc, "unit", what, units)?;
+    let unit = parse_unit(doc, "unit", what, book, effective_date)?;
     let inventory_account = req_str(doc, "inventory_account", what)?.to_string();
     let lot_dimension = req_str(doc, "lot_dimension", what)?.to_string();
     let comps = doc
@@ -379,7 +386,7 @@ fn parse_landed_cost_rule(
         .map_err(|error| Fail::Internal(format!("landed-cost rule round-trip: {error}")))
 }
 
-fn parse_container(doc: &Json, units: &UnitRegistry) -> Result<LandedCostContainer, Fail> {
+fn parse_container(doc: &Json, book: &Book) -> Result<LandedCostContainer, Fail> {
     strict_object(
         doc,
         &["container_id", "effective_date", "lots"],
@@ -418,8 +425,13 @@ fn parse_container(doc: &Json, units: &UnitRegistry) -> Result<LandedCostContain
                 ));
             }
         };
-        let fob_value = Amount::parse(req_str(item, "fob_value", &lwhat)?, units)
-            .map_err(|error| usage(format!("{lwhat}.fob_value: {error}"), LANDED_COST))?;
+        let fob_value = fa_journal::parse_amount_on(
+            &book.context().units,
+            book.unit_cutovers(),
+            req_str(item, "fob_value", &lwhat)?,
+            effective_date,
+        )
+        .map_err(|error| usage(format!("{lwhat}.fob_value: {error}"), LANDED_COST))?;
         lots.push(LandedCostLot {
             lot_code: req_str(item, "lot_code", &lwhat)?.to_string(),
             inventory_account,
@@ -438,7 +450,8 @@ fn parse_container(doc: &Json, units: &UnitRegistry) -> Result<LandedCostContain
 fn parse_landed_cost_inputs(
     doc: &Json,
     what: &str,
-    units: &UnitRegistry,
+    book: &Book,
+    effective_date: DateDay,
 ) -> Result<LandedCostInputs, Fail> {
     let items = doc
         .as_arr()
@@ -482,8 +495,13 @@ fn parse_landed_cost_inputs(
                 .is_some_and(|v| !matches!(v, Json::Null));
         match (has_amount, has_rate) {
             (true, false) => {
-                let amount = Amount::parse(req_str(item, "amount", &iwhat)?, units)
-                    .map_err(|error| usage(format!("{iwhat}.amount: {error}"), LANDED_COST))?;
+                let amount = fa_journal::parse_amount_on(
+                    &book.context().units,
+                    book.unit_cutovers(),
+                    req_str(item, "amount", &iwhat)?,
+                    effective_date,
+                )
+                .map_err(|error| usage(format!("{iwhat}.amount: {error}"), LANDED_COST))?;
                 let parsed = LandedCostComponentInput {
                     source_document,
                     value: LandedCostValueInput::Amount(amount),
@@ -495,10 +513,13 @@ fn parse_landed_cost_inputs(
             (false, true) => {
                 let num = req_u128(item, "rate_num", &iwhat)?;
                 let den = req_u128(item, "rate_den", &iwhat)?;
-                let basis_amount = Amount::parse(req_str(item, "basis_amount", &iwhat)?, units)
-                    .map_err(|error| {
-                        usage(format!("{iwhat}.basis_amount: {error}"), LANDED_COST)
-                    })?;
+                let basis_amount = fa_journal::parse_amount_on(
+                    &book.context().units,
+                    book.unit_cutovers(),
+                    req_str(item, "basis_amount", &iwhat)?,
+                    effective_date,
+                )
+                .map_err(|error| usage(format!("{iwhat}.basis_amount: {error}"), LANDED_COST))?;
                 let parsed = LandedCostComponentInput {
                     source_document,
                     value: LandedCostValueInput::Rate {
@@ -532,7 +553,8 @@ fn parse_landed_cost_inputs(
 fn parse_excise_rule(
     doc: &Json,
     what: &str,
-    units: &UnitRegistry,
+    book: &Book,
+    effective_date: DateDay,
 ) -> Result<ExciseAtEntryRule, Fail> {
     strict_object(
         doc,
@@ -577,7 +599,7 @@ fn parse_excise_rule(
     let compiled = ExciseAtEntryRule::compile(ExciseAtEntryRuleSpec {
         name: req_str(doc, "name", what)?.to_string(),
         version: req_u32(doc, "version", what)?,
-        unit: parse_unit(doc, "unit", what, units)?,
+        unit: parse_unit(doc, "unit", what, book, effective_date)?,
         inventory_account: req_str(doc, "inventory_account", what)?.to_string(),
         lot_dimension: req_str(doc, "lot_dimension", what)?.to_string(),
         liability_account: req_str(doc, "liability_account", what)?.to_string(),
@@ -593,7 +615,8 @@ fn parse_excise_rule(
 fn parse_excise_inputs(
     doc: &Json,
     what: &str,
-    units: &UnitRegistry,
+    book: &Book,
+    effective_date: DateDay,
 ) -> Result<ExciseAtEntryInputs, Fail> {
     let items = doc
         .as_arr()
@@ -716,9 +739,13 @@ fn parse_excise_inputs(
                         .is_some_and(|v| !matches!(v, Json::Null));
                 let credit = match (has_amount, has_rate) {
                     (true, false) => ExciseCreditBasis::Amount(
-                        Amount::parse(req_str(edoc, "amount", &ewhat)?, units).map_err(
-                            |error| usage(format!("{ewhat}.amount: {error}"), LANDED_COST),
-                        )?,
+                        fa_journal::parse_amount_on(
+                            &book.context().units,
+                            book.unit_cutovers(),
+                            req_str(edoc, "amount", &ewhat)?,
+                            effective_date,
+                        )
+                        .map_err(|error| usage(format!("{ewhat}.amount: {error}"), LANDED_COST))?,
                     ),
                     (false, true) => ExciseCreditBasis::Rate(ExciseRate::new(
                         req_u128(edoc, "rate_num", &ewhat)?,
@@ -1029,15 +1056,25 @@ fn build_capitalized_proposal(
             ));
         }
     }
+    let effective_date = match cap_doc.get("date") {
+        None | Some(Json::Null) => container.effective_date,
+        Some(Json::Str(text)) if !text.is_empty() => DateDay::parse(text)
+            .map_err(|error| usage(format!("capitalize.date: {error}"), LANDED_COST))?,
+        _ => {
+            return Err(usage("capitalize.date must be YYYY-MM-DD", LANDED_COST));
+        }
+    };
     let book_id = book.context().book_id;
     let inventory_account = account_vid(book_id, cap_inventory_code);
     let quantity_offset_account = account_vid(
         book_id,
         req_str(cap_doc, "quantity_offset_account", "capitalize")?,
     );
-    let quantity = Amount::parse(
-        req_str(cap_doc, "quantity", "capitalize")?,
+    let quantity = fa_journal::parse_amount_on(
         &book.context().units,
+        book.unit_cutovers(),
+        req_str(cap_doc, "quantity", "capitalize")?,
+        effective_date,
     )
     .map_err(|error| usage(format!("capitalize.quantity: {error}"), LANDED_COST))?;
     if quantity.mantissa <= 0
@@ -1054,9 +1091,11 @@ fn build_capitalized_proposal(
         book_id,
         req_str(cap_doc, "purchase_cost_account", "capitalize")?,
     );
-    let purchase_cost = Amount::parse(
-        req_str(cap_doc, "purchase_cost", "capitalize")?,
+    let purchase_cost = fa_journal::parse_amount_on(
         &book.context().units,
+        book.unit_cutovers(),
+        req_str(cap_doc, "purchase_cost", "capitalize")?,
+        effective_date,
     )
     .map_err(|error| usage(format!("capitalize.purchase_cost: {error}"), LANDED_COST))?;
     let derived_unit = derivations
@@ -1076,14 +1115,6 @@ fn build_capitalized_proposal(
             LANDED_COST,
         ));
     }
-    let effective_date = match cap_doc.get("date") {
-        None | Some(Json::Null) => container.effective_date,
-        Some(Json::Str(text)) if !text.is_empty() => DateDay::parse(text)
-            .map_err(|error| usage(format!("capitalize.date: {error}"), LANDED_COST))?,
-        _ => {
-            return Err(usage("capitalize.date must be YYYY-MM-DD", LANDED_COST));
-        }
-    };
     let key = req_str(cap_doc, "key", "capitalize")?;
     let description = req_str(cap_doc, "description", "capitalize")?;
     let evidence = crate::document::parse_evidence(cap_doc, args, book)?;
@@ -1397,7 +1428,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let container_doc = doc
                 .get("container")
                 .ok_or_else(|| usage("landed_cost.container is required", LANDED_COST))?;
-            let container = parse_container(container_doc, units)?;
+            let container = parse_container(container_doc, &book)?;
             let rules_arr = doc
                 .get("rules")
                 .and_then(Json::as_arr)
@@ -1407,7 +1438,8 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 compiled_rules.push(parse_landed_cost_rule(
                     rdoc,
                     &format!("rules[{idx}]"),
-                    units,
+                    &book,
+                    container.effective_date,
                 )?);
             }
             let shared_doc = doc.get("inputs").filter(|v| !matches!(v, Json::Null));
@@ -1416,7 +1448,12 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 .filter(|v| !matches!(v, Json::Null));
             let report: LandedCostBacktestReport = match (shared_doc, per_version_doc) {
                 (Some(inputs_doc), None) => {
-                    let shared = parse_landed_cost_inputs(inputs_doc, "inputs", units)?;
+                    let shared = parse_landed_cost_inputs(
+                        inputs_doc,
+                        "inputs",
+                        &book,
+                        container.effective_date,
+                    )?;
                     let rule_refs: Vec<&LandedCostRule> = compiled_rules.iter().collect();
                     backtest_container(&rule_refs, &container, &shared)
                         .map_err(|error| canon_refusal(error.to_string()))?
@@ -1439,7 +1476,8 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         parsed_inputs.push(parse_landed_cost_inputs(
                             idoc,
                             &format!("version_inputs[{idx}]"),
-                            units,
+                            &book,
+                            container.effective_date,
                         )?);
                     }
                     let pairs: Vec<(&LandedCostRule, &LandedCostInputs)> =
@@ -1497,7 +1535,7 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let container_doc = doc
                 .get("container")
                 .ok_or_else(|| usage("landed_cost.container is required", LANDED_COST))?;
-            let container = parse_container(container_doc, &units)?;
+            let container = parse_container(container_doc, &book)?;
 
             let landed_pair = match doc.get("rule") {
                 None | Some(Json::Null) => {
@@ -1510,14 +1548,20 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     None
                 }
                 Some(rule_doc) => {
-                    let rule = parse_landed_cost_rule(rule_doc, "rule", &units)?;
+                    let rule =
+                        parse_landed_cost_rule(rule_doc, "rule", &book, container.effective_date)?;
                     let inputs_doc = doc.get("inputs").ok_or_else(|| {
                         usage(
                             "landed_cost.inputs is required when `rule` is supplied",
                             LANDED_COST,
                         )
                     })?;
-                    let inputs = parse_landed_cost_inputs(inputs_doc, "inputs", &units)?;
+                    let inputs = parse_landed_cost_inputs(
+                        inputs_doc,
+                        "inputs",
+                        &book,
+                        container.effective_date,
+                    )?;
                     Some((rule, inputs))
                 }
             };
@@ -1531,8 +1575,18 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     let inputs_doc = ex_doc
                         .get("inputs")
                         .ok_or_else(|| usage("excise.inputs is required", LANDED_COST))?;
-                    let rule = parse_excise_rule(rule_doc, "excise.rule", &units)?;
-                    let inputs = parse_excise_inputs(inputs_doc, "excise.inputs", &units)?;
+                    let rule = parse_excise_rule(
+                        rule_doc,
+                        "excise.rule",
+                        &book,
+                        container.effective_date,
+                    )?;
+                    let inputs = parse_excise_inputs(
+                        inputs_doc,
+                        "excise.inputs",
+                        &book,
+                        container.effective_date,
+                    )?;
                     Some((rule, inputs))
                 }
             };

@@ -70,7 +70,8 @@ pub(super) fn forecast(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             !rows.is_empty() && rows.len() <= fa_model::asset_cost::MAX_ASSET_LIFE_PERIODS as usize
         })
         .ok_or_else(|| usage("forecast requires 1 through 1200 fiscal periods", USAGE))?;
-    let units = &book.context().units;
+    let units = crate::cli::units_at_known_at(&book, at);
+    let units = units.as_ref();
     let opening_capacity = amount(&forecast, "remaining_capacity", units)?;
     if !units
         .get(opening_capacity.unit)

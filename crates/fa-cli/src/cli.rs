@@ -414,6 +414,26 @@ pub(crate) fn registered_unit_spelling(
     }
 }
 
+/// Resolve a unit code or version-pinned spelling (`"USD"` vs `"USD@v0"`) as
+/// of `effective_date`: explicit `@v<N>` pins stay verbatim while bare codes
+/// resolve to the version active on `effective_date`.
+pub(crate) fn resolve_unit_on(
+    book: &Book,
+    code: &str,
+    effective_date: fa_time::DateDay,
+) -> Option<fa_money::UnitId> {
+    if code.contains("@v") {
+        book.context().units.lookup(code)
+    } else {
+        fa_journal::active_unit_for_code_on(
+            &book.context().units,
+            book.unit_cutovers(),
+            code,
+            effective_date,
+        )
+    }
+}
+
 /// Where a command's output goes.
 #[derive(Debug)]
 pub enum Sink {

@@ -5079,3 +5079,285 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
     );
     Ok(())
 }
+
+#[test]
+fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(), String> {
+    let dir = tmp("unit-ver-mig-event").map_err(|e| e.to_string())?;
+    let book = dir.join("book");
+    let ok = |argv: &[&str]| -> String {
+        let mut full = argv.to_vec();
+        full.push("--json");
+        let (code, out, err) = fa(Some(&book), &full);
+        assert_eq!(code, 0, "fa {argv:?} failed ({code}): {out}{err}");
+        out
+    };
+
+    ok(&["book", "create", "--name", "Unit Migration Event Co"]);
+    let chart_file = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD"},
+            {"code":"3000","name":"Capital","type":"Equity","leaf":true,"unit":"USD"}
+        ]}"#,
+    );
+    ok(&["chart", "import", &chart_file]);
+    ok(&["period", "create", "--fiscal-year", "2026"]);
+    ok(&["period", "open", "FY2026-OPEN"]);
+    ok(&["period", "soft-close", "FY2026-OPEN"]);
+    ok(&[
+        "period",
+        "close",
+        "FY2026-OPEN",
+        "--reason",
+        "Scheduled",
+        "--yes",
+    ]);
+    let lock_plan = dir.join("lock_open.plan");
+    let lock_plan_s = lock_plan.to_str().ok_or("lock plan path")?;
+    let lock_planned = ok(&[
+        "period",
+        "lock",
+        "FY2026-OPEN",
+        "--reason",
+        "Scheduled",
+        "--plan-out",
+        lock_plan_s,
+    ]);
+    let lock_digest = text(&doc(&lock_planned), "proposal_digest").to_string();
+    let lock_app_vid = text(
+        &doc(&ok(&[
+            "approve",
+            "--proposal",
+            &lock_digest,
+            "--as",
+            "controller",
+        ])),
+        "approval_vid",
+    )
+    .to_string();
+    ok(&[
+        "period",
+        "lock",
+        "FY2026-OPEN",
+        "--plan",
+        lock_plan_s,
+        "--approval",
+        &lock_app_vid,
+    ]);
+    ok(&["period", "open", "FY2026-P03"]);
+    ok(&["period", "open", "FY2026-P04"]);
+    let ev = source_doc(&dir, &book);
+
+    // Evolve USD from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
+    ok(&[
+        "unit",
+        "version",
+        "USD",
+        "--scale",
+        "4",
+        "--effective-from",
+        "2026-04-01",
+        "--law",
+        "ExactPowerOfTen",
+        "--key",
+        "ver-usd-v1",
+    ]);
+
+    // 1. Pre-cutover migration TB (opening_date 2026-01-01) with bare `"unit":"USD"`
+    //    AND explicit `"unit":"USD@v0"` MUST both parse as USD@v0 (scale 2, NOT
+    //    100x-scaled to USD@v1) and tie out against the opening migration chunk.
+    let tb_doc_path = write(&dir, "legacy_tb.json", r#"{"legacy":"tb-2026-01-01"}"#);
+    let added_tb = ok(&[
+        "document",
+        "add",
+        &tb_doc_path,
+        "--kind",
+        "Spreadsheet",
+        "--grade",
+        "HumanUpload",
+    ]);
+    let tb_oid = text(&doc(&added_tb), "oid").to_string();
+
+    let run_intent = write(
+        &dir,
+        "mig_open.json",
+        &format!(
+            r#"{{
+                "run_key":"go-live-2026",
+                "source_system":"netsuite",
+                "mode":"OpeningOnly",
+                "trial_balance":"{tb_oid}",
+                "opening_date":"2026-01-01",
+                "lines":[
+                    {{"account":"1000","unit":"USD","debit":"500.00"}},
+                    {{"account":"3000","unit":"USD@v0","credit":"500.00"}}
+                ]
+            }}"#
+        ),
+    );
+    let mig_opened = ok(&["migrate", "open", "--intent", &run_intent]);
+    let run_vid = text(&doc(&mig_opened), "run_vid").to_string();
+
+    let chunk_intent = write(
+        &dir,
+        "mig_chunk.json",
+        &format!(
+            r#"{{
+                "effective_date":"2026-01-01",
+                "effective_period":"FY2026-OPEN",
+                "idempotency_key":"mig-chunk-1",
+                "evidence":["{tb_oid}"],
+                "legs":[
+                    {{"side":"debit","account":"1000","amount":"500.00 USD"}},
+                    {{"side":"credit","account":"3000","amount":"500.00 USD"}}
+                ],
+                "description":"Opening balance migration chunk"
+            }}"#
+        ),
+    );
+    let stage_plan_path = dir.join("mig_stage.plan");
+    let stage_plan_s = stage_plan_path.to_str().ok_or("plan path")?;
+    let stage_planned = ok(&[
+        "migrate",
+        "stage",
+        "go-live-2026",
+        "--intent",
+        &chunk_intent,
+        "--plan-out",
+        stage_plan_s,
+    ]);
+    let stage_digest = text(&doc(&stage_planned), "proposal_digest").to_string();
+    let app1 = text(
+        &doc(&ok(&[
+            "approve",
+            "--proposal",
+            &stage_digest,
+            "--as",
+            "mig_approver_1",
+        ])),
+        "approval_vid",
+    )
+    .to_string();
+    let app2 = text(
+        &doc(&ok(&[
+            "approve",
+            "--proposal",
+            &stage_digest,
+            "--as",
+            "mig_approver_2",
+        ])),
+        "approval_vid",
+    )
+    .to_string();
+    ok(&[
+        "migrate",
+        "stage",
+        "go-live-2026",
+        "--plan",
+        stage_plan_s,
+        "--approval",
+        &app1,
+        "--approval",
+        &app2,
+    ]);
+
+    let mig_shown = ok(&["migrate", "show", &run_vid]);
+    let mig_doc = doc(&mig_shown);
+    assert_eq!(
+        mig_doc.get("ties_out"),
+        Some(&Json::Bool(true)),
+        "{mig_shown}"
+    );
+    assert_eq!(int(&mig_doc, "chunk_count"), Some(1), "{mig_shown}");
+
+    // Planted negative: explicit `"unit":"USD@v0"` with 4 fractional digits MUST
+    // fail usage (exit 2) rather than stripping `@v0` to USD@v1 (scale 4).
+    let bad_mig = write(
+        &dir,
+        "mig_open_bad_scale.json",
+        &format!(
+            r#"{{
+                "run_key":"go-live-bad-scale",
+                "source_system":"netsuite",
+                "mode":"OpeningOnly",
+                "trial_balance":"{tb_oid}",
+                "opening_date":"2026-01-01",
+                "lines":[
+                    {{"account":"1000","unit":"USD@v0","debit":"500.0001"}},
+                    {{"account":"3000","unit":"USD@v0","credit":"500.0001"}}
+                ]
+            }}"#
+        ),
+    );
+    let (bad_mig_code, bad_mig_out, bad_mig_err) = fa(
+        Some(&book),
+        &["migrate", "open", "--intent", &bad_mig, "--json"],
+    );
+    assert_eq!(
+        bad_mig_code, 2,
+        "USD@v0 must reject 4 fractional digits: {bad_mig_out}{bad_mig_err}"
+    );
+
+    // 2. REA `fa event record --resource` resolves bare USD by effective/occurred date:
+    //    pre-cutover accepts scale 2 and rejects 4 decimals; post-cutover accepts scale 4.
+    let ev_pre = ok(&[
+        "event",
+        "record",
+        "--code",
+        "EV-PRE",
+        "--kind",
+        "sale",
+        "--occurred-on",
+        "2026-03-15",
+        "--resource",
+        "cash:100.00 USD",
+        "--evidence",
+        &ev,
+    ]);
+    assert_eq!(field(&ev_pre, "event"), Some("event_recorded"), "{ev_pre}");
+
+    let (ev_pre_bad_code, ev_pre_bad_out, ev_pre_bad_err) = fa(
+        Some(&book),
+        &[
+            "event",
+            "record",
+            "--code",
+            "EV-PRE-BAD",
+            "--kind",
+            "sale",
+            "--occurred-on",
+            "2026-03-15",
+            "--resource",
+            "cash:100.0001 USD",
+            "--evidence",
+            &ev,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        ev_pre_bad_code, 2,
+        "pre-cutover event resource must reject 4 fractional digits: {ev_pre_bad_out}{ev_pre_bad_err}"
+    );
+
+    let ev_post = ok(&[
+        "event",
+        "record",
+        "--code",
+        "EV-POST",
+        "--kind",
+        "sale",
+        "--occurred-on",
+        "2026-04-15",
+        "--resource",
+        "cash:100.0001 USD",
+        "--evidence",
+        &ev,
+    ]);
+    assert_eq!(
+        field(&ev_post, "event"),
+        Some("event_recorded"),
+        "{ev_post}"
+    );
+    Ok(())
+}

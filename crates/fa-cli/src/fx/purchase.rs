@@ -557,14 +557,16 @@ pub(super) fn purchase(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                             PURCHASE_USAGE,
                         )?,
                     );
-                    let foreign_covered = Amount::parse(
+                    let foreign_covered = fa_journal::parse_amount_on(
+                        &book.context().units,
+                        book.unit_cutovers(),
                         super::required_string(
                             prepay_doc,
                             "foreign_covered",
                             "purchase.prepayment",
                             PURCHASE_USAGE,
                         )?,
-                        &book.context().units,
+                        effective_date,
                     )
                     .map_err(|error| {
                         usage(
@@ -572,14 +574,16 @@ pub(super) fn purchase(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                             PURCHASE_USAGE,
                         )
                     })?;
-                    let historical_base = Amount::parse(
+                    let historical_base = fa_journal::parse_amount_on(
+                        &book.context().units,
+                        book.unit_cutovers(),
                         super::required_string(
                             prepay_doc,
                             "historical_base",
                             "purchase.prepayment",
                             PURCHASE_USAGE,
                         )?,
-                        &book.context().units,
+                        effective_date,
                     )
                     .map_err(|error| {
                         usage(

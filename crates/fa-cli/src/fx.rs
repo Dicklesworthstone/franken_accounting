@@ -516,7 +516,8 @@ fn settlement_intent(
         ));
     }
     let base_unit = book.base_unit();
-    let differences = settlement_differences::parse(fx, pairs.len(), book, base_unit)?;
+    let differences =
+        settlement_differences::parse(fx, pairs.len(), book, base_unit, proposal.effective_date)?;
     let route = |field| {
         required_string(fx, field, "intent.fx", FIX)
             .map(|code| fa_model::account_vid(book.context().book_id, code))

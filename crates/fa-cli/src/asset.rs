@@ -9,7 +9,7 @@ use fa_model::{
     ApprovalRef, AssetCostKind, AssetScheduleSpec, ControlPayload, EntryClass, EntryOrigin,
     EntryPayload, EntryRef, EvidenceRef, Id128, Oid, PeriodRef, account_vid, domain_digest,
 };
-use fa_money::{Amount, RoundingLaw, Side};
+use fa_money::{RoundingLaw, Side};
 use fa_policy::{Capability, Op};
 use fa_time::DateDay;
 use fgdb_types::VId;
@@ -525,15 +525,20 @@ fn create(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     SCHEDULE_USAGE,
                 )
             })?;
-            let salvage = Amount::parse(required(args, "--salvage")?, &book.context().units)
-                .map_err(|error| usage(format!("--salvage: {error}"), SCHEDULE_USAGE))?;
+            let date = DateDay::parse(required(args, "--date")?)
+                .map_err(|error| usage(format!("--date: {error}"), SCHEDULE_USAGE))?;
+            let salvage = fa_journal::parse_amount_on(
+                &book.context().units,
+                book.unit_cutovers(),
+                required(args, "--salvage")?,
+                date,
+            )
+            .map_err(|error| usage(format!("--salvage: {error}"), SCHEDULE_USAGE))?;
             let book_id = book.context().book_id;
             let expense_account = account_vid(book_id, required(args, "--expense")?);
             let accumulated_account = account_vid(book_id, required(args, "--accumulated")?);
             let rounding_law = RoundingLaw::from_name(required(args, "--rounding-law")?)
                 .ok_or_else(|| usage("unknown rounding law", SCHEDULE_USAGE))?;
-            let date = DateDay::parse(required(args, "--date")?)
-                .map_err(|error| usage(format!("--date: {error}"), SCHEDULE_USAGE))?;
             let key = required(args, "--key")?.to_string();
             parsed_new_schedule = Some((
                 vid,

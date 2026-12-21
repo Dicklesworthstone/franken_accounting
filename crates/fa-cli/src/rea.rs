@@ -973,17 +973,20 @@ fn entity_list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 fn parse_allocation_amount(
     doc: &Json,
     field: &str,
-    units: &fa_money::UnitRegistry,
+    book: &fa::Book,
+    effective_date: DateDay,
     expected_unit: Option<UnitId>,
     example: &str,
 ) -> Result<Amount, Fail> {
+    let units = &book.context().units;
     let raw = required(doc, field, example)?;
-    let amount = Amount::parse(raw, units).map_err(|e| {
-        usage(
-            format!("`{field}` (`{raw}`): {e}"),
-            format!("{field}: \"16558.00 USD\""),
-        )
-    })?;
+    let amount = fa_journal::parse_amount_on(units, book.unit_cutovers(), raw, effective_date)
+        .map_err(|e| {
+            usage(
+                format!("`{field}` (`{raw}`): {e}"),
+                format!("{field}: \"16558.00 USD\""),
+            )
+        })?;
     if let Some(expected) = expected_unit
         && amount.unit != expected
     {
@@ -1061,23 +1064,39 @@ fn entity_acquisition_allocation(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), F
         let units = &book.context().units;
         let declared_unit = match doc.get("unit") {
             None | Some(Json::Null) => None,
-            Some(Json::Str(u)) => Some(units.lookup(u).ok_or_else(|| {
-                usage(
-                    format!("unknown unit `{u}`"),
-                    "unit: a registered unit code such as USD",
-                )
-            })?),
+            Some(Json::Str(u)) => Some(
+                crate::cli::resolve_unit_on(book, u, acquisition_date).ok_or_else(|| {
+                    usage(
+                        format!("unknown unit `{u}`"),
+                        "unit: a registered unit code such as USD",
+                    )
+                })?,
+            ),
             Some(_) => return Err(usage("`unit` must be a registered unit code string", FIX)),
         };
-        let consideration =
-            parse_allocation_amount(&doc, "consideration", units, declared_unit, FIX)?;
+        let consideration = parse_allocation_amount(
+            &doc,
+            "consideration",
+            book,
+            acquisition_date,
+            declared_unit,
+            FIX,
+        )?;
         let unit = consideration.unit;
         let unit_code = registered_unit_code(unit, units)?;
-        let historical_equity =
-            parse_allocation_amount(&doc, "historical_equity", units, Some(unit), FIX)?;
+        let historical_equity = parse_allocation_amount(
+            &doc,
+            "historical_equity",
+            book,
+            acquisition_date,
+            Some(unit),
+            FIX,
+        )?;
         let goodwill = match doc.get("goodwill") {
             None | Some(Json::Null) => Amount { unit, mantissa: 0 },
-            Some(_) => parse_allocation_amount(&doc, "goodwill", units, Some(unit), FIX)?,
+            Some(_) => {
+                parse_allocation_amount(&doc, "goodwill", book, acquisition_date, Some(unit), FIX)?
+            }
         };
         let goodwill_account_code = match doc.get("goodwill_account") {
             None | Some(Json::Null) => None,
@@ -1133,8 +1152,14 @@ fn entity_acquisition_allocation(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), F
                             ));
                         }
                     };
-                    let comp_amount =
-                        parse_allocation_amount(row, "amount", units, Some(unit), FIX)?;
+                    let comp_amount = parse_allocation_amount(
+                        row,
+                        "amount",
+                        book,
+                        acquisition_date,
+                        Some(unit),
+                        FIX,
+                    )?;
                     let comp_label = required(row, "label", FIX)?.to_string();
                     components.push(AcquisitionComponent {
                         entity_id: Id128(legal_entity_vid(book_id, comp_entity).0.to_be_bytes()),

@@ -3,7 +3,8 @@
 use fa::Book;
 use fa_model::EntryPayload;
 use fa_model::application::MAX_APPLICATION_DIFFERENCES;
-use fa_money::{Amount, UnitId};
+use fa_money::UnitId;
+use fa_time::DateDay;
 
 use crate::cli::{Fail, usage};
 use crate::json::{Json, obj, s};
@@ -15,6 +16,7 @@ pub(super) fn parse(
     item_count: usize,
     book: &Book,
     base_unit: UnitId,
+    effective_date: DateDay,
 ) -> Result<Vec<Vec<fa::FxSettlementDifference>>, Fail> {
     let mut result = vec![Vec::new(); item_count];
     let Some(value) = fx.get("differences") else {
@@ -47,9 +49,11 @@ pub(super) fn parse(
             value, "kind", &what, USAGE,
         )?)?;
         let account = super::required_string(value, "account", &what, USAGE)?;
-        let amount = Amount::parse(
-            super::required_string(value, "amount", &what, USAGE)?,
+        let amount = fa_journal::parse_amount_on(
             &book.context().units,
+            book.unit_cutovers(),
+            super::required_string(value, "amount", &what, USAGE)?,
+            effective_date,
         )
         .map_err(|error| usage(format!("{what}.amount: {error}"), USAGE))?;
         if amount.unit != base_unit || amount.mantissa <= 0 {

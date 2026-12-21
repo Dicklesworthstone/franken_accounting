@@ -2,7 +2,6 @@
 //! (plan §8.5, §9; beads fa-qip, fa-7uhr).
 
 use fa::{Book, BookError};
-use fa_money::Amount;
 use fa_policy::Capability;
 use fa_time::DateDay;
 use fgdb_types::{CommitSeq, VId};
@@ -541,7 +540,13 @@ pub(super) fn event_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         "--resource revenue:100.00\\ USD",
                     ));
                 }
-                let amount = Amount::parse(amount_str, &book.context().units).map_err(|e| {
+                let amount = fa_journal::parse_amount_on(
+                    &book.context().units,
+                    book.unit_cutovers(),
+                    amount_str,
+                    effective_date,
+                )
+                .map_err(|e| {
                     usage(
                         format!("--resource `{raw_r}` amount `{amount_str}`: {e}"),
                         "--resource cash:100.00\\ USD",
