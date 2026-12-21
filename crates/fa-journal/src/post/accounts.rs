@@ -288,6 +288,9 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
     } else {
         std::collections::BTreeMap::new()
     };
+    // The cutover law reads only the unit and the entry's date, so the first
+    // leg in a unit settles it for every other leg in that unit.
+    let mut checked_units = BTreeSet::new();
     for (i, leg) in legs.iter().enumerate() {
         let Some(row) = read_vertex(leg.account_ref)? else {
             return Ok(Err(Refusal::new(
@@ -373,13 +376,15 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
         if !matches!(
             class,
             EntryClass::REVERSAL | EntryClass::RESOLUTION | EntryClass::CLOSING
-        ) && let Some(refusal) = crate::unit_evolution::check_unit_cutover_with(
-            book,
-            leg.amount.unit,
-            i,
-            effective_date,
-            &mut read_vertex,
-        )? {
+        ) && checked_units.insert(leg.amount.unit)
+            && let Some(refusal) = crate::unit_evolution::check_unit_cutover_with(
+                book,
+                leg.amount.unit,
+                i,
+                effective_date,
+                &mut read_vertex,
+            )?
+        {
             return Ok(Err(refusal));
         }
         if !admits_unit(book, &account, leg.amount.unit) {

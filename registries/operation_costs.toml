@@ -568,26 +568,26 @@ id = "post"
 operation_class = "single_entry_post"
 description = "Balanced 2-leg ordinary PostEntry into an open period without balance limits or ceilings"
 hot_object_exceptions = []
-point_reads = 18
+point_reads = 19
 witnesses = 1
 cas_moves = 0
 edges_written = 8
 vertices_written = 4
 transactions = 1
-complexity_witness = "1 period read/witness + 13 registered Dimension requirement reads + 2 leaf account reads + 2 NativeSubledger binding reads + 1 Entry vertex + 2 Leg vertices + 1 common-key IntentOutcome vertex + 8 edges (2 HAS_LEG + 2 POSTS_TO + 2 IN_UNIT + 1 IN_PERIOD + 1 EVIDENCED_BY)"
+complexity_witness = "1 period read/witness + 13 registered Dimension requirement reads + 2 leaf account reads + 1 successor-version read per distinct unit (plan §4.4) + 2 NativeSubledger binding reads + 1 Entry vertex + 2 Leg vertices + 1 common-key IntentOutcome vertex + 8 edges (2 HAS_LEG + 2 POSTS_TO + 2 IN_UNIT + 1 IN_PERIOD + 1 EVIDENCED_BY)"
 
 [[kernel_op_witness]]
 id = "reserve"
 operation_class = "single_entry_post"
 description = "2-leg Pending reservation entry into an open period with 1 LimitCell account"
 hot_object_exceptions = ["LimitCell"]
-point_reads = 19
+point_reads = 20
 witnesses = 2
 cas_moves = 1
 edges_written = 8
 vertices_written = 4
 transactions = 1
-complexity_witness = "1 period read/witness + 13 registered Dimension requirement reads + 2 leaf account reads + 2 NativeSubledger binding reads + 1 LimitCell read/witness/CAS + 1 Entry vertex + 2 Leg vertices + 1 common-key IntentOutcome vertex + 8 edges (2 HAS_LEG + 2 POSTS_TO + 2 IN_UNIT + 1 IN_PERIOD + 1 EVIDENCED_BY)"
+complexity_witness = "1 period read/witness + 13 registered Dimension requirement reads + 2 leaf account reads + 1 successor-version read per distinct unit (plan §4.4) + 2 NativeSubledger binding reads + 1 LimitCell read/witness/CAS + 1 Entry vertex + 2 Leg vertices + 1 common-key IntentOutcome vertex + 8 edges (2 HAS_LEG + 2 POSTS_TO + 2 IN_UNIT + 1 IN_PERIOD + 1 EVIDENCED_BY)"
 
 [[kernel_op_witness]]
 id = "resolve"

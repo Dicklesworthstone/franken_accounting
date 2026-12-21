@@ -1432,8 +1432,8 @@ mod tests {
                 BenchError::WitnessDrift {
                     ref op_id,
                     field: "point_reads",
-                    expected: 18,
-                    actual: 19
+                    expected: 19,
+                    actual: 20
                 } if op_id == "post"
             ),
             "{err}"
@@ -1799,7 +1799,8 @@ mod tests {
         assert!(current.scanned_edges > earlier.scanned_edges);
 
         // 1. A 4-leg post across 4 distinct leaf accounts dynamically produces
-        // 22 point reads (1 Period + 13 Dimension requirement vertices + 4 Accounts + 4 NativeSubledger bindings),
+        // 23 point reads (1 Period + 13 Dimension requirement vertices + 4 Accounts + 1 successor-version
+        // read for the one unit all four legs share + 4 NativeSubledger bindings),
         // 6 vertices (1 Entry + 4 Legs + 1 IntentOutcome),
         // and 14 edges (4 HAS_LEG + 4 POSTS_TO + 4 IN_UNIT + 1 IN_PERIOD + 1 EVIDENCED_BY).
         let four_legs = vec![
@@ -1867,7 +1868,7 @@ mod tests {
         assert_eq!(
             four_leg_ops,
             OpCount {
-                point_reads: 22,
+                point_reads: 23,
                 witnesses: 1,
                 cas_moves: 0,
                 edges_written: 14,
@@ -2888,7 +2889,7 @@ mod tests {
                 BenchError::WitnessDrift {
                     ref op_id,
                     field: "point_reads",
-                    expected: 18,
+                    expected: 19,
                     actual: got,
                 } if op_id == "post" && got > 30
             ),
