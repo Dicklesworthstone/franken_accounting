@@ -2392,3 +2392,73 @@ fn arithmetic_function_comparisons_and_later_match_pins_cannot_bypass_amount_law
         "MATCH (a:Leg {unit_id: 1}), (b:Leg) WHERE b.unit_id = 01 AND a.amount = b.amount RETURN a, b",
     );
 }
+
+#[test]
+fn an_amount_reached_past_its_binding_is_refused_with_its_unit_unknown() {
+    for query in [
+        // A subscript names a property the analysis cannot see.
+        "MATCH (l:Leg) RETURN SUM(l['amount'])",
+        "MATCH (l:Leg) RETURN SUM(l[\"amo\" + \"unt\"])",
+        "MATCH (l:Leg) WITH l, 'amount' AS k RETURN SUM(l[k])",
+        "MATCH (l:Leg) RETURN [k IN keys(l) | l[k]]",
+        "MATCH (l:Leg) WITH COLLECT(l) AS legs RETURN legs[0]['amount']",
+        "MATCH (l:Leg) RETURN SUM(CASE WHEN true THEN l END['amount'])",
+        // A computed row carries no pin either.
+        "MATCH (l:Leg)-[r:IN_UNIT]->(u:Unit) RETURN SUM(startNode(r).amount)",
+        "MATCH (l:Leg) RETURN HEAD(COLLECT(l)).amount",
+        "MATCH (l:Leg) WITH COLLECT(l) AS legs RETURN legs[0].amount",
+        "MATCH (l:Leg) RETURN CASE WHEN true THEN l END.amount",
+        "MATCH (l:Leg) RETURN (l).amount",
+        // A list's own variable reads each element's amount, whatever unit it
+        // is in, even where the same name is pinned outside the list.
+        "MATCH p = (l:Leg)-[*1..4]-(m:Leg) RETURN REDUCE(total = 0, x IN nodes(p) | total + x.amount)",
+        "MATCH p = (l:Leg)-[*1..4]-(m:Leg) RETURN [x IN nodes(p) | x.amount]",
+        "MATCH (l:Leg {unit_id: 1}), (x:Leg {unit_id: 1}) WHERE ALL(x IN COLLECT(l) WHERE x.amount = l.amount) RETURN l",
+    ] {
+        let r = refused(query);
+        assert_eq!(r.law, Law::Amount, "{query}: {r:?}");
+    }
+    for query in [
+        // Property maps, aggregates this law does not compute, and any other
+        // function it has not read.
+        "MATCH (l:Leg) RETURN SUM(properties(l).amount)",
+        "MATCH (l:Leg) WITH properties(l) AS row RETURN MAX(row.value)",
+        "MATCH (l:Leg {unit_id: 1}) RETURN percentileCont(l.amount, 0)",
+        "MATCH (l:Leg {unit_id: 1}) RETURN stDev(l.amount)",
+        "MATCH (l:Leg) RETURN duration.between(l.amount, l.amount)",
+        "MATCH (l:Leg) RETURN duration({seconds: l.amount})",
+        // A clause the analysis does not divide on.
+        "MATCH (l:Leg) FILTER l.memo = 'x' RETURN l",
+        "MATCH (l:Leg {unit_id: 1}) WITH l.amount AS value FILTER value = value RETURN value",
+        "MATCH (l:Leg) WITH * filter l.memo = 'x' RETURN l",
+    ] {
+        let r = refused(query);
+        assert_eq!(r.law, Law::Profile, "{query}: {r:?}");
+    }
+    let r = refused("MATCH (l:Leg) RETURN SUM(l['amount'])");
+    assert!(r.message.contains("could name a property"), "{r:?}");
+    let r = refused("MATCH (l:Leg) RETURN SUM(properties(l).amount)");
+    assert!(r.message.contains("does not know this function"), "{r:?}");
+    let r = refused("MATCH (l:Leg)-[r:IN_UNIT]->(u:Unit) RETURN SUM(startNode(r).amount)");
+    assert!(r.message.contains("computed value"), "{r:?}");
+    let r = refused("MATCH (l:Leg) FILTER l.memo = 'x' RETURN l");
+    assert!(r.message.contains("not a clause"), "{r:?}");
+
+    // Positions, list literals, comprehensions, patterns and names that
+    // merely spell a clause keep working.
+    for query in [
+        "MATCH (l:Leg) WITH COLLECT(l.memo) AS memos RETURN memos[0], memos[-1], memos[0..2], memos[size(memos) - 1]",
+        "MATCH (l:Leg) WITH COLLECT(l.memo) AS memos UNWIND [0, 1] AS i RETURN memos[toInteger(i)]",
+        "MATCH (l:Leg) RETURN labels(l)[0]",
+        "MATCH (l:Leg) WHERE l.code IN ['x', 'y'] RETURN [x IN ['x', 'y'] WHERE x = l.code | x]",
+        "MATCH (l:Leg) RETURN CASE WHEN l.code = 'x' THEN ['x'] ELSE ['y'] END",
+        "MATCH (l:Leg) RETURN REDUCE(total = 0, x IN [1, 2] | total + x)",
+        "MATCH (l:Leg)-[r:IN_UNIT]->(u:Unit) RETURN u.code, SUM(l.amount), startNode(r)",
+        "MATCH p = SHORTEST 1 PATHS (a:Account)-[*1..3]->(b:Account) RETURN p",
+        "MATCH (filter:Leg) WITH filter WHERE (filter.code = 'x') RETURN filter.code AS filter",
+        "MATCH (l:Leg) WHERE NOT (l.code = 'x') AND (l.code = 'y') RETURN (l.code)",
+        "MATCH (l:Leg) WHERE EXISTS { MATCH (l)-[:POSTS_TO]->(a:Account) } RETURN l",
+    ] {
+        native(query);
+    }
+}

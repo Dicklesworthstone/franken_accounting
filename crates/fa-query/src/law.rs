@@ -12,6 +12,10 @@
 //!   no exact decimal literal, and an integer is a different type.
 //! - One expression that combines amounts of two bindings needs both pinned
 //!   to the same unit.
+//! - An amount is read by name off a bound row (`l.amount`), and only the
+//!   native functions listed here are called. A property reached another way
+//!   (`l['amount']`, `properties(l)`, `startNode(r).amount`, an element of a
+//!   list) names no binding whose unit could be proved, so it is refused.
 //!
 //! A unit is pinned by `x.unit_id = <literal>` on the amount's own binding,
 //! or by its `IN_UNIT` unit `u` with `u.code = '<code>'` or
@@ -1102,6 +1106,239 @@ fn refused(lexed: &Lexed<'_>, i: usize, message: String, fix: &str) -> Refusal {
     Refusal::new(Law::Amount, at, &message, fix)
 }
 
+/// The native functions this law was written against. The engine gains
+/// functions with every version, and an aggregate, a property map or a
+/// conversion the law has not read can carry an amount past its unit, so a
+/// name outside this list is refused until it is reviewed and added here.
+const FUNCTIONS: &[&str] = &[
+    "ABS",
+    "ALL",
+    "ALLSHORTESTPATHS",
+    "ANY",
+    "AVG",
+    "AVG_INT",
+    "CEIL",
+    "CHAR_LENGTH",
+    "COALESCE",
+    "COLLECT",
+    "COUNT",
+    "EDGES",
+    "ENDNODE",
+    "EXISTS",
+    "FLOOR",
+    "HEAD",
+    "KEYS",
+    "LABELS",
+    "LAST",
+    "LENGTH",
+    "LOWER",
+    "MAX",
+    "MIN",
+    "NODES",
+    "NONE",
+    "NULLIF",
+    "PATH_LENGTH",
+    "RANGE",
+    "REDUCE",
+    "RELATIONSHIPS",
+    "ROUND",
+    "SHORTESTPATH",
+    "SINGLE",
+    "SIZE",
+    "SQRT",
+    "STARTNODE",
+    "SUBSTRING",
+    "SUM",
+    "SUM_INT",
+    "TAIL",
+    "TOFLOAT",
+    "TOINTEGER",
+    "TOLOWER",
+    "TOSTRING",
+    "TOUPPER",
+    "TRIM",
+    "TYPE",
+    "UPPER",
+];
+
+/// Keywords an expression follows. An engine that reads one as an operator
+/// or a clause also reserves it, so it never names a value `[` subscripts.
+const BEFORE_EXPRESSION: &[&str] = &[
+    "AND", "BETWEEN", "BY", "CASE", "CONTAINS", "COST", "DISTINCT", "ELSE", "FOR", "FROM",
+    "HAVING", "IN", "LIMIT", "NOT", "OFFSET", "ON", "OR", "RETURN", "SKIP", "THEN", "UNWIND",
+    "WHEN", "WHERE", "WITH", "XOR",
+];
+
+/// Keywords a graph pattern's `(` follows.
+const BEFORE_PATTERN: &[&str] = &[
+    "ACYCLIC", "CHEAPEST", "GROUP", "GROUPS", "MATCH", "PATH", "PATHS", "SHORTEST", "SIMPLE",
+    "TRAIL", "WALK",
+];
+
+/// Functions whose result is an integer, so a subscript they compute can
+/// only be a position.
+const POSITIONS: &[&str] = &[
+    "CHAR_LENGTH",
+    "COUNT",
+    "LENGTH",
+    "PATH_LENGTH",
+    "SIZE",
+    "TOINTEGER",
+];
+
+const FORM_FIX: &str = "bind the row and read the property by name: MATCH (l:Leg)-[:IN_UNIT]->(u:Unit) RETURN u.code, SUM(l.amount)";
+
+fn one_of(lexed: &Lexed<'_>, i: usize, words: &[&str]) -> bool {
+    words.iter().any(|word| lexed.word(i, word))
+}
+
+/// Whether `v`, read at token `at`, is a comprehension's, a quantifier's or
+/// a `REDUCE`'s own element variable, whatever `v` names outside it.
+fn element_variable(lexed: &Lexed<'_>, at: usize) -> bool {
+    let binds = |k: usize| lexed.str(k) == lexed.str(at) && lexed.word(k + 1, "IN");
+    let mut parent = lexed.tokens[at].parent;
+    while let Some(p) = parent {
+        let called = |words| p > 0 && lexed.punct(p, '(') && one_of(lexed, p - 1, words);
+        let leads = lexed.punct(p, '[') || called(&["ALL", "ANY", "NONE", "SINGLE"]);
+        if (leads && binds(p + 1))
+            || (called(&["REDUCE"])
+                && (p + 1..at).any(|k| lexed.tokens[k].parent == Some(p) && binds(k)))
+        {
+            return true;
+        }
+        parent = lexed.tokens[p].parent;
+    }
+    false
+}
+
+/// Whether the `[` at `open` subscripts the value before it, rather than
+/// opening a list, a comprehension or a relationship pattern.
+fn subscripts(lexed: &Lexed<'_>, open: usize) -> bool {
+    let Some(base) = open.checked_sub(1) else {
+        return false;
+    };
+    match lexed.kind(base) {
+        Some(Kind::Word) => {
+            is_name_position(lexed, base) || !one_of(lexed, base, BEFORE_EXPRESSION)
+        }
+        Some(Kind::Punct) => [')', ']', '}'].iter().any(|c| lexed.punct(base, *c)),
+        _ => true,
+    }
+}
+
+/// The token in the subscript opened at `open` that could name a property:
+/// any text, or any word that is not a call returning an integer.
+fn naming_subscript(lexed: &Lexed<'_>, open: usize) -> Option<usize> {
+    let position = |k: usize| {
+        if one_of(lexed, k, POSITIONS) && lexed.punct(k + 1, '(') {
+            return true;
+        }
+        let mut parent = lexed.tokens[k].parent;
+        while let Some(p) = parent.filter(|p| *p > open) {
+            if lexed.punct(p, '(') && one_of(lexed, p - 1, POSITIONS) {
+                return true;
+            }
+            parent = lexed.tokens[p].parent;
+        }
+        false
+    };
+    (open + 1..lexed.tokens.len())
+        .take_while(|&k| lexed.tokens[k].depth > lexed.tokens[open].depth)
+        .find(|&k| matches!(lexed.kind(k), Some(Kind::Word | Kind::Quoted)) && !position(k))
+}
+
+/// Whether the root word at `i` follows a complete operand, so it begins a
+/// clause instead of naming a value.
+fn after_operand(lexed: &Lexed<'_>, i: usize) -> bool {
+    let Some(before) = i.checked_sub(1) else {
+        return false;
+    };
+    match lexed.kind(before) {
+        Some(Kind::Word) => {
+            is_name_position(lexed, before)
+                || !(lexed.word(before, "AS") || one_of(lexed, before, BEFORE_EXPRESSION))
+        }
+        Some(Kind::Punct) => {
+            [')', ']', '}'].iter().any(|c| lexed.punct(before, *c))
+                || (lexed.punct(before, '*')
+                    && before > 0
+                    && one_of(lexed, before - 1, &["WITH", "RETURN", "DISTINCT"]))
+        }
+        _ => true,
+    }
+}
+
+/// Refuse the native forms that reach a value the law cannot follow: a
+/// function it does not know, a subscript that could name a property, an
+/// amount read off anything but a bound row, and a `FILTER` clause.
+fn known_forms(lexed: &Lexed<'_>) -> Result<(), Refusal> {
+    for i in 0..lexed.tokens.len() {
+        let text = lexed.str(i);
+        match lexed.kind(i) {
+            Some(Kind::Word) if lexed.punct(i + 1, '(') => {
+                let procedure = i >= 2 && lexed.punct(i - 1, '.') && lexed.word(i - 2, "fa");
+                let qualified = i >= 1 && lexed.punct(i - 1, '.');
+                let known = [FUNCTIONS, BEFORE_EXPRESSION, BEFORE_PATTERN]
+                    .iter()
+                    .any(|words| one_of(lexed, i, words));
+                if !procedure && (qualified || !known) {
+                    return Err(Refusal::new(
+                        Law::Profile,
+                        lexed.tokens[i].start,
+                        &format!("`{text}(`: the profile does not know this function"),
+                        "use a function the amount law covers: COUNT, SUM, AVG, MIN, MAX, COLLECT, COALESCE, ABS, ROUND, SIZE, HEAD, LAST, SUBSTRING, toString, toInteger",
+                    ));
+                }
+            }
+            Some(Kind::Word) if i >= 1 && lexed.punct(i - 1, '.') && AMOUNTS.contains(&text) => {
+                let projected = lexed.tokens[i].parent.is_some_and(|p| {
+                    lexed.punct(p, '{') && (i == p + 2 || lexed.punct(i - 2, ','))
+                });
+                let bound = i >= 2
+                    && lexed.kind(i - 2) == Some(Kind::Word)
+                    && (is_name_position(lexed, i - 2)
+                        || !(lexed.word(i - 2, "END") || element_variable(lexed, i - 2)));
+                if !projected && !bound {
+                    return Err(refused(
+                        lexed,
+                        i,
+                        format!("`.{text}` is read off a computed value, whose unit is unknown"),
+                        FORM_FIX,
+                    ));
+                }
+            }
+            Some(Kind::Word)
+                if lexed.root(i)
+                    && lexed.word(i, "FILTER")
+                    && !is_name_position(lexed, i)
+                    && after_operand(lexed, i) =>
+            {
+                return Err(Refusal::new(
+                    Law::Profile,
+                    lexed.tokens[i].start,
+                    &format!("`{text}` is not a clause of the profile"),
+                    "filter with WHERE, after the MATCH or the WITH it applies to",
+                ));
+            }
+            Some(Kind::Punct) if lexed.punct(i, '[') && subscripts(lexed, i) => {
+                if let Some(at) = naming_subscript(lexed, i) {
+                    return Err(refused(
+                        lexed,
+                        at,
+                        format!(
+                            "`[{}` could name a property instead of a position",
+                            lexed.str(at)
+                        ),
+                        "read a property by name (l.memo); index a list by position: xs[0], xs[size(xs) - 1], xs[toInteger(i)]",
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// What the amount law found in an admitted statement.
 pub(crate) struct Amounts {
     /// The statement aggregates an amount, which the profile computes
@@ -1123,6 +1360,7 @@ pub(crate) fn check_with_amount_aliases(
     lexed: &Lexed<'_>,
     amounts: &[(&str, &str)],
 ) -> Result<Amounts, Refusal> {
+    known_forms(lexed)?;
     let regions = clauses(lexed);
     let scopes = scopes(lexed, &regions);
     let mut sums_amounts = false;
