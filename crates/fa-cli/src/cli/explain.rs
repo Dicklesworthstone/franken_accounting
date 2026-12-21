@@ -19,7 +19,7 @@ use super::{
     check_recorded_seq_not_future, emit_rendering, hex, kind_name, known_at_read_flag,
     lineage_json, prepare_native_certificate_history, registered_unit_code,
     reject_future_whole_book_prefix, render_amount, render_ir, render_request, side_name,
-    statement_render_fail, unhandled, unit_format_specs, usage, write_rendering,
+    statement_render_fail, unhandled, unit_format_specs, units_at_known_at, usage, write_rendering,
 };
 
 /// `fa explain balance|entry|lineage|evidence|refusal|period|register ...`.

@@ -20,7 +20,7 @@ use super::{
     known_at_read_flag, periods_selector, prepare_certificate_history,
     prepare_native_certificate_history, registered_unit_code, render_amount, render_ir,
     render_request, statement_equity_diff_from_certificates, statement_equity_roll_forward,
-    statement_render_fail, unit_format_specs, usage, write_rendering,
+    statement_render_fail, unit_format_specs, units_at_known_at, usage, write_rendering,
 };
 
 /// `fa statement lint --definition <name> [--as-known-at HEAD|<seq>]`: does
