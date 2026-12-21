@@ -1,0 +1,16 @@
+tier0 v1
+verdict=pass
+commit=dccfe82c1db6d6848459d8f8a34cc7e4036d7e44
+tree=6cfdb9a06c56ac646dc593edf9d25e871aef61e7
+lane=remote
+host=mac-studio:Darwin-arm64
+worker=ovh-a
+toolchain=rustc 1.100.0-nightly (908501772 2026-08-30)
+fmt_status=PASS
+fmt_seconds=16
+check_status=PASS
+check_seconds=2066
+g0_status=PASS
+g0_duration_ms=35541
+log_dir=/Volumes/SANDISK_SSD/tmp/claude-501/s/311358818987/scratchpad/tier0-r14-3
+recorded_utc=2026-12-21T00:57:04Z
