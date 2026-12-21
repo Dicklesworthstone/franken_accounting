@@ -5519,7 +5519,8 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
     ]);
     let hist_md_lines: Vec<&str> = hist_md_out.lines().collect();
     assert_eq!(hist_md_lines.len(), 2, "hist md: {hist_md_out}");
-    let hist_md = text(&doc(hist_md_lines[1]), "markdown");
+    let hist_md_doc = doc(hist_md_lines[1]);
+    let hist_md = text(&hist_md_doc, "markdown");
     assert!(hist_md.contains("100.00"), "hist md: {hist_md}");
     assert!(hist_md.contains("USD"), "hist md: {hist_md}");
     assert!(
@@ -5538,7 +5539,8 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
     let post_md_out = ok(&["tb", "--period", "FY2026-P04", "--render", "md"]);
     let post_md_lines: Vec<&str> = post_md_out.lines().collect();
     assert_eq!(post_md_lines.len(), 2, "post md: {post_md_out}");
-    let post_md = text(&doc(post_md_lines[1]), "markdown");
+    let post_md_doc = doc(post_md_lines[1]);
+    let post_md = text(&post_md_doc, "markdown");
     assert!(
         post_md.contains("25.1250") && post_md.contains("USD@v1"),
         "post-cutover TB exhibit must show USD@v1: {post_md}"
