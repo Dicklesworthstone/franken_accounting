@@ -2319,9 +2319,10 @@ pub(crate) fn render_scoped_trial_balance(
         report.subtree.chart_epoch.0,
         hex(scope_commitment),
     ));
+    let units = units_at_known_at(book, report.trial_balance.known_at);
     render_trial_balance_inner(
         out,
-        &book.context().units,
+        &units,
         &report.trial_balance,
         &selection,
         certificate,
@@ -2420,9 +2421,10 @@ pub(crate) fn render_tagged_trial_balance(
     dimension: &TbDimension<'_>,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
+    let units = units_at_known_at(book, tb.known_at);
     render_trial_balance_filtered(
         out,
-        &book.context().units,
+        &units,
         tb,
         selection,
         certificate,

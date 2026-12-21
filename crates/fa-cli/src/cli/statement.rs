@@ -1228,9 +1228,10 @@ pub(crate) fn render_statement_diff(
     diff: &fa::StatementDiff,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
-    let units = &book.context().units;
     let before = diff.before();
     let after = diff.after();
+    let units = units_at_known_at(book, CommitSeq(after.known_at));
+    let units = units.as_ref();
     let periods: Vec<String> = after
         .columns
         .iter()
@@ -1290,10 +1291,11 @@ pub(crate) fn render_statement_trace(
     trace: &fa::StatementTrace,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
-    let units = &book.context().units;
     let summary = trace.summary();
     let before = summary.before();
     let after = summary.after();
+    let units = units_at_known_at(book, CommitSeq(after.known_at));
+    let units = units.as_ref();
     let periods: Vec<String> = after
         .columns
         .iter()

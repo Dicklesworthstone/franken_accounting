@@ -171,14 +171,13 @@ fn day(doc: &Json, key: &str) -> Result<DateDay, Fail> {
         .map_err(|error| invalid(format!("invalid expected {key} date: {error}")))
 }
 
-fn units(doc: &Json, book: &Book) -> Result<Vec<u32>, Fail> {
+fn units(doc: &Json, book: &Book, known_at: CommitSeq) -> Result<Vec<u32>, Fail> {
+    let unit_registry = crate::cli::units_at_known_at(book, known_at);
     array(doc, "units")?
         .iter()
         .map(|item| {
             let unit = match item {
-                Json::Str(code) => book
-                    .context()
-                    .units
+                Json::Str(code) => unit_registry
                     .lookup(code)
                     .ok_or_else(|| invalid(format!("unknown expected unit '{code}'")))?,
                 Json::Int(value) => fa_money::UnitId(
@@ -191,7 +190,7 @@ fn units(doc: &Json, book: &Book) -> Result<Vec<u32>, Fail> {
                     ));
                 }
             };
-            if book.context().units.get(unit).is_none() {
+            if unit_registry.get(unit).is_none() {
                 return Err(invalid(format!("unknown expected unit id {}", unit.0)));
             }
             Ok(unit.0)
@@ -200,6 +199,7 @@ fn units(doc: &Json, book: &Book) -> Result<Vec<u32>, Fail> {
 }
 
 fn scope(doc: &Json, book: &Book) -> Result<RollForwardRequest, Fail> {
+    let known_at = fixed_prefix(doc)?;
     let accounts = array(doc, "accounts")?
         .iter()
         .map(|item| match item {
@@ -209,7 +209,7 @@ fn scope(doc: &Json, book: &Book) -> Result<RollForwardRequest, Fail> {
             )),
         })
         .collect::<Result<Vec<_>, Fail>>()?;
-    let units = units(doc, book)?;
+    let units = units(doc, book, known_at)?;
     if accounts.is_empty() || units.is_empty() {
         return Err(invalid("expected accounts and units must both be nonempty"));
     }
@@ -219,7 +219,7 @@ fn scope(doc: &Json, book: &Book) -> Result<RollForwardRequest, Fail> {
         label: string(doc, "label")?.to_string(),
         effective_from: day(doc, "from")?,
         effective_through: day(doc, "through")?,
-        known_at: Some(fixed_prefix(doc)?),
+        known_at: Some(known_at),
     })
 }
 
@@ -418,12 +418,13 @@ fn equity_request(doc: &Json, book: &Book) -> Result<fa::EquityRollForwardReques
             })
             .collect()
     };
+    let known_at = fixed_prefix(doc)?;
     Ok(fa::EquityRollForwardRequest {
-        units: units(doc, book)?,
+        units: units(doc, book, known_at)?,
         label: string(doc, "label")?.to_string(),
         effective_from: day(doc, "from")?,
         effective_through: day(doc, "through")?,
-        known_at: Some(fixed_prefix(doc)?),
+        known_at: Some(known_at),
         issuance_accounts: roles("issuance_accounts")?,
         distribution_accounts: roles("distribution_accounts")?,
     })
@@ -603,12 +604,13 @@ pub(crate) fn parse(
                 }
             }
             array(policy, "splits")?;
+            let split_units = crate::cli::units_at_known_at(book, fixed_prefix(&doc)?);
             let parsed = crate::cli::parse_cash_flow_splits(
                 policy,
                 book.context().book_id,
                 &request.accounts,
                 "",
-                &book.context().units,
+                &split_units,
             )?;
             // Read only under the recipient's admitted CURRENT authority and
             // independently fixed scope. Units in a delivered certificate are

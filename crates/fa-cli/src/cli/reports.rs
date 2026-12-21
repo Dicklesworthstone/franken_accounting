@@ -19,7 +19,7 @@ use crate::notary;
 use super::{
     BookRef, Ctx, Fail, Files, Out, ReadSource, admit_whole_book_read, hex, parse_digest,
     registered_unit_code, render_amount, render_scoped_trial_balance,
-    render_trial_balance_with_conversions, usage, write_new_output_file,
+    render_trial_balance_with_conversions, units_at_known_at, usage, write_new_output_file,
 };
 
 /// The envelope's effective selector for a period selection (plan §4.8).
@@ -1186,7 +1186,8 @@ pub(crate) fn render_summary_trial_balance(
     selection: &TrialBalanceSelection,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
-    let units = &book.context().units;
+    let units = units_at_known_at(book, summary.source.known_at);
+    let units = units.as_ref();
     validate_trial_balance_units(&summary.source, units)?;
     let periods: &[String] = match selection {
         TrialBalanceSelection::Periods(periods) | TrialBalanceSelection::Activity(periods) => {
@@ -1804,7 +1805,8 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
             .admit_report(&ReportSelection::OpenItems { account }, known_at)??;
         (book.open_items_report(&read_cap, account, known_at)??, None)
     };
-    validate_open_items_report(&report, &book.context().units)?;
+    let hist_units = units_at_known_at(&book, report.known_at);
+    validate_open_items_report(&report, &hist_units)?;
     let rendering = render_req
         .as_ref()
         .map(|request| {
@@ -1832,7 +1834,7 @@ pub(crate) fn open_items_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail>
                     ));
                 }
             };
-            let specs = unit_format_specs(&book.context().units, [unit_id])?;
+            let specs = unit_format_specs(&hist_units, [unit_id])?;
             let mut ir_items = Vec::with_capacity(report.items.len());
             for item in &report.items {
                 let settled = item
@@ -2169,20 +2171,19 @@ pub(crate) fn parse_gl_units(
                 .0,
         ]
     } else {
+        let historical = known_at.map(|seq| units_at_known_at(book.book(), seq));
+        let unit_registry = historical
+            .as_deref()
+            .unwrap_or(&book.book().context().units);
         unit_codes
             .into_iter()
             .map(|code| {
-                book.book()
-                    .context()
-                    .units
-                    .lookup(code)
-                    .map(|u| u.0)
-                    .ok_or_else(|| {
-                        usage(
-                            format!("unknown unit `{code}`"),
-                            "pass a registered currency/unit code such as USD",
-                        )
-                    })
+                unit_registry.lookup(code).map(|u| u.0).ok_or_else(|| {
+                    usage(
+                        format!("unknown unit `{code}`"),
+                        "pass a registered currency/unit code such as USD",
+                    )
+                })
             })
             .collect::<Result<_, Fail>>()?
     };
@@ -2200,7 +2201,8 @@ pub(crate) fn general_ledger_presentation(
     book: &Book,
     gl: &fa::GeneralLedger,
 ) -> Result<GeneralLedgerPresentation, Fail> {
-    let units = &book.context().units;
+    let units = units_at_known_at(book, gl.known_at());
+    let units = units.as_ref();
     let accounts_by_id: std::collections::BTreeMap<u128, _> =
         gl.accounts().iter().map(|a| (a.id, a)).collect();
     let cells: Vec<Json> = gl
@@ -2321,7 +2323,8 @@ pub(crate) fn render_roll_forward(
         "between:{}..{}",
         report.effective_from, report.effective_through
     ));
-    let units = &book.context().units;
+    let units = units_at_known_at(book, CommitSeq(report.known_at));
+    let units = units.as_ref();
     let accounts: std::collections::BTreeMap<u128, _> = report
         .accounts
         .iter()
@@ -2409,7 +2412,8 @@ pub(crate) fn render_aging(
 ) -> Result<(), Fail> {
     out.known_at(aging.known_at);
     out.effective(format!("as-of:{}", aging.effective_through));
-    let units = &book.context().units;
+    let units = units_at_known_at(book, aging.known_at);
+    let units = units.as_ref();
     let accounts: std::collections::BTreeMap<VId, String> = book
         .accounts_at(aging.known_at, capability)??
         .into_iter()

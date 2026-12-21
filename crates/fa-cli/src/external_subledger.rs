@@ -380,6 +380,7 @@ fn verify(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     };
     let report =
         book.reconcile_external_subledger_feed(entry.entry_ref(vid), known_at, &capability)??;
+    let units = crate::cli::units_at_known_at(&book, at);
     let legs = report
         .summary_legs
         .iter()
@@ -393,10 +394,7 @@ fn verify(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         Side::Credit => "credit",
                     }),
                 ),
-                (
-                    "amount",
-                    s(render_amount(leg.amount, &book.context().units)?),
-                ),
+                ("amount", s(render_amount(leg.amount, &units)?)),
                 (
                     "dimension_set",
                     Json::Arr(
@@ -552,13 +550,15 @@ pub(crate) fn render_feed(
     report: &fa::ExternalFeedReconciliation,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
+    let units = crate::cli::units_at_known_at(book, report.known_at);
+    let units = units.as_ref();
     let amount = |unit, mantissa| -> Result<Json, Fail> {
         Ok(s(render_amount(
             fa_money::Amount {
                 unit: fa_money::UnitId(unit),
                 mantissa,
             },
-            &book.context().units,
+            units,
         )?))
     };
     let dimensions = |set: &[(u32, fgdb_types::VId)]| {

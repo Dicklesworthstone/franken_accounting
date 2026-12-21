@@ -168,7 +168,8 @@ pub(super) fn run_recurring(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             ])
         })
         .collect();
-    let rows = trial_balance_rows(&report.trial_balance, &book.context().units)?;
+    let units = crate::cli::units_at_known_at(&book, seq);
+    let rows = trial_balance_rows(&report.trial_balance, &units)?;
     let out = &ctx.out;
     let mut human = format!(
         "Hypothetical close for {period} from sequence {} with {} recurring occurrences and {} staged drafts",
@@ -510,9 +511,9 @@ pub(crate) fn render_draft_diff(
     diff: &fa::DraftDiff,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
-    let money = |unit: u32, mantissa: i128| {
-        render_amount(Amount::new(UnitId(unit), mantissa), &book.context().units)
-    };
+    let units = crate::cli::units_at_known_at(book, diff.source_known_at);
+    let money =
+        |unit: u32, mantissa: i128| render_amount(Amount::new(UnitId(unit), mantissa), &units);
     let mut rows = Vec::with_capacity(diff.rows.len());
     let mut human = vec![format!(
         "draft {}: {} planned entries rehearsed atomically at trunk sequence {} for {}; {} changed balance rows",

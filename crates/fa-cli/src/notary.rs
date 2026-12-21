@@ -707,9 +707,9 @@ pub(crate) fn general_ledger_replay_options(
     for account in report.accounts() {
         options.push_str(&format!(" --account {}", quoted_word(&account.code)));
     }
+    let units = crate::cli::units_at_known_at(book, report.known_at());
     for unit in report.units() {
-        let code =
-            crate::cli::registered_unit_code(fa_money::UnitId(*unit), &book.context().units)?;
+        let code = crate::cli::registered_unit_spelling(fa_money::UnitId(*unit), &units)?;
         options.push_str(&format!(" --unit {}", quoted_word(&code)));
     }
     options.push_str(&format!(
@@ -744,14 +744,14 @@ pub(crate) fn roll_forward_replay_options(
             })?;
         options.push_str(&format!(" --account {}", quoted_word(code)));
     }
-    for unit in &request.units {
-        let code =
-            crate::cli::registered_unit_code(fa_money::UnitId(*unit), &book.context().units)?;
-        options.push_str(&format!(" --unit {}", quoted_word(&code)));
-    }
     let known_at = request.known_at.ok_or_else(|| {
         Fail::Internal("a roll-forward certificate without its recorded prefix".into())
     })?;
+    let units = crate::cli::units_at_known_at(book, known_at);
+    for unit in &request.units {
+        let code = crate::cli::registered_unit_spelling(fa_money::UnitId(*unit), &units)?;
+        options.push_str(&format!(" --unit {}", quoted_word(&code)));
+    }
     options.push_str(&format!(
         " --from {} --to {} --label {} --as-known-at {}",
         request.effective_from,

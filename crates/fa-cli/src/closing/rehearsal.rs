@@ -261,9 +261,9 @@ pub(crate) fn render(
     report: &CloseRunRehearsal,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
-    let money = |unit: u32, mantissa: i128| {
-        render_amount(Amount::new(UnitId(unit), mantissa), &book.context().units)
-    };
+    let units = crate::cli::units_at_known_at(book, report.source_known_at);
+    let money =
+        |unit: u32, mantissa: i128| render_amount(Amount::new(UnitId(unit), mantissa), &units);
     let mut human = vec![format!(
         "close {}: combined rehearsal for {} at trunk sequence {}; {} changed balance rows",
         report.name,

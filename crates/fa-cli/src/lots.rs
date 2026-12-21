@@ -54,7 +54,8 @@ pub(crate) fn render(
     disposal_plan: Option<Json>,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
-    let units = &book.context().units;
+    let units = crate::cli::units_at_known_at(book, report.known_at);
+    let units = units.as_ref();
     let base_unit_code = registered_unit_code(report.base_unit, units)?;
     let lots: Vec<Json> = report
         .lots

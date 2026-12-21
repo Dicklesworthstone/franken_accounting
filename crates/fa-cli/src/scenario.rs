@@ -594,7 +594,8 @@ pub(crate) fn render_scenario_diff(
 ) -> Result<(), Fail> {
     let name = &diff.name;
     let activity = diff.activity;
-    let units = &book.context().units;
+    let units = crate::cli::units_at_known_at(book, diff.fork_at);
+    let units = units.as_ref();
     let money =
         |unit: u32, mantissa: i128| render_amount(Amount::new(UnitId(unit), mantissa), units);
     let mut rows = Vec::with_capacity(diff.rows.len());

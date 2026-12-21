@@ -261,23 +261,28 @@ fn list_or_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     Ok(())
 }
 
-fn amount(book: &fa::Book, unit: u32, mantissa: i128) -> Result<Json, Fail> {
+fn amount(units: &fa_money::UnitRegistry, unit: u32, mantissa: i128) -> Result<Json, Fail> {
     Ok(s(render_amount(
         Amount {
             unit: UnitId(unit),
             mantissa,
         },
-        &book.context().units,
+        units,
     )?))
 }
 
-fn net(book: &fa::Book, unit: u32, debits: i128, credits: i128) -> Result<Json, Fail> {
+fn net(
+    units: &fa_money::UnitRegistry,
+    unit: u32,
+    debits: i128,
+    credits: i128,
+) -> Result<Json, Fail> {
     let value = debits.checked_sub(credits).ok_or_else(|| {
         Fail::Book(fa::BookError::Kernel(fa_journal::KernelError::Corrupt(
             "native subledger net amount exceeds the exact amount domain".into(),
         )))
     })?;
-    amount(book, unit, value)
+    amount(units, unit, value)
 }
 
 fn verify(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
@@ -422,6 +427,8 @@ pub(crate) fn render_native(
     accounts: &[fa_journal::AccountRow],
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
+    let units = crate::cli::units_at_known_at(book, report.known_at);
+    let units = units.as_ref();
     let code = &report.subledger.spec.code;
     let as_of = report.effective_through;
     let mut rows = Vec::with_capacity(report.rows.len());
@@ -430,23 +437,17 @@ pub(crate) fn render_native(
         rows.push(obj(vec![
             ("party", s(&row.party_code)),
             ("party_vid", s(format!("{:032x}", row.party.0))),
-            (
-                "unit",
-                s(registered_unit_code(
-                    UnitId(row.unit_id),
-                    &book.context().units,
-                )?),
-            ),
-            ("debits", amount(book, row.unit_id, row.debits)?),
-            ("credits", amount(book, row.unit_id, row.credits)?),
-            ("net", net(book, row.unit_id, row.debits, row.credits)?),
+            ("unit", s(registered_unit_code(UnitId(row.unit_id), units)?)),
+            ("debits", amount(units, row.unit_id, row.debits)?),
+            ("credits", amount(units, row.unit_id, row.credits)?),
+            ("net", net(units, row.unit_id, row.debits, row.credits)?),
             (
                 "debits_pending",
-                amount(book, row.unit_id, row.debits_pending)?,
+                amount(units, row.unit_id, row.debits_pending)?,
             ),
             (
                 "credits_pending",
-                amount(book, row.unit_id, row.credits_pending)?,
+                amount(units, row.unit_id, row.credits_pending)?,
             ),
         ]));
         human.push(format!(
@@ -457,14 +458,14 @@ pub(crate) fn render_native(
                     unit: UnitId(row.unit_id),
                     mantissa: row.debits
                 },
-                &book.context().units
+                units
             )?,
             render_amount(
                 Amount {
                     unit: UnitId(row.unit_id),
                     mantissa: row.credits
                 },
-                &book.context().units
+                units
             )?,
         ));
     }
@@ -473,44 +474,38 @@ pub(crate) fn render_native(
         .iter()
         .map(|row| {
             Ok(obj(vec![
-                (
-                    "unit",
-                    s(registered_unit_code(
-                        UnitId(row.unit_id),
-                        &book.context().units,
-                    )?),
-                ),
+                ("unit", s(registered_unit_code(UnitId(row.unit_id), units)?)),
                 (
                     "detail_debits",
-                    amount(book, row.unit_id, row.detail_debits)?,
+                    amount(units, row.unit_id, row.detail_debits)?,
                 ),
                 (
                     "detail_credits",
-                    amount(book, row.unit_id, row.detail_credits)?,
+                    amount(units, row.unit_id, row.detail_credits)?,
                 ),
                 (
                     "detail_debits_pending",
-                    amount(book, row.unit_id, row.detail_debits_pending)?,
+                    amount(units, row.unit_id, row.detail_debits_pending)?,
                 ),
                 (
                     "detail_credits_pending",
-                    amount(book, row.unit_id, row.detail_credits_pending)?,
+                    amount(units, row.unit_id, row.detail_credits_pending)?,
                 ),
                 (
                     "control_debits",
-                    amount(book, row.unit_id, row.control_debits)?,
+                    amount(units, row.unit_id, row.control_debits)?,
                 ),
                 (
                     "control_credits",
-                    amount(book, row.unit_id, row.control_credits)?,
+                    amount(units, row.unit_id, row.control_credits)?,
                 ),
                 (
                     "control_debits_pending",
-                    amount(book, row.unit_id, row.control_debits_pending)?,
+                    amount(units, row.unit_id, row.control_debits_pending)?,
                 ),
                 (
                     "control_credits_pending",
-                    amount(book, row.unit_id, row.control_credits_pending)?,
+                    amount(units, row.unit_id, row.control_credits_pending)?,
                 ),
             ]))
         })

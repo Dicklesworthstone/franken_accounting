@@ -4773,3 +4773,317 @@ fn pre_cutover_certified_reports_and_historical_reads_replay_identically_after_u
     assert!(!hist_ex.contains("USD@v0"), "{hist_ex}");
     Ok(())
 }
+
+#[test]
+fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_version()
+-> Result<(), String> {
+    let dir = tmp("unit-ver-gl-replay").map_err(|e| e.to_string())?;
+    let book = dir.join("book");
+    let book_s = book.to_str().ok_or("book path")?;
+    let ok = |argv: &[&str]| -> String {
+        let mut full = argv.to_vec();
+        full.extend(["--book", book_s, "--json"]);
+        let (code, out, err) = run_fa(None, &full);
+        assert_eq!(code, 0, "fa {argv:?} failed ({code}): {out}{err}");
+        out
+    };
+
+    ok(&[
+        "init",
+        "--name",
+        "Unit GL Replay Test",
+        "--base-unit",
+        "USD",
+        "--fiscal-year-end",
+        "12-31",
+    ]);
+    let chart_file = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"10","name":"Assets","type":"Asset","posting":false},
+            {"code":"1000","name":"Cash","type":"Asset","parent":"10","posting":true},
+            {"code":"1200","name":"AR","type":"Asset","parent":"10","posting":true,"open_items":true},
+            {"code":"30","name":"Equity","type":"Equity","posting":false},
+            {"code":"3000","name":"Capital","type":"Equity","parent":"30","posting":true},
+            {"code":"40","name":"Revenue","type":"Revenue","posting":false},
+            {"code":"4000","name":"Sales","type":"Revenue","parent":"40","posting":true}
+        ]}"#,
+    );
+    ok(&["chart", "import", &chart_file]);
+    ok(&["period", "create", "--fiscal-year", "2026"]);
+    ok(&["period", "open", "FY2026-P03"]);
+    ok(&["period", "open", "FY2026-P04"]);
+    let ev = source_doc(&dir, &book);
+
+    let post_cap = write(
+        &dir,
+        "mar-cap.json",
+        r#"{"effective_date":"2026-03-10","idempotency_key":"mar-cap-100","legs":[{"side":"debit","account":"1000","amount":"100.00 USD"},{"side":"credit","account":"3000","amount":"100.00 USD"}],"description":"March capital"}"#,
+    );
+    let posted_cap = ok(&["post", "--intent", &post_cap, "--evidence", &ev]);
+    let cap_vid = text(&doc(&posted_cap), "vid").to_string();
+
+    let post_ar = write(
+        &dir,
+        "mar-ar.json",
+        r#"{"effective_date":"2026-03-15","idempotency_key":"mar-ar-40","legs":[{"side":"debit","account":"1200","amount":"40.00 USD"},{"side":"credit","account":"4000","amount":"40.00 USD"}],"description":"March invoice"}"#,
+    );
+    let posted_ar = ok(&["post", "--intent", &post_ar, "--evidence", &ev]);
+    let seq_before = int(&doc(&posted_ar), "recorded_at").expect("recorded_at");
+    let seq_before_str = seq_before.to_string();
+
+    // Certify Summary TB, GL Roll-Forward, GL Detail, and GL Aging BEFORE `unit version USD`.
+    let summary_out = ok(&["tb", "--period", "FY2026-P03", "--summary", "--certify"]);
+    let summary_lines: Vec<&str> = summary_out.lines().collect();
+    assert_eq!(summary_lines.len(), 2, "summary: {summary_out}");
+    assert!(summary_lines[0].contains("100.00 USD"), "{summary_out}");
+    assert!(!summary_lines[0].contains("USD@v0"), "{summary_out}");
+    let summary_oid = text(&doc(summary_lines[1]), "oid").to_string();
+
+    let rf_out = ok(&[
+        "gl",
+        "roll-forward",
+        "--account",
+        "1000",
+        "--unit",
+        "USD",
+        "--from",
+        "2026-03-01",
+        "--to",
+        "2026-03-31",
+        "--label",
+        "March lead",
+        "--as-known-at",
+        &seq_before_str,
+        "--certify",
+    ]);
+    let rf_lines: Vec<&str> = rf_out.lines().collect();
+    assert_eq!(rf_lines.len(), 2, "rf: {rf_out}");
+    assert!(rf_lines[0].contains("100.00 USD"), "{rf_out}");
+    assert!(!rf_lines[0].contains("USD@v0"), "{rf_out}");
+    let rf_oid = text(&doc(rf_lines[1]), "oid").to_string();
+    assert!(
+        text(&doc(rf_lines[1]), "replay_command").contains("--unit 'USD'"),
+        "pre-cutover roll-forward replay_command: {}",
+        rf_lines[1]
+    );
+
+    let gl_out = ok(&[
+        "gl",
+        "detail",
+        "--account",
+        "1000",
+        "--unit",
+        "USD",
+        "--from",
+        "2026-03-01",
+        "--to",
+        "2026-03-31",
+        "--label",
+        "March detail",
+        "--as-known-at",
+        &seq_before_str,
+        "--certify",
+    ]);
+    let gl_lines: Vec<&str> = gl_out.lines().collect();
+    assert_eq!(gl_lines.len(), 2, "gl detail: {gl_out}");
+    assert!(gl_lines[0].contains("100.00 USD"), "{gl_out}");
+    assert!(!gl_lines[0].contains("USD@v0"), "{gl_out}");
+    let gl_oid = text(&doc(gl_lines[1]), "oid").to_string();
+    assert!(
+        text(&doc(gl_lines[1]), "replay_command").contains("--unit 'USD'"),
+        "pre-cutover detail replay_command: {}",
+        gl_lines[1]
+    );
+
+    let aging_out = ok(&[
+        "gl",
+        "aging",
+        "--account",
+        "1200",
+        "--as-of",
+        "2026-03-31",
+        "--as-known-at",
+        &seq_before_str,
+        "--certify",
+    ]);
+    let aging_lines: Vec<&str> = aging_out.lines().collect();
+    assert_eq!(aging_lines.len(), 2, "aging: {aging_out}");
+    assert!(aging_lines[0].contains("40.00 USD"), "{aging_out}");
+    assert!(!aging_lines[0].contains("USD@v0"), "{aging_out}");
+    let aging_oid = text(&doc(aging_lines[1]), "oid").to_string();
+
+    // Evolve USD from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
+    let evolved = ok(&[
+        "unit",
+        "version",
+        "USD",
+        "--scale",
+        "4",
+        "--effective-from",
+        "2026-04-01",
+        "--law",
+        "ExactPowerOfTen",
+        "--key",
+        "ver-usd-v1",
+    ]);
+    let post_cutover_seq = int(&doc(&evolved), "recorded_at")
+        .expect("unit version recorded_at")
+        .to_string();
+
+    // 1. Summary TB replays byte-for-byte identically (still "100.00 USD", no "USD@v0").
+    let replay_summary = ok(&["replay", &format!("C:{summary_oid}")]);
+    assert_eq!(
+        replay_summary.lines().next().unwrap_or(""),
+        summary_lines[0],
+        "summary tb replay drifted after unit version: {replay_summary}"
+    );
+
+    // 2. GL Roll-Forward replays byte-for-byte identically BOTH bare and with bound `--view roll-forward --unit USD`.
+    let replay_rf_bare = ok(&["replay", &format!("C:{rf_oid}")]);
+    assert_eq!(
+        replay_rf_bare.lines().next().unwrap_or(""),
+        rf_lines[0],
+        "roll-forward bare replay drifted after unit version: {replay_rf_bare}"
+    );
+    let replay_rf_bound = ok(&[
+        "replay",
+        &format!("C:{rf_oid}"),
+        "--view",
+        "roll-forward",
+        "--account",
+        "1000",
+        "--unit",
+        "USD",
+        "--from",
+        "2026-03-01",
+        "--to",
+        "2026-03-31",
+        "--label",
+        "March lead",
+        "--as-known-at",
+        &seq_before_str,
+    ]);
+    assert_eq!(
+        replay_rf_bound.lines().next().unwrap_or(""),
+        rf_lines[0],
+        "roll-forward bound replay drifted after unit version: {replay_rf_bound}"
+    );
+
+    // 3. GL Detail replays byte-for-byte identically with `--view detail --unit USD --as-known-at <seq_before>`.
+    let replay_gl = ok(&[
+        "replay",
+        &format!("C:{gl_oid}"),
+        "--view",
+        "detail",
+        "--account",
+        "1000",
+        "--unit",
+        "USD",
+        "--from",
+        "2026-03-01",
+        "--to",
+        "2026-03-31",
+        "--label",
+        "March detail",
+        "--as-known-at",
+        &seq_before_str,
+    ]);
+    assert_eq!(
+        replay_gl.lines().next().unwrap_or(""),
+        gl_lines[0],
+        "gl detail replay drifted after unit version: {replay_gl}"
+    );
+
+    // 4. GL Aging replays byte-for-byte identically after unit version.
+    let replay_aging = ok(&["replay", &format!("C:{aging_oid}")]);
+    assert_eq!(
+        replay_aging.lines().next().unwrap_or(""),
+        aging_lines[0],
+        "gl aging replay drifted after unit version: {replay_aging}"
+    );
+
+    // 5. Live historical `--unit USD --as-known-at <seq_before>` and `explain entry`
+    //    preserve historical USD@v0 resolution and exact "100.00 USD" spelling.
+    let hist_rf = ok(&[
+        "gl",
+        "roll-forward",
+        "--account",
+        "1000",
+        "--unit",
+        "USD",
+        "--from",
+        "2026-03-01",
+        "--to",
+        "2026-03-31",
+        "--as-known-at",
+        &seq_before_str,
+    ]);
+    assert!(hist_rf.contains("100.00 USD"), "{hist_rf}");
+    assert!(!hist_rf.contains("USD@v0"), "{hist_rf}");
+
+    let hist_entry = ok(&[
+        "explain",
+        "entry",
+        &cap_vid,
+        "--as-known-at",
+        &seq_before_str,
+    ]);
+    assert!(hist_entry.contains("100.00 USD"), "{hist_entry}");
+    assert!(!hist_entry.contains("USD@v0"), "{hist_entry}");
+
+    // 6. Post-cutover certification of USD@v0 emits explicit `--unit 'USD@v0'` in
+    //    `replay_command` so bound replay resolves UnitId(0) instead of USD@v1.
+    let post_rf = ok(&[
+        "gl",
+        "roll-forward",
+        "--account",
+        "1000",
+        "--unit",
+        "USD@v0",
+        "--from",
+        "2026-03-01",
+        "--to",
+        "2026-03-31",
+        "--label",
+        "Post-cutover v0 lead",
+        "--as-known-at",
+        &post_cutover_seq,
+        "--certify",
+    ]);
+    let post_rf_lines: Vec<&str> = post_rf.lines().collect();
+    assert_eq!(post_rf_lines.len(), 2, "post rf: {post_rf}");
+    assert!(post_rf_lines[0].contains("100.00 USD@v0"), "{post_rf}");
+    let post_rf_meta = doc(post_rf_lines[1]);
+    assert!(
+        text(&post_rf_meta, "replay_command").contains("--unit 'USD@v0'"),
+        "post-cutover v0 replay_command must disambiguate USD@v0: {}",
+        post_rf_lines[1]
+    );
+    let post_rf_oid = text(&post_rf_meta, "oid").to_string();
+    let replay_post_rf = ok(&[
+        "replay",
+        &format!("C:{post_rf_oid}"),
+        "--view",
+        "roll-forward",
+        "--account",
+        "1000",
+        "--unit",
+        "USD@v0",
+        "--from",
+        "2026-03-01",
+        "--to",
+        "2026-03-31",
+        "--label",
+        "Post-cutover v0 lead",
+        "--as-known-at",
+        &post_cutover_seq,
+    ]);
+    assert_eq!(
+        replay_post_rf.lines().next().unwrap_or(""),
+        post_rf_lines[0],
+        "post-cutover v0 bound replay drifted: {replay_post_rf}"
+    );
+    Ok(())
+}

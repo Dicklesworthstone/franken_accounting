@@ -833,12 +833,18 @@ pub(crate) fn parse_indirect_cash_flow_basis(
     fields.push(("name".to_string(), s(cash_policy_name)));
     let cash_doc = Json::Obj(fields);
     if split {
+        let hist_units = request
+            .known_at
+            .map(|seq| super::units_at_known_at(book.book(), seq));
+        let split_units = hist_units
+            .as_deref()
+            .unwrap_or(&book.book().context().units);
         let parsed = parse_cash_flow_splits(
             &cash_doc,
             book.book().context().book_id,
             &request.accounts,
             cash_policy_name,
-            &book.book().context().units,
+            split_units,
         )?;
         let source = book
             .read_scope(principal, capability)??
@@ -1242,7 +1248,8 @@ pub(crate) fn render_equity_roll_forward(
 ) -> Result<(), Fail> {
     let statement = &report.statement;
     out.known_at(CommitSeq(statement.known_at));
-    let units = &book.context().units;
+    let units = super::units_at_known_at(book, CommitSeq(statement.known_at));
+    let units = units.as_ref();
     let mut human = format!(
         "equity roll-forward `{}` ({}..={})",
         statement.label,
@@ -1397,7 +1404,8 @@ pub(crate) fn equity_diff_presentation(
 ) -> Result<(Vec<Json>, String), Fail> {
     let before = &report.before().statement;
     let after = &report.after().statement;
-    let units = &book.context().units;
+    let units = super::units_at_known_at(book, CommitSeq(after.known_at));
+    let units = units.as_ref();
     let mut human = format!(
         "equity roll-forward diff `{}` ({}..={}) · {} -> {}",
         after.label,
@@ -1443,7 +1451,8 @@ pub(crate) fn render_equity_roll_forward_diff(
 ) -> Result<(), Fail> {
     let before = &report.before().statement;
     let after = &report.after().statement;
-    let units = &book.context().units;
+    let units = super::units_at_known_at(book, CommitSeq(after.known_at));
+    let units = units.as_ref();
     out.known_at(CommitSeq(after.known_at));
     let (unit_rows, mut human) = equity_diff_presentation(book, report)?;
     human.push_str(&format!(

@@ -252,7 +252,8 @@ fn edits_event(
     statement: &Statement,
     only: &[String],
 ) -> Result<StatementPresentation, Fail> {
-    let units = &book.context().units;
+    let units = crate::cli::units_at_known_at(book, fgdb_types::CommitSeq(statement.known_at));
+    let units = units.as_ref();
     let schedule_digest = schedule
         .digest()
         .map_err(|error| Fail::Internal(format!("regulatory schedule digest: {error}")))?;

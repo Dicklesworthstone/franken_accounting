@@ -887,8 +887,8 @@ fn functional_tb(
             None,
         )
     };
-    let presentation =
-        crate::fx::functional_dimension_presentation(&report, &book.context().units)?;
+    let units = crate::cli::units_at_known_at(book, report.trial_balance.known_at);
+    let presentation = crate::fx::functional_dimension_presentation(&report, &units)?;
     let retained = certificate
         .as_ref()
         .map(|certificate| {

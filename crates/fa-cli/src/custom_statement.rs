@@ -690,12 +690,11 @@ type Rendered = (
 );
 
 fn presentation(book: &Book, report: &CustomStatementReport) -> Result<Rendered, Fail> {
+    let units =
+        crate::cli::units_at_known_at(book, fgdb_types::CommitSeq(report.statement.known_at));
+    let units = units.as_ref();
     let functional = report.functional_unit.is_some();
-    let exact = crate::cli::statement_presentation_basis(
-        &report.statement,
-        &book.context().units,
-        functional,
-    )?;
+    let exact = crate::cli::statement_presentation_basis(&report.statement, units, functional)?;
     let mut fields = vec![
         ("definition", s(&report.statement.definition_name)),
         (
@@ -717,10 +716,8 @@ fn presentation(book: &Book, report: &CustomStatementReport) -> Result<Rendered,
                 .lines
                 .iter()
                 .map(|line| {
-                    let unit = crate::cli::registered_unit_code(
-                        fa_money::UnitId(line.unit_id),
-                        &book.context().units,
-                    )?;
+                    let unit =
+                        crate::cli::registered_unit_code(fa_money::UnitId(line.unit_id), units)?;
                     Ok(obj(vec![
                         ("code", s(&line.code)),
                         ("label", s(&line.label)),
@@ -793,10 +790,7 @@ fn presentation(book: &Book, report: &CustomStatementReport) -> Result<Rendered,
             ("functional", Json::Bool(true)),
             (
                 "base_unit",
-                s(crate::cli::registered_unit_code(
-                    unit,
-                    &book.context().units,
-                )?),
+                s(crate::cli::registered_unit_code(unit, units)?),
             ),
             ("valuation_basis", s("retained-base-amounts")),
         ]);

@@ -22,8 +22,8 @@ use super::{
     parse_cash_flow_definition, parse_cash_flow_rules_policy, parse_cash_flow_splits,
     parse_gl_scope, parse_indirect_cash_flow_basis, parse_indirect_cash_flow_definition, parse_vid,
     plan_dimensions_json, registered_unit_code, render_amount, render_general_ledger, unhandled,
-    usage, validate_cash_flow_policy_fields, validate_cash_flow_rules_policy_fields,
-    validate_cash_flow_split_policy_fields,
+    units_at_known_at, usage, validate_cash_flow_policy_fields,
+    validate_cash_flow_rules_policy_fields, validate_cash_flow_split_policy_fields,
 };
 
 fn aging_bands_json(bands: &[fa::AgingBand]) -> Vec<Json> {
@@ -173,7 +173,8 @@ pub(crate) fn render_due_date_aging(
 ) -> Result<(), Fail> {
     out.known_at(aging.known_at);
     out.effective(format!("as-of:{}", aging.effective_through));
-    let units = &book.book().context().units;
+    let units = units_at_known_at(book.book(), aging.known_at);
+    let units = units.as_ref();
     let accounts_by_vid: std::collections::BTreeMap<VId, String> = book
         .report_accounts_at(aging.known_at, capability)?
         .into_iter()
@@ -424,7 +425,10 @@ fn gl_due_date_aging_reconciliation(
             ("reconciled", Json::Bool(report.is_reconciled())),
             (
                 "rows",
-                Json::Arr(aging_comparison_rows(report.rows(), &book.context().units)?),
+                Json::Arr(aging_comparison_rows(
+                    report.rows(),
+                    &units_at_known_at(book.book(), report.known_at()),
+                )?),
             ),
             ("bands", Json::Arr(aging_bands_json(&report.aging().bands))),
             ("item_count", Json::Int(i128::from(item_count))),
@@ -495,7 +499,8 @@ fn gl_aging_portfolio(
         Fail::Internal("an aging portfolio was returned without its fixed recorded sequence".into())
     })?;
     out.known_at(known_at);
-    let units = &book.context().units;
+    let units = units_at_known_at(book.book(), known_at);
+    let units = units.as_ref();
     let accounts = portfolio
         .accounts()
         .iter()
@@ -715,7 +720,8 @@ pub(crate) fn render_policy_cash_flow(
     let cf = report.report();
     let source = cf.source();
     out.known_at(source.known_at());
-    let units = &book.context().units;
+    let units = units_at_known_at(book.book(), source.known_at());
+    let units = units.as_ref();
     let cash_accounts: Vec<Json> = source.accounts().iter().map(|a| s(&a.code)).collect();
     let unit_rows = cash_flow_units_json(cf.units(), units)?;
     let decisions: Vec<Json> = report
@@ -775,7 +781,8 @@ pub(crate) fn render_split_cash_flow(
 ) -> Result<(), Fail> {
     let source = report.source();
     out.known_at(source.known_at());
-    let units = &book.context().units;
+    let units = units_at_known_at(book.book(), source.known_at());
+    let units = units.as_ref();
     let unit_rows = cash_flow_units_json(report.units(), units)?;
     let split_rows = cash_flow_split_rows_json(report, units)?;
     let cash_accounts = source
@@ -817,7 +824,8 @@ pub(crate) fn render_cash_flow(
 ) -> Result<(), Fail> {
     let source = cf.source();
     out.known_at(source.known_at());
-    let units = &book.context().units;
+    let units = units_at_known_at(book.book(), source.known_at());
+    let units = units.as_ref();
     let cash_accounts: Vec<Json> = source.accounts().iter().map(|a| s(&a.code)).collect();
     let unit_rows = cash_flow_units_json(cf.units(), units)?;
     let human = format!(
@@ -850,9 +858,10 @@ pub(crate) fn render_indirect_cash_flow(
     report: &fa::IndirectCashFlow,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
-    let units = &book.context().units;
     let source = report.cash().source();
     out.known_at(source.known_at());
+    let units = units_at_known_at(book.book(), source.known_at());
+    let units = units.as_ref();
     let income_periods: Vec<String> = report
         .income()
         .columns
@@ -974,7 +983,8 @@ fn gl_split_cash_flow(
     };
     let source = report.source();
     out.known_at(source.known_at());
-    let units = &book.context().units;
+    let units = units_at_known_at(book.book(), source.known_at());
+    let units = units.as_ref();
     let unit_rows = cash_flow_units_json(report.units(), units)?;
     let split_rows = cash_flow_split_rows_json(&report, units)?;
     let cash_accounts = source
@@ -1277,7 +1287,8 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 (book.roll_forward(who, &capability, &req)??, None, None)
             };
             out.known_at(CommitSeq(rf.known_at));
-            let units = &book.context().units;
+            let units = units_at_known_at(&book, CommitSeq(rf.known_at));
+            let units = units.as_ref();
             let accounts_by_id: std::collections::BTreeMap<u128, _> =
                 rf.accounts.iter().map(|a| (a.id, a)).collect();
             let buckets: Vec<Json> = rf
@@ -1605,7 +1616,6 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 None => None,
             };
             out.effective(format!("as-of:{day}"));
-            let units = &book.context().units;
             let all_posting = args.switch("--all-posting");
             if all_posting && !reconcile {
                 return Err(usage(
@@ -1757,6 +1767,8 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     )
                 };
                 out.known_at(rec.known_at());
+                let units = units_at_known_at(&book, rec.known_at());
+                let units = units.as_ref();
                 let bands = aging_bands_json(&rec.aging().bands);
                 let rows = aging_reconciliation_rows(&rec, units)?;
                 let human = format!(
@@ -1846,6 +1858,8 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 };
                 let (artifact, aging_request) = artifact.unzip();
                 out.known_at(aging.known_at);
+                let units = units_at_known_at(&book, aging.known_at);
+                let units = units.as_ref();
                 let chart = book.report_accounts_at(aging.known_at, &capability)?;
                 let accounts_by_vid: std::collections::BTreeMap<VId, String> =
                     chart.into_iter().map(|r| (r.vid, r.code)).collect();
@@ -2095,7 +2109,6 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             } else {
                 validate_cash_flow_policy_fields(&policy_doc, args.switch("--indirect"))?;
             }
-            let units = &book.context().units;
             if args.switch("--indirect") {
                 let income_periods: Vec<String> = args
                     .flag_all("--income-period")
@@ -2148,6 +2161,8 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 };
                 let source = report.cash().source();
                 out.known_at(source.known_at());
+                let units = units_at_known_at(&book, source.known_at());
+                let units = units.as_ref();
                 let cash_accounts: Vec<Json> =
                     source.accounts().iter().map(|a| s(&a.code)).collect();
                 let mut accounts_by_id: std::collections::BTreeMap<u128, String> = source
@@ -2282,12 +2297,14 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 }
                 Ok(())
             } else if splits {
+                let hist_units = req.known_at.map(|seq| units_at_known_at(&book, seq));
+                let split_units = hist_units.as_deref().unwrap_or(&book.context().units);
                 let parsed = parse_cash_flow_splits(
                     &policy_doc,
                     book.context().book_id,
                     &req.accounts,
                     "cash-flow",
-                    &book.context().units,
+                    split_units,
                 )?;
                 gl_split_cash_flow(
                     out,
@@ -2340,6 +2357,8 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 };
                 let source = cf.source();
                 out.known_at(source.known_at());
+                let units = units_at_known_at(&book, source.known_at());
+                let units = units.as_ref();
                 let cash_accounts: Vec<Json> =
                     source.accounts().iter().map(|a| s(&a.code)).collect();
                 let unit_rows = cash_flow_units_json(cf.units(), units)?;
@@ -2509,7 +2528,8 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 )
             };
             out.known_at(report.known_at);
-            let units = &book.context().units;
+            let units = units_at_known_at(&book, report.known_at);
+            let units = units.as_ref();
 
             let disposal_plan = if let Some(relieve_str) = args.flag("--relieve") {
                 let quantity = Amount::parse(relieve_str, units).map_err(|e| {

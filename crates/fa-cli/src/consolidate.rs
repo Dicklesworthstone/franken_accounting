@@ -330,7 +330,8 @@ fn consolidation_view(
     member_times: Option<&std::collections::BTreeMap<fa_model::Id128, fa::InstantSelection>>,
     journal: Option<&multi_book::JournalView>,
 ) -> Result<ConsolidationView, Fail> {
-    let units = &book.context().units;
+    let units = crate::cli::units_at_known_at(book, group.known_at);
+    let units = units.as_ref();
     let money =
         |unit: u32, mantissa: i128| render_amount(Amount::new(UnitId(unit), mantissa), units);
     let account_code = |id: u128| {
@@ -691,13 +692,13 @@ fn consolidation_view(
             ])
         });
     let member_translations = if let Some(report) = native {
-        let (translations, descriptions) = native_translation_presentation(book, report)?;
+        let (translations, descriptions) = native_translation_presentation(units, report)?;
         human.extend(descriptions);
         translations
     } else {
         Json::Null
     };
-    let intercompany_pairs = native_intercompany_presentation(book, native, &mut human)?;
+    let intercompany_pairs = native_intercompany_presentation(units, native, &mut human)?;
     let artifact = native.and_then(|report| report.translation_artifact.as_ref());
     if let Some(run) = artifact {
         human.push(format!(
@@ -767,14 +768,13 @@ fn consolidation_view(
 }
 
 fn native_intercompany_presentation(
-    book: &Book,
+    units: &fa_money::UnitRegistry,
     native: Option<&fa::consolidation::native_multi_book::NativeMultiBookConsolidation>,
     human: &mut Vec<String>,
 ) -> Result<Json, Fail> {
     let Some(report) = native else {
         return Ok(Json::Null);
     };
-    let units = &book.context().units;
     let mut pairs = Vec::with_capacity(report.intercompany.len());
     for pair in &report.intercompany {
         let kind = match pair.kind {
@@ -869,12 +869,11 @@ fn native_intercompany_presentation(
 }
 
 fn native_translation_presentation(
-    book: &Book,
+    units: &fa_money::UnitRegistry,
     report: &fa::consolidation::native_multi_book::NativeMultiBookConsolidation,
 ) -> Result<(Json, Vec<String>), Fail> {
     use fa_registers::TranslationItemKind;
 
-    let units = &book.context().units;
     let mut translations: Vec<_> = report.translations.iter().collect();
     translations.sort_by(|left, right| left.entity_code.cmp(&right.entity_code));
     let mut rows = Vec::with_capacity(translations.len());
@@ -1877,7 +1876,9 @@ fn recon_book_to_book(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let bridge = &recon.bridge;
     ctx.out
         .at_prefix(&book, fgdb_types::CommitSeq(bridge.layered_known_at));
-    let units = &book.context().units;
+    let units =
+        crate::cli::units_at_known_at(&book, fgdb_types::CommitSeq(bridge.layered_known_at));
+    let units = units.as_ref();
     let money =
         |unit: u32, mantissa: i128| render_amount(Amount::new(UnitId(unit), mantissa), units);
     let bridge_bytes = bridge

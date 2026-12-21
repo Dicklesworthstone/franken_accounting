@@ -224,7 +224,8 @@ fn explain_entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .into_iter()
         .map(|a| (a.vid, a))
         .collect();
-    let units = &book.context().units;
+    let units = units_at_known_at(&book, at);
+    let units = units.as_ref();
     let seal_key = &book.context().seal_key;
     let reasons =
         ReasonCodes::embedded().map_err(|e| Fail::Internal(format!("reason_codes.toml: {e}")))?;
@@ -405,7 +406,8 @@ fn explain_lineage_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         .into_iter()
         .map(|a| (a.vid, a))
         .collect();
-    let units = &book.context().units;
+    let units = units_at_known_at(&book, seq);
+    let units = units.as_ref();
     let reasons =
         ReasonCodes::embedded().map_err(|e| Fail::Internal(format!("reason_codes.toml: {e}")))?;
     let steps: Vec<Json> = report
@@ -1666,7 +1668,7 @@ fn explain_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             None,
         )
     };
-    validate_balance_explanation_units(&ex, &book.context().units)?;
+    validate_balance_explanation_units(&ex, &units_at_known_at(&book, ex.known_at))?;
     let retained = certificate
         .as_ref()
         .zip(certify_cap.as_ref())
