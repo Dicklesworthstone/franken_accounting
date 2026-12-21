@@ -65,8 +65,9 @@ use crate::policy;
 use crate::post::{Capability, Identity, Posted, recorded_or_conflict};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{
-    AccountRow, book_root, bytes, edge_id, prop, resolution_vid, reversal_vid, scalar_bytes,
-    state_from_scalar, sweep_cursor_vid, sweep_index_page_vid, sweep_index_vid,
+    AccountRow, ScalarReads, book_root, bytes, edge_id, prop, resolution_vid, reversal_vid,
+    scalar_bytes, state_from_scalar, stored_scalar, sweep_cursor_vid, sweep_index_page_vid,
+    sweep_index_vid,
 };
 
 /// Fixed page size for the disposable `SweepIndex` (FA-CFG-02).
@@ -284,7 +285,7 @@ pub(crate) fn tick_witness<V: asupersync::fs::Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
 ) -> Result<(Option<CanonicalScalar>, Option<Tick>), KernelError> {
-    let scalar = txn.vertex_property(db, book_root(), property::LATEST_TICK)?;
+    let scalar = txn.vertex_scalar(db, book_root(), property::LATEST_TICK)?;
     let tick = Tick::from_scalar(scalar.as_ref())?;
     Ok((scalar, tick))
 }
@@ -1423,7 +1424,7 @@ pub async fn sweep_batch_with_crash_and_witness<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(conflict("the sweep's tick", "a tick committed")));
     }
     witness.substrate_rows_read += 1;
-    let witnessed_cursor = txn.vertex_property(db, book_root(), property::SWEEP_CURSOR)?;
+    let witnessed_cursor = txn.vertex_scalar(db, book_root(), property::SWEEP_CURSOR)?;
     witness.substrate_rows_read += 1;
     let epoch = policy::epoch_witness(&txn, db)?;
     witness.substrate_rows_read += 1;
@@ -1468,7 +1469,7 @@ pub async fn sweep_batch_with_crash_and_witness<V: asupersync::fs::Vfs + Clone>(
         let period = limit::period_code(book, &hold.proposal)?;
         let pvid = period_vid(&book.calendar.id, &period);
         witness.substrate_rows_read += 1;
-        let state_scalar = txn.vertex_property(db, pvid, property::STATE)?;
+        let state_scalar = txn.vertex_scalar(db, pvid, property::STATE)?;
         let state = state_from_scalar(state_scalar.as_ref())
             .ok_or_else(|| KernelError::Corrupt(format!("period `{period}` state mirror")))?;
         if let Err(r) = expires_admissible(matrix, state, &period, &req.capability) {
@@ -2111,7 +2112,7 @@ pub(crate) fn fold_sweep_delta_tail<V: asupersync::fs::Vfs + Clone>(
                     }
                     let class_tag = props.iter().find_map(|(k, v)| {
                         if *k == property::CLASS
-                            && let CanonicalScalar::Int(c) = v
+                            && let CanonicalScalar::Int(c) = stored_scalar(v)
                         {
                             u16::try_from(*c).ok()
                         } else {

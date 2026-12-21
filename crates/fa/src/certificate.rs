@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use asupersync::fs::Vfs;
 use fa_journal::genesis::{BookContext, BookSpec};
 use fa_journal::refusal::{Refusal, exit};
-use fa_journal::rows::{AccountRow, book_root, bytes};
+use fa_journal::rows::{AccountRow, book_root, bytes, stored_scalar};
 use fa_model::symbols::{label, property};
 use fa_model::{ControlPayload, Entry, EntryClass, EntryOrigin, Id128, Reader, Writer};
 use fa_notary::journal::Journal;
@@ -2564,7 +2564,8 @@ fn symbols_match_at<V: Vfs + Clone>(
             ] {
                 let original = props
                     .iter()
-                    .find_map(|(candidate, value)| (*candidate == key).then_some(value));
+                    .find_map(|(candidate, value)| (*candidate == key).then_some(value))
+                    .map(stored_scalar);
                 if original.is_none() || original != fa_journal::rows::prop(selected, key) {
                     return Ok(false);
                 }

@@ -33,7 +33,8 @@ use crate::import::bank::{
 use crate::import::{BankImportManifest, BankImportWitness, RunReceipt};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{
-    AccountRow, book_root, edge_id, marker_at_if_retained, scalar_bytes, scalar_text,
+    AccountRow, StoredValue, book_root, edge_id, marker_at_if_retained, scalar_bytes, scalar_text,
+    stored_scalar,
 };
 
 const CASH_FOLD_DOMAIN: &[u8] = b"fa:bank-reconciled-cash-fold:v1";
@@ -811,10 +812,10 @@ fn strong_edges(recorded: &BankReconciliationRecorded) -> Vec<(RelationId, VId)>
 /// never the mutable code mirror or a current live-label scan. Full decoding
 /// follows for every protected birth, including malformed payloads with either
 /// exact-close tag 3 or outstanding-adjusted tag 11.
-fn is_reconciled_payload(props: &[(PropertyKeyId, CanonicalScalar)]) -> bool {
+fn is_reconciled_payload(props: &[(PropertyKeyId, StoredValue)]) -> bool {
     props.iter().any(|(key, value)| {
         *key == property::FA_PAYLOAD
-            && matches!(value, CanonicalScalar::Bytes(bytes)
+            && matches!(stored_scalar(value), CanonicalScalar::Bytes(bytes)
                 if matches!(bytes.as_slice().get(18),
                     Some(&crate::attestation::claim::RECONCILED)
                         | Some(&crate::attestation::claim::RECONCILED_OUTSTANDING)))

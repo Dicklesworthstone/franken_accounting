@@ -34,7 +34,7 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 use crate::genesis::BookContext;
 use crate::policy;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{edge_id, state_from_scalar};
+use crate::rows::{edge_id, scalar_props, state_from_scalar};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Transitioned {
@@ -2124,11 +2124,14 @@ fn prepare_transition_in<V: asupersync::fs::Vfs + Clone>(
     let claim = txn.vertex(db, outcome)?.ok_or_else(|| {
         KernelError::Corrupt("a staged period control has no outcome claim".into())
     })?;
+    let claim_props = scalar_props(&claim.props).ok_or_else(|| {
+        KernelError::Corrupt("a staged period control's outcome claim is not scalar".into())
+    })?;
     template_tracker.create_vertex(
         relation::IN_PERIOD,
         outcome,
         claim.labels.len(),
-        &claim.props,
+        &claim_props,
     );
     let total_bytes = template_tracker.total_bytes();
     if total_bytes > limits::MAX_BATCH_TEMPLATE_BYTES {

@@ -19,7 +19,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use asupersync::fs::Vfs;
-use fa_journal::rows::{edge_id, leg_vid, mantissa_scalar, prop};
+use fa_journal::rows::{edge_id, exact_scalar, leg_vid, mantissa_scalar, prop, same_props};
 use fa_journal::{BookContext, KernelError};
 use fa_model::symbols::{label, property, relation};
 use fa_model::{Entry, Id128, leg_mirrors, unit_vid};
@@ -463,7 +463,7 @@ fn prepare<V: Vfs + Clone>(
                 )],
                 None => Vec::new(),
             };
-            if stored.props != props {
+            if !same_props(&stored.props, &props) {
                 let batch = &mut edge_changes[expected.kind];
                 for (key, _) in &stored.props {
                     if !props.iter().any(|(expected, _)| expected == key) {
@@ -472,7 +472,7 @@ fn prepare<V: Vfs + Clone>(
                 }
                 for (key, value) in props {
                     if !stored.props.iter().any(|(stored_key, stored_value)| {
-                        *stored_key == key && *stored_value == value
+                        *stored_key == key && exact_scalar(stored_value) == Some(&value)
                     }) {
                         batch.set_edge_property(eid, key, Some(value));
                     }
