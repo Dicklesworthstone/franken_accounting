@@ -723,14 +723,10 @@ fn write_ordered_publishes_all_or_none_across_every_crash_point() {
         let v10 = reopened.vertex(VId(10)).expect("read v10");
         let e50 = reopened.edge(EId(50)).expect("read e50");
         let case_ok = if expected_committed {
-            let p_val = v10.as_ref().and_then(|row| {
-                row.props
-                    .iter()
-                    .find_map(|(k, v)| (*k == P).then_some(v.clone()))
-            });
+            let p_val = v10.as_ref().and_then(|row| fa_journal::rows::prop(row, P));
             frontier == expected_frontier
                 && v1.is_some()
-                && p_val == Some(CanonicalScalar::Int(200))
+                && p_val == Some(&CanonicalScalar::Int(200))
                 && e50.is_some()
         } else {
             frontier == expected_frontier && v1.is_none() && v10.is_none() && e50.is_none()

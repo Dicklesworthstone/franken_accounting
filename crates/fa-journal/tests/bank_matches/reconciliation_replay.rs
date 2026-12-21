@@ -272,8 +272,8 @@ fn scratch_refuses_close_relabel_and_rewrite_even_after_exact_restoration() {
         if restore {
             let mut repair = WriteBatch::new(relation::ATTESTS);
             repair.set_vertex_label(vid, label::REGISTER, false);
-            for (key, value) in &original.props {
-                repair.set_vertex_property(vid, *key, Some(value.clone()));
+            for (key, value) in fa_journal::rows::scalar_props(&original.props).unwrap() {
+                repair.set_vertex_property(vid, key, Some(value));
             }
             h.write(repair);
             let current = h.db.vertex(vid).unwrap().unwrap();

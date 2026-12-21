@@ -254,9 +254,13 @@ fn registered_control_cannot_be_promoted_or_hidden_by_a_redirected_pointer() {
     assert_eq!(h.db.frontier().unwrap(), head);
 
     let mut txn = h.db.begin(&cx.txn()).unwrap();
-    let old = txn
-        .vertex_property(&h.db, h.receivable, property::TARGET_REF)
-        .unwrap();
+    let old = fa_journal::rows::ScalarReads::vertex_scalar(
+        &txn,
+        &h.db,
+        h.receivable,
+        property::TARGET_REF,
+    )
+    .unwrap();
     let mut change = fgdb::WriteBatch::new(relation::IN_BOOK);
     change.compare_and_set_vertex_property(
         h.receivable,

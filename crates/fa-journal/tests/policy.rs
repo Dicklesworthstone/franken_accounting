@@ -1149,10 +1149,9 @@ fn policy_activation_is_a_dual_controlled_journaled_control_that_moves_the_epoch
             if policy_oid == Oid(steward().unwrap().policy_oid)
     ));
     let root = h.db.vertex(book_root()).unwrap().unwrap();
-    assert!(
-        root.props
-            .iter()
-            .any(|(k, v)| *k == property::SECURITY_POLICY_EPOCH && *v == CanonicalScalar::Int(1))
+    assert_eq!(
+        fa_journal::rows::prop(&root, property::SECURITY_POLICY_EPOCH),
+        Some(&CanonicalScalar::Int(1))
     );
 
     // The same activation again is its recorded outcome, not a second epoch

@@ -831,8 +831,8 @@ fn recurring_lifecycle_refuses_rewritten_restored_and_missing_outcome_records() 
                 );
                 h.write_raw(write);
                 let mut restore = fgdb::WriteBatch::new(relation::IN_CASE);
-                for (key, value) in &original.props {
-                    restore.set_vertex_property(target, *key, Some(value.clone()));
+                for (key, value) in fa_journal::rows::scalar_props(&original.props).unwrap() {
+                    restore.set_vertex_property(target, key, Some(value));
                 }
                 h.write_raw(restore);
                 let restored = h.db.vertex(target).unwrap().unwrap();

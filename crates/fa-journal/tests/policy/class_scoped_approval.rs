@@ -1094,8 +1094,8 @@ fn restoring_approval_bytes_does_not_restore_admitted_authority_or_retry_identit
             .block_on(h.db.write(&ctx.commit(), changed))
             .unwrap();
         let mut restore = WriteBatch::new(relation::IN_BOOK);
-        for (key, value) in &original.props {
-            restore.set_vertex_property(approval.approval_vid, *key, Some(value.clone()));
+        for (key, value) in scalar_props(&original.props).unwrap() {
+            restore.set_vertex_property(approval.approval_vid, key, Some(value));
         }
         h.runtime
             .block_on(h.db.write(&ctx.commit(), restore))

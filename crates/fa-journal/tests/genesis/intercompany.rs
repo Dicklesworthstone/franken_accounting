@@ -96,11 +96,11 @@ fn atomic_pair_posts_once_and_binds_key_and_members_before_approval() {
     assert_eq!(edge.entry.src, leg_vid(posted.entry_ref().vid, 1));
     assert_eq!(edge.entry.dst, leg_vid(posted.entry_ref().vid, 2));
     assert_eq!(
-        edge.props,
-        vec![(
+        fa_journal::rows::scalar_props(&edge.props),
+        Some(vec![(
             property::CODE,
             CanonicalScalar::ucs_basic_text("sale-A-B").unwrap()
-        )]
+        )])
     );
     let report = verify_projections(&h.db, &h.book, None).unwrap();
     assert!(report.is_green(), "{report:?}");

@@ -927,9 +927,8 @@ fn a_hold_reserves_and_its_one_resolution_posts_a_sub_vector_drawn_leg_by_leg() 
             .unwrap()
             .expect("RESOLVES edge");
     assert!(
-        edge.props
-            .iter()
-            .any(|(k, v)| *k == property::DISPOSITION && *v == CanonicalScalar::Int(0)),
+        edge.props.iter().any(|(k, v)| *k == property::DISPOSITION
+            && fa_journal::rows::exact_scalar(v) == Some(&CanonicalScalar::Int(0))),
         "{:?}",
         edge.props
     );
@@ -1031,11 +1030,8 @@ fn releases_stay_admissible_after_close_and_lock_while_posts_follow_the_matrix()
         h.db.edge(edge_id(relation::RESOLVES, void_ref.vid, hold_b.vid))
             .unwrap()
             .expect("RESOLVES edge");
-    assert!(
-        edge.props
-            .iter()
-            .any(|(k, v)| *k == property::DISPOSITION && *v == CanonicalScalar::Int(1))
-    );
+    assert!(edge.props.iter().any(|(k, v)| *k == property::DISPOSITION
+        && fa_journal::rows::exact_scalar(v) == Some(&CanonicalScalar::Int(1))));
 }
 
 #[test]
@@ -2694,11 +2690,11 @@ fn dimension_edges_are_published_with_legs_and_their_metadata_is_verified() {
     assert_eq!(edge.entry.src, lvid);
     assert_eq!(edge.entry.dst, entity);
     assert_eq!(
-        edge.props,
-        vec![(
+        fa_journal::rows::scalar_props(&edge.props),
+        Some(vec![(
             property::DIMENSION_ID,
             CanonicalScalar::Int(i64::from(fa_model::LEGAL_ENTITY_DIMENSION)),
-        )]
+        )])
     );
     let mut corrupt = fgdb::WriteBatch::new(relation::FOR);
     corrupt.set_edge_property(eid, property::DIMENSION_ID, Some(CanonicalScalar::Int(999)));
