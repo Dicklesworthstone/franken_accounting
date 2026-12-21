@@ -4779,35 +4779,26 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
 -> Result<(), String> {
     let dir = tmp("unit-ver-gl-replay").map_err(|e| e.to_string())?;
     let book = dir.join("book");
-    let book_s = book.to_str().ok_or("book path")?;
     let ok = |argv: &[&str]| -> String {
         let mut full = argv.to_vec();
-        full.extend(["--book", book_s, "--json"]);
-        let (code, out, err) = fa(None, &full);
+        full.push("--json");
+        let (code, out, err) = fa(Some(&book), &full);
         assert_eq!(code, 0, "fa {argv:?} failed ({code}): {out}{err}");
         out
     };
 
-    ok(&[
-        "init",
-        "--name",
-        "Unit GL Replay Test",
-        "--base-unit",
-        "USD",
-        "--fiscal-year-end",
-        "12-31",
-    ]);
+    ok(&["book", "create", "--name", "Unit GL Replay Test"]);
     let chart_file = write(
         &dir,
         "chart.json",
         r#"{"accounts":[
-            {"code":"10","name":"Assets","type":"Asset","posting":false},
-            {"code":"1000","name":"Cash","type":"Asset","parent":"10","posting":true},
-            {"code":"1200","name":"AR","type":"Asset","parent":"10","posting":true,"open_items":true},
-            {"code":"30","name":"Equity","type":"Equity","posting":false},
-            {"code":"3000","name":"Capital","type":"Equity","parent":"30","posting":true},
-            {"code":"40","name":"Revenue","type":"Revenue","posting":false},
-            {"code":"4000","name":"Sales","type":"Revenue","parent":"40","posting":true}
+            {"code":"10","name":"Assets","type":"Asset","leaf":false,"unit":"USD"},
+            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD","parent":"10"},
+            {"code":"1200","name":"AR","type":"Asset","leaf":true,"unit":"USD","parent":"10"},
+            {"code":"30","name":"Equity","type":"Equity","leaf":false,"unit":"USD"},
+            {"code":"3000","name":"Capital","type":"Equity","leaf":true,"unit":"USD","parent":"30"},
+            {"code":"40","name":"Revenue","type":"Revenue","leaf":false,"unit":"USD"},
+            {"code":"4000","name":"Sales","type":"Revenue","leaf":true,"unit":"USD","parent":"40"}
         ]}"#,
     );
     ok(&["chart", "import", &chart_file]);
@@ -4928,7 +4919,8 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
         "--key",
         "ver-usd-v1",
     ]);
-    let post_cutover_seq = int(&doc(&evolved), "recorded_at")
+    let evolved_doc = doc(&evolved);
+    let post_cutover_seq = int(evolved_doc.get("cutover").expect("cutover"), "recorded_at")
         .expect("unit version recorded_at")
         .to_string();
 
