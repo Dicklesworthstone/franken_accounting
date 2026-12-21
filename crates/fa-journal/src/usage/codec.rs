@@ -9,7 +9,7 @@ use fgdb_delta_types::PropertyKeyId;
 use fgdb_types::{CanonicalScalar, VId};
 
 use crate::KernelError;
-use crate::rows::{bytes, int, scalar_bytes};
+use crate::rows::{bytes, int, same_props, scalar_bytes};
 
 const CELL_FORMAT: &[u8] = b"fa:usage-cell:v1";
 const DEBIT_FORMAT: &[u8] = b"fa:usage-debit:v1";
@@ -145,7 +145,7 @@ impl UsageCell {
             || row.labels.as_slice() != [label::USAGE_CELL]
             || row.retired_at.is_some()
             || int(row, property::GENERATION, "usage cell generation")? != cell.generation
-            || row.props != cell.properties()?
+            || !same_props(&row.props, &cell.properties()?)
         {
             return Err(corrupt(
                 "cell identity, binding, generation or mirrors disagree",
@@ -252,7 +252,7 @@ impl UsageDebit {
         if row.vid != debit.vid()
             || row.labels.as_slice() != [label::USAGE_DEBIT]
             || row.retired_at.is_some()
-            || row.props != debit.properties()?
+            || !same_props(&row.props, &debit.properties()?)
         {
             return Err(corrupt("receipt identity, label or mirrors disagree"));
         }

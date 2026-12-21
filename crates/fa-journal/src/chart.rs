@@ -46,7 +46,7 @@ use crate::genesis::{AccountSpec, BookContext, UnitPolicy};
 use crate::limit::{BalanceLimit, LimitCell, LimitScope, limit_cell_vid, period_cell_vid};
 use crate::refusal::{Outcome, Refusal, code, exit};
 use crate::rows::{
-    AccountRow, PeriodRow, book_root, bytes, edge_id, prop, scalar_bytes, scalar_text,
+    AccountRow, PeriodRow, ScalarReads, book_root, bytes, edge_id, prop, scalar_bytes, scalar_text,
 };
 
 /// Optional effectivity and lifecycle metadata for an Account vertex (plan §5.6, fa-up7).
@@ -1911,7 +1911,7 @@ pub async fn close_account<V: asupersync::fs::Vfs + Clone>(
         }
     }
 
-    let witnessed_payload = txn.vertex_property(db, avid, property::FA_PAYLOAD)?;
+    let witnessed_payload = txn.vertex_scalar(db, avid, property::FA_PAYLOAD)?;
     let new_payload = eff
         .encode_payload()
         .map_err(fa_model::EntryError::from)?
@@ -2173,8 +2173,8 @@ pub async fn promote_to_summary<V: asupersync::fs::Vfs + Clone>(
         )));
     }
 
-    let witnessed_posting = txn.vertex_property(db, avid, property::POSTING)?;
-    let witnessed_payload = txn.vertex_property(db, avid, property::FA_PAYLOAD)?;
+    let witnessed_posting = txn.vertex_scalar(db, avid, property::POSTING)?;
+    let witnessed_payload = txn.vertex_scalar(db, avid, property::FA_PAYLOAD)?;
     let new_payload = eff
         .encode_payload()
         .map_err(fa_model::EntryError::from)?

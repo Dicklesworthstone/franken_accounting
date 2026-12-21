@@ -29,7 +29,7 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::genesis::{BookContext, UnitPolicy};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{AccountRow, PeriodRow, bytes, scalar_bytes};
+use crate::rows::{AccountRow, PeriodRow, ScalarReads, bytes, same_props, scalar_bytes};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredAssetSchedule {
@@ -432,7 +432,7 @@ fn declared_entry(
                 ..
             }
         )
-        || entry_mirrors(entry)? != row.props
+        || !same_props(&row.props, &entry_mirrors(entry)?)
     {
         return Err(corrupt("schedule control or mirrors differ"));
     }
@@ -971,7 +971,7 @@ fn stage_guard<V: Vfs + Clone>(
     last: EntryRef,
 ) -> Result<(), KernelError> {
     let vid = source_guard_vid(book, source.vid);
-    let old = txn.vertex_property(db, vid, property::FA_PAYLOAD)?;
+    let old = txn.vertex_scalar(db, vid, property::FA_PAYLOAD)?;
     let next = scalar_bytes("asset source guard", guard_bytes(book, source, last)?)?;
     if old.is_some() {
         batch.compare_and_set_vertex_property(
@@ -1826,7 +1826,7 @@ pub(crate) fn stage_post<V: Vfs + Clone>(
     let schedule = declared(&row, book.book_id)?
         .ok_or_else(|| corrupt("charge does not name a schedule control"))?;
     let guard = source_guard_vid(book.book_id, schedule.spec.acquisition.vid);
-    let old = txn.vertex_property(db, guard, property::FA_PAYLOAD)?;
+    let old = txn.vertex_scalar(db, guard, property::FA_PAYLOAD)?;
     let next = scalar_bytes(
         "asset source guard",
         guard_bytes(

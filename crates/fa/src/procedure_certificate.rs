@@ -365,6 +365,31 @@ fn published_foundations() -> [&'static str; 3] {
     [original, fastmcp, RETAINED_FOUNDATIONS]
 }
 
+// The immutable lock of cb423209, in force from 2026-11-23 until the
+// asupersync 0.7 upgrade (fa-r8zg.4). Builds on it issued five inventories and
+// no others: the catalog with and without jet.weekend_holiday, cash-flow v6,
+// intercompany v2, and portable JET v1. Every older profile kept the original
+// foundation, so `published_foundations` does not include this one.
+const RETAINED_RELATION_INDEX_FOUNDATION: &str =
+    include_str!("procedure_certificate/foundations-1f854205.lock");
+
+/// Whether `registry` binds `procedures` to the 1f854205 foundation. Callers
+/// ask only for the five inventories issued on it.
+fn issued_on_relation_index(registry: &[u8; 32], procedures: &[u8]) -> Result<bool, Refusal> {
+    static LEAF: std::sync::OnceLock<Result<[u8; 32], Refusal>> = std::sync::OnceLock::new();
+    let foundation = LEAF
+        .get_or_init(|| {
+            crate::certificate::canonical_registry_digest(
+                "foundations",
+                RETAINED_RELATION_INDEX_FOUNDATION,
+            )
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let procedures = raw_digest(b"fa:registry-canonical-digest:v1", procedures);
+    Ok(registry == &closure_from_leaves(&procedures, foundation))
+}
+
 /// The v2 closure over each registry's canonical content, so a comment or
 /// layout edit never refuses a retained procedure certificate (bead fa-t8gk).
 fn registry_digest() -> Result<[u8; 32], Refusal> {
@@ -555,6 +580,22 @@ fn current_jet_v1_digest() -> Result<[u8; 32], Refusal> {
         .clone()
 }
 
+/// Whether `registry` is the portable JET v1 inventory on this build's
+/// foundation or on 1f854205, which certifies those two procedures only.
+fn binds_portable_jet_v1(registry: &[u8; 32]) -> Result<bool, Refusal> {
+    static RETAINED: std::sync::OnceLock<Result<[u8; 32], Refusal>> = std::sync::OnceLock::new();
+    let retained = RETAINED
+        .get_or_init(|| {
+            canonical_procedure_closure(
+                &retained_registry_document()?,
+                RETAINED_RELATION_INDEX_FOUNDATION,
+            )
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
+    Ok(registry == retained || registry == &current_jet_v1_digest()?)
+}
+
 fn portable_jet_v1(procedure: &str, version: u16) -> bool {
     version == 1 && matches!(procedure, "jet.round_amounts" | "jet.period_end_timing")
 }
@@ -590,23 +631,38 @@ fn current_procedure_document() -> Result<Vec<u8>, Refusal> {
         .map_err(|error| invalid(format!("procedure registry: {error}")))
 }
 
+/// The full catalog with cash-flow v7, before or after jet.weekend_holiday.
+fn declares_solvency_v7(registry: &[u8; 32]) -> Result<bool, Refusal> {
+    if registry == &registry_digest()? {
+        return Ok(true);
+    }
+    let before_weekend_holiday = pre_weekend_holiday_registry_document()?.canonical_bytes();
+    Ok(registry == &pre_weekend_holiday_registry_digest()?
+        || issued_on_relation_index(registry, &current_procedure_document()?)?
+        || issued_on_relation_index(registry, &before_weekend_holiday)?
+        || published_canonical(registry, &before_weekend_holiday)?)
+}
+
 fn declares_intercompany_v3(registry: &[u8; 32]) -> Result<bool, Refusal> {
-    Ok(registry == &registry_digest()?
-        || registry == &pre_weekend_holiday_registry_digest()?
-        || published_canonical(
-            registry,
-            &pre_weekend_holiday_registry_document()?.canonical_bytes(),
-        )?
-        || registry == &solvency_v6_registry_digest()?
-        || published_canonical(registry, &pre_order_registry_document()?.canonical_bytes())?
+    if declares_solvency_v7(registry)? {
+        return Ok(true);
+    }
+    let before_order = pre_order_registry_document()?.canonical_bytes();
+    Ok(registry == &solvency_v6_registry_digest()?
+        || issued_on_relation_index(registry, &before_order)?
+        || published_canonical(registry, &before_order)?
         || registry
             == &raw_procedure_closure(pre_order_registry_text()?, published_foundations()[0]))
 }
 
 fn declares_kiting(registry: &[u8; 32]) -> Result<bool, Refusal> {
-    Ok(declares_intercompany_v3(registry)?
-        || registry == &intercompany_v2_registry_digest()?
-        || published_canonical(registry, &pre_intercompany_registry_document()?)?
+    if declares_intercompany_v3(registry)? {
+        return Ok(true);
+    }
+    let before_intercompany = pre_intercompany_registry_document()?;
+    Ok(registry == &intercompany_v2_registry_digest()?
+        || issued_on_relation_index(registry, &before_intercompany)?
+        || published_canonical(registry, &before_intercompany)?
         || registry
             == &raw_procedure_closure(
                 pre_intercompany_registry_text()?,
@@ -768,19 +824,13 @@ type ProcedureEpochVersions = (u16, u16, u16, u16, u16, u16, u16);
 /// Only these audited pairs of procedure and foundation documents are executable, with
 /// algorithm identities checked separately. Mixed epochs are never inferred.
 fn registry_versions(registry: &[u8; 32]) -> Result<Option<ProcedureEpochVersions>, Refusal> {
-    if registry == &registry_digest()?
-        || registry == &pre_weekend_holiday_registry_digest()?
-        || published_canonical(
-            registry,
-            &pre_weekend_holiday_registry_document()?.canonical_bytes(),
-        )?
-    {
+    if declares_solvency_v7(registry)? {
         return Ok(Some((2, 3, 3, 4, 2, 4, 7)));
     }
     if declares_kiting(registry)? {
         return Ok(Some((2, 3, 3, 4, 2, 4, 6)));
     }
-    if registry == &current_jet_v1_digest()? {
+    if binds_portable_jet_v1(registry)? {
         return Ok(Some((1, 2, 2, 3, 1, 2, 5)));
     }
     let epochs = [
@@ -859,22 +909,27 @@ fn registry_versions(registry: &[u8; 32]) -> Result<Option<ProcedureEpochVersion
 }
 
 fn canonical_registry_document(registry: &[u8; 32]) -> Result<Option<Vec<u8>>, Refusal> {
-    if registry == &registry_digest()? {
-        return current_procedure_document().map(Some);
+    let current = current_procedure_document()?;
+    if registry == &registry_digest()? || issued_on_relation_index(registry, &current)? {
+        return Ok(Some(current));
     }
     let before_weekend_holiday = pre_weekend_holiday_registry_document()?.canonical_bytes();
     if registry == &pre_weekend_holiday_registry_digest()?
+        || issued_on_relation_index(registry, &before_weekend_holiday)?
         || published_canonical(registry, &before_weekend_holiday)?
     {
         return Ok(Some(before_weekend_holiday));
     }
     let before_order = pre_order_registry_document()?.canonical_bytes();
-    if registry == &solvency_v6_registry_digest()? || published_canonical(registry, &before_order)?
+    if registry == &solvency_v6_registry_digest()?
+        || issued_on_relation_index(registry, &before_order)?
+        || published_canonical(registry, &before_order)?
     {
         return Ok(Some(before_order));
     }
     let intercompany = pre_intercompany_registry_document()?;
     if registry == &intercompany_v2_registry_digest()?
+        || issued_on_relation_index(registry, &intercompany)?
         || published_canonical(registry, &intercompany)?
     {
         return Ok(Some(intercompany));
@@ -900,7 +955,7 @@ fn canonical_registry_document(registry: &[u8; 32]) -> Result<Option<Vec<u8>>, R
         return Ok(Some(lookback));
     }
     let jet = retained_registry_document()?;
-    if published_canonical(registry, &jet)? || registry == &current_jet_v1_digest()? {
+    if published_canonical(registry, &jet)? || binds_portable_jet_v1(registry)? {
         return Ok(Some(jet));
     }
     for legacy_jet in [false, true] {
@@ -1336,7 +1391,7 @@ impl ProcedureCertificate {
             self.report.procedure.as_str(),
             "jet.round_amounts" | "jet.period_end_timing"
         );
-        if self.registry == current_jet_v1_digest()?
+        if binds_portable_jet_v1(&self.registry)?
             && !portable_jet_v1(&self.report.procedure, self.report.version)
             || canonical_registry_document(&self.registry)?.is_none()
             || self.report.procedure == "recon.intercompany"
@@ -1612,7 +1667,7 @@ impl ProcedureCertificate {
             ));
         }
         let current = registry_digest()?;
-        if self.registry == current_jet_v1_digest()?
+        if binds_portable_jet_v1(&self.registry)?
             && !portable_jet_v1(&self.report.procedure, self.report.version)
         {
             return Err(invalid(

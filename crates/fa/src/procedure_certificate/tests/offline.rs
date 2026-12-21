@@ -1322,6 +1322,105 @@ fn intermediate_foundations_admit_only_the_legacy_profiles_their_producers_issue
 }
 
 #[test]
+fn certificates_issued_on_the_relation_index_foundation_outlive_its_upgrade() {
+    // Printed by the build at dccfe82c while 1f854205 was the current pin.
+    let issued = [
+        (
+            current_procedure_document().unwrap(),
+            "9b743e85c56909cb4bb63962ba2ce6d53b19f0ef601c133d3e6fe44c59e68569",
+        ),
+        (
+            pre_weekend_holiday_registry_document()
+                .unwrap()
+                .canonical_bytes(),
+            "51ff7991d08ef8c0acc4c499ee051bdd1f461a97b6e19113c3b99a7fc5db2473",
+        ),
+        (
+            pre_order_registry_document().unwrap().canonical_bytes(),
+            "52905cb1ef14d965e2b85de6b4cc08334055345a797a2ae642ad3a1635c469e3",
+        ),
+        (
+            pre_intercompany_registry_document().unwrap(),
+            "08e5a0b74c0f1725acaa033195f272ac8eb4aa0ba1c1d2c7be6598295a9001ee",
+        ),
+        (
+            retained_registry_document().unwrap(),
+            "0b0dadae3580d990fca70a42f8e1deb9499f509892eef7d9b0ff20d1916d150e",
+        ),
+    ];
+    let mut f = Fixture::new(127);
+    f.post(31, "3000", "1000", 100_000, false);
+    let v2 = f.certify(&cutoff_request(&f, "jet.round_amounts", None));
+    let mut request = cutoff_request(&f, "jet.round_amounts", None);
+    request.version = Some(1);
+    let v1 = f.certify(&request);
+    let weekend = f.certify(&cutoff_request(&f, "jet.weekend", None));
+    for (index, (document, commitment)) in issued.iter().enumerate() {
+        let registry =
+            canonical_procedure_closure(document, RETAINED_RELATION_INDEX_FOUNDATION).unwrap();
+        assert_eq!(fgdb_crypto::Digest(registry).to_hex(), *commitment);
+        assert_eq!(
+            canonical_registry_document(&registry).unwrap().as_ref(),
+            Some(document)
+        );
+        assert_eq!(declares_intercompany_v3(&registry).unwrap(), index <= 2);
+        assert_eq!(declares_kiting(&registry).unwrap(), index <= 3);
+        let portable_v1 = index == 4;
+        for (certified, admitted) in [(&v2, !portable_v1), (&v1, portable_v1)] {
+            let mut retained = certified.certificate.clone();
+            retained.registry = registry;
+            reseal(&mut retained);
+            let decoded =
+                ProcedureCertificate::decode(&retained.canonical_bytes().unwrap()).unwrap();
+            let replayed = f
+                .book
+                .replay_procedure(&f.cx(), PRINCIPAL, &cap(&["read"]), &decoded)
+                .unwrap();
+            assert_eq!(decoded.check_offline_profile().is_ok(), admitted);
+            if admitted {
+                assert_eq!(replayed.unwrap(), certified.report, "inventory {index}");
+            } else {
+                assert_eq!(
+                    replayed.unwrap_err().code,
+                    crate::certificate::code::CERTIFICATE_INVALID
+                );
+            }
+        }
+        // The portable JET v1 inventory certifies its own two procedures only.
+        let mut other = weekend.certificate.clone();
+        other.registry = registry;
+        reseal(&mut other);
+        assert_eq!(other.request().is_ok(), !portable_v1);
+        assert_eq!(other.check_offline_profile().is_ok(), !portable_v1);
+    }
+    // No build on this foundation issued an older inventory or a raw closure.
+    for document in [
+        pre_kiting_registry_document().unwrap().canonical_bytes(),
+        pre_solvency_registry_document().unwrap().canonical_bytes(),
+        pre_lapping_metering_registry_document()
+            .unwrap()
+            .canonical_bytes(),
+        pre_lapping_registry_document().unwrap().canonical_bytes(),
+        legacy_lookback_registry_document().unwrap(),
+        layering_v2_registry_document(false).unwrap(),
+        layering_v2_registry_document(true).unwrap(),
+    ] {
+        let mixed =
+            canonical_procedure_closure(&document, RETAINED_RELATION_INDEX_FOUNDATION).unwrap();
+        assert_eq!(registry_versions(&mixed).unwrap(), None);
+        assert_eq!(canonical_registry_document(&mixed).unwrap(), None);
+    }
+    for text in [
+        PROCEDURE_REGISTRIES[0].1,
+        pre_order_registry_text().unwrap(),
+        pre_intercompany_registry_text().unwrap(),
+    ] {
+        let raw = raw_procedure_closure(text, RETAINED_RELATION_INDEX_FOUNDATION);
+        assert_eq!(registry_versions(&raw).unwrap(), None);
+    }
+}
+
+#[test]
 fn effective_cutoffs_replay_before_reversal_liveness_at_the_original_known_at() {
     for (seed, id) in [(122, "jet.round_amounts"), (123, "jet.period_end_timing")] {
         let mut f = Fixture::new(seed);

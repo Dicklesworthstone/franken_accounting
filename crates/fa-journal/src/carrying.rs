@@ -55,6 +55,7 @@ use crate::evidence::{DocumentRecord, Storage, document_vid};
 use crate::fx::{FxLawId, FxRateDocument, FxRatePurpose, RATE_DOCUMENT_KIND};
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
+use crate::rows::ScalarReads as _;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CarryingOpenItem {
@@ -1098,11 +1099,11 @@ fn draft_source_entry<V: Vfs + Clone>(
     let result = (|| {
         if txn.vertex_has_label(db, vid, label::ENTRY)? != Some(true)
             || !matches!(
-                txn.vertex_property(db, vid, property::BOOK_ID)?,
+                txn.vertex_scalar(db, vid, property::BOOK_ID)?,
                 Some(CanonicalScalar::Bytes(value)) if value.as_slice() == book.book_id.0
             )
             || !matches!(
-                txn.vertex_property(db, vid, property::CLASS)?,
+                txn.vertex_scalar(db, vid, property::CLASS)?,
                 Some(CanonicalScalar::Int(tag))
                     if u16::try_from(tag).ok().is_some_and(|tag| EntryClass(tag).carries_open_items())
             )

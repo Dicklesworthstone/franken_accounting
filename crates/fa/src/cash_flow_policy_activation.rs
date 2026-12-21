@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 
 use asupersync::fs::Vfs;
 use fa_journal::outcome;
+use fa_journal::rows::ScalarReads as _;
 use fa_journal::{BookContext, KernelError, Refusal};
 use fa_model::cash_flow_policy::CASH_FLOW_POLICY_ACTIVATION_REASON;
 use fa_model::limits::{
@@ -620,9 +621,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             .map_err(KernelError::from)?;
         if present.is_some()
             && (present != Some(true)
-                || txn
-                    .vertex_property(&self.db, evid, property::CLASS)
-                    .map_err(KernelError::from)?
+                || txn.vertex_scalar(&self.db, evid, property::CLASS)?
                     != Some(CanonicalScalar::Int(i64::from(
                         EntryClass::POLICY_CONTROL.0,
                     ))))

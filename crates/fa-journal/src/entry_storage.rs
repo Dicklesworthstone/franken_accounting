@@ -15,7 +15,7 @@ use fgdb_types::{CanonicalScalar, CommitSeq, QueryCx, VId};
 
 use crate::object::{self, ObjectKind};
 use crate::refusal::KernelError;
-use crate::rows::{bytes, prop, scalar_bytes};
+use crate::rows::{bytes, prop, same_props, scalar_bytes};
 
 /// An Entry manifest remains identifiable if a corrupt writer removes the
 /// Entry label. Recognition is not authentication of its body or authority.
@@ -141,10 +141,10 @@ pub fn stored_mirrors(entry: &Entry) -> Result<Vec<(PropertyKeyId, CanonicalScal
 /// entries predate fragmentation and need not be rewritten to remain valid.
 pub fn mirrors_match(row: &VertexRow, entry: &Entry) -> Result<bool, KernelError> {
     let canonical = entry_mirrors(entry)?;
-    if row.props == canonical {
+    if same_props(&row.props, &canonical) {
         return Ok(true);
     }
-    Ok(row.props == stored_mirrors(entry)?)
+    Ok(same_props(&row.props, &stored_mirrors(entry)?))
 }
 
 /// Match the payload property without rejecting additional index mirrors.

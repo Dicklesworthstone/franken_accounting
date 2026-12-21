@@ -21,7 +21,7 @@ use fgdb_types::{CanonicalScalar, CommitSeq, EId, VId};
 
 use crate::genesis::BookContext;
 use crate::refusal::KernelError;
-use crate::rows::{edge_id, leg_vid, mantissa_scalar, prop};
+use crate::rows::{edge_id, leg_vid, mantissa_scalar, prop, same_props};
 
 /// A complete comparison of the stored leg projections with a journal prefix.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -373,7 +373,7 @@ pub fn verify_projections<V: asupersync::fs::Vfs + Clone>(
                 if stored.entry.relation != expected.relation
                     || stored.entry.src != expected.src
                     || stored.entry.dst != expected.dst
-                    || stored.props != expected.props
+                    || !same_props(&stored.props, &expected.props)
                 {
                     report.drift.push(format!(
                         "entry {:032x} leg {}: {} edge {:032x} has different endpoints or properties",

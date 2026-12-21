@@ -66,7 +66,7 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{book_root, prop, scalar_bytes};
+use crate::rows::{ScalarReads, book_root, prop, same_props, scalar_bytes};
 
 /// The kernel's refusal for a policy denial: code, exit, message, cite and
 /// fix exactly as fa-policy decided them.
@@ -170,7 +170,7 @@ pub fn epoch_witness<V: asupersync::fs::Vfs + Clone>(
     txn: &WriteTxn,
     db: &Database<V>,
 ) -> Result<u64, KernelError> {
-    let scalar = txn.vertex_property(db, book_root(), property::SECURITY_POLICY_EPOCH)?;
+    let scalar = txn.vertex_scalar(db, book_root(), property::SECURITY_POLICY_EPOCH)?;
     epoch_from(scalar.as_ref())
 }
 
@@ -1863,7 +1863,7 @@ pub async fn activate_policy<V: asupersync::fs::Vfs + Clone>(
     }
     // The witnessed scalar is the compare-and-set's expectation (absent on
     // a book that never activated a policy).
-    let witnessed = txn.vertex_property(db, book_root(), property::SECURITY_POLICY_EPOCH)?;
+    let witnessed = txn.vertex_scalar(db, book_root(), property::SECURITY_POLICY_EPOCH)?;
     let epoch = epoch_from(witnessed.as_ref())?;
     let preparer = Party::for_capability(proposal.principal_ref, &req.capability);
     if let Err(r) = authorize_approvals(
@@ -2557,7 +2557,7 @@ pub fn entry_in_scope_by_metadata<V: asupersync::fs::Vfs + Clone>(
     // guards must still exclude an entry with an unreadable payload (or an
     // absent class mirror) without observing or validating that payload.
     let class = if capability.classes().is_some() {
-        let class = match txn.vertex_property(db, vid, property::CLASS)? {
+        let class = match txn.vertex_scalar(db, vid, property::CLASS)? {
             Some(CanonicalScalar::Int(tag)) => u16::try_from(tag)
                 .ok()
                 .map(EntryClass)
@@ -2576,7 +2576,7 @@ pub fn entry_in_scope_by_metadata<V: asupersync::fs::Vfs + Clone>(
     } else {
         None
     };
-    let day = match txn.vertex_property(db, vid, property::FA_EFFECTIVE_DAY)? {
+    let day = match txn.vertex_scalar(db, vid, property::FA_EFFECTIVE_DAY)? {
         Some(CanonicalScalar::Int(d)) => {
             Some(DateDay(i32::try_from(d).map_err(|_| {
                 KernelError::Corrupt(format!("entry _fa_effective_day {d}"))
@@ -2589,7 +2589,7 @@ pub fn entry_in_scope_by_metadata<V: asupersync::fs::Vfs + Clone>(
             // Period-scoped entry missing its mirror remains corrupt.
             let mirror_class = match class {
                 Some(class) => class,
-                None => match txn.vertex_property(db, vid, property::CLASS)? {
+                None => match txn.vertex_scalar(db, vid, property::CLASS)? {
                     Some(CanonicalScalar::Int(tag)) => u16::try_from(tag)
                         .ok()
                         .map(EntryClass)
@@ -2630,7 +2630,7 @@ pub fn entry_in_scope_by_metadata<V: asupersync::fs::Vfs + Clone>(
     let mut leg_for_targets: Vec<Vec<(Option<u32>, VId)>> = Vec::new();
     for ordinal in 0..=u16::MAX {
         let leg = crate::rows::leg_vid(vid, ordinal);
-        match txn.vertex_property(db, leg, property::ACCOUNT_REF)? {
+        match txn.vertex_scalar(db, leg, property::ACCOUNT_REF)? {
             None => break,
             Some(CanonicalScalar::Bytes(b)) => {
                 let raw: [u8; 16] = b.as_slice().try_into().map_err(|_| {
@@ -2671,7 +2671,7 @@ fn leg_for_metadata<V: asupersync::fs::Vfs + Clone>(
 ) -> Result<Vec<(Option<u32>, VId)>, KernelError> {
     let mut targets = Vec::new();
     for target in txn.neighbours(db, leg, relation::FOR)? {
-        let dim_id = match txn.vertex_property(db, target, property::DIMENSION_ID)? {
+        let dim_id = match txn.vertex_scalar(db, target, property::DIMENSION_ID)? {
             Some(CanonicalScalar::Int(id)) => u32::try_from(id).ok(),
             _ => None,
         };
@@ -2914,7 +2914,7 @@ fn read_selected_entry_at_head<V: asupersync::fs::Vfs + Clone>(
                         // Read only the scalar target, as in witness_named_key.
                         // Leave the claim and batch member payloads unopened.
                         let Some(CanonicalScalar::Bytes(bytes)) =
-                            txn.vertex_property(db, outcome, property::TARGET_REF)?
+                            txn.vertex_scalar(db, outcome, property::TARGET_REF)?
                         else {
                             return Ok(None);
                         };
@@ -3099,12 +3099,12 @@ fn scoped_entry_metadata<V: asupersync::fs::Vfs + Clone>(
     if txn.vertex_has_label(db, vid, label::ENTRY)? != Some(true) {
         return Ok(None);
     }
-    if !matches!(txn.vertex_property(db, vid, property::BOOK_ID)?,
+    if !matches!(txn.vertex_scalar(db, vid, property::BOOK_ID)?,
         Some(CanonicalScalar::Bytes(bytes)) if bytes.as_slice() == book.book_id.0)
     {
         return Ok(None);
     }
-    let Some(CanonicalScalar::Int(tag)) = txn.vertex_property(db, vid, property::CLASS)? else {
+    let Some(CanonicalScalar::Int(tag)) = txn.vertex_scalar(db, vid, property::CLASS)? else {
         return Ok(None);
     };
     let Some(class) = u16::try_from(tag)
@@ -3117,7 +3117,7 @@ fn scoped_entry_metadata<V: asupersync::fs::Vfs + Clone>(
     if fa_policy::require_class(capability, Some(class)).is_err() {
         return Ok(None);
     }
-    let day = match txn.vertex_property(db, vid, property::FA_EFFECTIVE_DAY)? {
+    let day = match txn.vertex_scalar(db, vid, property::FA_EFFECTIVE_DAY)? {
         Some(CanonicalScalar::Int(day)) => match i32::try_from(day) {
             Ok(day) => Some(DateDay(day)),
             Err(_) => return Ok(None),
@@ -3140,8 +3140,7 @@ fn scoped_entry_metadata<V: asupersync::fs::Vfs + Clone>(
         if txn.vertex_has_label(db, leg, label::LEG)? != Some(true) {
             return Ok(None);
         }
-        let Some(CanonicalScalar::Int(ordinal)) =
-            txn.vertex_property(db, leg, property::ORDINAL)?
+        let Some(CanonicalScalar::Int(ordinal)) = txn.vertex_scalar(db, leg, property::ORDINAL)?
         else {
             return Ok(None);
         };
@@ -3158,7 +3157,7 @@ fn scoped_entry_metadata<V: asupersync::fs::Vfs + Clone>(
             return Ok(None);
         }
         let Some(CanonicalScalar::Bytes(bytes)) =
-            txn.vertex_property(db, leg, property::ACCOUNT_REF)?
+            txn.vertex_scalar(db, leg, property::ACCOUNT_REF)?
         else {
             return Ok(None);
         };
@@ -3181,7 +3180,7 @@ fn scoped_entry_metadata<V: asupersync::fs::Vfs + Clone>(
     let next = crate::rows::leg_vid(vid, next_ordinal);
     if txn.vertex_has_label(db, next, label::LEG)? == Some(true)
         || txn
-            .vertex_property(db, next, property::ACCOUNT_REF)?
+            .vertex_scalar(db, next, property::ACCOUNT_REF)?
             .is_some()
     {
         return Ok(None);
@@ -3484,7 +3483,7 @@ fn recorded_capability_event<V: asupersync::fs::Vfs + Clone>(
     let (stored, _) = crate::post::entry_of(row)?;
     if row.vid != expected_vid
         || row.labels != vec![label::ENTRY]
-        || row.props != entry_mirrors(&stored)?
+        || !same_props(&row.props, &entry_mirrors(&stored)?)
         || stored.proposal.book_id != book.book_id
         || stored.proposal.branch_id != Id128::TRUNK
         || stored.proposal.class != EntryClass::POLICY_CONTROL
@@ -3806,7 +3805,7 @@ fn issued_here(
         }
     };
     if row.labels.as_slice() != [label::ENTRY]
-        || row.props != entry_mirrors(&entry)?
+        || !same_props(&row.props, &entry_mirrors(&entry)?)
         || entry.proposal.principal_ref != capability.issuer()
         || !entry
             .approvals

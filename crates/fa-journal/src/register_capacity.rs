@@ -24,6 +24,7 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, MarkerRef, VId};
 
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
+use crate::rows::ScalarReads as _;
 
 type PendingCounts = BTreeMap<String, usize>;
 type PendingOrigin = (fa_time::DateDay, Option<String>);
@@ -922,7 +923,7 @@ fn fits<V: asupersync::fs::Vfs + Clone>(
         // These are the same full-row and state point witnesses that
         // visible_in retains in the literal path. A staged transition or
         // changed body must be judged by that path, never stale totals.
-        let state = txn.vertex_property(db, run, property::STATE)?;
+        let state = txn.vertex_scalar(db, run, property::STATE)?;
         if current.labels != expected.labels
             || current.props != expected.props
             || current.created_at != expected.created_at

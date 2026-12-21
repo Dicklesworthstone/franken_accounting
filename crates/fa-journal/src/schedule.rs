@@ -73,9 +73,9 @@ use crate::limit::{self, LimitCell, LimitScope, Movement};
 use crate::policy;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{
-    AccountRow, applied_witness, book_root, edge_id, leg_vid, prop, reversal_vid, scalar_bytes,
-    scalar_text, schedule_cancel_vid, schedule_cursor_vid, schedule_vid, state_from_scalar,
-    system_principal,
+    AccountRow, ScalarReads, applied_witness, book_root, edge_id, leg_vid, prop, reversal_vid,
+    scalar_bytes, scalar_text, schedule_cancel_vid, schedule_cursor_vid, schedule_vid,
+    state_from_scalar, system_principal,
 };
 use crate::sweep::{
     CellRun, Cursor, SweepRequest, Tick, admit_sweep, conflict, corroborated_at_head,
@@ -869,7 +869,7 @@ fn inherited_valuation<V: asupersync::fs::Vfs + Clone>(
     if original.base_totals.is_none() {
         return Ok(Ok(()));
     }
-    let spec = match txn.vertex_property(db, book_root(), property::FA_PAYLOAD)? {
+    let spec = match txn.vertex_scalar(db, book_root(), property::FA_PAYLOAD)? {
         Some(CanonicalScalar::Bytes(payload)) => {
             crate::genesis::BookSpec::decode(payload.as_slice())?
         }
@@ -1587,7 +1587,7 @@ pub async fn sweep_reversals_batch<V: asupersync::fs::Vfs + Clone>(
         txn.abort();
         return Ok(Err(conflict("the sweep's tick", "a tick committed")));
     }
-    let witnessed_cursor = txn.vertex_property(db, book_root(), property::SCHEDULE_CURSOR)?;
+    let witnessed_cursor = txn.vertex_scalar(db, book_root(), property::SCHEDULE_CURSOR)?;
     let epoch = policy::epoch_witness(&txn, db)?;
     let tick_row = txn
         .vertex(db, tick.entry)?
@@ -1610,7 +1610,7 @@ pub async fn sweep_reversals_batch<V: asupersync::fs::Vfs + Clone>(
             )));
         }
         let pvid = period_vid(&book.calendar.id, &s.period);
-        let state = state_from_scalar(txn.vertex_property(db, pvid, property::STATE)?.as_ref())
+        let state = state_from_scalar(txn.vertex_scalar(db, pvid, property::STATE)?.as_ref())
             .ok_or_else(|| KernelError::Corrupt(format!("period `{}` state mirror", s.period)))?;
         match mint(
             &mut txn,

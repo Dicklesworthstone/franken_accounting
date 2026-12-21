@@ -59,7 +59,9 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 use crate::genesis::{BookContext, UnitPolicy};
 use crate::policy::{capability_witness, refusal as denial, steward};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{AccountRow, PeriodRow, bytes, edge_id, prop, scalar_bytes, scalar_text};
+use crate::rows::{
+    AccountRow, PeriodRow, ScalarReads, bytes, edge_id, prop, scalar_bytes, scalar_text,
+};
 
 /// Canonical bytes of an engagement profile (extension 17): `u16 version ‖
 /// book_id[16] ‖ str engagement ‖ u8 kind ‖ u128 firm_principal ‖ list(str
@@ -1869,7 +1871,7 @@ pub async fn propose_adjustment<V: asupersync::fs::Vfs + Clone>(
     // first makes this a first-committer conflict, so the record's states
     // always say whether it was added after completion.
     let Some(state) =
-        EngagementState::from_scalar(txn.vertex_property(db, vid, property::STATE)?.as_ref())
+        EngagementState::from_scalar(txn.vertex_scalar(db, vid, property::STATE)?.as_ref())
     else {
         txn.abort();
         return Err(KernelError::Corrupt(format!(
@@ -1898,7 +1900,7 @@ pub async fn propose_adjustment<V: asupersync::fs::Vfs + Clone>(
     }
     // Property-granular point read: a concurrent proposal that takes this
     // number first makes this transaction a first-committer conflict.
-    let read_next = txn.vertex_property(db, vid, property::ORDINAL)?;
+    let read_next = txn.vertex_scalar(db, vid, property::ORDINAL)?;
     let ordinal = next_of(read_next.as_ref(), vid)?;
     let Some(after) = ordinal.checked_add(1) else {
         txn.abort();
@@ -2219,7 +2221,7 @@ pub async fn decide_adjustment<V: asupersync::fs::Vfs + Clone>(
             }),
         );
     }
-    let read_state = txn.vertex_property(db, pvid, property::STATE)?;
+    let read_state = txn.vertex_scalar(db, pvid, property::STATE)?;
     match AdjustmentState::from_scalar(read_state.as_ref()) {
         Some(AdjustmentState::Proposed) => {}
         Some(state) => {
@@ -2353,14 +2355,11 @@ pub async fn decide_adjustment<V: asupersync::fs::Vfs + Clone>(
         // proposal of the engagement. Each other proposal's state is a
         // point-read witness, so a concurrent booking of the same entry
         // conflicts at commit (first committer wins).
-        let next = next_of(
-            txn.vertex_property(db, vid, property::ORDINAL)?.as_ref(),
-            vid,
-        )?;
+        let next = next_of(txn.vertex_scalar(db, vid, property::ORDINAL)?.as_ref(), vid)?;
         let seq = db.frontier()?;
         for other in (1..next).filter(|other| *other != ordinal) {
             let ovid = proposed_adjustment_vid(book.book_id, engagement, other);
-            let state = txn.vertex_property(db, ovid, property::STATE)?;
+            let state = txn.vertex_scalar(db, ovid, property::STATE)?;
             if AdjustmentState::from_scalar(state.as_ref()) == Some(AdjustmentState::Booked)
                 && decision_of(db, ovid, seq)?.is_some_and(|d| d.decision == decision)
             {
@@ -2525,7 +2524,7 @@ pub async fn file_workpaper<V: asupersync::fs::Vfs + Clone>(
     }
     // A point read of the state: a completion that commits first makes this
     // a first-committer conflict, so the record says which side it is on.
-    let read_state = txn.vertex_property(db, vid, property::STATE)?;
+    let read_state = txn.vertex_scalar(db, vid, property::STATE)?;
     let Some(state) = EngagementState::from_scalar(read_state.as_ref()) else {
         txn.abort();
         return Err(KernelError::Corrupt(format!(
@@ -2720,7 +2719,7 @@ pub async fn file_finding<V: asupersync::fs::Vfs + Clone>(
         txn.abort();
         return Ok(Err(unknown(engagement)));
     }
-    let read_state = txn.vertex_property(db, vid, property::STATE)?;
+    let read_state = txn.vertex_scalar(db, vid, property::STATE)?;
     let Some(state) = EngagementState::from_scalar(read_state.as_ref()) else {
         txn.abort();
         return Err(KernelError::Corrupt(format!(
@@ -2956,7 +2955,7 @@ pub async fn complete_documentation<V: asupersync::fs::Vfs + Clone>(
             }),
         );
     }
-    let read_state = txn.vertex_property(db, vid, property::STATE)?;
+    let read_state = txn.vertex_scalar(db, vid, property::STATE)?;
     match EngagementState::from_scalar(read_state.as_ref()) {
         Some(EngagementState::Open) => {}
         Some(EngagementState::DocumentationComplete) => {
@@ -3165,7 +3164,7 @@ pub async fn carry_forward_qualified<V: asupersync::fs::Vfs + Clone>(
     };
     // A point read of the state, as for File: a completion that commits
     // first makes this a first-committer conflict.
-    let read_state = txn.vertex_property(db, vid, property::STATE)?;
+    let read_state = txn.vertex_scalar(db, vid, property::STATE)?;
     let Some(state) = EngagementState::from_scalar(read_state.as_ref()) else {
         txn.abort();
         return Err(KernelError::Corrupt(format!(

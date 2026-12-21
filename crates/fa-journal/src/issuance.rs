@@ -58,7 +58,7 @@ use crate::evidence::{document_vid, drift, hex, verify_row};
 use crate::genesis::BookContext;
 use crate::policy::{self, capability_witness, refusal as denial, steward};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{bytes, edge_id, scalar_bytes, scalar_text};
+use crate::rows::{bytes, edge_id, same_props, scalar_bytes, scalar_text};
 
 /// Canonical bytes of an issuance (extension 15): `u16 version ‖ book_id[16]
 /// ‖ str period ‖ u32 ordinal ‖ [32] definition_digest ‖ str definition_name
@@ -960,7 +960,7 @@ pub(crate) fn record_of_at<V: asupersync::fs::Vfs + Clone>(
     })?;
     if issuance.vid() != vid
         || issuance.book_id != book.book_id
-        || row.props != issuance_properties(&issuance)?
+        || !same_props(&row.props, &issuance_properties(&issuance)?)
         || !crate::outcome::original(db, &row)?
     {
         return Err(KernelError::Corrupt(format!(

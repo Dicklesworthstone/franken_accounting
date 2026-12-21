@@ -17,7 +17,7 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
 use crate::limit::{BalanceLimit, LimitCell, LimitScope, limit_cell_vid, period_cell_vid};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{book_root, bytes, edge_id, scalar_bytes, scalar_text};
+use crate::rows::{ScalarReads, book_root, bytes, edge_id, scalar_bytes, scalar_text};
 
 /// What the kernel knows about an open book; the facade holds it.
 #[derive(Clone, Debug)]
@@ -712,7 +712,7 @@ pub(crate) fn opening_date_in<V: asupersync::fs::Vfs + Clone>(
     txn: &fgdb::WriteTxn,
     db: &Database<V>,
 ) -> Result<Option<DateDay>, KernelError> {
-    match txn.vertex_property(db, book_root(), property::FA_PAYLOAD)? {
+    match txn.vertex_scalar(db, book_root(), property::FA_PAYLOAD)? {
         Some(CanonicalScalar::Bytes(b)) => Ok(BookSpec::decode(b.as_slice())?.opening_date),
         other => Err(KernelError::Corrupt(format!("book._fa_payload: {other:?}"))),
     }

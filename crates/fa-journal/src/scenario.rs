@@ -55,7 +55,7 @@ use crate::evidence::document_vid;
 use crate::genesis::BookContext;
 use crate::policy::{capability_witness, refusal as denial, steward};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{bytes, edge_id, prop, scalar_bytes, scalar_text};
+use crate::rows::{ScalarReads, bytes, edge_id, prop, scalar_bytes, scalar_text};
 
 /// Canonical bytes of a scenario body: `u16 version ‖ book_id[16] ‖ str
 /// name ‖ u128 owner_principal ‖ u64 fork_at ‖ bool has_from ‖ [i32
@@ -727,8 +727,9 @@ fn witness_open<V: asupersync::fs::Vfs + Clone>(
         )));
     }
     let body = scenario_row_body(&row)?;
-    let state = ScenarioState::from_scalar(txn.vertex_property(db, vid, property::STATE)?.as_ref())
-        .ok_or_else(|| KernelError::Corrupt(format!("scenario {:032x} state mirror", vid.0)))?;
+    let state =
+        ScenarioState::from_scalar(txn.vertex_scalar(db, vid, property::STATE)?.as_ref())
+            .ok_or_else(|| KernelError::Corrupt(format!("scenario {:032x} state mirror", vid.0)))?;
     if state != ScenarioState::Open {
         return Ok(Err(not_open(&body, state)));
     }

@@ -23,7 +23,9 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 use crate::chart::{admit_schema_change, schema_control_proposal};
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, Why, code, exit};
-use crate::rows::{AccountRow, book_root, bytes, edge_id, prop, scalar_bytes, scalar_text, text};
+use crate::rows::{
+    AccountRow, book_root, bytes, edge_id, prop, same_props, scalar_bytes, scalar_text, text,
+};
 
 pub const SCHEMA_CHANGE_NATIVE_SUBLEDGER: u16 = 15;
 const FORMAT: &[u8] = b"fa:native-subledger:v1";
@@ -183,7 +185,7 @@ fn declared(row: &VertexRow, book: &BookContext) -> Result<NativeSubledger, Kern
             &entry.proposal.principal_ref.0.to_le_bytes(),
             &entry.proposal.idempotency_key,
         ) != row.vid
-        || entry_mirrors(&entry)? != row.props
+        || !same_props(&row.props, &entry_mirrors(&entry)?)
     {
         return Err(corrupt(
             "registration control identity, coordinate, or mirrors differ",
@@ -261,7 +263,7 @@ fn validate_projection(
     if row.vid != record.vid
         || row.labels != vec![label::SUBLEDGER]
         || row.created_at != record.recorded_at
-        || row.props != projection(book, record)?
+        || !same_props(&row.props, &projection(book, record)?)
     {
         return Err(corrupt(
             "subledger projection differs from its immutable registration",
@@ -555,7 +557,7 @@ pub async fn create_native_subledger<V: Vfs + Clone>(
         }
         let stored = crate::entry_storage::decode_at(db, &row, db.frontier()?)?;
         if row.labels.as_slice() != [label::ENTRY]
-            || row.props != entry_mirrors(&stored)?
+            || !same_props(&row.props, &entry_mirrors(&stored)?)
             || !stored.approvals.is_empty()
             || stored.plan_certificate.is_some()
             || !crate::outcome::verify_control_recorded(db, &row, &stored)?

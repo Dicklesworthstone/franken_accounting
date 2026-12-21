@@ -20,7 +20,7 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 use super::{ImportRecorded, RunReceipt, receipt_of, stored_entry, verify_receipt_in};
 use crate::evidence::{Document, Storage, doc_commit, document_oid, document_vid, verify_row};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{edge_id, prop, scalar_bytes};
+use crate::rows::{edge_id, prop, same_props, scalar_bytes};
 
 const IMPORT_MAGIC: &[u8; 14] = b"FA-BANK-IMPORT";
 const IMPORT_MINOR: u16 = 0;
@@ -471,7 +471,10 @@ impl BankStatementLink {
         };
         let expected = self.payload_version(major)?;
         Ok(row.labels.as_slice() == [label::BANK_STATEMENT_LINK]
-            && row.props == link_properties(self.manifest.book_id, major, expected)?)
+            && same_props(
+                &row.props,
+                &link_properties(self.manifest.book_id, major, expected)?,
+            ))
     }
 }
 

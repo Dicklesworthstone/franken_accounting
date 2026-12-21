@@ -23,7 +23,8 @@ use crate::limit::{LimitCell, LimitScope, period_cell_vid};
 use crate::policy;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
 use crate::rows::{
-    AccountRow, PeriodRow, book_root, bytes, edge_id, kind_tag, scalar_bytes, scalar_text,
+    AccountRow, PeriodRow, book_root, bytes, edge_id, kind_tag, same_props, scalar_bytes,
+    scalar_text,
 };
 
 /// Additive SchemaChange subkind; independent of the ControlPayload tag.
@@ -259,7 +260,7 @@ pub fn declared_creation(
             "control identity, scope or declaration disagrees with the birth law",
         ));
     }
-    if row.props != entry_mirrors(&entry)? {
+    if !same_props(&row.props, &entry_mirrors(&entry)?) {
         return Err(corrupt(
             "control mirrors disagree with its canonical payload",
         ));

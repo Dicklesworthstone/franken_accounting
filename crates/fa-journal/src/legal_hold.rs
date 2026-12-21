@@ -63,7 +63,7 @@ use crate::evidence::{document_vid, drift, hex, verify_row};
 use crate::genesis::BookContext;
 use crate::policy::{authorize_approvals, capability_witness, epoch_witness, refusal, steward};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{book_root, edge_id, prop, scalar_bytes};
+use crate::rows::{book_root, edge_id, prop, same_props, scalar_bytes};
 use crate::sweep::decode_entry;
 
 pub mod party_scope;
@@ -820,7 +820,7 @@ fn placed_or_conflict<V: asupersync::fs::Vfs + Clone>(
     }
     let stored = decode_entry(row)?;
     if row.labels.as_slice() != [label::ENTRY]
-        || row.props != entry_mirrors(&stored)?
+        || !same_props(&row.props, &entry_mirrors(&stored)?)
         || !crate::outcome::verify_hold_recorded(db, row, &stored)?
     {
         return Ok(Err(conflict()));
@@ -1423,7 +1423,7 @@ pub async fn release_legal_hold<V: asupersync::fs::Vfs + Clone>(
     let source = decode_entry(&hold_row)?;
     if source.proposal.book_id != book.book_id
         || hold_row.labels.as_slice() != [label::ENTRY]
-        || hold_row.props != entry_mirrors(&source)?
+        || !same_props(&hold_row.props, &entry_mirrors(&source)?)
         || !crate::outcome::verify_hold_recorded(db, &hold_row, &source)?
     {
         txn.abort();
@@ -1543,7 +1543,7 @@ fn released_or_refused<V: asupersync::fs::Vfs + Clone>(
     }
     let stored = decode_entry(row)?;
     if row.labels.as_slice() != [label::ENTRY]
-        || row.props != entry_mirrors(&stored)?
+        || !same_props(&row.props, &entry_mirrors(&stored)?)
         || stored.proposal.book_id != book.book_id
         || !matches!(hold_event(&stored)?, Some((Scope::Release(target), _)) if target == hold)
         || !crate::outcome::verify_hold_recorded(db, row, &stored)?

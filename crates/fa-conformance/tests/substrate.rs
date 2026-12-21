@@ -2463,7 +2463,7 @@ mod forensic_semantics {
         // changed. The catalog must refuse to execute it under a later law.
         assert!(matches!(
             build_version(SolvencyCashFlowTest::ID, 4, Params::defaults(SolvencyCashFlowTest::ID).unwrap(), Inputs::default()),
-            Err(LanternError::Version { procedure, code: 4, registry: 6 }) if procedure == SolvencyCashFlowTest::ID
+            Err(LanternError::Version { procedure, code: 4, registry: 7 }) if procedure == SolvencyCashFlowTest::ID
         ));
         let cash_flow = run(&retained, SolvencyCashFlowTest::ID, 5);
         let cash_flow_v6 = run(&retained, SolvencyCashFlowTest::ID, 6);

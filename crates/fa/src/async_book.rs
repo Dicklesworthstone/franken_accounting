@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use asupersync::fs::{Vfs, VfsFile};
 use fa_journal::blob::DurableDirectory;
+use fa_journal::rows::ScalarReads as _;
 use fa_journal::{BookContext, BookSpec, KernelError};
 use fa_model::{Erasable, SealKey, SymbolTable};
 use fgdb::Database;
@@ -485,12 +486,8 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 txn.abort();
                 return Ok(None);
             }
-            let book_id = txn
-                .vertex_property(db, vid, property::BOOK_ID)
-                .map_err(KernelError::from)?;
-            let digest = txn
-                .vertex_property(db, vid, property::FA_DIGEST)
-                .map_err(KernelError::from)?;
+            let book_id = txn.vertex_scalar(db, vid, property::BOOK_ID)?;
+            let digest = txn.vertex_scalar(db, vid, property::FA_DIGEST)?;
             txn.abort();
             let malformed = || {
                 BookError::Kernel(KernelError::Corrupt(

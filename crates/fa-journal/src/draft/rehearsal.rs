@@ -16,6 +16,7 @@ use fgdb_types::{CommitSeq, EId};
 
 use super::*;
 use crate::batch::BatchPosted;
+use crate::rows::same_props;
 use crate::scratch::SeqMap;
 
 mod sequence;
@@ -286,7 +287,7 @@ fn verify_mirrors<V: Vfs + Clone>(
                             || seq != source.open.recorded_at
                             || coordinate.relation != relation::IN_CASE
                             || labels.as_slice() != [label::DRAFT_SET]
-                            || props != &expected_props
+                            || !same_props(props, &expected_props)
                             || valid_time.is_some()
                         {
                             return Err(corrupt("DraftSet differs from its canonical Open birth"));
@@ -368,7 +369,7 @@ fn verify_mirrors<V: Vfs + Clone>(
         || row.created_at != source.open.recorded_at
         || row.retired_at.is_some()
         || row.labels.as_slice() != [label::DRAFT_SET]
-        || row.props != expected_props
+        || !same_props(&row.props, &expected_props)
         || edge_births.len() != expected_edges.len()
     {
         return Err(corrupt(

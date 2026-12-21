@@ -42,7 +42,7 @@ use crate::fx::{FxLawId, FxRateDocument, FxRatePurpose, RATE_DOCUMENT_KIND, RATE
 use crate::genesis::{BookContext, BookSpec, UnitPolicy};
 use crate::op_witness::vertices_at;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{AccountRow, PeriodRow, book_root, bytes};
+use crate::rows::{AccountRow, PeriodRow, ScalarReads, book_root, bytes};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FxRevaluationRequest {
@@ -1758,7 +1758,7 @@ pub(crate) fn validate_post<V: Vfs + Clone>(
         }
         let _rate = txn.vertex(db, document_vid(&basis.rate_document))?;
         let _routes = txn.vertex(db, basis.routes_entry)?;
-        let _root = txn.vertex_property(db, book_root(), property::FA_PAYLOAD)?;
+        let _root = txn.vertex_scalar(db, book_root(), property::FA_PAYLOAD)?;
         Ok(Ok(()))
     })
 }

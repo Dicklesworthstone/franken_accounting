@@ -51,7 +51,7 @@ use crate::evidence::{document_vid, drift, hex, verify_row};
 use crate::genesis::BookContext;
 use crate::policy::{capability_witness, refusal as denial, steward};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{bytes, edge_id, prop, scalar_bytes, scalar_text};
+use crate::rows::{ScalarReads, bytes, edge_id, prop, scalar_bytes, scalar_text};
 
 /// Canonical bytes of a profile: `u16 version ‖ book_id[16] ‖ str matter ‖
 /// str bates_prefix ‖ u64 first_bates ‖ u8 load_file_format ‖ opt oid
@@ -1124,7 +1124,7 @@ pub async fn produce<V: asupersync::fs::Vfs + Clone>(
     }
     // Property-granular point reads: a concurrent production that moves
     // `next_bates` first makes this transaction a first-committer conflict.
-    if ProductionState::from_scalar(txn.vertex_property(db, vid, property::STATE)?.as_ref())
+    if ProductionState::from_scalar(txn.vertex_scalar(db, vid, property::STATE)?.as_ref())
         != Some(ProductionState::Open)
     {
         txn.abort();
@@ -1133,7 +1133,7 @@ pub async fn produce<V: asupersync::fs::Vfs + Clone>(
             vid.0
         )));
     }
-    let read_next = txn.vertex_property(db, vid, property::NEXT_BATES)?;
+    let read_next = txn.vertex_scalar(db, vid, property::NEXT_BATES)?;
     let mut next = next_of(read_next.as_ref(), vid)?;
     let mut ranges = Vec::with_capacity(documents.len());
     let mut assigned = Vec::new();

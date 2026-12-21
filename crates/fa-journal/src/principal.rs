@@ -30,7 +30,7 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{book_root, edge_id, scalar_bytes, scalar_text};
+use crate::rows::{book_root, edge_id, same_props, scalar_bytes, scalar_text};
 
 /// `SchemaChange.kind` of a journaled `Principal` metadata generation
 /// (kinds 1–28 are already allocated).
@@ -153,7 +153,7 @@ pub fn chain<V: asupersync::fs::Vfs + Clone>(
         }
         let entry = crate::entry_storage::decode_at(db, &row, at)?;
         if row.labels != vec![label::ENTRY]
-            || row.props != entry_mirrors(&entry)?
+            || !same_props(&row.props, &entry_mirrors(&entry)?)
             || !crate::outcome::verify_principal_record_recorded_at(db, &row, &entry, at)?
         {
             return Err(corrupt(format!(
@@ -497,7 +497,7 @@ fn recorded<V: asupersync::fs::Vfs + Clone>(
         || stored.proposal.control != requested.proposal.control
         || stored.proposal.origin != requested.proposal.origin
         || row.labels != vec![label::ENTRY]
-        || row.props != entry_mirrors(&stored)?
+        || !same_props(&row.props, &entry_mirrors(&stored)?)
         || !crate::outcome::verify_principal_record_recorded(db, row, &stored)?
     {
         return Ok(Err(conflict()));

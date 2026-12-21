@@ -17,8 +17,8 @@ pub(crate) fn replay_vid(book: Id128) -> VId {
     VId(u128::from_le_bytes(low))
 }
 
-pub(crate) fn recovered_coverage_bytes(value: &CanonicalScalar) -> bool {
-    matches!(value, CanonicalScalar::Bytes(encoded)
+pub(crate) fn recovered_coverage_bytes(value: &crate::rows::StoredValue) -> bool {
+    matches!(crate::rows::stored_scalar(value), CanonicalScalar::Bytes(encoded)
         if encoded.as_slice().starts_with(COVERAGE_MAGIC)
             && Coverage::decode(encoded.as_slice()).is_ok_and(|coverage| coverage.basis != CommitSeq(0)))
 }

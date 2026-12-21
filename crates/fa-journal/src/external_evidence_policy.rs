@@ -41,6 +41,7 @@ use crate::policy::{
     authorize_approvals, capability_admitted, capability_witness, epoch_witness, refusal, steward,
 };
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
+use crate::rows::same_props;
 
 /// `SchemaChange.kind` of a book-level `ExternalEvidencePolicy` generation
 /// (kinds 1–29 are already allocated).
@@ -371,7 +372,7 @@ pub fn policy_chain<V: asupersync::fs::Vfs + Clone>(
         }
         let entry = crate::entry_storage::decode_at(db, &row, at)?;
         if row.labels != vec![label::ENTRY]
-            || row.props != entry_mirrors(&entry)?
+            || !same_props(&row.props, &entry_mirrors(&entry)?)
             || !crate::outcome::verify_external_evidence_policy_recorded_at(db, &row, &entry, at)?
         {
             return Err(corrupt(format!(
@@ -514,7 +515,7 @@ fn recorded_or_conflict<V: asupersync::fs::Vfs + Clone>(
         || stored.proposal.origin != proposal.origin
         || stored.approvals != *approvals
         || row.labels != vec![label::ENTRY]
-        || row.props != entry_mirrors(&stored)?
+        || !same_props(&row.props, &entry_mirrors(&stored)?)
         || !crate::outcome::verify_external_evidence_policy_recorded(db, row, &stored)?
     {
         return Ok(Err(conflict()));

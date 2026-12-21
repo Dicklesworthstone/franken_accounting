@@ -25,7 +25,9 @@ use super::DimensionValueRow;
 use crate::chart::{admit_schema_change, schema_control_proposal};
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{AccountRow, book_root, bytes, edge_id, prop, scalar_bytes};
+use crate::rows::{
+    AccountRow, ScalarReads, book_root, bytes, edge_id, prop, same_props, scalar_bytes,
+};
 
 pub const SCHEMA_CHANGE_DIMENSION_CONSTRAINT: u16 = 25;
 pub const MAX_DIMENSION_CONSTRAINT_VALUES: usize = 128;
@@ -295,7 +297,7 @@ fn declared(book: &BookContext, row: &VertexRow) -> Result<DimensionConstraintRo
             &entry.proposal.principal_ref.0.to_le_bytes(),
             &entry.proposal.idempotency_key,
         ) != row.vid
-        || entry_mirrors(&entry)? != row.props
+        || !same_props(&row.props, &entry_mirrors(&entry)?)
     {
         return Err(corrupt(
             "policy control identity, coordinate, or mirrors differ",
@@ -329,7 +331,7 @@ fn read_constraint(
         .map_err(|_| corrupt("policy source reference is not 16 bytes"))?;
     let target = VId(u128::from_le_bytes(target));
     if row.vid != dimension_constraint_vid(book.book_id, &spec.dimension, spec.account)
-        || row.props != projection(book, &spec, target)?
+        || !same_props(&row.props, &projection(book, &spec, target)?)
     {
         return Err(corrupt("policy projection identity or mirrors differ"));
     }
@@ -438,7 +440,7 @@ pub async fn record_dimension_constraint<V: Vfs + Clone>(
             return Ok(Err(crate::outcome::key_conflict()));
         }
         let stored = crate::entry_storage::decode_at(db, &row, db.frontier()?)?;
-        if row.props != entry_mirrors(&stored)?
+        if !same_props(&row.props, &entry_mirrors(&stored)?)
             || !stored.approvals.is_empty()
             || stored.plan_certificate.is_some()
             || !crate::outcome::verify_control_recorded(db, &row, &stored)?
@@ -582,8 +584,8 @@ pub async fn record_dimension_constraint<V: Vfs + Clone>(
     batch.create_vertex(evid, vec![label::ENTRY], entry_mirrors(&entry)?);
     crate::outcome::stage_control(&mut batch, &entry, evid)?;
     if current.is_some() {
-        let payload = txn.vertex_property(db, vid, property::FA_PAYLOAD)?;
-        let target = txn.vertex_property(db, vid, property::TARGET_REF)?;
+        let payload = txn.vertex_scalar(db, vid, property::FA_PAYLOAD)?;
+        let target = txn.vertex_scalar(db, vid, property::TARGET_REF)?;
         batch.compare_and_set_vertex_property(
             vid,
             property::FA_PAYLOAD,

@@ -26,7 +26,7 @@ use fgdb_types::{CommitSeq, VId};
 use crate::chart::{admit_schema_change, schema_control_proposal};
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::AccountRow;
+use crate::rows::{AccountRow, same_props};
 
 pub const SCHEMA_CHANGE_ACCOUNT_ROLE: u16 = 16;
 const FORMAT: &[u8] = b"fa:account-role:v1";
@@ -227,7 +227,9 @@ pub fn account_roles_at<V: Vfs + Clone>(
         ) {
             continue;
         }
-        if entry.proposal.book_id != book.book_id || entry_mirrors(&entry)? != row.props {
+        if entry.proposal.book_id != book.book_id
+            || !same_props(&row.props, &entry_mirrors(&entry)?)
+        {
             return Err(corrupt("a role control's book or mirrors differ"));
         }
         entries.push((row.vid, entry, row.created_at));
@@ -327,7 +329,7 @@ pub async fn record_account_role<V: Vfs + Clone>(
         }
         let stored = crate::entry_storage::decode_at(db, &row, db.frontier()?)?;
         if row.labels.as_slice() != [label::ENTRY]
-            || row.props != entry_mirrors(&stored)?
+            || !same_props(&row.props, &entry_mirrors(&stored)?)
             || !stored.approvals.is_empty()
             || stored.plan_certificate.is_some()
             || !crate::outcome::verify_control_recorded(db, &row, &stored)?

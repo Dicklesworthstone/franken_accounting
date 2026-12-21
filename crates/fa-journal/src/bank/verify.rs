@@ -26,7 +26,7 @@ use crate::genesis::{BookContext, UnitPolicy};
 use crate::import::bank::{BANK_LINE_MIME, BANK_MANIFEST_MIME};
 use crate::import::{BankImportManifest, BankImportWitness, RunReceipt};
 use crate::refusal::{KernelError, Outcome};
-use crate::rows::{AccountRow, book_root, edge_id, leg_vid, prop};
+use crate::rows::{AccountRow, book_root, edge_id, leg_vid, prop, same_props};
 
 fn policy() -> Result<EvidencePolicy, KernelError> {
     EvidencePolicy::embedded().map_err(|error| KernelError::Corrupt(error.to_string()))
@@ -872,7 +872,7 @@ pub(super) fn edge<V: Vfs + Clone>(
         || edge.entry.relation != relation
         || edge.entry.created_at != born
         || edge.entry.retired_at.is_some_and(|retired| retired <= at)
-        || edge.props != expected_props
+        || !same_props(&edge.props, expected_props)
     {
         return Ok(Err(drift(
             "a confirmed match's edge was changed or published separately",
@@ -902,7 +902,7 @@ pub(super) fn edge<V: Vfs + Clone>(
                 && *from == src
                 && *to == dst
                 && *kind == relation
-                && props == expected_props
+                && same_props(props, expected_props)
             {
                 return Ok(Ok(()));
             }
@@ -933,7 +933,7 @@ pub(super) fn read_metadata_record<V: Vfs + Clone>(
     };
     if value.book_id != book.book_id
         || value.vid() != row.vid
-        || row.props != match_props(&value)?
+        || !same_props(&row.props, &match_props(&value)?)
         || value.source_known_at >= row.created_at
         || value.proposal_digest
             != proposal_digest(
@@ -957,7 +957,9 @@ pub(super) fn read_metadata_record<V: Vfs + Clone>(
             "the confirmed match's unique cash-leg claim is absent",
         )));
     };
-    if claim_row.props != claim_props(&value)? || claim_row.created_at != row.created_at {
+    if !same_props(&claim_row.props, &claim_props(&value)?)
+        || claim_row.created_at != row.created_at
+    {
         return Ok(Err(drift(
             "the confirmed match and cash-leg claim were changed or published separately",
         )));

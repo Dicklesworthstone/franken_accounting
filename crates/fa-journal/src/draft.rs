@@ -63,7 +63,7 @@ use crate::genesis::BookContext;
 use crate::policy::{capability_witness, refusal as denial, steward};
 use crate::post::Admission;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{bytes, edge_id, prop, scalar_bytes, scalar_text};
+use crate::rows::{ScalarReads, bytes, edge_id, prop, scalar_bytes, scalar_text};
 
 pub mod bank;
 mod batch;
@@ -1326,7 +1326,7 @@ fn witness_open<V: asupersync::fs::Vfs + Clone>(
         )));
     }
     let body = draft_row_body(&row)?;
-    let state = DraftState::from_scalar(txn.vertex_property(db, vid, property::STATE)?.as_ref())
+    let state = DraftState::from_scalar(txn.vertex_scalar(db, vid, property::STATE)?.as_ref())
         .ok_or_else(|| KernelError::Corrupt(format!("draft {:032x} state mirror", vid.0)))?;
     if state != DraftState::Open {
         return Ok(Err(not_open(&body, state, capability)));

@@ -23,7 +23,7 @@ use super::{
 };
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal};
-use crate::rows::{book_root, edge_id, scalar_bytes, scalar_text};
+use crate::rows::{book_root, edge_id, same_props, scalar_bytes, scalar_text};
 
 pub const UNMATCH_SCHEMA_REGISTRY: &str =
     include_str!("../../../../registries/object_schemas/bank_unmatch.toml");
@@ -182,7 +182,7 @@ fn read_unmatch(row: &VertexRow, book: Id128) -> Outcome<BankUnmatchRecorded> {
     if row.labels.as_slice() != [label::BANK_UNMATCH]
         || value.book_id != book
         || value.vid() != row.vid
-        || row.props != unmatch_props(&value)?
+        || !same_props(&row.props, &unmatch_props(&value)?)
     {
         return Ok(Err(drift(
             "the Unmatch identity, book or canonical mirrors disagree",
@@ -667,7 +667,7 @@ pub(super) fn witness_lineage<V: Vfs + Clone>(
         };
         if value.vid() != reference.vid
             || value.digest()? != reference.digest
-            || row.props != unmatch_props(&value)?
+            || !same_props(&row.props, &unmatch_props(&value)?)
             || row.labels.as_slice() != [label::BANK_UNMATCH]
         {
             return Ok(Err(drift(

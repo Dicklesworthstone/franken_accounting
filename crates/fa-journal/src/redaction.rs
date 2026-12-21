@@ -36,7 +36,7 @@ use crate::evidence::{
 use crate::genesis::BookContext;
 use crate::policy::{capability_admitted, capability_witness, refusal};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{edge_id, prop, scalar_bytes};
+use crate::rows::{ScalarReads, edge_id, prop, scalar_bytes};
 
 /// Domain of `view_commit`.
 pub const VIEW_DOMAIN: &[u8] = b"fa:redacted-view:v1";
@@ -1052,9 +1052,9 @@ pub(crate) fn admit_draft_source_document<V: asupersync::fs::Vfs + Clone>(
     let txn = db.begin(&txn_cx)?;
     let vid = document_vid(&oid);
     let is_document = txn.vertex_has_label(db, vid, label::DOCUMENT)?;
-    let kind = txn.vertex_property(db, vid, property::CODE)?;
-    let identity = txn.vertex_property(db, vid, property::BOOK_ID)?;
-    let digest = txn.vertex_property(db, vid, property::FA_DIGEST)?;
+    let kind = txn.vertex_scalar(db, vid, property::CODE)?;
+    let identity = txn.vertex_scalar(db, vid, property::BOOK_ID)?;
+    let digest = txn.vertex_scalar(db, vid, property::FA_DIGEST)?;
     txn.abort();
     source.admit_mirrors(
         book.book_id,
@@ -1186,7 +1186,7 @@ where
     // Public metadata only (plan §9.6: kind, size and digest stay visible):
     // the kind mirror and the recorded commitment, never the payload.
     let dvid = document_vid(&oid);
-    let kind = match txn.vertex_property(db, dvid, property::CODE)? {
+    let kind = match txn.vertex_scalar(db, dvid, property::CODE)? {
         Some(CanonicalScalar::Text(t)) => policy
             .kinds
             .iter()
@@ -1194,7 +1194,7 @@ where
             .map(|k| k.tag),
         _ => None,
     };
-    let recorded_commit = match txn.vertex_property(db, dvid, property::FA_DIGEST)? {
+    let recorded_commit = match txn.vertex_scalar(db, dvid, property::FA_DIGEST)? {
         Some(CanonicalScalar::Bytes(b)) => <[u8; 32]>::try_from(b.as_slice()).ok(),
         _ => None,
     };

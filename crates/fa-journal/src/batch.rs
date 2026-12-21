@@ -33,7 +33,7 @@ use crate::object::{self, ObjectKind};
 use crate::policy;
 use crate::post::{Admission, BatchMember, PostPreparation, PostRequest, prepare_member};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{edge_id, prop, scalar_bytes};
+use crate::rows::{ScalarReads, edge_id, prop, scalar_bytes};
 
 const OUTCOME_MAGIC: &[u8; 11] = b"FA-OUTCOME\0";
 const OUTCOME_MAJOR: u16 = 1;
@@ -1714,7 +1714,7 @@ fn judge_retry<V: Vfs + Clone>(
     // VID-only metadata here: a batch capability need not reach that entry.
     let lookup = db.begin(&ctx.txn())?;
     let label = lookup.vertex_has_label(db, outcome, label::INTENT_OUTCOME)?;
-    let target = lookup.vertex_property(db, outcome, property::TARGET_REF)?;
+    let target = lookup.vertex_scalar(db, outcome, property::TARGET_REF)?;
     lookup.abort();
     if label != Some(true) || target.is_some() {
         return Ok(Err(outcome_conflict(outcome)));
@@ -3861,7 +3861,7 @@ pub(crate) mod tests {
             tracker.add_edge(relation::POSTS_TO, &[]);
             txn.write_ordered(&mut db, vec![created, edge]).unwrap();
             for (relation, vid, key, after) in &edits[..prefix] {
-                let before = txn.vertex_property(&db, *vid, *key).unwrap();
+                let before = txn.vertex_scalar(&db, *vid, *key).unwrap();
                 tracker.set_vertex_property(*relation, *vid, *key, before, after.clone());
                 let mut stage = WriteBatch::new(*relation);
                 stage.set_vertex_property(*vid, *key, after.clone());

@@ -36,7 +36,9 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 use crate::chart::{admit_schema_change, schema_control_proposal};
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, Why, code, exit};
-use crate::rows::{book_root, bytes, edge_id, int, prop, scalar_bytes, scalar_text, text};
+use crate::rows::{
+    ScalarReads, book_root, bytes, edge_id, int, prop, same_props, scalar_bytes, scalar_text, text,
+};
 
 /// Request to register a brand-new book unit at version 0 (`fa unit add`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -885,7 +887,7 @@ pub async fn version_unit<V: Vfs + Clone>(
         }
         let stored = crate::entry_storage::decode_at(db, &row, db.frontier()?)?;
         if row.labels.as_slice() != [label::ENTRY]
-            || row.props != entry_mirrors(&stored)?
+            || !same_props(&row.props, &entry_mirrors(&stored)?)
             || !stored.approvals.is_empty()
             || stored.plan_certificate.is_some()
             || !crate::outcome::verify_control_recorded(db, &row, &stored)?
@@ -1070,7 +1072,7 @@ async fn commit_unit_evolution<V: Vfs + Clone>(
         }
         let stored = crate::entry_storage::decode_at(db, &row, db.frontier()?)?;
         if row.labels.as_slice() != [label::ENTRY]
-            || row.props != entry_mirrors(&stored)?
+            || !same_props(&row.props, &entry_mirrors(&stored)?)
             || !stored.approvals.is_empty()
             || stored.plan_certificate.is_some()
             || !crate::outcome::verify_control_recorded(db, &row, &stored)?
@@ -1235,7 +1237,7 @@ async fn commit_unit_evolution<V: Vfs + Clone>(
         return Ok(Err(refusal));
     }
 
-    let witnessed_digest = txn.vertex_property(db, book_root(), property::UNIT_TABLE_DIGEST)?;
+    let witnessed_digest = txn.vertex_scalar(db, book_root(), property::UNIT_TABLE_DIGEST)?;
     let expected_prev_digest = fa_model::unit::unit_table_digest(&current_state.units)
         .map_err(|e| corrupt(format!("current unit table digest: {e}")))?;
     let expected_prev_scalar = Some(scalar_bytes(

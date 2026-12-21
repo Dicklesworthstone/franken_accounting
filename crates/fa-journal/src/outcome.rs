@@ -64,7 +64,7 @@ use fgdb_types::{CanonicalScalar, CommitSeq, QueryCx, VId};
 
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{book_root, bytes, prop, scalar_bytes};
+use crate::rows::{ScalarReads, book_root, bytes, prop, scalar_bytes};
 
 const CLAIM_MAGIC: &[u8; 17] = b"FA-ENTRY-OUTCOME\0";
 const COVERAGE_MAGIC: &[u8; 20] = b"FA-OUTCOME-COVERAGE\0";
@@ -255,9 +255,7 @@ pub(crate) fn witness_refusal<V: Vfs + Clone>(
     // A refusal may carry the entire original request, with no Entry
     // target mirror. Check its whole-book authority before fetching it.
     if txn.vertex_has_label(db, ovid, label::INTENT_OUTCOME)? == Some(true)
-        && txn
-            .vertex_property(db, ovid, property::TARGET_REF)?
-            .is_none()
+        && txn.vertex_scalar(db, ovid, property::TARGET_REF)?.is_none()
         && refusal::admit_refusal_publication(txn, db, book, proposal, &req.capability)?.is_ok()
         && let Some(row) = txn.vertex(db, ovid)?
         && refusal::is_refusal_claim(&row)
@@ -309,7 +307,7 @@ pub fn witness_named_key<V: Vfs + Clone>(
     // envelope digest. A claim for another identity (or a batch) conflicts
     // before its payload is observed. The caller has already checked reach
     // of an existing expected Entry when its capability is scoped.
-    let target = txn.vertex_property(db, ovid, property::TARGET_REF)?;
+    let target = txn.vertex_scalar(db, ovid, property::TARGET_REF)?;
     if !matches!(target, Some(CanonicalScalar::Bytes(value))
         if value.as_slice() == expected_entry.0.to_le_bytes())
         || txn.vertex_has_label(db, expected_entry, label::ENTRY)? != Some(true)
@@ -350,7 +348,7 @@ pub(crate) async fn witness_control_record<V: Vfs + Clone>(
     }
     if let Some(is_entry) = txn.vertex_has_label(db, expected_entry, label::ENTRY)? {
         if !is_entry
-            || txn.vertex_property(db, expected_entry, property::CLASS)?
+            || txn.vertex_scalar(db, expected_entry, property::CLASS)?
                 != Some(CanonicalScalar::Int(i64::from(class.0)))
         {
             return Ok(Err(key_conflict()));

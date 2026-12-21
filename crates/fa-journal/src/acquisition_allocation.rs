@@ -30,6 +30,7 @@ use crate::chart::{admit_schema_change, schema_control_proposal};
 use crate::evidence::document_vid;
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
+use crate::rows::same_props;
 
 pub const SCHEMA_CHANGE_ACQUISITION_ALLOCATION: u16 = 28;
 pub const DOMAIN: &[u8] = b"fa:acquisition-allocation:v1";
@@ -426,7 +427,7 @@ pub fn acquisition_allocations_at<V: Vfs + Clone>(
                 }
             )
             || row.labels.as_slice() != [label::ENTRY]
-            || row.props != entry_mirrors(&entry)?
+            || !same_props(&row.props, &entry_mirrors(&entry)?)
             || db
                 .vertex_at(
                     crate::outcome::entry_outcome_vid(&entry.proposal),

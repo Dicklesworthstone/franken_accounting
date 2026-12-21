@@ -53,7 +53,9 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 use crate::chart::{admit_schema_change, schema_control_proposal};
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{AccountRow, book_root, bytes, edge_id, prop, scalar_bytes, scalar_text};
+use crate::rows::{
+    AccountRow, ScalarReads, book_root, bytes, edge_id, prop, same_props, scalar_bytes, scalar_text,
+};
 
 pub const SCHEMA_CHANGE_DIMENSION_VALUE: u16 = 17;
 pub const SCHEMA_CHANGE_DIMENSION_REQUIREMENT: u16 = 18;
@@ -378,7 +380,7 @@ pub async fn create_dimension_value<V: Vfs + Clone>(
         }
         let stored = crate::entry_storage::decode_at(db, &row, db.frontier()?)?;
         if row.labels.as_slice() != [label::ENTRY]
-            || row.props != entry_mirrors(&stored)?
+            || !same_props(&row.props, &entry_mirrors(&stored)?)
             || !stored.approvals.is_empty()
             || stored.plan_certificate.is_some()
             || !crate::outcome::verify_control_recorded(db, &row, &stored)?
@@ -809,7 +811,7 @@ pub async fn record_dimension_requirement<V: Vfs + Clone>(
         }
         let stored = crate::entry_storage::decode_at(db, &row, db.frontier()?)?;
         if row.labels.as_slice() != [label::ENTRY]
-            || row.props != entry_mirrors(&stored)?
+            || !same_props(&row.props, &entry_mirrors(&stored)?)
             || !stored.approvals.is_empty()
             || stored.plan_certificate.is_some()
             || !crate::outcome::verify_control_recorded(db, &row, &stored)?
@@ -900,7 +902,7 @@ pub async fn record_dimension_requirement<V: Vfs + Clone>(
     } else {
         required.remove(&spec.account);
     }
-    let witnessed = txn.vertex_property(db, dim_vid, property::FA_PAYLOAD)?;
+    let witnessed = txn.vertex_scalar(db, dim_vid, property::FA_PAYLOAD)?;
     let mut batch = WriteBatch::new(relation::IN_BOOK);
     batch.create_vertex(evid, vec![label::ENTRY], entry_mirrors(&entry)?);
     crate::outcome::stage_control(&mut batch, &entry, evid)?;
@@ -1074,7 +1076,7 @@ pub async fn close_dimension_value<V: Vfs + Clone>(
         }
         let stored = crate::entry_storage::decode_at(db, &row, db.frontier()?)?;
         if row.labels.as_slice() != [label::ENTRY]
-            || row.props != entry_mirrors(&stored)?
+            || !same_props(&row.props, &entry_mirrors(&stored)?)
             || !stored.approvals.is_empty()
             || stored.plan_certificate.is_some()
             || !crate::outcome::verify_control_recorded(db, &row, &stored)?
@@ -1191,7 +1193,7 @@ pub async fn close_dimension_value<V: Vfs + Clone>(
     let mut latest: Option<DateDay> = None;
     for leg in txn.in_neighbours(db, value_vid, relation::FOR)? {
         let Some(CanonicalScalar::Int(day)) =
-            txn.vertex_property(db, leg, property::FA_EFFECTIVE_DAY)?
+            txn.vertex_scalar(db, leg, property::FA_EFFECTIVE_DAY)?
         else {
             txn.abort();
             return Err(corrupt("a tagged leg has no effective-day mirror"));
@@ -1231,7 +1233,7 @@ pub async fn close_dimension_value<V: Vfs + Clone>(
         valid_to: Some(spec.closed_on),
         ..current.spec.clone()
     };
-    let witnessed = txn.vertex_property(db, value_vid, property::FA_PAYLOAD)?;
+    let witnessed = txn.vertex_scalar(db, value_vid, property::FA_PAYLOAD)?;
     let mut batch = WriteBatch::new(relation::IN_BOOK);
     batch.create_vertex(evid, vec![label::ENTRY], entry_mirrors(&entry)?);
     crate::outcome::stage_control(&mut batch, &entry, evid)?;

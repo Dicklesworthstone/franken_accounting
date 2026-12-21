@@ -25,7 +25,7 @@ use fgdb_types::{CommitSeq, VId};
 use super::{admit_schema_change, schema_control_proposal};
 use crate::genesis::{BookContext, UnitPolicy};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{AccountRow, bytes, scalar_bytes};
+use crate::rows::{AccountRow, ScalarReads, bytes, same_props, scalar_bytes};
 
 pub const SCHEMA_CHANGE_LOT_POLICY: u16 = 21;
 const HEAD_FORMAT: &[u8] = b"fa:lot-policy-head:v1";
@@ -163,7 +163,7 @@ fn from_entry(
                 ..
             }
         )
-        || entry_mirrors(entry)? != row.props
+        || !same_props(&row.props, &entry_mirrors(entry)?)
     {
         return Err(corrupt("immutable source control or mirrors differ"));
     }
@@ -576,7 +576,7 @@ pub async fn set_lot_policy_proposal<V: Vfs + Clone>(
     };
     let pointer_vid = policy_vid(book.book_id, policy.account);
     let pointer = head_bytes(book.book_id, &policy, entry_ref)?;
-    let old = txn.vertex_property(db, pointer_vid, property::FA_PAYLOAD)?;
+    let old = txn.vertex_scalar(db, pointer_vid, property::FA_PAYLOAD)?;
     let mut batch = WriteBatch::new(relation::IN_BOOK);
     batch.create_vertex(vid, vec![label::ENTRY], entry_mirrors(&entry)?);
     crate::outcome::stage_control(&mut batch, &entry, vid)?;

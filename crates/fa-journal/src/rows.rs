@@ -46,8 +46,76 @@ pub fn marker_at_if_retained<V: asupersync::fs::Vfs + Clone>(
     }
 }
 
+/// A property value as the substrate stores and returns it. Writes take a
+/// [`CanonicalScalar`]; read a stored value back through [`stored_scalar`],
+/// [`prop`], [`same_props`] or [`ScalarReads`], so the stored type is named in
+/// this module only.
+pub type StoredValue = CanonicalScalar;
+
+/// The scalar a stored value holds.
+#[must_use]
+pub fn stored_scalar(value: &StoredValue) -> &CanonicalScalar {
+    value
+}
+
+/// The scalar a stored value holds, for a caller that must copy it exactly.
+#[must_use]
+pub fn exact_scalar(value: &StoredValue) -> Option<&CanonicalScalar> {
+    Some(value)
+}
+
+/// Stored properties in the form a write takes, or `None` when a value has no
+/// scalar form.
+#[must_use]
+pub fn scalar_props(
+    props: &[(PropertyKeyId, StoredValue)],
+) -> Option<Vec<(PropertyKeyId, CanonicalScalar)>> {
+    props
+        .iter()
+        .map(|(key, value)| Some((*key, exact_scalar(value)?.clone())))
+        .collect()
+}
+
+/// Whether stored properties are exactly `expected`, in order.
+#[must_use]
+pub fn same_props(
+    stored: &[(PropertyKeyId, StoredValue)],
+    expected: &[(PropertyKeyId, CanonicalScalar)],
+) -> bool {
+    stored.len() == expected.len()
+        && stored
+            .iter()
+            .zip(expected)
+            .all(|((key, value), (want_key, want))| key == want_key && stored_scalar(value) == want)
+}
+
+/// Property point reads that keep the transaction's witness and return the
+/// scalar the kernel wrote.
+pub trait ScalarReads {
+    fn vertex_scalar<V: asupersync::fs::Vfs + Clone>(
+        &self,
+        db: &fgdb::Database<V>,
+        vid: VId,
+        key: PropertyKeyId,
+    ) -> Result<Option<CanonicalScalar>, KernelError>;
+}
+
+impl ScalarReads for fgdb::WriteTxn {
+    fn vertex_scalar<V: asupersync::fs::Vfs + Clone>(
+        &self,
+        db: &fgdb::Database<V>,
+        vid: VId,
+        key: PropertyKeyId,
+    ) -> Result<Option<CanonicalScalar>, KernelError> {
+        Ok(self.vertex_property(db, vid, key)?)
+    }
+}
+
 pub fn prop(row: &VertexRow, key: PropertyKeyId) -> Option<&CanonicalScalar> {
-    row.props.iter().find(|(k, _)| *k == key).map(|(_, v)| v)
+    row.props
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| stored_scalar(v))
 }
 
 pub fn int(row: &VertexRow, key: PropertyKeyId, what: &str) -> Result<i64, KernelError> {
@@ -440,6 +508,29 @@ mod tests {
         }
         assert_eq!(state_from_scalar(None), Some(PeriodState::Future));
         assert_eq!(state_from_scalar(Some(&CanonicalScalar::Null)), None);
+    }
+
+    #[test]
+    fn same_props_requires_every_key_and_value_in_order() {
+        let stored = [
+            (property::STATE, CanonicalScalar::Int(1)),
+            (property::CLASS, CanonicalScalar::Int(2)),
+        ];
+        let expected = stored.clone();
+        assert!(same_props(&stored, &expected));
+        assert!(same_props(&[], &[]));
+        // Neither side may merely be a prefix of the other.
+        assert!(!same_props(&stored, &expected[..1]));
+        assert!(!same_props(&stored[..1], &expected));
+        let mut swapped = expected.clone();
+        swapped.swap(0, 1);
+        assert!(!same_props(&stored, &swapped));
+        let mut value = expected.clone();
+        value[1].1 = CanonicalScalar::Int(3);
+        assert!(!same_props(&stored, &value));
+        let mut key = expected;
+        key[1].0 = property::ORDINAL;
+        assert!(!same_props(&stored, &key));
     }
 
     /// The System principal is a durable identity (plan §5.4, §7.6): its

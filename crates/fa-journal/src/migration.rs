@@ -70,7 +70,7 @@ use crate::policy::{
     authorize_approvals, capability_witness, epoch_witness, refusal as denial, steward,
 };
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{bytes, edge_id, prop, scalar_bytes, scalar_text};
+use crate::rows::{ScalarReads, bytes, edge_id, prop, scalar_bytes, scalar_text};
 
 mod visibility;
 pub use visibility::verify_run_visibility_at;
@@ -719,7 +719,7 @@ pub(crate) fn visible_in<V: asupersync::fs::Vfs + Clone>(
                 .ok_or_else(|| KernelError::Corrupt("migration run is missing".into()))?;
             let run = run_from_row(db, &row, txn.basis())?;
             let state =
-                RunState::from_scalar(txn.vertex_property(db, *run_ref, property::STATE)?.as_ref())
+                RunState::from_scalar(txn.vertex_scalar(db, *run_ref, property::STATE)?.as_ref())
                     .ok_or_else(|| KernelError::Corrupt("migration run state is missing".into()))?;
             let visibility = RunVisibility {
                 finalized: state == RunState::Finalized,
@@ -758,8 +758,9 @@ pub(crate) fn witness_open_item<V: asupersync::fs::Vfs + Clone>(
         ))
     })?;
     let run = run_from_row(db, &row, txn.basis())?;
-    let state = RunState::from_scalar(txn.vertex_property(db, *run_ref, property::STATE)?.as_ref())
-        .ok_or_else(|| KernelError::Corrupt(format!("run {:032x} state mirror", run_ref.0)))?;
+    let state =
+        RunState::from_scalar(txn.vertex_scalar(db, *run_ref, property::STATE)?.as_ref())
+            .ok_or_else(|| KernelError::Corrupt(format!("run {:032x} state mirror", run_ref.0)))?;
     if state != RunState::Finalized {
         return Ok(Err(Refusal::new(
             code::SETTLE_TARGET,
@@ -973,7 +974,7 @@ fn period_bound<V: asupersync::fs::Vfs + Clone>(
     code: &str,
     key: fgdb_delta_types::PropertyKeyId,
 ) -> Result<DateDay, KernelError> {
-    match txn.vertex_property(db, fa_model::period_vid(&book.calendar.id, code), key)? {
+    match txn.vertex_scalar(db, fa_model::period_vid(&book.calendar.id, code), key)? {
         Some(CanonicalScalar::Int(d)) => i32::try_from(d)
             .map(DateDay)
             .map_err(|_| KernelError::Corrupt(format!("period `{code}` date mirror"))),
@@ -1331,7 +1332,7 @@ pub(crate) fn witness_open<V: asupersync::fs::Vfs + Clone>(
         return Ok(Err(unknown_run(run_vid)));
     };
     let mut run = run_from_row(db, &row, txn.basis())?;
-    let state = RunState::from_scalar(txn.vertex_property(db, run_vid, property::STATE)?.as_ref())
+    let state = RunState::from_scalar(txn.vertex_scalar(db, run_vid, property::STATE)?.as_ref())
         .ok_or_else(|| KernelError::Corrupt(format!("run {:032x} state mirror", run_vid.0)))?;
     run.state = state;
     if state != RunState::Open {

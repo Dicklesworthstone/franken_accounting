@@ -34,7 +34,7 @@ use crate::chart::schema_control_proposal;
 use crate::genesis::BookContext;
 use crate::object::{self, ObjectKind};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{book_root, bytes, edge_id, scalar_bytes, scalar_text, text};
+use crate::rows::{ScalarReads, book_root, bytes, edge_id, scalar_bytes, scalar_text, text};
 
 pub const SCHEMA_CHANGE_RULE_VERSION: u16 = 20;
 const FORMAT: &[u8] = b"fa:rule-version:v1";
@@ -1553,7 +1553,7 @@ pub async fn activate_rule_version<V: Vfs + Clone>(
     }
     let name_vid = rule_name_vid(book.book_id, &plan.rule_name);
     let name_row = txn.vertex(db, name_vid)?;
-    let witnessed = txn.vertex_property(db, name_vid, property::FA_PAYLOAD)?;
+    let witnessed = txn.vertex_scalar(db, name_vid, property::FA_PAYLOAD)?;
     let mut bindings = match &name_row {
         Some(row) => {
             RuleNameRow::decode(row)?

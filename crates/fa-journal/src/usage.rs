@@ -24,7 +24,7 @@ use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 use crate::genesis::{BookContext, BookSpec};
 use crate::policy;
 use crate::refusal::{Outcome, code, exit};
-use crate::rows::{book_root, edge_id};
+use crate::rows::{ScalarReads, book_root, edge_id};
 use crate::{KernelError, Refusal};
 
 mod codec;
@@ -161,7 +161,7 @@ pub(crate) fn judge<V: Vfs + Clone>(
             "daily spending root is not an original quota issuance",
         )));
     }
-    let spec = txn.vertex_property(db, book_root(), property::FA_PAYLOAD)?;
+    let spec = txn.vertex_scalar(db, book_root(), property::FA_PAYLOAD)?;
     let Some(CanonicalScalar::Bytes(spec)) = spec else {
         return Err(corrupt("book genesis payload is missing"));
     };

@@ -41,7 +41,7 @@ use crate::attestation::{AttestationClaim, Review, Subject, review_vid, verify_a
 use crate::evidence::{DocumentRecord, doc_commit, document_oid, document_vid, verify_row};
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{edge_id, scalar_bytes};
+use crate::rows::{edge_id, same_props, scalar_bytes};
 
 pub const EXTERNAL_SUBLEDGER_DOCUMENT_KIND: u8 = 21;
 pub const EXTERNAL_SUBLEDGER_EVIDENCE_ROLE: u8 = 1;
@@ -619,7 +619,7 @@ fn reconcile_at_counted<V: Vfs + Clone>(
         )));
     };
     if identity.labels != vec![label::EXTERNAL_SUBLEDGER_BATCH]
-        || identity.props != projection(&batch, target)?
+        || !same_props(&identity.props, &projection(&batch, target)?)
         || identity.created_at != recorded_at
     {
         return Ok(Err(invalid(
@@ -811,7 +811,10 @@ pub fn verify_all_at_with_work<V: Vfs + Clone>(
                     Some(stored)
                         if stored.labels == vec![label::EXTERNAL_SUBLEDGER_BATCH]
                             && stored.created_at == row.created_at
-                            && stored.props == projection(&batch, entry.entry_ref(row.vid))? => {}
+                            && same_props(
+                                &stored.props,
+                                &projection(&batch, entry.entry_ref(row.vid))?,
+                            ) => {}
                     _ => drift.push(format!(
                         "missing or altered external feed identity for {}/{}",
                         batch.feed, batch.batch_key

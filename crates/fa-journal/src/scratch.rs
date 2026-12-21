@@ -55,6 +55,7 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CanonicalScalar, CommitSeq, EId, VId};
 
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
+use crate::rows::{StoredValue, exact_scalar, scalar_props, stored_scalar};
 
 /// Properties that are maintenance wherever they sit: the notary's
 /// checkpoint head on the book root (fa-notary `checkpoint` moves it in the
@@ -193,6 +194,14 @@ fn unsupported(seq: CommitSeq, what: &str) -> Refusal {
     )
 }
 
+/// A source row's properties as the scalars the scratch write takes.
+fn scalars(
+    seq: CommitSeq,
+    props: &[(PropertyKeyId, StoredValue)],
+) -> Result<Vec<(PropertyKeyId, CanonicalScalar)>, Refusal> {
+    scalar_props(props).ok_or_else(|| unsupported(seq, "a stored list or map"))
+}
+
 /// One replayed create, with its coordinate's relation retained separately.
 enum Create {
     Vertex(VId, Vec<LabelId>, Vec<(PropertyKeyId, CanonicalScalar)>),
@@ -243,7 +252,7 @@ pub fn replayable(
                     creates.push((
                         *birth_ordinal,
                         entry.relation,
-                        Create::Vertex(*vid, labels.clone(), props.clone()),
+                        Create::Vertex(*vid, labels.clone(), scalars(seq, props)?),
                     ));
                 }
                 DeltaRow::CreateEdge {
@@ -265,7 +274,7 @@ pub fn replayable(
                     creates.push((
                         *birth_ordinal,
                         entry.relation,
-                        Create::Edge(*eid, *src, *dst, props.clone()),
+                        Create::Edge(*eid, *src, *dst, scalars(seq, props)?),
                     ));
                 }
                 DeltaRow::Property {
@@ -280,13 +289,20 @@ pub fn replayable(
                     let Some(after) = after else {
                         return Err(unsupported(seq, "a property removal"));
                     };
+                    let scalar = |value: &StoredValue| {
+                        exact_scalar(value)
+                            .cloned()
+                            .ok_or_else(|| unsupported(seq, "a stored list or map"))
+                    };
+                    let before = before.as_ref().map(scalar).transpose()?;
+                    let after = scalar(after)?;
                     match elem {
                         ElementId::Vertex(v) => {
                             w.compare_and_set_vertex_property(
                                 *v,
                                 *property,
-                                before.clone(),
-                                after.clone(),
+                                before,
+                                after,
                                 WriteMismatchPolicy::AbortWrite,
                             );
                         }
@@ -294,8 +310,8 @@ pub fn replayable(
                             w.compare_and_set_edge_property(
                                 *e,
                                 *property,
-                                before.clone(),
-                                after.clone(),
+                                before,
+                                after,
                                 WriteMismatchPolicy::AbortWrite,
                             );
                         }
@@ -500,8 +516,8 @@ fn contains_reconciled_claim(batches: &[LogicalDeltaBatch]) -> bool {
             }
         }
     }
-    let reconciled = |value: &CanonicalScalar| {
-        matches!(value, CanonicalScalar::Bytes(bytes)
+    let reconciled = |value: &StoredValue| {
+        matches!(stored_scalar(value), CanonicalScalar::Bytes(bytes)
             if matches!(bytes.as_slice().get(18),
                 Some(&crate::attestation::claim::RECONCILED)
                     | Some(&crate::attestation::claim::RECONCILED_OUTSTANDING)))

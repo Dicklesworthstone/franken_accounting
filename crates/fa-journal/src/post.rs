@@ -68,8 +68,8 @@ use crate::migration;
 use crate::policy;
 use crate::refusal::{KernelError, Outcome, Refusal, Why, code, exit};
 use crate::rows::{
-    applied_witness, edge_id, leg_vid, mantissa_scalar, replacement_vid, resolution_vid,
-    reversal_vid, state_from_scalar,
+    ScalarReads, applied_witness, edge_id, leg_vid, mantissa_scalar, replacement_vid,
+    resolution_vid, reversal_vid, state_from_scalar,
 };
 use crate::schedule;
 use crate::sweep;
@@ -2010,10 +2010,10 @@ fn prepare_post_in<V: asupersync::fs::Vfs + Clone>(
     let pvid = period_vid(&book.calendar.id, &period.code);
     crate::op_witness::record_point_read(1);
     crate::op_witness::record_witness(1);
-    let state_scalar = txn.vertex_property(db, pvid, property::STATE)?;
+    let state_scalar = txn.vertex_scalar(db, pvid, property::STATE)?;
     let state = state_from_scalar(state_scalar.as_ref())
         .ok_or_else(|| KernelError::Corrupt(format!("period `{}` state mirror", period.code)))?;
-    let kind_scalar = txn.vertex_property(db, pvid, property::PERIOD_KIND)?;
+    let kind_scalar = txn.vertex_scalar(db, pvid, property::PERIOD_KIND)?;
     // Every created period carries its kind, so a missing kind is a period
     // the calendar defines but nobody created (a lawful request ahead of
     // `fa period create`), unless the vertex exists without it (corruption).

@@ -13,7 +13,7 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::genesis::BookContext;
 use crate::refusal::KernelError;
-use crate::rows::{bytes, prop, text};
+use crate::rows::{bytes, prop, stored_scalar, text};
 
 use super::{RunState, kind, read_run, read_source_manifest_at, tie_out};
 
@@ -272,8 +272,8 @@ pub fn verify_run_visibility_at<V: Vfs + Clone>(
                         ..
                     } if *changed == property::STATE
                         && *terminal_at == Some(seq)
-                        && before.as_ref() == Some(&RunState::Open.scalar())
-                        && after.as_ref() == Some(&run.state.scalar()));
+                        && before.as_ref().map(stored_scalar) == Some(&RunState::Open.scalar())
+                        && after.as_ref().map(stored_scalar) == Some(&run.state.scalar()));
                 if !admitted || !terminal_writes.insert(*vid) {
                     return Err(corrupt(format!(
                         "run {vid:?} was modified outside its terminal control at {}; restoration cannot erase the mutation",

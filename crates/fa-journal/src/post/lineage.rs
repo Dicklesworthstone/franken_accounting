@@ -23,7 +23,7 @@ use super::{
 use crate::genesis::BookContext;
 use crate::migration;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{prop, state_from_scalar};
+use crate::rows::{ScalarReads, prop, state_from_scalar};
 
 /// Plan §7.3: a post whose commit lost first-committer-wins because its
 /// period's state moved after `basis` (a close, lock or reopen won) is
@@ -297,7 +297,7 @@ pub(super) fn reversal_fx_origin<V: asupersync::fs::Vfs + Clone>(
             // checks above: a historical valuation remains reversible after
             // its source period closes.
             let declared =
-                match txn.vertex_property(db, crate::rows::book_root(), property::FA_PAYLOAD)? {
+                match txn.vertex_scalar(db, crate::rows::book_root(), property::FA_PAYLOAD)? {
                     Some(CanonicalScalar::Bytes(payload)) => {
                         crate::genesis::BookSpec::decode(payload.as_slice())?
                     }

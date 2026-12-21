@@ -29,7 +29,7 @@ use crate::batch::TemplateByteTracker;
 use crate::draft::{DraftRehearsalRequest, DraftRehearsalSource, DraftRequest};
 use crate::period::TransitionPlan;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{PeriodRow, bytes, edge_id, prop, scalar_bytes, scalar_text};
+use crate::rows::{PeriodRow, bytes, edge_id, prop, same_props, scalar_bytes, scalar_text};
 use crate::{BookContext, policy};
 
 mod bank_checkpoint;
@@ -1656,7 +1656,7 @@ fn read_view<V: Vfs + Clone>(
     )?;
     if row.labels.as_slice() != [label::CLOSE_RUN]
         || row.retired_at.is_some()
-        || row.props != expected_run
+        || !same_props(&row.props, &expected_run)
     {
         return Err(corrupt(
             "run mirrors differ from its immutable definition and lifecycle",
@@ -1685,7 +1685,7 @@ fn read_view<V: Vfs + Clone>(
         )?;
         if task_row.labels.as_slice() != [label::CLOSE_TASK]
             || task_row.retired_at.is_some()
-            || task_row.props != props
+            || !same_props(&task_row.props, &props)
         {
             return Err(corrupt(
                 "task mirrors differ from its declaration and completion record",

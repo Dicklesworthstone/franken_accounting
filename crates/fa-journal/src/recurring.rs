@@ -33,7 +33,7 @@ use crate::genesis::BookContext;
 use crate::policy;
 use crate::post::{Admission, PostPreparation, PostRequest, Posted};
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
-use crate::rows::{bytes, edge_id, scalar_bytes, scalar_text};
+use crate::rows::{ScalarReads, bytes, edge_id, same_props, scalar_bytes, scalar_text};
 use crate::sweep::{SweepRequest, Tick, conflict, decode_entry};
 
 const VERSION: u16 = 1;
@@ -737,7 +737,7 @@ pub async fn create_recurring<V: Vfs + Clone>(
         let recorded = decode_entry(&row)?;
         if recorded.proposal != plan.proposal
             || recorded.approvals != approvals
-            || entry_mirrors(&recorded)? != row.props
+            || !same_props(&row.props, &entry_mirrors(&recorded)?)
             || !crate::outcome::verify_recurring_recorded(db, &row, &recorded)?
         {
             return Ok(Err(crate::outcome::key_conflict()));
@@ -1005,7 +1005,7 @@ fn fold_recurring_history<V: Vfs + Clone>(
             }
             if !matches!(entry.proposal.origin, EntryOrigin::Control { control_kind: ControlKind::RECURRING_SCHEDULE, .. }) { continue; }
             if entry.proposal.book_id != book.book_id || entry.proposal.branch_id != Id128::TRUNK
-                || entry.proposal.class != EntryClass::SCHEDULE_CONTROL || entry_mirrors(&entry)? != row.props
+                || entry.proposal.class != EntryClass::SCHEDULE_CONTROL || !same_props(&row.props, &entry_mirrors(&entry)?)
                 || !crate::outcome::verify_recurring_recorded_at(db, &row, &entry, at)? {
                 return Err(corrupt("lifecycle record coordinate, mirrors or immutable outcome differ"));
             }
@@ -1062,7 +1062,7 @@ fn fold_recurring_history<V: Vfs + Clone>(
         if roots.len() != records.len() { return Err(corrupt("schedule roots differ from immutable creations")); }
         for (schedule, record) in &records {
             let row = roots.get(schedule).ok_or_else(|| corrupt("missing schedule projection"))?;
-            if row.props != root_props(&record.plan, record.creation.vid, record.next_index, record.cancelled_at.is_some())? {
+            if !same_props(&row.props, &root_props(&record.plan, record.creation.vid, record.next_index, record.cancelled_at.is_some())?) {
                 return Err(corrupt("schedule state or next occurrence differs from the journal fold"));
             }
         }
@@ -2064,7 +2064,7 @@ pub async fn cancel_recurring<V: Vfs + Clone>(
                 (Ok(prior), Ok(requested)) if prior == requested
             );
         if !same
-            || entry_mirrors(&entry)? != row.props
+            || !same_props(&row.props, &entry_mirrors(&entry)?)
             || !crate::outcome::verify_recurring_recorded(db, &row, &entry)?
         {
             return Ok(Err(crate::outcome::key_conflict()));
@@ -2085,7 +2085,7 @@ pub async fn cancel_recurring<V: Vfs + Clone>(
         txn.abort();
         return Ok(Err(r));
     }
-    if txn.vertex_property(db, schedule, property::STATE)? != Some(CanonicalScalar::Int(ACTIVE)) {
+    if txn.vertex_scalar(db, schedule, property::STATE)? != Some(CanonicalScalar::Int(ACTIVE)) {
         txn.abort();
         return Ok(Err(conflict(
             "recurring cancellation",
@@ -2176,9 +2176,8 @@ pub(crate) fn witness<V: Vfs + Clone>(
     {
         return Err(corrupt("executing schedule or capability differs"));
     }
-    if txn.vertex_property(db, token.schedule, property::STATE)?
-        != Some(CanonicalScalar::Int(ACTIVE))
-        || txn.vertex_property(db, token.schedule, property::ORDINAL)?
+    if txn.vertex_scalar(db, token.schedule, property::STATE)? != Some(CanonicalScalar::Int(ACTIVE))
+        || txn.vertex_scalar(db, token.schedule, property::ORDINAL)?
             != Some(CanonicalScalar::Int(
                 i64::try_from(token.index).map_err(|_| corrupt("index overflow"))?,
             ))

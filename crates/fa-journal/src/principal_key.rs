@@ -33,6 +33,7 @@ use fgdb_types::{CommitSeq, VId};
 
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
+use crate::rows::same_props;
 
 /// `SchemaChange.kind` of a principal-key generation (kinds 1–23 are
 /// taken).
@@ -153,7 +154,7 @@ pub(crate) fn retirement_at<V: asupersync::fs::Vfs + Clone>(
     });
     if !authentic_target
         || seq <= generation.recorded_at
-        || row.props != entry_mirrors(&entry)?
+        || !same_props(&row.props, &entry_mirrors(&entry)?)
         || !crate::outcome::verify_principal_key_recorded(db, &row, &entry)?
     {
         return Err(corrupt(format!(
@@ -689,7 +690,7 @@ fn recorded<V: asupersync::fs::Vfs + Clone>(
         && stored.proposal.idempotency_key == requested.proposal.idempotency_key
         && stored.proposal.origin == requested.proposal.origin
         && row.labels == vec![label::ENTRY]
-        && row.props == entry_mirrors(&stored)?
+        && same_props(&row.props, &entry_mirrors(&stored)?)
         && crate::outcome::verify_principal_key_recorded(db, row, &stored)?;
     if same {
         Ok(Ok(recorded_at))

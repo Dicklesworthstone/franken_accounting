@@ -21,6 +21,7 @@ use crate::chart::{admit_schema_change, schema_control_proposal};
 use crate::evidence::{Document, Storage, document_vid};
 use crate::genesis::BookContext;
 use crate::refusal::{KernelError, Outcome, Refusal, code, exit};
+use crate::rows::same_props;
 
 pub const SCHEMA_CHANGE_ADJUSTMENT_LAYER: u16 = 26;
 pub const DOCUMENT_KIND: u8 = 21;
@@ -145,7 +146,7 @@ pub fn anchor_at<V: Vfs + Clone>(
                 }
             )
             || row.labels.as_slice() != [label::ENTRY]
-            || row.props != entry_mirrors(&entry)?
+            || !same_props(&row.props, &entry_mirrors(&entry)?)
             || db
                 .vertex_at(
                     crate::outcome::entry_outcome_vid(&entry.proposal),
