@@ -4783,7 +4783,7 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
     let ok = |argv: &[&str]| -> String {
         let mut full = argv.to_vec();
         full.extend(["--book", book_s, "--json"]);
-        let (code, out, err) = run_fa(None, &full);
+        let (code, out, err) = fa(None, &full);
         assert_eq!(code, 0, "fa {argv:?} failed ({code}): {out}{err}");
         out
     };
