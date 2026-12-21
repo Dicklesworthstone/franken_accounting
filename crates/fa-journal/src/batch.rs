@@ -4340,6 +4340,41 @@ pub(crate) mod tests {
         }
     }
 
+    /// A transaction's point read walks every effect it has staged, so reads
+    /// per leg make a large batch quadratic. Admission reads by vertex instead.
+    #[test]
+    fn admission_reads_each_vertex_once_however_many_legs_share_it() {
+        let (_runtime, _root, db, book, usd, cash, rent, evidence) = setup_batch_test_book();
+        let reads = |leg_pairs: usize| {
+            let intent = make_entry_intent(&book, usd, cash, rent, &evidence, leg_pairs, b"reads");
+            let proposal = intent.proposal();
+            let mut reads = Vec::new();
+            let accounts = crate::post::admit_accounts(
+                &db,
+                &book,
+                proposal.class,
+                proposal.effective_date,
+                &proposal.legs,
+                |vid| {
+                    reads.push(vid);
+                    Ok(db.vertex(vid)?)
+                },
+            )
+            .expect("kernel")
+            .expect("admitted");
+            assert_eq!(accounts.len(), 2 * leg_pairs);
+            reads
+        };
+        let one_pair = reads(1);
+        assert!(one_pair.contains(&cash) && one_pair.contains(&rent));
+        assert_eq!(
+            one_pair.iter().collect::<BTreeSet<_>>().len(),
+            one_pair.len(),
+            "a vertex was read twice"
+        );
+        assert_eq!(reads(120), one_pair);
+    }
+
     #[test]
     fn batch_exceeding_v1_capsule_ceiling_refuses_with_fa_ref_201_and_split_bound() {
         let (runtime, root, mut db, book, usd, cash, rent, evidence) = setup_batch_test_book();

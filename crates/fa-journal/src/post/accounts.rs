@@ -279,6 +279,18 @@ pub(crate) fn admit_accounts<V: asupersync::fs::Vfs + Clone>(
     mut read_vertex: impl FnMut(VId) -> Result<Option<VertexRow>, KernelError>,
 ) -> Outcome<Vec<AccountRow>> {
     let mut accounts: Vec<AccountRow> = Vec::with_capacity(legs.len());
+    // Admission stages nothing, so a vertex read again for a later leg is the
+    // same row. A transaction's point read walks every effect it has staged,
+    // so without this each leg of a large batch would pay for the whole batch.
+    let mut seen: BTreeMap<VId, Option<VertexRow>> = BTreeMap::new();
+    let mut read_vertex = |vid: VId| -> Result<Option<VertexRow>, KernelError> {
+        if let Some(row) = seen.get(&vid) {
+            return Ok(row.clone());
+        }
+        let row = read_vertex(vid)?;
+        seen.insert(vid, row.clone());
+        Ok(row)
+    };
     // Each registered dimension's requiring accounts, by one point read of
     // its Dimension vertex per entry (fa-ficc); none bind legs the law
     // dictates.
