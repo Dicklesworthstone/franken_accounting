@@ -111,11 +111,15 @@ impl ScalarReads for fgdb::WriteTxn {
     }
 }
 
+/// The scalar stored under `key`. A null property is an absent one, as in the
+/// query language: legs written before `leg_mirrors` omitted it hold a null
+/// `amount`, and the substrate stores no null at all since fgdb-e26tv.
 pub fn prop(row: &VertexRow, key: PropertyKeyId) -> Option<&CanonicalScalar> {
     row.props
         .iter()
         .find(|(k, _)| *k == key)
         .map(|(_, v)| stored_scalar(v))
+        .filter(|v| !matches!(v, CanonicalScalar::Null))
 }
 
 pub fn int(row: &VertexRow, key: PropertyKeyId, what: &str) -> Result<i64, KernelError> {

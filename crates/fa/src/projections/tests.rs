@@ -280,10 +280,22 @@ fn repairs_mirrors_exactly_in_one_commit_preserving_history_payloads_and_noop_re
     let invoice = h.post(b"invoice", 100, None);
     h.post(b"payment", 40, Some(invoice));
     let large = h.post(b"wide", (1i128 << 100) + 17, None);
-    let clean = h.head();
-    let journal = h.source_entries();
     let ordinary_leg = leg_vid(invoice.vid, 0);
     let wide_leg = leg_vid(large.vid, 0);
+    // A leg this wide has no decimal amount. Books written before that was
+    // stored as an absent property hold a null there: the same projection.
+    let mut null_amount = WriteBatch::new(relation::HAS_LEG);
+    for ordinal in 0..2 {
+        null_amount.set_vertex_property(
+            leg_vid(large.vid, ordinal),
+            property::AMOUNT,
+            Some(CanonicalScalar::Null),
+        );
+    }
+    h.mutate(null_amount);
+    h.assert_green();
+    let clean = h.head();
+    let journal = h.source_entries();
     let mut bad = WriteBatch::new(relation::HAS_LEG);
     bad.set_vertex_property(
         ordinary_leg,

@@ -2791,24 +2791,27 @@ mod tests {
             }
         }
 
-        // Planted negative control 1: the legacy unindexed Entry scan blows past the
-        // exact same 4-record budget, proving our test catches an O(|V|) regression.
+        // Planted negative control 1: a scan that must read every Document blows
+        // past the exact same 4-record budget, proving our test catches an O(|V|)
+        // regression. A bare label count is no control: the substrate may answer
+        // it from snapshot metadata without reading a row.
+        const UNINDEXED_SCAN: &str = "MATCH (n:Document) FOR SYSTEM_TIME AS OF SEQ $at WHERE n.name >= 0 RETURN COUNT(*) AS c";
         let params = GqlParameters::new().with_uint64("at", frontier.0).unwrap();
-        let legacy_err = db
+        let scan_err = db
             .execute_certified(
                 &ctx.query(),
-                LEGACY_ORACLE,
+                UNINDEXED_SCAN,
                 &params,
                 book.symbols.clone(),
                 tight,
             )
-            .expect_err("unindexed Entry scan must exceed 4-record cap on 40+ vertices");
+            .expect_err("unindexed Document scan must exceed 4-record cap on 40+ vertices");
         assert!(
             matches!(
-                legacy_err,
+                scan_err,
                 QueryError::Aggregate(fgdb_gql::GqlQueryError::Rows(_))
             ),
-            "expected row/record budget error from legacy scan, got {legacy_err:?}"
+            "expected row/record budget error from the scan, got {scan_err:?}"
         );
 
         // Planted negative control 2: a sequence beyond the frontier maps to

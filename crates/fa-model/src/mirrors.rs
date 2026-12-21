@@ -120,7 +120,8 @@ pub fn entry_mirrors(entry: &Entry) -> Result<Vec<(PropertyKeyId, CanonicalScala
 
 /// The scalar properties of a derived `Leg` vertex. `amount` is a `Decimal`
 /// when `|mantissa| · 10^(18 − scale)` fits the substrate's 34-digit
-/// coefficient, else `Null` with the exact mantissa in `amount_bytes`.
+/// coefficient; otherwise the leg has no `amount` and `amount_bytes` holds the
+/// exact mantissa. The substrate treats a null property as an absent one.
 pub fn leg_mirrors(
     leg: &LegPayload,
     ordinal: u16,
@@ -130,19 +131,16 @@ pub fn leg_mirrors(
     let unit = units
         .get(leg.amount.unit)
         .ok_or(MirrorError::UnknownUnit(leg.amount.unit.0))?;
-    let (amount, amount_bytes) = if unit.scale <= 18 {
-        match CanonicalDecimal::from_scaled_half_even(leg.amount.mantissa, u32::from(unit.scale)) {
-            Ok(d) => (CanonicalScalar::Decimal(d), None),
-            Err(_) => (
-                CanonicalScalar::Null,
-                Some(leg.amount.mantissa.to_le_bytes().to_vec()),
-            ),
-        }
-    } else {
-        (
-            CanonicalScalar::Null,
-            Some(leg.amount.mantissa.to_le_bytes().to_vec()),
-        )
+    let scale = u32::from(unit.scale);
+    let decimal = (scale <= CanonicalDecimal::scale())
+        .then(|| CanonicalDecimal::from_scaled_half_even(leg.amount.mantissa, scale).ok())
+        .flatten();
+    let amount = match decimal {
+        Some(d) => (property::AMOUNT, CanonicalScalar::Decimal(d)),
+        None => (
+            property::AMOUNT_BYTES,
+            bytes("amount_bytes", leg.amount.mantissa.to_le_bytes().to_vec())?,
+        ),
     };
     let mut props = vec![
         (
@@ -164,12 +162,9 @@ pub fn leg_mirrors(
             property::UNIT_ID,
             CanonicalScalar::Int(i64::from(leg.amount.unit.0)),
         ),
-        (property::AMOUNT, amount),
+        amount,
         (property::ORDINAL, CanonicalScalar::Int(i64::from(ordinal))),
     ];
-    if let Some(b) = amount_bytes {
-        props.push((property::AMOUNT_BYTES, bytes("amount_bytes", b)?));
-    }
     props.sort_by_key(|(k, _)| k.0);
     Ok(props)
 }
@@ -209,13 +204,14 @@ mod tests {
             Amount::new(eth, 10_000_000_000_000_000_000_000_000_000_000_000),
         );
         let m = leg_mirrors(&big, 1, DateDay(10), &units).unwrap();
+        assert!(m.iter().all(|(k, _)| *k != property::AMOUNT));
         assert_eq!(
             m.iter()
-                .find(|(k, _)| *k == property::AMOUNT)
+                .find(|(k, _)| *k == property::AMOUNT_BYTES)
                 .map(|(_, v)| v.clone()),
-            Some(CanonicalScalar::Null)
+            Some(bytes("amount_bytes", big.amount.mantissa.to_le_bytes().to_vec()).unwrap())
         );
-        assert!(m.iter().any(|(k, _)| *k == property::AMOUNT_BYTES));
+        assert!(m.iter().all(|(_, v)| *v != CanonicalScalar::Null));
         // An unregistered unit is refused.
         let bad = LegPayload::simple(Side::Debit, VId(3), Amount::new(UnitId(9_999), 1));
         assert_eq!(

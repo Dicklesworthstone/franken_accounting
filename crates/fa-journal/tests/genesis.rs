@@ -2574,10 +2574,10 @@ fn projection_verifier_checks_the_exact_wide_amount_fallback() {
     let posted = h.post(h.request(proposal, &["post"])).unwrap();
     let lvid = leg_vid(posted.entry_ref().vid, 0);
     let row = h.db.vertex(lvid).unwrap().unwrap();
-    assert_eq!(
-        fa_journal::rows::prop(&row, property::AMOUNT),
-        Some(&CanonicalScalar::Null)
-    );
+    // No decimal can hold this amount: the leg has no `amount` at all, and
+    // `amount_bytes` carries it exactly.
+    assert!(row.props.iter().all(|(key, _)| *key != property::AMOUNT));
+    assert_eq!(fa_journal::rows::prop(&row, property::AMOUNT), None);
     assert_eq!(
         fa_journal::rows::bytes(&row, property::AMOUNT_BYTES, "wide amount").unwrap(),
         i128::MAX.to_le_bytes()

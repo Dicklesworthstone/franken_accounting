@@ -256,14 +256,14 @@ fn leg_mirror_mantissa(
         prop(row, property::AMOUNT),
         prop(row, property::AMOUNT_BYTES),
     ) {
-        (None | Some(CanonicalScalar::Null), Some(CanonicalScalar::Bytes(raw))) => {
+        (None, Some(CanonicalScalar::Bytes(raw))) => {
             let exact: [u8; 16] = raw
                 .as_slice()
                 .try_into()
                 .map_err(|_| KernelError::Corrupt("leg amount_bytes is not 16 bytes".into()))?;
             Ok(i128::from_le_bytes(exact))
         }
-        (Some(CanonicalScalar::Decimal(decimal)), None | Some(CanonicalScalar::Null)) => {
+        (Some(CanonicalScalar::Decimal(decimal)), None) => {
             let unit = book.units.get(fa_money::UnitId(unit_id)).ok_or_else(|| {
                 KernelError::Corrupt(format!("leg references unknown unit {unit_id}"))
             })?;
