@@ -1180,6 +1180,16 @@ fn statement_document(
     }))
 }
 
+/// Bank statement parsers (`fa_formats::UnitCatalog::embedded()`) decode ISO-4217
+/// currencies at their standard v0 scale (`USD@v0`). Look up `<code>@v0` first so
+/// precision evolution (`fa unit version USD --scale 4`) never breaks verification
+/// of retained pre-cutover bank imports or mismatches ISO-4217 statement lines.
+fn bank_statement_unit(units: &fa_money::UnitRegistry, currency: &str) -> Option<UnitId> {
+    units
+        .lookup(&format!("{currency}@v0"))
+        .or_else(|| units.lookup(currency))
+}
+
 impl BankInterpretation {
     fn parse(
         book: &fa_journal::BookContext,
@@ -1194,7 +1204,7 @@ impl BankInterpretation {
             Ok(extract) => extract,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        let Some(unit) = book.units.lookup(&extract.currency) else {
+        let Some(unit) = bank_statement_unit(&book.units, &extract.currency) else {
             return Ok(Err(intake_error(
                 "the statement currency is not registered in this book",
             )));
@@ -1698,7 +1708,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             Ok(extract) => extract,
             Err(error) => return Ok(Err(closure_drift(error.to_string()))),
         };
-        let Some(unit) = self.context().units.lookup(&extract.currency) else {
+        let Some(unit) = bank_statement_unit(&self.context().units, &extract.currency) else {
             return Ok(Err(closure_drift(
                 "source currency is not registered in this book",
             )));

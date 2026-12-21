@@ -3057,8 +3057,10 @@ pub(crate) fn assert_balance_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), F
             args,
             "--sign-key",
         )?;
+        let hist_units = known_at.map(|seq| crate::cli::units_at_known_at(book, seq));
+        let unit_registry = hist_units.as_deref().unwrap_or(&book.context().units);
         balance = Some(
-            fa_money::Amount::parse(balance_text, &book.context().units)
+            fa_money::Amount::parse(balance_text, unit_registry)
                 .map_err(|e| usage(format!("--balance `{balance_text}`: {e}"), FIX))?,
         );
         Ok(())

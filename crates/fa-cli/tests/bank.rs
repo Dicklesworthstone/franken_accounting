@@ -7973,5 +7973,167 @@ fn bank_human_writers_and_known_at_reads_refuse_pre_stamp_and_pin_coordinate() {
     assert_eq!(access_events_since(&f.book, before), 0);
 }
 
+#[test]
+fn bank_imports_verify_match_and_intake_after_unit_version() {
+    let f = Fixture::new();
+    let posted1 = f.post("sale-1", "2026-03-05", "debit", "10.00", "SALE-1");
+    let seq_before = integer(data(&posted1), "recorded_at").to_string();
+
+    // Import a pre-cutover ISO-4217 USD bank statement BEFORE `unit version USD`.
+    let raw1 = format!(
+        "{CSV_HEADER}1,BANK-123,USD,2026-03-31,0.00,10.00,2026-03-05,2026-03-05,CRDT,10.00,Acme,SALE-1\n"
+    );
+    let imported1 = f.import("march-1.csv", "csv", &raw1);
+    let manifest1 = text(data(&imported1), "manifest_oid").to_string();
+    assert_eq!(integer(data(&imported1), "line_count"), 1);
+
+    // Evolve USD from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
+    ok(
+        &f.book,
+        &[
+            "unit",
+            "version",
+            "USD",
+            "--scale",
+            "4",
+            "--effective-from",
+            "2026-04-01",
+            "--law",
+            "ExactPowerOfTen",
+            "--key",
+            "ver-usd-v1",
+        ],
+    );
+
+    // 1. Pre-cutover bank import MUST still pass `verify_bank_import` and match cleanly
+    //    (never failing with `closure_drift` because `USD@v1` now exists).
+    let matched1 = ok_privileged(
+        &f.book,
+        &[
+            "bank",
+            "match",
+            "--import",
+            &manifest1,
+            "--date-window",
+            "0",
+        ],
+    );
+    assert_eq!(integer(data(&matched1), "proposed_count"), 1);
+    assert_eq!(integer(data(&matched1), "ambiguous_count"), 0);
+    assert_eq!(text(data(&matched1), "closing_difference"), "0.00 USD@v0");
+
+    // Idempotent repeat import of raw1 still recognizes the original manifest.
+    let repeat1 = f.import("march-1-repeat.csv", "csv", &raw1);
+    assert_eq!(text(data(&repeat1), "manifest_oid"), manifest1);
+    assert_eq!(
+        data(&repeat1).get("already_recorded"),
+        Some(&Json::Bool(true))
+    );
+
+    // 2. A fresh ISO-4217 March 2026 USD bank statement MUST import and match cleanly
+    //    after `unit version USD` (parsing at standard v0 scale, not failing line-unit mismatch).
+    f.post("sale-2", "2026-03-06", "debit", "25.00", "SALE-2");
+    let raw2 = format!(
+        "{CSV_HEADER}2,BANK-123,USD,2026-03-31,10.00,35.00,2026-03-06,2026-03-06,CRDT,25.00,Beta,SALE-2\n"
+    );
+    let imported2 = f.import("march-2.csv", "csv", &raw2);
+    let manifest2 = text(data(&imported2), "manifest_oid").to_string();
+    assert_eq!(integer(data(&imported2), "line_count"), 1);
+    let matched2 = ok_privileged(
+        &f.book,
+        &[
+            "bank",
+            "match",
+            "--import",
+            &manifest2,
+            "--date-window",
+            "0",
+        ],
+    );
+    assert_eq!(integer(data(&matched2), "proposed_count"), 1);
+    assert_eq!(integer(data(&matched2), "ambiguous_count"), 0);
+    assert_eq!(text(data(&matched2), "closing_difference"), "0.00 USD@v0");
+
+    // 3. Historical `fa assert-balance --as-known-at <seq_before> --balance "10.00 USD"`
+    //    MUST resolve bare "USD" at seq_before to USD@v0 and record holds=true.
+    let asserted = ok(
+        &f.book,
+        &[
+            "assert-balance",
+            "--account",
+            "1000",
+            "--period",
+            "FY2026-P03",
+            "--as-known-at",
+            &seq_before,
+            "--balance",
+            "10.00 USD",
+        ],
+    );
+    assert_eq!(
+        data(&asserted).get("holds"),
+        Some(&Json::Bool(true)),
+        "{}",
+        asserted.render()
+    );
+
+    // 4. Engagement `adjustment propose` resolves bare "USD" by effective_date:
+    //    pre-cutover 2026-03-31 accepts scale 2 and rejects 4 fractional digits (exit 2).
+    ok(
+        &f.book,
+        &[
+            "engagement",
+            "open",
+            "AUD-2026",
+            "--kind",
+            "audit",
+            "--period",
+            "FY2026-P03",
+            "--overall",
+            "100.00 USD@v0",
+            "--performance",
+            "50.00 USD@v0",
+            "--clearly-trivial",
+            "5.00 USD@v0",
+        ],
+    );
+    let prop_ok = f.file(
+        "prop-ok.json",
+        r#"{"effective_date":"2026-03-31","description":"March accrual adjustment","legs":[{"side":"debit","account":"6000","amount":"5.00 USD"},{"side":"credit","account":"1000","amount":"5.00 USD"}]}"#,
+    );
+    ok(
+        &f.book,
+        &[
+            "adjustment",
+            "propose",
+            "--engagement",
+            "AUD-2026",
+            "--intent",
+            &prop_ok,
+        ],
+    );
+    let prop_bad = f.file(
+        "prop-bad.json",
+        r#"{"effective_date":"2026-03-31","description":"Invalid pre-cutover 4-decimal adjustment","legs":[{"side":"debit","account":"6000","amount":"5.0001 USD"},{"side":"credit","account":"1000","amount":"5.0001 USD"}]}"#,
+    );
+    let (bad_code, bad_out) = run(
+        &f.book,
+        &[
+            "adjustment",
+            "propose",
+            "--engagement",
+            "AUD-2026",
+            "--intent",
+            &prop_bad,
+        ],
+    );
+    assert_eq!(
+        bad_code,
+        2,
+        "pre-cutover adjustment proposal must reject 4 fractional digits: {}",
+        bad_out.render()
+    );
+}
+
 #[path = "bank/csv_layout.rs"]
 mod csv_layout;

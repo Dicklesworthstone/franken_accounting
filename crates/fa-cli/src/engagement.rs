@@ -1308,8 +1308,9 @@ fn parse_intent(text: &str, book: &fa::Book) -> Result<(DateDay, String, Vec<Pro
         };
         let account = account_vid(book_id, field("account")?);
         let amount_text = field("amount")?;
-        let amount = Amount::parse(amount_text, units)
-            .map_err(|e| bad(format!("legs[{i}].amount `{amount_text}`: {e}")))?;
+        let amount =
+            fa_journal::parse_amount_on(units, book.unit_cutovers(), amount_text, effective_date)
+                .map_err(|e| bad(format!("legs[{i}].amount `{amount_text}`: {e}")))?;
         legs.push(ProposalLeg {
             side,
             account,

@@ -384,7 +384,8 @@ pub(crate) fn sample_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     } else {
         Side::Credit
     };
-    let units = &book.context().units;
+    let units = crate::cli::units_at_known_at(&book, known_at);
+    let units = units.as_ref();
     let (population, excluded) = population(code, &items, account, normal, as_of, units)?;
     // A stratified sample's population carries each item's declared band,
     // so its digest binds the stratification.
