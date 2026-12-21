@@ -422,6 +422,7 @@ fn admit_verified_upload<V: asupersync::fs::Vfs + Clone>(
     }
     let policy =
         EvidencePolicy::embedded().map_err(|error| KernelError::Corrupt(error.to_string()))?;
+    let session_grade = upload_grade(&policy, capability.sod_profile())?;
     let expected_grade = policy
         .grade_by_name(proof.grade_name())
         .ok_or_else(|| {
@@ -431,6 +432,28 @@ fn admit_verified_upload<V: asupersync::fs::Vfs + Clone>(
             ))
         })?
         .tag;
+    // Integrity-label monotonicity (plan §9.3; bead fa-r8zg.16): raising a
+    // document above the session's upload grade requires an authenticated
+    // external cryptographic signature. Fail closed before storage observation.
+    let externally_signed = matches!(proof, DocumentProvenanceProof::ThirdPartySigned(_));
+    if !crate::evidence::integrity_label_admits(
+        &policy,
+        session_grade,
+        expected_grade,
+        externally_signed,
+    ) {
+        return Ok(Err(Refusal::new(
+            code::GRADE_UNVERIFIED,
+            exit::REFUSAL,
+            format!(
+                "a {} session cannot certify the {} provenance grade without a verified external signature",
+                capability.sod_profile().name(),
+                proof.grade_name(),
+            ),
+            "plan §9.3; FA-INV-05; bead fa-r8zg.16 (caller-supplied transcripts cannot raise provenance above the session's upload grade)",
+            "upload honestly as HumanUpload or AgentUpload (with an independent Human Reviewed attestation where required), or use ThirdPartySigned with an active TrustAnchorSet Ed25519 signature",
+        )));
+    }
     if request
         .asserted_grade
         .is_some_and(|asserted| asserted != expected_grade)

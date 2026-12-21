@@ -4013,9 +4013,8 @@ fn external_evidence_policy_cli_lifecycle_by_reference_and_doctrine8_pins() -> s
 /// - Importing a `BankStatement` signed with real RFC 8032 Ed25519 by a trusted
 ///   key grades `ThirdPartySigned` (`self_sourced: false`);
 /// - Importing with an unknown Ed25519 key refuses `FA-REF-084` (exit 3);
-/// - Importing with `--connector fa-import:1 --transcript ...` grades
-///   `Connector` (`self_sourced: false`), while an unregistered connector refuses
-///   `FA-REF-084` (exit 3);
+/// - Importing with `--connector ... --transcript ...` refuses `FA-REF-084`
+///   (exit 3) until authenticated connector transcripts land (`fa-r8zg.16`);
 /// - Posting an entry citing only the `ThirdPartySigned` bank statement shows
 ///   `ThirdPartySigned` in `fa explain evidence` and produces 0 findings in
 ///   `fa procedure run jet.self_sourced_evidence`.
@@ -4209,7 +4208,9 @@ fn signed_bank_statement_and_connector_provenance_round_trip() -> std::io::Resul
         .expect("signed bank oid")
         .to_string();
 
-    // Positive & planted negative for Connector provenance grade.
+    // Connector provenance (fa-r8zg.16): caller-supplied transcripts ALWAYS fail
+    // closed with FA-REF-084 (even for a registered connector) until authenticated
+    // external connector keys exist (fa-r8zg.25).
     let feed_path = write(
         &dir,
         "feed.csv",
@@ -4234,7 +4235,7 @@ fn signed_bank_statement_and_connector_provenance_round_trip() -> std::io::Resul
         "FA-REF-084",
         3,
     );
-    let conn_doc = ok(
+    let conn_refused = refused(
         &book,
         &[
             "document",
@@ -4250,12 +4251,12 @@ fn signed_bank_statement_and_connector_provenance_round_trip() -> std::io::Resul
             "batch=2026-03-16T00:00Z",
             "--json",
         ],
+        "FA-REF-084",
+        3,
     );
-    assert_eq!(field(&conn_doc, "grade"), Some("Connector"), "{conn_doc}");
-    assert_eq!(
-        field(&conn_doc, "self_sourced"),
-        Some("false"),
-        "{conn_doc}"
+    assert!(
+        conn_refused.contains("HumanUpload") && conn_refused.contains("AgentUpload"),
+        "Connector refusal must direct caller to honest upload grades: {conn_refused}"
     );
 
     // Post an Original entry citing ONLY the ThirdPartySigned bank statement;
@@ -4290,6 +4291,237 @@ fn signed_bank_statement_and_connector_provenance_round_trip() -> std::io::Resul
     assert!(
         jet.contains("\"finding_count\":0"),
         "ThirdPartySigned evidence must not be flagged as self-sourced: {jet}"
+    );
+    Ok(())
+}
+
+/// Real-binary acceptance test for `fa-r8zg.16`: an agent token attempting
+/// `fa document add self.txt --connector fa-import:1 --transcript x` is refused
+/// FA-REF-084; uploading the same bytes honestly grades `AgentUpload`, fails
+/// `FA-REF-086` until a Human records a `Reviewed` attestation, and then posts
+/// cleanly. Meanwhile real `fa bank import` keeps recording `fa-import` as the
+/// custody source while preserving the session's upload grade.
+#[test]
+fn agent_connector_upload_is_refused_and_still_needs_review() -> std::io::Result<()> {
+    let dir = tmp("r8zg16-agent-connector")?;
+    let book = dir.join("book");
+    ok(
+        &book,
+        &["book", "create", "--name", "Connector Gate Co", "--json"],
+    );
+    let chart = write(
+        &dir,
+        "chart.json",
+        br#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&book, &["chart", "import", &chart, "--json"]);
+    ok(
+        &book,
+        &["period", "create", "--fiscal-year", "2026", "--json"],
+    );
+    ok(&book, &["period", "open", "FY2026-P03", "--json"]);
+
+    let agent_token = dir.join("agent.token").display().to_string();
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "agent-bot",
+            "--profile",
+            "agent",
+            "--op",
+            "post",
+            "--op",
+            "read",
+            "--grant",
+            "issue_capability",
+            "--grant",
+            "post",
+            "--grant",
+            "read",
+            "--out",
+            &agent_token,
+            "--json",
+        ],
+    );
+
+    // 1. Agent attempting to self-certify Connector grade refuses FA-REF-084.
+    let self_doc = write(&dir, "self.txt", b"INVOICE 999 self-created by agent");
+    let conn_refused = refused(
+        &book,
+        &[
+            "--token",
+            &agent_token,
+            "document",
+            "add",
+            &self_doc,
+            "--kind",
+            "Invoice",
+            "--mime",
+            "text/plain",
+            "--connector",
+            "fa-import:1",
+            "--transcript",
+            "x",
+            "--json",
+        ],
+        "FA-REF-084",
+        3,
+    );
+    assert!(
+        conn_refused.contains("HumanUpload") && conn_refused.contains("AgentUpload"),
+        "{conn_refused}"
+    );
+
+    // 2. Uploading the same bytes honestly grades AgentUpload (self_sourced = true).
+    let uploaded = ok(
+        &book,
+        &[
+            "--token",
+            &agent_token,
+            "document",
+            "add",
+            &self_doc,
+            "--kind",
+            "Invoice",
+            "--mime",
+            "text/plain",
+            "--json",
+        ],
+    );
+    assert_eq!(field(&uploaded, "grade"), Some("AgentUpload"), "{uploaded}");
+    assert_eq!(field(&uploaded, "self_sourced"), Some("true"), "{uploaded}");
+    let doc_oid = field(&uploaded, "oid").expect("oid").to_string();
+
+    // 3. Citing the unreviewed AgentUpload document refuses FA-REF-086.
+    let intent = write(
+        &dir,
+        "agent-rent.json",
+        format!(r#"{{"idempotency_key":"r8zg16-rent",{RENT}}}"#).as_bytes(),
+    );
+    refused(
+        &book,
+        &[
+            "post",
+            "--intent",
+            &intent,
+            "--evidence",
+            &doc_oid,
+            "--json",
+        ],
+        "FA-REF-086",
+        3,
+    );
+
+    // 4. Independent Human Reviewed attestation then admits the posting.
+    ok(
+        &book,
+        &[
+            "document",
+            "attest",
+            "review",
+            "--document",
+            &doc_oid,
+            "--as",
+            "human-reviewer",
+            "--grant",
+            "approve",
+            "--json",
+        ],
+    );
+    let posted = ok(
+        &book,
+        &[
+            "post",
+            "--intent",
+            &intent,
+            "--evidence",
+            &doc_oid,
+            "--json",
+        ],
+    );
+    assert_eq!(field(&posted, "event"), Some("posted"), "{posted}");
+
+    // 5. Positive controls: real `fa bank import` keeps the session's upload
+    //    grade (never `Connector`), and `fa import run --source fa-import`
+    //    records `fa-import` as its custody source while keeping the session's
+    //    upload grade (`HumanUpload`).
+    let csv = write(
+        &dir,
+        "stmt.csv",
+        b"sequence_number,instrument_id,currency,statement_date,opening_balance,closing_balance,booking_date,value_date,side,amount,counterparty,reference\n1,BANK-123,USD,2026-03-31,0.00,10.00,2026-03-05,2026-03-05,CRDT,10.00,Acme,SALE-1\n",
+    );
+    let imported = ok(
+        &book,
+        &[
+            "bank",
+            "import",
+            &csv,
+            "--account",
+            "1000",
+            "--bank-format",
+            "csv",
+            "--json",
+        ],
+    );
+    let stmt_oid = field(&imported, "statement_oid")
+        .expect("bank import statement_oid")
+        .to_string();
+    let shown_bank = ok(&book, &["document", "show", &stmt_oid, "--json"]);
+    assert_eq!(
+        field(&shown_bank, "grade"),
+        Some("HumanUpload"),
+        "bank import must keep session upload grade, not Connector: {shown_bank}"
+    );
+
+    let batch_doc = write(&dir, "connector-source.txt", b"BATCH INVOICE 101");
+    let run_out = ok(
+        &book,
+        &[
+            "import",
+            "run",
+            "--source",
+            "fa-import",
+            "--file",
+            &batch_doc,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+            "--date",
+            "2026-03-15",
+            "--description",
+            "Connector custody source control",
+            "--key",
+            "r8zg16-conn-src",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        field(&run_out, "source_kind"),
+        Some("Connector"),
+        "{run_out}"
+    );
+    let run_json = fa_cli::json::parse(run_out.lines().last().unwrap()).expect("import_recorded");
+    let batch_oid = run_json
+        .get("data")
+        .and_then(|d| d.get("recorded"))
+        .and_then(fa_cli::json::Json::as_arr)
+        .and_then(|a| a.first())
+        .and_then(fa_cli::json::Json::as_str)
+        .expect("recorded oid")
+        .to_string();
+    let shown_batch = ok(&book, &["document", "show", &batch_oid, "--json"]);
+    assert_eq!(
+        field(&shown_batch, "grade"),
+        Some("HumanUpload"),
+        "import run with fa-import source must keep session upload grade: {shown_batch}"
+    );
+    assert!(
+        shown_batch.contains("fa-import"),
+        "import run must retain fa-import as its custody source: {shown_batch}"
     );
     Ok(())
 }

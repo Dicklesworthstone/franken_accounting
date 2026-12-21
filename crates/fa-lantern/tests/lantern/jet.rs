@@ -1345,6 +1345,30 @@ fn self_sourced_evidence_flags_agent_upload_only() {
     assert_eq!(flagged(&r), vec![own]);
     assert_eq!(r.findings[0].severity, Severity::High);
 
+    // A historical immutable Connector document recorded before authenticated
+    // connector signatures (fa-r8zg.16 / fa-r8zg.25) must still be flagged as
+    // self-asserted rather than silently trusted.
+    let connector_tag = fa_registry::evidence_policy::EvidencePolicy::embedded()
+        .unwrap()
+        .grade_by_name("Connector")
+        .unwrap()
+        .tag;
+    let mut legacy_conn = snapshot.clone();
+    legacy_conn.attestations.clear();
+    legacy_conn
+        .documents
+        .get_mut(&agent.document_oid)
+        .unwrap()
+        .grade = connector_tag;
+    let r_conn = run_over(&legacy_conn, &h.book, &procedure).unwrap();
+    assert_eq!(flagged(&r_conn), vec![own]);
+    assert_eq!(r_conn.findings[0].severity, Severity::High);
+    assert!(
+        r_conn.findings[0].narrative.contains("self-asserted"),
+        "legacy Connector finding must disclose self-asserted transcript: {:?}",
+        r_conn.findings[0].narrative
+    );
+
     // A supplement a person supplied takes the entry out of the population's
     // hits: its evidence is no longer only the book's own.
     let receipt = document(&mut h, 3, REVIEWER, b"BANK ADVICE (a person's upload)");

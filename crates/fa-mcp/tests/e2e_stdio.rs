@@ -8731,3 +8731,155 @@ fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
     assert_eq!(conversions[0]["factor"], json!("100"), "{tb}");
     assert_eq!(mcp.finish(), 0);
 }
+
+#[test]
+fn agent_cannot_self_certify_connector_evidence() {
+    let dir = tmp("mcp-r8zg16-connector");
+    let book = dir.join("book");
+    let b = book.display().to_string();
+    cli_data(&[
+        "book",
+        "create",
+        "--book",
+        &b,
+        "--name",
+        "MCP Connector Gate",
+        "--json",
+    ]);
+    let chart = dir.join("chart.json");
+    std::fs::write(
+        &chart,
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6100","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    )
+    .unwrap();
+    cli_data(&[
+        "chart",
+        "import",
+        chart.to_str().unwrap(),
+        "--book",
+        &b,
+        "--json",
+    ]);
+    cli_data(&[
+        "period",
+        "create",
+        "--fiscal-year",
+        "2026",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    cli_data(&["period", "open", "FY2026-P03", "--book", &b, "--json"]);
+
+    let mut mcp = Mcp::start_with(
+        &book,
+        &["--cluster", "fa.evidence", "--principal", "agent-uploader"],
+    );
+    mcp.discover();
+
+    // 1. Agent attempting to self-certify Connector grade via MCP refuses FA-REF-084.
+    let (err, refused_text, _) = call_tool(
+        &mut mcp,
+        "fa_evidence_import_document",
+        json!({
+            "text": "INVOICE 999 self-asserted over MCP",
+            "kind": "Invoice",
+            "mime": "text/plain",
+            "connector": "fa-import:1",
+            "transcript": "x"
+        }),
+    );
+    assert!(
+        err,
+        "agent Connector upload over MCP must fail closed: {refused_text}"
+    );
+    let refused = structured_error(&refused_text);
+    assert_eq!(refused["refusal_id"], json!("FA-REF-084"), "{refused}");
+    assert_eq!(refused["exit"], json!(3), "{refused}");
+
+    // 2. Uploading the same bytes honestly grades AgentUpload (self_sourced = true).
+    let (err, uploaded_text, _) = call_tool(
+        &mut mcp,
+        "fa_evidence_import_document",
+        json!({
+            "text": "INVOICE 999 self-asserted over MCP",
+            "kind": "Invoice",
+            "mime": "text/plain"
+        }),
+    );
+    assert!(!err, "honest agent upload must succeed: {uploaded_text}");
+    let uploaded: JsonValue = fastmcp_rust::serde_json::from_str(&uploaded_text).unwrap();
+    assert_eq!(uploaded["grade"], json!("AgentUpload"), "{uploaded}");
+    assert_eq!(uploaded["self_sourced"], json!(true), "{uploaded}");
+    let oid = uploaded["oid"].as_str().expect("oid").to_string();
+
+    // 3. Rehearsing a post citing the unreviewed AgentUpload refuses FA-REF-086.
+    let (err, pre_review_text, _) = call_tool(
+        &mut mcp,
+        "fa_post_post",
+        json!({
+            "intent": {
+                "idempotency_key": "mcp-r8zg16-post",
+                "class": "Original",
+                "effective_date": "2026-03-15",
+                "description": "Agent-uploaded invoice before review",
+                "evidence": [oid],
+                "legs": [
+                    {"side": "debit", "account": "6100", "amount": "25.00 USD"},
+                    {"side": "credit", "account": "1000", "amount": "25.00 USD"}
+                ]
+            },
+            "dry_run": true
+        }),
+    );
+    assert!(
+        err,
+        "unreviewed AgentUpload must still refuse FA-REF-086: {pre_review_text}"
+    );
+    let refused_post = structured_error(&pre_review_text);
+    assert_eq!(
+        refused_post["refusal_id"],
+        json!("FA-REF-086"),
+        "{refused_post}"
+    );
+
+    // 4. Independent Human Reviewed attestation then admits dry-run rehearsal.
+    let (rev_code, rev_out) = cli(&[
+        "document",
+        "attest",
+        "review",
+        "--document",
+        &oid,
+        "--as",
+        "human-reviewer",
+        "--grant",
+        "approve",
+        "--book",
+        &b,
+        "--json",
+    ]);
+    assert_eq!(rev_code, 0, "human review failed: {rev_out}");
+    let (err, post_review_text, _) = call_tool(
+        &mut mcp,
+        "fa_post_post",
+        json!({
+            "intent": {
+                "idempotency_key": "mcp-r8zg16-post",
+                "class": "Original",
+                "effective_date": "2026-03-15",
+                "description": "Agent-uploaded invoice after human review",
+                "evidence": [oid],
+                "legs": [
+                    {"side": "debit", "account": "6100", "amount": "25.00 USD"},
+                    {"side": "credit", "account": "1000", "amount": "25.00 USD"}
+                ]
+            },
+            "dry_run": true
+        }),
+    );
+    assert!(
+        !err,
+        "reviewed AgentUpload must rehearse cleanly: {post_review_text}"
+    );
+    assert_eq!(mcp.finish(), 0);
+}

@@ -642,7 +642,7 @@ impl Procedure for SelfSourcedEvidence {
             }
         }
         let mut population = 0u64;
-        let mut hits: Vec<(VId, Vec<Oid>, usize)> = Vec::new();
+        let mut hits: Vec<(VId, Vec<Oid>, usize, usize)> = Vec::new();
         for e in snapshot.live_postings()? {
             let mut oids: Vec<Oid> = e
                 .entry
@@ -663,6 +663,7 @@ impl Procedure for SelfSourcedEvidence {
             population += 1;
             work.compare(oids.len() as u64)?;
             let mut reviewed = 0usize;
+            let mut legacy_connectors = 0usize;
             let mut self_sourced = true;
             for oid in &oids {
                 let Some(doc) = snapshot.documents.get(oid) else {
@@ -672,22 +673,26 @@ impl Procedure for SelfSourcedEvidence {
                     ))
                     .into());
                 };
-                if !fa_journal::evidence::self_sourced(&policy, doc.grade) {
+                let is_self_sourced = fa_journal::evidence::self_sourced(&policy, doc.grade);
+                let is_legacy_connector =
+                    fa_journal::evidence::legacy_self_asserted_connector(&policy, doc.grade);
+                if !is_self_sourced && !is_legacy_connector {
                     self_sourced = false;
                     break;
                 }
+                legacy_connectors += usize::from(is_legacy_connector);
                 let independent = reviewers
                     .get(oid)
                     .is_some_and(|who| who.iter().any(|p| *p != doc.uploader));
                 reviewed += usize::from(independent);
             }
             if self_sourced {
-                hits.push((e.vid, oids, reviewed));
+                hits.push((e.vid, oids, reviewed, legacy_connectors));
             }
         }
         Ok(hits
             .into_iter()
-            .map(|(vid, oids, reviewed)| {
+            .map(|(vid, oids, reviewed, legacy_connectors)| {
                 let n = oids.len();
                 let mut cites = vec![Cite::Entry(vid)];
                 cites.extend(oids.into_iter().take(MAX_CITES - 1).map(Cite::Document));
@@ -696,14 +701,21 @@ impl Procedure for SelfSourcedEvidence {
                 } else {
                     Severity::High
                 };
+                let detail = if legacy_connectors > 0 {
+                    format!(
+                        "all {n} document(s) supporting the entry are self-sourced or legacy self-asserted Connector transcript(s) ({legacy_connectors} legacy Connector without an authenticated connector signature, fa-r8zg.16); {reviewed} of them carry a Reviewed attestation by a principal other than their uploader"
+                    )
+                } else {
+                    format!(
+                        "all {n} document(s) supporting the entry are self-sourced (AgentUpload or Generated); {reviewed} of them carry a Reviewed attestation by a principal other than their uploader"
+                    )
+                };
                 finding(
                     Self::ID,
                     severity,
                     Statistic::count("self_sourced_documents", n as u64, population),
                     cites,
-                    format!(
-                        "all {n} document(s) supporting the entry are self-sourced (AgentUpload or Generated); {reviewed} of them carry a Reviewed attestation by a principal other than their uploader"
-                    ),
+                    detail,
                 )
             })
             .collect())

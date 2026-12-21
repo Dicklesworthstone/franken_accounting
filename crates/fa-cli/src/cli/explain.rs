@@ -652,6 +652,7 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         None => Vec::new(),
     };
     let mut docs_json = Vec::with_capacity(ex.documents.len());
+    let mut legacy_connector_count = 0usize;
     for doc in &ex.documents {
         let role_name = policy
             .roles
@@ -666,6 +667,13 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let grade_row = policy.grades.iter().find(|g| g.tag == doc.grade);
         let grade_name = grade_row.map_or("?", |g| g.name.as_str());
         let is_self_sourced = grade_row.is_some_and(|g| g.self_sourced);
+        if fa_journal::evidence::legacy_self_asserted_connector(&policy, doc.grade) {
+            legacy_connector_count += 1;
+            out.warn(format!(
+                "document D:{} carries legacy Connector grade whose transcript was self-asserted without an authenticated external connector signature (fa-r8zg.16 / fa-r8zg.25)",
+                hex(&doc.document_oid.0)
+            ));
+        }
         let counts = min_row.is_some_and(|m| m.kinds.admits(doc.kind))
             && (!is_self_sourced
                 || doc
@@ -845,8 +853,15 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ])
         })
         .collect();
+    let legacy_note = if legacy_connector_count > 0 {
+        format!(
+            " · warning: {legacy_connector_count} document(s) carry legacy Connector grade whose transcript was self-asserted without an authenticated external connector signature (fa-r8zg.16)"
+        )
+    } else {
+        String::new()
+    };
     let human = format!(
-        "evidence of entry {:032x} ({}) · minimum {} document(s) · satisfied={} · {} cited document(s) · {} supplement(s) · closure of {} member(s) {}",
+        "evidence of entry {:032x} ({}) · minimum {} document(s) · satisfied={} · {} cited document(s) · {} supplement(s) · closure of {} member(s) {}{}",
         ex.entry_vid.0,
         ex.class,
         ex.min_documents,
@@ -854,7 +869,8 @@ fn explain_evidence_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ex.documents.len(),
         ex.supplements.len(),
         ex.closure.members.len(),
-        hex(&ex.closure.digest)
+        hex(&ex.closure.digest),
+        legacy_note
     );
     let mut actions = Vec::new();
     if !matches!(&book, BookRef::Replay { .. }) {
