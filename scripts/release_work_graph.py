@@ -4,6 +4,7 @@ against the release candidate's immutable tracked Git tree."""
 
 import argparse
 from collections import deque
+import datetime
 from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
@@ -187,7 +188,183 @@ def required_owners(text):
                 owners[criterion] = bead_id(row.get("bead"))
     vision_claims = registry.get("vision_claim")
     downstream_exclusions = registry.get("downstream_exclusion", [])
-    return owners, len(seen), seen, vision_claims, downstream_exclusions
+    verdict_producer = registry.get("verdict_producer")
+    closure_decisions = registry.get("closure_decision", [])
+    return (
+        owners,
+        len(seen),
+        seen,
+        vision_claims,
+        downstream_exclusions,
+        verdict_producer,
+        closure_decisions,
+    )
+
+
+def parse_acceptance_block(text):
+    """Mirror scripts/close_bead.sh acceptance-tests fenced block parsing."""
+    if not isinstance(text, str) or not text:
+        return ("missing", [])
+    in_block = False
+    block_count = 0
+    collected = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not in_block:
+            if re.match(r"^`{3,}acceptance-tests\s*$", stripped):
+                in_block = True
+                block_count += 1
+                if block_count > 1:
+                    return ("malformed", ["multiple acceptance-tests blocks found"])
+        else:
+            if re.match(r"^`{3,}\s*$", stripped):
+                in_block = False
+                continue
+            collected.append(stripped)
+    if in_block:
+        return ("malformed", ["unclosed acceptance-tests fenced block"])
+    if block_count == 0:
+        return ("missing", [])
+    entries = [raw for raw in collected if raw and not raw.startswith("#")]
+    if not entries:
+        return ("malformed", ["acceptance-tests block is empty"])
+    if len(entries) == 1 and entries[0].startswith("none:"):
+        reason = entries[0][5:].strip()
+        if not reason:
+            return ("malformed", ["none: requires a non-empty reason"])
+        return ("none", [reason])
+    seen = set()
+    for item in entries:
+        if item.startswith("none:"):
+            return ("malformed", ["none: cannot be combined with test names"])
+        if "::" not in item or any(ch.isspace() for ch in item):
+            return ("malformed", [f"invalid acceptance test identifier {item!r}"])
+        if item in seen:
+            return ("malformed", [f"duplicate acceptance test {item!r}"])
+        seen.add(item)
+    return ("tests", entries)
+
+
+def find_shortest_evidence_cycle(blocks, verdict_producer, implicit_sources):
+    """Find the shortest directed cycle passing through verdict_producer in
+    blocks U {(u, verdict_producer) : u in implicit_sources}."""
+    if not verdict_producer or verdict_producer not in blocks:
+        return []
+    parent = {}
+    queue = deque()
+    for nxt in sorted(blocks.get(verdict_producer, ())):
+        if nxt == verdict_producer:
+            return [verdict_producer, verdict_producer]
+        if nxt not in parent:
+            parent[nxt] = verdict_producer
+            queue.append(nxt)
+    while queue:
+        curr = queue.popleft()
+        if curr in implicit_sources or verdict_producer in blocks.get(curr, ()):
+            path = [curr]
+            node = curr
+            while node != verdict_producer:
+                node = parent[node]
+                path.append(node)
+            path.reverse()
+            path.append(verdict_producer)
+            return path
+        for nxt in sorted(blocks.get(curr, ())):
+            if nxt == verdict_producer:
+                path = [curr]
+                node = curr
+                while node != verdict_producer:
+                    node = parent[node]
+                    path.append(node)
+                path.reverse()
+                path.append(verdict_producer)
+                return path
+            if nxt not in parent:
+                parent[nxt] = curr
+                queue.append(nxt)
+    return []
+
+
+def live_missing_acceptance_tests(status, issues):
+    missing = []
+    for bid in sorted(status):
+        if status[bid] == "closed":
+            continue
+        issue = issues.get(bid, {})
+        if issue.get("issue_type") == "epic":
+            continue
+        kind, _ = parse_acceptance_block(issue.get("description") or "")
+        if kind in ("missing", "malformed"):
+            missing.append(bid)
+    return missing
+
+
+def load_baseline_graph(commit, baseline_arg):
+    if baseline_arg == "none":
+        return None, None, None, None
+    target = baseline_arg if baseline_arg else f"{commit}^1"
+    try:
+        base_commit = git("rev-parse", "--verify", "--end-of-options", f"{target}^{{commit}}").strip()
+        _, prev_text = read_snapshot(base_commit, BEADS)
+    except subprocess.CalledProcessError:
+        if baseline_arg:
+            raise
+        return None, None, None, None
+    prev_status, prev_blocks, _, prev_issues = read_graph(prev_text)
+    return base_commit, prev_status, prev_blocks, prev_issues
+
+
+def commit_iso_date(commit):
+    try:
+        day = git("show", "-s", "--format=%cs", commit).strip()
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+            return datetime.date.fromisoformat(day)
+    except (subprocess.CalledProcessError, ValueError):
+        pass
+    return None
+
+
+def parse_closure_decisions(raw_decisions):
+    decisions = {}
+    errors = []
+    if raw_decisions is None:
+        return decisions, errors
+    if not isinstance(raw_decisions, list):
+        errors.append(dict(
+            code="invalid_closure_decision",
+            detail=f"{SCOREBOARD}: closure_decision must be a list of tables",
+        ))
+        return decisions, errors
+    for row in raw_decisions:
+        if not isinstance(row, dict):
+            errors.append(dict(
+                code="invalid_closure_decision",
+                detail=f"{SCOREBOARD}: closure_decision entry must be a table",
+            ))
+            continue
+        raw_bid = row.get("bead")
+        decision = opt_str(row, "decision")
+        try:
+            bid = bead_id(raw_bid)
+        except ValueError as exc:
+            errors.append(dict(code="invalid_closure_decision", detail=str(exc)))
+            continue
+        if not decision:
+            errors.append(dict(
+                code="invalid_closure_decision",
+                bead=bid,
+                detail=f"{SCOREBOARD}: closure_decision for {bid} requires a non-empty decision",
+            ))
+            continue
+        if bid in decisions:
+            errors.append(dict(
+                code="invalid_closure_decision",
+                bead=bid,
+                detail=f"{SCOREBOARD}: duplicate closure_decision for {bid}",
+            ))
+            continue
+        decisions[bid] = decision
+    return decisions, errors
 
 
 def prerequisites(blocks, root):
@@ -1511,8 +1688,17 @@ def evaluate_vision_claims(
 
 
 def coverage(scoreboard, graph, invariants_text, verbs_text, foundations_text,
-             stack_lock_text, evidence_artifacts_text, conformance_text, receipt, commit):
-    owners, row_count, all_criteria, raw_vision_claims, raw_downstream = required_owners(scoreboard)
+             stack_lock_text, evidence_artifacts_text, conformance_text, receipt, commit,
+             baseline_arg=None):
+    (
+        owners,
+        row_count,
+        all_criteria,
+        raw_vision_claims,
+        raw_downstream,
+        verdict_producer_raw,
+        raw_closure_decisions,
+    ) = required_owners(scoreboard)
     status, blocks, informational, issues = read_graph(graph)
     receipt.update(issues=len(status), scoreboard_rows=row_count, rows_with_owner=len(owners))
 
@@ -1531,13 +1717,148 @@ def coverage(scoreboard, graph, invariants_text, verbs_text, foundations_text,
         )
         return 1
 
+    # Validate verdict_producer registration (fail-closed if absent/invalid/unknown).
+    vp_errors = []
+    verdict_producer = None
+    if not isinstance(verdict_producer_raw, str) or not verdict_producer_raw.strip():
+        vp_errors.append(dict(
+            code="missing_verdict_producer",
+            detail=f"{SCOREBOARD} must register top-level verdict_producer = \"fa-...\" naming the full-scope verdict bead",
+        ))
+    else:
+        try:
+            cand_vp = bead_id(verdict_producer_raw.strip())
+            if cand_vp not in status:
+                vp_errors.append(dict(
+                    code="missing_verdict_producer",
+                    verdict_producer=cand_vp,
+                    detail=f"registered verdict_producer {cand_vp} is absent from {BEADS}",
+                ))
+            else:
+                verdict_producer = cand_vp
+        except ValueError as exc:
+            vp_errors.append(dict(
+                code="missing_verdict_producer",
+                detail=f"{SCOREBOARD} has invalid verdict_producer: {exc}",
+            ))
+
+    # Build implicit verdict-dependency edges: every live bead (other than the
+    # verdict producer itself) whose acceptance-tests block names real tests
+    # cannot close until verdict_producer produces a verified full-scope verdict.
+    # `none:` beads, closed beads, and parent-child edges add no implicit edge.
+    implicit_sources = set()
+    none_beads = []
+    live_total = 0
+    for bid in sorted(status):
+        if status[bid] == "closed":
+            continue
+        live_total += 1
+        kind, _ = parse_acceptance_block((issues.get(bid) or {}).get("description") or "")
+        if kind == "none":
+            none_beads.append(bid)
+        elif kind == "tests" and verdict_producer and bid != verdict_producer:
+            implicit_sources.add(bid)
+
+    shortest_evidence_cycle = (
+        find_shortest_evidence_cycle(blocks, verdict_producer, implicit_sources)
+        if verdict_producer
+        else []
+    )
+    evidence_graph = dict(
+        verdict_producer=verdict_producer,
+        implicit_edges_count=len(implicit_sources),
+        implicit_edge_sources=sorted(implicit_sources),
+        none_beads_count=len(none_beads),
+        shortest_cycle=shortest_evidence_cycle,
+    )
+
+    # Closure-health & release-closure shrinkage guard (fa-r8zg.17).
+    missing_at = live_missing_acceptance_tests(status, issues)
+    closed_stamps = [
+        (issues[bid].get("closed_at") or issues[bid].get("updated_at") or "")
+        for bid in status
+        if status[bid] == "closed"
+    ]
+    closed_stamps = [ts for ts in closed_stamps if isinstance(ts, str) and len(ts) >= 10]
+    last_closed_utc = max(closed_stamps) if closed_stamps else None
+    ref_day = commit_iso_date(commit)
+    days_since_last_closure = None
+    if last_closed_utc and ref_day is not None:
+        try:
+            closed_day = datetime.date.fromisoformat(last_closed_utc[:10])
+            days_since_last_closure = max(0, (ref_day - closed_day).days)
+        except ValueError:
+            days_since_last_closure = None
+
     release = prerequisites(blocks, RELEASE)
+    curr_closure = set(release)
+    closure_decisions, closure_decision_errors = parse_closure_decisions(raw_closure_decisions)
+    base_commit, prev_status, prev_blocks, prev_issues = load_baseline_graph(commit, baseline_arg)
+    dropped_beads = []
+    authorized_removals = []
+    new_missing_at = []
+    closure_size_before = None
+    if base_commit is not None and prev_blocks is not None:
+        prev_closure = set(prerequisites(prev_blocks, RELEASE))
+        closure_size_before = len(prev_closure)
+        for bid in sorted(prev_closure - curr_closure):
+            if status.get(bid) == "closed":
+                authorized_removals.append(dict(bead=bid, reason="closed"))
+            elif bid in closure_decisions:
+                authorized_removals.append(dict(
+                    bead=bid,
+                    reason="owner_decision",
+                    decision=closure_decisions[bid],
+                ))
+            else:
+                dropped_beads.append(bid)
+        prev_missing_at = set(live_missing_acceptance_tests(prev_status, prev_issues))
+        new_missing_at = sorted(set(missing_at) - prev_missing_at)
+
+    closure_health = dict(
+        last_closed_utc=last_closed_utc,
+        days_since_last_closure=days_since_last_closure,
+        live_beads_total=live_total,
+        live_waiting_on_verdict=len(implicit_sources),
+        live_missing_acceptance_tests_count=len(missing_at),
+        live_missing_acceptance_tests=missing_at,
+        new_missing_acceptance_tests=new_missing_at,
+    )
+    release_closure_guard = dict(
+        baseline_commit=base_commit,
+        closure_size_before=closure_size_before,
+        closure_size_after=len(curr_closure),
+        dropped_beads=dropped_beads,
+        authorized_removals=authorized_removals,
+        status=(
+            "initial"
+            if base_commit is None
+            else ("FAIL" if dropped_beads else "PASS")
+        ),
+    )
+
+    if shortest_evidence_cycle:
+        receipt.update(
+            result="FAIL",
+            reason="evidence_cycle",
+            cycle=shortest_evidence_cycle,
+            evidence_graph=evidence_graph,
+            closure_health=closure_health,
+            release_closure_guard=release_closure_guard,
+            observed_verdicts=dict(
+                status="unobserved",
+                note="work-graph and contract audit never executes tests or substitutes for observed Tier-1/conformance verdicts",
+            ),
+            release_qualification=dict(status="unqualified", blocking_reasons=["evidence_cycle"]),
+        )
+        return 1
+
     readers = prerequisites(blocks, READER_WORKFLOWS)
     requirements = [(criterion, RELEASE, owner) for criterion, owner in owners.items()]
     requirements.extend([
         ("READER-WORKFLOWS", RELEASE, READER_WORKFLOWS),
         ("GENESIS-OBSERVED", READER_WORKFLOWS, "fa-ubl0.3"),
-        ("TIER-1", READER_WORKFLOWS, "fa-0hs4.2"),
+        ("TIER-1", READER_WORKFLOWS, verdict_producer or "fa-0hs4.2"),
     ])
     checks = []
     for criterion, root, owner in requirements:
@@ -1575,10 +1896,23 @@ def coverage(scoreboard, graph, invariants_text, verbs_text, foundations_text,
     )
 
     all_contract_errors = (
-        invariant_errors + capability_errors + foundation_errors + dangling_owners + role_errors
+        vp_errors
+        + closure_decision_errors
+        + invariant_errors
+        + capability_errors
+        + foundation_errors
+        + dangling_owners
+        + role_errors
     )
 
-    graph_ok = not missing and not missing_activators and not all_contract_errors and not vision_errors
+    graph_ok = (
+        not missing
+        and not missing_activators
+        and not all_contract_errors
+        and not vision_errors
+        and not dropped_beads
+        and not new_missing_at
+    )
     activation_complete = len(dormant_clause_ids) == 0 and not shipped_dormant_violations
     qual_reasons = []
     if not graph_ok:
@@ -1604,6 +1938,9 @@ def coverage(scoreboard, graph, invariants_text, verbs_text, foundations_text,
         conditional_escrow=conditional_escrow,
         contract_errors=all_contract_errors,
         vision_claims=vision_claims,
+        evidence_graph=evidence_graph,
+        closure_health=closure_health,
+        release_closure_guard=release_closure_guard,
         graph_coverage=dict(
             status="PASS" if graph_ok else "FAIL",
             scoreboard_checks_total=len(checks),
@@ -1658,6 +1995,12 @@ def coverage(scoreboard, graph, invariants_text, verbs_text, foundations_text,
     if vision_errors:
         receipt.update(result="FAIL", reason=vision_errors[0]["code"])
         return 1
+    if dropped_beads:
+        receipt.update(result="FAIL", reason="release_closure_shrinkage")
+        return 1
+    if new_missing_at:
+        receipt.update(result="FAIL", reason="new_code_bead_missing_acceptance_tests")
+        return 1
     receipt.update(result="PASS")
     return 0
 
@@ -1689,6 +2032,11 @@ def main():
         default=[],
         metavar="PATH=SHA",
         help="Require PATH in the resolved immutable commit to match 40-hex blob SHA.",
+    )
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        help="Baseline commit to compare release closure and new beads against (defaults to <revision>^1; pass 'none' to disable).",
     )
     args = parser.parse_args()
     receipt = dict(release=RELEASE, evidence="work_graph", execution="unqualified")
@@ -1771,6 +2119,7 @@ def main():
             texts[CONFORMANCE],
             receipt,
             commit,
+            baseline_arg=args.baseline,
         )
     except (OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError) as exc:
         error = exc.stderr.strip() if isinstance(exc, subprocess.CalledProcessError) else str(exc)

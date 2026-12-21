@@ -491,6 +491,7 @@ else:
     latest_note_verdict = None
     latest_note_commit = None
     latest_note_has_rust_test_pass = False
+    latest_note_blocking_step = "unobserved"
     cited_commit = None
     cited_pass = False
     if verified_status_str == "PASS":
@@ -529,6 +530,29 @@ else:
             m_inv = re.search(r"^test_inventory_digest=(\S+)", p2.stdout, re.M)
             inv_val = m_inv.group(1).lower() if m_inv else "none"
             has_rust_test_pass = inv_val != "none" and rust_test_pass(p2.stdout)
+            fail_steps = []
+            unrun_steps = []
+            for sline in p2.stdout.splitlines():
+                if not sline.startswith("step_verdict="):
+                    continue
+                try:
+                    srec = json.loads(sline.removeprefix("step_verdict="))
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(srec, dict) and isinstance(srec.get("step"), str):
+                    st = srec.get("status")
+                    if st == "FAIL":
+                        fail_steps.append(srec["step"])
+                    elif st == "UNRUN":
+                        unrun_steps.append(srec["step"])
+            if fail_steps:
+                note_blocking_step = ",".join(fail_steps)
+            elif unrun_steps:
+                note_blocking_step = ",".join(unrun_steps)
+            elif verdict_val == "pass":
+                note_blocking_step = "none"
+            else:
+                note_blocking_step = verdict_val
             stamp = m_ts.group(1)
             try:
                 when = datetime.datetime.fromisoformat(stamp.replace("Z", "+00:00"))
@@ -546,7 +570,7 @@ else:
                     verdict_val == "pass" and has_rust_test_pass
                     and f"commit={commit}" in p2.stdout.splitlines()
                 )
-            cand = (when, commit, day, verdict_val, has_rust_test_pass)
+            cand = (when, commit, day, verdict_val, has_rust_test_pass, note_blocking_step)
             if latest_note is None or cand[:2] > latest_note[:2]:
                 latest_note = cand
         if latest_note is not None:
@@ -555,6 +579,7 @@ else:
             ref_loc = f"refs/notes/fa-verdict({latest_note_commit[:12]})"
             latest_note_verdict = latest_note[3]
             latest_note_has_rust_test_pass = latest_note[4]
+            latest_note_blocking_step = latest_note[5]
     delta_days = abs((ref_dt - status_dt).days)
     head_drift_days = (head_dt - ref_dt).days if head_dt is not None else 0
     verified_is_ancestor = True
@@ -654,6 +679,59 @@ else:
     print(
         f"PASS\tcheck-steps-sync\tAGENTS.md:{agents_steps_line} and scripts/check.sh:{check_steps_line} agree on all {len(check_steps)} steps"
     )
+
+# (e) Work-graph evidence-cycle / release-closure gate and closure-health summary (fa-r8zg.17)
+rwg_script = root / "scripts" / "release_work_graph.py"
+if (
+    rwg_script.is_file()
+    and (root / ".beads" / "issues.jsonl").is_file()
+    and (root / "registries" / "scoreboard.toml").is_file()
+):
+    has_head_beads = subprocess.run(
+        ["git", "-C", str(root), "rev-parse", "--verify", "HEAD:.beads/issues.jsonl"],
+        capture_output=True,
+        text=True,
+    )
+    if has_head_beads.returncode == 0:
+        rwg_proc = subprocess.run(
+            [sys.executable, "-B", str(rwg_script), "HEAD"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+        )
+        rwg_data = {}
+        try:
+            rwg_data = json.loads(rwg_proc.stdout) if rwg_proc.stdout.strip() else {}
+        except json.JSONDecodeError:
+            rwg_data = {}
+        ch = rwg_data.get("closure_health") or {}
+        days_closed = ch.get("days_since_last_closure")
+        days_str = str(days_closed) if days_closed is not None else "unknown"
+        waiting_str = str(ch.get("live_waiting_on_verdict", "unknown"))
+        missing_at_str = str(ch.get("live_missing_acceptance_tests_count", "unknown"))
+        blocking_step = locals().get("latest_note_blocking_step", "unobserved")
+        print(
+            f"LOG\tCLOSURE_HEALTH days_since_last_closure={days_str} "
+            f"live_waiting_on_verdict={waiting_str} "
+            f"missing_acceptance_tests={missing_at_str} "
+            f"blocking_step={blocking_step}"
+        )
+        if rwg_proc.returncode == 0:
+            print(
+                f"PASS\twork-graph-evidence\trelease_work_graph.py HEAD PASS "
+                f"(days_since_last_closure={days_str}, live_waiting_on_verdict={waiting_str}, "
+                f"missing_acceptance_tests={missing_at_str}, blocking_step={blocking_step})"
+            )
+        elif rwg_proc.returncode == 1:
+            reason = rwg_data.get("reason", "unknown")
+            cycle = rwg_data.get("cycle")
+            extra = f" cycle={' -> '.join(cycle)}" if isinstance(cycle, list) and cycle else ""
+            msg = f"release_work_graph.py HEAD failed: reason={reason}{extra}"
+            print(f"LOG\tDOCS_SYNC_MISMATCH {msg}")
+            print(f"FAIL\twork-graph-evidence\t{msg}")
+        else:
+            reason = rwg_data.get("reason") or rwg_proc.stderr.strip() or f"exit {rwg_proc.returncode}"
+            print(f"UNRUN\twork-graph-evidence\trelease_work_graph.py HEAD unrun: {reason}")
 PY
 }
 

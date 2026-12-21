@@ -61,15 +61,20 @@ class ReleaseWorkGraphTests(unittest.TestCase):
         duplicate_goal=None,
         goal_overrides=None,
         include_downstream=True,
+        verdict_producer="fa-0hs4.2",
+        closure_decisions=(),
     ):
         scoreboard = self.repo / "registries/scoreboard.toml"
-        parts = [
+        parts = []
+        if verdict_producer is not None:
+            parts.append(f"verdict_producer = {json.dumps(verdict_producer)}\n")
+        parts.append(
             "\n".join(
                 f'[[{"governance_row" if criterion.startswith("GOV-") else "gate_criterion"}]]\n'
                 f'id = "{criterion}"\nexpected = "absent"\nbead = "{owner}"\n'
                 for criterion, owner in OWNERS.items()
             )
-        ]
+        )
         if include_vision_claims:
             overrides = goal_overrides or {}
             suppressed = set(suppress_goals)
@@ -166,6 +171,12 @@ class ReleaseWorkGraphTests(unittest.TestCase):
                 'owner = "fa-r8zg.12"\n'
                 'groups = ["WM-01/02/03/08/12:physical-dimension-estimate-schedule-valuation"]\n'
                 'exclusion_scope = "Independent downstream FrankenWaste acceptance outside core 1.0 release closure."\n'
+            )
+        for bead, decision in closure_decisions:
+            parts.append(
+                "[[closure_decision]]\n"
+                f"bead = {json.dumps(bead)}\n"
+                f"decision = {json.dumps(decision)}\n"
             )
         scoreboard.write_text("\n".join(parts), encoding="utf-8")
 
@@ -468,6 +479,11 @@ waiver = "forbidden"
         closed_ids=("fa-2ihd", "fa-s30"),
         in_progress_ids=("fa-5c1", "fa-v74", "fa-94qd"),
         repin_title="Re-pin FrankenGraphDB (351 commits behind b323bd17)",
+        extra_issues=(),
+        extra_edges=None,
+        descriptions=None,
+        issue_types=None,
+        closed_at=None,
     ):
         edges = {
             "fa-nfq2": [("blocks", "fa-wwip"), ("blocks", "fa-0hs4.3"), ("blocks", "fa-ygj2")],
@@ -503,10 +519,13 @@ waiver = "forbidden"
             edges["fa-nfq2"].append((escrow_edge, "fa-0mft"))
         if cycle:
             edges["fa-ubl0.3"] = [("blocks", "fa-nfq2")]
+        for src, added in (extra_edges or {}).items():
+            edges.setdefault(src, []).extend(added)
 
         ids = (
             set(edges)
             | set(OWNERS.values())
+            | set(extra_issues)
             | {
                 "fa-0hs4.2",
                 "fa-0hs4.6",
@@ -529,8 +548,14 @@ waiver = "forbidden"
                 "fa-r8zg.12",
             }
         )
+        for edge_list in edges.values():
+            for _, target in edge_list:
+                ids.add(target)
         closed_set = set(closed_ids)
         in_prog_set = set(in_progress_ids)
+        desc_map = descriptions or {}
+        type_map = issue_types or {}
+        closed_at_map = closed_at or {}
         rows = []
         for issue in sorted(ids):
             st = "closed" if issue in closed_set else "in_progress" if issue in in_prog_set else "open"
@@ -542,9 +567,17 @@ waiver = "forbidden"
                     for kind, target in edges.get(issue, ())
                 ],
             )
+            if issue in type_map:
+                row["issue_type"] = type_map[issue]
+            if issue in closed_at_map:
+                row["closed_at"] = closed_at_map[issue]
             if issue == "fa-0mft":
                 row["title"] = repin_title
                 row["description"] = "Historical pin b323bd17 behind upstream c6b17db3."
+            if issue == "fa-alt-reader":
+                row["description"] = "```acceptance-tests\nnone: synthetic alternate path fixture\n```\n"
+            if issue in desc_map:
+                row["description"] = desc_map[issue]
             rows.append(row)
         self.graph.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
 
@@ -1181,6 +1214,296 @@ waiver = "forbidden"
                 {"case": "duplicate_goal_V04", "cause": dup_goal["reason"], "exit": 1},
                 {"case": "missing_impl_path", "cause": bad_impl["reason"], "exit": 1},
             ],
+        }, sort_keys=True))
+
+    # ------------------------------------------------------------------
+    # fa-r8zg.17 acceptance tests: evidence cycles, closure health & guard
+    # ------------------------------------------------------------------
+
+    def test_evidence_cycle_through_the_verdict_producer_is_reported(self):
+        at_block = lambda name: f"```acceptance-tests\nfa-cli::tests::{name}\n```\n"
+        none_block = "```acceptance-tests\nnone: coordination step\n```\n"
+
+        # 1. Clean graph (including verdict_producer itself naming acceptance-tests
+        #    and children joined by parent-child + related edges) -> PASS.
+        self.write_graph(
+            extra_issues=("fa-0hs4.2.1", "fa-code1"),
+            extra_edges={
+                "fa-wwip": [("blocks", "fa-code1")],
+                "fa-0hs4.2": [("related", "fa-0hs4.2.1"), ("related", "fa-code1")],
+                "fa-0hs4.2.1": [("parent-child", "fa-0hs4.2")],
+            },
+            descriptions={
+                "fa-0hs4.2": at_block("verdict_producer_self"),
+                "fa-0hs4.2.1": at_block("verdict_child_check"),
+                "fa-code1": at_block("code_feature_check"),
+            },
+        )
+        self.commit("Clean graph with parent-child verdict child and related code bead")
+        clean = self.audit("HEAD", 0, extra_args=("--baseline", "none"))
+        self.assertEqual(clean["evidence_graph"]["verdict_producer"], "fa-0hs4.2")
+        self.assertEqual(clean["evidence_graph"]["shortest_cycle"], [])
+        self.assertEqual(clean["evidence_graph"]["implicit_edges_count"], 2)
+        self.assertIn("fa-code1", clean["evidence_graph"]["implicit_edge_sources"])
+        self.assertIn("fa-0hs4.2.1", clean["evidence_graph"]["implicit_edge_sources"])
+        self.assertNotIn("fa-0hs4.2", clean["evidence_graph"]["implicit_edge_sources"])
+
+        # 2. Two-bead evidence cycle: fa-0hs4.2 --blocks--> fa-code1 (which needs verdict).
+        self.write_graph(
+            extra_issues=("fa-code1",),
+            extra_edges={"fa-0hs4.2": [("blocks", "fa-code1")]},
+            descriptions={"fa-code1": at_block("code_feature_check")},
+        )
+        self.commit("Two-bead evidence cycle through fa-0hs4.2")
+        two = self.audit("HEAD", 1, extra_args=("--baseline", "none"))
+        self.assertEqual(two["reason"], "evidence_cycle")
+        self.assertEqual(two["cycle"], ["fa-0hs4.2", "fa-code1", "fa-0hs4.2"])
+        self.assertEqual(two["evidence_graph"]["shortest_cycle"], ["fa-0hs4.2", "fa-code1", "fa-0hs4.2"])
+
+        # 3. Blocking on a verdict child that names acceptance-tests also cycles.
+        self.write_graph(
+            extra_issues=("fa-0hs4.2.1",),
+            extra_edges={
+                "fa-0hs4.2": [("blocks", "fa-0hs4.2.1")],
+                "fa-0hs4.2.1": [("parent-child", "fa-0hs4.2")],
+            },
+            descriptions={"fa-0hs4.2.1": at_block("verdict_child_check")},
+        )
+        self.commit("Verdict producer blocking on its own child that needs verdict")
+        child_cyc = self.audit("HEAD", 1, extra_args=("--baseline", "none"))
+        self.assertEqual(child_cyc["reason"], "evidence_cycle")
+        self.assertEqual(child_cyc["cycle"], ["fa-0hs4.2", "fa-0hs4.2.1", "fa-0hs4.2"])
+
+        # 4. Three-bead evidence cycle: fa-0hs4.2 --blocks--> fa-mid (none:) --blocks--> fa-leaf (tests).
+        self.write_graph(
+            extra_issues=("fa-mid", "fa-leaf"),
+            extra_edges={
+                "fa-0hs4.2": [("blocks", "fa-mid")],
+                "fa-mid": [("blocks", "fa-leaf")],
+            },
+            descriptions={
+                "fa-mid": none_block,
+                "fa-leaf": at_block("leaf_code_check"),
+            },
+        )
+        self.commit("Three-bead evidence cycle through intermediary none bead")
+        three = self.audit("HEAD", 1, extra_args=("--baseline", "none"))
+        self.assertEqual(three["reason"], "evidence_cycle")
+        self.assertEqual(three["cycle"], ["fa-0hs4.2", "fa-mid", "fa-leaf", "fa-0hs4.2"])
+
+        # 5. Planted negative: the actual bead graph committed at ad471fce MUST be
+        #    reported as an evidence cycle once verdict_producer = "fa-0hs4.2" is registered.
+        ad_cycle = None
+        if (REPO_ROOT / ".git").exists():
+            ad = subprocess.run(
+                ["git", "rev-parse", "--verify", "ad471fce^{commit}"],
+                cwd=REPO_ROOT,
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            if ad.returncode == 0:
+                ad_repo = Path(tempfile.mkdtemp(prefix="fa-r8zg17-ad471fce-"))
+                self.addCleanup(shutil.rmtree, ad_repo, ignore_errors=True)
+                self.git("init", "-q", cwd=ad_repo)
+                self.git("config", "user.name", "Planted ad471fce", cwd=ad_repo)
+                self.git("config", "user.email", "planted@example.invalid", cwd=ad_repo)
+                self.git("config", "commit.gpgsign", "false", cwd=ad_repo)
+                self.git("config", "core.hooksPath", "/dev/null", cwd=ad_repo)
+                for rel in (
+                    ".beads/issues.jsonl",
+                    "registries/scoreboard.toml",
+                    "registries/invariants.toml",
+                    "registries/verbs.toml",
+                    "registries/foundation_dependencies.toml",
+                    "registries/evidence_artifacts.toml",
+                    "franken-stack.lock",
+                    "crates/fa-conformance/tests/substrate.rs",
+                ):
+                    dst = ad_repo / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    content = subprocess.check_output(
+                        ["git", "show", f"ad471fce:{rel}"],
+                        cwd=REPO_ROOT,
+                        text=True,
+                    )
+                    if rel == "registries/scoreboard.toml" and "verdict_producer" not in content:
+                        content = 'verdict_producer = "fa-0hs4.2"\n' + content
+                    dst.write_text(content, encoding="utf-8")
+                self.git("add", "-A", cwd=ad_repo)
+                self.git("commit", "-qm", "Planted negative: ad471fce bead graph", cwd=ad_repo)
+                ad_res = self.audit("HEAD", 1, extra_args=("--baseline", "none"), cwd=ad_repo)
+                self.assertEqual(ad_res["reason"], "evidence_cycle")
+                self.assertEqual(ad_res["cycle"][0], "fa-0hs4.2")
+                self.assertEqual(ad_res["cycle"][-1], "fa-0hs4.2")
+                self.assertEqual(len(ad_res["cycle"]), 3)
+                ad_cycle = ad_res["cycle"]
+
+        print(json.dumps({
+            "event": "r8zg17_evidence_cycle_log",
+            "producer_id": clean["evidence_graph"]["verdict_producer"],
+            "implicit_edges_clean": clean["evidence_graph"]["implicit_edges_count"],
+            "two_bead_cycle": two["cycle"],
+            "three_bead_cycle": three["cycle"],
+            "planted_ad471fce_cycle": ad_cycle,
+            "closure_size_after": clean["release_closure_guard"]["closure_size_after"],
+            "exit_codes": {"clean": 0, "two_bead": 1, "child_block": 1, "three_bead": 1, "ad471fce": 1},
+        }, sort_keys=True))
+
+    def test_none_beads_add_no_implicit_edge(self):
+        self.write_graph(
+            extra_issues=("fa-docs-only",),
+            extra_edges={"fa-0hs4.2": [("blocks", "fa-docs-only")]},
+            descriptions={
+                "fa-docs-only": "```acceptance-tests\nnone: pure registry documentation update\n```\n",
+            },
+        )
+        self.commit("Verdict producer blocks on a none: bead (no implicit edge)")
+        res = self.audit("HEAD", 0, extra_args=("--baseline", "none"))
+        self.assertEqual(res["evidence_graph"]["verdict_producer"], "fa-0hs4.2")
+        self.assertNotIn("fa-docs-only", res["evidence_graph"]["implicit_edge_sources"])
+        self.assertEqual(res["evidence_graph"]["none_beads_count"], 1)
+        self.assertEqual(res["evidence_graph"]["shortest_cycle"], [])
+        print(json.dumps({
+            "event": "r8zg17_none_bead_log",
+            "producer_id": res["evidence_graph"]["verdict_producer"],
+            "implicit_edges": res["evidence_graph"]["implicit_edges_count"],
+            "none_beads": res["evidence_graph"]["none_beads_count"],
+            "shortest_cycle": res["evidence_graph"]["shortest_cycle"],
+            "exit_code": 0,
+        }, sort_keys=True))
+
+    def test_missing_verdict_producer_registration_fails_closed(self):
+        self.write_graph()
+        for label, vp in (
+            ("omitted", None),
+            ("empty", ""),
+            ("unknown", "fa-ghostvp"),
+        ):
+            self.write_scoreboard(verdict_producer=vp)
+            self.commit(f"verdict_producer {label}")
+            res = self.audit("HEAD", 1, extra_args=("--baseline", "none"))
+            self.assertEqual(res["reason"], "missing_verdict_producer", f"{label}: {res}")
+            self.assertIsNone(res["evidence_graph"]["verdict_producer"])
+        print(json.dumps({
+            "event": "r8zg17_missing_producer_log",
+            "cases": ["omitted", "empty", "unknown"],
+            "exit_code": 1,
+        }, sort_keys=True))
+
+    def test_silent_release_closure_shrinkage_is_refused(self):
+        at_desc = "```acceptance-tests\nfa-cli::tests::guarded_feature\n```\n"
+        self.write_graph(
+            extra_issues=("fa-guarded1",),
+            extra_edges={"fa-wwip": [("blocks", "fa-guarded1")]},
+            descriptions={"fa-guarded1": at_desc},
+        )
+        base = self.commit("Baseline release closure includes fa-guarded1")
+        ok_base = self.audit(base, 0, extra_args=("--baseline", "none"))
+        size_before = ok_base["release_closure_guard"]["closure_size_after"]
+
+        # 1. Silently drop fa-guarded1 by downgrading to `related` -> FAIL.
+        self.write_graph(
+            extra_issues=("fa-guarded1",),
+            extra_edges={"fa-wwip": [("related", "fa-guarded1")]},
+            descriptions={"fa-guarded1": at_desc},
+        )
+        self.commit("Silently relax fa-guarded1 out of release closure")
+        shrunk = self.audit("HEAD", 1, extra_args=("--baseline", base))
+        self.assertEqual(shrunk["reason"], "release_closure_shrinkage")
+        self.assertEqual(shrunk["release_closure_guard"]["dropped_beads"], ["fa-guarded1"])
+        self.assertEqual(shrunk["release_closure_guard"]["closure_size_before"], size_before)
+        self.assertEqual(shrunk["release_closure_guard"]["closure_size_after"], size_before - 1)
+
+        # 2. Removing a closed bead from the blocking closure is authorized -> PASS.
+        self.write_graph(
+            extra_issues=("fa-guarded1",),
+            extra_edges={"fa-wwip": [("related", "fa-guarded1")]},
+            closed_ids=("fa-2ihd", "fa-s30", "fa-guarded1"),
+            descriptions={"fa-guarded1": at_desc},
+        )
+        self.commit("Close fa-guarded1 and relax its blocking edge")
+        closed_ok = self.audit("HEAD", 0, extra_args=("--baseline", base))
+        self.assertEqual(closed_ok["release_closure_guard"]["dropped_beads"], [])
+        self.assertEqual(
+            closed_ok["release_closure_guard"]["authorized_removals"],
+            [{"bead": "fa-guarded1", "reason": "closed"}],
+        )
+
+        # 3. Recording an explicit owner decision in scoreboard.toml authorizes removal -> PASS.
+        self.write_graph(
+            extra_issues=("fa-guarded1",),
+            extra_edges={"fa-wwip": [("related", "fa-guarded1")]},
+            descriptions={"fa-guarded1": at_desc},
+        )
+        self.write_scoreboard(
+            closure_decisions=[("fa-guarded1", "Owner deferred fa-guarded1 to post-1.0 on 2026-12-21")]
+        )
+        self.commit("Record owner decision removing fa-guarded1 from release closure")
+        decided_ok = self.audit("HEAD", 0, extra_args=("--baseline", base))
+        self.assertEqual(decided_ok["release_closure_guard"]["dropped_beads"], [])
+        self.assertEqual(decided_ok["release_closure_guard"]["authorized_removals"][0]["reason"], "owner_decision")
+
+        print(json.dumps({
+            "event": "r8zg17_closure_shrinkage_log",
+            "closure_size_before": size_before,
+            "closure_size_after_silent_drop": shrunk["release_closure_guard"]["closure_size_after"],
+            "dropped_beads": shrunk["release_closure_guard"]["dropped_beads"],
+            "exit_codes": {"baseline": 0, "silent_drop": 1, "closed_drop": 0, "owner_decision": 0},
+        }, sort_keys=True))
+
+    def test_live_code_beads_without_acceptance_tests_are_reported(self):
+        at_desc = "```acceptance-tests\nfa-cli::tests::present_check\n```\n"
+        # 1. Baseline has one legacy live code bead without acceptance-tests and one with it.
+        self.write_graph(
+            extra_issues=("fa-legacy-no-at", "fa-has-at"),
+            extra_edges={"fa-wwip": [("blocks", "fa-has-at")]},
+            descriptions={"fa-has-at": at_desc},
+            issue_types={"fa-legacy-no-at": "task", "fa-has-at": "bug"},
+            closed_at={"fa-2ihd": "2026-10-26T05:47:43Z"},
+        )
+        base = self.commit("Baseline reporting legacy live code bead without acceptance-tests")
+        rep = self.audit(base, 0, extra_args=("--baseline", "none"))
+        ch = rep["closure_health"]
+        self.assertIn("fa-legacy-no-at", ch["live_missing_acceptance_tests"])
+        self.assertNotIn("fa-has-at", ch["live_missing_acceptance_tests"])
+        self.assertEqual(ch["last_closed_utc"], "2026-10-26T05:47:43Z")
+        self.assertIsNotNone(ch["days_since_last_closure"])
+
+        # 2. Adding a brand-new live code bead WITHOUT acceptance-tests MUST be refused.
+        self.write_graph(
+            extra_issues=("fa-legacy-no-at", "fa-has-at", "fa-new-no-at"),
+            extra_edges={"fa-wwip": [("blocks", "fa-has-at")]},
+            descriptions={"fa-has-at": at_desc, "fa-new-no-at": "New feature with no test block."},
+            issue_types={"fa-legacy-no-at": "task", "fa-has-at": "bug", "fa-new-no-at": "feature"},
+            closed_at={"fa-2ihd": "2026-10-26T05:47:43Z"},
+        )
+        self.commit("Introduce new live code bead missing acceptance-tests")
+        refused = self.audit("HEAD", 1, extra_args=("--baseline", base))
+        self.assertEqual(refused["reason"], "new_code_bead_missing_acceptance_tests")
+        self.assertEqual(refused["closure_health"]["new_missing_acceptance_tests"], ["fa-new-no-at"])
+
+        # 3. Giving the new bead a valid acceptance-tests block admits it cleanly.
+        self.write_graph(
+            extra_issues=("fa-legacy-no-at", "fa-has-at", "fa-new-no-at"),
+            extra_edges={"fa-wwip": [("blocks", "fa-has-at")]},
+            descriptions={
+                "fa-has-at": at_desc,
+                "fa-new-no-at": "```acceptance-tests\nfa-cli::tests::new_feature_check\n```\n",
+            },
+            issue_types={"fa-legacy-no-at": "task", "fa-has-at": "bug", "fa-new-no-at": "feature"},
+            closed_at={"fa-2ihd": "2026-10-26T05:47:43Z"},
+        )
+        self.commit("Add acceptance-tests block to new code bead")
+        admitted = self.audit("HEAD", 0, extra_args=("--baseline", base))
+        self.assertEqual(admitted["closure_health"]["new_missing_acceptance_tests"], [])
+        self.assertNotIn("fa-new-no-at", admitted["closure_health"]["live_missing_acceptance_tests"])
+        print(json.dumps({
+            "event": "r8zg17_missing_at_log",
+            "days_since_last_closure": ch["days_since_last_closure"],
+            "missing_count_baseline": ch["live_missing_acceptance_tests_count"],
+            "refused_new": refused["closure_health"]["new_missing_acceptance_tests"],
+            "exit_codes": {"baseline": 0, "new_missing": 1, "fixed": 0},
         }, sort_keys=True))
 
 

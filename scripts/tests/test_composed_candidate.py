@@ -379,11 +379,12 @@ fields = ["allocation_id:hex", "fair_value_minor:i128"]
 
     def write_scoreboard(self):
         parts = [
+            'verdict_producer = "fa-0hs4.2"\n',
             "\n".join(
                 f'[[{"governance_row" if c.startswith("GOV-") else "gate_criterion"}]]\n'
                 f'id = "{c}"\nexpected = "absent"\nbead = "{o}"\n'
                 for c, o in OWNERS.items()
-            )
+            ),
         ]
         for idx in range(1, 41):
             gid = f"V{idx:02d}"
