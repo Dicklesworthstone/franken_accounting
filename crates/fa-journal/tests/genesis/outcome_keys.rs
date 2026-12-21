@@ -2161,13 +2161,18 @@ mod case_lifecycle_outcomes {
                     .all(|kind| matches!(*kind, label::ENTRY | label::RESTATEMENT_CASE))
             );
             assert!(created.insert(row.vid));
-            publication.create_vertex(row.vid, row.labels, row.props);
+            publication.create_vertex(row.vid, row.labels, scalar_props(&row.props).unwrap());
         }
         assert_eq!(created.len(), 2);
         for edge in producer.db.edges_at(first.recorded_at).unwrap() {
             if created.contains(&edge.entry.src) {
                 assert_eq!(edge.entry.relation, relation::IN_CASE);
-                publication.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+                publication.add_edge(
+                    edge.entry.eid,
+                    edge.entry.src,
+                    edge.entry.dst,
+                    scalar_props(&edge.props).unwrap(),
+                );
             }
         }
         let mut h = harness_legacy();

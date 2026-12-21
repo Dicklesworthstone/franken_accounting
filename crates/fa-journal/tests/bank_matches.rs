@@ -16,6 +16,7 @@ use fa_journal::blob::DurableDirectory;
 use fa_journal::evidence::{Storage, document_record, fetch_document};
 use fa_journal::import::{BankFormat, BankImportManifest, BankImportWitness};
 use fa_journal::post::read_entry;
+use fa_journal::rows::scalar_props;
 use fa_journal::*;
 use fa_model::symbols::{label, property, relation};
 use fa_model::{
@@ -1967,7 +1968,7 @@ fn deleted_relabelled_rewritten_or_restored_corrections_cannot_change_claim_hist
         h.write(damage);
         if attack == 3 {
             let mut restore = WriteBatch::new(relation::SUPERSEDES);
-            for (key, value) in original.props {
+            for (key, value) in scalar_props(&original.props).unwrap() {
                 restore.set_vertex_property(released.unmatch_vid, key, Some(value));
             }
             h.write(restore);

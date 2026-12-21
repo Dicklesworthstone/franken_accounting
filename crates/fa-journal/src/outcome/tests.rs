@@ -11,6 +11,7 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::ids::DatabaseSecurityNamespaceId;
 
 use super::*;
+use crate::rows::scalar_props;
 
 #[test]
 fn account_lifecycle_claims_do_not_admit_other_schema_controls_or_target_identities() {
@@ -480,11 +481,16 @@ fn genesis_coverage_cannot_share_its_birth_with_a_journal_entry() {
     let mut rows = source.db.vertices().unwrap();
     rows.sort_by_key(|row| row.birth_ordinal);
     for row in rows {
-        planted.create_vertex(row.vid, row.labels, row.props);
+        planted.create_vertex(row.vid, row.labels, scalar_props(&row.props).unwrap());
     }
     for edge in source.db.edges_at(source.db.frontier().unwrap()).unwrap() {
         assert_eq!(edge.entry.relation, relation::IN_BOOK);
-        planted.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+        planted.add_edge(
+            edge.entry.eid,
+            edge.entry.src,
+            edge.entry.dst,
+            scalar_props(&edge.props).unwrap(),
+        );
     }
     planted.create_vertex(VId(40_001), vec![label::ENTRY], Vec::new());
     target.write(planted);
@@ -551,10 +557,15 @@ fn genesis_coverage_verifies_after_reopen_when_its_frame_is_unloaded() {
             let mut rows = source.db.vertices().unwrap();
             rows.sort_by_key(|row| row.birth_ordinal);
             for row in rows {
-                planted.create_vertex(row.vid, row.labels, row.props);
+                planted.create_vertex(row.vid, row.labels, scalar_props(&row.props).unwrap());
             }
             for edge in source.db.edges_at(source.db.frontier().unwrap()).unwrap() {
-                planted.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+                planted.add_edge(
+                    edge.entry.eid,
+                    edge.entry.src,
+                    edge.entry.dst,
+                    scalar_props(&edge.props).unwrap(),
+                );
             }
             planted.create_vertex(VId(40_002), vec![label::ENTRY], Vec::new());
             h.runtime.block_on(db.write(&cx.commit(), planted)).unwrap();

@@ -329,7 +329,11 @@ fn scratch_refuses_a_reconciled_claim_manufactured_from_a_maintenance_birth() {
     let mut h = Harness::new();
     let intact_prefix = h.head();
     let mut create = WriteBatch::new(relation::IN_BOOK);
-    create.create_vertex(attestation.vid, vec![label::REGISTER], attestation.props);
+    create.create_vertex(
+        attestation.vid,
+        vec![label::REGISTER],
+        scalar_props(&attestation.props).unwrap(),
+    );
     h.write(create);
     let mut relabel = WriteBatch::new(relation::ATTESTS);
     relabel.set_vertex_label(attestation.vid, label::ATTESTATION, true);

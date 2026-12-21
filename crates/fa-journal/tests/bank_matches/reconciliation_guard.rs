@@ -11,7 +11,7 @@ use fa_journal::bank::{
 use fa_journal::migration::read_run;
 use fa_journal::post::{PostPreparation, prepare_post};
 use fa_journal::refusal::{code, exit};
-use fa_journal::rows::{edge_id, reversal_vid};
+use fa_journal::rows::{edge_id, reversal_vid, scalar_props};
 use fa_journal::{CarriedHistory, post_carrying};
 
 fn request(proposal: EntryPayload, capability: Capability) -> PostRequest {
@@ -597,7 +597,7 @@ fn a_carried_history_meets_every_planted_tamper_as_a_fresh_one_does() {
         h.write(damage);
         if attack == 3 {
             let mut restore = WriteBatch::new(relation::ATTESTS);
-            for (key, value) in original.props {
+            for (key, value) in scalar_props(&original.props).unwrap() {
                 restore.set_vertex_property(attested, key, Some(value));
             }
             h.write(restore);

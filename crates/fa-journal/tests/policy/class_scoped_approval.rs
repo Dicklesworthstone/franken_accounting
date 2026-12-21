@@ -8,6 +8,7 @@ use fa_journal::principal_key::{
     retire_principal_key,
 };
 use fa_journal::refusal::code;
+use fa_journal::rows::{prop, scalar_props};
 use fa_policy::principal_key::{
     PrincipalKeyRetirement, SCHEME_ED25519, approval_message, key_id, retirement_message,
 };
@@ -990,12 +991,7 @@ fn retained_approval_signature_metadata_must_match_its_recorded_key() {
         let proposal = h.proposal(PREPARER, 500, field.as_bytes(), EntryClass::ORIGINAL);
         let approval = signed_approval(&mut h, ALICE, &proposal);
         let row = h.db.vertex(approval.approval_vid).unwrap().unwrap();
-        let Some(CanonicalScalar::Bytes(bytes)) = row
-            .props
-            .iter()
-            .find(|(key, _)| *key == property::FA_PAYLOAD)
-            .map(|(_, value)| value)
-        else {
+        let Some(CanonicalScalar::Bytes(bytes)) = prop(&row, property::FA_PAYLOAD) else {
             panic!("fixture approval payload");
         };
         let (mut body, mut signature) = Approval::decode_record(bytes.as_slice()).unwrap();
@@ -1079,12 +1075,7 @@ fn restoring_approval_bytes_does_not_restore_admitted_authority_or_retry_identit
         .unwrap()
         .approval();
         let original = h.db.vertex(approval.approval_vid).unwrap().unwrap();
-        let Some(CanonicalScalar::Bytes(bytes)) = original
-            .props
-            .iter()
-            .find(|(key, _)| *key == property::FA_PAYLOAD)
-            .map(|(_, value)| value)
-        else {
+        let Some(CanonicalScalar::Bytes(bytes)) = prop(&original, property::FA_PAYLOAD) else {
             panic!("fixture approval payload");
         };
         let (mut body, retained_signature) = Approval::decode_record(bytes.as_slice()).unwrap();
@@ -1197,7 +1188,7 @@ fn rewritten_or_restored_key_records_cannot_authorize_new_signatures() {
         let ctx = h.ctx();
         for (state, props) in [
             ("rewritten", forged_props),
-            ("restored", original.props.clone()),
+            ("restored", scalar_props(&original.props).unwrap()),
         ] {
             let mut corruption = WriteBatch::new(relation::IN_BOOK);
             for (property, value) in props {

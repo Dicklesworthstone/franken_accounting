@@ -434,7 +434,7 @@ fn native_attestation_births_cannot_be_deleted_relabelled_or_rewritten_then_rest
         h.write(damage);
         if attack == 3 {
             let mut restore = WriteBatch::new(relation::ATTESTS);
-            for (key, value) in original.props {
+            for (key, value) in scalar_props(&original.props).unwrap() {
                 restore.set_vertex_property(recorded.attestation_vid, key, Some(value));
             }
             h.write(restore);

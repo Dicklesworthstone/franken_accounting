@@ -11,7 +11,7 @@ pub(crate) use fa_journal::evidence::{
 };
 pub(crate) use fa_journal::post::read_entry;
 pub(crate) use fa_journal::rows::{
-    applied, book_root, edge_id, leg_vid, resolution_vid, reversal_vid,
+    applied, book_root, edge_id, leg_vid, resolution_vid, reversal_vid, scalar_props,
 };
 pub(crate) use fa_journal::*;
 pub(crate) use fa_model::symbols::{property, relation};
@@ -1236,14 +1236,19 @@ pub(crate) fn harness_with_calendar(
                     .iter()
                     .all(|label| *label != fa_model::symbols::label::ENTRY)
             );
-            vertices.create_vertex(row.vid, row.labels, row.props);
+            vertices.create_vertex(row.vid, row.labels, scalar_props(&row.props).unwrap());
         }
         let mut edges = std::collections::BTreeMap::new();
         for edge in db.edges_at(db.frontier().unwrap()).unwrap() {
             edges
                 .entry(edge.entry.relation)
                 .or_insert_with(|| fgdb::WriteBatch::new(edge.entry.relation))
-                .add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+                .add_edge(
+                    edge.entry.eid,
+                    edge.entry.src,
+                    edge.entry.dst,
+                    scalar_props(&edge.props).unwrap(),
+                );
         }
         let vfs = ctx.commit().with_restriction(MemVfs::new).unwrap();
         let mut legacy = runtime
@@ -1880,7 +1885,7 @@ pub(crate) fn legacy_chart_batches(
         let props = if row.vid == target {
             fa_model::entry_mirrors(&entry).unwrap()
         } else {
-            row.props
+            scalar_props(&row.props).unwrap()
         };
         vertices.create_vertex(row.vid, row.labels, props);
     }
@@ -1895,7 +1900,12 @@ pub(crate) fn legacy_chart_batches(
             edges
                 .entry(edge.entry.relation)
                 .or_insert_with(|| fgdb::WriteBatch::new(edge.entry.relation))
-                .add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+                .add_edge(
+                    edge.entry.eid,
+                    edge.entry.src,
+                    edge.entry.dst,
+                    scalar_props(&edge.props).unwrap(),
+                );
         }
     }
     let mut batches = vec![vertices];
@@ -1991,7 +2001,7 @@ pub(crate) fn legacy_period_batches(
         let props = if row.vid == target {
             fa_model::entry_mirrors(&entry).unwrap()
         } else {
-            row.props
+            scalar_props(&row.props).unwrap()
         };
         vertices.create_vertex(row.vid, row.labels, props);
     }
@@ -2002,7 +2012,12 @@ pub(crate) fn legacy_period_batches(
         if created.contains(&edge.entry.src) {
             assert_eq!(edge.entry.relation, relation::IN_BOOK);
             assert_eq!(edge.entry.dst, book_root());
-            edges.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+            edges.add_edge(
+                edge.entry.eid,
+                edge.entry.src,
+                edge.entry.dst,
+                scalar_props(&edge.props).unwrap(),
+            );
             edge_count += 1;
         }
     }

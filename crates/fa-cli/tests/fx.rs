@@ -1879,12 +1879,7 @@ fn rewrite_entry(
         .block_on(async { fgdb::Database::open(&ctx.commit(), &book.join("store"), keys).await })
         .expect("reopen the store through the substrate");
     let row = db.vertex(target).expect("read").expect("the entry");
-    let raw = match row
-        .props
-        .iter()
-        .find(|(k, _)| *k == property::FA_PAYLOAD)
-        .map(|(_, v)| v)
-    {
+    let raw = match fa_journal::rows::prop(&row, property::FA_PAYLOAD) {
         Some(CanonicalScalar::Bytes(b)) => b.as_slice().to_vec(),
         other => panic!("unexpected payload property: {other:?}"),
     };

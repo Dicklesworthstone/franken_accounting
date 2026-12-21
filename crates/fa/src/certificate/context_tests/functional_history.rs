@@ -2,6 +2,7 @@
 
 use super::*;
 use fa_journal::entry_history::EntryHistoryWork;
+use fa_journal::rows::scalar_props;
 
 fn read(
     h: &mut Harness,
@@ -254,7 +255,7 @@ fn a_warm_functional_read_refuses_rewritten_and_restored_entry_history() {
     assert!(read(&mut h, &cap(&["read"]), None).is_err());
     assert_eq!(h.book.functional_history_read_work(), work);
     let mut restore = WriteBatch::new(relation::HAS_LEG);
-    for (key, value) in source.props {
+    for (key, value) in scalar_props(&source.props).unwrap() {
         restore.set_vertex_property(source.vid, key, Some(value));
     }
     h.runtime

@@ -1660,7 +1660,7 @@ fn lot_policy_retry_rejects_deleted_or_rewritten_atomic_claims() {
         h.write_raw(damage);
         if fault.starts_with("restore-") {
             let mut restore = fgdb::WriteBatch::new(relation::IN_BOOK);
-            for (key, value) in original.props {
+            for (key, value) in scalar_props(&original.props).unwrap() {
                 restore.set_vertex_property(victim, key, Some(value));
             }
             h.write_raw(restore);

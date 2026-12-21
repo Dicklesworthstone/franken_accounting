@@ -695,12 +695,7 @@ fn sequential_checkpoints_share_single_journal_scan_and_tampered_predecessor_fal
     // and refuses publication with exit 8 (CHECKPOINT_INVALID).
     let cp_vid = checkpoint_vid(&second.stored.oid);
     let cp_row = h.db.vertex(cp_vid).unwrap().expect("stored checkpoint");
-    let mut tampered_bytes = match cp_row
-        .props
-        .iter()
-        .find(|(k, _)| *k == property::FA_PAYLOAD)
-        .map(|(_, v)| v)
-    {
+    let mut tampered_bytes = match fa_journal::rows::prop(&cp_row, property::FA_PAYLOAD) {
         Some(CanonicalScalar::Bytes(bytes)) => bytes.as_slice().to_vec(),
         other => panic!("unexpected checkpoint payload scalar: {other:?}"),
     };

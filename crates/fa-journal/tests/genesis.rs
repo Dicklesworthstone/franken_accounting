@@ -50,24 +50,19 @@ fn balanced_entry_commits_with_mirrors_and_edges_in_one_transaction() {
             h.db.vertex(leg_vid(entry_ref.vid, i as u16))
                 .unwrap()
                 .expect("leg row");
-        let side = row
-            .props
-            .iter()
-            .find(|(k, _)| *k == property::SIDE)
-            .map(|(_, v)| v.clone());
+        let side = fa_journal::rows::prop(&row, property::SIDE);
         assert_eq!(
             side,
-            Some(CanonicalScalar::Int(if leg.side == Side::Debit {
+            Some(&CanonicalScalar::Int(if leg.side == Side::Debit {
                 0
             } else {
                 1
             }))
         );
-        assert!(
-            row.props
-                .iter()
-                .any(|(k, v)| *k == property::AMOUNT && matches!(v, CanonicalScalar::Decimal(_)))
-        );
+        assert!(matches!(
+            fa_journal::rows::prop(&row, property::AMOUNT),
+            Some(CanonicalScalar::Decimal(_))
+        ));
         assert!(
             h.db.edge(edge_id(relation::HAS_LEG, entry_ref.vid, row.vid))
                 .unwrap()
@@ -1410,7 +1405,8 @@ fn prepared_receipts_compete_for_the_same_open_amount_in_both_commit_orders() {
             .expect("winning settlement edge");
         assert!(edge.props.iter().any(|(key, value)| {
             *key == property::AMOUNT_BYTES
-                && *value == CanonicalScalar::bytes(6_000i128.to_le_bytes().to_vec()).unwrap()
+                && fa_journal::rows::exact_scalar(value)
+                    == Some(&CanonicalScalar::bytes(6_000i128.to_le_bytes().to_vec()).unwrap())
         }));
 
         let again = h
@@ -1590,8 +1586,11 @@ fn applications_settle_open_items_within_the_open_amount_and_reversal_undoes_the
         ))
         .unwrap()
         .expect("SETTLES edge");
-    assert!(edge.props.iter().any(|(k, v)| *k == property::AMOUNT_BYTES
-        && *v == CanonicalScalar::bytes(30_000i128.to_le_bytes().to_vec()).unwrap()));
+    assert!(edge.props.iter().any(|(k, v)| {
+        *k == property::AMOUNT_BYTES
+            && fa_journal::rows::exact_scalar(v)
+                == Some(&CanonicalScalar::bytes(30_000i128.to_le_bytes().to_vec()).unwrap())
+    }));
 
     // Over-application names the open amount; the identical retry is recorded.
     let r = h
@@ -2646,7 +2645,7 @@ fn projection_verifier_rejects_missing_extra_and_misdirected_topology() {
             }
             4 => {
                 let extra = VId(0x1e6);
-                let props = h.db.vertex(lvid).unwrap().unwrap().props;
+                let props = scalar_props(&h.db.vertex(lvid).unwrap().unwrap().props).unwrap();
                 corrupt.create_vertex(extra, vec![label::LEG], props);
                 corrupt.add_edge(
                     edge_id(relation::HAS_LEG, entry, extra),
@@ -4380,8 +4379,13 @@ fn durable_refusal_reopens_fragmented_seals_and_binds_approvals_and_private_text
         panic!("unbalanced request must not post");
     };
     let root = h.db.vertex(outcome).unwrap().unwrap();
-    assert!(root.props.iter().any(|(k,v)| *k == property::FA_PAYLOAD
-        && matches!(v, CanonicalScalar::Bytes(b) if fa_journal::object::is_payload_for(fa_journal::object::ObjectKind::RefusalOutcome, b.as_slice()))));
+    assert!(matches!(
+        fa_journal::rows::prop(&root, property::FA_PAYLOAD),
+        Some(CanonicalScalar::Bytes(b)) if fa_journal::object::is_payload_for(
+            fa_journal::object::ObjectKind::RefusalOutcome,
+            b.as_slice(),
+        )
+    ));
     let mut retry = original.clone();
     retry.proposal.description = Erasable::seal(
         &"March rent".to_owned(),

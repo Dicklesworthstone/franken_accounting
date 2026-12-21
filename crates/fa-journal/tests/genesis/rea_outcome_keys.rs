@@ -419,7 +419,11 @@ fn copied_rea_claim_cannot_reserve_another_requests_key() {
         let claim = h.db.vertex(outcome(&h, &original)).unwrap().unwrap();
         let copied = request(&h, kind, b"REA-copied-claim");
         let mut copy = fgdb::WriteBatch::new(relation::IN_BOOK);
-        copy.create_vertex(outcome(&h, &copied), claim.labels, claim.props);
+        copy.create_vertex(
+            outcome(&h, &copied),
+            claim.labels,
+            scalar_props(&claim.props).unwrap(),
+        );
         h.write_raw(copy);
         refused_without_publication(&mut h, &copied, code::IDEMPOTENCY_CONFLICT);
     }
@@ -542,7 +546,7 @@ fn legacy_party(
         let props = if row.vid == recorded.control_entry {
             fa_model::entry_mirrors(&entry).unwrap()
         } else {
-            row.props
+            scalar_props(&row.props).unwrap()
         };
         vertices.create_vertex(row.vid, row.labels, props);
     }
@@ -558,7 +562,12 @@ fn legacy_party(
         relations
             .entry(edge.entry.relation)
             .or_insert_with(|| fgdb::WriteBatch::new(edge.entry.relation))
-            .add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+            .add_edge(
+                edge.entry.eid,
+                edge.entry.src,
+                edge.entry.dst,
+                scalar_props(&edge.props).unwrap(),
+            );
     }
     let ctx = h.ctx();
     let mut txn = h.db.begin(&ctx.txn()).unwrap();

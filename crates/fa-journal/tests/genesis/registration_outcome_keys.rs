@@ -363,7 +363,7 @@ fn write_legacy(
                 let props = if row.vid == recorded.control_entry {
                     fa_model::entry_mirrors(&entry).unwrap()
                 } else {
-                    row.props
+                    scalar_props(&row.props).unwrap()
                 };
                 vertices.create_vertex(row.vid, row.labels, props);
             }
@@ -396,7 +396,12 @@ fn write_legacy(
         relations
             .entry(edge.entry.relation)
             .or_insert_with(|| fgdb::WriteBatch::new(edge.entry.relation))
-            .add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+            .add_edge(
+                edge.entry.eid,
+                edge.entry.src,
+                edge.entry.dst,
+                scalar_props(&edge.props).unwrap(),
+            );
     }
     let ctx = h.ctx();
     let mut txn = h.db.begin(&ctx.txn()).unwrap();

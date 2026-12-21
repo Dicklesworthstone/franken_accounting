@@ -499,14 +499,19 @@ fn an_authentic_claim_free_engagement_survives_compaction_and_durable_reopen() {
     for row in producer.db.vertices_at(first.recorded_at).unwrap() {
         if row.created_at == first.recorded_at && row.vid != claim {
             assert!(created.insert(row.vid));
-            original.create_vertex(row.vid, row.labels, row.props);
+            original.create_vertex(row.vid, row.labels, scalar_props(&row.props).unwrap());
         }
     }
     assert_eq!(created.len(), 2);
     for edge in producer.db.edges_at(first.recorded_at).unwrap() {
         if created.contains(&edge.entry.src) {
             assert_eq!(edge.entry.relation, relation::IN_CASE);
-            original.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+            original.add_edge(
+                edge.entry.eid,
+                edge.entry.src,
+                edge.entry.dst,
+                scalar_props(&edge.props).unwrap(),
+            );
         }
     }
     let mut h = harness_legacy();

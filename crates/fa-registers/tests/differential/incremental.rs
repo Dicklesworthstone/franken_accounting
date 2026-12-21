@@ -713,7 +713,11 @@ pub(super) fn availability_releases_prior_reservations_before_same_commit_births
     let forged = VId(u128::MAX);
     assert!(k.db.vertex(forged).unwrap().is_none());
     let mut duplicate = WriteBatch::new(fa_model::symbols::relation::HAS_LEG);
-    duplicate.create_vertex(forged, original.labels.to_vec(), original.props.to_vec());
+    duplicate.create_vertex(
+        forged,
+        original.labels.to_vec(),
+        fa_journal::rows::scalar_props(&original.props).unwrap(),
+    );
     k.runtime
         .block_on(async { k.db.write(&ctx.commit(), duplicate).await })
         .unwrap();

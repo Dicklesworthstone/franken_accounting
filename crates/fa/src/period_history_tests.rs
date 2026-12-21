@@ -8,7 +8,7 @@ use asupersync::fs::UnixVfs;
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 use asupersync::{Budget, Cx};
 use fa_journal::period_creation::{PeriodCreation, creation_vid};
-use fa_journal::rows::{book_root, bytes, edge_id, scalar_bytes, scalar_text};
+use fa_journal::rows::{book_root, bytes, edge_id, scalar_bytes, scalar_props, scalar_text};
 use fa_journal::{BookSpec, KernelError, PeriodHistoryVerification};
 use fa_model::symbols::{label, property, relation};
 use fa_model::{Id128, period_vid};
@@ -148,23 +148,28 @@ impl Harness {
             row.labels.as_slice() == [label::BOOK] || row.labels.as_slice() == [label::UNIT]
         }));
         let mut genesis = WriteBatch::new(relation::IN_BOOK);
-        for mut row in rows {
+        for row in rows {
+            let mut props = scalar_props(&row.props).unwrap();
             if row.vid == book_root() {
                 let mut payload = bytes(&row, property::FA_PAYLOAD, "book fixture").unwrap();
                 payload[..2].copy_from_slice(&1_u16.to_le_bytes());
                 BookSpec::decode(&payload).unwrap();
-                let value = row
-                    .props
+                let value = props
                     .iter_mut()
                     .find(|(key, _)| *key == property::FA_PAYLOAD)
                     .unwrap();
                 value.1 = scalar_bytes("legacy book", payload).unwrap();
             }
-            genesis.create_vertex(row.vid, row.labels, row.props);
+            genesis.create_vertex(row.vid, row.labels, props);
         }
         for edge in edges {
             assert_eq!(edge.entry.relation, relation::IN_BOOK);
-            genesis.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+            genesis.add_edge(
+                edge.entry.eid,
+                edge.entry.src,
+                edge.entry.dst,
+                scalar_props(&edge.props).unwrap(),
+            );
         }
         let mut legacy = self
             .runtime

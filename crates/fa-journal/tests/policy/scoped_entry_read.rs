@@ -5,6 +5,7 @@
 use super::*;
 use fa_journal::policy::read_entry_scoped_at_head;
 use fa_journal::refusal::Outcome;
+use fa_journal::rows::scalar_props;
 
 const ABSENT: VId = VId(0x5eed_2001);
 
@@ -220,11 +221,11 @@ fn malformed_selection_metadata_is_invisible_even_with_a_poisoned_payload() {
     ];
     for (vid, key, value) in corruptions {
         let row = h.db.vertex(vid).unwrap().unwrap();
-        let original = row
-            .props
-            .iter()
+        let original = scalar_props(&row.props)
+            .unwrap()
+            .into_iter()
             .find(|(property, _)| *property == key)
-            .map(|(_, value)| value.clone());
+            .map(|(_, value)| value);
         let mut damage = WriteBatch::new(relation::IN_BOOK);
         damage.set_vertex_property(vid, key, value);
         write(&mut h, damage);
@@ -262,15 +263,12 @@ fn forged_account_mirrors_and_missing_trailing_links_cannot_release_a_partial_en
     // The forged scalar footprint admits decoding. Poisoning the canonical
     // payload must still look absent, not reveal an excluded target through
     // a codec error. Keep all HAS_LEG edges intact for this regression.
-    let original_payload =
-        h.db.vertex(target.vid)
-            .unwrap()
-            .unwrap()
-            .props
-            .into_iter()
-            .find(|(key, _)| *key == property::FA_PAYLOAD)
-            .unwrap()
-            .1;
+    let original_payload = scalar_props(&h.db.vertex(target.vid).unwrap().unwrap().props)
+        .unwrap()
+        .into_iter()
+        .find(|(key, _)| *key == property::FA_PAYLOAD)
+        .unwrap()
+        .1;
     poison_payload(&mut h, target.vid);
     assert_invisible(&mut h, &rent_only, target.vid);
     let mut restore = WriteBatch::new(relation::IN_BOOK);

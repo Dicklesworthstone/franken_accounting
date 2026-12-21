@@ -1018,11 +1018,7 @@ fn approvals_are_objects_recorded_once_per_approver_proposal_and_epoch() {
     assert_eq!(row.labels, vec![label::APPROVAL]);
     assert_eq!(row.created_at, recorded_at);
     // The payload is the fa:approval:v1 object naming the approver and epoch.
-    let payload = row
-        .props
-        .iter()
-        .find(|(k, _)| *k == property::FA_PAYLOAD)
-        .map(|(_, v)| v.clone());
+    let payload = fa_journal::rows::prop(&row, property::FA_PAYLOAD);
     let Some(CanonicalScalar::Bytes(b)) = payload else {
         assert!(payload.is_some(), "approval payload missing");
         return;

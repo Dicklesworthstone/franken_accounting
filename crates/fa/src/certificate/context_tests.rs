@@ -13,7 +13,7 @@ use fa_journal::blob::DurableDirectory;
 use fa_journal::policy::{
     ActivationRequest, ApprovalRequest, activate_policy, activation_proposal, record_approval,
 };
-use fa_journal::rows::{book_root, bytes, prop, scalar_bytes};
+use fa_journal::rows::{book_root, bytes, prop, scalar_bytes, scalar_props};
 use fa_journal::{AccountSpec, BookSpec, Document, PostRequest, UnitPolicy};
 use fa_model::symbols::{SYMBOLS_DIGEST_DOMAIN, label, property, relation};
 use fa_model::{
@@ -100,20 +100,25 @@ fn born_with<V: Vfs + Clone>(
             || row.labels.as_slice() == [label::INTENT_OUTCOME]
     }));
     let mut genesis = WriteBatch::new(relation::IN_BOOK);
-    for mut row in rows {
+    for row in rows {
+        let mut props = scalar_props(&row.props).unwrap();
         if row.vid == book_root() {
-            let (_, value) = row
-                .props
+            let (_, value) = props
                 .iter_mut()
                 .find(|(key, _)| *key == property::SYMBOLS_DIGEST)
                 .unwrap();
             *value = scalar_bytes("original symbols", symbols_digest.to_vec()).unwrap();
         }
-        genesis.create_vertex(row.vid, row.labels, row.props);
+        genesis.create_vertex(row.vid, row.labels, props);
     }
     for edge in edges {
         assert_eq!(edge.entry.relation, relation::IN_BOOK);
-        genesis.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+        genesis.add_edge(
+            edge.entry.eid,
+            edge.entry.src,
+            edge.entry.dst,
+            scalar_props(&edge.props).unwrap(),
+        );
     }
     let commit = cx.commit();
     let durable_directory = runtime
@@ -1544,27 +1549,32 @@ fn thirteen_unit_genesis_book_replays_and_exports_after_add_unit_and_version_uni
     let edges = template.db.edges_at(at).unwrap();
     let mut kept = std::collections::BTreeSet::new();
     let mut genesis = WriteBatch::new(relation::IN_BOOK);
-    for mut row in rows {
+    for row in rows {
         if row.labels.as_slice() == [label::UNIT] {
             let unit_id = fa_journal::rows::int(&row, property::UNIT_ID, "unit id").unwrap();
             if unit_id >= 13 {
                 continue;
             }
         }
+        let mut props = scalar_props(&row.props).unwrap();
         if row.vid == book_root() {
-            let (_, value) = row
-                .props
+            let (_, value) = props
                 .iter_mut()
                 .find(|(key, _)| *key == property::UNIT_TABLE_DIGEST)
                 .unwrap();
             *value = scalar_bytes("legacy genesis units", legacy_digest.to_vec()).unwrap();
         }
         kept.insert(row.vid);
-        genesis.create_vertex(row.vid, row.labels, row.props);
+        genesis.create_vertex(row.vid, row.labels, props);
     }
     for edge in edges {
         if kept.contains(&edge.entry.src) && kept.contains(&edge.entry.dst) {
-            genesis.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+            genesis.add_edge(
+                edge.entry.eid,
+                edge.entry.src,
+                edge.entry.dst,
+                scalar_props(&edge.props).unwrap(),
+            );
         }
     }
     let commit = cx.commit();

@@ -6,7 +6,7 @@ use asupersync::{Budget, CancelKind, Cx};
 use fa_journal::entry_history::{
     EntryHistoryMemo, EntryHistoryVerification, verify_entry_history, verify_entry_history_carried,
 };
-use fa_journal::rows::{bytes, scalar_bytes};
+use fa_journal::rows::{bytes, scalar_bytes, scalar_props};
 use fa_journal::{
     AccountSpec, BookContext, BookSpec, KernelError, UnitPolicy, create_book, install_chart,
 };
@@ -434,7 +434,7 @@ fn carried_entry_history_handles_maintenance_and_fragmented_births() {
     assert!(h.check(None).is_err());
     assert_eq!(memo.verified_at(), Some(verified));
     let mut restoration = WriteBatch::new(relation::HAS_LEG);
-    for (key, value) in fragment.props {
+    for (key, value) in scalar_props(&fragment.props).unwrap() {
         restoration.set_vertex_property(fragment.vid, key, Some(value));
     }
     h.write(restoration);

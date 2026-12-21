@@ -5,7 +5,7 @@ use std::path::Path;
 
 use asupersync::runtime::{Runtime, RuntimeBuilder};
 use asupersync::{Budget, Cx};
-use fa_journal::rows::bytes;
+use fa_journal::rows::{bytes, scalar_props};
 use fa_journal::{AccountSpec, BookSpec, Document, PostRequest, UnitPolicy};
 use fa_model::{
     AccountType, EntryClass, EntryOrigin, EntryPayload, EntryRef, EvidenceRef, LegPayload, Oid,
@@ -425,7 +425,7 @@ fn fills_never_created_legacy_legs_and_edges_from_real_payloads_not_synthetic_ze
     let mut legacy = WriteBatch::new(relation::HAS_LEG);
     for reference in [invoice, payment] {
         let row = source.book.db.vertex(reference.vid).unwrap().unwrap();
-        legacy.create_vertex(row.vid, row.labels, row.props);
+        legacy.create_vertex(row.vid, row.labels, scalar_props(&row.props).unwrap());
     }
     h.mutate(legacy);
     let journal = h.source_entries();

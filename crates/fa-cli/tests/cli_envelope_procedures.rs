@@ -1983,13 +1983,15 @@ fn legacy_outcome_recovery_unblocks_posting_only_after_confirmed_publication() -
     // No immutable marker is removed from an existing native history.
     let mut genesis = WriteBatch::new(relation::IN_BOOK);
     for row in rows {
-        genesis.create_vertex(row.vid, row.labels, row.props);
+        let props = fa_journal::rows::scalar_props(&row.props).unwrap();
+        genesis.create_vertex(row.vid, row.labels, props);
     }
     for edge in modern.edges_at(prefix).unwrap() {
         assert_eq!(edge.entry.relation, relation::IN_BOOK);
         assert_ne!(edge.entry.src, coverage_vid);
         assert_ne!(edge.entry.dst, coverage_vid);
-        genesis.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+        let props = fa_journal::rows::scalar_props(&edge.props).unwrap();
+        genesis.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, props);
     }
     // Reproduce the older writer's original chart control and projections at
     // their own birth. Its entry was the retry anchor before common claims.
@@ -1999,13 +2001,15 @@ fn legacy_outcome_recovery_unblocks_posting_only_after_confirmed_publication() -
         let row = modern.vertex(vid).unwrap().unwrap();
         assert_eq!(row.created_at, chart_at);
         assert_eq!(row.labels.as_slice(), [expected_label]);
-        prior.create_vertex(row.vid, row.labels, row.props);
+        let props = fa_journal::rows::scalar_props(&row.props).unwrap();
+        prior.create_vertex(row.vid, row.labels, props);
     }
     let account_edge =
         fa_journal::rows::edge_id(relation::IN_BOOK, account, fa_journal::rows::book_root());
     let edge = modern.edge_at(account_edge, chart_at).unwrap().unwrap();
     assert_eq!(edge.entry.relation, relation::IN_BOOK);
-    prior.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+    let props = fa_journal::rows::scalar_props(&edge.props).unwrap();
+    prior.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, props);
     let (entry, _) = fa_journal::post::read_entry(&modern, control)
         .unwrap()
         .unwrap();

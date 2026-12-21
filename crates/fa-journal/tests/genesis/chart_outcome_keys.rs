@@ -299,7 +299,11 @@ fn write_legacy(
     );
     match request.kind {
         Kind::Open => {
-            batch.create_vertex(account.vid, account.labels, account.props);
+            batch.create_vertex(
+                account.vid,
+                account.labels,
+                scalar_props(&account.props).unwrap(),
+            );
             let root = book_root();
             batch.add_edge(
                 edge_id(relation::IN_BOOK, account.vid, root),

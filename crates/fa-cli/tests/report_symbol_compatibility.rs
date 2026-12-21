@@ -15,7 +15,7 @@ use fa::{Book, BookKeys, Entropy, ReportArtifact};
 use fa_cli::json::{self, Json};
 use fa_journal::BookSpec;
 use fa_journal::blob::DurableDirectory;
-use fa_journal::rows::{book_root, bytes};
+use fa_journal::rows::{book_root, bytes, scalar_props};
 use fa_model::symbols::{SYMBOLS_DIGEST_DOMAIN, label, property, relation};
 use fa_model::{Id128, SymbolTable, domain_digest};
 use fa_policy::{CapabilityToken, Op};
@@ -158,20 +158,21 @@ fn create_historical_book(parent: &Path, book: &Path) -> [u8; 32] {
             || row.labels.as_slice() == [label::INTENT_OUTCOME]
     }));
     let mut genesis = WriteBatch::new(relation::IN_BOOK);
-    for mut row in rows {
+    for row in rows {
+        let mut props = scalar_props(&row.props).unwrap();
         if row.vid == book_root() {
-            let (_, value) = row
-                .props
+            let (_, value) = props
                 .iter_mut()
                 .find(|(key, _)| *key == property::SYMBOLS_DIGEST)
                 .unwrap();
             *value = CanonicalScalar::bytes(symbols.to_vec()).unwrap();
         }
-        genesis.create_vertex(row.vid, row.labels, row.props);
+        genesis.create_vertex(row.vid, row.labels, props);
     }
     for edge in edges {
         assert_eq!(edge.entry.relation, relation::IN_BOOK);
-        genesis.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+        let props = scalar_props(&edge.props).unwrap();
+        genesis.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, props);
     }
     drop(template);
     let commit = cx.commit();

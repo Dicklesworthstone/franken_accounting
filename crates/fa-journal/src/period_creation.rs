@@ -850,6 +850,7 @@ async fn prepare_creation<V: asupersync::fs::Vfs + Clone>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rows::scalar_props;
     use asupersync::runtime::{Runtime, RuntimeBuilder};
     use asupersync::{Budget, Cx};
     use fa_model::{SealKey, SymbolTable, account_vid, period_vid};
@@ -1136,7 +1137,7 @@ mod tests {
                 if row.vid == crate::outcome::coverage_vid(self.book.book_id) {
                     continue;
                 }
-                let mut props = row.props;
+                let mut props = scalar_props(&row.props).unwrap();
                 if row.vid == book_root() {
                     let (_, payload) = props
                         .iter_mut()
@@ -1157,7 +1158,12 @@ mod tests {
                 edges
                     .entry(edge.entry.relation)
                     .or_insert_with(|| WriteBatch::new(edge.entry.relation))
-                    .add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+                    .add_edge(
+                        edge.entry.eid,
+                        edge.entry.src,
+                        edge.entry.dst,
+                        scalar_props(&edge.props).unwrap(),
+                    );
             }
             let mut txn = legacy.begin(&ctx.txn()).unwrap();
             let mut batches = vec![genesis];
@@ -1172,7 +1178,7 @@ mod tests {
             let mut fixture = WriteBatch::new(relation::IN_BOOK);
             for row in producer.db.vertices_at(source_sequence).unwrap() {
                 if row.created_at == source_sequence && row.labels.as_slice() == [label::PERIOD] {
-                    fixture.create_vertex(row.vid, row.labels, row.props);
+                    fixture.create_vertex(row.vid, row.labels, scalar_props(&row.props).unwrap());
                     fixture.add_edge(
                         edge_id(relation::IN_BOOK, row.vid, book_root()),
                         row.vid,

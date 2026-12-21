@@ -349,7 +349,7 @@ fn write_legacy_open(
     let mut batch = WriteBatch::new(relation::IN_MIGRATION_RUN);
     for row in producer.db.vertices_at(done.recorded_at).unwrap() {
         if row.created_at == done.recorded_at && row.labels != [label::INTENT_OUTCOME] {
-            batch.create_vertex(row.vid, row.labels, row.props);
+            batch.create_vertex(row.vid, row.labels, scalar_props(&row.props).unwrap());
         }
     }
     batch.add_edge(

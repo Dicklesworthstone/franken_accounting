@@ -435,7 +435,7 @@ fn authentic_claim_free_imports_retry_after_reopen_but_fresh_legacy_keys_require
     for row in producer.db.vertices_at(first.receipt.recorded_at).unwrap() {
         if row.created_at == first.receipt.recorded_at && row.vid != outcome {
             created.insert(row.vid);
-            custody.create_vertex(row.vid, row.labels, row.props);
+            custody.create_vertex(row.vid, row.labels, scalar_props(&row.props).unwrap());
         }
     }
     assert_eq!(
@@ -451,7 +451,12 @@ fn authentic_claim_free_imports_retry_after_reopen_but_fresh_legacy_keys_require
                 assert_eq!(edge.entry.relation, relation::IMPORTED_BY);
                 &mut imported
             };
-            batch.add_edge(edge.entry.eid, edge.entry.src, edge.entry.dst, edge.props);
+            batch.add_edge(
+                edge.entry.eid,
+                edge.entry.src,
+                edge.entry.dst,
+                scalar_props(&edge.props).unwrap(),
+            );
         }
     }
     let mut h = harness_legacy();

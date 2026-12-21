@@ -24,7 +24,7 @@ use fa_cli::verbs::registry;
 use fa_journal::BookSpec;
 use fa_journal::evidence::{Document, document_vid};
 use fa_journal::limit::limit_cell_vid;
-use fa_journal::rows::{book_root, leg_vid, mantissa_scalar};
+use fa_journal::rows::{book_root, leg_vid, mantissa_scalar, prop, scalar_props};
 use fa_model::symbols::{label, property, relation};
 use fa_model::{Entry, EntryPayload, Id128, Oid, account_vid, period_vid};
 use fa_registers::{CellKey, register_vid};
@@ -401,12 +401,7 @@ fn tamper_evidence_red_team_matrix() {
         let target = golden.invoice_entry;
         mutate_store(&book, |db, _| {
             let row = db.vertex(target).expect("read").expect("invoice entry");
-            let raw = match row
-                .props
-                .iter()
-                .find(|(k, _)| *k == property::FA_PAYLOAD)
-                .map(|(_, v)| v)
-            {
+            let raw = match prop(&row, property::FA_PAYLOAD) {
                 Some(CanonicalScalar::Bytes(b)) => b.as_slice().to_vec(),
                 other => panic!("unexpected payload prop: {other:?}"),
             };
@@ -484,12 +479,7 @@ fn tamper_evidence_red_team_matrix() {
         let target = golden.invoice_entry;
         mutate_store(&book, |db, _| {
             let row = db.vertex(target).expect("read").expect("invoice entry");
-            let raw = match row
-                .props
-                .iter()
-                .find(|(k, _)| *k == property::FA_PAYLOAD)
-                .map(|(_, v)| v)
-            {
+            let raw = match prop(&row, property::FA_PAYLOAD) {
                 Some(CanonicalScalar::Bytes(b)) => b.as_slice().to_vec(),
                 other => panic!("unexpected payload prop: {other:?}"),
             };
@@ -593,7 +583,8 @@ fn tamper_evidence_red_team_matrix() {
             let mut del = WriteBatch::new(relation::DERIVED_FROM);
             del.delete_vertex(target);
             let mut rec = WriteBatch::new(relation::DERIVED_FROM);
-            rec.create_vertex(target, row.labels.clone(), row.props.clone());
+            let props = scalar_props(&row.props).expect("scalar entry props");
+            rec.create_vertex(target, row.labels.clone(), props);
             let err = probe
                 .write_ordered(db, vec![del, rec])
                 .expect_err("substrate refuses VId reuse after delete");
@@ -603,12 +594,7 @@ fn tamper_evidence_red_team_matrix() {
                 "expected IdentitySpent, got {err:?}"
             );
 
-            let raw = match row
-                .props
-                .iter()
-                .find(|(k, _)| *k == property::FA_PAYLOAD)
-                .map(|(_, v)| v)
-            {
+            let raw = match prop(&row, property::FA_PAYLOAD) {
                 Some(CanonicalScalar::Bytes(b)) => b.as_slice().to_vec(),
                 other => panic!("unexpected payload prop: {other:?}"),
             };
@@ -786,12 +772,7 @@ fn tamper_evidence_red_team_matrix() {
         let dvid = document_vid(&oid);
         mutate_store(&book, |db, _| {
             let row = db.vertex(dvid).expect("read").expect("inline doc");
-            let raw = match row
-                .props
-                .iter()
-                .find(|(k, _)| *k == property::FA_PAYLOAD)
-                .map(|(_, v)| v)
-            {
+            let raw = match prop(&row, property::FA_PAYLOAD) {
                 Some(CanonicalScalar::Bytes(b)) => b.as_slice().to_vec(),
                 other => panic!("unexpected doc payload: {other:?}"),
             };
