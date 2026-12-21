@@ -1284,6 +1284,77 @@ This section records an audit and remaining work; it neither changes the target
 contracts above nor closes implementation beads. The generated workflow scoreboard
 is a sample of commands, not a percentage of the complete product delivered.
 
+#### Current-cut refresh (2026-12-21)
+
+**Decision. Keep 1.0 unqualified.** The ledger core is real. The project cannot
+currently prove that, close work, or release. No bead has closed since 2026-10-26;
+397 were live when this check began.
+
+**Why nothing closes.** Two independent causes, both fixable now:
+
+1. `cargo deny --locked check` fails on every tree (RUSTSEC-2026-0620, -0649, -0650,
+   -0659 and three yanked serde crates). So no Tier-1 PASS can exist, and
+   `close_bead.sh` needs one. Two routes were tried in scratch copies (fa-r8zg.4).
+   - **Route A, backport (preferred first step):** nkeys 0.5.0 on asupersync 0.5.0, serde
+     1.0.230 and serde_json 1.0.157 on FastMCP 0.12.0, and a matching FrankenGraphDB
+     repin. It resolves to one runtime with advisories ok. Compilation and tests are unproven.
+   - **Route B, full bump** to the current upstreams (asupersync 0.7.0). `fa-journal` alone
+     has 72 compile errors, 59 from one changed signature. Crates above it were not reached.
+2. The bead graph held a loop through the closure rule. The verdict bead (fa-0hs4.2) was
+   blocked by 24 beads that need its verdict to close. Those edges are now `related`, and
+   the same beads block fa-wwip, so the release closure lost nothing. fa-r8zg.17 makes a
+   gate refuse this shape.
+
+**Defects in claims the product already makes.** All were found by reading source at
+ad471fce and then reproduced on a real binary: the first three on a build of the
+2026-12-21 working tree, the last two on a 2026-12-11 build. Each bead records what its run
+did not cover. The first four now block release qualification (fa-wwip).
+
+| Defect | Goals | Bead |
+|---|---|---|
+| A caller can award its own document the `Connector` grade and skip human review (since 347fd6cc). | V14, V19 | fa-r8zg.16, then .22 and .25 |
+| Versioning the book's own base currency breaks functional reports, receipts against invoices raised before or after the change, and (from code only) limited accounts, with no undo. | V12, V26 | fa-r8zg.18 refuses it now; .23 makes it work |
+| An FX-valued intercompany pair posts, and consolidation then reports the book as corrupt (since d18f40c7). By the code this affects every period; the run covered the pair's own period. | V27 | fa-r8zg.19 |
+| Every certified procedure run says `split_conformal_calibrated` once the population reaches 100. The choice depends only on entry count. A real calibration command exists, but no run consults its result. | V28, V29 | fa-r8zg.20 |
+| With no keys registered, one person typing two `--as` names satisfies dual control, and nothing warns. | V19 | fa-z46b |
+
+**One law behind two of these.** Admission learned a new entry shape before every reader
+did. In an append-only book that cannot be undone. The rule is now explicit: the set of
+admissible histories lies inside every reader's domain, so a reader returns a result or a
+registered refusal and never `Corrupt`. fa-r8zg.21 enforces it twice: exhaustive matches
+make an undecided shape fail to compile, and a pairwise covering array over
+(shape x reader) tests that the declared answers are true.
+
+**Missing capabilities that had no bead:** changing an account's balance limit
+(fa-r8zg.26), reclassifying a foreign-currency amount (fa-r8zg.27), telling approvers that a
+Canon rule has no ceiling (fa-r8zg.24), and an independent oracle for consolidation and
+non-controlling interest (fa-r8zg.28).
+
+**Goal status, V01–V40.** 3 working, 33 partial, 1 regressed, 3 unproven. These come from
+code reading, local probes and static gates. The test suites had not finished when this was
+written, so "working" here is weaker than a passing verdict.
+
+| Status | Goals |
+|---|---|
+| Working | V02 (once periods are materialized), V05, V06 |
+| Regressed | V14 |
+| Unproven | V34 and V38 (0 of 20 SLOs activated), V36 (no release exists) |
+| Partial | all others. V33 improved: the 7 Lean modules build. The TLA+ models and the external ledger comparisons have not run on this host. |
+
+**Would finishing every bead close the gap?** Closer than before, but no. Erasure (fa-v74)
+waits for an owner decision, and its old acceptance tests passed without any erasure; they
+are now stricter. Native branches, escrow and valid time depend on upstream work. The
+retroactivity rule for lot-policy changes is undecided (fa-0hs4.9).
+
+**Order of work.**
+
+1. Route A in the three upstream repositories, then one pin change here (fa-r8zg.4).
+2. Land the two containment fixes, fa-r8zg.16 and .18. Both are small, and each stops
+   permanent damage to a book.
+3. Run the first full verdict (fa-0hs4.2). Attribute every red.
+4. Close the backlog that waits only on a verdict, before opening new feature work.
+5. Then fa-r8zg.19, .20 and .21, followed by the capabilities above.
+
 #### Current-cut refresh (2026-12-11)
 
 **Decision. Keep 1.0 unqualified.** On the later ef2d15b7 input, discovery
