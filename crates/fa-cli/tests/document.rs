@@ -4480,6 +4480,7 @@ fn agent_connector_upload_is_refused_and_still_needs_review() -> std::io::Result
     let run_out = ok(
         &book,
         &[
+            "document",
             "import",
             "run",
             "--source",
@@ -4504,6 +4505,7 @@ fn agent_connector_upload_is_refused_and_still_needs_review() -> std::io::Result
         Some("Connector"),
         "{run_out}"
     );
+    let run_vid = field(&run_out, "run_vid").expect("run_vid").to_string();
     let run_json = fa_cli::json::parse(run_out.lines().last().unwrap()).expect("import_recorded");
     let batch_oid = run_json
         .get("data")
@@ -4517,11 +4519,29 @@ fn agent_connector_upload_is_refused_and_still_needs_review() -> std::io::Result
     assert_eq!(
         field(&shown_batch, "grade"),
         Some("HumanUpload"),
-        "import run with fa-import source must keep session upload grade: {shown_batch}"
+        "document import run with fa-import source must keep session upload grade: {shown_batch}"
     );
-    assert!(
-        shown_batch.contains("fa-import"),
-        "import run must retain fa-import as its custody source: {shown_batch}"
+    let receipt_out = ok(
+        &book,
+        &[
+            "document",
+            "import",
+            "receipt",
+            &run_vid,
+            "--evidence",
+            &batch_oid,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        field(&receipt_out, "source_kind"),
+        Some("Connector"),
+        "import receipt must preserve Connector custody source: {receipt_out}"
+    );
+    assert_eq!(
+        field(&receipt_out, "verified"),
+        Some("true"),
+        "import receipt must verify recorded document oid: {receipt_out}"
     );
     Ok(())
 }

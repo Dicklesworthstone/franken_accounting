@@ -4177,26 +4177,36 @@ fn grade_never_exceeds_session_without_external_signature() {
         }
     }
 
-    // Exercise every Profile x intake path x asserted grade on a real book.
+    // Exercise every Profile x intake path x asserted grade on a real book,
+    // plus a read-only capability lacking Op::Post.
     let sessions = [
         (
             "agent",
             Capability::new(VId(81), Profile::Agent, &[fa_policy::Op::Post], VId(81)).unwrap(),
             agent_tag,
+            true,
         ),
         (
             "human",
             Capability::new(VId(82), Profile::Human, &[fa_policy::Op::Post], VId(82)).unwrap(),
             human_tag,
+            true,
         ),
         (
-            "external",
-            Capability::new(VId(83), Profile::External, &[fa_policy::Op::Read], VId(83)).unwrap(),
+            "system",
+            Capability::new(VId(83), Profile::System, &[fa_policy::Op::Post], VId(83)).unwrap(),
             agent_tag,
+            true,
+        ),
+        (
+            "read_only",
+            Capability::new(VId(84), Profile::Human, &[fa_policy::Op::Read], VId(84)).unwrap(),
+            human_tag,
+            false,
         ),
     ];
     let mut seq = 0u32;
-    for (profile_name, cap, session_grade) in &sessions {
+    for (profile_name, cap, session_grade, can_post) in &sessions {
         let session_self = self_sourced(&policy, *session_grade);
         for asserted in [
             None,
@@ -4292,7 +4302,8 @@ fn grade_never_exceeds_session_without_external_signature() {
             );
         }
 
-        // Valid external signature from TrustAnchorSet endorses Human/Agent (not External without Post).
+        // Valid external signature from TrustAnchorSet endorses sessions with Op::Post
+        // (and fails closed when Op::Post is absent).
         seq += 1;
         let sbytes = format!("trusted-sig-{profile_name}-{seq}").into_bytes();
         let scommit = doc_commit(bank_kind, &sbytes);
@@ -4316,8 +4327,8 @@ fn grade_never_exceeds_session_without_external_signature() {
                 &TestEd25519Verifier,
             ))
             .unwrap();
-        if *profile_name == "external" {
-            assert!(signed_res.is_err(), "External profile lacks Post");
+        if !*can_post {
+            assert!(signed_res.is_err(), "{profile_name} capability lacks Post");
         } else {
             let added = signed_res.expect("valid external signature endorses upload");
             assert_eq!(added.grade, signed_tag);
