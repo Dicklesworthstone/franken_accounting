@@ -589,6 +589,8 @@ def discover_script_inventory(repo: str | Path) -> tuple[set[str], dict[str, set
                 r"^\s*#\s*(?:-\s*)?(?:scripts/[A-Za-z0-9_./-]+\.sh|[A-Za-z0-9_-]+)::([A-Za-z0-9_.-]+)",
                 r'^\s*([a-z][a-z0-9_]+)\s*\(\)\s*\{',
                 r"retained_evidence_refusal\s+\S+\s+([A-Za-z0-9_.:/-]+)",
+                r"expect_(?:success|refusal)\s+'([A-Za-z0-9_.:/-]+)'",
+                r'expect_(?:success|refusal)\s+"([A-Za-z0-9_.:/-]+)"',
             ):
                 for found in re.findall(pat, text, re.M):
                     if "::" in found:
@@ -1025,6 +1027,7 @@ def compute_readiness(
     }
     bead_reports: list[dict] = []
     gate_failures: list[dict] = []
+    open_future_scripts: list[dict] = []
     closable_with_verdict: list[dict] = []
 
     for bid, row in sorted(beads.items()):
@@ -1176,6 +1179,11 @@ def compute_readiness(
                         | py_by_case.get(tail, set())
                         | py_by_case.get(tail_no_test, set())
                     )
+                    if not cands:
+                        # A Rust test written without its crate prefix (e.g.
+                        # `numbers::foo`) lands in the `script` branch; still
+                        # offer exact Rust candidates so spelling fixes are surfaced.
+                        cands = sorted(rust_by_fn.get(tail, set()))
                     if len(cands) > 1:
                         resolution = "ambiguous"
                         has_ambiguous = True
@@ -1248,19 +1256,36 @@ def compute_readiness(
                     all_passed_in_verdict = False
 
             name_details.append(detail)
-            if gate_mode and in_closure and nkind in ("python", "script") and resolution in (
-                "unresolved",
-                "ambiguous",
-            ):
-                gate_failures.append(
-                    {
-                        "id": bid,
-                        "reason": f"{nkind}_{resolution}",
-                        "name": raw_name,
-                        "suggestion": suggestion,
-                        "candidates": candidates,
-                    }
-                )
+            if gate_mode and in_closure:
+                if resolution == "ambiguous":
+                    gate_failures.append(
+                        {
+                            "id": bid,
+                            "reason": f"{nkind}_ambiguous",
+                            "name": raw_name,
+                            "suggestion": suggestion,
+                            "candidates": candidates,
+                        }
+                    )
+                elif nkind in ("python", "script") and resolution == "unresolved":
+                    if status != "open" or candidates:
+                        gate_failures.append(
+                            {
+                                "id": bid,
+                                "reason": f"{nkind}_unresolved",
+                                "name": raw_name,
+                                "suggestion": suggestion,
+                                "candidates": candidates,
+                            }
+                        )
+                    else:
+                        open_future_scripts.append(
+                            {
+                                "id": bid,
+                                "reason": f"open_future_{nkind}",
+                                "name": raw_name,
+                            }
+                        )
 
         if has_ambiguous:
             category = "ambiguous_name"
@@ -1316,6 +1341,7 @@ def compute_readiness(
         "counts": counts,
         "gate_passed": len(gate_failures) == 0,
         "gate_failures": gate_failures,
+        "open_future_scripts": open_future_scripts,
         "closable_with_verdict": closable_with_verdict,
         "beads": bead_reports,
     }
@@ -1385,6 +1411,11 @@ def _main(argv: list[str]) -> int:
                 for item in report["closable_with_verdict"]:
                     print(f"CLOSE_CMD {item['id']}: {item['close_command']}")
             if gate_mode:
+                for of in report.get("open_future_scripts", []):
+                    print(
+                        f"INFO acceptance-readiness — {of['id']} {of['reason']}: {of['name']} "
+                        "(open bead; future script/python test not yet written)"
+                    )
                 if report["gate_passed"]:
                     print("PASS acceptance-readiness — release closure blocks valid")
                 else:

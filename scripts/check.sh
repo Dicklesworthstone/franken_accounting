@@ -12,8 +12,10 @@
 # not installed) is `UNRUN` + `FAIL`, never a silent green. The contract is
 # scripts/lib/gate_verdict.sh, adopted verbatim from FrankenGraphDB.
 #
-# STEPS (37 in full mode):
-# CANONICAL_STEPS: bench-smoke, fmt, public-ledger-unit, check, clippy, test-list, test, gate-evidence, invariants, invariants-negative, robot-schema, fuzz-smoke, conformance-mutation, deny, installer-integration, ubs, shellcheck, gate-evidence-negative, local-proof-selftest, tier0-selftest, check-classify, merge-train-selftest, owner-watch-selftest, close-bead-selftest, gate-health-selftest, docs-sync, registries, registry-check, reachability, forbidden-deps, foundations, foundations-negative, doctrine, doctrine-negative, reference-boundary, topology, topology-negative
+# STEPS (38 in full mode):
+# CANONICAL_STEPS: acceptance-readiness, bench-smoke, fmt, public-ledger-unit, check, clippy, test-list, test, gate-evidence, invariants, invariants-negative, robot-schema, fuzz-smoke, conformance-mutation, deny, installer-integration, ubs, shellcheck, gate-evidence-negative, local-proof-selftest, tier0-selftest, check-classify, merge-train-selftest, owner-watch-selftest, close-bead-selftest, gate-health-selftest, docs-sync, registries, registry-check, reachability, forbidden-deps, foundations, foundations-negative, doctrine, doctrine-negative, reference-boundary, topology, topology-negative
+#   acceptance-readiness (zero-compile acceptance-block & script/python name
+#   readiness gate over fa-wwip's blocking closure, fa-r8zg.30),
 #   fmt, public-ledger-unit (Python suites under scripts/tests and tools, with
 #   per-test JUnit outcomes. Skipped inputs confer no replay or verifier evidence.),
 #   check, clippy (-D warnings),
@@ -909,6 +911,7 @@ if [ "$BENCH_ONLY" -eq 1 ]; then
   exit "$rc"
 fi
 
+run_step "acceptance-readiness" bash "$ROOT/scripts/close_bead.sh" --readiness --gate --repository "$ROOT"
 run_step "fmt" cargo fmt --all --check
 if [ "$QUICK" -eq 0 ]; then
   run_step "public-ledger-unit" public_ledger_unit

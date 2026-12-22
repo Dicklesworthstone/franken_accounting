@@ -5,6 +5,10 @@
 # hosted recipe for manual dispatch. Tier 0 says nothing about test results.
 # =============================================================================
 # Verdict contract (scripts/lib/gate_verdict.sh):
+#   0. `scripts/close_bead.sh --readiness --gate` (zero-compile acceptance
+#      block & script/python readiness gate over fa-wwip's blocking closure,
+#      fa-r8zg.30; runs whenever `.beads/issues.jsonl` and `scripts/close_bead.sh`
+#      exist in the checked repository)
 #   1. `cargo fmt --all --check`
 #   2. `rch exec -- cargo check --workspace --all-targets` with the same
 #      completion-marker rules as scripts/check.sh (`Remote command finished:
@@ -290,6 +294,42 @@ find_fresh_prebuilt_registry_check() {
 }
 
 gate_diag "tier0: commit=$commit tree=$tree toolchain=\"$toolchain\" host=$host_fp log_dir=$log_dir"
+
+# -----------------------------------------------------------------------------
+# Step 0: Acceptance-block readiness (zero-compile, fa-r8zg.30)
+# Runs whenever the repository carries .beads/issues.jsonl and close_bead.sh so
+# tracker mistakes fail in seconds before compilation.
+# -----------------------------------------------------------------------------
+readiness_status="SKIP"
+readiness_dur=0
+readiness_log="$log_dir/acceptance-readiness.log"
+if [ -f "$repo/scripts/close_bead.sh" ] && [ -f "$repo/.beads/issues.jsonl" ]; then
+  readiness_started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  readiness_t0="$(date +%s)"
+  if ! command -v python3 >/dev/null 2>&1; then
+    readiness_finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    readiness_status="UNRUN"
+    record_step_verdict "acceptance-readiness" "UNRUN" "local" "local" "$readiness_started" "$readiness_finished" 0 "$readiness_log"
+    gate_unrun "acceptance-readiness tier0 UNRUN step=acceptance-readiness tree=$tree lane=local host=$host_fp duration=0s — python3 is not installed; log: $readiness_log"
+  else
+    bash "$repo/scripts/close_bead.sh" --readiness --gate --repository "$repo" >"$readiness_log" 2>&1
+    readiness_rc=$?
+    readiness_finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    readiness_t1="$(date +%s)"
+    readiness_dur=$((readiness_t1 - readiness_t0))
+    if [ "$readiness_rc" -eq 0 ]; then
+      readiness_status="PASS"
+      record_step_verdict "acceptance-readiness" "PASS" "local" "local" "$readiness_started" "$readiness_finished" "$readiness_dur" "$readiness_log"
+      gate_pass "acceptance-readiness tier0 PASS step=acceptance-readiness tree=$tree lane=local host=$host_fp duration=${readiness_dur}s"
+    else
+      readiness_status="FAIL"
+      record_step_verdict "acceptance-readiness" "FAIL" "local" "local" "$readiness_started" "$readiness_finished" "$readiness_dur" "$readiness_log"
+      gate_fail "acceptance-readiness tier0 FAIL step=acceptance-readiness exit=$readiness_rc tree=$tree lane=local host=$host_fp duration=${readiness_dur}s; log: $readiness_log"
+      gate_diag "---- acceptance-readiness: last 40 lines of $readiness_log"
+      tail -n 40 "$readiness_log" >&2
+    fi
+  fi
+fi
 
 # -----------------------------------------------------------------------------
 # Step 1: cargo fmt --all --check
@@ -692,15 +732,16 @@ fi
 # Summary file and git note under refs/notes/fa-tier0
 # -----------------------------------------------------------------------------
 overall_verdict="red"
-if [ "$fmt_status" = "PASS" ] && [ "$check_status" = "PASS" ] \
+if { [ "$readiness_status" = "PASS" ] || [ "$readiness_status" = "SKIP" ]; } \
+  && [ "$fmt_status" = "PASS" ] && [ "$check_status" = "PASS" ] \
   && { [ "$g0_status" = "PASS" ] || [ "$g0_status" = "SKIP" ]; }; then
   if gate_check_tree_stable; then
     overall_verdict="pass"
   else
     overall_verdict="void"
   fi
-elif [ "$fmt_status" != "FAIL" ] && [ "$check_status" != "FAIL" ] && [ "$g0_status" != "FAIL" ] \
-  && { [ "$fmt_status" = "UNRUN" ] || [ "$check_status" = "UNRUN" ] || [ "$g0_status" = "UNRUN" ]; }; then
+elif [ "$readiness_status" != "FAIL" ] && [ "$fmt_status" != "FAIL" ] && [ "$check_status" != "FAIL" ] && [ "$g0_status" != "FAIL" ] \
+  && { [ "$readiness_status" = "UNRUN" ] || [ "$fmt_status" = "UNRUN" ] || [ "$check_status" = "UNRUN" ] || [ "$g0_status" = "UNRUN" ]; }; then
   overall_verdict="unrun"
 fi
 
@@ -713,6 +754,8 @@ fi
   printf 'host=%s\n' "$host_fp"
   printf 'worker=%s\n' "$check_worker"
   printf 'toolchain=%s\n' "$toolchain"
+  printf 'readiness_status=%s\n' "$readiness_status"
+  printf 'readiness_seconds=%s\n' "$readiness_dur"
   printf 'fmt_status=%s\n' "$fmt_status"
   printf 'fmt_seconds=%s\n' "$fmt_dur"
   printf 'check_status=%s\n' "$check_status"

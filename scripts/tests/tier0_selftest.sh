@@ -14,6 +14,7 @@
 #   - scripts/tests/tier0_selftest.sh::unconfirmed_remote_completion_never_replays_locally
 #   - scripts/tests/tier0_selftest.sh::landing_lease_binds_live_holder
 #   - scripts/tests/tier0_selftest.sh::tier0_fast_g0_preflight_catches_unbacked_proof_prose
+#   - scripts/tests/tier0_selftest.sh::tier0_acceptance_readiness_fails_fast_on_refused_block
 # =============================================================================
 
 set -uo pipefail
@@ -1129,6 +1130,106 @@ MD
   return 0
 }
 
+# 15. Fast zero-compile acceptance-readiness gate (fa-r8zg.30):
+#     When .beads/issues.jsonl and scripts/close_bead.sh are present, tier0.sh
+#     runs acceptance-readiness before fmt/check, passes when fa-wwip's closure
+#     blocks are valid, and fails fast (exit 1, readiness_status=FAIL) on a
+#     refused acceptance block in fa-wwip's closure.
+tier0_acceptance_readiness_fails_fast_on_refused_block() {
+  local rd_repo="$base/rd-repo"
+  mkdir -p "$rd_repo/scripts/lib" "$rd_repo/scripts/tests" "$rd_repo/.beads" "$rd_repo/crates/fa-mini/src"
+  cp "$SOURCE_ROOT/scripts/tier0.sh" "$rd_repo/scripts/tier0.sh"
+  cp "$SOURCE_ROOT/scripts/close_bead.sh" "$rd_repo/scripts/close_bead.sh"
+  cp "$SOURCE_ROOT/scripts/acceptance_tests.py" "$rd_repo/scripts/acceptance_tests.py"
+  cp "$SOURCE_ROOT/scripts/lib/gate_verdict.sh" "$rd_repo/scripts/lib/gate_verdict.sh"
+  chmod +x "$rd_repo/scripts/"*.sh
+
+  cat > "$rd_repo/Cargo.toml" <<'TOML'
+[workspace]
+resolver = "2"
+members = ["crates/fa-mini"]
+TOML
+  cat > "$rd_repo/crates/fa-mini/Cargo.toml" <<'TOML'
+[package]
+name = "fa-mini"
+version = "0.1.0"
+edition = "2024"
+TOML
+  cat > "$rd_repo/crates/fa-mini/src/lib.rs" <<'RS'
+#![forbid(unsafe_code)]
+#[must_use]
+pub const fn ok() -> bool {
+    true
+}
+#[test]
+fn mini_check() {
+    assert!(ok());
+}
+RS
+  cat > "$rd_repo/scripts/tests/test_mini_py.py" <<'PYT'
+import unittest
+class MiniPy(unittest.TestCase):
+    def test_ok(self):
+        pass
+PYT
+  python3 -B - "$rd_repo/.beads/issues.jsonl" <<'PY'
+import json, pathlib, sys
+rows = [
+    {"id": "fa-wwip", "status": "open", "description": "Root.\n\n```acceptance-tests\nmini_py::ok\n```\n", "dependencies": [{"issue_id": "fa-wwip", "depends_on_id": "fa-child", "type": "blocks"}]},
+    {"id": "fa-child", "status": "in_progress", "description": "Child.\n\n```acceptance-tests\nfa-mini::mini_check\n```\n", "dependencies": []},
+]
+pathlib.Path(sys.argv[1]).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+PY
+  (
+    cd "$rd_repo" || exit 1
+    git init -q -b main
+    git config user.name "Tier0 RD"
+    git config user.email "rd@example.invalid"
+    "$REAL_CARGO_FOR_FIXTURE" fmt --all
+    git add -A
+    git commit -q -m "init clean readiness fixture"
+  )
+
+  local rc=0
+  (
+    cd "$rd_repo" || exit 1
+    FA_CARGO_BIN="$REAL_CARGO_FOR_FIXTURE" bash scripts/tier0.sh --no-note --log-dir "$base/rd-pass-logs"
+  ) >"$base/rd-pass.out" 2>"$base/rd-pass.err" || rc=$?
+  if [ "$rc" -ne 0 ] \
+    || ! grep -Eq '^PASS acceptance-readiness tier0 PASS step=acceptance-readiness ' "$base/rd-pass.out" \
+    || ! grep -Fxq 'readiness_status=PASS' "$base/rd-pass-logs/tier0-summary.txt"; then
+    gate_fail "tier0_acceptance_readiness_fails_fast_on_refused_block — clean closure failed tier0 (rc=$rc: $(cat "$base/rd-pass.out" "$base/rd-pass.err"))"
+    return 1
+  fi
+
+  # Plant a refused bare acceptance name in fa-child (inside fa-wwip's blocking closure)
+  python3 -B - "$rd_repo/.beads/issues.jsonl" <<'PY'
+import json, pathlib, sys
+rows = [
+    {"id": "fa-wwip", "status": "open", "description": "Root.\n\n```acceptance-tests\nmini_py::ok\n```\n", "dependencies": [{"issue_id": "fa-wwip", "depends_on_id": "fa-child", "type": "blocks"}]},
+    {"id": "fa-child", "status": "in_progress", "description": "Child.\n\n```acceptance-tests\nbare_invalid_name\n```\n", "dependencies": []},
+]
+pathlib.Path(sys.argv[1]).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+PY
+  git -C "$rd_repo" add .beads/issues.jsonl
+  git -C "$rd_repo" commit -q -m "plant refused acceptance block"
+  rc=0
+  (
+    cd "$rd_repo" || exit 1
+    FA_CARGO_BIN="$REAL_CARGO_FOR_FIXTURE" bash scripts/tier0.sh --no-note --log-dir "$base/rd-fail-logs"
+  ) >"$base/rd-fail.out" 2>"$base/rd-fail.err" || rc=$?
+  if [ "$rc" -ne 1 ] \
+    || ! grep -Eq '^FAIL acceptance-readiness tier0 FAIL step=acceptance-readiness ' "$base/rd-fail.out" \
+    || ! grep -Fxq 'readiness_status=FAIL' "$base/rd-fail-logs/tier0-summary.txt" \
+    || ! grep -Fxq 'verdict=red' "$base/rd-fail-logs/tier0-summary.txt"; then
+    gate_fail "tier0_acceptance_readiness_fails_fast_on_refused_block — refused closure block was not rejected (rc=$rc: $(cat "$base/rd-fail.out" "$base/rd-fail.err"))"
+    return 1
+  fi
+
+  gate_pass "tier0_acceptance_readiness_fails_fast_on_refused_block (clean closure PASS; planted refused block FAIL with readiness_status=FAIL)"
+  return 0
+}
+
 if [ "$#" -ne 1 ] || [ "$1" != landing_lease_binds_live_holder ]; then
   setup_fixture_repo
 fi
@@ -1150,6 +1251,7 @@ if [ "$#" -gt 0 ]; then
       rch_shim_bypass_refusal_under_require_remote_is_unrun_not_red|\
       landing_lease_binds_live_holder|\
       tier0_fast_g0_preflight_catches_unbacked_proof_prose|\
+      tier0_acceptance_readiness_fails_fast_on_refused_block|\
       local_fallback_resolves_real_cargo_only_when_permitted)
         "$fn"
         ;;
@@ -1174,6 +1276,7 @@ else
   local_fallback_resolves_real_cargo_only_when_permitted
   landing_lease_binds_live_holder
   tier0_fast_g0_preflight_catches_unbacked_proof_prose
+  tier0_acceptance_readiness_fails_fast_on_refused_block
 fi
 
 gate_verdict

@@ -1151,6 +1151,111 @@ PY
   gate_pass "close_bead_selftest::readiness_with_a_verdict_lists_closable_beads_and_closes_none (verdict yield prints exact command, mutates nothing, real close succeeds)"
 }
 
+readiness_gate_controls() {
+  local g_repo="$base/readiness-gate-repo"
+  mkdir -p "$g_repo/scripts/lib" "$g_repo/scripts/tests" "$g_repo/.beads" \
+    "$g_repo/crates/fa-alpha/src" "$g_repo/crates/fa-beta/src"
+  cp "$source_root/scripts/close_bead.sh" "$g_repo/scripts/close_bead.sh"
+  cp "$source_root/scripts/acceptance_tests.py" "$g_repo/scripts/acceptance_tests.py"
+  cp "$source_root/scripts/lib/gate_verdict.sh" "$g_repo/scripts/lib/gate_verdict.sh"
+  chmod +x "$g_repo/scripts/"*.sh
+
+  cat > "$g_repo/crates/fa-alpha/Cargo.toml" <<'TOML'
+[package]
+name = "fa-alpha"
+version = "0.0.1"
+TOML
+  cat > "$g_repo/crates/fa-alpha/src/lib.rs" <<'RS'
+#[test]
+fn shared_gate_fn() {}
+RS
+  cat > "$g_repo/crates/fa-beta/Cargo.toml" <<'TOML'
+[package]
+name = "fa-beta"
+version = "0.0.1"
+TOML
+  cat > "$g_repo/crates/fa-beta/src/lib.rs" <<'RS'
+#[test]
+fn shared_gate_fn() {}
+RS
+  cat > "$g_repo/scripts/tests/test_gate_py.py" <<'PYT'
+import unittest
+class GatePy(unittest.TestCase):
+    def test_existing_case(self):
+        pass
+PYT
+
+  # Case 1: clean closure with an open bead naming a genuinely unwritten future
+  # Python test -> gate PASS (exit 0) and transparently listed in open_future_scripts.
+  python3 -B - "$g_repo/.beads/issues.jsonl" <<'PY'
+import json, pathlib, sys
+rows = [
+    {"id": "fa-wwip", "status": "open", "description": "Root.\n\n```acceptance-tests\ngate_py::existing_case\ngate_py::future_unwritten_release_case\n```\n", "dependencies": []},
+]
+pathlib.Path(sys.argv[1]).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+PY
+  local out rc=0
+  out="$(bash "$g_repo/scripts/close_bead.sh" --readiness --gate --repository "$g_repo" --json)" || rc=$?
+  [ "$rc" -eq 0 ] || fail "readiness_gate_controls: open future test unexpectedly failed gate (rc=$rc)"
+  python3 -B - "$out" <<'PY' || fail "readiness_gate_controls: open_future_scripts missing"
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["gate_passed"] is True
+assert len(d["open_future_scripts"]) == 1
+assert d["open_future_scripts"][0]["name"] == "gate_py::future_unwritten_release_case"
+PY
+
+  # Case 2: open bead with misspelled Python prefix (target exists under gate_py) -> FAIL (exit 1).
+  python3 -B - "$g_repo/.beads/issues.jsonl" <<'PY'
+import json, pathlib, sys
+rows = [
+    {"id": "fa-wwip", "status": "open", "description": "Root.\n\n```acceptance-tests\nwrong_stem::existing_case\n```\n", "dependencies": []},
+]
+pathlib.Path(sys.argv[1]).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+PY
+  rc=0
+  out="$(bash "$g_repo/scripts/close_bead.sh" --readiness --gate --repository "$g_repo" --json)" || rc=$?
+  [ "$rc" -eq 1 ] || fail "readiness_gate_controls: misspelled open python test did not fail gate (rc=$rc)"
+
+  # Case 3: in_progress bead naming nonexistent Python test -> FAIL (exit 1).
+  python3 -B - "$g_repo/.beads/issues.jsonl" <<'PY'
+import json, pathlib, sys
+rows = [
+    {"id": "fa-wwip", "status": "in_progress", "description": "Root.\n\n```acceptance-tests\ngate_py::nonexistent_in_progress_case\n```\n", "dependencies": []},
+]
+pathlib.Path(sys.argv[1]).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+PY
+  rc=0
+  out="$(bash "$g_repo/scripts/close_bead.sh" --readiness --gate --repository "$g_repo" --json)" || rc=$?
+  [ "$rc" -eq 1 ] || fail "readiness_gate_controls: in_progress nonexistent python test did not fail gate (rc=$rc)"
+
+  # Case 4: ambiguous Rust name in closure -> FAIL (exit 1).
+  python3 -B - "$g_repo/.beads/issues.jsonl" <<'PY'
+import json, pathlib, sys
+rows = [
+    {"id": "fa-wwip", "status": "open", "description": "Root.\n\n```acceptance-tests\nfa-missing::shared_gate_fn\n```\n", "dependencies": []},
+]
+pathlib.Path(sys.argv[1]).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+PY
+  rc=0
+  out="$(bash "$g_repo/scripts/close_bead.sh" --readiness --gate --repository "$g_repo" --json)" || rc=$?
+  [ "$rc" -eq 1 ] || fail "readiness_gate_controls: ambiguous Rust test did not fail gate (rc=$rc)"
+
+  # Case 5: refused block (bare name) even on open bead -> FAIL (exit 1).
+  python3 -B - "$g_repo/.beads/issues.jsonl" <<'PY'
+import json, pathlib, sys
+rows = [
+    {"id": "fa-wwip", "status": "open", "description": "Root.\n\n```acceptance-tests\nbare_invalid_name\n```\n", "dependencies": []},
+]
+pathlib.Path(sys.argv[1]).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+PY
+  rc=0
+  out="$(bash "$g_repo/scripts/close_bead.sh" --readiness --gate --repository "$g_repo" --json)" || rc=$?
+  [ "$rc" -eq 1 ] || fail "readiness_gate_controls: bare refused name did not fail gate (rc=$rc)"
+
+  gate_pass "close_bead_selftest::readiness_gate_rejects_refused_misspelled_in_progress_and_ambiguous_blocks (all 5 gate controls verified)"
+}
+
 parser_unit_tests
 closes_with_cited_note
 matches_integration_tests_by_their_binary
@@ -1178,6 +1283,7 @@ inventory_match_rejects_same_suffix_in_wrong_crate
 closer_and_audit_share_one_acceptance_parser
 python_runner_and_forgery_controls
 readiness_and_verdict_yield_controls
+readiness_gate_controls
 
 cd "$source_root" || fail "cannot cd back to $source_root"
 gate_verdict
