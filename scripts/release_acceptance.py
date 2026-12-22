@@ -38,6 +38,7 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import agent_campaign_grade as campaign_grader  # noqa: E402
+import release_verify as release_verifier  # noqa: E402
 
 HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -549,16 +550,65 @@ def _finish(
     }
 
 
+def verify_release_commit_window(
+    repo: Path,
+    candidate_commit: str,
+    release_commit: str = "HEAD",
+    require_clean_worktree: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """Refuse a release commit with changes outside evidence/ and .beads/ after candidate_commit."""
+    res = release_verifier.verify_release_commit_window(
+        repo,
+        candidate_commit,
+        release_commit=release_commit,
+        require_clean_worktree=require_clean_worktree,
+    )
+    return (0 if res.ok else 1), {
+        "schema": "fa.release_commit_window.v1",
+        "verdict": res.status,
+        "details": res.details,
+        "failures": res.errors,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=REPO_DEFAULT)
-    parser.add_argument("--bundle", type=Path, required=True)
+    parser.add_argument("--bundle", type=Path)
     parser.add_argument("--expect-commit", type=str)
     parser.add_argument("--expect-tree", type=str)
+    parser.add_argument("--release-commit", type=str)
+    parser.add_argument("--candidate-commit", type=str)
+    parser.add_argument("--candidate-file", type=Path)
+    parser.add_argument("--require-clean", action="store_true")
     parser.add_argument("--campaign-dir", type=Path)
     parser.add_argument("--expectations-dir", type=Path)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
+
+    if args.bundle is None:
+        if args.release_commit is not None or args.candidate_commit is not None or args.candidate_file is not None:
+            cand = args.candidate_commit
+            if args.candidate_file is not None:
+                cand = release_verifier.read_candidate_commit_file(args.candidate_file)
+            if not cand:
+                print("FAIL --candidate-commit or --candidate-file is required", file=sys.stderr)
+                return 1
+            rc, win_report = verify_release_commit_window(
+                args.repo,
+                cand,
+                release_commit=args.release_commit or "HEAD",
+                require_clean_worktree=args.require_clean,
+            )
+            if args.json:
+                print(json.dumps(win_report, sort_keys=True))
+            else:
+                print(f"{win_report['verdict']} release_commit_window (failures={len(win_report['failures'])})")
+                for f in win_report["failures"]:
+                    print(f"FAIL {f}")
+            return rc
+        print("UNRUN --bundle is required", file=sys.stderr)
+        return 2
 
     if not args.bundle.is_file():
         print(f"UNRUN missing bundle file: {args.bundle}", file=sys.stderr)
@@ -573,6 +623,28 @@ def main() -> int:
         campaign_dir=args.campaign_dir,
         expectations_dir=args.expectations_dir,
     )
+    if args.release_commit is not None:
+        cand = args.candidate_commit or (
+            bundle.get("candidate", {}).get("commit") if isinstance(bundle.get("candidate"), dict) else None
+        )
+        if args.candidate_file is not None:
+            cand = release_verifier.read_candidate_commit_file(args.candidate_file)
+        if not isinstance(cand, str) or not cand:
+            report["failures"].append("missing candidate commit for --release-commit check")
+            report["verdict"] = "FAIL"
+            rc = 1
+        else:
+            win_rc, win_report = verify_release_commit_window(
+                args.repo,
+                cand,
+                release_commit=args.release_commit,
+                require_clean_worktree=args.require_clean,
+            )
+            report["release_commit_window"] = win_report
+            if win_rc != 0:
+                report["failures"].extend(win_report["failures"])
+                report["verdict"] = "FAIL"
+                rc = 1
     if args.json:
         print(json.dumps(report, sort_keys=True))
     else:

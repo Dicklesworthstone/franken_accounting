@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Acceptance tests for DSR artifact qualification & reproducibility (fa-q5kx, G4-05).
 
-Emits the exact four named acceptance predicates required by bead fa-q5kx:
-  - release_verify::distinct_builders_same_target_produce_identical_bytes
+Emits the named acceptance predicates implemented in this unit/integration suite for bead fa-q5kx:
+  - release_verify::receipt_comparison_accepts_matching_receipts_and_rejects_changed_bytes
   - release_verify::controlled_build_perturbation_is_detected
   - release_verify::linkage_matches_the_target_claim
   - release_verify::fresh_offline_install_executes_all_required_goldens
+  - release_verify::a_release_with_other_changes_after_the_candidate_is_refused
 """
 
 from __future__ import annotations
@@ -61,7 +62,7 @@ class ReleaseVerifyAcceptanceTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls._base_tmp.cleanup()
 
-    def test_distinct_builders_same_target_produce_identical_bytes(self) -> None:
+    def test_receipt_comparison_accepts_matching_receipts_and_rejects_changed_bytes(self) -> None:
         # Real receipt from builder-alpha-host paired with an independent builder-beta-host
         # receipt over the same target/toolchain/source closure must PASS.
         ra = copy.deepcopy(self._receipt)
@@ -377,6 +378,111 @@ class ReleaseVerifyAcceptanceTests(unittest.TestCase):
             stale_sha = rv.sha256_file(stale_dir / b)
             self.assertEqual(installed_sha, fresh_sha, f"{b}: did not install Cargo-reported fresh binary")
             self.assertNotEqual(installed_sha, stale_sha, f"{b}: installed planted STALE ROOT/target/release binary!")
+
+    def test_a_release_with_other_changes_after_the_candidate_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fa-release-window-") as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+
+            def git(*args: str) -> str:
+                proc = subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return proc.stdout.strip()
+
+            git("init", "-b", "main")
+            git("config", "user.name", "Release Guard Test")
+            git("config", "user.email", "release-guard@example.test")
+
+            (repo / "crates" / "fa-verify").mkdir(parents=True)
+            (repo / "crates" / "fa-verify" / "lib.rs").write_text("pub fn v() -> u32 { 1 }\n", encoding="utf-8")
+            (repo / "scripts" / "tests").mkdir(parents=True)
+            (repo / "scripts" / "tests" / "test_release_verify.py").write_text("# v1\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "candidate")
+            candidate_sha = git("rev-parse", "HEAD")
+
+            # Follow-up commit touching ONLY evidence/ and .beads/ MUST PASS.
+            (repo / "evidence" / "releases" / "v1.0.0").mkdir(parents=True)
+            cand_file = repo / "evidence" / "releases" / "v1.0.0" / "candidate_commit.txt"
+            cand_file.write_text(candidate_sha + "\n", encoding="utf-8")
+            (repo / "evidence" / "releases" / "v1.0.0" / "receipt_a.json").write_text("{}\n", encoding="utf-8")
+            (repo / ".beads").mkdir(parents=True)
+            (repo / ".beads" / "issues.jsonl").write_text("{}\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "record candidate receipts and bead update")
+            evidence_only_sha = git("rev-parse", "HEAD")
+
+            ok_res = rv.verify_release_commit_window(repo, candidate_sha, evidence_only_sha)
+            self.assertTrue(ok_res.ok, ok_res.errors)
+
+            cli_ok = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(ROOT / "scripts" / "release_verify.py"),
+                    "verify-release-window",
+                    "--repo",
+                    str(repo),
+                    "--candidate-file",
+                    str(cand_file),
+                    "--release-commit",
+                    evidence_only_sha,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cli_ok.returncode, 0, cli_ok.stdout + cli_ok.stderr)
+
+            # Follow-up commit touching scripts/tests/ MUST BE REFUSED.
+            git("checkout", "-b", "with-test-edit", evidence_only_sha)
+            (repo / "scripts" / "tests" / "test_release_verify.py").write_text("# v2\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "add test alongside evidence")
+            with_test_sha = git("rev-parse", "HEAD")
+            refused_test = rv.verify_release_commit_window(repo, candidate_sha, with_test_sha)
+            self.assertFalse(refused_test.ok)
+            self.assertIn("scripts/tests/test_release_verify.py", refused_test.details["disallowed_paths"])
+
+            # Follow-up commit touching product code MUST BE REFUSED via CLI too.
+            git("checkout", "main")
+            (repo / "crates" / "fa-verify" / "lib.rs").write_text("pub fn v() -> u32 { 2 }\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "code change after candidate")
+            code_after_sha = git("rev-parse", "HEAD")
+            cli_bad = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(ROOT / "scripts" / "release_verify.py"),
+                    "verify-release-window",
+                    "--repo",
+                    str(repo),
+                    "--candidate-file",
+                    str(cand_file),
+                    "--release-commit",
+                    code_after_sha,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cli_bad.returncode, 1, cli_bad.stdout + cli_bad.stderr)
+            self.assertIn("crates/fa-verify/lib.rs", cli_bad.stdout)
+
+            # Non-ancestor candidate commit MUST BE REFUSED.
+            git("checkout", "--orphan", "unrelated")
+            (repo / "README.md").write_text("unrelated\n", encoding="utf-8")
+            git("add", "README.md")
+            git("commit", "-m", "unrelated history")
+            unrelated_sha = git("rev-parse", "HEAD")
+            non_anc = rv.verify_release_commit_window(repo, candidate_sha, unrelated_sha)
+            self.assertFalse(non_anc.ok)
+            self.assertTrue(any("not an ancestor" in e for e in non_anc.errors), non_anc.errors)
 
 
 if __name__ == "__main__":

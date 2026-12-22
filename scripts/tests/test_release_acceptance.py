@@ -7,6 +7,7 @@ real repository registries (`scoreboard.toml`, `verbs.toml`, `invariants.toml`,
   - release_acceptance::missing_or_stale_domain_evidence_cannot_pass
   - release_acceptance::stronger_criterion_rejects_a_proxy_probe
   - release_acceptance::unauthorized_or_tampered_reader_workflow_fails
+  - release_acceptance::a_release_with_other_changes_after_the_candidate_is_refused
 """
 
 from __future__ import annotations
@@ -457,6 +458,96 @@ class ReleaseAcceptanceTests(unittest.TestCase):
             )
             self.assertEqual(proc_bad.returncode, 1, proc_bad.stdout)
             self.assertEqual(json.loads(proc_bad.stdout)["verdict"], "FAIL")
+
+    def test_a_release_with_other_changes_after_the_candidate_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fa-ra-release-window-") as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+
+            def git(*args: str) -> str:
+                proc = subprocess.run(
+                    ["git", "-C", str(repo), *args],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                return proc.stdout.strip()
+
+            git("init", "-b", "main")
+            git("config", "user.name", "Release Acceptance Test")
+            git("config", "user.email", "release-acceptance@example.test")
+
+            (repo / "crates" / "fa").mkdir(parents=True)
+            (repo / "crates" / "fa" / "lib.rs").write_text("// candidate\n", encoding="utf-8")
+            (repo / "scripts" / "tests").mkdir(parents=True)
+            (repo / "scripts" / "tests" / "test_release_acceptance.py").write_text("# v1\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "candidate")
+            candidate_sha = git("rev-parse", "HEAD")
+
+            # Evidence + .beads only after candidate -> PASS.
+            (repo / "evidence" / "releases" / "v1.0.0").mkdir(parents=True)
+            cand_file = repo / "evidence" / "releases" / "v1.0.0" / "candidate.json"
+            cand_file.write_text(json.dumps({"candidate_commit": candidate_sha}) + "\n", encoding="utf-8")
+            (repo / "evidence" / "releases" / "v1.0.0" / "bundle.json").write_text("{}\n", encoding="utf-8")
+            (repo / ".beads").mkdir(parents=True)
+            (repo / ".beads" / "issues.jsonl").write_text("{}\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "add evidence and beads only")
+            evidence_only_sha = git("rev-parse", "HEAD")
+
+            rc_ok, rep_ok = ra.verify_release_commit_window(repo, candidate_sha, evidence_only_sha)
+            self.assertEqual(rc_ok, 0, rep_ok)
+            self.assertEqual(rep_ok["verdict"], "PASS")
+
+            # Any edit to scripts/tests/ after candidate -> FAIL.
+            git("checkout", "-b", "test-edit-branch", evidence_only_sha)
+            (repo / "scripts" / "tests" / "test_release_acceptance.py").write_text("# v2\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "modify test script after candidate")
+            test_edit_sha = git("rev-parse", "HEAD")
+
+            proc_test_edit = subprocess.run(
+                [
+                    sys.executable,
+                    "-B",
+                    str(REPO_ROOT / "scripts" / "release_acceptance.py"),
+                    "--repo",
+                    str(repo),
+                    "--candidate-file",
+                    str(cand_file),
+                    "--release-commit",
+                    test_edit_sha,
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_test_edit.returncode, 1, proc_test_edit.stdout + proc_test_edit.stderr)
+            rep_test = json.loads(proc_test_edit.stdout)
+            self.assertEqual(rep_test["verdict"], "FAIL")
+            self.assertIn("scripts/tests/test_release_acceptance.py", rep_test["details"]["disallowed_paths"])
+
+            # Any edit to product code after candidate -> FAIL.
+            git("checkout", "main")
+            (repo / "crates" / "fa" / "lib.rs").write_text("// drifted\n", encoding="utf-8")
+            git("add", ".")
+            git("commit", "-m", "post-candidate code edit")
+            drifted_sha = git("rev-parse", "HEAD")
+            rc_bad, rep_bad = ra.verify_release_commit_window(repo, candidate_sha, drifted_sha)
+            self.assertEqual(rc_bad, 1, rep_bad)
+            self.assertIn("crates/fa/lib.rs", rep_bad["details"]["disallowed_paths"])
+
+            # Non-ancestor candidate -> FAIL.
+            git("checkout", "--orphan", "other-root")
+            (repo / "OTHER.md").write_text("diverged\n", encoding="utf-8")
+            git("add", "OTHER.md")
+            git("commit", "-m", "diverged history")
+            diverged_sha = git("rev-parse", "HEAD")
+            rc_div, rep_div = ra.verify_release_commit_window(repo, candidate_sha, diverged_sha)
+            self.assertEqual(rc_div, 1, rep_div)
+            self.assertTrue(any("not an ancestor" in f for f in rep_div["failures"]), rep_div)
 
 
 if __name__ == "__main__":

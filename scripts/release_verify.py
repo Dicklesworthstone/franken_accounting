@@ -502,6 +502,136 @@ def verify_target_matrix(
     )
 
 
+ALLOWED_POST_CANDIDATE_PREFIXES: tuple[str, ...] = ("evidence/", ".beads/")
+
+
+def read_candidate_commit_file(path: Path) -> str:
+    """Read a candidate commit SHA from a plain-text or JSON sidecar file beside evidence."""
+    raw = path.read_text(encoding="utf-8").strip()
+    if raw.startswith("{"):
+        parsed = json.loads(raw)
+        val = parsed.get("candidate_commit") or parsed.get("commit")
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"{path}: JSON sidecar missing candidate_commit")
+        return val.strip()
+    first = raw.splitlines()[0].strip() if raw else ""
+    if not first:
+        raise ValueError(f"{path}: empty candidate commit file")
+    return first
+
+
+def verify_release_commit_window(
+    repo: Path,
+    candidate_commit: str,
+    release_commit: str = "HEAD",
+    allowed_prefixes: tuple[str, ...] = ALLOWED_POST_CANDIDATE_PREFIXES,
+    require_clean_worktree: bool = False,
+) -> CheckResult:
+    """Verify release_commit descends from candidate_commit with only evidence/ and .beads/ diffs."""
+    errors: list[str] = []
+
+    def _resolve_commit(rev: str, label: str) -> str | None:
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "--no-replace-objects", "rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            errors.append(f"invalid {label} commit {rev!r}")
+            return None
+        return proc.stdout.strip()
+
+    cand_sha = _resolve_commit(candidate_commit, "candidate")
+    rel_sha = _resolve_commit(release_commit, "release")
+    if cand_sha is None or rel_sha is None:
+        return CheckResult(ok=False, status="FAIL", details={}, errors=errors)
+
+    anc = subprocess.run(
+        ["git", "-C", str(repo), "--no-replace-objects", "merge-base", "--is-ancestor", cand_sha, rel_sha],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if anc.returncode != 0:
+        errors.append(
+            f"candidate commit {cand_sha} is not an ancestor of release commit {rel_sha}"
+        )
+        return CheckResult(
+            ok=False,
+            status="FAIL",
+            details={"candidate_commit": cand_sha, "release_commit": rel_sha},
+            errors=errors,
+        )
+
+    diff = subprocess.run(
+        ["git", "-C", str(repo), "--no-replace-objects", "diff", "--name-only", "-z", f"{cand_sha}..{rel_sha}"],
+        capture_output=True,
+        timeout=30,
+        check=False,
+    )
+    if diff.returncode != 0:
+        errors.append(f"git diff {cand_sha}..{rel_sha} failed (rc={diff.returncode})")
+        return CheckResult(
+            ok=False,
+            status="FAIL",
+            details={"candidate_commit": cand_sha, "release_commit": rel_sha},
+            errors=errors,
+        )
+
+    changed_paths = [
+        raw.decode("utf-8", errors="surrogateescape")
+        for raw in diff.stdout.split(b"\x00")
+        if raw
+    ]
+    disallowed = [
+        p
+        for p in changed_paths
+        if p.startswith("/")
+        or ".." in Path(p).parts
+        or not any(p.startswith(prefix) for prefix in allowed_prefixes)
+    ]
+    if disallowed:
+        errors.append(
+            "release commit contains changes outside evidence/ and .beads/ after candidate "
+            f"{cand_sha[:12]}: {', '.join(disallowed)}"
+        )
+
+    dirty_paths: list[str] = []
+    if require_clean_worktree:
+        st = subprocess.run(
+            ["git", "-C", str(repo), "status", "--porcelain", "-z"],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+        if st.returncode != 0:
+            errors.append(f"git status failed (rc={st.returncode})")
+        else:
+            for entry in st.stdout.split(b"\x00"):
+                if len(entry) >= 4:
+                    dirty_paths.append(entry[3:].decode("utf-8", errors="surrogateescape"))
+            if dirty_paths:
+                errors.append(
+                    f"release worktree is dirty: {', '.join(dirty_paths[:10])}"
+                )
+
+    return CheckResult(
+        ok=not errors,
+        status="PASS" if not errors else "FAIL",
+        details={
+            "candidate_commit": cand_sha,
+            "release_commit": rel_sha,
+            "changed_paths": changed_paths,
+            "disallowed_paths": disallowed,
+            "dirty_paths": dirty_paths,
+        },
+        errors=errors,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="FrankenAccounting DSR release qualification verifier (fa-q5kx)")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -520,6 +650,16 @@ def main(argv: list[str] | None = None) -> int:
     p_gold.add_argument("--fixtures-dir", type=Path, required=True)
     p_gold.add_argument("--work-dir", type=Path, required=True)
 
+    p_win = sub.add_parser(
+        "verify-release-window",
+        help="Refuse a release commit with changes outside evidence/ and .beads/ after the candidate commit",
+    )
+    p_win.add_argument("--repo", type=Path, default=Path("."))
+    p_win.add_argument("--candidate-commit", type=str)
+    p_win.add_argument("--candidate-file", type=Path)
+    p_win.add_argument("--release-commit", type=str, default="HEAD")
+    p_win.add_argument("--require-clean", action="store_true")
+
     args = parser.parse_args(argv)
     if args.cmd == "verify-distinct-builders":
         ra = json.loads(args.receipt_a.read_text(encoding="utf-8"))
@@ -532,6 +672,23 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.cmd == "verify-offline-goldens":
         res = verify_offline_goldens(args.fa_verify_bin, args.fixtures_dir, args.work_dir)
+    elif args.cmd == "verify-release-window":
+        cand = args.candidate_commit
+        if args.candidate_file is not None:
+            cand = read_candidate_commit_file(args.candidate_file)
+        if not cand:
+            res = CheckResult(
+                ok=False,
+                status="FAIL",
+                errors=["--candidate-commit or --candidate-file is required"],
+            )
+        else:
+            res = verify_release_commit_window(
+                args.repo,
+                cand,
+                release_commit=args.release_commit,
+                require_clean_worktree=args.require_clean,
+            )
     else:
         raise AssertionError("unreachable")
 
