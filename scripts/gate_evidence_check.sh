@@ -53,6 +53,7 @@ shift 4
 
 BASE_ROOT=""
 COMMIT_MSG_FILE=""
+REQUIRE_BINARY_COVERAGE=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --base-root)
@@ -62,6 +63,10 @@ while [ "$#" -gt 0 ]; do
     --commit-msg-file)
       COMMIT_MSG_FILE="${2:-}"
       shift 2
+      ;;
+    --require-binary-coverage)
+      REQUIRE_BINARY_COVERAGE=1
+      shift
       ;;
     *)
       printf 'FAIL gate_evidence_check.sh: unknown argument %s\n' "$1"
@@ -116,6 +121,222 @@ if [ "${DROPPED_COUNT:-0}" -gt 0 ] || [ "$EXECUTED_COUNT" -lt "$LISTED_COUNT" ];
 else
   cp "$WORK/listed-tests.txt" "$WORK/test-inventory.txt"
   gate_pass "gate-evidence — test-inventory witness verified ($EXECUTED_COUNT/$LISTED_COUNT listed tests executed; witness: $WORK/test-inventory.txt)"
+fi
+
+# ---- 2b. Workspace test-binary coverage witness (fa-0hs4.2) -----------------
+# When `--require-binary-coverage` is passed (always in `scripts/check.sh`) or
+# when `$ROOT/Cargo.toml` defines a workspace and `$TEST_LOG` carries Cargo
+# `Running <target> (<exe>)` headers, prove every workspace crate's lib/bin/
+# integration test binary actually ran and printed `test result: ok.`.
+if [ "$REQUIRE_BINARY_COVERAGE" -eq 1 ] \
+  || { [ -f "$ROOT/Cargo.toml" ] && grep -Eq '^[[:space:]]*Running[[:space:]]+' "$TEST_LOG"; }; then
+  python3 -B - "$ROOT" "$TEST_LOG" "$WORK" <<'PY' >"$WORK/binary-coverage.out" 2>"$WORK/binary-coverage.err"
+import glob
+import os
+import pathlib
+import re
+import sys
+import tomllib
+
+root = pathlib.Path(sys.argv[1])
+test_log = pathlib.Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace")
+work = pathlib.Path(sys.argv[3])
+
+TEST_ATTR_RE = re.compile(r"#\[(?:[\w:]+::)?test(?:\([^\)]*\))?\]")
+RUNNING_RE = re.compile(r"^\s*Running\s+(.+?)\s+\(([^)]+)\)\s*$")
+RESULT_OK_RE = re.compile(r"^test result: ok\.\s+\d+\s+passed;")
+
+
+def has_tests(paths: list[pathlib.Path]) -> bool:
+    for p in paths:
+        if p.is_file():
+            try:
+                if TEST_ATTR_RE.search(p.read_text(encoding="utf-8", errors="replace")):
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def strip_cargo_hash(exe_path: str) -> str:
+    base = os.path.basename(exe_path.strip())
+    if base.endswith(".exe"):
+        base = base[:-4]
+    m = re.match(r"^(.+)-[0-9a-f]{8,}$", base)
+    return m.group(1) if m else base
+
+
+manifest_path = root / "Cargo.toml"
+if not manifest_path.is_file():
+    print("FAIL\tmissing workspace Cargo.toml for binary coverage check")
+    sys.exit(1)
+
+ws = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+member_patterns = ws.get("workspace", {}).get("members", [])
+if not member_patterns:
+    print("FAIL\tCargo.toml declares no [workspace].members for binary coverage check")
+    sys.exit(1)
+
+member_dirs: list[pathlib.Path] = []
+seen_dirs: set[pathlib.Path] = set()
+for pattern in member_patterns:
+    for match in sorted(glob.glob(str(root / pattern))):
+        p = pathlib.Path(match)
+        if p.is_dir() and (p / "Cargo.toml").is_file():
+            rp = p.resolve()
+            if rp not in seen_dirs:
+                seen_dirs.add(rp)
+                member_dirs.append(p)
+
+expected: list[tuple[str, str, str]] = []  # (pkg, target_label, expected_stem)
+for mdir in member_dirs:
+    pkg_toml = tomllib.loads((mdir / "Cargo.toml").read_text(encoding="utf-8"))
+    pkg_section = pkg_toml.get("package")
+    if not isinstance(pkg_section, dict) or "name" not in pkg_section:
+        continue
+    pkg = pkg_section["name"]
+    autotests = pkg_section.get("autotests", True)
+    autobins = pkg_section.get("autobins", True)
+
+    # 1. Library unit-test binary
+    lib_cfg = pkg_toml.get("lib", {})
+    if isinstance(lib_cfg, dict) and lib_cfg.get("test", True) is not False:
+        lib_rel = lib_cfg.get("path", "src/lib.rs")
+        lib_path = mdir / lib_rel
+        if lib_path.is_file():
+            src_rs = list((mdir / "src").rglob("*.rs")) if (mdir / "src").is_dir() else [lib_path]
+            if has_tests(src_rs):
+                lib_stem = str(lib_cfg.get("name", pkg)).replace("-", "_")
+                expected.append((pkg, f"unittests {lib_rel}", lib_stem))
+
+    # 2. Binary unit-test targets
+    explicit_bin_paths: set[pathlib.Path] = set()
+    for bin_cfg in pkg_toml.get("bin", []):
+        if not isinstance(bin_cfg, dict) or bin_cfg.get("test", True) is False:
+            continue
+        bname = bin_cfg.get("name")
+        if not bname:
+            continue
+        brel = bin_cfg.get("path", f"src/bin/{bname}.rs")
+        bpath = mdir / brel
+        if bpath.is_file():
+            explicit_bin_paths.add(bpath.resolve())
+            if has_tests([bpath]):
+                expected.append((pkg, f"unittests {brel}", str(bname).replace("-", "_")))
+    if autobins:
+        main_rs = mdir / "src/main.rs"
+        if main_rs.is_file() and main_rs.resolve() not in explicit_bin_paths and has_tests([main_rs]):
+            expected.append((pkg, "unittests src/main.rs", pkg.replace("-", "_")))
+        bin_dir = mdir / "src/bin"
+        if bin_dir.is_dir():
+            for bf in sorted(bin_dir.glob("*.rs")):
+                if bf.resolve() not in explicit_bin_paths and has_tests([bf]):
+                    rel = bf.relative_to(mdir).as_posix()
+                    expected.append((pkg, f"unittests {rel}", bf.stem.replace("-", "_")))
+
+    # 3. Integration test binaries (explicit [[test]] + discovered tests/*.rs and tests/*/main.rs)
+    explicit_test_paths: set[pathlib.Path] = set()
+    for t_cfg in pkg_toml.get("test", []):
+        if not isinstance(t_cfg, dict) or t_cfg.get("harness", True) is False:
+            continue
+        tname = t_cfg.get("name")
+        if not tname:
+            continue
+        trel = t_cfg.get("path", f"tests/{tname}.rs")
+        tpath = mdir / trel
+        if tpath.is_file():
+            explicit_test_paths.add(tpath.resolve())
+            t_sources = [tpath]
+            if tpath.name == "main.rs":
+                t_sources.extend(tpath.parent.rglob("*.rs"))
+            else:
+                sib_dir = tpath.parent / tpath.stem
+                if sib_dir.is_dir():
+                    t_sources.extend(sib_dir.rglob("*.rs"))
+            if has_tests(t_sources):
+                expected.append((pkg, trel, str(tname).replace("-", "_")))
+
+    tests_dir = mdir / "tests"
+    if autotests and tests_dir.is_dir():
+        for tf in sorted(tests_dir.glob("*.rs")):
+            if tf.resolve() in explicit_test_paths:
+                continue
+            t_sources = [tf]
+            sib_dir = tests_dir / tf.stem
+            if sib_dir.is_dir():
+                t_sources.extend(sib_dir.rglob("*.rs"))
+            if has_tests(t_sources):
+                rel = tf.relative_to(mdir).as_posix()
+                expected.append((pkg, rel, tf.stem.replace("-", "_")))
+        for tf in sorted(tests_dir.glob("*/main.rs")):
+            if tf.resolve() in explicit_test_paths:
+                continue
+            t_sources = list(tf.parent.rglob("*.rs"))
+            if has_tests(t_sources):
+                rel = tf.relative_to(mdir).as_posix()
+                expected.append((pkg, rel, tf.parent.name.replace("-", "_")))
+
+if not expected:
+    print("FAIL\tno workspace test binaries discovered under workspace members")
+    sys.exit(1)
+
+# Parse executed binaries from test.log: each `Running <target> (<exe>)` must
+# conclude with a `test result: ok.` summary line before the next header.
+observed_ok: set[tuple[str, str]] = set()
+current_hdr: tuple[str, str] | None = None
+for raw_line in test_log.splitlines():
+    line = raw_line.rstrip("\r")
+    m = RUNNING_RE.match(line)
+    if m:
+        current_hdr = (m.group(1).strip(), strip_cargo_hash(m.group(2)))
+        continue
+    if current_hdr is not None and RESULT_OK_RE.match(line):
+        observed_ok.add(current_hdr)
+        current_hdr = None
+
+rows = []
+missing = []
+for pkg, target_label, stem in expected:
+    # Match exact (target_label, stem), OR (since lib/bin unit tests share
+    # `unittests src/lib.rs` across crates) match target_label + exact stem.
+    covered = (target_label, stem) in observed_ok
+    if not covered and target_label.startswith("tests/"):
+        # Cargo can print either `tests/foo.rs` or `tests/foo/main.rs` with stem `foo`.
+        covered = any(
+            obs_stem == stem and obs_target.startswith("tests/")
+            for obs_target, obs_stem in observed_ok
+        )
+    rows.append((pkg, target_label, stem, "COVERED" if covered else "MISSING"))
+    if not covered:
+        missing.append((pkg, target_label, stem))
+
+with (work / "binary-coverage.tsv").open("w", encoding="utf-8") as fh:
+    fh.write("package\ttarget\tbinary_stem\tstatus\n")
+    for pkg, target_label, stem, status in rows:
+        fh.write(f"{pkg}\t{target_label}\t{stem}\t{status}\n")
+
+if missing:
+    for pkg, target_label, stem in missing:
+        print(f"FAIL\tmissing workspace test binary `{pkg}::{target_label}` (stem `{stem}`)")
+    sys.exit(1)
+
+print(f"PASS\t{len(rows)}/{len(rows)}")
+sys.exit(0)
+PY
+  BIN_COV_RC=$?
+  if [ "$BIN_COV_RC" -eq 0 ]; then
+    BIN_SUMMARY="$(awk -F'\t' '$1 == "PASS" { print $2 }' "$WORK/binary-coverage.out")"
+    gate_pass "gate_evidence_check::inventory_covers_every_workspace_test_binary — all $BIN_SUMMARY workspace test binaries covered in test.log (witness: $WORK/binary-coverage.tsv)"
+  else
+    while IFS=$'\t' read -r tag detail; do
+      if [ "$tag" = "FAIL" ]; then
+        gate_fail "gate-evidence — $detail"
+      fi
+    done <"$WORK/binary-coverage.out"
+    if [ ! -s "$WORK/binary-coverage.out" ]; then
+      gate_fail "gate-evidence — workspace binary coverage analyzer failed (exit $BIN_COV_RC); see $WORK/binary-coverage.err"
+    fi
+  fi
 fi
 
 # ---- 3. Source test-inventory & per-crate evidence ratchet ------------------

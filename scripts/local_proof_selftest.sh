@@ -25,6 +25,8 @@ cp "$source_root/scripts/local_proof.sh" "$fixture/scripts/local_proof.sh"
 cp "$source_root/scripts/local_proof_verify.sh" "$fixture/scripts/local_proof_verify.sh"
 cp "$source_root/scripts/close_bead.sh" "$fixture/scripts/close_bead.sh"
 cp "$source_root/scripts/acceptance_tests.py" "$fixture/scripts/acceptance_tests.py"
+cp "$source_root/scripts/crate_verdicts.py" "$fixture/scripts/crate_verdicts.py"
+cp "$source_root/scripts/test_shard_plan.py" "$fixture/scripts/test_shard_plan.py"
 cp "$source_root/scripts/lib/gate_verdict.sh" "$fixture/scripts/lib/gate_verdict.sh"
 cp "$source_root/registries/scoreboard.toml" "$fixture/registries/scoreboard.toml"
 
@@ -180,6 +182,110 @@ case "${FAKE_PROOF_MODE:-pass}" in
     printf 'changed\n' >> tracked.txt
     printf 'PASS fake-step-1\n'
     printf 'ALL GATES GREEN\n'
+    ;;
+  crate-resume-1|crate-resume-2)
+    # Exercise real per-crate receipt persistence and composition across two
+    # runs on the same frozen commit using scripts/test_shard_plan.py.
+    commit_hash="$(git rev-parse HEAD)"
+    script_blob="$(git hash-object scripts/check.sh)"
+    host_triple="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p' | head -n 1 || true)"
+    [ -n "$host_triple" ] || host_triple="unknown"
+    store_dir="${CHECK_JOB_RECEIPTS_DIR:?CHECK_JOB_RECEIPTS_DIR required}"
+    expected_json="$LOG_DIR/expected-crate-jobs.json"
+    pending_file="$LOG_DIR/pending-crate-jobs.txt"
+    python3 -B scripts/test_shard_plan.py receipt-run \
+      --store-dir "$store_dir" --commit "$commit_hash" --tree "$CHECK_TREE_HASH" \
+      --check-script-blob "$script_blob" --toolchain "$CHECK_TOOLCHAIN" \
+      --target-triple "$host_triple" >/dev/null
+    cat >"$expected_json" <<'JSON'
+[
+  {"step": "test", "job_label": "crate-alpha.lib", "command": ["rch", "exec", "--", "cargo", "test", "-p", "crate-alpha", "--lib"], "rch_env": {"RCH_REQUIRE_REMOTE": "1"}},
+  {"step": "test", "job_label": "crate-beta.lib", "command": ["rch", "exec", "--", "cargo", "test", "-p", "crate-beta", "--lib"], "rch_env": {"RCH_REQUIRE_REMOTE": "1"}}
+]
+JSON
+    if ! try_reuse_step "check" "$LOG_DIR/check.log"; then
+      printf '    Finished dev profile\nRemote command finished: exit=0\n[RCH] remote worker-a (1s)\n' >"$LOG_DIR/check.log"
+      stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      record_step_verdict "check" "PASS" "$stamp" "$stamp" 1 "$LOG_DIR/check.log"
+      printf 'PASS check\n'
+    fi
+    if ! try_reuse_step "test-list" "$LOG_DIR/test-list.log"; then
+      cat >"$LOG_DIR/test-list.log" <<'LOG'
+==== test job crate-alpha: cargo test -p crate-alpha -- --list (exit 0)
+alpha::t1: test
+==== test job crate-beta: cargo test -p crate-beta -- --list (exit 0)
+beta::t2: test
+Remote command finished: exit=0
+[RCH] remote worker-a (1s)
+LOG
+      stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      record_step_verdict "test-list" "PASS" "$stamp" "$stamp" 1 "$LOG_DIR/test-list.log"
+      printf 'PASS test-list\n'
+    fi
+    python3 -B scripts/test_shard_plan.py receipt-status \
+      --store-dir "$store_dir" --step test --commit "$commit_hash" \
+      --tree "$CHECK_TREE_HASH" --toolchain "$CHECK_TOOLCHAIN" --target-triple "$host_triple" \
+      --check-script-blob "$script_blob" --expected-jobs "$expected_json" \
+      --pending-out "$pending_file" >/dev/null || true
+    test_started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    while IFS= read -r job; do
+      [ -n "$job" ] || continue
+      if [ "$FAKE_PROOF_MODE" = crate-resume-1 ] && [ "$job" = "crate-beta.lib" ]; then
+        # Simulate worker capacity exhaustion on the second crate job.
+        continue
+      fi
+      printf '%s\n' "$job" >>"${FAKE_CRATE_RUN_LOG:?}"
+      jlog="$LOG_DIR/$job.log"
+      if [ "$job" = "crate-alpha.lib" ]; then
+        cat >"$jlog" <<'LOG'
+     Running unittests src/lib.rs (target/debug/deps/crate_alpha-0123456789abcdef)
+running 1 test
+test alpha::t1 ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Remote command finished: exit=0
+[RCH] remote worker-a (1s)
+LOG
+        jworker="worker-a"
+      else
+        cat >"$jlog" <<'LOG'
+     Running unittests src/lib.rs (target/debug/deps/crate_beta-0123456789abcdef)
+running 1 test
+test beta::t2 ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+Remote command finished: exit=0
+[RCH] remote worker-b (1s)
+LOG
+        jworker="worker-b"
+      fi
+      jstamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      python3 -B scripts/test_shard_plan.py receipt-write \
+        --store-dir "$store_dir" --step test --job-label "$job" \
+        --commit "$commit_hash" --tree "$CHECK_TREE_HASH" \
+        --toolchain "$CHECK_TOOLCHAIN" --target-triple "$host_triple" \
+        --check-script-blob "$script_blob" \
+        --command-json "$(python3 -B -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps([x["command"] for x in d if x["job_label"]==sys.argv[2]][0]))' "$expected_json" "$job")" \
+        --rch-env-json '{"RCH_REQUIRE_REMOTE":"1"}' \
+        --status PASS --exit-code 0 --worker "$jworker" \
+        --started "$jstamp" --finished "$jstamp" --duration-secs 1 \
+        --log-file "$jlog" --visit 1 >/dev/null
+    done <"$pending_file"
+    if [ "$FAKE_PROOF_MODE" = crate-resume-1 ]; then
+      printf 'UNRUN test — crate-beta.lib worker busy\n' >"$LOG_DIR/test.log"
+      test_finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+      record_step_verdict "test" "UNRUN" "$test_started" "$test_finished" 1 "$LOG_DIR/test.log"
+      printf 'UNRUN test — crate-beta.lib worker busy\n'
+      printf 'FAIL check.sh: 1 gate(s) did not run\nQUALITY GATE RED\n'
+      printf 'QUALITY GATE RED\n' >&2
+      exit 2
+    fi
+    python3 -B scripts/test_shard_plan.py receipt-status \
+      --store-dir "$store_dir" --step test --commit "$commit_hash" \
+      --tree "$CHECK_TREE_HASH" --toolchain "$CHECK_TOOLCHAIN" --target-triple "$host_triple" \
+      --check-script-blob "$script_blob" --expected-jobs "$expected_json" \
+      --test-list "$LOG_DIR/test-list.log" --write-log "$LOG_DIR/test.log" >/dev/null
+    test_finished="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    record_step_verdict "test" "PASS" "$test_started" "$test_finished" 2 "$LOG_DIR/test.log"
+    printf 'PASS test\nALL GATES GREEN\n'
     ;;
   *) exit 99 ;;
 esac
@@ -949,6 +1055,89 @@ genesis_convergence_counts_proven_required_refusals
 printf 'PASS genesis_convergence_counts_proven_required_refusals\n'
 genesis_convergence_rejects_unproved_or_incorrect_refusals
 printf 'PASS genesis_convergence_rejects_unproved_or_incorrect_refusals\n'
+
+# Acceptance test (`fa-0hs4.2`): split per-crate test runs resume without
+# re-running already-passed crate jobs and compose into one full-scope verdict
+# independently verified by local_proof_verify.sh --for-close; tampering either
+# a kept receipt log or the composed test inventory is rejected.
+resumed_crate_jobs_compose_one_full_scope_verdict() {
+  local receipts_store="$base/crate-resume-receipts"
+  local run_log="$base/crate-resume-runs.txt"
+  local run1="$base/crate-resume-run1"
+  local composed="$base/crate-resume-composed"
+  mkdir -p "$receipts_store"
+  : >"$run_log"
+
+  local r1_rc=0
+  CHECK_JOB_RECEIPTS_DIR="$receipts_store" FAKE_CRATE_RUN_LOG="$run_log" \
+    FAKE_PROOF_MODE=crate-resume-1 bash scripts/local_proof.sh \
+    --receipts-dir "$receipts_store" --output "$run1" \
+    >"$base/crate-resume-1.stdout" 2>"$base/crate-resume-1.stderr" || r1_rc=$?
+  [ "$r1_rc" -eq 2 ] || fail "crate-resume-1 did not exit 2 ($r1_rc: $(cat "$base/crate-resume-1.stderr"))"
+  [ "$(grep -cx 'crate-alpha.lib' "$run_log" || true)" -eq 1 ] || fail "crate-resume-1 did not run crate-alpha.lib once"
+  [ "$(grep -cx 'crate-beta.lib' "$run_log" || true)" -eq 0 ] || fail "crate-resume-1 unexpectedly ran crate-beta.lib"
+
+  CHECK_JOB_RECEIPTS_DIR="$receipts_store" FAKE_CRATE_RUN_LOG="$run_log" \
+    FAKE_PROOF_MODE=crate-resume-2 bash scripts/local_proof.sh \
+    --receipts-dir "$receipts_store" --output "$composed" --resume-from "$run1" \
+    >"$base/crate-resume-2.stdout" 2>"$base/crate-resume-2.stderr" \
+    || fail "crate-resume-2 failed ($(cat "$base/crate-resume-2.stderr"))"
+
+  [ "$(grep -cx 'crate-alpha.lib' "$run_log" || true)" -eq 1 ] \
+    || fail "crate-resume-2 re-ran already-passed crate-alpha.lib"
+  [ "$(grep -cx 'crate-beta.lib' "$run_log" || true)" -eq 1 ] \
+    || fail "crate-resume-2 did not run pending crate-beta.lib"
+
+  bash scripts/local_proof_verify.sh --repository "$fixture" --for-close "$composed" \
+    >"$base/crate-resume-verify.stdout" 2>"$base/crate-resume-verify.stderr" \
+    || fail "composed resumed crate verdict failed --for-close ($(cat "$base/crate-resume-verify.stderr"))"
+  grep -Fxq 'scope=full' "$base/crate-resume-verify.stdout" \
+    || fail "composed resumed crate verdict did not report scope=full"
+
+  # Planted tamper 1: altering a kept crate receipt log must fail verification even after rehash.
+  local tampered_receipt="$base/crate-resume-tampered-receipt"
+  cp -R "$composed" "$tampered_receipt"
+  local first_log
+  first_log="$(find "$tampered_receipt/job-receipts/logs" -type f | head -n 1)"
+  [ -n "$first_log" ] || fail "composed proof missing job-receipts/logs"
+  printf '\nforged line\n' >>"$first_log"
+  rehash "$tampered_receipt"
+  if bash scripts/local_proof_verify.sh --repository "$fixture" --for-close "$tampered_receipt" \
+    >"$base/crate-resume-tamper1.stdout" 2>"$base/crate-resume-tamper1.stderr"; then
+    fail "verifier accepted tampered kept crate receipt log"
+  fi
+
+  # Planted tamper 2: dropping one crate's test from composed test.log must fail --for-close.
+  local tampered_inv="$base/crate-resume-tampered-inv"
+  cp -R "$composed" "$tampered_inv"
+  python3 -B - "$tampered_inv" <<'PY'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+log_path = root / "steps/test.log"
+filtered = "\n".join(
+    line for line in log_path.read_text(encoding="utf-8").splitlines()
+    if "beta::t2" not in line
+) + "\n"
+raw = filtered.encode("utf-8")
+log_path.write_bytes(raw)
+records = [json.loads(line) for line in (root / "step-verdicts.jsonl").read_text().splitlines()]
+for rec in records:
+    if rec["step"] == "test":
+        rec["log_digest"] = hashlib.sha256(raw).hexdigest()
+lines = [json.dumps(rec, separators=(",", ":")) for rec in records]
+(root / "step-verdicts.jsonl").write_text("\n".join(lines) + "\n")
+tools = [line for line in (root / "tools.txt").read_text().splitlines() if not line.startswith("step_verdict=")]
+(root / "tools.txt").write_text("\n".join(tools + ["step_verdict=" + line for line in lines]) + "\n")
+PY
+  rehash "$tampered_inv"
+  if bash scripts/local_proof_verify.sh --repository "$fixture" --for-close "$tampered_inv" \
+    >"$base/crate-resume-tamper2.stdout" 2>"$base/crate-resume-tamper2.stderr"; then
+    fail "verifier accepted composed test.log missing a crate's test"
+  fi
+}
+
+resumed_crate_jobs_compose_one_full_scope_verdict
+printf 'PASS local_proof_selftest::resumed_crate_jobs_compose_one_full_scope_verdict\n'
 
 printf 'PASS local-proof v3 semantic controls (verified partial reuse, retained provenance, legacy verification, git notes, bead-close attribution, and refusal of unproved per-crate verdicts)\n'
 printf 'fixture=%s\n' "$fixture"

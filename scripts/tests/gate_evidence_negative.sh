@@ -350,6 +350,120 @@ else
   gate_fail "gate-evidence-negative — check.sh cargo_build stub rch with zero passed tests gave exit $STUB_RC; see $WORK/stub-rch-zero-tests.out and $WORK/stub-rch-zero-tests.err"
 fi
 
+# 7. Workspace test-binary coverage controls (fa-0hs4.2):
+#    (a) complete coverage of all workspace lib + integration test binaries -> PASS;
+#    (b) dropping one integration test binary from BOTH test-list.log and test.log
+#        (so listed == executed still matches) -> FAIL naming that binary.
+WS_BIN_TREE="$WORK/ws-bin-tree"
+mkdir -p "$WS_BIN_TREE/crates/fa-alpha/src" "$WS_BIN_TREE/crates/fa-alpha/tests" \
+  "$WS_BIN_TREE/crates/fa-beta/src" "$WS_BIN_TREE/crates/fa-beta/tests"
+cat >"$WS_BIN_TREE/Cargo.toml" <<'TOML'
+[workspace]
+members = ["crates/fa-alpha", "crates/fa-beta"]
+TOML
+cat >"$WS_BIN_TREE/crates/fa-alpha/Cargo.toml" <<'TOML'
+[package]
+name = "fa-alpha"
+version = "0.1.0"
+TOML
+cat >"$WS_BIN_TREE/crates/fa-alpha/src/lib.rs" <<'RS'
+#[test]
+fn alpha_unit() { assert_eq!(1, 1); }
+RS
+cat >"$WS_BIN_TREE/crates/fa-alpha/tests/alpha_int.rs" <<'RS'
+#[test]
+fn alpha_integration() { assert_eq!(2, 2); }
+RS
+cat >"$WS_BIN_TREE/crates/fa-beta/Cargo.toml" <<'TOML'
+[package]
+name = "fa-beta"
+version = "0.1.0"
+TOML
+cat >"$WS_BIN_TREE/crates/fa-beta/src/lib.rs" <<'RS'
+#[test]
+fn beta_unit() { assert_eq!(3, 3); }
+RS
+cat >"$WS_BIN_TREE/crates/fa-beta/tests/beta_int.rs" <<'RS'
+#[test]
+fn beta_integration() { assert_eq!(4, 4); }
+RS
+
+cat >"$WORK/ws-complete-list.log" <<'LOG'
+alpha_unit: test
+alpha_integration: test
+beta_unit: test
+beta_integration: test
+Remote command finished: exit=0
+LOG
+cat >"$WORK/ws-complete-test.log" <<'LOG'
+     Running unittests src/lib.rs (target/debug/deps/fa_alpha-0123456789abcdef)
+running 1 test
+test alpha_unit ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/alpha_int.rs (target/debug/deps/alpha_int-0123456789abcdef)
+running 1 test
+test alpha_integration ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/deps/fa_beta-0123456789abcdef)
+running 1 test
+test beta_unit ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/beta_int.rs (target/debug/deps/beta_int-0123456789abcdef)
+running 1 test
+test beta_integration ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Remote command finished: exit=0
+LOG
+
+run_case ws-bin-complete "$WS_BIN_TREE" "$WORK/ws-complete-list.log" "$WORK/ws-complete-test.log" \
+  "$WORK/case-ws-bin-complete" --require-binary-coverage --base-root "$WS_BIN_TREE" \
+  --commit-msg-file "$WORK/empty-msg.txt"
+if [ "$RC" -eq 0 ] \
+  && grep -Fq 'PASS gate_evidence_check::inventory_covers_every_workspace_test_binary' "$OUT" \
+  && [ -s "$WORK/case-ws-bin-complete/binary-coverage.tsv" ]; then
+  gate_pass "gate-evidence-negative — complete workspace binary coverage passes and emits named witness"
+else
+  gate_fail "gate-evidence-negative — complete workspace binary coverage failed (exit $RC); see $OUT"
+fi
+
+cat >"$WORK/ws-omitted-list.log" <<'LOG'
+alpha_unit: test
+alpha_integration: test
+beta_unit: test
+Remote command finished: exit=0
+LOG
+cat >"$WORK/ws-omitted-test.log" <<'LOG'
+     Running unittests src/lib.rs (target/debug/deps/fa_alpha-0123456789abcdef)
+running 1 test
+test alpha_unit ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/alpha_int.rs (target/debug/deps/alpha_int-0123456789abcdef)
+running 1 test
+test alpha_integration ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running unittests src/lib.rs (target/debug/deps/fa_beta-0123456789abcdef)
+running 1 test
+test beta_unit ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+Remote command finished: exit=0
+LOG
+
+run_case ws-bin-omitted "$WS_BIN_TREE" "$WORK/ws-omitted-list.log" "$WORK/ws-omitted-test.log" \
+  "$WORK/case-ws-bin-omitted" --require-binary-coverage --base-root "$WS_BIN_TREE" \
+  --commit-msg-file "$WORK/empty-msg.txt"
+if [ "$RC" -eq 1 ] && grep -q '^FAIL ' "$OUT" && grep -Fq 'fa-beta::tests/beta_int.rs' "$OUT"; then
+  gate_pass "gate-evidence-negative — omitted workspace test binary fails even when listed and executed match"
+else
+  gate_fail "gate-evidence-negative — omitted workspace test binary gave exit $RC (expected FAIL exit 1 naming fa-beta::tests/beta_int.rs); see $OUT"
+fi
+
 # Also verify real workspace source scan succeeds.
 if [ -d "$REPO_ROOT/crates" ]; then
   run_case workspace-source "$REPO_ROOT" "$WORK/valid-list.log" "$WORK/valid-test.log" "$WORK/case-workspace"

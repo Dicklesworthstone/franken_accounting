@@ -2023,15 +2023,18 @@ if [ "$QUICK" -eq 0 ]; then
       git -C "$ROOT" archive "${CHECK_COMMIT_HASH}^" | tar -x -C "$FROZEN_PARENT_ROOT"
       run_gate "gate-evidence" "$ROOT/scripts/gate_evidence_check.sh" \
         "$FROZEN_ARCHIVE_ROOT" "$LOG_DIR/test-list.log" "$LOG_DIR/test.log" "$LOG_DIR/gate-evidence" \
+        --require-binary-coverage \
         --base-root "$FROZEN_PARENT_ROOT" --commit-msg-file "$FROZEN_MSG_FILE"
     else
       run_gate "gate-evidence" "$ROOT/scripts/gate_evidence_check.sh" \
         "$FROZEN_ARCHIVE_ROOT" "$LOG_DIR/test-list.log" "$LOG_DIR/test.log" "$LOG_DIR/gate-evidence" \
+        --require-binary-coverage \
         --commit-msg-file "$FROZEN_MSG_FILE"
     fi
   else
     run_gate "gate-evidence" "$ROOT/scripts/gate_evidence_check.sh" \
-      "$ROOT" "$LOG_DIR/test-list.log" "$LOG_DIR/test.log" "$LOG_DIR/gate-evidence"
+      "$ROOT" "$LOG_DIR/test-list.log" "$LOG_DIR/test.log" "$LOG_DIR/gate-evidence" \
+      --require-binary-coverage
   fi
   # Invariant cross-check (bead fa-37f): every live clause's checker and
   # negative tests ran and passed in THIS run's test transcript; then the
