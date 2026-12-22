@@ -17,6 +17,8 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
+import collections
+import datetime
 import hashlib
 import heapq
 import json
@@ -743,8 +745,1679 @@ def cmd_verify_cover(args: argparse.Namespace) -> int:
     return 0 if result["status"] == "PASS" else 1
 
 
+# ---------------------------------------------------------------------------
+# Per-job receipts and order-free CALM/LVar receipt merge (bead `fa-r8zg.52`)
+# ---------------------------------------------------------------------------
+
+JOB_RECEIPT_SCHEMA_VERSION = "fa-job-receipt-v1"
+JOB_RUN_SCHEMA_VERSION = "fa-job-run-v1"
+PASS_RECEIPT_TTL_SECONDS = 72 * 3600
+
+REMOTE_STEPS = frozenset(
+    {
+        "check",
+        "clippy",
+        "test-list",
+        "test",
+        "conformance-mutation",
+        "robot-schema",
+        "fuzz-smoke",
+        "bench-smoke",
+        "registry-check",
+        "reachability",
+    }
+)
+
+REMOTE_EXIT_OK_RE = re.compile(r"Remote command finished: exit=0(?:\s|$)")
+REMOTE_EXIT_ANY_RE = re.compile(r"Remote command finished: exit=(-?\d+)(?:\s|$)")
+REMOTE_EXIT_NONZERO_RE = re.compile(r"Remote command finished: exit=[1-9]\d*(?:\s|$)")
+RESULT_ANY_RE = re.compile(
+    r"^test result: (ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed(?:;\s+(\d+)\s+ignored;?)?",
+    re.M,
+)
+FAILED_TEST_LINE_RE = re.compile(r"^test ([\w:]+)(?: - should panic)? \.\.\. FAILED$", re.M)
+CARGO_FINISHED_RE = re.compile(r"^\s*Finished ", re.M)
+WORKER_LOG_RE = re.compile(r"Selected worker: (\S+) at |^\[RCH\] remote (\S+) \(", re.M)
+RUNNING_ONE_RE = re.compile(r"^running 1 test$", re.M)
+RUNNING_ZERO_RE = re.compile(r"^running 0 tests$", re.M)
+RUNNING_POS_RE = re.compile(r"^running [1-9]\d* tests?$", re.M)
+NO_SPACE_RE = re.compile(r"No space left on device", re.I)
+UNSETTLED_LOG_RE = re.compile(
+    r"^(?:RCH_(?:SCOPED_COMPLETION_UNCONFIRMED|SOURCE_NAMESPACE_CONTROL_UNSETTLED)(?:[\s:]|$)"
+    r"|\[RCH\] remote .* completion unconfirmed; ownership retained for recovery"
+    r"|remote execution completion is unconfirmed; automatic replay is unsafe"
+    r'|RCH_EXTERNAL_DEADLINE:[A-Za-z0-9-]+_DISK_BUDGET:\{.*"reason":"monitor_unavailable".*"started":true[,}]'
+    r"|\[RCH\] remote .* stopped \[RCH-E330\]: .*; execution cannot be replayed$"
+    r"|Failed to persist acknowledged durable lease terminal state: .*acknowledgement refused)",
+    re.M,
+)
+LOCAL_PROOF_LISTED_RE = re.compile(r"^\s*(.+): test$", re.M)
+LOCAL_PROOF_EXECUTED_RE = re.compile(
+    r"^test (.+?)(?: - should panic)? \.\.\. (?:ok|ignored(?:, [^\n]*)?)$", re.M
+)
+RECEIPT_REQUIRED_KEYS = frozenset(
+    {
+        "schema_version",
+        "step",
+        "job_label",
+        "status",
+        "commit",
+        "tree",
+        "command",
+        "rch_env",
+        "command_fingerprint",
+        "check_script_blob",
+        "toolchain",
+        "target_triple",
+        "worker",
+        "started",
+        "finished",
+        "duration_secs",
+        "exit_code",
+        "passed",
+        "failed",
+        "ignored",
+        "log_digest",
+        "receipt_digest",
+    }
+)
+RECEIPT_OPTIONAL_KEYS = frozenset(
+    {"visit", "attempt", "run_id", "repeats_killed", "rerun_reason"}
+)
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def parse_utc_iso(ts: str) -> datetime.datetime:
+    dt = datetime.datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")
+    return dt.replace(tzinfo=datetime.timezone.utc)
+
+
+def format_utc_iso(dt: datetime.datetime) -> str:
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def utc_now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def canonical_json_bytes(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def job_command_fingerprint(
+    step: str,
+    job_label: str,
+    command: list[str],
+    rch_env: dict[str, str],
+) -> str:
+    """Hash job label + normalized command + forwarded env vars that can change the result.
+
+    Worker assignment (`RCH_WORKER`) and `reachability --today <DATE>` are recorded on
+    the receipt but excluded from the key so reassigning a dead worker's jobs or crossing
+    midnight within the 72h window never invalidates finished PASS receipts.
+    """
+    norm_cmd = list(command)
+    if step == "reachability":
+        out_cmd: list[str] = []
+        skip_next = False
+        for tok in norm_cmd:
+            if skip_next:
+                out_cmd.append("<DATE>")
+                skip_next = False
+                continue
+            if tok == "--today":
+                out_cmd.append("--today")
+                skip_next = True
+            elif tok.startswith("--today="):
+                out_cmd.append("--today=<DATE>")
+            else:
+                out_cmd.append(tok)
+        norm_cmd = out_cmd
+    norm_env = {
+        str(k): str(v)
+        for k, v in sorted(rch_env.items())
+        if str(k) != "RCH_WORKER"
+    }
+    payload = {
+        "step": step,
+        "job_label": job_label,
+        "command": norm_cmd,
+        "rch_env": norm_env,
+    }
+    return sha256_hex(canonical_json_bytes(payload))
+
+
+def receipt_body_digest(receipt: dict[str, Any]) -> str:
+    body = {k: v for k, v in receipt.items() if k != "receipt_digest"}
+    return sha256_hex(canonical_json_bytes(body))
+
+
+def _safe_filename_component(label: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", label).strip("._")
+    return cleaned or "job"
+
+
+TEST_STDOUT_HEADER_RE = re.compile(r"^---- \S+ stdout ----$")
+
+
+def has_no_space_outside_test_output(plain_text: str) -> bool:
+    """Return True iff 'No space left on device' appears outside captured failed-test stdout.
+
+    Storage/ENOSPC tests legitimately print 'No space left on device' inside their own
+    captured output; a failed test doing so is FAIL, not KILLED. Out-of-space errors in
+    rustc/cargo/linker/worker framing outside test output blocks are KILLED.
+    """
+    outside_lines: list[str] = []
+    in_test_stdout = False
+    for line in plain_text.splitlines():
+        if TEST_STDOUT_HEADER_RE.match(line):
+            in_test_stdout = True
+            continue
+        if in_test_stdout:
+            if (
+                line == "failures:"
+                or line.startswith("test result:")
+                or line.startswith("Remote command finished:")
+                or line.startswith("==== ")
+            ):
+                in_test_stdout = False
+                outside_lines.append(line)
+            continue
+        outside_lines.append(line)
+    return bool(NO_SPACE_RE.search("\n".join(outside_lines)))
+
+
+def is_killed_run(exit_code: int, log_bytes: bytes) -> bool:
+    """Return True iff the run died to a cap kill (137) or worker out-of-space outside test output."""
+    if int(exit_code) == 137:
+        return True
+    text = log_bytes.decode("utf-8", errors="replace").replace("\r", "")
+    plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+    return has_no_space_outside_test_output(plain)
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".tmp-{path.name}-{os.getpid()}"
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _new_run_id() -> str:
+    ts = utc_now().strftime("%Y%m%dT%H%M%SZ")
+    nonce = hashlib.sha256(
+        f"{ts}:{os.getpid()}:{os.urandom(16).hex()}".encode("utf-8")
+    ).hexdigest()[:12]
+    return f"run-{ts}-{nonce}"
+
+
+def load_run_file(
+    store_dir: Path,
+    *,
+    now: datetime.datetime | None = None,
+    check_expiry: bool = False,
+    ttl_seconds: int = PASS_RECEIPT_TTL_SECONDS,
+) -> dict[str, Any] | None:
+    run_path = store_dir / "run.json"
+    if not run_path.is_file():
+        return None
+    data = json.loads(run_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or data.get("schema_version") != JOB_RUN_SCHEMA_VERSION:
+        raise ValueError(f"invalid run file at {run_path}")
+    if check_expiry:
+        created = parse_utc_iso(data["created_at_utc"])
+        ref_now = now if now is not None else utc_now()
+        age = (ref_now - created).total_seconds()
+        if age > ttl_seconds:
+            raise ValueError(
+                f"run expired ({int(age)}s > {ttl_seconds}s since first visit "
+                f"{data['created_at_utc']}); start a new run at a new commit"
+            )
+    return data
+
+
+def init_or_load_run_file(
+    store_dir: Path,
+    *,
+    commit: str,
+    tree: str,
+    check_script_blob: str,
+    toolchain: str,
+    target_triple: str,
+    fresh: bool = False,
+    now: datetime.datetime | None = None,
+    ttl_seconds: int = PASS_RECEIPT_TTL_SECONDS,
+) -> dict[str, Any]:
+    """Create `<store_dir>/run.json` on the first visit, or load the frozen commit on later visits.
+
+    Later visits NEVER overwrite the frozen commit/tree/check_script_blob from HEAD.
+    A run has 72 hours from its first visit (`created_at_utc`): visits after 72h refuse
+    and instruct the caller to start a new run at a new commit.
+    When `fresh=True`, mints a new `active_run_id` and resets step cursors while keeping
+    the exact same frozen commit, so earlier PASS receipts are ignored but FAIL and
+    KILLED receipts remain in force.
+    """
+    existing = load_run_file(store_dir, now=now, check_expiry=True, ttl_seconds=ttl_seconds)
+    if existing is not None:
+        if fresh:
+            existing["active_run_id"] = _new_run_id()
+            existing.setdefault("run_ids", []).append(existing["active_run_id"])
+            for step_state in existing.get("steps", {}).values():
+                if isinstance(step_state, dict):
+                    step_state["last_attempted"] = None
+                    step_state["tried_in_visit"] = []
+            _atomic_write_json(store_dir / "run.json", existing)
+        return existing
+
+    run_id = _new_run_id()
+    created_dt = now if now is not None else utc_now()
+    state: dict[str, Any] = {
+        "schema_version": JOB_RUN_SCHEMA_VERSION,
+        "commit": commit,
+        "tree": tree,
+        "check_script_blob": check_script_blob,
+        "toolchain": toolchain,
+        "target_triple": target_triple,
+        "created_at_utc": format_utc_iso(created_dt),
+        "active_run_id": run_id,
+        "run_ids": [run_id],
+        "steps": {},
+    }
+    _atomic_write_json(store_dir / "run.json", state)
+    return state
+
+
+def update_step_cursor(
+    store_dir: Path,
+    step: str,
+    *,
+    bump_visit: bool = False,
+    set_last: str | None = None,
+    record_tried: str | None = None,
+    clear_tried: bool = False,
+) -> dict[str, Any]:
+    """Read or update per-step visit & cursor state inside `<store_dir>/run.json` (or legacy cursor)."""
+    run_path = store_dir / "run.json"
+    if run_path.is_file():
+        run_data = load_run_file(store_dir)
+        assert run_data is not None
+        steps = run_data.setdefault("steps", {})
+        cur = steps.setdefault(
+            step, {"visit": 0, "last_attempted": None, "tried_in_visit": []}
+        )
+        changed = False
+        if bump_visit:
+            cur["visit"] = int(cur.get("visit", 0)) + 1
+            changed = True
+        if clear_tried:
+            cur["tried_in_visit"] = []
+            changed = True
+        if set_last is not None:
+            cur["last_attempted"] = set_last
+            changed = True
+        if record_tried is not None:
+            tried = list(cur.get("tried_in_visit", []))
+            if record_tried not in tried:
+                tried.append(record_tried)
+            cur["tried_in_visit"] = tried
+            changed = True
+        if changed:
+            _atomic_write_json(run_path, run_data)
+        return dict(cur)
+
+    # Standalone cursor fallback when caller did not initialize run.json (e.g. unit test).
+    store_dir.mkdir(parents=True, exist_ok=True)
+    cursor_path = store_dir / f"cursor-{_safe_filename_component(step)}.json"
+    cur = {"visit": 0, "last_attempted": None, "tried_in_visit": []}
+    if cursor_path.is_file():
+        try:
+            loaded = json.loads(cursor_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                cur.update(loaded)
+        except Exception:
+            pass
+    changed = False
+    if bump_visit:
+        cur["visit"] = int(cur.get("visit", 0)) + 1
+        changed = True
+    if clear_tried:
+        cur["tried_in_visit"] = []
+        changed = True
+    if set_last is not None:
+        cur["last_attempted"] = set_last
+        changed = True
+    if record_tried is not None:
+        tried = list(cur.get("tried_in_visit", []))
+        if record_tried not in tried:
+            tried.append(record_tried)
+        cur["tried_in_visit"] = tried
+        changed = True
+    if changed:
+        _atomic_write_json(cursor_path, cur)
+    return cur
+
+
+def recompute_log_facts(log_bytes: bytes, *, step: str, job_label: str) -> dict[str, Any]:
+    """Recompute every completion and test count fact directly from raw log bytes."""
+    text = log_bytes.decode("utf-8", errors="replace").replace("\r", "")
+    plain = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+    remote_exits = [int(m) for m in REMOTE_EXIT_ANY_RE.findall(plain)]
+    workers: list[str] = []
+    for w1, w2 in WORKER_LOG_RE.findall(plain):
+        w = w1 or w2
+        if w and w not in workers:
+            workers.append(w)
+
+    passed = 0
+    failed = 0
+    ignored = 0
+    has_ok_summary = False
+    has_failed_summary = False
+    for kind, p_s, f_s, i_s in RESULT_ANY_RE.findall(plain):
+        passed += int(p_s)
+        failed += int(f_s)
+        ignored += int(i_s) if i_s else 0
+        if kind == "ok":
+            has_ok_summary = True
+        else:
+            has_failed_summary = True
+
+    failed_test_names = FAILED_TEST_LINE_RE.findall(plain)
+    return {
+        "log_digest": sha256_hex(log_bytes),
+        "remote_exits": remote_exits,
+        "has_remote_exit_0": bool(REMOTE_EXIT_OK_RE.search(plain)),
+        "has_remote_exit_nonzero": bool(REMOTE_EXIT_NONZERO_RE.search(plain)),
+        "unsettled": bool(UNSETTLED_LOG_RE.search(plain)),
+        "no_space": has_no_space_outside_test_output(plain),
+        "workers": workers,
+        "worker": workers[-1] if workers else ("unassigned" if "[RCH]" in plain else "local"),
+        "passed": passed,
+        "failed": failed,
+        "ignored": ignored,
+        "has_ok_summary": has_ok_summary,
+        "has_failed_summary": has_failed_summary,
+        "failed_test_names": failed_test_names,
+        "has_failed_line": bool(failed_test_names),
+        "has_cargo_finished": bool(CARGO_FINISHED_RE.search(plain)),
+        "has_listed_tests": bool(LOCAL_PROOF_LISTED_RE.search(plain)),
+        "has_running_1_test": bool(RUNNING_ONE_RE.search(plain)),
+        "has_running_zero_tests": bool(RUNNING_ZERO_RE.search(plain)),
+        "has_running_positive_tests": bool(RUNNING_POS_RE.search(plain)),
+        "is_isolated": ".isolated." in job_label,
+        "step": step,
+        "job_label": job_label,
+    }
+
+
+def _check_pass_witness(
+    facts: dict[str, Any],
+    *,
+    step: str,
+    job_label: str,
+    exit_code: int,
+    rch_env: dict[str, str],
+) -> str | None:
+    if facts["unsettled"]:
+        return "unsettled RCH completion marker in log"
+    if facts["no_space"]:
+        return "log contains 'No space left on device' (KILLED, never PASS)"
+    if step not in REMOTE_STEPS:
+        if exit_code != 0:
+            return f"local PASS receipt has nonzero exit_code={exit_code}"
+        return None
+    if step == "conformance-mutation":
+        if not facts["remote_exits"] or facts["remote_exits"][-1] != exit_code:
+            return f"missing matching remote completion exit={exit_code}"
+        if job_label == "list":
+            if exit_code != 0 or not facts["has_listed_tests"]:
+                return "conformance-mutation list did not produce compiled tests"
+            return None
+        if job_label == "baseline":
+            if (
+                exit_code != 0
+                or not facts["has_ok_summary"]
+                or facts["failed"] != 0
+                or facts["ignored"] != 0
+                or facts["passed"] <= 0
+            ):
+                return "conformance-mutation baseline is not a complete green run"
+            return None
+        if job_label.startswith("mutation."):
+            expected_inverse = job_label.removeprefix("mutation.")
+            actual_inverse = rch_env.get("FA_CONFORMANCE_INVERT", "")
+            if actual_inverse != expected_inverse or not expected_inverse:
+                return (
+                    f"conformance-mutation inverse env FA_CONFORMANCE_INVERT={actual_inverse!r} "
+                    f"does not match job `{job_label}`"
+                )
+            if (
+                exit_code != 101
+                or not facts["has_failed_summary"]
+                or facts["failed"] != 1
+                or facts["ignored"] != 0
+                or facts["failed_test_names"] != [expected_inverse]
+            ):
+                return (
+                    f"conformance-mutation inverse run did not fail exactly `{expected_inverse}` "
+                    f"(exit={exit_code}, failed={facts['failed_test_names']})"
+                )
+            return None
+        return None
+    if exit_code != 0:
+        return f"PASS receipt has nonzero exit_code={exit_code}"
+    if not facts["has_remote_exit_0"]:
+        return "missing 'Remote command finished: exit=0' marker"
+    if facts["has_remote_exit_nonzero"] or facts["has_failed_summary"] or facts["has_failed_line"]:
+        return "contradictory failed execution in log"
+    if step in ("check", "clippy"):
+        if not facts["has_cargo_finished"]:
+            return "missing cargo 'Finished' marker"
+    elif step == "test-list":
+        if not facts["has_listed_tests"]:
+            return "zero listed tests in test-list log"
+    elif step in ("robot-schema", "registry-check"):
+        if not facts["has_ok_summary"] or facts["passed"] <= 0:
+            return "zero executed tests in log"
+    elif step == "test":
+        if ".isolated." in job_label:
+            if not facts["has_running_1_test"] or facts["passed"] <= 0:
+                return "isolated test matched no executed test"
+        else:
+            # Individual jobs (such as `.doc` on crates without doctests) may pass with 0 tests;
+            # positive passed count is required of the whole `test` step.
+            if not facts["has_ok_summary"]:
+                return "missing 'test result: ok.' summary line"
+    return None
+
+
+def build_job_receipt(
+    *,
+    step: str,
+    job_label: str,
+    status: str,
+    commit: str,
+    tree: str,
+    command: list[str],
+    rch_env: dict[str, str],
+    check_script_blob: str,
+    toolchain: str,
+    target_triple: str,
+    started: str,
+    finished: str,
+    duration_secs: int,
+    exit_code: int,
+    log_bytes: bytes,
+    worker: str | None = None,
+    visit: int | None = None,
+    attempt: int | None = None,
+    run_id: str | None = None,
+    repeats_killed: list[str] | None = None,
+    rerun_reason: str | None = None,
+) -> dict[str, Any]:
+    if status not in ("PASS", "FAIL", "KILLED"):
+        raise ValueError(f"job receipt status must be PASS, FAIL, or KILLED, got {status!r}")
+    start_dt = parse_utc_iso(started)
+    finish_dt = parse_utc_iso(finished)
+    if finish_dt < start_dt:
+        raise ValueError(f"job {job_label}: finished {finished} precedes started {started}")
+    if duration_secs < 0:
+        raise ValueError(f"job {job_label}: negative duration_secs={duration_secs}")
+
+    facts = recompute_log_facts(log_bytes, step=step, job_label=job_label)
+    env_clean = {str(k): str(v) for k, v in sorted(rch_env.items())}
+    if facts["unsettled"]:
+        if status == "PASS":
+            raise ValueError(f"job {job_label}: refusing to issue PASS receipt for unsettled RCH completion")
+        if not facts["has_remote_exit_nonzero"] or int(exit_code) == 0:
+            raise ValueError(
+                f"job {job_label}: unsettled RCH completion without a finished nonzero exit leaves no receipt"
+            )
+        if step == "conformance-mutation" and job_label.startswith("mutation.") and status == "FAIL":
+            # A correct inverse mutation run exits 101; if unsettled it leaves NO receipt (not FAIL!).
+            expected_inv = job_label.removeprefix("mutation.")
+            if (
+                int(exit_code) == 101
+                and facts["has_failed_summary"]
+                and facts["failed"] == 1
+                and facts["ignored"] == 0
+                and facts["failed_test_names"] == [expected_inv]
+            ):
+                raise ValueError(
+                    f"job {job_label}: accepted inverse mutation run with unsettled wrapper leaves no receipt"
+                )
+    if status == "PASS":
+        why = _check_pass_witness(
+            facts, step=step, job_label=job_label, exit_code=exit_code, rch_env=env_clean
+        )
+        if why is not None:
+            raise ValueError(f"job {job_label}: cannot record PASS receipt ({why})")
+    elif status == "KILLED":
+        if not is_killed_run(exit_code, log_bytes):
+            raise ValueError(
+                f"job {job_label}: KILLED receipt requires exit_code=137 or outside-test 'No space left on device'"
+            )
+    if repeats_killed is not None or rerun_reason is not None:
+        if status != "PASS":
+            raise ValueError(f"job {job_label}: only a PASS receipt may repeat a KILLED receipt")
+        if not repeats_killed or not all(
+            isinstance(d, str) and HEX64_RE.fullmatch(d) for d in repeats_killed
+        ):
+            raise ValueError(
+                f"job {job_label}: repeats_killed must be a non-empty list of 64-hex receipt digests"
+            )
+        if not isinstance(rerun_reason, str) or not rerun_reason.strip():
+            raise ValueError(f"job {job_label}: repeating a KILLED job requires a non-empty --reason")
+
+    resolved_worker = worker or facts["worker"]
+    receipt: dict[str, Any] = {
+        "schema_version": JOB_RECEIPT_SCHEMA_VERSION,
+        "step": step,
+        "job_label": job_label,
+        "status": status,
+        "commit": commit,
+        "tree": tree,
+        "command": list(command),
+        "rch_env": env_clean,
+        "command_fingerprint": job_command_fingerprint(step, job_label, command, env_clean),
+        "check_script_blob": check_script_blob,
+        "toolchain": toolchain,
+        "target_triple": target_triple,
+        "worker": resolved_worker,
+        "started": started,
+        "finished": finished,
+        "duration_secs": int(duration_secs),
+        "exit_code": int(exit_code),
+        "passed": int(facts["passed"]),
+        "failed": int(facts["failed"]),
+        "ignored": int(facts["ignored"]),
+        "log_digest": facts["log_digest"],
+    }
+    if visit is not None:
+        receipt["visit"] = int(visit)
+    if attempt is not None:
+        receipt["attempt"] = int(attempt)
+    if run_id:
+        receipt["run_id"] = str(run_id)
+    if repeats_killed:
+        receipt["repeats_killed"] = sorted(set(repeats_killed))
+        receipt["rerun_reason"] = str(rerun_reason).strip()
+    receipt["receipt_digest"] = receipt_body_digest(receipt)
+    return receipt
+
+
+def receipts_store_root(store_dir: Path, tree: str | None = None) -> Path:
+    """Return the directory holding `receipts/` and `logs/`.
+
+    In the canonical layout (fa-r8zg.52), `run.json`, `receipts/`, and `logs/` live
+    directly under `store_dir` so receipts from foreign commits/trees are never
+    silently skipped in a separate subdirectory; they are seen and refused by name.
+    """
+    if tree and (store_dir / tree / "receipts").is_dir() and not (store_dir / "receipts").is_dir():
+        return store_dir / tree
+    return store_dir
+
+
+def write_job_receipt(store_dir: Path, receipt: dict[str, Any], log_bytes: bytes) -> Path:
+    """Persist log bytes (content-addressed) and immutable receipt file atomically."""
+    if sha256_hex(log_bytes) != receipt["log_digest"]:
+        raise ValueError("log_bytes digest disagrees with receipt.log_digest")
+    if receipt_body_digest(receipt) != receipt["receipt_digest"]:
+        raise ValueError("receipt_digest disagrees with receipt body")
+
+    root = receipts_store_root(store_dir)
+    logs_dir = root / "logs"
+    step_dir = root / "receipts" / _safe_filename_component(receipt["step"])
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    step_dir.mkdir(parents=True, exist_ok=True)
+
+    log_path = logs_dir / f"{receipt['log_digest']}.log"
+    if not log_path.exists():
+        tmp_log = logs_dir / f".tmp-{receipt['log_digest']}-{os.getpid()}.log"
+        tmp_log.write_bytes(log_bytes)
+        os.replace(tmp_log, log_path)
+    elif sha256_hex(log_path.read_bytes()) != receipt["log_digest"]:
+        raise ValueError(f"existing content-addressed log at {log_path} is corrupted")
+
+    safe_label = _safe_filename_component(receipt["job_label"])
+    digest_prefix = receipt["receipt_digest"][:16]
+    rec_path = step_dir / f"{safe_label}.{digest_prefix}.json"
+    encoded = (json.dumps(receipt, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    tmp_rec = step_dir / f".tmp-{safe_label}-{digest_prefix}-{os.getpid()}.json"
+    tmp_rec.write_bytes(encoded)
+    os.replace(tmp_rec, rec_path)
+    return rec_path
+
+
+def load_receipts_from_dir(receipts_dir: Path, *, recursive: bool = False) -> list[dict[str, Any]]:
+    if not receipts_dir.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    paths = sorted(receipts_dir.rglob("*.json") if recursive else receipts_dir.glob("*.json"))
+    for path in paths:
+        if path.name.startswith("."):
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                out.append(data)
+            else:
+                out.append({"_corrupt_path": str(path), "_corrupt_error": "receipt JSON is not an object"})
+        except Exception as exc:
+            out.append({"_corrupt_path": str(path), "_corrupt_error": str(exc)})
+    return out
+
+
+def validate_job_receipt(
+    receipt: dict[str, Any],
+    *,
+    logs_dir: Path,
+    expected_tree: str,
+    expected_toolchain: str,
+    expected_target_triple: str,
+    expected_check_blob: str,
+    expected_commit: str | None = None,
+    expected_step: str | None = None,
+    expected_commands: dict[str, str] | None = None,
+    now: datetime.datetime | None = None,
+    pass_ttl_seconds: int = PASS_RECEIPT_TTL_SECONDS,
+) -> dict[str, Any]:
+    """Authenticate one receipt against its kept log and exact execution bindings.
+
+    Never believes a receipt's own counts: always recomputes from kept log bytes.
+    PASS receipts expire after `pass_ttl_seconds` (72h); FAIL and KILLED NEVER expire.
+    """
+    if "_corrupt_error" in receipt:
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": str(receipt.get("_corrupt_path", "<corrupt>")),
+            "status": None,
+            "error": f"corrupt receipt file {receipt.get('_corrupt_path')}: {receipt['_corrupt_error']}",
+            "log_bytes": None,
+        }
+    job_label = str(receipt.get("job_label", "<unknown>"))
+    keys = set(receipt.keys())
+    if not RECEIPT_REQUIRED_KEYS.issubset(keys):
+        missing = sorted(RECEIPT_REQUIRED_KEYS - keys)
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": None,
+            "error": f"job `{job_label}`: receipt missing required fields {missing}",
+            "log_bytes": None,
+        }
+    extra = keys - (RECEIPT_REQUIRED_KEYS | RECEIPT_OPTIONAL_KEYS)
+    if extra:
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": None,
+            "error": f"job `{job_label}`: receipt has unexpected fields {sorted(extra)}",
+            "log_bytes": None,
+        }
+    if receipt.get("schema_version") != JOB_RECEIPT_SCHEMA_VERSION:
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": None,
+            "error": f"job `{job_label}`: unsupported schema_version {receipt.get('schema_version')!r}",
+            "log_bytes": None,
+        }
+    if receipt.get("receipt_digest") != receipt_body_digest(receipt):
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": None,
+            "error": f"job `{job_label}`: receipt_digest mismatch (receipt was edited)",
+            "log_bytes": None,
+        }
+    step = receipt["step"]
+    status = receipt["status"]
+    if status not in ("PASS", "FAIL", "KILLED"):
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": None,
+            "error": f"job `{job_label}`: invalid status {status!r}",
+            "log_bytes": None,
+        }
+    if expected_step is not None and step != expected_step:
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": f"job `{job_label}`: receipt step `{step}` != expected `{expected_step}`",
+            "log_bytes": None,
+        }
+    if expected_commit is not None and receipt["commit"] != expected_commit:
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": f"job `{job_label}`: foreign commit `{receipt['commit']}` != `{expected_commit}`",
+            "log_bytes": None,
+        }
+    if receipt["tree"] != expected_tree:
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": f"job `{job_label}`: foreign tree `{receipt['tree']}` != `{expected_tree}`",
+            "log_bytes": None,
+        }
+    if receipt["toolchain"] != expected_toolchain:
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": f"job `{job_label}`: foreign toolchain `{receipt['toolchain']}` != `{expected_toolchain}`",
+            "log_bytes": None,
+        }
+    if receipt["target_triple"] != expected_target_triple:
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": f"job `{job_label}`: foreign target_triple `{receipt['target_triple']}` != `{expected_target_triple}`",
+            "log_bytes": None,
+        }
+    if receipt["check_script_blob"] != expected_check_blob:
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": f"job `{job_label}`: foreign check.sh blob `{receipt['check_script_blob']}` != `{expected_check_blob}`",
+            "log_bytes": None,
+        }
+    expected_fp = job_command_fingerprint(
+        step, job_label, receipt["command"], receipt["rch_env"]
+    )
+    if receipt["command_fingerprint"] != expected_fp:
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": f"job `{job_label}`: command_fingerprint does not match command and rch_env",
+            "log_bytes": None,
+        }
+    if expected_commands is not None:
+        if job_label not in expected_commands:
+            return {
+                "ok": False,
+                "stale": False,
+                "job_label": job_label,
+                "status": status,
+                "error": f"job `{job_label}`: receipt names a job not in the expected job list",
+                "log_bytes": None,
+            }
+        # FAIL and KILLED count by job label on the commit whatever CHECK_JOBS/date/worker changed;
+        # PASS still requires exact normalized command_fingerprint match.
+        if status == "PASS" and receipt["command_fingerprint"] != expected_commands[job_label]:
+            return {
+                "ok": False,
+                "stale": False,
+                "job_label": job_label,
+                "status": status,
+                "error": f"job `{job_label}`: command line or forwarded variables differ from current job list",
+                "log_bytes": None,
+            }
+
+    if "repeats_killed" in receipt or "rerun_reason" in receipt:
+        rk = receipt.get("repeats_killed")
+        rr = receipt.get("rerun_reason")
+        if status != "PASS":
+            return {
+                "ok": False,
+                "stale": False,
+                "job_label": job_label,
+                "status": status,
+                "error": f"job `{job_label}`: only PASS receipts may repeat KILLED receipts",
+                "log_bytes": None,
+            }
+        if not isinstance(rk, list) or not rk or not all(
+            isinstance(d, str) and HEX64_RE.fullmatch(d) for d in rk
+        ):
+            return {
+                "ok": False,
+                "stale": False,
+                "job_label": job_label,
+                "status": status,
+                "error": f"job `{job_label}`: malformed repeats_killed list",
+                "log_bytes": None,
+            }
+        if not isinstance(rr, str) or not rr.strip():
+            return {
+                "ok": False,
+                "stale": False,
+                "job_label": job_label,
+                "status": status,
+                "error": f"job `{job_label}`: repeats_killed requires a non-empty rerun_reason",
+                "log_bytes": None,
+            }
+
+    try:
+        start_dt = parse_utc_iso(receipt["started"])
+        finish_dt = parse_utc_iso(receipt["finished"])
+    except (TypeError, ValueError) as exc:
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": f"job `{job_label}`: invalid timestamp ({exc})",
+            "log_bytes": None,
+        }
+    if finish_dt < start_dt:
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": f"job `{job_label}`: finished precedes started",
+            "log_bytes": None,
+        }
+
+    log_digest = receipt["log_digest"]
+    if not isinstance(log_digest, str) or not HEX64_RE.fullmatch(log_digest):
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": f"job `{job_label}`: malformed log_digest",
+            "log_bytes": None,
+        }
+    log_path = logs_dir / f"{log_digest}.log"
+    if not log_path.is_file():
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": f"job `{job_label}`: missing kept log `{log_path.name}`",
+            "log_bytes": None,
+        }
+    log_bytes = log_path.read_bytes()
+    actual_log_digest = sha256_hex(log_bytes)
+    if actual_log_digest != log_digest:
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": f"job `{job_label}`: log digest mismatch (log was edited: expected {log_digest}, got {actual_log_digest})",
+            "log_bytes": None,
+        }
+
+    facts = recompute_log_facts(log_bytes, step=step, job_label=job_label)
+    if facts["unsettled"]:
+        if status == "PASS":
+            return {
+                "ok": False,
+                "stale": False,
+                "job_label": job_label,
+                "status": status,
+                "error": f"job `{job_label}`: PASS log contains unsettled RCH completion marker",
+                "log_bytes": None,
+            }
+        if not facts["has_remote_exit_nonzero"] or int(receipt["exit_code"]) == 0:
+            return {
+                "ok": False,
+                "stale": False,
+                "job_label": job_label,
+                "status": status,
+                "error": f"job `{job_label}`: unsettled log without finished nonzero exit cannot carry a receipt",
+                "log_bytes": None,
+            }
+    if (
+        int(receipt["passed"]) != facts["passed"]
+        or int(receipt["failed"]) != facts["failed"]
+        or int(receipt["ignored"]) != facts["ignored"]
+    ):
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": (
+                f"job `{job_label}`: receipt counts (passed={receipt['passed']}, failed={receipt['failed']}, "
+                f"ignored={receipt['ignored']}) differ from log (passed={facts['passed']}, "
+                f"failed={facts['failed']}, ignored={facts['ignored']})"
+            ),
+            "log_bytes": None,
+        }
+    if step in REMOTE_STEPS and facts["workers"] and receipt["worker"] not in facts["workers"]:
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": f"job `{job_label}`: receipt worker `{receipt['worker']}` not witnessed in log ({facts['workers']})",
+            "log_bytes": None,
+        }
+    if status == "KILLED" and not is_killed_run(int(receipt["exit_code"]), log_bytes):
+        return {
+            "ok": False,
+            "stale": False,
+            "job_label": job_label,
+            "status": status,
+            "error": f"job `{job_label}`: KILLED receipt lacks exit_code=137 or 'No space left on device'",
+            "log_bytes": None,
+        }
+    if status == "PASS":
+        why = _check_pass_witness(
+            facts,
+            step=step,
+            job_label=job_label,
+            exit_code=int(receipt["exit_code"]),
+            rch_env=receipt["rch_env"],
+        )
+        if why is not None:
+            return {
+                "ok": False,
+                "stale": False,
+                "job_label": job_label,
+                "status": status,
+                "error": f"job `{job_label}`: PASS witness failed ({why})",
+                "log_bytes": None,
+            }
+        ref_now = now if now is not None else utc_now()
+        age_secs = (ref_now - finish_dt).total_seconds()
+        if age_secs > pass_ttl_seconds:
+            return {
+                "ok": False,
+                "stale": True,
+                "job_label": job_label,
+                "status": status,
+                "error": (
+                    f"job `{job_label}`: PASS receipt expired ({int(age_secs)}s > {pass_ttl_seconds}s TTL; "
+                    f"finished {receipt['finished']})"
+                ),
+                "log_bytes": log_bytes,
+            }
+    # FAIL and KILLED receipts NEVER expire for their commit!
+    return {
+        "ok": True,
+        "stale": False,
+        "job_label": job_label,
+        "status": status,
+        "error": None,
+        "log_bytes": log_bytes,
+    }
+
+
+def order_jobs_from_cursor(
+    job_labels: list[str],
+    last_attempted: str | None,
+    tried_in_last_visit: list[str] | None = None,
+) -> list[str]:
+    """Start after `last_attempted` and wrap around, prioritizing jobs not tried in the previous visit."""
+    if last_attempted and last_attempted in job_labels:
+        idx = job_labels.index(last_attempted)
+        rotated = job_labels[idx + 1 :] + job_labels[: idx + 1]
+    else:
+        rotated = list(job_labels)
+    if not tried_in_last_visit:
+        return rotated
+    tried_set = set(tried_in_last_visit)
+    untried = [lbl for lbl in rotated if lbl not in tried_set]
+    tried = [lbl for lbl in rotated if lbl in tried_set]
+    return untried + tried
+
+
+def merge_job_receipts(
+    receipts: list[dict[str, Any]],
+    *,
+    logs_dir: Path,
+    expected_jobs: list[tuple[str, str]],
+    expected_tree: str,
+    expected_toolchain: str,
+    expected_target_triple: str,
+    expected_check_blob: str,
+    expected_commit: str | None = None,
+    step: str = "test",
+    now: datetime.datetime | None = None,
+    fresh: bool = False,
+    active_run_id: str | None = None,
+    ignore_pass_before: datetime.datetime | None = None,
+    test_list_text: str | None = None,
+    refused_count: int = 0,
+    pass_ttl_seconds: int = PASS_RECEIPT_TTL_SECONDS,
+) -> dict[str, Any]:
+    """CALM/LVar order-free set-union receipt merge (fa-r8zg.52).
+
+    Merging two sets of receipts is their set union (deduplicated by `receipt_digest`).
+    Per-job verdict is a pure function of the union:
+      1. any valid FAIL -> FAIL (never expires; never ignored by --fresh)
+      2. otherwise any valid KILLED that no valid PASS names in `repeats_killed` -> KILLED (counts as failure)
+      3. otherwise any valid PASS younger than 72h (matching `active_run_id` when set) -> PASS
+      4. otherwise -> MISSING (UNRUN)
+    """
+    expected_map = {label: fp for label, fp in expected_jobs}
+    expected_order = [label for label, _ in expected_jobs]
+
+    errors_set: set[str] = set()
+    stale_by_job: dict[str, dict[str, dict[str, Any]]] = {label: {} for label in expected_order}
+    # All authenticated non-stale PASS receipts (including from earlier runs) can answer
+    # KILLED receipts they name via `repeats_killed`, while only `valid_pass` (matching
+    # `active_run_id` / `ignore_pass_before`) counts as a PASS of the current run.
+    all_auth_pass: dict[str, dict[str, tuple[dict[str, Any], bytes]]] = {
+        label: {} for label in expected_order
+    }
+    valid_pass: dict[str, dict[str, tuple[dict[str, Any], bytes]]] = {
+        label: {} for label in expected_order
+    }
+    valid_fail: dict[str, dict[str, tuple[dict[str, Any], bytes]]] = {
+        label: {} for label in expected_order
+    }
+    valid_killed: dict[str, dict[str, tuple[dict[str, Any], bytes]]] = {
+        label: {} for label in expected_order
+    }
+
+    for rec in receipts:
+        res = validate_job_receipt(
+            rec,
+            logs_dir=logs_dir,
+            expected_tree=expected_tree,
+            expected_toolchain=expected_toolchain,
+            expected_target_triple=expected_target_triple,
+            expected_check_blob=expected_check_blob,
+            expected_commit=expected_commit,
+            expected_step=step,
+            expected_commands=expected_map,
+            now=now,
+            pass_ttl_seconds=pass_ttl_seconds,
+        )
+        if res["ok"]:
+            label = res["job_label"]
+            rdigest = rec["receipt_digest"]
+            if res["status"] == "FAIL":
+                valid_fail[label][rdigest] = (rec, res["log_bytes"])
+            elif res["status"] == "KILLED":
+                valid_killed[label][rdigest] = (rec, res["log_bytes"])
+            else:
+                all_auth_pass[label][rdigest] = (rec, res["log_bytes"])
+                if active_run_id is not None and rec.get("run_id") != active_run_id:
+                    continue
+                if ignore_pass_before is not None and parse_utc_iso(rec["finished"]) < ignore_pass_before:
+                    continue
+                valid_pass[label][rdigest] = (rec, res["log_bytes"])
+        elif res["stale"] and res["job_label"] in stale_by_job:
+            stale_by_job[res["job_label"]][rec["receipt_digest"]] = rec
+            if res["error"]:
+                errors_set.add(res["error"])
+        else:
+            if res["error"]:
+                errors_set.add(res["error"])
+
+    job_states: dict[str, dict[str, Any]] = {}
+    passed_jobs: list[str] = []
+    failed_jobs: list[str] = []
+    killed_jobs: list[str] = []
+    missing_jobs: list[str] = []
+    stale_jobs: list[str] = []
+    conflicting_jobs: dict[str, dict[str, Any]] = {}
+    repeated_killed: list[dict[str, str]] = []
+    selected_pass_times: list[str] = []
+    all_started_times: list[str] = []
+    all_finished_times: list[str] = []
+    joined_chunks: list[bytes] = []
+
+    for label in expected_order:
+        fails = sorted(
+            valid_fail[label].values(),
+            key=lambda pair: (pair[0]["finished"], pair[0]["receipt_digest"]),
+        )
+        killeds = sorted(
+            valid_killed[label].values(),
+            key=lambda pair: (pair[0]["finished"], pair[0]["receipt_digest"]),
+        )
+        all_passes_sorted = sorted(
+            all_auth_pass[label].values(),
+            key=lambda pair: (pair[0]["finished"], pair[0]["receipt_digest"]),
+        )
+        passes = sorted(
+            valid_pass[label].values(),
+            key=lambda pair: (pair[0]["finished"], pair[0]["receipt_digest"]),
+        )
+        stales = sorted(
+            stale_by_job[label].values(),
+            key=lambda r: (r["finished"], r["receipt_digest"]),
+        )
+        killed_by_digest = {rec["receipt_digest"]: rec for rec, _ in killeds}
+
+        # Every `repeats_killed` reference on an authenticated PASS receipt answers those kills
+        # even across `--fresh` run ids (a fresh run re-runs the job without reviving answered kills).
+        covered_killed_digests: dict[str, tuple[dict[str, Any], bytes]] = {}
+        for p_rec, p_log in all_passes_sorted:
+            for k_dig in p_rec.get("repeats_killed", []):
+                if k_dig not in killed_by_digest:
+                    errors_set.add(
+                        f"job `{label}`: PASS receipt {p_rec['receipt_digest'][:12]} names unknown KILLED receipt {k_dig[:12]}"
+                    )
+                else:
+                    if k_dig not in covered_killed_digests:
+                        covered_killed_digests[k_dig] = (p_rec, p_log)
+
+        unrepeated_killeds = [
+            (k_rec, k_log)
+            for k_rec, k_log in killeds
+            if k_rec["receipt_digest"] not in covered_killed_digests
+        ]
+
+        if fails:
+            chosen_rec, chosen_log = fails[0]
+            failed_jobs.append(label)
+            all_started_times.append(chosen_rec["started"])
+            all_finished_times.append(chosen_rec["finished"])
+            entry: dict[str, Any] = {
+                "status": "FAIL",
+                "receipt_digest": chosen_rec["receipt_digest"],
+                "log_digest": chosen_rec["log_digest"],
+                "worker": chosen_rec["worker"],
+                "started": chosen_rec["started"],
+                "finished": chosen_rec["finished"],
+                "exit_code": chosen_rec["exit_code"],
+                "passed": chosen_rec["passed"],
+                "failed": chosen_rec["failed"],
+                "ignored": chosen_rec["ignored"],
+            }
+            if passes:
+                pass_rec = passes[0][0]
+                entry["conflicting_pass"] = {
+                    "receipt_digest": pass_rec["receipt_digest"],
+                    "worker": pass_rec["worker"],
+                    "finished": pass_rec["finished"],
+                }
+                conflicting_jobs[label] = {
+                    "fail": {
+                        "receipt_digest": chosen_rec["receipt_digest"],
+                        "worker": chosen_rec["worker"],
+                        "finished": chosen_rec["finished"],
+                        "exit_code": chosen_rec["exit_code"],
+                    },
+                    "pass": {
+                        "receipt_digest": pass_rec["receipt_digest"],
+                        "worker": pass_rec["worker"],
+                        "finished": pass_rec["finished"],
+                    },
+                }
+            job_states[label] = entry
+            header = (
+                f"==== {step} job {label}: {' '.join(chosen_rec['command'])} "
+                f"(exit {chosen_rec['exit_code']}, receipt {chosen_rec['receipt_digest'][:16]})\n"
+            ).encode("utf-8")
+            joined_chunks.append(header + chosen_log)
+        elif unrepeated_killeds:
+            chosen_rec, chosen_log = unrepeated_killeds[0]
+            killed_jobs.append(label)
+            all_started_times.append(chosen_rec["started"])
+            all_finished_times.append(chosen_rec["finished"])
+            job_states[label] = {
+                "status": "KILLED",
+                "receipt_digest": chosen_rec["receipt_digest"],
+                "killed_digests": [k_rec["receipt_digest"] for k_rec, _ in unrepeated_killeds],
+                "log_digest": chosen_rec["log_digest"],
+                "worker": chosen_rec["worker"],
+                "started": chosen_rec["started"],
+                "finished": chosen_rec["finished"],
+                "exit_code": chosen_rec["exit_code"],
+                "passed": chosen_rec["passed"],
+                "failed": chosen_rec["failed"],
+                "ignored": chosen_rec["ignored"],
+            }
+            header = (
+                f"==== {step} job {label}: {' '.join(chosen_rec['command'])} "
+                f"(exit {chosen_rec['exit_code']}, killed receipt {chosen_rec['receipt_digest'][:16]})\n"
+            ).encode("utf-8")
+            joined_chunks.append(header + chosen_log)
+        elif not fresh and passes:
+            # Prefer a PASS that explicitly names repeated KILLED receipts if any KILLED existed.
+            if killeds:
+                repeating = [pair for pair in passes if pair[0].get("repeats_killed")]
+                chosen_rec, chosen_log = repeating[0] if repeating else passes[0]
+                for k_rec, _ in killeds:
+                    p_rec = covered_killed_digests[k_rec["receipt_digest"]][0]
+                    repeated_killed.append(
+                        {
+                            "step": step,
+                            "job_label": label,
+                            "killed_receipt": k_rec["receipt_digest"],
+                            "pass_receipt": p_rec["receipt_digest"],
+                            "reason": p_rec["rerun_reason"],
+                        }
+                    )
+            else:
+                chosen_rec, chosen_log = passes[0]
+            passed_jobs.append(label)
+            selected_pass_times.append(chosen_rec["finished"])
+            all_started_times.append(chosen_rec["started"])
+            all_finished_times.append(chosen_rec["finished"])
+            job_states[label] = {
+                "status": "PASS",
+                "receipt_digest": chosen_rec["receipt_digest"],
+                "log_digest": chosen_rec["log_digest"],
+                "worker": chosen_rec["worker"],
+                "started": chosen_rec["started"],
+                "finished": chosen_rec["finished"],
+                "exit_code": chosen_rec["exit_code"],
+                "passed": chosen_rec["passed"],
+                "failed": chosen_rec["failed"],
+                "ignored": chosen_rec["ignored"],
+            }
+            if chosen_rec.get("repeats_killed"):
+                job_states[label]["repeats_killed"] = chosen_rec["repeats_killed"]
+                job_states[label]["rerun_reason"] = chosen_rec["rerun_reason"]
+            header = (
+                f"==== {step} job {label}: {' '.join(chosen_rec['command'])} "
+                f"(exit {chosen_rec['exit_code']}, receipt {chosen_rec['receipt_digest'][:16]})\n"
+            ).encode("utf-8")
+            joined_chunks.append(header + chosen_log)
+        else:
+            missing_jobs.append(label)
+            reason = "fresh" if (fresh and passes) else ("stale" if stales else "missing")
+            if stales and not fresh:
+                stale_jobs.append(label)
+            job_states[label] = {
+                "status": "MISSING",
+                "reason": reason,
+            }
+
+    joined_bytes = b"".join(joined_chunks)
+    inventory_error: str | None = None
+    if (
+        step == "test"
+        and not failed_jobs
+        and not killed_jobs
+        and not missing_jobs
+        and not errors_set
+    ):
+        total_step_passed = sum(int(job_states[lbl].get("passed", 0)) for lbl in passed_jobs)
+        if total_step_passed <= 0:
+            errors_set.add("test step executed 0 passed tests in total")
+        elif test_list_text is not None:
+            listed = collections.Counter(LOCAL_PROOF_LISTED_RE.findall(test_list_text))
+            executed = collections.Counter(
+                LOCAL_PROOF_EXECUTED_RE.findall(joined_bytes.decode("utf-8", errors="replace"))
+            )
+            if not listed:
+                inventory_error = "test-list inventory is empty"
+                errors_set.add(inventory_error)
+            elif listed != executed:
+                missing_inv = sorted((listed - executed).elements())
+                extra_inv = sorted((executed - listed).elements())
+                inventory_error = (
+                    f"listed/executed test inventories differ "
+                    f"(missing={len(missing_inv)} first={missing_inv[:5]}, "
+                    f"extra={len(extra_inv)} first={extra_inv[:5]})"
+                )
+                errors_set.add(inventory_error)
+
+    oldest_pass = min(selected_pass_times) if selected_pass_times else "none"
+    earliest_started = min(all_started_times) if all_started_times else "none"
+    latest_finished = max(all_finished_times) if all_finished_times else "none"
+    errors = sorted(errors_set)
+    if failed_jobs or killed_jobs or inventory_error is not None:
+        overall = "FAIL"
+    elif missing_jobs or errors:
+        overall = "UNRUN"
+    else:
+        overall = "PASS"
+
+    progress_line = (
+        f"job-receipts progress ({step}): finished={len(passed_jobs) + len(failed_jobs) + len(killed_jobs)} "
+        f"passed={len(passed_jobs)} failed={len(failed_jobs)} killed={len(killed_jobs)} "
+        f"missing={len(missing_jobs)} refused={refused_count} oldest_receipt={oldest_pass}"
+    )
+    return {
+        "schema_version": JOB_RECEIPT_SCHEMA_VERSION,
+        "step": step,
+        "status": overall,
+        "total_jobs": len(expected_order),
+        "finished_count": len(passed_jobs) + len(failed_jobs) + len(killed_jobs),
+        "passed_count": len(passed_jobs),
+        "failed_count": len(failed_jobs),
+        "killed_count": len(killed_jobs),
+        "missing_count": len(missing_jobs),
+        "stale_count": len(stale_jobs),
+        "refused_count": int(refused_count),
+        "oldest_pass_receipt": oldest_pass,
+        "earliest_started": earliest_started,
+        "latest_finished": latest_finished,
+        "passed_jobs": passed_jobs,
+        "failed_jobs": failed_jobs,
+        "killed_jobs": killed_jobs,
+        "missing_jobs": missing_jobs,
+        "stale_jobs": stale_jobs,
+        "conflicting_jobs": conflicting_jobs,
+        "repeated_killed": repeated_killed,
+        "errors": errors,
+        "jobs": job_states,
+        "joined_log_digest": sha256_hex(joined_bytes),
+        "joined_log": joined_bytes.decode("utf-8", errors="replace"),
+        "progress_line": progress_line,
+    }
+
+
+def _load_expected_jobs_file(path: Path) -> list[tuple[str, str]]:
+    """Load JSON list of {"job_label", "command_fingerprint"} or {"step", "job_label", "command", "rch_env"}."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    out: list[tuple[str, str]] = []
+    for item in raw:
+        label = item["job_label"]
+        fp = item.get("command_fingerprint")
+        if not fp:
+            fp = job_command_fingerprint(
+                item["step"], label, item["command"], item.get("rch_env", {})
+            )
+        out.append((label, fp))
+    return out
+
+
+def cmd_receipt_run(args: argparse.Namespace) -> int:
+    store_dir = Path(args.store_dir)
+    now_dt = parse_utc_iso(args.now) if args.now else utc_now()
+    try:
+        if args.show:
+            data = load_run_file(store_dir, now=now_dt, check_expiry=not args.allow_expired)
+            if data is None:
+                return 1
+            sys.stdout.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+            return 0
+        data = init_or_load_run_file(
+            store_dir,
+            commit=args.commit,
+            tree=args.tree,
+            check_script_blob=args.check_script_blob,
+            toolchain=args.toolchain,
+            target_triple=args.target_triple,
+            fresh=args.fresh,
+            now=now_dt,
+        )
+    except ValueError as exc:
+        print(f"receipt-run: {exc}", file=sys.stderr)
+        return 2
+    sys.stdout.write(json.dumps(data, indent=2, sort_keys=True) + "\n")
+    return 0
+
+
+def cmd_receipt_write(args: argparse.Namespace) -> int:
+    command = json.loads(args.command_json)
+    rch_env = json.loads(args.rch_env_json)
+    log_bytes = Path(args.log_file).read_bytes()
+    repeats = [d for d in (args.repeats_killed or []) if d]
+    receipt = build_job_receipt(
+        step=args.step,
+        job_label=args.job_label,
+        status=args.status,
+        commit=args.commit,
+        tree=args.tree,
+        command=command,
+        rch_env=rch_env,
+        check_script_blob=args.check_script_blob,
+        toolchain=args.toolchain,
+        target_triple=args.target_triple,
+        started=args.started,
+        finished=args.finished,
+        duration_secs=args.duration_secs,
+        exit_code=args.exit_code,
+        log_bytes=log_bytes,
+        worker=args.worker or None,
+        visit=args.visit,
+        attempt=args.attempt,
+        run_id=args.run_id or None,
+        repeats_killed=repeats or None,
+        rerun_reason=args.rerun_reason or None,
+    )
+    path = write_job_receipt(Path(args.store_dir), receipt, log_bytes)
+    sys.stdout.write(
+        json.dumps(
+            {
+                "receipt_path": str(path),
+                "receipt_digest": receipt["receipt_digest"],
+                "log_digest": receipt["log_digest"],
+                "status": receipt["status"],
+                "worker": receipt["worker"],
+                "passed": receipt["passed"],
+                "failed": receipt["failed"],
+                "ignored": receipt["ignored"],
+            },
+            sort_keys=True,
+        )
+        + "\n"
+    )
+    return 0
+
+
+def cmd_receipt_status(args: argparse.Namespace) -> int:
+    store_root = receipts_store_root(Path(args.store_dir), args.tree)
+    step_dir = store_root / "receipts" / _safe_filename_component(args.step)
+    receipts = load_receipts_from_dir(step_dir)
+    expected_jobs = _load_expected_jobs_file(Path(args.expected_jobs))
+    now_dt = parse_utc_iso(args.now) if args.now else utc_now()
+    ignore_before_dt = (
+        parse_utc_iso(args.ignore_pass_before) if args.ignore_pass_before else None
+    )
+    test_list_text = (
+        Path(args.test_list).read_text(encoding="utf-8", errors="replace")
+        if args.test_list
+        else None
+    )
+    merged = merge_job_receipts(
+        receipts,
+        logs_dir=store_root / "logs",
+        expected_jobs=expected_jobs,
+        expected_tree=args.tree,
+        expected_toolchain=args.toolchain,
+        expected_target_triple=args.target_triple,
+        expected_check_blob=args.check_script_blob,
+        expected_commit=args.commit or None,
+        step=args.step,
+        now=now_dt,
+        fresh=args.fresh,
+        active_run_id=args.active_run_id or None,
+        ignore_pass_before=ignore_before_dt,
+        test_list_text=test_list_text,
+        refused_count=args.refused_count,
+    )
+    if args.write_log:
+        Path(args.write_log).write_text(merged["joined_log"], encoding="utf-8")
+    if args.pending_out:
+        cur = update_step_cursor(store_root, args.step)
+        ordered = order_jobs_from_cursor(
+            [lbl for lbl, _ in expected_jobs],
+            cur.get("last_attempted"),
+            cur.get("tried_in_visit"),
+        )
+        if args.fresh:
+            pending = ordered
+        else:
+            missing_set = set(merged["missing_jobs"])
+            pending = [lbl for lbl in ordered if lbl in missing_set]
+        Path(args.pending_out).write_text(
+            "\n".join(pending) + ("\n" if pending else ""), encoding="utf-8"
+        )
+    summary = {k: v for k, v in merged.items() if k != "joined_log"}
+    sys.stdout.write(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    if merged["status"] == "PASS":
+        return 0
+    if merged["status"] == "FAIL":
+        return 1
+    return 2
+
+
+def cmd_receipt_cursor(args: argparse.Namespace) -> int:
+    store_root = receipts_store_root(Path(args.store_dir), args.tree)
+    state = update_step_cursor(
+        store_root,
+        args.step,
+        bump_visit=args.bump_visit,
+        set_last=args.set_last,
+        record_tried=args.record_tried,
+        clear_tried=args.clear_tried,
+    )
+    sys.stdout.write(json.dumps(state, sort_keys=True) + "\n")
+    return 0
+
+
+def cmd_receipt_verify_dir(args: argparse.Namespace) -> int:
+    """Verify every receipt and run.json kept inside a proof bundle's job-receipts directory.
+
+    Recomputes every log digest, completion marker, inverse-mutation witness, and test
+    count directly from the kept log bytes (never trusting the receipt's own counts).
+    """
+    bundle_dir = Path(args.receipts_root)
+    errors: list[str] = []
+
+    # Reject unexpected files inside job-receipts/.
+    for path in sorted(bundle_dir.rglob("*")):
+        if path.is_dir():
+            continue
+        rel = path.relative_to(bundle_dir)
+        parts = rel.parts
+        if rel == Path("run.json"):
+            continue
+        if len(parts) == 2 and parts[0] == "logs" and path.suffix == ".log":
+            continue
+        if len(parts) == 3 and parts[0] == "receipts" and path.suffix == ".json":
+            continue
+        errors.append(f"unexpected file inside job-receipts: {rel}")
+
+    run_path = bundle_dir / "run.json"
+    active_run_id: str | None = None
+    if run_path.is_file():
+        try:
+            run_data = load_run_file(bundle_dir)
+            assert run_data is not None
+            if args.commit and run_data.get("commit") != args.commit:
+                errors.append(
+                    f"run.json commit {run_data.get('commit')} != proof commit {args.commit}"
+                )
+            if run_data.get("tree") != args.tree:
+                errors.append(
+                    f"run.json tree {run_data.get('tree')} != proof tree {args.tree}"
+                )
+            if run_data.get("check_script_blob") != args.check_script_blob:
+                errors.append("run.json check_script_blob != proof check_script_blob")
+            if run_data.get("toolchain") != args.toolchain:
+                errors.append("run.json toolchain != proof toolchain")
+            if run_data.get("target_triple") != args.target_triple:
+                errors.append("run.json target_triple != proof target_triple")
+            active_run_id = run_data.get("active_run_id")
+        except Exception as exc:
+            errors.append(f"invalid run.json: {exc}")
+
+    receipts = load_receipts_from_dir(bundle_dir / "receipts", recursive=True)
+    logs_dir = bundle_dir / "logs"
+    now_dt = parse_utc_iso(args.now) if args.now else utc_now()
+    oldest_pass: str | None = None
+    fail_seen = False
+    killed_by_key: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
+    pass_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    step_windows: dict[str, dict[str, str]] = {}
+
+    for rec in receipts:
+        res = validate_job_receipt(
+            rec,
+            logs_dir=logs_dir,
+            expected_tree=args.tree,
+            expected_toolchain=args.toolchain,
+            expected_target_triple=args.target_triple,
+            expected_check_blob=args.check_script_blob,
+            expected_commit=args.commit or None,
+            now=now_dt,
+        )
+        if not res["ok"]:
+            errors.append(res["error"] or f"job `{res['job_label']}` failed verification")
+            continue
+        step_name = rec["step"]
+        win = step_windows.setdefault(
+            step_name, {"earliest_started": rec["started"], "latest_finished": rec["finished"]}
+        )
+        if rec["started"] < win["earliest_started"]:
+            win["earliest_started"] = rec["started"]
+        if rec["finished"] > win["latest_finished"]:
+            win["latest_finished"] = rec["finished"]
+        key = (step_name, rec["job_label"])
+        if res["status"] == "FAIL":
+            fail_seen = True
+        elif res["status"] == "KILLED":
+            killed_by_key.setdefault(key, {})[rec["receipt_digest"]] = rec
+        elif res["status"] == "PASS":
+            if active_run_id is None or rec.get("run_id") == active_run_id:
+                pass_by_key.setdefault(key, []).append(rec)
+                fin = rec["finished"]
+                if oldest_pass is None or fin < oldest_pass:
+                    oldest_pass = fin
+
+    repeated_killed: list[dict[str, str]] = []
+    unrepeated_killed = False
+    for key, k_map in sorted(killed_by_key.items()):
+        step_name, job_label = key
+        p_list = sorted(
+            pass_by_key.get(key, []),
+            key=lambda r: (r["finished"], r["receipt_digest"]),
+        )
+        for k_dig, k_rec in sorted(k_map.items()):
+            repeater = next(
+                (p for p in p_list if k_dig in p.get("repeats_killed", [])),
+                None,
+            )
+            if repeater is None:
+                unrepeated_killed = True
+                errors.append(
+                    f"job `{job_label}` ({step_name}): KILLED receipt {k_dig[:12]} has no named repeat PASS receipt"
+                )
+            else:
+                repeated_killed.append(
+                    {
+                        "step": step_name,
+                        "job_label": job_label,
+                        "killed_receipt": k_dig,
+                        "pass_receipt": repeater["receipt_digest"],
+                        "reason": repeater["rerun_reason"],
+                    }
+                )
+    for key, p_list in sorted(pass_by_key.items()):
+        k_map = killed_by_key.get(key, {})
+        for p in p_list:
+            for k_dig in p.get("repeats_killed", []):
+                if k_dig not in k_map:
+                    errors.append(
+                        f"job `{key[1]}` ({key[0]}): PASS receipt {p['receipt_digest'][:12]} names missing KILLED receipt {k_dig[:12]}"
+                    )
+
+    result = {
+        "status": "FAIL" if (errors or fail_seen or unrepeated_killed) else "PASS",
+        "receipt_count": len(receipts),
+        "fail_seen": fail_seen,
+        "unrepeated_killed": unrepeated_killed,
+        "oldest_pass_receipt": oldest_pass or "none",
+        "repeated_killed": repeated_killed,
+        "step_windows": step_windows,
+        "errors": sorted(set(errors)),
+    }
+    sys.stdout.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    return 0 if result["status"] == "PASS" else 1
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Graham LPT test shard planner & set-cover verifier")
+    parser = argparse.ArgumentParser(
+        description="Graham LPT test shard planner, set-cover verifier, and per-job receipts"
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     p_plan = sub.add_parser("plan", help="Generate deterministic Graham LPT test shard plan")
@@ -764,10 +2437,92 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_verify.add_argument("shard_dirs", nargs="+", help="Shard proof bundle directories")
 
+    p_run = sub.add_parser("receipt-run", help="Initialize, load, or refresh a frozen run.json file")
+    p_run.add_argument("--store-dir", required=True)
+    p_run.add_argument("--show", action="store_true")
+    p_run.add_argument("--fresh", action="store_true")
+    p_run.add_argument("--allow-expired", action="store_true")
+    p_run.add_argument("--now", default="")
+    p_run.add_argument("--commit", default="")
+    p_run.add_argument("--tree", default="")
+    p_run.add_argument("--check-script-blob", default="")
+    p_run.add_argument("--toolchain", default="")
+    p_run.add_argument("--target-triple", default="")
+
+    p_rw = sub.add_parser("receipt-write", help="Persist a verified per-job receipt and log")
+    p_rw.add_argument("--store-dir", required=True)
+    p_rw.add_argument("--step", required=True)
+    p_rw.add_argument("--job-label", required=True)
+    p_rw.add_argument("--status", required=True, choices=["PASS", "FAIL", "KILLED"])
+    p_rw.add_argument("--commit", required=True)
+    p_rw.add_argument("--tree", required=True)
+    p_rw.add_argument("--command-json", required=True)
+    p_rw.add_argument("--rch-env-json", required=True)
+    p_rw.add_argument("--check-script-blob", required=True)
+    p_rw.add_argument("--toolchain", required=True)
+    p_rw.add_argument("--target-triple", required=True)
+    p_rw.add_argument("--started", required=True)
+    p_rw.add_argument("--finished", required=True)
+    p_rw.add_argument("--duration-secs", required=True, type=int)
+    p_rw.add_argument("--exit-code", required=True, type=int)
+    p_rw.add_argument("--log-file", required=True)
+    p_rw.add_argument("--worker", default="")
+    p_rw.add_argument("--visit", type=int, default=None)
+    p_rw.add_argument("--attempt", type=int, default=None)
+    p_rw.add_argument("--run-id", default="")
+    p_rw.add_argument("--repeats-killed", action="append", default=[])
+    p_rw.add_argument("--rerun-reason", default="")
+
+    p_rs = sub.add_parser("receipt-status", help="Merge per-job receipts and emit status/queue/log")
+    p_rs.add_argument("--store-dir", required=True)
+    p_rs.add_argument("--step", required=True)
+    p_rs.add_argument("--commit", default="")
+    p_rs.add_argument("--tree", required=True)
+    p_rs.add_argument("--toolchain", required=True)
+    p_rs.add_argument("--target-triple", required=True)
+    p_rs.add_argument("--check-script-blob", required=True)
+    p_rs.add_argument("--expected-jobs", required=True)
+    p_rs.add_argument("--now", default="")
+    p_rs.add_argument("--fresh", action="store_true")
+    p_rs.add_argument("--active-run-id", default="")
+    p_rs.add_argument("--ignore-pass-before", default="")
+    p_rs.add_argument("--test-list", default="")
+    p_rs.add_argument("--refused-count", type=int, default=0)
+    p_rs.add_argument("--write-log", default="")
+    p_rs.add_argument("--pending-out", default="")
+
+    p_rc = sub.add_parser("receipt-cursor", help="Read or advance wrap-around visit cursor")
+    p_rc.add_argument("--store-dir", required=True)
+    p_rc.add_argument("--tree", default="")
+    p_rc.add_argument("--step", required=True)
+    p_rc.add_argument("--bump-visit", action="store_true")
+    p_rc.add_argument("--set-last", default=None)
+    p_rc.add_argument("--record-tried", default=None)
+    p_rc.add_argument("--clear-tried", action="store_true")
+
+    p_rv = sub.add_parser("receipt-verify-dir", help="Verify retained job-receipts inside a proof")
+    p_rv.add_argument("--receipts-root", required=True)
+    p_rv.add_argument("--commit", default="")
+    p_rv.add_argument("--tree", required=True)
+    p_rv.add_argument("--toolchain", required=True)
+    p_rv.add_argument("--target-triple", required=True)
+    p_rv.add_argument("--check-script-blob", required=True)
+    p_rv.add_argument("--now", default="")
+
     args = parser.parse_args(argv)
     if args.cmd == "plan":
         return cmd_plan(args)
-    return cmd_verify_cover(args)
+    if args.cmd == "verify-cover":
+        return cmd_verify_cover(args)
+    if args.cmd == "receipt-run":
+        return cmd_receipt_run(args)
+    if args.cmd == "receipt-write":
+        return cmd_receipt_write(args)
+    if args.cmd == "receipt-status":
+        return cmd_receipt_status(args)
+    if args.cmd == "receipt-cursor":
+        return cmd_receipt_cursor(args)
+    return cmd_receipt_verify_dir(args)
 
 
 if __name__ == "__main__":

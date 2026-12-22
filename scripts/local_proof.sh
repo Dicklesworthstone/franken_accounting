@@ -33,11 +33,15 @@ fail() {
 
 output=""
 resume_from=""
+receipts_dir="${CHECK_JOB_RECEIPTS_DIR:-}"
+rerun_killed=""
+rerun_reason=""
 shards=""
 shard_index=""
 shard_plan=""
 publish_note=0
 push_note=0
+fresh_run=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --output)
@@ -49,6 +53,25 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || fail "--resume-from requires a directory"
       resume_from="$2"
       shift 2
+      ;;
+    --receipts-dir)
+      [ "$#" -ge 2 ] || fail "--receipts-dir requires a directory"
+      receipts_dir="$2"
+      shift 2
+      ;;
+    --rerun-killed)
+      [ "$#" -ge 2 ] || fail "--rerun-killed requires a job label"
+      rerun_killed="$2"
+      shift 2
+      ;;
+    --reason)
+      [ "$#" -ge 2 ] || fail "--reason requires text"
+      rerun_reason="$2"
+      shift 2
+      ;;
+    --fresh)
+      fresh_run=1
+      shift
       ;;
     --shards)
       [ "$#" -ge 2 ] || fail "--shards requires an integer >= 1"
@@ -99,19 +122,36 @@ if [ -f scripts/gate_workers.conf ]; then
   . scripts/gate_workers.conf
 fi
 
-before_commit="$(git rev-parse --verify HEAD)"
-before_tree="$(git rev-parse --verify "${before_commit}^{tree}")"
-check_script_path="scripts/check.sh"
-check_script_blob="$(git rev-parse --verify "${before_commit}:${check_script_path}")" \
-  || fail "$check_script_path is not tracked by $before_commit"
-short_sha="$(printf '%s' "$before_commit" | cut -c1-12)"
-ref_name="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || printf 'detached')"
-before_status="$(git status --porcelain=v1 --untracked-files=all)" \
-  || fail "could not capture the initial worktree state"
-[ -z "$before_status" ] || {
-  printf '%s\n' "$before_status" >&2
-  fail "proof runs require a clean worktree"
-}
+frozen_run=0
+if [ -n "$receipts_dir" ] && [ -f "$receipts_dir/run.json" ]; then
+  # Later visit / proof assembly: read the frozen commit from run.json, never from HEAD,
+  # and require no clean checkout (fa-r8zg.52).
+  frozen_run=1
+  run_meta="$(python3 -B "$root/scripts/test_shard_plan.py" receipt-run --store-dir "$receipts_dir" --show)" \
+    || fail "invalid run file at $receipts_dir/run.json"
+  before_commit="$(printf '%s' "$run_meta" | python3 -B -c 'import json,sys; print(json.load(sys.stdin)["commit"])')"
+  before_tree="$(printf '%s' "$run_meta" | python3 -B -c 'import json,sys; print(json.load(sys.stdin)["tree"])')"
+  check_script_path="scripts/check.sh"
+  check_script_blob="$(printf '%s' "$run_meta" | python3 -B -c 'import json,sys; print(json.load(sys.stdin)["check_script_blob"])')"
+  short_sha="$(printf '%s' "$before_commit" | cut -c1-12)"
+  ref_name="frozen"
+  before_status=""
+else
+  before_commit="$(git rev-parse --verify HEAD)"
+  before_tree="$(git rev-parse --verify "${before_commit}^{tree}")"
+  check_script_path="scripts/check.sh"
+  check_script_blob="$(git rev-parse --verify "${before_commit}:${check_script_path}")" \
+    || fail "$check_script_path is not tracked by $before_commit"
+  short_sha="$(printf '%s' "$before_commit" | cut -c1-12)"
+  ref_name="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || printf 'detached')"
+  before_status="$(git status --porcelain=v1 --untracked-files=all)" \
+    || fail "could not capture the initial worktree state"
+  [ -z "$before_status" ] || {
+    printf '%s\n' "$before_status" >&2
+    fail "proof runs require a clean worktree"
+  }
+  [ -n "$receipts_dir" ] && frozen_run=1
+fi
 
 if [ -n "$resume_from" ]; then
   [ -d "$resume_from" ] || fail "--resume-from directory does not exist: $resume_from"
@@ -166,7 +206,13 @@ fi
 {
   printf 'git=%s\n' "$(git --version 2>&1)"
   printf 'uname=%s\n' "$(uname -a 2>&1)"
-  if command -v rustc >/dev/null 2>&1; then printf 'rustc=%s\n' "$(rustc --version 2>&1)"; else printf 'rustc=unavailable\n'; fi
+  if command -v rustc >/dev/null 2>&1; then
+    printf 'rustc=%s\n' "$(rustc --version 2>&1)"
+    host_triple="$(rustc -vV 2>/dev/null | sed -n 's/^host: //p' | head -n 1 || true)"
+    [ -n "$host_triple" ] && printf 'target_triple=%s\n' "$host_triple"
+  else
+    printf 'rustc=unavailable\n'
+  fi
   if command -v cargo >/dev/null 2>&1; then printf 'cargo=%s\n' "$(cargo --version 2>&1)"; else printf 'cargo=unavailable\n'; fi
   if command -v br >/dev/null 2>&1; then printf 'br=%s\n' "$(br --version 2>&1)"; else printf 'br=unavailable\n'; fi
   printf 'worktree=%s\n' "$root"
@@ -218,7 +264,13 @@ fi
 
 started_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 t0_epoch="$(date +%s)"
-if bash scripts/check.sh > "$output/check.stdout.log" 2> "$output/check.stderr.log"; then
+check_args=()
+[ -n "$receipts_dir" ] && check_args+=(--receipts-dir "$receipts_dir")
+[ "$fresh_run" -eq 1 ] && check_args+=(--fresh)
+if [ -n "$rerun_killed" ]; then
+  check_args+=(--rerun-killed "$rerun_killed" --reason "$rerun_reason")
+fi
+if bash scripts/check.sh "${check_args[@]}" > "$output/check.stdout.log" 2> "$output/check.stderr.log"; then
   check_exit=0
 else
   check_exit=$?
@@ -226,16 +278,54 @@ fi
 finished_utc="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 t1_epoch="$(date +%s)"
 printf 'wall_seconds=%s\n' "$((t1_epoch - t0_epoch))" >> "$output/tools.txt"
+oldest_receipt="none"
+if [ -f "$output/steps/test.log" ]; then
+  found_oldest="$(sed -n 's/.*oldest_receipt=\([^ ;)]*\).*/\1/p' "$output/steps/test.log" | tail -n 1)"
+  [ -n "$found_oldest" ] && oldest_receipt="$found_oldest"
+fi
+if [ -n "$receipts_dir" ] && [ -d "$receipts_dir" ]; then
+  mkdir -p "$output/job-receipts"
+  [ -f "$receipts_dir/run.json" ] && cp "$receipts_dir/run.json" "$output/job-receipts/run.json"
+  [ -d "$receipts_dir/receipts" ] && cp -R "$receipts_dir/receipts" "$output/job-receipts/receipts"
+  [ -d "$receipts_dir/logs" ] && cp -R "$receipts_dir/logs" "$output/job-receipts/logs"
+  if [ -d "$output/job-receipts/receipts" ]; then
+    proof_tc="$(grep '^rustc=' "$output/tools.txt" | head -n 1 | sed 's/^rustc=//')"
+    proof_tr="$(grep '^target_triple=' "$output/tools.txt" | head -n 1 | sed 's/^target_triple=//')"
+    rv_json="$output/steps/job-receipts-verify.json"
+    python3 -B "$root/scripts/test_shard_plan.py" receipt-verify-dir \
+      --receipts-root "$output/job-receipts" --commit "$before_commit" --tree "$before_tree" \
+      --toolchain "$proof_tc" --target-triple "${proof_tr:-unknown}" \
+      --check-script-blob "$check_script_blob" --now "$finished_utc" >"$rv_json" 2>/dev/null || true
+    if [ -s "$rv_json" ]; then
+      rv_oldest="$(python3 -B -c 'import json,sys; print(json.load(open(sys.argv[1])).get("oldest_pass_receipt","none"))' "$rv_json" 2>/dev/null || echo none)"
+      [ "$rv_oldest" != "none" ] && oldest_receipt="$rv_oldest"
+      python3 -B -c '
+import json, sys
+for item in json.load(open(sys.argv[1])).get("repeated_killed", []):
+    print(f"rerun_killed={item[\"step\"]}:{item[\"job_label\"]} old={item[\"killed_receipt\"]} new={item[\"pass_receipt\"]} reason={item[\"reason\"]}")
+' "$rv_json" >> "$output/tools.txt" 2>/dev/null || true
+    fi
+  fi
+fi
+printf 'oldest_receipt=%s\n' "$oldest_receipt" >> "$output/tools.txt"
 if [ -f "$CHECK_STEP_MANIFEST" ]; then
   while IFS= read -r step_line; do
     [ -n "$step_line" ] && printf 'step_verdict=%s\n' "$step_line" >> "$output/tools.txt"
   done < "$CHECK_STEP_MANIFEST"
 fi
 
-after_commit="$(git rev-parse --verify HEAD)"
-after_tree="$(git rev-parse --verify "${after_commit}^{tree}")"
-after_status="$(git status --porcelain=v1 --untracked-files=all)" \
-  || fail "could not capture the final worktree state"
+if [ "$frozen_run" -eq 1 ]; then
+  # Frozen-commit receipted runs execute remote jobs via --base <commit> --clean-overlay --no-overlay
+  # and local steps from the first clean visit, so worktree movement after the commit is frozen does not void them.
+  after_commit="$before_commit"
+  after_tree="$before_tree"
+  after_status=""
+else
+  after_commit="$(git rev-parse --verify HEAD)"
+  after_tree="$(git rev-parse --verify "${after_commit}^{tree}")"
+  after_status="$(git status --porcelain=v1 --untracked-files=all)" \
+    || fail "could not capture the final worktree state"
+fi
 printf '%s\n' "$after_commit" > "$output/commit-after.txt"
 printf '%s\n' "$after_tree" > "$output/tree-after.txt"
 printf '%s' "$after_status" > "$output/status-after.txt"
@@ -324,6 +414,11 @@ else:
 out = [manifest_text.rstrip("\n")]
 out.append("no_claim_boundary=a PASS note proves the named steps passed on that tree, not product correctness beyond them")
 out.append(f"toolchain={toolchain}")
+oldest_receipt = next((l.removeprefix("oldest_receipt=") for l in tools_lines if l.startswith("oldest_receipt=")), "none")
+out.append(f"oldest_receipt={oldest_receipt}")
+for rk_line in tools_lines:
+    if rk_line.startswith("rerun_killed="):
+        out.append(rk_line)
 out.append(f"proof_sums_sha256={sums_sha256}")
 out.append(f"proof_dir={root.resolve()}")
 out.append(f"test_inventory_digest={test_inv_digest}")

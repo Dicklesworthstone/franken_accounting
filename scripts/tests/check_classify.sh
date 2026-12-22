@@ -47,6 +47,7 @@ STEP_MANIFEST="${CHECK_STEP_MANIFEST:-/dev/null}"
 : >"$STEP_MANIFEST"
 CHECK_TREE_HASH="0123456789abcdef0123456789abcdef01234567"
 CHECK_TOOLCHAIN="rustc 1.100.0-nightly"
+CHECK_JOB_RECEIPTS_DIR="${CHECK_JOB_RECEIPTS_DIR:-}"
 HDR
 sed -n '/^hash_file() {/,/^gate_init /{ /^gate_init /!p; }' "$SOURCE_ROOT/scripts/check.sh" >> "$harness"
 sed -n '/^run_step() {/,/^run_gate() {/{ /^run_gate() {/!p; }' "$SOURCE_ROOT/scripts/check.sh" >> "$harness"
@@ -71,6 +72,8 @@ EOF
     export PATH="$step_dir/bin:$PATH"
     export CHECK_LOG_DIR="$step_dir/logs"
     export CHECK_STEP_MANIFEST="$step_dir/step-verdicts.jsonl"
+    export CHECK_JOB_RECEIPTS_DIR=""
+    export ROOT="$SOURCE_ROOT"
     mkdir -p "$CHECK_LOG_DIR"
     # shellcheck source=../lib/gate_verdict.sh
     . "$SOURCE_ROOT/scripts/lib/gate_verdict.sh"
@@ -112,6 +115,8 @@ EOF
     export PATH="$step_dir/bin:$PATH"
     export CHECK_LOG_DIR="$step_dir/logs"
     export CHECK_STEP_MANIFEST="$step_dir/step-verdicts.jsonl"
+    export CHECK_JOB_RECEIPTS_DIR=""
+    export ROOT="$SOURCE_ROOT"
     mkdir -p "$CHECK_LOG_DIR"
     # shellcheck source=../lib/gate_verdict.sh
     . "$SOURCE_ROOT/scripts/lib/gate_verdict.sh"
@@ -269,7 +274,8 @@ compile_stops_on_unsettled_rch_receipts() {
 #    submissions and child exit. These are protocol fixtures, not Rust tests.
 invoke_test_jobs() {
   local scenario="$1" child_rc
-  local step_dir="$base/jobs-$scenario"
+  local use_receipts="${2:-0}"
+  local step_dir="$base/jobs-${scenario}-r${use_receipts}"
   mkdir -p "$step_dir/bin" "$step_dir/state"
   cat > "$step_dir/bin/rch" <<'EOF'
 #!/usr/bin/env bash
@@ -333,6 +339,12 @@ EOF
     unset RCH_TEST_TIMEOUT_SEC CHECK_TEST_WORKERS
     export CHECK_TEST_ATTEMPTS=3
     export CHECK_STEP_MANIFEST="$step_dir/step-verdicts.jsonl"
+    if [ "$use_receipts" = "1" ]; then
+      export CHECK_JOB_RECEIPTS_DIR="$step_dir/receipts"
+    else
+      export CHECK_JOB_RECEIPTS_DIR=""
+    fi
+    export ROOT="$SOURCE_ROOT"
     mkdir -p "$CHECK_LOG_DIR"
     # shellcheck source=../lib/gate_verdict.sh
     . "$SOURCE_ROOT/scripts/lib/gate_verdict.sh"
@@ -364,7 +376,7 @@ split_test_jobs_compose_one_step() {
   for scenario in pass fail-first refused-once refused-always cap-kill stale lost-after-pass fail-then-lost \
       unconfirmed lost-ack held-source unsettled-success unsettled-failure fail-then-unsettled \
       disk-refused-once disk-monitor-lost; do
-    got="$(invoke_test_jobs "$scenario")"
+    got="$(invoke_test_jobs "$scenario" 0)"
     case "$scenario" in
       # Every job ran once and its output is in the one step log.
       pass) expect="PASS 1 3 3 0" ;;
@@ -372,18 +384,18 @@ split_test_jobs_compose_one_step() {
       fail-first) expect="FAIL 1 3 3 1" ;;
       # A command the offloader never ran is retried; the retry decides.
       refused-once|disk-refused-once) expect="PASS 2 3 4 0" ;;
-      # Exhausted admission stops submission; later jobs remain unexecuted.
+      # Exhausted admission stops immediately without a receipt directory (the way back).
       refused-always) expect="UNRUN 3 1 3 2" ;;
       # A cap kill executed: a failure, never retried.
       cap-kill) expect="FAIL 1 3 3 1" ;;
       # An isolated test that matches nothing fails, so the list cannot rot.
       stale) expect="FAIL 1 3 3 1" ;;
-      # Keep prior output, stop the tail, and preserve a genuine failure.
+      # Losing admission after an earlier job finished stops without receipts; failure still ranks above UNRUN.
       lost-after-pass) expect="UNRUN 1 2 4 2" ;;
       fail-then-lost) expect="FAIL 1 2 4 1" ;;
-      # Exit zero without confirmed completion is still UNRUN.
+      # Exit zero without confirmed completion is UNRUN and stops without receipts.
       unconfirmed) expect="UNRUN 1 1 1 2" ;;
-      # An unsettled execution or source namespace must retain the original job.
+      # An unsettled execution or source namespace must stop immediately and retain the original job.
       lost-ack|held-source|unsettled-success|disk-monitor-lost) expect="UNRUN 1 1 1 2" ;;
       unsettled-failure) expect="FAIL 1 1 1 1" ;;
       # A previous confirmed product failure still dominates the unfinished job.
@@ -394,20 +406,42 @@ split_test_jobs_compose_one_step() {
       failures=$((failures + 1))
     fi
   done
-  local mixed="$base/jobs-fail-then-lost" detail='submission stopped at beta.test.x after 3 attempt(s); 2 of 3 targets attempted, 1 not submitted'
+  # With a receipt directory enabled (fa-r8zg.52), the 4 refusal/unconfirmed scenarios
+  # continue past 1-2 refusals and retain finished job receipts.
+  for scenario in refused-always lost-after-pass fail-then-lost unconfirmed; do
+    got="$(invoke_test_jobs "$scenario" 1)"
+    case "$scenario" in
+      refused-always) expect="UNRUN 3 3 5 2" ;;
+      lost-after-pass) expect="UNRUN 1 3 5 2" ;;
+      fail-then-lost) expect="FAIL 1 3 5 1" ;;
+      unconfirmed) expect="UNRUN 1 3 3 2" ;;
+    esac
+    if [ "$got" != "$expect" ]; then
+      gate_fail "split_test_jobs_compose_one_step (receipts) — scenario $scenario: got '$got', expected '$expect' (status, alpha attempts, job headers, submissions, child exit)"
+      failures=$((failures + 1))
+    fi
+  done
+  local mixed="$base/jobs-fail-then-lost-r0"
   if [ "$(wc -l < "$mixed/step-verdicts.jsonl")" -ne 1 ] \
     || [ "$(grep -Ec '^(PASS|FAIL|UNRUN) test([ (]|$)' "$mixed/stdout.log")" -ne 1 ] \
-    || ! grep '^FAIL test ' "$mixed/stdout.log" | grep -F 'jobs failed: alpha;' | grep -Fq "$detail" \
-    || ! grep -Fq "$detail" "$mixed/logs/test.log"; then
-    gate_fail "split_test_jobs_compose_one_step — mixed execution must report one failed step with both the failed target and the incomplete submission inventory"
+    || ! grep '^FAIL test ' "$mixed/stdout.log" | grep -Fq '1 of 2 jobs failed: alpha' \
+    || ! grep -Fq 'unrun=beta.test.x' "$mixed/logs/test.log"; then
+    gate_fail "split_test_jobs_compose_one_step — mixed execution must report one failed step with both the failed target and missing inventory"
+    return 1
+  fi
+  local mixed_r="$base/jobs-fail-then-lost-r1"
+  if [ "$(wc -l < "$mixed_r/step-verdicts.jsonl")" -ne 1 ] \
+    || ! grep '^FAIL test ' "$mixed_r/stdout.log" | grep -Fq 'jobs failed: alpha' \
+    || ! grep -Fq 'missing=beta.test.x' "$mixed_r/logs/test.log"; then
+    gate_fail "split_test_jobs_compose_one_step (receipts) — mixed execution must report one failed step with both the failed target and missing inventory"
     return 1
   fi
   # Only the isolated command carries its own budget; the others keep the
   # fleet's cap.
   local budgets
-  budgets="$(cut -d' ' -f1 "$base/jobs-pass/state/budgets" | tr '\n' ' ')"
+  budgets="$(cut -d' ' -f1 "$base/jobs-pass-r0/state/budgets" | tr '\n' ' ')"
   if [ "$budgets" != "fleet|exec fleet|exec 4321|exec " ] \
-    || ! grep -q '^4321|.* -- --exact slow$' "$base/jobs-pass/state/budgets"; then
+    || ! grep -q '^4321|.* -- --exact slow$' "$base/jobs-pass-r0/state/budgets"; then
     gate_fail "split_test_jobs_compose_one_step — rch test budgets per command: '$budgets' (want fleet, fleet, then 4321 for the isolated job)"
     return 1
   fi

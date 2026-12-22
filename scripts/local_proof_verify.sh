@@ -178,6 +178,7 @@ def strict_object(pairs):
 
 kv = {}
 steps = []
+note_reruns = []
 # Read the immutable blob selected above. Full inventories exceed per-argument
 # limits, so neither argv nor the environment carries note data.
 # The subprocess context closes its pipe on any
@@ -202,6 +203,8 @@ with note_reader:
                 k, v = raw.split("=", 1)
                 if k == "step_verdict":
                     steps.append(json.loads(v, object_pairs_hook=strict_object))
+                elif k == "rerun_killed":
+                    note_reruns.append(v)
                 else:
                     require(k not in kv, f"duplicate note key: {k}")
                     kv[k] = v
@@ -409,7 +412,7 @@ if [ "$format_version" = 3 ]; then
   retained_inventory="$(cd "$proof" && find . -type f -print | LC_ALL=C sort)" \
     || fail "could not enumerate proof inventory"
   while IFS= read -r file; do
-    case "$file" in ./steps/*|./sources/*) expected_files+=("$file") ;; esac
+    case "$file" in ./steps/*|./sources/*|./job-receipts/*) expected_files+=("$file") ;; esac
   done < <(printf '%s\n' "$retained_inventory")
 fi
 expected_inventory="$(printf '%s\n' "${expected_files[@]}" | LC_ALL=C sort)"
@@ -682,7 +685,16 @@ try:
         require(finished >= started, f"{name}: reversed execution times")
         require(finished <= run_finished, f"{name}: step finished after its proof")
         if "reused_from" not in record:
-            require(started >= run_started, f"{name}: step started before its proof")
+            if started < run_started:
+                # Accept receipts older than the proof ONLY when verified kept receipts exist for this step
+                # inside job-receipts/ (fa-r8zg.52) and started >= commit time.
+                receipts_step_dir = root / "job-receipts" / "receipts" / re.sub(r"[^A-Za-z0-9_.-]+", "_", name).strip("._")
+                require(
+                    (root / "job-receipts").is_dir() and receipts_step_dir.is_dir() and any(receipts_step_dir.glob("*.json")),
+                    f"{name}: step started before its proof",
+                )
+                if repository:
+                    require(started >= committed_at, f"{name}: receipt started before its commit")
         log = root / "steps" / (name + ".log")
         if record["log_digest"] == "none":
             require(record["status"] != "PASS" and not log.exists(), f"{name}: missing PASS log or unbound log")
@@ -767,6 +779,26 @@ except (OSError, ValueError, KeyError, TypeError, ImportError, subprocess.Called
         >/dev/null || fail "retained source proof failed independent verification: $source_id"
     fi
   done < <(printf '%s\n' "$source_ids")
+fi
+
+if [ -d "$proof/job-receipts" ]; then
+  proof_toolchain="$(grep '^rustc=' "$proof/tools.txt" | head -n 1 | sed 's/^rustc=//')"
+  proof_triple="$(grep '^target_triple=' "$proof/tools.txt" | head -n 1 | sed 's/^target_triple=//')"
+  proof_triple="${proof_triple:-$(rustc -vV 2>/dev/null | sed -n 's/^host: //p' | head -n 1 || echo unknown)}"
+  proof_finished="$(grep '^finished_utc=' "$proof/manifest.txt" | head -n 1 | sed 's/^finished_utc=//')"
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+  rv_output="$(python3 -B "$script_dir/test_shard_plan.py" receipt-verify-dir \
+    --receipts-root "$proof/job-receipts" \
+    --commit "$commit" \
+    --tree "$tree" \
+    --toolchain "$proof_toolchain" \
+    --target-triple "$proof_triple" \
+    --check-script-blob "$script_blob" \
+    --now "$proof_finished")" \
+    || fail "retained job-receipts failed independent log recomputation and verification"
+  if [ "$verdict" = pass ] && ! printf '%s' "$rv_output" | grep -q '"status": "PASS"'; then
+    fail "pass proof has non-PASS job-receipts verification"
+  fi
 fi
 
 if [ "$for_resume" -eq 1 ]; then
