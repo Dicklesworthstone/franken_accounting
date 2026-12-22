@@ -86,6 +86,10 @@ name = "consolidated_suite"
 path = "tests/consolidated_suite.rs"
 
 [[test]]
+name = "consolidation_differential"
+path = "tests/consolidation_differential.rs"
+
+[[test]]
 name = "cross_target_determinism"
 path = "tests/cross_target_determinism.rs"
 

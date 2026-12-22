@@ -23,6 +23,8 @@
 
 pub mod admissibility;
 pub mod canon;
+pub mod consolidation;
+pub mod equity;
 pub mod evidence;
 pub mod external_subledger;
 pub mod fx;
@@ -1074,6 +1076,16 @@ pub struct Oracle {
 }
 
 impl Oracle {
+    /// Construct a new journal-posting reference oracle.
+    ///
+    /// **Shared-input limit (bead `fa-r8zg.28`):** `Oracle::new` loads the
+    /// production embedded registry tables (`entry_classes.toml`,
+    /// `admissibility.toml`, `sod_policy.toml`, `units.toml`). A defect in one
+    /// of those registry tables would therefore be shared between production
+    /// and `Oracle`. Independent hand-worked vectors in [`consolidation`] and
+    /// [`equity`] pin their expected law IDs and registry rows explicitly so a
+    /// mutated registry row fails the vectors rather than silently shifting
+    /// both sides.
     pub fn new(calendar: FiscalCalendar) -> Self {
         let classes = EntryClasses::embedded().expect("entry_classes.toml");
         let matrix = Admissibility::embedded(&classes).expect("admissibility.toml");
