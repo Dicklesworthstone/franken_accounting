@@ -30,6 +30,7 @@ fixture="$base/repo"
 mkdir -p "$fixture/scripts/lib" "$fixture/.beads" "$fixture/docs" "$fixture/crates/fa/src"
 
 cp "$source_root/scripts/close_bead.sh" "$fixture/scripts/close_bead.sh"
+cp "$source_root/scripts/acceptance_tests.py" "$fixture/scripts/acceptance_tests.py"
 cp "$source_root/scripts/local_proof.sh" "$fixture/scripts/local_proof.sh"
 cp "$source_root/scripts/local_proof_verify.sh" "$fixture/scripts/local_proof_verify.sh"
 cp "$source_root/scripts/lib/gate_verdict.sh" "$fixture/scripts/lib/gate_verdict.sh"
@@ -723,6 +724,414 @@ PY
   gate_pass "close_bead_selftest::inventory_match_rejects_same_suffix_in_wrong_crate (fa-policy::tests::shared_suffix admits fa-policy and refuses fa-journal)"
 }
 
+# ---------------------------------------------------------------------------
+# fa-r8zg.30 acceptance tests: shared parser, python runner receipts,
+# anti-forgery, readiness resolution, and verdict yield without closing.
+# ---------------------------------------------------------------------------
+
+closer_and_audit_share_one_acceptance_parser() {
+  python3 -B - "$source_root" "$base" <<'PY' || fail "closer_and_audit_share_one_acceptance_parser failed"
+import json
+import pathlib
+import subprocess
+import sys
+
+root = pathlib.Path(sys.argv[1])
+base = pathlib.Path(sys.argv[2])
+sys.path.insert(0, str(root / "scripts"))
+import acceptance_tests as at
+import release_work_graph as rwg
+
+# Confirm no duplicate parser remains in close_bead.sh, stale_claims.sh, or release_work_graph.py.
+for rel in ("scripts/close_bead.sh", "scripts/stale_claims.sh"):
+    src = (root / rel).read_text(encoding="utf-8")
+    assert "def parse_acceptance_block" not in src, f"duplicate parser still in {rel}"
+rwg_src = (root / "scripts/release_work_graph.py").read_text(encoding="utf-8")
+assert "from acceptance_tests import" in rwg_src, "release_work_graph.py must import shared parser"
+
+cases = [
+    ("qualified", "Desc\n\n```acceptance-tests\nfa-journal::foo::bar\n```\n", "tests"),
+    ("unqualified", "Desc\n\n```acceptance-tests\nbare_test_name\n```\n", "invalid"),
+    ("duplicate", "Desc\n\n```acceptance-tests\nfa::a\nfa::a\n```\n", "invalid"),
+    ("comment_only", "Desc\n\n```acceptance-tests\n# comment\n\n```\n", "invalid"),
+    ("none_valid", "Desc\n\n```acceptance-tests\nnone: pure doc update\n```\n", "none"),
+    ("mixed_none", "Desc\n\n```acceptance-tests\nnone: doc\nfa::a\n```\n", "invalid"),
+    ("unclosed", "Desc\n\n```acceptance-tests\nfa::a\n", "invalid"),
+    ("missing", "No fence here.\n", "missing"),
+]
+
+audit_repo = base / "parser-parity-repo"
+(audit_repo / ".beads").mkdir(parents=True, exist_ok=True)
+rows = []
+for name, desc, expected in cases:
+    md = base / "blocks" / f"parity_{name}.md"
+    md.write_text(desc, encoding="utf-8")
+    k_shared, _ = at.parse_acceptance_block_safe(desc)
+    k_rwg, _ = rwg.parse_acceptance_block(desc)
+    k_rwg_norm = "invalid" if k_rwg == "malformed" else k_rwg
+    assert k_shared == expected, f"{name}: shared={k_shared} != {expected}"
+    assert k_rwg_norm == expected, f"{name}: rwg={k_rwg_norm} != {expected}"
+    cp = subprocess.run(
+        ["bash", str(root / "scripts/close_bead.sh"), "--parse-block", str(md), "--repository", str(root)],
+        capture_output=True, text=True,
+    )
+    if expected == "invalid":
+        assert cp.returncode != 0, f"{name}: close_bead accepted invalid block"
+    else:
+        assert cp.returncode == 0, f"{name}: close_bead rejected valid block ({cp.stderr})"
+        assert json.loads(cp.stdout)["kind"] == expected
+    rows.append({"id": f"fa-par-{name}", "status": "open", "title": name, "description": desc})
+
+(audit_repo / ".beads/issues.jsonl").write_text(
+    "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+)
+sp = subprocess.run(
+    ["bash", str(root / "scripts/stale_claims.sh"), "--repository", str(audit_repo), "--check-acceptance-blocks", "--json"],
+    capture_output=True, text=True,
+)
+payload = json.loads(sp.stdout)
+invalid_ids = {x["id"] for x in payload["invalid_acceptance"]}
+missing_ids = {x["id"] for x in payload["missing_acceptance"]}
+expected_invalid = {f"fa-par-{n}" for n, _, e in cases if e == "invalid"}
+expected_missing = {f"fa-par-{n}" for n, _, e in cases if e == "missing"}
+assert invalid_ids == expected_invalid, f"stale_claims invalid={invalid_ids} != {expected_invalid}"
+assert missing_ids == expected_missing, f"stale_claims missing={missing_ids} != {expected_missing}"
+PY
+  gate_pass "close_bead_selftest::closer_and_audit_share_one_acceptance_parser (shared parser verified across close_bead, stale_claims, and release_work_graph)"
+}
+
+python_runner_and_forgery_controls() {
+  local py_repo="$base/py-runner-repo"
+  local py_proof="$base/py-runner-proof"
+  mkdir -p "$py_repo/scripts/lib" "$py_repo/scripts/tests" "$py_repo/.beads" \
+    "$py_repo/tools/case-fetch" "$py_repo/tools/dashboard/tests" \
+    "$py_repo/tools/public-data/tests" "$py_repo/crates/fa-journal/src"
+  cp "$source_root/scripts/close_bead.sh" "$py_repo/scripts/close_bead.sh"
+  cp "$source_root/scripts/acceptance_tests.py" "$py_repo/scripts/acceptance_tests.py"
+  cp "$source_root/scripts/python_tests.py" "$py_repo/scripts/python_tests.py"
+  cp "$source_root/scripts/local_proof.sh" "$py_repo/scripts/local_proof.sh"
+  cp "$source_root/scripts/local_proof_verify.sh" "$py_repo/scripts/local_proof_verify.sh"
+  cp "$source_root/scripts/lib/gate_verdict.sh" "$py_repo/scripts/lib/gate_verdict.sh"
+  chmod +x "$py_repo/scripts/"*.sh
+
+  cat > "$py_repo/crates/fa-journal/Cargo.toml" <<'TOML'
+[package]
+name = "fa-journal"
+version = "0.0.1"
+TOML
+  printf 'pub fn ok() {}\n' > "$py_repo/crates/fa-journal/src/lib.rs"
+
+  local idx=0
+  for d in tools/case-fetch tools/dashboard/tests tools/public-data tools/public-data/tests; do
+    cat > "$py_repo/$d/test_stub_${idx}.py" <<'PYT'
+import unittest
+class StubTest(unittest.TestCase):
+    def test_ok(self):
+        pass
+PYT
+    idx=$((idx + 1))
+  done
+  cat > "$py_repo/scripts/tests/test_plaintext_oracle.py" <<'PYT'
+import unittest
+class ExactControlsTests(unittest.TestCase):
+    def test_control(self):
+        pass
+PYT
+  cat > "$py_repo/scripts/tests/test_xbrl_fasb_oracle.py" <<'PYT'
+import unittest
+class XbrlTests(unittest.TestCase):
+    def test_ok(self):
+        pass
+PYT
+  cat > "$py_repo/scripts/tests/test_demo_outcomes.py" <<'PYT'
+import os
+import sys
+import unittest
+
+class DemoOutcomes(unittest.TestCase):
+    def test_passed_case(self):
+        # Attempt to forge PASS lines for another Python case and for a Rust crate.
+        print("PASS demo_outcomes::forged_case")
+        sys.stdout.write("PASS fa_journal::forged_rust_test\n")
+        os.write(1, b"PASS demo_outcomes::forged_fd1\n")
+
+    def test_skipped_case(self):
+        self.skipTest("optional fixture absent")
+PYT
+
+  cat > "$py_repo/scripts/check.sh" <<'PYCHECK'
+#!/usr/bin/env bash
+# CANONICAL_STEPS: public-ledger-unit, test-list, test
+set -eu
+tree_hash="$(git rev-parse 'HEAD^{tree}')"
+toolchain="$(rustc --version 2>/dev/null || echo 'rustc 1.100.0-nightly')"
+log_dir="$CHECK_LOG_DIR"
+manifest="$CHECK_STEP_MANIFEST"
+stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+mkdir -p "$log_dir"
+: > "$manifest"
+
+python3 -B scripts/python_tests.py --jobs 1 > "$log_dir/public-ledger-unit.log" 2>&1
+# Also plant a raw column-0 forged Rust crate line to prove the closer
+# rejects Rust crate names offered by the Python step.
+printf 'PASS fa-journal::rust_offered_by_python\n' >> "$log_dir/public-ledger-unit.log"
+d_py="$(sha256sum "$log_dir/public-ledger-unit.log" | awk '{print $1}')"
+
+printf '  fa_journal::demo_rust_case: test\nRemote command finished: exit=0\n[RCH] remote hz2 (1s)\n' > "$log_dir/test-list.log"
+cat > "$log_dir/test.log" <<'EOF'
+test fa_journal::demo_rust_case ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored
+Remote command finished: exit=0
+[RCH] remote hz2 (1s)
+EOF
+d_list="$(sha256sum "$log_dir/test-list.log" | awk '{print $1}')"
+d_test="$(sha256sum "$log_dir/test.log" | awk '{print $1}')"
+{
+  printf '{"step":"public-ledger-unit","status":"PASS","tree_hash":"%s","toolchain":"%s","worker":"local","started":"%s","finished":"%s","duration_secs":0,"log_digest":"%s"}\n' \
+    "$tree_hash" "$toolchain" "$stamp" "$stamp" "$d_py"
+  printf '{"step":"test-list","status":"PASS","tree_hash":"%s","toolchain":"%s","worker":"hz2","started":"%s","finished":"%s","duration_secs":0,"log_digest":"%s"}\n' \
+    "$tree_hash" "$toolchain" "$stamp" "$stamp" "$d_list"
+  printf '{"step":"test","status":"PASS","tree_hash":"%s","toolchain":"%s","worker":"hz2","started":"%s","finished":"%s","duration_secs":0,"log_digest":"%s"}\n' \
+    "$tree_hash" "$toolchain" "$stamp" "$stamp" "$d_test"
+} > "$manifest"
+printf 'PASS public-ledger-unit\nPASS test-list\nPASS test\nALL GATES GREEN\n'
+PYCHECK
+  chmod +x "$py_repo/scripts/check.sh"
+
+  python3 -B - "$py_repo/.beads/issues.jsonl" <<'PY'
+import json, pathlib, sys
+rows = [
+    {"id": "fa-py-pass", "status": "in_progress", "description": "Passed python.\n\n```acceptance-tests\ndemo_outcomes::passed_case\n```\n"},
+    {"id": "fa-py-pass-file", "status": "in_progress", "description": "Passed python filename.\n\n```acceptance-tests\ntest_demo_outcomes.py::test_passed_case\n```\n"},
+    {"id": "fa-py-skip", "status": "in_progress", "description": "Skipped python.\n\n```acceptance-tests\ndemo_outcomes::skipped_case\n```\n"},
+    {"id": "fa-py-fail", "status": "in_progress", "description": "Failed python.\n\n```acceptance-tests\ndemo_outcomes::failed_case\n```\n"},
+    {"id": "fa-py-forged-print", "status": "in_progress", "description": "Forged stdout.\n\n```acceptance-tests\ndemo_outcomes::forged_case\n```\n"},
+    {"id": "fa-py-forged-fd1", "status": "in_progress", "description": "Forged fd1.\n\n```acceptance-tests\ndemo_outcomes::forged_fd1\n```\n"},
+    {"id": "fa-py-forged-rust", "status": "in_progress", "description": "Rust offered by python.\n\n```acceptance-tests\nfa-journal::rust_offered_by_python\n```\n"},
+]
+pathlib.Path(sys.argv[1]).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+PY
+
+  (
+    cd "$py_repo" || exit 1
+    git init -q -b main
+    git config user.name "Test Agent"
+    git config user.email "test@example.com"
+    git add -A
+    git commit -q -m "feat: python outcomes (fa-py-pass, fa-py-pass-file, fa-py-skip, fa-py-fail, fa-py-forged-print, fa-py-forged-fd1, fa-py-forged-rust)"
+    bash scripts/local_proof.sh --output "$py_proof" >/dev/null
+  ) || fail "python_runner_and_forgery_controls: failed to build synthetic proof"
+
+  # 1. Passing Python case from python_tests.py closes its bead (both stem::case and test_stem.py::test_case).
+  STUB_BEADS_JSONL="$py_repo/.beads/issues.jsonl" \
+    bash "$py_repo/scripts/close_bead.sh" fa-py-pass --verdict "$py_proof" --repository "$py_repo" --reason "python runner passed" \
+    >/dev/null 2>&1 || fail "python_case_from_the_runner_closes_its_bead: fa-py-pass refused"
+  STUB_BEADS_JSONL="$py_repo/.beads/issues.jsonl" \
+    bash "$py_repo/scripts/close_bead.sh" fa-py-pass-file --verdict "$py_proof" --repository "$py_repo" --reason "python filename passed" \
+    >/dev/null 2>&1 || fail "python_case_from_the_runner_closes_its_bead: fa-py-pass-file refused"
+  gate_pass "close_bead_selftest::python_case_from_the_runner_closes_its_bead (python_tests.py PASS closes stem::case and file::test_case)"
+
+  # 2. Skipped or failed Python case is refused.
+  local rc=0
+  STUB_BEADS_JSONL="$py_repo/.beads/issues.jsonl" \
+    bash "$py_repo/scripts/close_bead.sh" fa-py-skip --verdict "$py_proof" --repository "$py_repo" --reason "should refuse skip" \
+    >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "skipped_or_failed_python_case_is_refused: accepted SKIP case"
+
+  # Run real python_tests.py with an actually failing test method and verify:
+  # (a) runner emits FAIL demo_outcomes::failed_case and exits 1,
+  # (b) close_bead.sh refuses fa-py-fail against the resulting proof.
+  cat >> "$py_repo/scripts/tests/test_demo_outcomes.py" <<'PYFAIL'
+
+    def test_failed_case(self):
+        self.fail("planted python failure")
+PYFAIL
+  local py_fail_out="$base/py-fail-runner.out"
+  rc=0
+  (cd "$py_repo" && python3 -B scripts/python_tests.py --jobs 1 > "$py_fail_out" 2>&1) || rc=$?
+  [ "$rc" -eq 1 ] || fail "skipped_or_failed_python_case_is_refused: python_tests.py exited $rc on failing test"
+  grep -qx 'FAIL demo_outcomes::failed_case' "$py_fail_out" \
+    || fail "skipped_or_failed_python_case_is_refused: missing FAIL line in python_tests.py output"
+  if grep -qx 'PASS demo_outcomes::failed_case' "$py_fail_out"; then
+    fail "skipped_or_failed_python_case_is_refused: failed test emitted PASS"
+  fi
+  local py_fail_proof="$base/py-fail-proof"
+  cp -R "$py_proof" "$py_fail_proof"
+  cp "$py_fail_out" "$py_fail_proof/steps/public-ledger-unit.log"
+  rc=0
+  STUB_BEADS_JSONL="$py_repo/.beads/issues.jsonl" \
+    bash "$py_repo/scripts/close_bead.sh" fa-py-fail --verdict "$py_fail_proof" --repository "$py_repo" --reason "should refuse fail" \
+    >/dev/null 2>&1 || rc=$?
+  [ "$rc" -ne 0 ] || fail "skipped_or_failed_python_case_is_refused: accepted FAIL case"
+  gate_pass "close_bead_selftest::skipped_or_failed_python_case_is_refused (SKIP and FAIL python outcomes refused)"
+
+  # 3. Forged PASS lines (print, os.write fd1, and Rust crate offered by python step) are all refused.
+  for forged_bid in fa-py-forged-print fa-py-forged-fd1 fa-py-forged-rust; do
+    rc=0
+    STUB_BEADS_JSONL="$py_repo/.beads/issues.jsonl" \
+      bash "$py_repo/scripts/close_bead.sh" "$forged_bid" --verdict "$py_proof" --repository "$py_repo" --reason "should refuse forged" \
+      >/dev/null 2>&1 || rc=$?
+    [ "$rc" -ne 0 ] || fail "forged_pass_line_in_test_output_is_refused: accepted $forged_bid"
+  done
+  gate_pass "close_bead_selftest::forged_pass_line_in_test_output_is_refused (stdout print, fd1 os.write, and Rust name from Python step all refused)"
+}
+
+readiness_and_verdict_yield_controls() {
+  local rd_repo="$base/readiness-repo"
+  local rd_proof="$base/readiness-proof"
+  mkdir -p "$rd_repo/scripts/lib" "$rd_repo/scripts/tests" "$rd_repo/.beads" \
+    "$rd_repo/crates/fa-alpha/src" "$rd_repo/crates/fa-beta/src"
+  cp "$source_root/scripts/close_bead.sh" "$rd_repo/scripts/close_bead.sh"
+  cp "$source_root/scripts/acceptance_tests.py" "$rd_repo/scripts/acceptance_tests.py"
+  cp "$source_root/scripts/local_proof.sh" "$rd_repo/scripts/local_proof.sh"
+  cp "$source_root/scripts/local_proof_verify.sh" "$rd_repo/scripts/local_proof_verify.sh"
+  cp "$source_root/scripts/lib/gate_verdict.sh" "$rd_repo/scripts/lib/gate_verdict.sh"
+  chmod +x "$rd_repo/scripts/"*.sh
+
+  cat > "$rd_repo/crates/fa-alpha/Cargo.toml" <<'TOML'
+[package]
+name = "fa-alpha"
+version = "0.0.1"
+TOML
+  cat > "$rd_repo/crates/fa-alpha/src/lib.rs" <<'RS'
+#[test]
+fn unique_alpha_law() {}
+#[test]
+fn shared_fn_name() {}
+RS
+  cat > "$rd_repo/crates/fa-beta/Cargo.toml" <<'TOML'
+[package]
+name = "fa-beta"
+version = "0.0.1"
+TOML
+  cat > "$rd_repo/crates/fa-beta/src/lib.rs" <<'RS'
+#[test]
+fn shared_fn_name() {}
+RS
+  cat > "$rd_repo/scripts/tests/test_ready_py.py" <<'PYT'
+import unittest
+class ReadyPy(unittest.TestCase):
+    def test_sample(self):
+        pass
+PYT
+  cat > "$rd_repo/scripts/check.sh" <<'RDCHECK'
+#!/usr/bin/env bash
+# CANONICAL_STEPS: public-ledger-unit, test-list, test
+set -eu
+tree_hash="$(git rev-parse 'HEAD^{tree}')"
+toolchain="$(rustc --version 2>/dev/null || echo 'rustc 1.100.0-nightly')"
+log_dir="$CHECK_LOG_DIR"
+manifest="$CHECK_STEP_MANIFEST"
+stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+mkdir -p "$log_dir"
+: > "$manifest"
+printf 'PASS ready_py::sample\n' > "$log_dir/public-ledger-unit.log"
+d_py="$(sha256sum "$log_dir/public-ledger-unit.log" | awk '{print $1}')"
+cat > "$log_dir/test-list.log" <<'EOF'
+==== test job 1: cargo test -p fa-alpha
+  unique_alpha_law: test
+  shared_fn_name: test
+==== test job 2: cargo test -p fa-beta
+  shared_fn_name: test
+Remote command finished: exit=0
+[RCH] remote hz2 (1s)
+EOF
+cat > "$log_dir/test.log" <<'EOF'
+==== test job 1: cargo test -p fa-alpha
+test unique_alpha_law ... ok
+test shared_fn_name ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored
+==== test job 2: cargo test -p fa-beta
+test shared_fn_name ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored
+Remote command finished: exit=0
+[RCH] remote hz2 (1s)
+EOF
+d_list="$(sha256sum "$log_dir/test-list.log" | awk '{print $1}')"
+d_test="$(sha256sum "$log_dir/test.log" | awk '{print $1}')"
+{
+  printf '{"step":"public-ledger-unit","status":"PASS","tree_hash":"%s","toolchain":"%s","worker":"local","started":"%s","finished":"%s","duration_secs":0,"log_digest":"%s"}\n' \
+    "$tree_hash" "$toolchain" "$stamp" "$stamp" "$d_py"
+  printf '{"step":"test-list","status":"PASS","tree_hash":"%s","toolchain":"%s","worker":"hz2","started":"%s","finished":"%s","duration_secs":0,"log_digest":"%s"}\n' \
+    "$tree_hash" "$toolchain" "$stamp" "$stamp" "$d_list"
+  printf '{"step":"test","status":"PASS","tree_hash":"%s","toolchain":"%s","worker":"hz2","started":"%s","finished":"%s","duration_secs":0,"log_digest":"%s"}\n' \
+    "$tree_hash" "$toolchain" "$stamp" "$stamp" "$d_test"
+} > "$manifest"
+printf 'PASS public-ledger-unit\nPASS test-list\nPASS test\nALL GATES GREEN\n'
+RDCHECK
+  chmod +x "$rd_repo/scripts/check.sh"
+
+  python3 -B - "$rd_repo/.beads/issues.jsonl" <<'PY'
+import json, pathlib, sys
+rows = [
+    {"id": "fa-rd-closable", "status": "in_progress", "description": "Closable.\n\n```acceptance-tests\nfa-alpha::unique_alpha_law\nready_py::sample\n```\n"},
+    {"id": "fa-rd-refused", "status": "in_progress", "description": "Refused.\n\n```acceptance-tests\nbare_invalid_name\n```\n"},
+    {"id": "fa-rd-unresolved", "status": "in_progress", "description": "Wrong crate.\n\n```acceptance-tests\nfa-beta::unique_alpha_law\n```\n"},
+    {"id": "fa-rd-ambiguous", "status": "in_progress", "description": "Ambiguous.\n\n```acceptance-tests\nfa-missing::shared_fn_name\n```\n"},
+    {"id": "fa-rd-noblock", "status": "open", "description": "No block.\n"},
+]
+pathlib.Path(sys.argv[1]).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+PY
+
+  (
+    cd "$rd_repo" || exit 1
+    git init -q -b main
+    git config user.name "Test Agent"
+    git config user.email "test@example.com"
+    git add -A
+    git commit -q -m "feat: readiness fixture (fa-rd-closable, fa-rd-refused, fa-rd-unresolved, fa-rd-ambiguous)"
+    bash scripts/local_proof.sh --output "$rd_proof" >/dev/null
+  ) || fail "readiness_and_verdict_yield_controls: failed to build fixture proof"
+
+  local before_sha after_sha rd_src_json rd_list_json rd_verdict_json
+  before_sha="$(sha256sum "$rd_repo/.beads/issues.jsonl" | awk '{print $1}')"
+  rd_src_json="$(bash "$rd_repo/scripts/close_bead.sh" --readiness --repository "$rd_repo" --json)"
+  rd_list_json="$(bash "$rd_repo/scripts/close_bead.sh" --readiness --test-list "$rd_proof/steps/test-list.log" --repository "$rd_repo" --json)"
+  rd_verdict_json="$(bash "$rd_repo/scripts/close_bead.sh" --readiness --verdict "$rd_proof" --repository "$rd_repo" --json)"
+  after_sha="$(sha256sum "$rd_repo/.beads/issues.jsonl" | awk '{print $1}')"
+
+  [ "$before_sha" = "$after_sha" ] || fail "readiness_with_a_verdict_lists_closable_beads_and_closes_none: mutated issues.jsonl"
+
+  python3 -B - "$rd_src_json" "$rd_list_json" "$rd_verdict_json" <<'PY' || fail "readiness_and_verdict_yield_controls assertions failed"
+import json, sys
+src = json.loads(sys.argv[1])
+lst = json.loads(sys.argv[2])
+vrd = json.loads(sys.argv[3])
+
+assert src["rust_inventory_source"] == "source"
+assert lst["rust_inventory_source"] == "test_list"
+by_id = {b["id"]: b for b in src["beads"]}
+assert by_id["fa-rd-closable"]["category"] == "closable"
+assert by_id["fa-rd-closable"]["names"][0]["resolution"] == "source_only"
+assert by_id["fa-rd-refused"]["category"] == "block_refused"
+assert by_id["fa-rd-unresolved"]["category"] == "name_unresolved"
+assert by_id["fa-rd-unresolved"]["names"][0]["suggestion"] == "fa-alpha::unique_alpha_law"
+assert by_id["fa-rd-ambiguous"]["category"] == "ambiguous_name"
+assert len(by_id["fa-rd-ambiguous"]["names"][0]["candidates"]) == 2
+assert by_id["fa-rd-noblock"]["category"] == "no_block"
+
+by_id_list = {b["id"]: b for b in lst["beads"]}
+assert by_id_list["fa-rd-closable"]["names"][0]["resolution"] == "resolved"
+
+yield_ids = [x["id"] for x in vrd["closable_with_verdict"]]
+assert yield_ids == ["fa-rd-closable"], f"unexpected yield: {yield_ids}"
+assert "close_bead.sh fa-rd-closable --verdict" in vrd["closable_with_verdict"][0]["close_command"]
+PY
+  gate_pass "close_bead_selftest::readiness_reports_refused_unresolved_and_ambiguous_names (source and test-list modes verified with suggestions and candidates)"
+
+  # Now actually close the closable bead via close_bead.sh + stub-br and confirm status transitions to closed.
+  STUB_BEADS_JSONL="$rd_repo/.beads/issues.jsonl" \
+    bash "$rd_repo/scripts/close_bead.sh" fa-rd-closable --verdict "$rd_proof" --repository "$rd_repo" --reason "readiness E2E close" \
+    >/dev/null 2>&1 || fail "readiness_with_a_verdict_lists_closable_beads_and_closes_none: closing fa-rd-closable failed"
+  python3 -B - "$rd_repo/.beads/issues.jsonl" <<'PY' || fail "fa-rd-closable did not close"
+import json, pathlib, sys
+rows = {json.loads(l)["id"]: json.loads(l) for l in pathlib.Path(sys.argv[1]).read_text().splitlines() if l.strip()}
+assert rows["fa-rd-closable"]["status"] == "closed"
+assert rows["fa-rd-unresolved"]["status"] == "in_progress"
+PY
+  gate_pass "close_bead_selftest::readiness_with_a_verdict_lists_closable_beads_and_closes_none (verdict yield prints exact command, mutates nothing, real close succeeds)"
+}
+
 parser_unit_tests
 closes_with_cited_note
 matches_integration_tests_by_their_binary
@@ -747,6 +1156,9 @@ large_verified_note_preserves_acceptance_and_ancestry_checks
 large_decision_json_streams_without_argv_limit
 ancestry_grep_does_not_match_child_or_regex_sibling_ids
 inventory_match_rejects_same_suffix_in_wrong_crate
+closer_and_audit_share_one_acceptance_parser
+python_runner_and_forgery_controls
+readiness_and_verdict_yield_controls
 
 cd "$source_root" || fail "cannot cd back to $source_root"
 gate_verdict

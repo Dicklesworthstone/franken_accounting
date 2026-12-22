@@ -37,6 +37,7 @@ cp "$source_root/scripts/local_proof_verify.sh" scripts/local_proof_verify.sh
 cp "$source_root/scripts/gate_workers.conf" scripts/gate_workers.conf
 cp "$source_root/scripts/trunk_audit.sh" scripts/trunk_audit.sh
 cp "$source_root/scripts/stale_claims.sh" scripts/stale_claims.sh
+cp "$source_root/scripts/acceptance_tests.py" scripts/acceptance_tests.py
 cp "$source_root/scripts/lib/gate_verdict.sh" scripts/lib/gate_verdict.sh
 
 cat > .beads/issues.jsonl <<'JSONL'

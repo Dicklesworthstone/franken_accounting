@@ -8,8 +8,10 @@ import datetime
 from graphlib import CycleError, TopologicalSorter
 import hashlib
 import json
+import pathlib
 import re
 import subprocess
+import sys
 import tomllib
 
 
@@ -202,47 +204,16 @@ def required_owners(text):
 
 
 def parse_acceptance_block(text):
-    """Mirror scripts/close_bead.sh acceptance-tests fenced block parsing."""
-    if not isinstance(text, str) or not text:
-        return ("missing", [])
-    in_block = False
-    block_count = 0
-    collected = []
-    for line in text.splitlines():
-        stripped = line.strip()
-        if not in_block:
-            if re.match(r"^`{3,}acceptance-tests\s*$", stripped):
-                in_block = True
-                block_count += 1
-                if block_count > 1:
-                    return ("malformed", ["multiple acceptance-tests blocks found"])
-        else:
-            if re.match(r"^`{3,}\s*$", stripped):
-                in_block = False
-                continue
-            collected.append(stripped)
-    if in_block:
-        return ("malformed", ["unclosed acceptance-tests fenced block"])
-    if block_count == 0:
-        return ("missing", [])
-    entries = [raw for raw in collected if raw and not raw.startswith("#")]
-    if not entries:
-        return ("malformed", ["acceptance-tests block is empty"])
-    if len(entries) == 1 and entries[0].startswith("none:"):
-        reason = entries[0][5:].strip()
-        if not reason:
-            return ("malformed", ["none: requires a non-empty reason"])
-        return ("none", [reason])
-    seen = set()
-    for item in entries:
-        if item.startswith("none:"):
-            return ("malformed", ["none: cannot be combined with test names"])
-        if "::" not in item or any(ch.isspace() for ch in item):
-            return ("malformed", [f"invalid acceptance test identifier {item!r}"])
-        if item in seen:
-            return ("malformed", [f"duplicate acceptance test {item!r}"])
-        seen.add(item)
-    return ("tests", entries)
+    """Delegate to the single shared acceptance-tests parser (fa-r8zg.30)."""
+    scripts_dir = str(pathlib.Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from acceptance_tests import parse_acceptance_block_safe
+
+    kind, items = parse_acceptance_block_safe(text)
+    if kind == "invalid":
+        return ("malformed", items)
+    return (kind, items)
 
 
 def find_shortest_evidence_cycle(blocks, verdict_producer, implicit_sources):

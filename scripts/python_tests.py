@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+import contextlib
 import io
 import multiprocessing
 import os
 from pathlib import Path
 import re
 import sys
+import tempfile
 import time
 import unittest
 import xml.etree.ElementTree as ET
@@ -61,15 +63,55 @@ class TimedResult(unittest.TextTestResult):
         super().stopTest(test)
 
 
+def _indent_captured(raw: str) -> str:
+    """Indent every line of child test output so no test can forge a column-0 result line."""
+    if not raw:
+        return ""
+    return "".join(f"  | {line}\n" for line in raw.splitlines())
+
+
 def run_module(path, listing):
     # Test files add product directories to sys.path. In a reused worker that
     # can put scripts/test_shard_plan.py ahead of the same-named test file.
     saved = sys.path.copy()
     sys.path.insert(0, str(path.parent))
+    if listing:
+        try:
+            report, error = collect(path, listing)
+            return report, error, ""
+        finally:
+            sys.path[:] = saved
+
+    # Capture both Python streams and OS-level fd 1/2 so a test's own prints or
+    # uncaptured child output can never write a forged PASS/FAIL line at col 0.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    saved_stdout_fd = os.dup(1)
+    saved_stderr_fd = os.dup(2)
+    capture_file = tempfile.TemporaryFile(mode="w+b")
     try:
-        return collect(path, listing)
+        os.dup2(capture_file.fileno(), 1)
+        os.dup2(capture_file.fileno(), 2)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            report, error = collect(path, listing)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.dup2(saved_stdout_fd, 1)
+        os.dup2(saved_stderr_fd, 2)
+        capture_file.seek(0)
+        fd_text = capture_file.read().decode("utf-8", errors="replace")
+        combined = buf.getvalue() + fd_text
+        return report, error, _indent_captured(combined)
     finally:
-        sys.path[:] = saved
+        try:
+            os.dup2(saved_stdout_fd, 1)
+            os.dup2(saved_stderr_fd, 2)
+        finally:
+            os.close(saved_stdout_fd)
+            os.close(saved_stderr_fd)
+            capture_file.close()
+            sys.path[:] = saved
 
 
 def collect(path, listing):
@@ -131,15 +173,18 @@ def main():
         if not args.list and os.getenv("FA_FORENSIC_NATIVE") == "1":
             queue = sorted(paths, key=lambda path: path.name != "test_forensic_book.py")
         jobs = {p: pool.submit(run_module, p, args.list) for p in queue}
+        captured_logs = []
         for path in paths:
             future = jobs[path]
             try:
-                report, error = future.result()
+                report, error, captured = future.result()
             except Exception as exc:
                 print(f"{path.name}: {exc}", file=sys.stderr)
                 failed = True
                 continue
             reports.append(report)
+            if captured:
+                captured_logs.append((path.name, captured))
             if error:
                 print(f"{path.name}: {error}", file=sys.stderr)
                 failed = True
@@ -147,11 +192,32 @@ def main():
         for case in reports.iter("testcase"):
             print("::".join(case.attrib[key] for key in ("file", "classname", "name")))
     else:
-        skipped = [case for case in reports.iter("testcase") if case.find("skipped") is not None]
-        for case in skipped:
-            print(f"SKIP {case.get('file')}::{case.get('name')} {case.findtext('skipped')}")
+        for fname, captured in captured_logs:
+            print(f"  [captured output: {fname}]", file=sys.stderr)
+            print(captured, end="", file=sys.stderr)
+        skipped_count = 0
+        passed_count = 0
+        failed_count = 0
+        for case in reports.iter("testcase"):
+            file_stem = Path(case.attrib["file"]).stem
+            stem = file_stem[5:] if file_stem.startswith("test_") else file_stem
+            raw_name = case.attrib["name"]
+            case_name = raw_name[5:] if raw_name.startswith("test_") else raw_name
+            if case.find("failure") is not None or case.find("error") is not None:
+                failed_count += 1
+                print(f"FAIL {stem}::{case_name}")
+            elif case.find("skipped") is not None:
+                skipped_count += 1
+                reason = (case.findtext("skipped") or "").replace("\n", " ").strip()
+                print(f"SKIP {stem}::{case_name} {reason}".rstrip())
+            else:
+                passed_count += 1
+                print(f"PASS {stem}::{case_name}")
         total = len(reports.findall(".//testcase"))
-        print(f"Python gate reported {total} tests in {len(reports)}/{len(paths)} files, {len(skipped)} skipped")
+        print(
+            f"Python gate reported {total} tests in {len(reports)}/{len(paths)} files "
+            f"({passed_count} passed, {failed_count} failed, {skipped_count} skipped)"
+        )
         if args.junit and len(reports) == len(paths):
             with args.junit.open("xb") as stream:
                 ET.ElementTree(reports).write(stream, encoding="utf-8", xml_declaration=True)

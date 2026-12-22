@@ -60,6 +60,7 @@ class ComposedCandidateTests(unittest.TestCase):
         shutil.copy2(TOPOLOGY_SCRIPT, self.repo / "scripts/topology_check.sh")
         shutil.copy2(GATE_VERDICT_LIB, self.repo / "scripts/lib/gate_verdict.sh")
         shutil.copy2(RWG_SCRIPT, self.repo / "scripts/release_work_graph.py")
+        shutil.copy2(REPO_ROOT / "scripts/acceptance_tests.py", self.repo / "scripts/acceptance_tests.py")
 
         (self.repo / "crates/fa-money/Cargo.toml").write_text(
             '[package]\nname = "fa-money"\nversion = "0.0.1"\n', encoding="utf-8"
@@ -962,12 +963,5 @@ fields = ["allocation_id:hex", "fair_value_minor:i128"]
         }, sort_keys=True))
 
 
-class GateResult(unittest.TextTestResult):
-    def addSuccess(self, test):
-        super().addSuccess(test)
-        case = test.id().rsplit(".", 1)[-1].removeprefix("test_")
-        print(f"PASS gate_evidence_negative::{case}")
-
-
 if __name__ == "__main__":
-    unittest.main(testRunner=unittest.TextTestRunner(resultclass=GateResult, verbosity=2))
+    unittest.main(verbosity=2)

@@ -53,6 +53,35 @@ class GateExecution(unittest.TestCase):
             "::".join(row.get(key) for key in ("file", "classname", "name")) for row in rows])
         self.assertEqual([t.get("name") for t in rows if t.find("failure") is not None], ["test_broken"])
         self.assertEqual([t.get("name") for t in rows if t.find("skipped") is not None], ["test_missing"])
+        out_lines = result.stdout.splitlines()
+        self.assertIn("PASS plaintext_oracle::control", out_lines)
+        self.assertIn("FAIL new_consumer::broken", out_lines)
+        self.assertTrue(
+            any(line.startswith("SKIP new_consumer::missing") for line in out_lines),
+            out_lines,
+        )
+        self.assertNotIn("PASS new_consumer::missing", out_lines)
+        self.assertNotIn("PASS new_consumer::broken", out_lines)
+
+    def test_child_output_cannot_forge_pass_line(self):
+        self.write(self.tests / "test_forger.py", """
+    def test_honest(self):
+        import os, sys
+        print("PASS forger::forged_print")
+        sys.stdout.write("PASS fa_journal::fake_rust\\n")
+        os.write(1, b"PASS forger::forged_fd1\\n")
+""")
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        out_lines = result.stdout.splitlines()
+        self.assertIn("PASS forger::honest", out_lines)
+        for forged in (
+            "PASS forger::forged_print",
+            "PASS fa_journal::fake_rust",
+            "PASS forger::forged_fd1",
+        ):
+            self.assertNotIn(forged, out_lines, out_lines)
+            self.assertIn(f"  | {forged}", result.stderr)
 
     def test_broken_setup_and_empty_modules_cannot_produce_a_complete_report(self):
         self.write(self.tests / "test_broken_setup.py", """

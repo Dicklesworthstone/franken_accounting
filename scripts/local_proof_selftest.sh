@@ -24,6 +24,7 @@ mkdir -p "$fixture/scripts/lib" "$fixture/registries"
 cp "$source_root/scripts/local_proof.sh" "$fixture/scripts/local_proof.sh"
 cp "$source_root/scripts/local_proof_verify.sh" "$fixture/scripts/local_proof_verify.sh"
 cp "$source_root/scripts/close_bead.sh" "$fixture/scripts/close_bead.sh"
+cp "$source_root/scripts/acceptance_tests.py" "$fixture/scripts/acceptance_tests.py"
 cp "$source_root/scripts/lib/gate_verdict.sh" "$fixture/scripts/lib/gate_verdict.sh"
 cp "$source_root/registries/scoreboard.toml" "$fixture/registries/scoreboard.toml"
 

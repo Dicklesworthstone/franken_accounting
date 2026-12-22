@@ -104,8 +104,6 @@ class ReleaseVerifyAcceptanceTests(unittest.TestCase):
         # single-host execution as same_host, never distinct_builders.
         self.assertEqual(ra["reproducibility_scope"], "same_host")
 
-        print("PASS release_verify::distinct_builders_same_target_produce_identical_bytes")
-
     def test_controlled_build_perturbation_is_detected(self) -> None:
         # 1. check_reproducible_verify.sh MUST retain artifacts without deletion traps.
         self.assertTrue(self._repro_work.is_dir())
@@ -139,8 +137,6 @@ class ReleaseVerifyAcceptanceTests(unittest.TestCase):
         bad_flag = copy.deepcopy(self._receipt)
         bad_flag["perturbation_detected"] = False
         self.assertFalse(rv.verify_perturbation_receipt(bad_flag).ok)
-
-        print("PASS release_verify::controlled_build_perturbation_is_detected")
 
     def test_linkage_matches_the_target_claim(self) -> None:
         # 1. Inspect the REAL compiled fa-verify binary on this host.
@@ -207,8 +203,6 @@ class ReleaseVerifyAcceptanceTests(unittest.TestCase):
         self.assertFalse(matrix.ok)
         self.assertTrue(matrix.details["inactive_slos_cannot_pass"])
         self.assertEqual(matrix.details["targets"]["windows/amd64"]["status"], "UNRUN")
-
-        print("PASS release_verify::linkage_matches_the_target_claim")
 
     def test_fresh_offline_install_executes_all_required_goldens(self) -> None:
         base = Path(self._base_tmp.name) / "offline-install"
@@ -383,8 +377,6 @@ class ReleaseVerifyAcceptanceTests(unittest.TestCase):
             stale_sha = rv.sha256_file(stale_dir / b)
             self.assertEqual(installed_sha, fresh_sha, f"{b}: did not install Cargo-reported fresh binary")
             self.assertNotEqual(installed_sha, stale_sha, f"{b}: installed planted STALE ROOT/target/release binary!")
-
-        print("PASS release_verify::fresh_offline_install_executes_all_required_goldens")
 
 
 if __name__ == "__main__":

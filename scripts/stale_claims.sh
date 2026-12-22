@@ -19,7 +19,8 @@ if [[ "$OSTYPE" == darwin* ]] && (( BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >=
   export BASH_COMPAT=5.0
 fi
 
-repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+repo="$(cd "$script_dir/.." && pwd -P)"
 hours=24
 wip_limit=2
 json_mode=0
@@ -41,19 +42,24 @@ jsonl="$repo/.beads/issues.jsonl"
 
 recent_commits="$(git -C "$repo" log --since="${hours} hours ago" --format='%s %b' 2>/dev/null || true)"
 
-python3 - "$jsonl" "$wip_limit" "$hours" "$json_mode" "$check_acceptance" "$recent_commits" <<'PY'
+python3 -B - "$script_dir" "$jsonl" "$wip_limit" "$hours" "$json_mode" "$check_acceptance" "$recent_commits" <<'PY'
 import json
 import re
 import sys
 from collections import defaultdict
 from datetime import datetime, timezone, timedelta
 
-jsonl_path = sys.argv[1]
-wip_limit = int(sys.argv[2])
-hours = int(sys.argv[3])
-json_mode = int(sys.argv[4]) == 1
-check_acceptance = int(sys.argv[5]) == 1
-recent_commits = sys.argv[6]
+script_dir = sys.argv[1]
+jsonl_path = sys.argv[2]
+wip_limit = int(sys.argv[3])
+hours = int(sys.argv[4])
+json_mode = int(sys.argv[5]) == 1
+check_acceptance = int(sys.argv[6]) == 1
+recent_commits = sys.argv[7]
+
+if script_dir not in sys.path:
+    sys.path.insert(0, script_dir)
+from acceptance_tests import parse_acceptance_block_safe as parse_acceptance_block
 
 cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
 
@@ -69,41 +75,6 @@ def is_older_than_cutoff(ts_str: str) -> bool:
         return dt < cutoff
     except Exception:
         return True
-
-def parse_acceptance_block(text: str):
-    lines = text.splitlines()
-    in_block = False
-    block_count = 0
-    collected = []
-    for line in lines:
-        stripped = line.strip()
-        if not in_block:
-            if stripped == "```acceptance-tests":
-                in_block = True
-                block_count += 1
-        else:
-            if stripped == "```":
-                in_block = False
-            elif stripped and not stripped.startswith("#"):
-                collected.append(stripped)
-    if in_block:
-        return ("invalid", ["unclosed acceptance-tests fence"])
-    if block_count == 0:
-        return ("missing", [])
-    if block_count > 1:
-        return ("invalid", [f"multiple acceptance-tests fences ({block_count})"])
-    if not collected:
-        return ("invalid", ["empty acceptance-tests block"])
-    if len(collected) == 1 and collected[0].startswith("none:"):
-        reason = collected[0][len("none:"):].strip()
-        if not reason:
-            return ("invalid", ["empty none: reason"])
-        return ("none", [reason])
-    if any(item.startswith("none:") for item in collected):
-        return ("invalid", ["none: cannot be combined with test entries"])
-    if len(collected) != len(set(collected)):
-        return ("invalid", ["duplicate entries in acceptance-tests block"])
-    return ("tests", collected)
 
 in_progress = []
 by_agent = defaultdict(list)

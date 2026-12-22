@@ -74,7 +74,6 @@ class PublicationClaimsAcceptanceTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"CLI failed: {proc.stderr}\n{proc.stdout}")
-        print("PASS publication_claims::all_four_planned_reports_have_traceable_scope")
 
     def test_stale_artifact_or_stronger_claim_is_refused(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fa-pub-claims-") as td:
@@ -235,8 +234,6 @@ class PublicationClaimsAcceptanceTests(unittest.TestCase):
             r10 = pc.validate_publications(neg10)
             self.assertFalse(r10.ok)
             self.assertTrue(any("stale or missing Foundation-Cut pin for `frankengraphdb`" in e for e in r10.errors), r10.errors)
-
-        print("PASS publication_claims::stale_artifact_or_stronger_claim_is_refused")
 
 
 if __name__ == "__main__":

@@ -459,12 +459,5 @@ class ReleaseAcceptanceTests(unittest.TestCase):
             self.assertEqual(json.loads(proc_bad.stdout)["verdict"], "FAIL")
 
 
-class GateResult(unittest.TextTestResult):
-    def addSuccess(self, test: unittest.TestCase) -> None:
-        super().addSuccess(test)
-        case = test.id().rsplit(".", 1)[-1].removeprefix("test_")
-        print(f"PASS release_acceptance::{case}")
-
-
 if __name__ == "__main__":
-    unittest.main(testRunner=unittest.TextTestRunner(resultclass=GateResult, verbosity=2))
+    unittest.main(verbosity=2)

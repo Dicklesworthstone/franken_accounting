@@ -10,6 +10,8 @@
 #   bash scripts/close_bead.sh <bead-id> --manifest <proof-dir|manifest.txt>
 #       [--commit <landing-commit>] [--repository <dir>] --reason <reason>
 #   bash scripts/close_bead.sh --parse-block <file-or-bead-id> [--repository <dir>]
+#   bash scripts/close_bead.sh --readiness [--repository <dir>] [--test-list <file>]
+#       [--verdict <dir|note>] [--gate] [--json]
 #   bash scripts/close_bead.sh --closure-debt [--repository <dir>] [--verdict <dir|note>] [--json]
 #   bash scripts/close_bead.sh --regression-check [--days 30] [--repository <dir>] [--verdict <dir|note>]
 # =============================================================================
@@ -37,6 +39,8 @@ Usage:
                              [--commit <landing-commit>] [--repository <dir>]
                              --reason <reason>
   bash scripts/close_bead.sh --parse-block <bead-id|file> [--repository <dir>]
+  bash scripts/close_bead.sh --readiness [--repository <dir>] [--test-list <file>]
+                             [--verdict <dir|note>] [--gate] [--json]
   bash scripts/close_bead.sh --closure-debt [--repository <dir>] [--verdict <dir|note>] [--json]
   bash scripts/close_bead.sh --regression-check [--days 30] [--repository <dir>] [--verdict <dir|note>]
 USAGE
@@ -48,6 +52,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 bead_id=""
 verdict_arg=""
 manifest_arg=""
+test_list_arg=""
 landing_commit=""
 repo_dir=""
 reason=""
@@ -56,6 +61,7 @@ mode="close"
 parse_target=""
 days=30
 json_out=0
+gate_mode=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -67,6 +73,11 @@ while [ "$#" -gt 0 ]; do
     --manifest)
       [ "$#" -ge 2 ] || fail "--manifest requires a path"
       manifest_arg="$2"
+      shift 2
+      ;;
+    --test-list)
+      [ "$#" -ge 2 ] || fail "--test-list requires a cargo test --list log path"
+      test_list_arg="$2"
       shift 2
       ;;
     --commit)
@@ -94,6 +105,14 @@ while [ "$#" -gt 0 ]; do
       mode="parse-block"
       parse_target="$2"
       shift 2
+      ;;
+    --readiness)
+      mode="readiness"
+      shift
+      ;;
+    --gate)
+      gate_mode=1
+      shift
       ;;
     --closure-debt)
       mode="closure-debt"
@@ -132,561 +151,21 @@ if [ -z "$repo_dir" ]; then
 fi
 repo_dir="$(cd "$repo_dir" && pwd -P)"
 
-# Python helper module embedded for acceptance-tests parsing, inventory extraction,
-# closure-debt calculation, and 30-day regression checking.
+# Delegate parsing, inventory extraction, readiness, closure-debt, and
+# regression-check to the shared scripts/acceptance_tests.py module (fa-r8zg.30).
 run_py_helper() {
-  FA_CLOSE_VERIFIER="$root/scripts/local_proof_verify.sh" python3 -B - "$@" <<'PY'
-import datetime
-import hashlib
-import json
-import os
-import pathlib
-import re
-import subprocess
-import sys
-
-cmd = sys.argv[1]
-
-def die(msg):
-    print(f"close-bead: REFUSED — {msg}", file=sys.stderr)
-    sys.exit(2)
-
-def parse_acceptance_block(text):
-    """
-    Extracts the ```acceptance-tests ... ``` fenced block from markdown text.
-    Returns (kind, items) where:
-      - kind == "missing": block absent
-      - kind == "none": items == [reason_str]
-      - kind == "tests": items == [test_1, test_2, ...]
-    Raises ValueError on malformed fences, empty block, invalid test names, or duplicates.
-    """
-    lines = text.splitlines()
-    in_block = False
-    block_Count = 0
-    collected = []
-    for line in lines:
-        stripped = line.strip()
-        if not in_block:
-            if re.match(r"^`{3,}acceptance-tests\s*$", stripped):
-                in_block = True
-                block_Count += 1
-                if block_Count > 1:
-                    raise ValueError("multiple acceptance-tests blocks found")
-        else:
-            if re.match(r"^`{3,}\s*$", stripped):
-                in_block = False
-                continue
-            collected.append(stripped)
-    if in_block:
-        raise ValueError("unclosed acceptance-tests fenced block")
-    if block_Count == 0:
-        return ("missing", [])
-
-    entries = []
-    for raw in collected:
-        if not raw or raw.startswith("#"):
-            continue
-        entries.append(raw)
-    if not entries:
-        raise ValueError("acceptance-tests block is empty")
-
-    if len(entries) == 1 and entries[0].startswith("none:"):
-        reason = entries[0][5:].strip()
-        if not reason:
-            raise ValueError("`none:` in acceptance-tests requires a non-empty reason")
-        return ("none", [reason])
-
-    seen = set()
-    for item in entries:
-        if item.startswith("none:"):
-            raise ValueError("`none: <reason>` cannot be combined with test names")
-        if "::" not in item or any(ch.isspace() for ch in item):
-            raise ValueError(f"invalid acceptance test identifier `{item}` (expected crate::module::test_fn or script::case)")
-        if item in seen:
-            raise ValueError(f"duplicate acceptance test `{item}`")
-        seen.add(item)
-    return ("tests", entries)
-
-def load_beads(repo, require_graph=False):
-    jsonl = pathlib.Path(repo) / ".beads" / "issues.jsonl"
-    if not jsonl.is_file():
-        if require_graph:
-            die(f"missing Beads graph: {jsonl}")
-        return {}
-    beads = {}
-    for lineno, line in enumerate(jsonl.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        if require_graph:
-            if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row["id"].strip():
-                die(f"{jsonl}:{lineno}: missing bead id")
-            if not isinstance(row.get("status"), str) or not row["status"].strip():
-                die(f"{jsonl}:{lineno}: missing status for {row['id']}")
-            if row["id"] in beads:
-                die(f"{jsonl}:{lineno}: duplicate bead {row['id']}")
-        if "id" in row:
-            beads[row["id"]] = row
-    if require_graph and not beads:
-        die(f"empty Beads graph: {jsonl}")
-    return beads
-
-def load_verdict_inventory(repo, verdict_spec, for_close=False):
-    """
-    Loads passed and failed test inventories from either a proof directory,
-    a manifest.txt path, or a git note under refs/notes/fa-verdict.
-    Returns dict:
-      {
-        "commit": str,
-        "tree": str,
-        "verdict": str,
-        "stable": str,
-        "note_id": str,
-        "passed": set[str],
-        "failed": set[str],
-      }
-    """
-    passed = set()
-    failed = set()
-    passed_unqualified = set()
-    failed_unqualified = set()
-    p = pathlib.Path(verdict_spec) if verdict_spec else None
-    if p and p.exists():
-        proof_dir = p if p.is_dir() else p.parent
-        command = ["bash", os.environ["FA_CLOSE_VERIFIER"], "--repository", repo]
-        if for_close:
-            command.append("--for-close")
-        command.append(str(proof_dir))
-        checked = subprocess.run(command, text=True, capture_output=True)
-        if checked.returncode:
-            print(checked.stdout, end="", file=sys.stderr)
-            print(checked.stderr, end="", file=sys.stderr)
-            die("verdict inventory has no verified full-scope retained evidence")
-        checked_fields = dict(line.split("=", 1) for line in checked.stdout.splitlines() if "=" in line)
-        if checked_fields.get("scope") != "full":
-            die("verdict inventory requires full-scope retained v3 evidence")
-        manifest_file = proof_dir / "manifest.txt"
-        if not manifest_file.is_file():
-            die(f"manifest file not found: {manifest_file}")
-        kv = {}
-        for line in manifest_file.read_text(encoding="utf-8").splitlines():
-            if "=" in line:
-                k, v = line.split("=", 1)
-                kv[k] = v
-        commit = kv.get("commit", "")
-        tree = kv.get("tree", "")
-        verdict = kv.get("verdict", "")
-        stable = kv.get("tree_stable", "")
-        note_id = hashlib.sha256((proof_dir / "SHA256SUMS").read_bytes()).hexdigest()[:40]
-        records = [json.loads(line) for line in (proof_dir / "step-verdicts.jsonl").read_text().splitlines()]
-        # Only declared, checksum-bound step logs can supply executed cases.
-        for record in records:
-            step_stem = record["step"]
-            step_norm = step_stem.replace("-", "_")
-            if record.get("status") in ("PASS", "FAIL"):
-                step_set = passed if record["status"] == "PASS" else failed
-                step_set.add(f"scripts/check.sh::{step_stem}")
-                step_set.add(f"check::{step_stem}")
-            if record["log_digest"] == "none":
-                continue
-            lf = proof_dir / "steps" / (step_stem + ".log")
-            text = lf.read_text(encoding="utf-8", errors="replace")
-            if step_stem == "test":
-                # Track package provenance from `==== test job ... -p <pkg>`,
-                # `Doc-tests <pkg>`, and `Running ...` headers so a test from
-                # crate B can never impersonate `crate_a::...` when package
-                # provenance is present, while preserving synthetic sections
-                # lacking package headers.
-                job_pkg = None
-                section_pkg = None
-                binary = None
-                for line in text.splitlines():
-                    if line.startswith("==== test job "):
-                        mpkg = re.search(r"(?:^|\s)(?:-p|--package)(?:=|\s+)([A-Za-z0-9_-]+)", line)
-                        job_pkg = mpkg.group(1) if mpkg else None
-                        section_pkg = None
-                        binary = None
-                        continue
-                    doc = re.match(r"^\s*Doc-tests\s+([A-Za-z0-9_-]+)", line)
-                    if doc:
-                        section_pkg = doc.group(1)
-                        binary = None
-                        continue
-                    run = re.match(r"^\s*Running\s+(?:(unittests)\s+(\S+)|(\S+))(?:\s+\(([^)]+)\))?", line)
-                    if run:
-                        section_pkg = None
-                        binary = None
-                        exe_path = run.group(4) or ""
-                        mbuild = re.search(r"(?:^|/)build/([A-Za-z0-9_-]+)/[0-9a-f]{8,}/out/", exe_path)
-                        if mbuild:
-                            section_pkg = mbuild.group(1)
-                        if run.group(1) == "unittests":
-                            src_path = run.group(2) or ""
-                            if section_pkg is None and src_path.endswith("src/lib.rs"):
-                                mdep = re.search(r"(?:^|/)([A-Za-z0-9_]+)-[0-9a-f]{8,}(?:\.exe)?$", exe_path)
-                                if mdep:
-                                    section_pkg = mdep.group(1)
-                        else:
-                            target_path = run.group(3) or ""
-                            named = re.fullmatch(r"tests/([A-Za-z0-9_-]+)(?:\.rs|/main\.rs)", target_path)
-                            binary = named.group(1) if named else None
-                        continue
-                    m = re.match(r"^test\s+(\S+)(?: - should panic)?\s+\.\.\.\s+(ok|FAILED)$", line)
-                    if m:
-                        cname = m.group(1)
-                        is_ok = m.group(2) == "ok"
-                        cases = passed if is_ok else failed
-                        unqual = passed_unqualified if is_ok else failed_unqualified
-                        pkg = job_pkg or section_pkg
-                        if pkg:
-                            pkg_norm = pkg.replace("-", "_")
-                            for pfx in {pkg, pkg_norm}:
-                                cases.add(f"{pfx}::{cname}")
-                                if binary:
-                                    cases.add(f"{pfx}::{binary}::{cname}")
-                            if "::" not in cname:
-                                cases.add(cname)
-                        else:
-                            cases.add(cname)
-                            unqual.add(cname)
-                            if binary:
-                                cases.add(f"{binary}::{cname}")
-                                unqual.add(f"{binary}::{cname}")
-            for m in re.finditer(r"^(PASS|FAIL|ok)\s+([A-Za-z0-9_.:/-]+)", text, re.M):
-                kind, cname = m.group(1), m.group(2)
-                is_fail = kind == "FAIL"
-                target_Set = failed if is_fail else passed
-                # Script cases stay qualified by their owning step. A PASS
-                # in check-classify cannot impersonate a workspace Rust test.
-                target_Set.add(f"{step_stem}::{cname}")
-                target_Set.add(f"{step_norm}::{cname}")
-                if cname.startswith((f"{step_stem}::", f"{step_norm}::")):
-                    target_Set.add(cname)
-        return {
-            "commit": commit,
-            "tree": tree,
-            "verdict": verdict,
-            "stable": stable,
-            "note_id": note_id,
-            "passed": passed,
-            "failed": failed,
-            "passed_unqualified": passed_unqualified,
-            "failed_unqualified": failed_unqualified,
-        }
-
-    # Otherwise resolve via git notes --ref=fa-verdict in repo
-    target = verdict_spec or "HEAD"
-    note_id = ""
-    commit = ""
-    try:
-        listing = subprocess.check_output(
-            ["git", "-C", repo, "notes", "--ref=fa-verdict", "list"],
-            text=True, stderr=subprocess.DEVNULL
-        ).splitlines()
-        exact = []
-        prefix = []
-        for entry in listing:
-            parts = entry.split()
-            if len(parts) != 2:
-                continue
-            if parts[0] == target or parts[1] == target:
-                exact.append((parts[0], parts[1]))
-            elif len(target) >= 4 and (parts[0].startswith(target) or parts[1].startswith(target)):
-                prefix.append((parts[0], parts[1]))
-        chosen = exact if exact else prefix
-        commits = {c for _, c in chosen}
-        if len(commits) > 1:
-            die(f"ambiguous verdict reference `{target}` matches multiple notes in {repo}")
-        if len(chosen) >= 1:
-            note_id, commit = chosen[0]
-    except SystemExit:
-        raise
-    except Exception:
-        pass
-    if not commit:
-        try:
-            commit = subprocess.check_output(
-                ["git", "-C", repo, "rev-parse", "--verify", f"{target}^{{commit}}"],
-                text=True, stderr=subprocess.DEVNULL
-            ).strip()
-            out = subprocess.check_output(
-                ["git", "-C", repo, "notes", "--ref=fa-verdict", "list", commit],
-                text=True, stderr=subprocess.DEVNULL
-            ).strip()
-            if out:
-                note_id = out.split()[0]
-        except Exception:
-            die(f"cannot resolve verdict reference `{target}` in {repo}")
-    if not note_id:
-        die(f"no refs/notes/fa-verdict note found for `{target}` in {repo}")
-    command = ["bash", os.environ["FA_CLOSE_VERIFIER"], "--repository", repo]
-    if for_close:
-        command.append("--for-close")
-    command.extend(["--note", commit])
-    checked = subprocess.run(command, text=True, capture_output=True)
-    if checked.returncode:
-        print(checked.stdout, end="", file=sys.stderr)
-        print(checked.stderr, end="", file=sys.stderr)
-        die("note has no verified full-scope retained evidence")
-    fields = dict(line.split("=", 1) for line in checked.stdout.splitlines() if "=" in line)
-    inventory = load_verdict_inventory(repo, fields["path"], for_close)
-    inventory["note_id"] = fields["note_id"]
-    return inventory
-
-def matches_inventory(test_id, inv_set, unqual_set=None):
-    if test_id in inv_set:
-        return True
-    norm = test_id.replace("-", "_")
-    if norm in inv_set:
-        return True
-    if unqual_set is not None and "::" in test_id:
-        prefix, rest = test_id.split("::", 1)
-        if rest in unqual_set:
-            return True
-        stem = pathlib.Path(prefix).stem
-        if f"{stem}::{rest}" in inv_set or f"{stem}::{rest}" in unqual_set or rest in unqual_set:
-            return True
-    elif "::" in test_id:
-        prefix, rest = test_id.split("::", 1)
-        stem = pathlib.Path(prefix).stem
-        if f"{stem}::{rest}" in inv_set:
-            return True
-    return False
-
-if cmd == "parse-block":
-    repo, target = sys.argv[2], sys.argv[3]
-    p = pathlib.Path(target)
-    if p.is_file():
-        text = p.read_text(encoding="utf-8")
-    else:
-        beads = load_beads(repo)
-        if target not in beads:
-            die(f"bead `{target}` not found in {repo}/.beads/issues.jsonl")
-        text = beads[target].get("description", "")
-    try:
-        kind, items = parse_acceptance_block(text)
-    except ValueError as err:
-        die(str(err))
-    print(json.dumps({"kind": kind, "items": items}))
-    sys.exit(0)
-
-if cmd == "closure-debt":
-    repo, verdict_spec, as_json = sys.argv[2], sys.argv[3], int(sys.argv[4])
-    beads = load_beads(repo, require_graph=True)
-    inv = None
-    if verdict_spec:
-        try:
-            inv = load_verdict_inventory(repo, verdict_spec)
-        except SystemExit:
-            inv = None
-    else:
-        try:
-            inv = load_verdict_inventory(repo, "HEAD")
-        except SystemExit:
-            inv = None
-
-    closed_total = 0
-    verdict_cited = 0
-    process_closures = 0
-    debt_beads = []
-    for bid, row in sorted(beads.items()):
-        if row.get("status") != "closed":
-            continue
-        closed_total += 1
-        close_reason = row.get("close_reason", "") or ""
-        desc = row.get("description", "") or ""
-        try:
-            kind, items = parse_acceptance_block(desc)
-        except ValueError:
-            kind, items = ("invalid", [])
-        if kind == "none" or "[process-closure:" in close_reason:
-            process_closures += 1
-            continue
-        has_citation = any(tok in close_reason for tok in ("[verdict_note:", "[manifest:", "note_id="))
-        if has_citation:
-            verdict_cited += 1
-        if kind == "tests":
-            if inv is None or any(
-                not matches_inventory(t, inv["passed"], inv.get("passed_unqualified"))
-                or matches_inventory(t, inv["failed"], inv.get("failed_unqualified"))
-                for t in items
-            ):
-                debt_beads.append(bid)
-        elif not has_citation:
-            debt_beads.append(bid)
-
-    # Replay the ordinary close verifier before certifying a zero. Citation
-    # strings alone cannot authenticate a note, its tree or its test inventory.
-    zero_verified = not debt_beads
-    if zero_verified:
-        for bid, row in beads.items():
-            if row["status"] != "closed":
-                continue
-            reason = row.get("close_reason") or ""
-            citation = re.search(r"\[verdict_note: ([0-9a-f]{12,40}) commit=([0-9a-f]{12,40}) tree=([0-9a-f]{12,40})\]$", reason)
-            if not citation:
-                zero_verified = False
-                break
-            script = pathlib.Path(os.environ["FA_CLOSE_VERIFIER"]).with_name("close_bead.sh")
-            args = ["bash", str(script), bid, "--repository", repo, "--reason", "read-only closure audit"]
-            process = re.search(r"\[process-closure: (.+)\] \[verdict_note:", reason, re.S)
-            if process:
-                args.extend(["--no-tests", process[1]])
-            for evidence in dict.fromkeys(filter(None, [citation[1], verdict_spec])):
-                result = subprocess.run(args + ["--verdict", evidence],
-                                        env={**os.environ, "FA_CLOSE_BEAD_DRY_RUN": "1"},
-                                        capture_output=True, text=True)
-                fields = dict(word.split("=", 1) for word in result.stdout.split() if "=" in word)
-                if not result.returncode and fields.get("bead") == bid and all(
-                    fields.get(key, "").startswith(prefix)
-                    for key, prefix in zip(("note_id", "commit", "tree"), citation.groups())
-                ):
-                    break
-            else:
-                zero_verified = False
-                break
-    report = {
-        "closed_total": closed_total,
-        "zero_debt_verified": zero_verified,
-        "verdict_cited_closures": verdict_cited,
-        "process_closures": process_closures,
-        "closure_debt_count": len(debt_beads),
-        "closure_debt_beads": debt_beads,
-    }
-    if as_json:
-        print(json.dumps(report, indent=2, sort_keys=True))
-    else:
-        print(f"closed_total={closed_total}")
-        print(f"verdict_cited_closures={verdict_cited}")
-        print(f"process_closures={process_closures}")
-        print(f"closure_debt_count={len(debt_beads)}")
-    sys.exit(0)
-
-if cmd == "regression-check":
-    repo, days_str, verdict_spec, br_bin = sys.argv[2:6]
-    days = int(days_str)
-    beads = load_beads(repo)
-    inv = load_verdict_inventory(repo, verdict_spec) if verdict_spec else load_verdict_inventory(repo, "HEAD")
-    cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
-    regressions = []
-    checked = 0
-    for bid, row in sorted(beads.items()):
-        if row.get("status") != "closed":
-            continue
-        closed_at_str = row.get("closed_at") or row.get("updated_at") or ""
-        if closed_at_str:
-            try:
-                dt = datetime.datetime.fromisoformat(closed_at_str.replace("Z", "+00:00"))
-                if dt < cutoff:
-                    continue
-            except Exception:
-                pass
-        desc = row.get("description", "") or ""
-        try:
-            kind, items = parse_acceptance_block(desc)
-        except ValueError:
-            continue
-        if kind != "tests":
-            continue
-        checked += 1
-        for t in items:
-            if matches_inventory(t, inv["failed"], inv.get("failed_unqualified")) or not matches_inventory(t, inv["passed"], inv.get("passed_unqualified")):
-                regressions.append((bid, t))
-    if regressions:
-        for bid, t in regressions:
-            title = f"closure regression in {bid}: {t}"
-            desc = f"Automated 30-day closure-regression check found acceptance test `{t}` for closed bead `{bid}` missing or failing in verdict {inv['note_id']} (commit {inv['commit']})."
-            print(f"CLOSURE_REGRESSION bead={bid} test={t} verdict_note={inv['note_id']}")
-            try:
-                subprocess.run([br_bin, "create", "--title", title, "--priority", "0", "--type", "bug", "--description", desc],
-                               check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            except Exception:
-                pass
-        sys.exit(1)
-    print(f"CLOSURE_REGRESSION_OK checked_beads={checked} days={days} verdict_note={inv['note_id']}")
-    sys.exit(0)
-
-if cmd == "verify-close":
-    repo, bead_id, verdict_spec, landing_commit, no_tests_reason, require_block = sys.argv[2:8]
-    inv = load_verdict_inventory(repo, verdict_spec, for_close=True)
-    beads = load_beads(repo)
-    row = beads.get(bead_id)
-
-    kind = "missing"
-    items = []
-    if row is not None:
-        try:
-            kind, items = parse_acceptance_block(row.get("description", "") or "")
-        except ValueError as err:
-            die(f"bead {bead_id}: {err}")
-
-    if no_tests_reason:
-        if kind == "tests":
-            die(f"bead {bead_id} declares acceptance-tests {items}; cannot override with --no-tests")
-        kind = "none"
-        items = [no_tests_reason]
-
-    if kind == "missing" and require_block == "1":
-        die(f"bead {bead_id} lacks an ```acceptance-tests``` fenced block (or --no-tests reason for pure doc/process beads)")
-
-    if kind == "none":
-        reason_text = items[0]
-        # Verify landing_commit does not touch crates/ or scripts/
-        changed = subprocess.check_output(
-            ["git", "-C", repo, "diff-tree", "--root", "--no-commit-id", "--name-only", "-r", landing_commit],
-            text=True
-        ).splitlines()
-        code_paths = [p for p in changed if p.startswith("crates/") or p.startswith("scripts/")]
-        if code_paths:
-            die(f"bead {bead_id} landing commit {landing_commit[:12]} touches code paths ({', '.join(code_paths[:3])}); `none:` / `--no-tests` is restricted to pure doc/process beads")
-        print(f"CLOSE_BEAD_LOG bead={bead_id} landing={landing_commit} verdict_commit={inv['commit']} tree={inv['tree']} note_id={inv['note_id']} mode=process_closure reason={json.dumps(reason_text)} decision=ALLOW", file=sys.stderr)
-        print(json.dumps({
-            "decision": "ALLOW",
-            "mode": "process",
-            "process_reason": reason_text,
-            "commit": inv["commit"],
-            "tree": inv["tree"],
-            "note_id": inv["note_id"],
-        }))
-        sys.exit(0)
-
-    if kind == "tests":
-        hits = []
-        misses = []
-        failed_hits = []
-        for t in items:
-            if matches_inventory(t, inv["failed"], inv.get("failed_unqualified")):
-                failed_hits.append(t)
-            elif matches_inventory(t, inv["passed"], inv.get("passed_unqualified")):
-                hits.append(t)
-            else:
-                misses.append(t)
-        decision = "ALLOW" if (not misses and not failed_hits) else "REFUSE"
-        print(
-            f"CLOSE_BEAD_LOG bead={bead_id} landing={landing_commit} verdict_commit={inv['commit']} tree={inv['tree']} note_id={inv['note_id']} "
-            f"parsed_tests={json.dumps(items)} hits={json.dumps(hits)} misses={json.dumps(misses)} failed={json.dumps(failed_hits)} decision={decision}",
-            file=sys.stderr
-        )
-        if failed_hits:
-            die(f"acceptance test(s) FAILED in verdict {inv['note_id'][:12]}: {', '.join(failed_hits)}")
-        if misses:
-            die(f"acceptance test(s) missing from verdict {inv['note_id'][:12]} inventory: {', '.join(misses)}")
-
-    print(json.dumps({
-        "decision": "ALLOW",
-        "mode": "tests" if kind == "tests" else "legacy-manifest",
-        "tests": items,
-        "commit": inv["commit"],
-        "tree": inv["tree"],
-        "note_id": inv["note_id"],
-    }))
-    sys.exit(0)
-PY
+  FA_CLOSE_VERIFIER="$root/scripts/local_proof_verify.sh" \
+    python3 -B "$root/scripts/acceptance_tests.py" "$@"
 }
 
 if [ "$mode" = "parse-block" ]; then
   run_py_helper parse-block "$repo_dir" "$parse_target"
   exit 0
+fi
+
+if [ "$mode" = "readiness" ]; then
+  run_py_helper readiness "$repo_dir" "$test_list_arg" "${verdict_arg:-$manifest_arg}" "$json_out" "$gate_mode"
+  exit $?
 fi
 
 if [ "$mode" = "closure-debt" ]; then
