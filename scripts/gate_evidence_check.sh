@@ -5,7 +5,7 @@
 #
 # Usage:
 #   scripts/gate_evidence_check.sh <repo-root> <test-list.log> <test.log> <workdir> \
-#     [--base-root <dir>] [--commit-msg-file <file>]
+#     [--landing <git-repo> <commit>] [--base-root <dir> --commit-msg-file <file>]
 #
 # Enforces three honesty properties over the gate's test execution and the
 # working tree:
@@ -18,14 +18,21 @@
 #      as an executed (`ok` or `ignored`) test line in <test.log>, and the
 #      counts must match (no silent skips or dropped test binaries). In
 #      addition, no source `#[test]` function present in the baseline tree may
-#      disappear without being named in a `Retired-tests:` trailer on the
-#      landing commit.
+#      disappear without being named (`crate::test` or `test`) in a
+#      `Retired-tests:` trailer of a commit of the landing.
 #   3. Per-crate evidence ratchet: for every crate in `crates/`, the count of
 #      planted negative tests and the count of `assert` sites (`assert!`,
 #      `assert_eq!`, `assert_ne!`, `matches!`) must not decrease relative to
-#      the baseline tree (`--base-root` or `HEAD~1`) unless the commit message
-#      carries a `Weakened-tests:` or `Retired-tests:` trailer naming the crate
-#      or test.
+#      the baseline tree unless a commit of the landing carries a
+#      `Weakened-tests:` trailer naming the crate, one of its tests, or `all`
+#      first, or a `Retired-tests:` trailer naming a test removed from it.
+#
+# A landing can be many commits, and the gate runs once, at its end (fa-dcfo).
+# The baseline is therefore the newest ancestor of <commit> (default: HEAD of
+# <repo-root>) whose published verdict note records this step as PASS. While no
+# note does, it is the merge base with origin/main, and for a commit already
+# there its parent. Trailers are read from every commit after the baseline.
+# A baseline that cannot be read is UNRUN, never a skipped comparison.
 # =============================================================================
 set -u
 
@@ -41,7 +48,7 @@ REPO_ROOT_DEFAULT="$(cd "$SCRIPT_DIR/.." && pwd)"
 . "$REPO_ROOT_DEFAULT/scripts/lib/gate_verdict.sh"
 
 if [ "$#" -lt 4 ]; then
-  printf 'FAIL gate_evidence_check.sh: usage: gate_evidence_check.sh <repo-root> <test-list.log> <test.log> <workdir> [--base-root <dir>] [--commit-msg-file <file>]\n'
+  printf 'FAIL gate_evidence_check.sh: usage: gate_evidence_check.sh <repo-root> <test-list.log> <test.log> <workdir> [--landing <git-repo> <commit>] [--base-root <dir> --commit-msg-file <file>]\n'
   exit 1
 fi
 
@@ -51,11 +58,22 @@ TEST_LOG="$3"
 WORK="$4"
 shift 4
 
+LANDING_REPO="$ROOT"
+LANDING_COMMIT="HEAD"
 BASE_ROOT=""
 COMMIT_MSG_FILE=""
 REQUIRE_BINARY_COVERAGE=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --landing)
+      LANDING_REPO="${2:-}"
+      LANDING_COMMIT="${3:-}"
+      if [ -z "$LANDING_REPO" ] || [ -z "$LANDING_COMMIT" ]; then
+        printf 'FAIL gate_evidence_check.sh: --landing needs <git-repo> <commit>\n'
+        exit 1
+      fi
+      shift 3
+      ;;
     --base-root)
       BASE_ROOT="${2:-}"
       shift 2
@@ -340,26 +358,64 @@ PY
 fi
 
 # ---- 3. Source test-inventory & per-crate evidence ratchet ------------------
+# Set BASELINE and BASELINE_WHY for the landing that ends in commit $2 of repo
+# $1. BASELINE stays empty only for a commit without a parent.
+find_baseline() {
+  local repo="$1" commit="$2" candidate note
+  git -C "$repo" notes --ref=fa-verdict list 2>/dev/null | awk '{ print $2 }' >"$WORK/noted-commits.txt"
+  if [ -s "$WORK/noted-commits.txt" ]; then
+    git -C "$repo" rev-list --topo-order "$commit" | tail -n +2 \
+      | grep -Fx -f "$WORK/noted-commits.txt" >"$WORK/noted-ancestors.txt"
+    while IFS= read -r candidate; do
+      note="$(git -C "$repo" notes --ref=fa-verdict show "$candidate" 2>/dev/null)"
+      if printf '%s\n' "$note" | grep -Fxq 'tree_stable=true' \
+        && printf '%s\n' "$note" | grep -Fq '"step":"gate-evidence","status":"PASS"'; then
+        BASELINE="$candidate"
+        BASELINE_WHY="newest verdict note with gate-evidence PASS"
+        return
+      fi
+    done <"$WORK/noted-ancestors.txt"
+  fi
+  BASELINE="$(git -C "$repo" merge-base "$commit" refs/remotes/origin/main 2>/dev/null)"
+  BASELINE_WHY="merge base with origin/main; no verdict note records gate-evidence PASS"
+  if [ -z "$BASELINE" ] || [ "$BASELINE" = "$commit" ]; then
+    BASELINE="$(git -C "$repo" rev-parse --verify --quiet "${commit}^")"
+    BASELINE_WHY="parent commit; no verdict note records gate-evidence PASS"
+  fi
+}
+
 COMMIT_MSG_PATH="$WORK/commit-message.txt"
+BASELINE=""
+BASELINE_WHY="explicit --base-root"
+: >"$COMMIT_MSG_PATH"
+if [ -z "$BASE_ROOT" ]; then
+  if ! LANDING_SHA="$(git -C "$LANDING_REPO" rev-parse --verify --quiet "${LANDING_COMMIT}^{commit}")"; then
+    gate_abort_unrun "gate-evidence — no commit $LANDING_COMMIT in $LANDING_REPO, so there is no baseline to compare with"
+  fi
+  find_baseline "$LANDING_REPO" "$LANDING_SHA"
+  if [ -n "$BASELINE" ]; then
+    BASE_ROOT="$WORK/base-tree-${BASELINE:0:12}"
+    mkdir -p "$BASE_ROOT"
+    git -C "$LANDING_REPO" archive "$BASELINE" -- crates 2>"$WORK/base-tree.err" | tar -x -C "$BASE_ROOT" 2>>"$WORK/base-tree.err"
+    if [ "${PIPESTATUS[0]}" -ne 0 ] || [ ! -d "$BASE_ROOT/crates" ]; then
+      gate_abort_unrun "gate-evidence — cannot read crates/ of baseline ${BASELINE:0:12} ($BASELINE_WHY); see $WORK/base-tree.err"
+    fi
+    git -C "$LANDING_REPO" log --format=%B "$BASELINE..$LANDING_SHA" >"$COMMIT_MSG_PATH" \
+      || gate_abort_unrun "gate-evidence — cannot read the messages of ${BASELINE:0:12}..${LANDING_SHA:0:12}"
+    BASELINE_WHY="$BASELINE_WHY; $(git -C "$LANDING_REPO" rev-list --count "$BASELINE..$LANDING_SHA") commit(s) in the landing"
+  else
+    BASELINE_WHY="none: ${LANDING_SHA:0:12} has no parent"
+  fi
+elif [ ! -d "$BASE_ROOT/crates" ]; then
+  gate_abort_unrun "gate-evidence — baseline tree has no crates/: $BASE_ROOT"
+fi
 if [ -n "$COMMIT_MSG_FILE" ]; then
   if [ ! -r "$COMMIT_MSG_FILE" ]; then
     gate_abort_unrun "gate-evidence — commit message file is unreadable: $COMMIT_MSG_FILE"
   fi
   cp "$COMMIT_MSG_FILE" "$COMMIT_MSG_PATH"
-elif git -C "$ROOT" rev-parse --verify HEAD >/dev/null 2>&1; then
-  git -C "$ROOT" log -1 --format=%B >"$COMMIT_MSG_PATH" 2>/dev/null || : >"$COMMIT_MSG_PATH"
-else
-  : >"$COMMIT_MSG_PATH"
 fi
-
-# Extract baseline tree if not explicitly supplied and HEAD~1 exists in git.
-if [ -z "$BASE_ROOT" ] && git -C "$ROOT" rev-parse --verify HEAD~1 >/dev/null 2>&1; then
-  BASE_ROOT="$WORK/base-tree"
-  mkdir -p "$BASE_ROOT"
-  if ! git -C "$ROOT" archive HEAD~1 -- crates tools 2>/dev/null | tar -x -C "$BASE_ROOT" 2>/dev/null; then
-    BASE_ROOT=""
-  fi
-fi
+printf 'gate-evidence: baseline %s (%s)\n' "${BASELINE:0:12}" "$BASELINE_WHY"
 
 python3 -B - "$ROOT" "$BASE_ROOT" "$COMMIT_MSG_PATH" "$WORK" <<'PY' >"$WORK/ratchet.out" 2>"$WORK/ratchet.err"
 import pathlib
@@ -384,16 +440,23 @@ NEG_NAME_RE = re.compile(
 NEG_BODY_RE = re.compile(r"(?:expect_err\s*\(|is_err\s*\(|FA-REF-[0-9]{3})")
 
 
-def trailers(prefix: str) -> str:
-    vals = []
-    for line in commit_msg.splitlines():
-        if line.lower().startswith(prefix.lower()):
-            vals.append(line.split(":", 1)[1].strip())
-    return " ".join(vals)
+NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]*(?:::[A-Za-z0-9_]+)*")
 
 
-retired_trailer = trailers("Retired-tests:")
-weakened_trailer = trailers("Weakened-tests:") + " " + retired_trailer
+def trailers(prefix: str) -> list[list[str]]:
+    """The names in each trailer, whole: `fa` is not found in `fa-cli`."""
+    return [
+        NAME_RE.findall(line.split(":", 1)[1])
+        for line in commit_msg.splitlines()
+        if line.lower().startswith(prefix.lower())
+    ]
+
+
+retired = {name for names in trailers("Retired-tests:") for name in names}
+weakened = trailers("Weakened-tests:")
+weakened_all = any(names[:1] == ["all"] for names in weakened)
+# `fa-cli::some_test` names its crate as well.
+weakened_crates = {name.split("::", 1)[0] for names in weakened for name in names}
 
 
 def scan_tree(tree_root: pathlib.Path):
@@ -455,13 +518,10 @@ failures = []
 if base_root and (base_root / "crates").is_dir():
     base_tests, base_stats = scan_tree(base_root)
     for removed in sorted(base_tests - curr_tests):
-        short_name = removed.split("::", 1)[1]
-        crate_name = removed.split("::", 1)[0]
-        if (
-            removed not in retired_trailer
-            and short_name not in retired_trailer
-            and crate_name not in retired_trailer
-        ):
+        crate_name, short_name = removed.split("::", 1)
+        if removed in retired or short_name in retired:
+            weakened_crates.add(crate_name)
+        else:
             failures.append(
                 f"source test `{removed}` was removed without a `Retired-tests:` trailer naming it"
             )
@@ -471,7 +531,7 @@ if base_root and (base_root / "crates").is_dir():
         )
         for metric in ("negative_tests", "assert_sites"):
             if cst[metric] < bst[metric]:
-                if crate not in weakened_trailer and "all" not in weakened_trailer:
+                if crate not in weakened_crates and not weakened_all:
                     failures.append(
                         f"crate `{crate}` {metric} decreased from {bst[metric]} to {cst[metric]} without a `Weakened-tests:` trailer naming `{crate}`"
                     )

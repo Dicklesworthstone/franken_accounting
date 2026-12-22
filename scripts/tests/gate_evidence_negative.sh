@@ -15,7 +15,11 @@
 #   3. stub test run dropping one listed test -> FAIL (exit 1);
 #   4. commit removing an `assert` (or negative test) without a
 #      `Weakened-tests:` / `Retired-tests:` trailer -> FAIL (exit 1), and with
-#      the matching trailer -> PASS (exit 0).
+#      the matching trailer -> PASS (exit 0);
+#   5. a landing of several commits: a test removed in any of them -> FAIL,
+#      unless that test is named exactly; the baseline is a commit whose
+#      verdict note records gate-evidence PASS, and an unreadable baseline is
+#      UNRUN (fa-dcfo).
 # =============================================================================
 set -u
 
@@ -33,6 +37,7 @@ WORK="$2"
 
 gate_init "gate-evidence-negative"
 mkdir -p "$WORK" || gate_abort_unrun "gate-evidence-negative — cannot create $WORK"
+WORK="$(cd "$WORK" && pwd)"
 
 CHECK="$ROOT/scripts/gate_evidence_check.sh"
 
@@ -277,6 +282,78 @@ if [ "$RC" -eq 0 ]; then
 else
   gate_fail "gate-evidence-negative — removed test with Retired-tests: trailer gave exit $RC (expected 0); see $OUT"
 fi
+
+# 5b. Landings of several commits (fa-dcfo), in a throwaway repository:
+#     start -> removal of a test -> unrelated last commit.
+LAND="$WORK/landing-repo"
+land_git() {
+  git -C "$LAND" -c user.name=selftest -c user.email=selftest@invalid \
+    -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"
+}
+land_commit() { # <message file> <lib.rs>; prints the new commit
+  cp "$2" "$LAND/crates/fa-sample/src/lib.rs"
+  land_git add -A crates >/dev/null
+  land_git commit -q --allow-empty -F "$1"
+  land_git rev-parse HEAD
+}
+verdict_note() { # <commit> <verdict> <gate-evidence status>
+  printf 'tree_stable=true\nverdict=%s\nstep_verdict={"step":"gate-evidence","status":"%s","tree_hash":"0"}\n' "$2" "$3" \
+    >"$WORK/note.txt"
+  land_git notes --ref=fa-verdict add -f -F "$WORK/note.txt" "$1" 2>/dev/null
+}
+landing_case() { # <name> <commit>
+  run_case "$1" "$LAND" "$WORK/valid-list.log" "$WORK/valid-test.log" "$WORK/case-$1" --landing "$LAND" "$2"
+}
+expect_case() { # <expected exit> <text the transcript must hold> <what is shown>
+  if [ "$RC" -eq "$1" ] && grep -Fq -- "$2" "$OUT"; then
+    gate_pass "gate_evidence_negative.sh::$3"
+  else
+    gate_fail "gate_evidence_negative.sh::$3 — exit $RC (expected $1 and '$2'); see $OUT"
+  fi
+}
+printf 'chore: start\n' >"$WORK/start-msg.txt"
+printf 'docs: last commit of the landing\n' >"$WORK/last-msg.txt"
+printf 'refactor: other\n\nRetired-tests: fa-sample-two::other fa-sample (crate only)\nWeakened-tests: fa-sample\n' >"$WORK/near-msg.txt"
+REMOVED="source test \`fa-sample::computes_exact_balance\` was removed"
+KEPT_RS="$BASE_TREE/crates/fa-sample/src/lib.rs"
+GONE_RS="$RETIRED_TREE/crates/fa-sample/src/lib.rs"
+mkdir -p "$LAND/crates/fa-sample/src"
+land_git init -q -b main
+land_commit "$WORK/start-msg.txt" "$KEPT_RS" >/dev/null
+START="$(land_git rev-parse HEAD)"
+land_git update-ref refs/remotes/origin/main "$START"
+SILENT="$(land_commit "$WORK/start-msg.txt" "$GONE_RS")"
+LAST="$(land_commit "$WORK/last-msg.txt" "$GONE_RS")"
+
+landing_case landing-silent "$LAST"
+expect_case 1 "$REMOVED" "a_test_removed_in_an_earlier_commit_of_the_landing_fails"
+verdict_note "$SILENT" red FAIL
+landing_case landing-failed-note "$LAST"
+expect_case 1 "$REMOVED" "a_failed_verdict_is_not_a_baseline"
+printf 'tree_stable=true\nverdict=pass\nstep_verdict={"step":"shellcheck","status":"PASS","tree_hash":"0"}\n' >"$WORK/note.txt"
+land_git notes --ref=fa-verdict add -f -F "$WORK/note.txt" "$SILENT" 2>/dev/null
+landing_case landing-partial-note "$LAST"
+expect_case 1 "$REMOVED" "a_pass_that_never_counted_tests_is_not_a_baseline"
+verdict_note "$SILENT" red PASS
+landing_case landing-covered "$LAST"
+expect_case 0 "baseline ${SILENT:0:12} (newest verdict note with gate-evidence PASS; 1 commit(s)" \
+  "the_newest_commit_whose_tests_were_counted_is_the_baseline"
+land_git update-ref -d refs/notes/fa-verdict
+land_git update-ref refs/remotes/origin/main "$LAST"
+landing_case landing-single "$SILENT"
+expect_case 1 "$REMOVED" "a_landing_of_one_commit_is_compared_with_its_parent"
+
+land_git update-ref refs/remotes/origin/main "$START"
+land_git checkout -q --detach "$START"
+land_commit "$WORK/near-msg.txt" "$GONE_RS" >/dev/null
+landing_case landing-near-name "$(land_commit "$WORK/last-msg.txt" "$GONE_RS")"
+expect_case 1 "$REMOVED" "a_trailer_that_names_only_the_crate_or_a_similar_name_excuses_no_removal"
+land_git checkout -q --detach "$START"
+land_commit "$WORK/retired-trailer-msg.txt" "$GONE_RS" >/dev/null
+landing_case landing-named "$(land_commit "$WORK/last-msg.txt" "$GONE_RS")"
+expect_case 0 "2 commit(s) in the landing" "a_retired_test_named_in_that_commit_passes"
+landing_case landing-no-commit 0123456789abcdef0123456789abcdef01234567
+expect_case 2 "no baseline to compare with" "a_landing_without_a_readable_baseline_is_unrun"
 
 # 6. Direct check of `cargo_build` in scripts/check.sh against a stub `rch` on PATH:
 #    (a) stub `rch` exits 0 without `Remote command finished: exit=0` -> UNRUN;

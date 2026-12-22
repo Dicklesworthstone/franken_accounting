@@ -2008,34 +2008,21 @@ if [ "$QUICK" -eq 0 ]; then
   # per-crate negative test / assert counts do not decrease without
   # `Weakened-tests:`. Under a frozen receipted run (fa-r8zg.52), evaluate
   # gate-evidence, invariants, and invariants-negative against a `git archive`
-  # copy of the frozen commit (and its parent + commit message), never the live checkout.
+  # copy of the frozen commit, never the live checkout.
   FROZEN_ARCHIVE_ROOT=""
+  EVIDENCE_ROOT="$ROOT"
+  EVIDENCE_COMMIT="HEAD"
   if [ "${CHECK_FROZEN_ACTIVE:-0}" = "1" ] && [[ "${CHECK_COMMIT_HASH:-}" =~ ^[0-9a-f]{40}$ ]] \
     && grep -F '"step":"test",' "$STEP_MANIFEST" 2>/dev/null | tail -n 1 | grep -Fq '"status":"PASS"'; then
     FROZEN_ARCHIVE_ROOT="$LOG_DIR/frozen-commit-tree"
-    FROZEN_PARENT_ROOT="$LOG_DIR/frozen-parent-tree"
-    FROZEN_MSG_FILE="$LOG_DIR/frozen-commit-msg.txt"
     mkdir -p "$FROZEN_ARCHIVE_ROOT"
     git -C "$ROOT" archive "$CHECK_COMMIT_HASH" | tar -x -C "$FROZEN_ARCHIVE_ROOT"
-    git -C "$ROOT" show -s --format=%B "$CHECK_COMMIT_HASH" >"$FROZEN_MSG_FILE"
-    if git -C "$ROOT" rev-parse --verify --quiet "${CHECK_COMMIT_HASH}^" >/dev/null 2>&1; then
-      mkdir -p "$FROZEN_PARENT_ROOT"
-      git -C "$ROOT" archive "${CHECK_COMMIT_HASH}^" | tar -x -C "$FROZEN_PARENT_ROOT"
-      run_gate "gate-evidence" "$ROOT/scripts/gate_evidence_check.sh" \
-        "$FROZEN_ARCHIVE_ROOT" "$LOG_DIR/test-list.log" "$LOG_DIR/test.log" "$LOG_DIR/gate-evidence" \
-        --require-binary-coverage \
-        --base-root "$FROZEN_PARENT_ROOT" --commit-msg-file "$FROZEN_MSG_FILE"
-    else
-      run_gate "gate-evidence" "$ROOT/scripts/gate_evidence_check.sh" \
-        "$FROZEN_ARCHIVE_ROOT" "$LOG_DIR/test-list.log" "$LOG_DIR/test.log" "$LOG_DIR/gate-evidence" \
-        --require-binary-coverage \
-        --commit-msg-file "$FROZEN_MSG_FILE"
-    fi
-  else
-    run_gate "gate-evidence" "$ROOT/scripts/gate_evidence_check.sh" \
-      "$ROOT" "$LOG_DIR/test-list.log" "$LOG_DIR/test.log" "$LOG_DIR/gate-evidence" \
-      --require-binary-coverage
+    EVIDENCE_ROOT="$FROZEN_ARCHIVE_ROOT"
+    EVIDENCE_COMMIT="$CHECK_COMMIT_HASH"
   fi
+  run_gate "gate-evidence" "$ROOT/scripts/gate_evidence_check.sh" \
+    "$EVIDENCE_ROOT" "$LOG_DIR/test-list.log" "$LOG_DIR/test.log" "$LOG_DIR/gate-evidence" \
+    --require-binary-coverage --landing "$ROOT" "$EVIDENCE_COMMIT"
   # Invariant cross-check (bead fa-37f): every live clause's checker and
   # negative tests ran and passed in THIS run's test transcript; then the
   # same gate is shown able to fail on a planted rename.
