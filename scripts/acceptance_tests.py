@@ -598,6 +598,25 @@ def discover_script_inventory(repo: str | Path) -> tuple[set[str], dict[str, set
                 for prefix in (stem, step_dash, sh_file.name, rel):
                     exact.add(f"{prefix}::{case}")
                 by_case[case].add(canonical)
+        # Also scan top-level script runners (e.g. tlc_models.py, lean_proofs.py)
+        # invoked by scripts/check.sh / scripts/tests/*.sh that print explicit
+        # `PASS scripts/<runner>.sh::<case>` receipts.
+        for py_runner in sorted(scripts_dir.glob("*.py")):
+            try:
+                text = py_runner.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for runner_rel, case in re.findall(
+                r'PASS\s+(scripts/[A-Za-z0-9_./-]+\.sh)::([A-Za-z0-9_.-]+)',
+                text,
+            ):
+                runner_path = Path(runner_rel)
+                stem = runner_path.stem
+                step_dash = stem.replace("_", "-")
+                canonical = f"{stem}::{case}"
+                for prefix in (stem, step_dash, runner_path.name, runner_rel):
+                    exact.add(f"{prefix}::{case}")
+                by_case[case].add(canonical)
     return exact, by_case
 
 
