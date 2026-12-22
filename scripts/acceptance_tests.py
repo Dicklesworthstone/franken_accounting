@@ -45,6 +45,9 @@ _RUST_TEST_ATTR_RE = re.compile(
     r"[A-Za-z0-9_:]+::test\b|"
     r"cfg_attr\([^)]*,\s*(?:[A-Za-z0-9_:]+::)?test\s*\))"
 )
+_RUST_IGNORE_ATTR_RE = re.compile(
+    r"^\s*#\[\s*ignore(?:\s*=|\s*\(|\s*\])"
+)
 _RUST_FN_RE = re.compile(
     r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\b"
 )
@@ -629,6 +632,7 @@ def _scan_rust_file_tests(
     visited: set[Path],
     exact: set[str],
     by_fn: dict[str, set[str]],
+    ignored: set[str] | None = None,
 ) -> None:
     resolved = path.resolve()
     if resolved in visited or not resolved.is_file():
@@ -643,18 +647,31 @@ def _scan_rust_file_tests(
     brace_depth = 0
     mod_stack: list[tuple[int, str]] = []
     pending_test_attr = False
+    pending_ignore_attr = False
+    in_attr_depth = 0
     pending_path_attr: str | None = None
 
     for raw_line in lines:
         stripped = raw_line.strip()
         if stripped.startswith("//"):
             continue
+        if in_attr_depth > 0:
+            in_attr_depth = max(0, in_attr_depth + raw_line.count("[") - raw_line.count("]"))
+            continue
         mp = _RUST_PATH_ATTR_RE.match(raw_line)
         if mp:
             pending_path_attr = mp.group(1)
             continue
+        if _RUST_IGNORE_ATTR_RE.match(raw_line):
+            pending_ignore_attr = True
+            in_attr_depth = max(0, raw_line.count("[") - raw_line.count("]"))
+            continue
         if _RUST_TEST_ATTR_RE.match(raw_line):
             pending_test_attr = True
+            in_attr_depth = max(0, raw_line.count("[") - raw_line.count("]"))
+            continue
+        if stripped.startswith("#["):
+            in_attr_depth = max(0, raw_line.count("[") - raw_line.count("]"))
             continue
 
         mm_open = _RUST_MOD_OPEN_RE.match(raw_line)
@@ -663,6 +680,8 @@ def _scan_rust_file_tests(
             mod_stack.append((brace_depth, mod_name))
             brace_depth += raw_line.count("{") - raw_line.count("}")
             pending_path_attr = None
+            pending_test_attr = False
+            pending_ignore_attr = False
             continue
 
         mm_decl = _RUST_MOD_DECL_RE.match(raw_line)
@@ -686,10 +705,20 @@ def _scan_rust_file_tests(
                     candidates.append(parent_dir / f"{mod_name}.rs")
                     candidates.append(parent_dir / mod_name / "mod.rs")
             pending_path_attr = None
+            pending_test_attr = False
+            pending_ignore_attr = False
             for cand in candidates:
                 if cand.is_file():
                     _scan_rust_file_tests(
-                        cand, pkg, target_kind, target_name, child_mods, visited, exact, by_fn
+                        cand,
+                        pkg,
+                        target_kind,
+                        target_name,
+                        child_mods,
+                        visited,
+                        exact,
+                        by_fn,
+                        ignored,
                     )
                     break
             continue
@@ -698,7 +727,9 @@ def _scan_rust_file_tests(
             mf = _RUST_FN_RE.match(raw_line)
             if mf:
                 fn_name = mf.group(1)
+                is_ignored = pending_ignore_attr
                 pending_test_attr = False
+                pending_ignore_attr = False
                 full_mod = mod_prefix + [m for _, m in mod_stack]
                 rel_path = "::".join(full_mod + [fn_name]) if full_mod else fn_name
                 if target_kind == "test" and target_name:
@@ -706,31 +737,38 @@ def _scan_rust_file_tests(
                 else:
                     canonical = f"{pkg}::{rel_path}"
                 for pfx in (pkg, pkg_norm):
-                    exact.add(f"{pfx}::{rel_path}")
-                    exact.add(f"{pfx}::{fn_name}")
+                    forms = [f"{pfx}::{rel_path}", f"{pfx}::{fn_name}"]
                     if target_name:
-                        exact.add(f"{pfx}::{target_name}::{rel_path}")
-                        exact.add(f"{pfx}::{target_name}::{fn_name}")
+                        forms.append(f"{pfx}::{target_name}::{rel_path}")
+                        forms.append(f"{pfx}::{target_name}::{fn_name}")
+                    for form in forms:
+                        exact.add(form)
+                        if is_ignored and ignored is not None:
+                            ignored.add(form)
                 by_fn[fn_name].add(canonical)
                 by_fn[rel_path].add(canonical)
                 if target_name:
                     by_fn[f"{target_name}::{fn_name}"].add(canonical)
                     by_fn[f"{target_name}::{rel_path}"].add(canonical)
-            elif stripped and not stripped.startswith("#["):
+            elif stripped:
                 pending_test_attr = False
+                pending_ignore_attr = False
+        elif stripped:
+            pending_ignore_attr = False
 
         brace_depth += raw_line.count("{") - raw_line.count("}")
         while mod_stack and brace_depth <= mod_stack[-1][0]:
             mod_stack.pop()
 
 
-def discover_rust_source_inventory(
+def discover_rust_source_inventory_with_ignored(
     repo: str | Path,
-) -> tuple[set[str], dict[str, set[str]]]:
-    """Discover Rust test names from source files (no Cargo compilation)."""
+) -> tuple[set[str], dict[str, set[str]], set[str]]:
+    """Discover Rust test names and `#[ignore]`d tests from source files."""
     root = Path(repo)
     exact: set[str] = set()
     by_fn: dict[str, set[str]] = defaultdict(set)
+    ignored: set[str] = set()
 
     for base_name in ("crates", "tools"):
         base = root / base_name
@@ -788,7 +826,7 @@ def discover_rust_source_inventory(
                 p = crate_dir / entry
                 if p.is_file():
                     _scan_rust_file_tests(
-                        p, pkg, "lib", None, [], visited, exact, by_fn
+                        p, pkg, "lib", None, [], visited, exact, by_fn, ignored
                     )
             tests_dir = crate_dir / "tests"
             seen_test_paths: set[Path] = set()
@@ -796,19 +834,27 @@ def discover_rust_source_inventory(
                 if tpath.is_file():
                     seen_test_paths.add(tpath.resolve())
                     _scan_rust_file_tests(
-                        tpath, pkg, "test", tname, [], visited, exact, by_fn
+                        tpath, pkg, "test", tname, [], visited, exact, by_fn, ignored
                     )
             if tests_dir.is_dir():
                 for tf in sorted(tests_dir.glob("*.rs")):
                     if tf.resolve() not in seen_test_paths:
                         _scan_rust_file_tests(
-                            tf, pkg, "test", tf.stem, [], visited, exact, by_fn
+                            tf, pkg, "test", tf.stem, [], visited, exact, by_fn, ignored
                         )
                 for tf in sorted(tests_dir.glob("*/main.rs")):
                     if tf.resolve() not in seen_test_paths:
                         _scan_rust_file_tests(
-                            tf, pkg, "test", tf.parent.name, [], visited, exact, by_fn
+                            tf, pkg, "test", tf.parent.name, [], visited, exact, by_fn, ignored
                         )
+    return exact, by_fn, ignored
+
+
+def discover_rust_source_inventory(
+    repo: str | Path,
+) -> tuple[set[str], dict[str, set[str]]]:
+    """Discover Rust test names from source files (no Cargo compilation)."""
+    exact, by_fn, _ = discover_rust_source_inventory_with_ignored(repo)
     return exact, by_fn
 
 
@@ -946,11 +992,12 @@ def compute_readiness(
     py_stems = {name.split("::", 1)[0] for name in py_exact if "::" in name and not name.endswith(".py")}
     script_exact, script_by_case = discover_script_inventory(repo)
 
+    src_exact, src_by_fn, rust_ignored = discover_rust_source_inventory_with_ignored(repo)
     if test_list_path:
         rust_exact, rust_by_fn = parse_rust_test_list(test_list_path)
         rust_inventory_source = "test_list"
     else:
-        rust_exact, rust_by_fn = discover_rust_source_inventory(repo)
+        rust_exact, rust_by_fn = src_exact, src_by_fn
         rust_inventory_source = "source"
 
     verdict_inv = None
@@ -973,6 +1020,7 @@ def compute_readiness(
         "block_refused": 0,
         "name_unresolved": 0,
         "ambiguous_name": 0,
+        "ignored_test": 0,
         "no_block": 0,
     }
     bead_reports: list[dict] = []
@@ -1084,6 +1132,7 @@ def compute_readiness(
         name_details = []
         has_unresolved = False
         has_ambiguous = False
+        has_ignored = False
         all_passed_in_verdict = verdict_inv is not None
 
         for raw_name in items:
@@ -1091,6 +1140,7 @@ def compute_readiness(
             norm_name = raw_name.replace("-", "_")
             tail = raw_name.rsplit("::", 1)[-1]
             tail_no_test = tail[5:] if tail.startswith("test_") else tail
+            reason: str | None = None
 
             if nkind == "python":
                 inv_source = "python_ast"
@@ -1138,7 +1188,13 @@ def compute_readiness(
                         candidates = cands
             else:
                 inv_source = rust_inventory_source
-                if raw_name in rust_exact or norm_name in rust_exact:
+                if raw_name in rust_ignored or norm_name in rust_ignored:
+                    resolution = "ignored"
+                    has_ignored = True
+                    reason = "never runs in a counted step"
+                    suggestion = None
+                    candidates = []
+                elif raw_name in rust_exact or norm_name in rust_exact:
                     resolution = (
                         "resolved" if rust_inventory_source == "test_list" else "source_only"
                     )
@@ -1170,6 +1226,8 @@ def compute_readiness(
                 "resolution": resolution,
                 "inventory_source": inv_source,
             }
+            if reason:
+                detail["reason"] = reason
             if suggestion:
                 detail["suggestion"] = suggestion
             if candidates:
@@ -1210,6 +1268,9 @@ def compute_readiness(
         elif has_unresolved:
             category = "name_unresolved"
             counts["name_unresolved"] += 1
+        elif has_ignored:
+            category = "ignored_test"
+            counts["ignored_test"] += 1
         else:
             category = "closable"
             counts["closable"] += 1
@@ -1301,12 +1362,13 @@ def _main(argv: list[str]) -> int:
             print(
                 f"READINESS live={c['live_total']} closable={c['closable']} "
                 f"block_refused={c['block_refused']} name_unresolved={c['name_unresolved']} "
-                f"ambiguous_name={c['ambiguous_name']} no_block={c['no_block']} "
-                f"rust_inventory={report['rust_inventory_source']}"
+                f"ambiguous_name={c['ambiguous_name']} ignored_test={c['ignored_test']} "
+                f"no_block={c['no_block']} rust_inventory={report['rust_inventory_source']}"
             )
             for b in report["beads"]:
                 names_summary = ", ".join(
                     f"{n['raw']}={n['resolution']}({n['inventory_source']})"
+                    + (f"[{n['reason']}]" if n.get("reason") else "")
                     + (f"->{n['suggestion']}" if n.get("suggestion") else "")
                     for n in b["names"]
                 )

@@ -998,6 +998,12 @@ TOML
 fn unique_alpha_law() {}
 #[test]
 fn shared_fn_name() {}
+#[test]
+#[ignore = "slow soak"]
+fn slow_ignored_law() {}
+#[ignore]
+#[test]
+fn ignore_first_law() {}
 RS
   cat > "$rd_repo/crates/fa-beta/Cargo.toml" <<'TOML'
 [package]
@@ -1031,6 +1037,8 @@ cat > "$log_dir/test-list.log" <<'EOF'
 ==== test job 1: cargo test -p fa-alpha
   unique_alpha_law: test
   shared_fn_name: test
+  slow_ignored_law: test
+  ignore_first_law: test
 ==== test job 2: cargo test -p fa-beta
   shared_fn_name: test
 Remote command finished: exit=0
@@ -1040,7 +1048,9 @@ cat > "$log_dir/test.log" <<'EOF'
 ==== test job 1: cargo test -p fa-alpha
 test unique_alpha_law ... ok
 test shared_fn_name ... ok
-test result: ok. 2 passed; 0 failed; 0 ignored
+test slow_ignored_law ... ignored
+test ignore_first_law ... ignored
+test result: ok. 2 passed; 0 failed; 2 ignored
 ==== test job 2: cargo test -p fa-beta
 test shared_fn_name ... ok
 test result: ok. 1 passed; 0 failed; 0 ignored
@@ -1068,6 +1078,7 @@ rows = [
     {"id": "fa-rd-refused", "status": "in_progress", "description": "Refused.\n\n```acceptance-tests\nbare_invalid_name\n```\n"},
     {"id": "fa-rd-unresolved", "status": "in_progress", "description": "Wrong crate.\n\n```acceptance-tests\nfa-beta::unique_alpha_law\n```\n"},
     {"id": "fa-rd-ambiguous", "status": "in_progress", "description": "Ambiguous.\n\n```acceptance-tests\nfa-missing::shared_fn_name\n```\n"},
+    {"id": "fa-rd-ignored", "status": "in_progress", "description": "Ignored.\n\n```acceptance-tests\nfa-alpha::slow_ignored_law\nfa-alpha::ignore_first_law\n```\n"},
     {"id": "fa-rd-noblock", "status": "open", "description": "No block.\n"},
 ]
 pathlib.Path(sys.argv[1]).write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
@@ -1083,20 +1094,22 @@ PY
     bash scripts/local_proof.sh --output "$rd_proof" >/dev/null
   ) || fail "readiness_and_verdict_yield_controls: failed to build fixture proof"
 
-  local before_sha after_sha rd_src_json rd_list_json rd_verdict_json
+  local before_sha after_sha rd_src_json rd_src_human rd_list_json rd_verdict_json
   before_sha="$(sha256sum "$rd_repo/.beads/issues.jsonl" | awk '{print $1}')"
   rd_src_json="$(bash "$rd_repo/scripts/close_bead.sh" --readiness --repository "$rd_repo" --json)"
+  rd_src_human="$(bash "$rd_repo/scripts/close_bead.sh" --readiness --repository "$rd_repo")"
   rd_list_json="$(bash "$rd_repo/scripts/close_bead.sh" --readiness --test-list "$rd_proof/steps/test-list.log" --repository "$rd_repo" --json)"
   rd_verdict_json="$(bash "$rd_repo/scripts/close_bead.sh" --readiness --verdict "$rd_proof" --repository "$rd_repo" --json)"
   after_sha="$(sha256sum "$rd_repo/.beads/issues.jsonl" | awk '{print $1}')"
 
   [ "$before_sha" = "$after_sha" ] || fail "readiness_with_a_verdict_lists_closable_beads_and_closes_none: mutated issues.jsonl"
 
-  python3 -B - "$rd_src_json" "$rd_list_json" "$rd_verdict_json" <<'PY' || fail "readiness_and_verdict_yield_controls assertions failed"
+  python3 -B - "$rd_src_json" "$rd_list_json" "$rd_verdict_json" "$rd_src_human" <<'PY' || fail "readiness_and_verdict_yield_controls assertions failed"
 import json, sys
 src = json.loads(sys.argv[1])
 lst = json.loads(sys.argv[2])
 vrd = json.loads(sys.argv[3])
+human = sys.argv[4]
 
 assert src["rust_inventory_source"] == "source"
 assert lst["rust_inventory_source"] == "test_list"
@@ -1108,10 +1121,16 @@ assert by_id["fa-rd-unresolved"]["category"] == "name_unresolved"
 assert by_id["fa-rd-unresolved"]["names"][0]["suggestion"] == "fa-alpha::unique_alpha_law"
 assert by_id["fa-rd-ambiguous"]["category"] == "ambiguous_name"
 assert len(by_id["fa-rd-ambiguous"]["names"][0]["candidates"]) == 2
+assert by_id["fa-rd-ignored"]["category"] == "ignored_test"
+assert src["counts"]["ignored_test"] == 1
+assert all(n["resolution"] == "ignored" and n["reason"] == "never runs in a counted step" for n in by_id["fa-rd-ignored"]["names"])
+assert "ignored_test=1" in human and "never runs in a counted step" in human
 assert by_id["fa-rd-noblock"]["category"] == "no_block"
 
 by_id_list = {b["id"]: b for b in lst["beads"]}
 assert by_id_list["fa-rd-closable"]["names"][0]["resolution"] == "resolved"
+assert by_id_list["fa-rd-ignored"]["category"] == "ignored_test"
+assert all(n["resolution"] == "ignored" and n["reason"] == "never runs in a counted step" for n in by_id_list["fa-rd-ignored"]["names"])
 
 yield_ids = [x["id"] for x in vrd["closable_with_verdict"]]
 assert yield_ids == ["fa-rd-closable"], f"unexpected yield: {yield_ids}"
