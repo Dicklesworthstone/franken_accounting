@@ -765,7 +765,7 @@ fn a_legal_hold_through_the_facade_lifts_only_with_a_second_humans_approval() {
         .unwrap_err();
     assert_eq!(r.code, "FA-REF-012", "{r}");
     let approval = book
-        .approve(
+        .approve_with_key(
             Capability::embedded(approver, &["approve"]).expect("approve"),
             digest,
         )

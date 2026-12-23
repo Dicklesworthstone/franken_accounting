@@ -144,6 +144,18 @@ impl Book {
         self.unit_evolution_state_at(principal, capability, None)
     }
 
+    /// Audit the book at HEAD for any already-journaled precision cutover that
+    /// violates the `fa-r8zg.18` containment rules (used by `fa doctor`).
+    pub fn audit_unsupported_unit_cutovers(
+        &self,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<Vec<fa_journal::unit_evolution::UnsupportedUnitCutover>> {
+        let purposes = self.purposes();
+        with_store!(&self.store, core => core.audit_unsupported_unit_cutovers(
+            &purposes, capability,
+        ))
+    }
+
     /// Derive a native summary from a retained external-detail Workpaper.
     /// The real posting kernel independently verifies its review, gross effects,
     /// and unique feed/batch identity at publication.
@@ -395,6 +407,50 @@ impl Book {
         ))
     }
 
+    /// Plan activating a rule version for an inclusive date range (bead
+    /// fa-r8zg.37); nothing is written.
+    pub fn plan_rule_activation_until(
+        &self,
+        capability: &fa_journal::Capability,
+        ir_digest: &[u8; 32],
+        effective_from: DateDay,
+        effective_until: DateDay,
+        idempotency_key: &[u8],
+    ) -> Outcome<crate::rule::RuleActivationPlan> {
+        with_store!(&self.store, core => core.plan_rule_activation_until(
+            &self.purposes(), capability, ir_digest, effective_from, effective_until,
+            idempotency_key,
+        ))
+    }
+
+    /// Plan taking a rule name out of force from a date (bead fa-r8zg.37);
+    /// nothing is written. Two independent Human approvers approve it.
+    pub fn plan_rule_withdrawal(
+        &self,
+        capability: &fa_journal::Capability,
+        rule_name: &str,
+        effective_from: DateDay,
+        reason: &str,
+        idempotency_key: &[u8],
+    ) -> Outcome<crate::rule::RuleWithdrawalPlan> {
+        with_store!(&self.store, core => core.plan_rule_withdrawal(
+            &self.purposes(), capability, rule_name, effective_from, reason, idempotency_key,
+        ))
+    }
+
+    /// Commit a planned rule withdrawal under the cited approvals.
+    pub fn withdraw_rule_name(
+        &mut self,
+        capability: &fa_journal::Capability,
+        plan: crate::rule::RuleWithdrawalPlan,
+        approvals: Vec<fa_model::ApprovalRef>,
+    ) -> Outcome<crate::rule::RuleWithdrawn> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.withdraw_rule_name(
+            &purposes, capability, plan, approvals,
+        )))
+    }
+
     /// Commit a planned rule activation under the cited approvals.
     pub fn activate_rule_version(
         &mut self,
@@ -549,6 +605,34 @@ impl Book {
         )))
     }
 
+    /// The version's run over the event when every leg comes to zero, and
+    /// `None` when it derives an entry (bead fa-r8zg.37). Nothing is written.
+    pub fn rule_without_entry(
+        &self,
+        capability: &fa_journal::Capability,
+        ir_digest: &[u8; 32],
+        event: VId,
+        inputs: &crate::rule::Inputs,
+        idempotency_key: &[u8],
+    ) -> Outcome<Option<crate::rule::RuleWithoutEntry>> {
+        with_store!(&self.store, core => core.rule_without_entry(
+            &self.purposes(), capability, ir_digest, event, inputs, idempotency_key,
+        ))
+    }
+
+    /// Record that a rule ran over an event and produced no entry; the
+    /// kernel re-runs it in the commit.
+    pub fn record_rule_no_entry(
+        &mut self,
+        capability: &fa_journal::Capability,
+        run: &crate::rule::RuleWithoutEntry,
+    ) -> Outcome<fa_journal::rule::RuleNoEntryRecorded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.record_rule_no_entry(
+            &purposes, capability, run,
+        )))
+    }
+
     /// Derive and post a typed rule-backed Accrue or Defer. The native
     /// kernel rechecks the rule's exact effects and caller authority.
     pub fn derive_rule_intent(
@@ -586,6 +670,18 @@ impl Book {
     ) -> Outcome<(CommitSeq, Vec<crate::rule::RuleVersionRow>)> {
         with_store!(&self.store, core => core.rule_versions(
             &self.purposes(), known_at, capability,
+        ))
+    }
+
+    /// The rule a planned activation puts in force, under the authority that
+    /// plans it.
+    pub fn rule_to_activate(
+        &self,
+        capability: &fa_journal::Capability,
+        ir_digest: &[u8; 32],
+    ) -> Outcome<crate::rule::CompiledRule> {
+        with_store!(&self.store, core => core.rule_to_activate(
+            &self.purposes(), capability, ir_digest,
         ))
     }
 

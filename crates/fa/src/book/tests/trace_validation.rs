@@ -879,7 +879,7 @@ fn capture_close_dag_lab_trace(seed: u64) -> Vec<CloseDagState> {
             .unwrap();
         let lock_digest = book.plan_digest(&lock_plan).unwrap().unwrap();
         let approval = book
-            .approve(&cx, approver, lock_digest)
+            .approve_with_key(&cx, approver, lock_digest)
             .await
             .unwrap()
             .unwrap()
@@ -1745,7 +1745,7 @@ fn capture_restatement_lifecycle_trace() -> Vec<RestatementState> {
         .unwrap()
         .unwrap();
     let issue_approval = book
-        .approve(
+        .approve_with_key(
             Capability::embedded(VId(9), &["approve"]).unwrap(),
             issue_plan.proposal_digest(book.context()).unwrap(),
         )
@@ -1897,7 +1897,7 @@ fn capture_restatement_lifecycle_trace() -> Vec<RestatementState> {
     let manifest = book.case_manifest(&restate, 1).unwrap().unwrap();
     let manifest_digest = manifest.digest().unwrap();
     let self_approval = book
-        .approve(
+        .approve_with_key(
             Capability::embedded(p1, &["approve"]).unwrap(),
             manifest_digest,
         )
@@ -1906,7 +1906,7 @@ fn capture_restatement_lifecycle_trace() -> Vec<RestatementState> {
         .approval()
         .approval_vid;
     let a2 = book
-        .approve(
+        .approve_with_key(
             Capability::embedded(p2, &["approve"]).unwrap(),
             manifest_digest,
         )
@@ -1930,7 +1930,7 @@ fn capture_restatement_lifecycle_trace() -> Vec<RestatementState> {
     assert_eq!(selfish.code, "FA-REF-008", "{selfish:?}");
 
     let a3 = book
-        .approve(
+        .approve_with_key(
             Capability::embedded(p3, &["approve"]).unwrap(),
             manifest_digest,
         )
@@ -1985,6 +1985,8 @@ fn capture_restatement_lifecycle_trace() -> Vec<RestatementState> {
     comparisons.sort();
     comparisons.dedup();
     let note = add_doc(&mut book, 20, b"Note 2: Prior-period adjustment disclosure");
+    // p2 registered a key to approve, so its attestation is signed as well.
+    book.sign_with_principal_key(crate::signed_approval::signing_key(p2));
     book.record_review(
         &Capability::embedded(p2, &["approve"]).unwrap(),
         &note.oid(),

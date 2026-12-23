@@ -821,8 +821,55 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         effective_date: DateDay,
         description: &str,
     ) -> Outcome<fa_journal::ScenarioRecorded> {
+        self.open_scenario_with_rule(
+            cx,
+            capability,
+            name,
+            fork,
+            fa_journal::scenario::ScenarioPeriodRule::AsRecorded,
+            effective_date,
+            description,
+        )
+        .await
+    }
+
+    /// Fork the scenario `name` with an explicit period-state rule (`fa-r8zg.39`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_scenario_with_rule(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: fa_journal::Capability,
+        name: &str,
+        fork: fa_journal::ScenarioFork,
+        period_rule: fa_journal::scenario::ScenarioPeriodRule,
+        effective_date: DateDay,
+        description: &str,
+    ) -> Outcome<fa_journal::ScenarioRecorded> {
         let req = self.scenario_request(cx, capability, effective_date, description)?;
-        Ok(fa_journal::open_scenario(&mut self.db, cx, &self.context, name, fork, req).await?)
+        Ok(fa_journal::scenario::open_scenario_with_rule(
+            &mut self.db,
+            cx,
+            &self.context,
+            name,
+            fork,
+            period_rule,
+            req,
+        )
+        .await?)
+    }
+
+    /// Recorded trunk period states at `at` for every period ending on or after `from`.
+    pub(crate) fn recorded_period_states_at(
+        &self,
+        cx: &PurposeContexts,
+        at: CommitSeq,
+        from: DateDay,
+    ) -> Result<Vec<(String, fa_time::PeriodState)>, BookError> {
+        self.query(cx, |db, _| {
+            Ok(fa_journal::scenario::recorded_period_states_at(
+                db, at, from,
+            )?)
+        })
     }
 
     /// Fork the receivership (plan §15.6, fa-k07b): a book-scope legal hold

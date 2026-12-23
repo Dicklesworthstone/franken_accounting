@@ -916,4 +916,30 @@ impl Book {
             &purposes, principal, capability, state, request,
         )))
     }
+
+    /// Produce a self-contained single-account totals-only balance proof bundle
+    /// (`fa:totals-bundle:v1`, `fa-r8zg.55`) against a minor-1 checkpoint.
+    #[allow(clippy::too_many_arguments)]
+    pub fn produce_totals_only_bundle(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        state: Option<fa_model::Oid>,
+        account_code: &str,
+        unit_code: &str,
+        day: i32,
+        with_movements: bool,
+    ) -> Outcome<Option<ProducedBundle>> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.produce_totals_only_bundle(
+            &purposes,
+            principal,
+            capability,
+            state,
+            account_code,
+            unit_code,
+            day,
+            with_movements,
+        )))
+    }
 }

@@ -70,7 +70,7 @@ fn activate(book: &mut Book, source: &str, from: DateDay, key: &str) -> Compiled
     let approvals = [VId(2), VId(3)]
         .into_iter()
         .map(|who| {
-            book.approve(Capability::embedded(who, &["approve"]).unwrap(), digest)
+            book.approve_with_key(Capability::embedded(who, &["approve"]).unwrap(), digest)
                 .unwrap()
                 .unwrap()
                 .approval()
@@ -532,11 +532,12 @@ fn post_only_automatic_group_preserves_keys_retries_and_independent_promotion() 
         )
         .unwrap()
         .unwrap();
-    assert_eq!(batch.idempotency_key(), ordinary.batch.idempotency_key());
+    let ordinary_batch = ordinary.batch.as_ref().expect("derived batch");
+    assert_eq!(batch.idempotency_key(), ordinary_batch.idempotency_key());
     for ((member, ordinary), rule) in batch
         .members()
         .iter()
-        .zip(ordinary.batch.members())
+        .zip(ordinary_batch.members())
         .zip([&f.rule, &second])
     {
         let p = member.proposal();

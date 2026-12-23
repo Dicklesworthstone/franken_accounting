@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::async_book::BOOK_BLOB_STORE;
+use crate::signed_approval::{ApproveWithKey, ApproveWithKeyAsync};
 use asupersync::lab::{AutoAdvanceTermination, LabConfig, LabRuntime};
 use asupersync::types::CancelKind;
 use fa_journal::{AccountSpec, Capability, PostRequest, Posted, UnitPolicy};
@@ -21,6 +22,7 @@ mod facade_governance;
 mod lab_concurrency;
 mod lab_holds_genesis;
 mod lab_resident;
+mod lifecycle_conformance;
 mod replay_read_scope;
 mod report_history;
 mod rule_drafts;

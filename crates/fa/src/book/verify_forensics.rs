@@ -148,6 +148,25 @@ impl Book {
         ))
     }
 
+    /// Refold every document claim from the journal and compare it with the
+    /// stored one (`fa verify documents`; bead fa-r8zg.38), at the head it
+    /// returns first. A difference is a finding, never a repair.
+    pub fn verify_document_claims(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<(
+        CommitSeq,
+        fa_journal::outcome::document_claim::DocumentClaimVerification,
+    )> {
+        let scope = match self.admit_whole_book_read(&self.root, capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.verify_document_claims(&scope.purposes))?,
+        ))
+    }
+
     /// Refold every limited account's `LimitCell` from the journal and
     /// compare it with the stored cell (`fa verify availability`, plan
     /// §5.4–5.5, Doctrine 8). Drift is a finding, never a repair.
@@ -489,6 +508,85 @@ impl Book {
         ))
     }
 
+    /// [`Self::run_procedure`], and how many planted test schemes the
+    /// procedure finds in the same snapshot (`fa-r8zg.42`). A pure read: the
+    /// schemes exist in memory only.
+    pub fn run_procedure_with_power(
+        &self,
+        capability: &fa_policy::Capability,
+        procedure: &dyn fa_lantern::Procedure,
+        known_at: Option<CommitSeq>,
+        effective_through: Option<fa_time::DateDay>,
+        budget: Option<u64>,
+        power: fa_lantern::PowerRequest,
+    ) -> Outcome<(fa_lantern::ProcedureRun, fa_lantern::SeededPowerReport)> {
+        let scope = match self.read_scope_in(&self.root, capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.run_procedure_with_power(
+                &scope.purposes,
+                procedure,
+                Some(seq),
+                effective_through,
+                budget,
+                power,
+            ))?,
+        ))
+    }
+
+    /// Run a registered Lantern procedure while citing a retained
+    /// split-conformal [`fa_lantern::RetainedThresholdCard`] (`fa-r8zg.20`,
+    /// Doctrine 8 capability-admitted before observing book state).
+    pub fn run_procedure_with_threshold_card(
+        &self,
+        capability: &fa_policy::Capability,
+        procedure: &dyn fa_lantern::Procedure,
+        known_at: Option<CommitSeq>,
+        effective_through: Option<fa_time::DateDay>,
+        budget: Option<u64>,
+        threshold_card: &fa_lantern::RetainedThresholdCard,
+    ) -> Outcome<(fa_lantern::ProcedureRun, fa_lantern::ProcedureDetail)> {
+        let scope = match self.read_scope_in(&self.root, capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let seq = match scope.admit_whole_book(known_at)? {
+            Ok(seq) => seq,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(Ok(
+            with_store!(&self.store, core => core.run_procedure_with_threshold_card(
+                &scope.purposes,
+                procedure,
+                Some(seq),
+                effective_through,
+                budget,
+                threshold_card,
+            ))?,
+        ))
+    }
+
+    /// Load and validate a retained split-conformal
+    /// [`fa_lantern::RetainedThresholdCard`] stored as a book document at or
+    /// before `known_at` (`fa-r8zg.20`, Doctrine 8).
+    pub fn read_threshold_card_document(
+        &mut self,
+        capability: &fa_policy::Capability,
+        oid: &fa_model::Oid,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<(u8, fa_lantern::RetainedThresholdCard)> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.read_threshold_card_document(&purposes, capability, oid, known_at)
+        ))
+    }
+
     /// Incrementally advance a derived bitemporal Z-set projection index via
     /// `delta_since` (`fa-r8zg.8`, `FA-INV-04`, Doctrine #8 capability-checked).
     pub fn advance_projection_index(
@@ -626,6 +724,23 @@ impl Book {
         )))
     }
 
+    /// Like [`Self::run_procedure_with_history`], optionally citing a retained
+    /// split-conformal [`fa_lantern::RetainedThresholdCard`] (`fa-r8zg.20`).
+    pub fn run_procedure_with_history_and_threshold_card(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        request: &crate::ProcedureRequest,
+        threshold_card: Option<&fa_lantern::RetainedThresholdCard>,
+    ) -> Outcome<fa_lantern::ProcedureRun> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.run_procedure_with_history_and_threshold_card(
+                &purposes, principal, capability, request, threshold_card
+            )
+        ))
+    }
+
     /// Certify a registered procedure under current read and produce authority.
     /// The complete source closure is retained only when explicitly published.
     pub fn certify_procedure(
@@ -651,6 +766,24 @@ impl Book {
         with_store!(&mut self.store, core => self.runtime.block_on(core.certify_procedure_with_history(
             &purposes, principal, capability, request
         )))
+    }
+
+    /// Like [`Self::certify_procedure_with_history`], optionally binding a
+    /// retained split-conformal [`fa_lantern::RetainedThresholdCard`] in
+    /// `fa:procedure-output:v2` (`fa-r8zg.20` item 5).
+    pub fn certify_procedure_with_history_and_threshold_card(
+        &mut self,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        request: &crate::ProcedureRequest,
+        threshold_card: Option<(u8, &fa_lantern::RetainedThresholdCard)>,
+    ) -> Outcome<crate::CertifiedProcedure> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.certify_procedure_with_history_and_threshold_card(
+                &purposes, principal, capability, request, threshold_card
+            )
+        ))
     }
 
     /// Replay an original procedure after admitted native history hydration.

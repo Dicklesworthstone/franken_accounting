@@ -10,6 +10,14 @@ use fgdb_types::{CommitSeq, VId};
 use super::AsyncBook;
 use crate::book::{BookError, Outcome};
 
+/// What a transition's control entry says it did.
+fn transition_text(period_code: &str, t: PeriodTransition, note: Option<&str>) -> String {
+    match note {
+        Some(note) => format!("period {period_code}: {t:?}; {note}"),
+        None => format!("period {period_code}: {t:?}"),
+    }
+}
+
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
     /// Journal a complete effective-dated Revenue/Expense-to-Equity routing map.
     /// The kernel retains schema, account, capability and policy witnesses in
@@ -155,6 +163,35 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             capability,
             request,
         )?)
+    }
+
+    /// Prepare a derived year-end reclose against a materialized
+    /// `open-for-scenario` scratch book (`fa-r8zg.39` item 5).
+    pub async fn prepare_year_end_close_for_open_scenario(
+        &mut self,
+        cx: &PurposeContexts,
+        request: &fa_journal::closing::YearEndCloseRequest,
+        capability: &fa_policy::Capability,
+        open_periods_from: fa_time::DateDay,
+    ) -> Outcome<fa_journal::closing::PreparedYearEndClose> {
+        if let Err(refusal) =
+            fa_journal::closing::authorize_draft_preparation(&self.db, &self.context, capability)?
+        {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = fa_journal::scratch::ensure_history(&mut self.db, cx).await? {
+            return Ok(Err(refusal));
+        }
+        Ok(
+            fa_journal::closing::prepare_year_end_close_for_open_scenario(
+                &self.db,
+                cx,
+                &self.context,
+                capability,
+                request,
+                open_periods_from,
+            )?,
+        )
     }
 
     /// Recompute nominal balances at the last Closing and the selected prefix.
@@ -518,6 +555,36 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         capability: &fa_journal::Capability,
     ) -> Outcome<fa_journal::UnitEvolutionState> {
         self.unit_evolution_state_at(cx, principal, capability, None)
+    }
+
+    /// Audit the book at HEAD for any already-journaled precision cutover that
+    /// violates the `fa-r8zg.18` containment rules (used by `fa doctor`).
+    pub fn audit_unsupported_unit_cutovers(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<Vec<fa_journal::unit_evolution::UnsupportedUnitCutover>> {
+        let query = cx.query();
+        query.checkpoint().map_err(BookError::Context)?;
+        if let Err(denial) =
+            fa_policy::admit_read(capability, capability.holder(), self.context.book_id)
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        let head = match query.with_restriction(|| {
+            fa_journal::policy::current_at(&self.db, &self.context, capability)
+        })? {
+            Ok(current) => current.at(),
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let findings = query.with_restriction(|| {
+            fa_journal::unit_evolution::audit_unsupported_unit_cutovers(
+                &self.db,
+                &self.context,
+                head,
+            )
+        })?;
+        Ok(Ok(findings))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -887,7 +954,34 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         idempotency_key: &[u8],
         capability: &fa_journal::Capability,
     ) -> Outcome<Transitioned> {
-        let description = self.seal_text(cx, &format!("period {period_code}: {t:?}"))?;
+        self.transition_period_noted(
+            cx,
+            period_code,
+            t,
+            principal,
+            reason_code,
+            idempotency_key,
+            capability,
+            None,
+        )
+        .await
+    }
+
+    /// [`AsyncBook::transition_period`] whose sealed description also carries
+    /// `note`, such as the reversals a close leaves out.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn transition_period_noted(
+        &mut self,
+        cx: &PurposeContexts,
+        period_code: &str,
+        t: PeriodTransition,
+        principal: VId,
+        reason_code: u16,
+        idempotency_key: &[u8],
+        capability: &fa_journal::Capability,
+        note: Option<&str>,
+    ) -> Outcome<Transitioned> {
+        let description = self.seal_text(cx, &transition_text(period_code, t, note))?;
         Ok(fa_journal::transition_period(
             &mut self.db,
             cx,
@@ -904,6 +998,55 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         .await?)
     }
 
+    /// The note of the transition the holder of `capability` recorded under
+    /// `idempotency_key`, when it accepted missing reversals for this very
+    /// `reason`. The set it names is the one of that day, so an exact retry
+    /// after the close has to say it again. The authority is the
+    /// transition's own.
+    pub fn recorded_close_note(
+        &self,
+        cx: &PurposeContexts,
+        capability: &fa_journal::Capability,
+        period_code: &str,
+        t: PeriodTransition,
+        idempotency_key: &[u8],
+        reason: &str,
+    ) -> Outcome<Option<String>> {
+        self.query(cx, |db, book| {
+            let who = capability.holder();
+            if let Err(refusal) = fa_journal::period::admit_transition_plan(
+                db,
+                book,
+                period_code,
+                t,
+                who,
+                capability,
+            )? {
+                return Ok(Err(refusal));
+            }
+            let vid = fa_model::entry_vid(book.book_id, &who.0.to_le_bytes(), idempotency_key);
+            let head = db.frontier().map_err(fa_journal::KernelError::from)?;
+            let Some((entry, _)) = fa_journal::post::read_entry_at(db, vid, head)? else {
+                return Ok(Ok(None));
+            };
+            if entry.proposal.class != fa_model::EntryClass::PERIOD_CONTROL {
+                return Ok(Ok(None));
+            }
+            // A description that cannot be opened is judged by the kernel.
+            let Ok(text) = entry
+                .proposal
+                .description
+                .open(&book.seal_key, fa_model::limits::MAX_DESCRIPTION_BYTES)
+            else {
+                return Ok(Ok(None));
+            };
+            Ok(Ok(text
+                .strip_prefix(&transition_text(period_code, t, Some("")))
+                .filter(|note| note.ends_with(&format!("): {reason}")))
+                .map(str::to_owned)))
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn plan_transition(
         &self,
@@ -914,7 +1057,31 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         reason_code: u16,
         idempotency_key: &[u8],
     ) -> Outcome<fa_journal::TransitionPlan> {
-        let description = self.seal_text(cx, &format!("period {period_code}: {t:?}"))?;
+        self.plan_transition_noted(
+            cx,
+            period_code,
+            t,
+            principal,
+            reason_code,
+            idempotency_key,
+            None,
+        )
+    }
+
+    /// [`AsyncBook::plan_transition`] whose sealed description also carries
+    /// `note`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_transition_noted(
+        &self,
+        cx: &PurposeContexts,
+        period_code: &str,
+        t: PeriodTransition,
+        principal: VId,
+        reason_code: u16,
+        idempotency_key: &[u8],
+        note: Option<&str>,
+    ) -> Outcome<fa_journal::TransitionPlan> {
+        let description = self.seal_text(cx, &transition_text(period_code, t, note))?;
         self.query(cx, |db, book| {
             Ok(fa_journal::plan_transition(
                 db,

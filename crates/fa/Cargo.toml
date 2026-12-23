@@ -142,6 +142,10 @@ name = "read_scope_oracle"
 path = "tests/read_scope_oracle.rs"
 
 [[test]]
+name = "reader_closure"
+path = "tests/reader_closure.rs"
+
+[[test]]
 name = "report_oracle"
 path = "tests/report_oracle.rs"
 

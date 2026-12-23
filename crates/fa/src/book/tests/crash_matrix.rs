@@ -306,7 +306,7 @@ async fn approved_case(root: &Cx, seed: u64) -> ApprovedCase {
     let mut approvals = Vec::new();
     for who in [2, 3] {
         let approved = book
-            .approve(
+            .approve_with_key(
                 &cx,
                 Capability::embedded(VId(who), &["approve"]).unwrap(),
                 digest,

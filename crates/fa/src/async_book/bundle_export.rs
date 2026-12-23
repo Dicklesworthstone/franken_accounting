@@ -127,16 +127,22 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                         let spec = fa_journal::dimension::DimensionRequirementSpec::decode(
                             canonical_bytes,
                         )?;
-                        let kind = fa_model::dimension_kind(&spec.dimension).ok_or_else(|| {
-                            KernelError::Corrupt(format!(
-                                "dimension requirement names unregistered kind `{}`",
-                                spec.dimension
-                            ))
-                        })?;
+                        let dim_id = fa_model::dimension_kind(&spec.dimension)
+                            .map(|kind| kind.id)
+                            .or_else(|| {
+                                (spec.dimension == fa_model::PARTY_DIMENSION_CODE)
+                                    .then_some(fa_model::PARTY_DIMENSION)
+                            })
+                            .ok_or_else(|| {
+                                KernelError::Corrupt(format!(
+                                    "dimension requirement names unregistered kind `{}`",
+                                    spec.dimension
+                                ))
+                            })?;
                         if spec.required {
-                            requirements.insert((spec.account, kind.id));
+                            requirements.insert((spec.account, dim_id));
                         } else {
-                            requirements.remove(&(spec.account, kind.id));
+                            requirements.remove(&(spec.account, dim_id));
                         }
                     }
                     fa_journal::dimension::SCHEMA_CHANGE_DIMENSION_CONSTRAINT => {
@@ -648,6 +654,102 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             receipt,
             checkpoint,
             documents: cited_order,
+        })))
+    }
+
+    /// Produce a self-contained single-account totals-only balance proof bundle
+    /// (`fa:totals-bundle:v1`, `fa-r8zg.55`) against a minor-1 checkpoint.
+    /// Older minor-0 checkpoints are refused with `CHECKPOINT_NO_TOTALS_INDEX`
+    /// naming `fa checkpoint` as the next step.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn produce_totals_only_bundle(
+        &mut self,
+        cx: &PurposeContexts,
+        principal: VId,
+        capability: &fa_policy::Capability,
+        state: Option<fa_model::Oid>,
+        account_code: &str,
+        unit_code: &str,
+        day: i32,
+        with_movements: bool,
+    ) -> Outcome<Option<ProducedBundle>> {
+        cx.query().checkpoint().map_err(BookError::Context)?;
+        let reach = fa_policy::Reach::whole_book(true);
+        if let Err(denial) = fa_policy::admit_read(capability, principal, self.context.book_id)
+            .and_then(|()| {
+                fa_policy::require(
+                    capability,
+                    fa_policy::Op::Produce,
+                    "producing a totals-only proof bundle",
+                )
+            })
+            .and_then(|()| fa_policy::reach(capability, &reach, None))
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        let at = self.head(cx)?;
+        if let Err(denial) = fa_policy::current(capability, at) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(refusal) = self.query(cx, |db, book| {
+            Ok(fa_journal::policy::capability_admitted(
+                db, book, capability,
+            )?)
+        })? {
+            return Ok(Err(refusal));
+        }
+        let commitment = capability
+            .commitment()
+            .map_err(|e| KernelError::Corrupt(format!("capability commitment: {e}")))?;
+        let pin = capability.known_at_pin();
+        let basis = self.query(cx, |db, book| {
+            Ok(bundle_basis_at(db, cx, book, &self.signer, state, pin)?)
+        })?;
+        let (journal, checkpoint) = match basis {
+            None => return Ok(Ok(None)),
+            Some(Err(refusal)) => return Ok(Err(refusal)),
+            Some(Ok(basis)) => basis,
+        };
+        let k_book = super::totals_index_key(&self.context);
+        let totals_bundle = match self.query(cx, |db, book| {
+            Ok(fa_notary::totals::produce_totals_only_bundle(
+                db,
+                book,
+                &journal,
+                &checkpoint,
+                &k_book,
+                account_code,
+                unit_code,
+                day,
+                with_movements,
+            )?)
+        })? {
+            Ok(bundle) => bundle,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let bytes = totals_bundle
+            .encode()
+            .map_err(|e| KernelError::Corrupt(e.to_string()))?;
+        let digest = fa_model::domain_digest(b"fa:totals-bundle:v1", &[&bytes]);
+        let bundle = fa_notary::Bundle { bytes, digest };
+        let receipt = fa_notary::ProductionReceipt::sign(
+            fa_notary::ReceiptBody {
+                bundle_digest: bundle.digest,
+                producer_principal: principal,
+                produced_at_seq: at,
+                capability_commitment: commitment,
+                time_evidence_oid: checkpoint.checkpoint.body.time_evidence_oid,
+            },
+            &self.signer,
+        )
+        .map_err(|e| KernelError::Corrupt(e.to_string()))?
+        .canonical_bytes()
+        .map_err(|e| KernelError::Model(e.into()))?;
+        Ok(Ok(Some(ProducedBundle {
+            bundle,
+            receipt,
+            checkpoint,
+            documents: Vec::new(),
         })))
     }
 

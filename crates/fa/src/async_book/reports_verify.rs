@@ -171,6 +171,76 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         })
     }
 
+    /// Refold every document claim from the entries recorded up to the head
+    /// and compare it with the stored one (`fa verify documents`; bead
+    /// fa-r8zg.38). The head it was judged at comes first.
+    pub fn verify_document_claims(
+        &self,
+        cx: &PurposeContexts,
+    ) -> Result<
+        (
+            CommitSeq,
+            fa_journal::outcome::document_claim::DocumentClaimVerification,
+        ),
+        BookError,
+    > {
+        let at = self.head(cx)?;
+        self.query(cx, |db, book| {
+            Ok((
+                at,
+                fa_journal::outcome::document_claim::verify_document_claims(db, cx, book, at)?,
+            ))
+        })
+    }
+
+    /// [`fa_journal::outcome::document_claim::place_start`] at the head.
+    pub(crate) fn document_place_start(
+        &self,
+        cx: &PurposeContexts,
+        named: VId,
+    ) -> Result<Option<VId>, BookError> {
+        let at = self.head(cx)?;
+        self.query(cx, |db, book| {
+            Ok(fa_journal::outcome::document_claim::place_start(
+                db, book, named, at,
+            )?)
+        })
+    }
+
+    /// What became of the document that `posted`, an entry of `principal`,
+    /// entered or took back: [`fa_journal::outcome::document_claim::document_standing`]
+    /// at the head. `None` for another principal's entry.
+    pub(crate) fn document_standing(
+        &self,
+        cx: &PurposeContexts,
+        principal: VId,
+        posted: VId,
+    ) -> Result<Option<fa_journal::outcome::document_claim::DocumentStanding>, BookError> {
+        let at = self.head(cx)?;
+        self.query(cx, |db, book| {
+            let Some((entry, _)) = fa_journal::post::read_entry_at(db, posted, at)? else {
+                return Ok(None);
+            };
+            if entry.proposal.principal_ref != principal {
+                return Ok(None);
+            }
+            use fa_journal::outcome::document_claim::document_standing;
+            if let Some(standing) = document_standing(db, book, posted, at)? {
+                return Ok(Some(standing));
+            }
+            // A reversal holds no place itself: ask about what it reversed.
+            let reversed = entry
+                .proposal
+                .supersession
+                .iter()
+                .find(|link| link.kind == fa_model::SupersessionKind::Reverses);
+            Ok(match reversed {
+                Some(link) => document_standing(db, book, link.target.vid, at)?,
+                None => None,
+            })
+        })
+    }
+
     pub fn verify_availability(
         &self,
         cx: &PurposeContexts,
@@ -301,6 +371,163 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 Some(&cx.query()),
             )?)
         })
+    }
+
+    /// Run `procedure` and measure how many planted test schemes it finds
+    /// (`fa-r8zg.42`), both over one snapshot. The schemes are planted in
+    /// memory only; `budget` bounds the run and each planted run separately.
+    pub fn run_procedure_with_power(
+        &self,
+        cx: &PurposeContexts,
+        procedure: &dyn fa_lantern::Procedure,
+        known_at: Option<CommitSeq>,
+        effective_through: Option<fa_time::DateDay>,
+        budget: Option<u64>,
+        power: fa_lantern::PowerRequest,
+    ) -> Result<(fa_lantern::ProcedureRun, fa_lantern::SeededPowerReport), BookError> {
+        self.query(cx, |db, book| {
+            let query = cx.query();
+            let snapshot =
+                fa_lantern::Snapshot::read(db, &query, book, known_at, effective_through)?;
+            let run =
+                fa_lantern::run_over_metered(&snapshot, book, procedure, budget, Some(&query))?;
+            let measured = fa_lantern::measure_seeded_power(
+                &snapshot,
+                book,
+                procedure,
+                power,
+                budget,
+                Some(&query),
+            )?;
+            Ok((run, measured))
+        })
+    }
+
+    /// Evaluate a registered Lantern procedure while citing a retained
+    /// split-conformal [`fa_lantern::RetainedThresholdCard`] (`fa-r8zg.20`),
+    /// refusing cards whose calibration entries overlap `snapshot` or whose
+    /// procedure, version, or parameter disagrees.
+    pub fn run_procedure_with_threshold_card(
+        &self,
+        cx: &PurposeContexts,
+        procedure: &dyn fa_lantern::Procedure,
+        known_at: Option<CommitSeq>,
+        effective_through: Option<fa_time::DateDay>,
+        budget: Option<u64>,
+        threshold_card: &fa_lantern::RetainedThresholdCard,
+    ) -> Result<(fa_lantern::ProcedureRun, fa_lantern::ProcedureDetail), BookError> {
+        self.query(cx, |db, book| {
+            let query = cx.query();
+            let snapshot =
+                fa_lantern::Snapshot::read(db, &query, book, known_at, effective_through)?;
+            Ok(fa_lantern::run_over_with_threshold_card(
+                &snapshot,
+                book,
+                procedure,
+                budget,
+                Some(&query),
+                Some(threshold_card),
+            )?)
+        })
+    }
+
+    /// Load and validate a retained split-conformal
+    /// [`fa_lantern::RetainedThresholdCard`] stored as a book document at or
+    /// before `known_at` (`fa-r8zg.20`).
+    ///
+    /// Whole-book read admission precedes any observation; existence at
+    /// `known_at` is checked via the intake custody receipt (`index 0`) before
+    /// reading document bytes so no post-prefix existence oracle is exposed.
+    pub async fn read_threshold_card_document(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &fa_policy::Capability,
+        oid: &fa_model::Oid,
+        known_at: Option<CommitSeq>,
+    ) -> Outcome<(u8, fa_lantern::RetainedThresholdCard)> {
+        if let Err(refusal) = self
+            .prepare_report_history(cx, capability.holder(), capability, known_at)
+            .await?
+        {
+            return Ok(Err(refusal));
+        }
+        let seq = self.query(cx, |db, _| {
+            Ok(fa_registers::resolve_known_at(db, known_at)?)
+        })?;
+        let intake_vid = fa_journal::custody::custody_vid(self.context.book_id, oid, 0);
+        let retained_at_prefix = self.query(cx, |db, _| {
+            let intake = db.vertex_at(intake_vid, seq).map_err(KernelError::from)?;
+            Ok(intake.is_some())
+        })?;
+        if !retained_at_prefix {
+            let oid_hex: String = oid.0.iter().map(|b| format!("{b:02x}")).collect();
+            return Ok(Err(fa_journal::Refusal::new(
+                fa_journal::refusal::code::EVIDENCE_UNKNOWN,
+                fa_journal::refusal::exit::REFUSAL,
+                format!(
+                    "threshold card document {oid_hex} was not retained at or before known-at {}",
+                    seq.0
+                ),
+                "plan §11.8 / fa-r8zg.20 (a threshold card must be retained as a book document at or before the procedure coordinate)",
+                "retain the threshold card with `fa document add <card> --kind Workpaper` before running at this coordinate, or omit --known-at to run at HEAD",
+            )));
+        }
+        let reach = fa_policy::Reach {
+            observes: known_at.map_or(fa_policy::Observes::Head, fa_policy::Observes::At),
+            ..fa_policy::Reach::whole_book(true)
+        };
+        let query = cx.query();
+        query.checkpoint().map_err(BookError::Context)?;
+        let doc_read = match query
+            .with_restriction_async(fa_journal::read_document_for_with(
+                &mut self.db,
+                cx,
+                &self.context,
+                capability,
+                &reach,
+                &self.blobs,
+                *oid,
+                |_| Ok(()),
+            ))
+            .await?
+        {
+            Ok(read) => read,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let doc = match doc_read {
+            fa_journal::DocumentRead::Full(doc) => doc,
+            fa_journal::DocumentRead::Redacted(_) => {
+                return Ok(Err(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::CAPABILITY,
+                    fa_journal::refusal::exit::SAFETY,
+                    "a retained threshold card cannot be decoded from a redacted view",
+                    "plan §9.6 / §11.8 (split-conformal threshold cards require verified unredacted bytes)",
+                    "retain the threshold card under an unredacted document kind (such as Workpaper) or run with revealing read authority",
+                )));
+            }
+        };
+        let card = match fa_lantern::RetainedThresholdCard::decode(&doc.bytes) {
+            Ok(card) => card,
+            Err(error) => {
+                return Ok(Err(fa_journal::Refusal::new(
+                    fa_journal::refusal::code::STRUCTURE,
+                    fa_journal::refusal::exit::USAGE,
+                    format!("retained document is not a valid threshold card: {error}"),
+                    "plan §11.8 / fa-r8zg.20 (canonical fa:threshold-card:v1 artifact required)",
+                    "generate the card with `fa procedure calibrate ... --output <file>` and retain it with `fa document add <file> --kind Workpaper`",
+                )));
+            }
+        };
+        if let Err(error) = card.validate_conformal_integrity() {
+            return Ok(Err(fa_journal::Refusal::new(
+                fa_journal::refusal::code::STRUCTURE,
+                fa_journal::refusal::exit::REFUSAL,
+                format!("retained threshold card failed split-conformal integrity check: {error}"),
+                "plan §11.8 / fa-r8zg.20 (threshold card must pass independent split-conformal and Wilson interval checks)",
+                "re-generate the card from the exact clean scores and labeled items with `fa procedure calibrate ... --output <file>`",
+            )));
+        }
+        Ok(Ok((doc.kind, card)))
     }
 
     /// Enforce Doctrine #8 (authorization precedes observation) for whole-book

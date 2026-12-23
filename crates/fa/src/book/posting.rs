@@ -26,6 +26,52 @@ fn post_plan_changes(was: &fa_intents::PostPlan, now: &fa_intents::PostPlan) -> 
     ]
 }
 
+/// What became of a document since one of the caller's entries took its place
+/// ([`Book::document_standing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocumentStanding {
+    /// What that entry did still holds.
+    Stands,
+    /// The document was taken back since, by this reversal, and nothing has
+    /// taken its place. Named when the caller may read it.
+    Reversed(Option<VId>),
+    /// Another entry stands for the document now, named when the caller may
+    /// read it.
+    Live(Option<VId>),
+}
+
+fn names_a_party(entry: &fa_model::EntryPayload) -> bool {
+    entry.legs.iter().any(|leg| {
+        leg.dimension_set
+            .iter()
+            .any(|(dimension, _)| *dimension == fa_model::PARTY_DIMENSION)
+    })
+}
+
+/// Whether two similar entries are told apart by what they say of their
+/// documents. Two numbers do that, and the claim law judges them. Two entries
+/// that say nothing of a document leave the question to the warning. One
+/// number against none, or a document declared to have none, does not.
+fn numbers_tell_apart(
+    planned: &fa_model::EntryPayload,
+    similar: &fa_model::EntryPayload,
+) -> Result<bool, KernelError> {
+    use fa_model::DocumentIdentity::{Numbered, Unnumbered};
+    let identity = |entry: &fa_model::EntryPayload| {
+        entry
+            .document_claim()
+            .map(|claim| claim.map(|claim| claim.identity))
+    };
+    let (planned, similar) = (identity(planned)?, identity(similar)?);
+    let declared_none =
+        |identity: &Option<fa_model::DocumentIdentity>| matches!(identity, Some(Unnumbered { .. }));
+    let numbered =
+        |identity: &Option<fa_model::DocumentIdentity>| matches!(identity, Some(Numbered { .. }));
+    Ok(!declared_none(&planned)
+        && !declared_none(&similar)
+        && numbered(&planned) == numbered(&similar))
+}
+
 fn named_changes(differs: [bool; 6]) -> Vec<&'static str> {
     PLAN_BINDINGS
         .into_iter()
@@ -147,6 +193,50 @@ impl Book {
             at,
             extra_peers,
         ))
+    }
+
+    /// [`Book::possible_duplicate_warning`] for an entry about to be posted,
+    /// and whether the post needs a reason (plan §10.4; bead fa-r8zg.38): it
+    /// does when both entries name a party and a document number cannot tell
+    /// them apart, because one has none. `None` for a repeated command, which
+    /// only finds its own entry.
+    pub fn similar_entries(
+        &self,
+        proposal: &fa_model::EntryPayload,
+        capability: &fa_journal::Capability,
+        peers: &[(VId, &fa_model::EntryPayload)],
+    ) -> Result<Option<(crate::PlanWarning, bool)>, BookError> {
+        // Some only for a caller who may read the whole book now.
+        let Some(warning) = self.possible_duplicate_warning(proposal, capability, None, peers)?
+        else {
+            return Ok(None);
+        };
+        let own = fa_model::entry_vid(
+            proposal.book_id,
+            &proposal.principal_ref.0.to_le_bytes(),
+            &proposal.idempotency_key,
+        );
+        with_store!(&self.store, core => core.query(&self.purposes(), |db, _| {
+            let head = db.frontier().map_err(KernelError::from)?;
+            if fa_journal::post::read_entry_at(db, own, head)?.is_some() {
+                return Ok(None);
+            }
+            let mut needs_reason = false;
+            for &vid in &warning.entries {
+                let recorded = fa_journal::post::read_entry_at(db, vid, head)?;
+                let similar = recorded
+                    .as_ref()
+                    .map(|(entry, _)| &entry.proposal)
+                    .or_else(|| peers.iter().find(|(peer, _)| *peer == vid).map(|(_, p)| *p));
+                if let Some(similar) = similar
+                    && names_a_party(proposal)
+                    && !numbers_tell_apart(proposal, similar)?
+                {
+                    needs_reason = true;
+                }
+            }
+            Ok(Some((warning, needs_reason)))
+        }))
     }
 
     /// Commit the exact rehearsed intent under the caller's current authority.
@@ -922,6 +1012,95 @@ impl Book {
         )))
     }
 
+    /// The legal entity a numbered document belongs to (bead fa-r8zg.38):
+    /// see [`fa_journal::entity::document_entity`]. Current posting authority
+    /// is checked before the immutable book spec is read, and only the
+    /// caller's own legs are resolved.
+    pub fn document_entity(
+        &self,
+        capability: &fa_journal::Capability,
+        legs: &[fa_model::LegPayload],
+        named: Option<&str>,
+    ) -> Outcome<Option<String>> {
+        if let Err(denial) = fa_policy::require(
+            capability,
+            fa_policy::Op::Post,
+            "resolving a document's legal entity",
+        ) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(refusal) = self.admit_current(capability)? {
+            return Ok(Err(refusal));
+        }
+        let spec = with_store!(&self.store, core => core.spec(&self.purposes()))?;
+        Ok(fa_journal::entity::document_entity(&spec, legs, named))
+    }
+
+    /// The entry that opened the place which `named` holds or held under its
+    /// document (bead fa-r8zg.38): a request beside that place names this
+    /// entry, so it stays the same request when the place is corrected.
+    /// `None` when `named` took no place, or when it or the first entry is
+    /// none that this capability may post against.
+    pub fn document_place_start(
+        &mut self,
+        capability: &fa_journal::Capability,
+        named: VId,
+    ) -> Outcome<Option<VId>> {
+        match self.read_posting_target(capability, named)? {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(Ok(None)),
+            Err(refusal) => return Ok(Err(refusal)),
+        }
+        let first = with_store!(&self.store, core => {
+            core.document_place_start(&self.purposes(), named)
+        })?;
+        Ok(Ok(match first {
+            Some(first) if first != named => self
+                .read_posting_target(capability, first)?
+                .ok()
+                .flatten()
+                .map(|_| first),
+            first => first,
+        }))
+    }
+
+    /// What became of the document that `posted`, an entry of the caller's
+    /// own, entered or took back (bead fa-r8zg.38): a repeated command finds
+    /// its old entry, which may have been reversed or replaced since. `None`
+    /// when the entry names no document or is not the caller's. A caller who
+    /// may not read the whole book is told that another entry stands for the
+    /// document, or took it back, but not which.
+    pub fn document_standing(
+        &self,
+        capability: &fa_journal::Capability,
+        posted: VId,
+    ) -> Outcome<Option<DocumentStanding>> {
+        use fa_journal::outcome::document_claim::DocumentStanding as Standing;
+        if let Err(denial) = fa_policy::require(
+            capability,
+            fa_policy::Op::Post,
+            "reading what became of your own entry",
+        ) {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(refusal) = self.admit_current(capability)? {
+            return Ok(Err(refusal));
+        }
+        let standing = with_store!(&self.store, core => core.document_standing(
+            &self.purposes(), capability.holder(), posted,
+        ))?;
+        let may_name = capability.holds(fa_policy::Op::Read) && !capability.is_scoped();
+        Ok(Ok(standing.map(|standing| match standing {
+            Standing::Live(entry) | Standing::Emptied(entry) if entry.vid == posted => {
+                DocumentStanding::Stands
+            }
+            Standing::Live(entry) => DocumentStanding::Live(may_name.then_some(entry.vid)),
+            Standing::Emptied(reversal) => {
+                DocumentStanding::Reversed(may_name.then_some(reversal.vid))
+            }
+        })))
+    }
+
     /// Derive a named proportional hold resolution without publication.
     /// Current authority is checked before reading the immutable book spec;
     /// journal admission later authenticates the hold and recomputes every
@@ -1181,6 +1360,48 @@ impl Book {
         ))
     }
 
+    /// Compute a source-bound fixed-asset disposal (full, partial, scrap, or
+    /// trade-in; `fa-r8zg.40`).
+    pub fn prepare_asset_disposal(
+        &mut self,
+        capability: &fa_policy::Capability,
+        request: &crate::asset_cost::AssetDisposalRequest,
+        template: &fa_model::EntryPayload,
+    ) -> Outcome<crate::asset_cost::PreparedAssetDisposal> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.prepare_asset_disposal(&purposes, capability, request, template)
+        ))
+    }
+
+    /// Compute a source-bound fixed-asset impairment or IFRS impairment
+    /// reversal (`fa-r8zg.40`).
+    pub fn prepare_asset_impairment(
+        &mut self,
+        capability: &fa_policy::Capability,
+        request: &crate::asset_cost::AssetImpairmentRequest,
+        template: &fa_model::EntryPayload,
+    ) -> Outcome<crate::asset_cost::PreparedAssetImpairment> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.prepare_asset_impairment(&purposes, capability, request, template)
+        ))
+    }
+
+    /// Reconcile the fixed-asset register against actual general-ledger
+    /// balances, listing unscheduled assets (such as Land) as `"not scheduled"`
+    /// (`fa-r8zg.40`).
+    pub fn reconcile_asset_register(
+        &mut self,
+        known_at: Option<fgdb_types::CommitSeq>,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<crate::asset_cost::AssetRegisterReconciliation> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.reconcile_asset_register(&purposes, known_at, capability)
+        ))
+    }
+
     /// Install or change an account's journaled lot law. Changes require the
     /// policy's independent approvals over the exact reviewed proposal.
     pub fn set_lot_policy(
@@ -1207,6 +1428,48 @@ impl Book {
         ))
     }
 
+    /// Prepare an account limit change for review: the proposal approvers
+    /// sign and what the kernel saw. Nothing is written (`fa-r8zg.26`).
+    pub fn review_account_limit_change(
+        &mut self,
+        request: fa_journal::limit::AccountLimitChangeRequest<'_>,
+    ) -> Outcome<(
+        fa_model::EntryPayload,
+        fa_journal::limit::LimitChangePreview,
+    )> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.review_account_limit_change(&purposes, request)
+        ))
+    }
+
+    /// Record an unchanged, approved limit-change review.
+    pub fn change_account_limit(
+        &mut self,
+        proposal: fa_model::EntryPayload,
+        approvals: Vec<fa_model::ApprovalRef>,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<fa_journal::limit::LimitChangeRecorded> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.change_account_limit(&purposes, proposal, approvals, capability)
+        ))
+    }
+
+    /// The limit in force on an account at a recorded prefix, and the changes
+    /// that led to it.
+    pub fn account_limit_history(
+        &mut self,
+        account: fgdb_types::VId,
+        known_at: Option<fgdb_types::CommitSeq>,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<crate::AccountLimitHistory> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.account_limit_history(&purposes, account, known_at, capability)
+        ))
+    }
+
     /// Select the lot policy at an explicit recorded coordinate under current
     /// read authority, retaining the immutable policy control's full identity.
     pub fn lot_policy_at(
@@ -1218,6 +1481,20 @@ impl Book {
         let purposes = self.purposes();
         with_store!(&mut self.store, core => self.runtime.block_on(
             core.lot_policy_at(&purposes, account, known_at, capability)
+        ))
+    }
+
+    /// Complete a foreign-currency Reclassification from its source leg's
+    /// retained carrying value (`fa-r8zg.27`), on trunk or for one's own draft.
+    pub fn prepare_foreign_reclassification(
+        &mut self,
+        capability: &fa_journal::Capability,
+        draft: Option<&str>,
+        template: fa_model::EntryPayload,
+    ) -> Outcome<fa_model::EntryPayload> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.prepare_foreign_reclassification(&purposes, capability, draft, template)
         ))
     }
 

@@ -332,6 +332,21 @@ impl BookKeys {
         key
     }
 
+    /// The book's per-checkpoint totals-index secret `K_book` (`fa-r8zg.55`):
+    /// `KDF(k_oid ‖ namespace, "fa:totals-book-key:v1")`, keeping the key file
+    /// format unchanged and domain-separated from every other use of the book's
+    /// secrets. Never handed out directly; only per-checkpoint derived keys
+    /// `K_c` leave the book, and only alongside a complete prefix.
+    #[allow(dead_code)]
+    pub(crate) fn totals_book_key(&self) -> [u8; 32] {
+        let mut material = [0u8; 64];
+        material[..32].copy_from_slice(self.inner.k_oid());
+        material[32..].copy_from_slice(&self.namespace);
+        let key = derive_key("fa:totals-book-key:v1", &material);
+        fgdb_crypto::zeroize::scrub_slice(&mut material);
+        key
+    }
+
     /// Deterministic 32-byte owner-authority token derived from the book's keys
     /// (`KDF(k_oid ‖ namespace ‖ dek, "fa:fad-owner-token:v1")`), domain-separated
     /// from every other use of the book's secrets. Proves possession of the key
@@ -452,6 +467,8 @@ pub enum BookError {
     Registers(fa_registers::RegisterError),
     Registry(fa_registry::RegistryError),
     Entropy(EntropyError),
+    /// This host's clock could not be read (plan §7.1a).
+    Clock(crate::clock::ClockError),
     /// The substrate refused a native read needed by a report certificate.
     CertifiedRead(fgdb::QueryError),
     /// A Lantern procedure refused or failed outside the kernel, registers
@@ -499,6 +516,7 @@ impl BookError {
                 fa_lantern::LanternError::Overflow(_)
                 | fa_lantern::LanternError::Money(_)
                 | fa_lantern::LanternError::BudgetExhausted { .. }
+                | fa_lantern::LanternError::NotTested { .. }
                 | fa_lantern::LanternError::RoleUnassigned { .. },
             ) => fa_journal::exit::REFUSAL,
             Self::Runtime(_)
@@ -506,6 +524,7 @@ impl BookError {
             | Self::Io(..)
             | Self::KeyFile(_)
             | Self::KeyFilePermissions { .. }
+            | Self::Clock(_)
             | Self::NoBook => fa_journal::exit::ENVIRONMENT,
             Self::Context(_)
             | Self::Kernel(_)
@@ -696,7 +715,7 @@ pub(crate) fn certified_read_budget_refusal(error: &fgdb::QueryError) -> Option<
         format!("certified native read exceeded its registered execution budget ({detail})"),
         "plan §13.6 / §15.5; fa-7mhm / fa-vdc (bounded native closure read budget)",
         format!(
-            "narrow the report scope (period, account subtree, effective range, or earlier known-at sequence) so each certified native read stays within CERTIFIED_READ_MAX_RECORDS ({}) and CERTIFIED_READ_MAX_ROWS ({}), or read uncertified registers via `fa tb` / `fa gl detail --stream`",
+            "narrow the report scope (period, account subtree, effective range, or earlier known-at sequence) so each certified native read stays within CERTIFIED_READ_MAX_RECORDS ({}) and CERTIFIED_READ_MAX_ROWS ({}), or read without a certificate: `fa tb`, or `fa export ndjson` for every leg",
             crate::certificate::CERTIFIED_READ_MAX_RECORDS,
             crate::certificate::CERTIFIED_READ_MAX_ROWS,
         ),
@@ -820,6 +839,7 @@ impl fmt::Display for BookError {
             Self::Registers(e) => write!(f, "{e}"),
             Self::Registry(e) => write!(f, "registry: {e}"),
             Self::Entropy(e) => write!(f, "entropy: {e:?}"),
+            Self::Clock(e) => write!(f, "clock: {e}"),
             Self::CertifiedRead(e) => write!(f, "certified report input: {e}"),
             Self::Lantern(e) => write!(f, "procedure: {e}"),
         }
@@ -1843,6 +1863,7 @@ mod bank_custody;
 mod closing_settlement;
 mod governance;
 mod posting;
+pub use posting::DocumentStanding;
 mod read_scope;
 mod registers_bundles;
 mod reports_aging;

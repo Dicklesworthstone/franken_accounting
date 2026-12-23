@@ -145,7 +145,10 @@ impl Book {
 
     /// Record an approval of `proposal_digest` under `capability` (plan
     /// §14.3): a journaled object bound to the digest and the current
-    /// security policy epoch. The capability must hold `approve`.
+    /// security policy epoch. The capability must hold `approve`, and the
+    /// approval is signed with the key set by
+    /// [`Book::sign_with_principal_key`]; with none set it is refused
+    /// (FA-REF-205; [`AsyncBook::approve`]).
     pub fn approve(
         &mut self,
         capability: fa_journal::Capability,

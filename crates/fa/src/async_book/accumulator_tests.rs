@@ -134,11 +134,13 @@ impl Harness {
         let cx = self.cx();
         self.book
             .query(&cx, |db, book| {
-                Ok(fa_notary::verify_accumulator_counted(
+                let k_book = super::totals_index_key(book);
+                Ok(fa_notary::verify_accumulator_with_totals_counted(
                     db,
                     &cx,
                     book,
                     &self.book.signer,
+                    Some(&k_book),
                 )?)
             })
             .unwrap()

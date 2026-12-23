@@ -9,9 +9,14 @@ use fgdb_types::context::PurposeContexts;
 use crate::{AsyncBook, Outcome};
 
 pub use fa_journal::asset_cost::{
-    AssetChargeBasis, AssetChargeRequest, AssetCostKind, AssetRegister, AssetRegisterRow,
-    AssetScheduleRecorded, AssetScheduleRequest, AssetScheduleSpec, PeriodAssetCharges,
-    PreparedAssetCharge, StoredAssetSchedule, asset_schedule_proposal,
+    AssetAccountTieRow, AssetAmountSplit, AssetBalanceSplit, AssetChargeBasis, AssetChargeRequest,
+    AssetCostKind, AssetDisposalAmounts, AssetDisposalKind, AssetDisposalRequest,
+    AssetDisposalSpec, AssetFraction, AssetImpairmentRequest, AssetImpairmentSpec, AssetRegister,
+    AssetRegisterDifference, AssetRegisterReconciliation, AssetRegisterRow,
+    AssetScheduleReconciliationRow, AssetScheduleRecorded, AssetScheduleRequest, AssetScheduleSpec,
+    FinalPeriodConvention, PeriodAssetCharges, PreparedAssetCharge, PreparedAssetDisposal,
+    PreparedAssetImpairment, ReportingFramework, StoredAssetSchedule, UnscheduledAssetAccount,
+    asset_schedule_proposal,
 };
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
@@ -221,5 +226,110 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             request,
             template,
         )?)
+    }
+
+    /// Compute a source-bound fixed-asset disposal (full, partial, scrap, or
+    /// trade-in; `fa-r8zg.40`). Use `PreparedAssetDisposal::proposal` with
+    /// ordinary `plan` and `commit_plan`.
+    pub async fn prepare_asset_disposal(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        request: &AssetDisposalRequest,
+        template: &EntryPayload,
+    ) -> Outcome<PreparedAssetDisposal> {
+        if let Err(denial) =
+            fa_policy::admit_read(capability, template.principal_ref, self.context.book_id)
+                .and_then(|()| {
+                    fa_policy::admit_base_for_plan(
+                        capability,
+                        &fa_policy::Intent {
+                            principal: template.principal_ref,
+                            trunk: true,
+                            op: Op::Post,
+                            book: self.context.book_id,
+                            legs: &[],
+                        },
+                    )
+                })
+                .and_then(|()| {
+                    fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None)
+                })
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(refusal) = self.prepare_asset_history(cx, None, capability).await? {
+            return Ok(Err(refusal));
+        }
+        Ok(fa_journal::asset_cost::prepare_asset_disposal(
+            &self.db,
+            cx,
+            &self.context,
+            capability,
+            request,
+            template,
+        )?)
+    }
+
+    /// Compute a source-bound fixed-asset impairment or IFRS impairment
+    /// reversal (`fa-r8zg.40`). Use `PreparedAssetImpairment::proposal` with
+    /// ordinary `plan` and `commit_plan`.
+    pub async fn prepare_asset_impairment(
+        &mut self,
+        cx: &PurposeContexts,
+        capability: &Capability,
+        request: &AssetImpairmentRequest,
+        template: &EntryPayload,
+    ) -> Outcome<PreparedAssetImpairment> {
+        if let Err(denial) =
+            fa_policy::admit_read(capability, template.principal_ref, self.context.book_id)
+                .and_then(|()| {
+                    fa_policy::admit_base_for_plan(
+                        capability,
+                        &fa_policy::Intent {
+                            principal: template.principal_ref,
+                            trunk: true,
+                            op: Op::Post,
+                            book: self.context.book_id,
+                            legs: &[],
+                        },
+                    )
+                })
+                .and_then(|()| {
+                    fa_policy::reach(capability, &fa_policy::Reach::whole_book(true), None)
+                })
+        {
+            return Ok(Err(fa_journal::policy::refusal(&denial)));
+        }
+        if let Err(refusal) = self.prepare_asset_history(cx, None, capability).await? {
+            return Ok(Err(refusal));
+        }
+        Ok(fa_journal::asset_cost::prepare_asset_impairment(
+            &self.db,
+            cx,
+            &self.context,
+            capability,
+            request,
+            template,
+        )?)
+    }
+
+    /// Tie the fixed-asset register against actual general-ledger balances on
+    /// every scheduled cost and accumulated-depreciation account (`fa-r8zg.40`).
+    pub async fn reconcile_asset_register(
+        &mut self,
+        cx: &PurposeContexts,
+        known_at: Option<CommitSeq>,
+        capability: &Capability,
+    ) -> Outcome<AssetRegisterReconciliation> {
+        if let Err(refusal) = self.prepare_asset_history(cx, known_at, capability).await? {
+            return Ok(Err(refusal));
+        }
+        self.query(cx, |db, book| {
+            let at = known_at.unwrap_or(db.frontier().map_err(fa_journal::KernelError::from)?);
+            Ok(fa_journal::asset_cost::reconcile_asset_register(
+                db, cx, book, capability, at,
+            )?)
+        })
     }
 }

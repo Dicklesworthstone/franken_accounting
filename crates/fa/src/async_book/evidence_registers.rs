@@ -1400,12 +1400,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         {
             return Err(BookError::Context(error));
         }
-        Ok(fa_notary::checkpoint_carried(
+        let k_book = super::totals_index_key(&self.context);
+        Ok(fa_notary::checkpoint_carried_with_totals(
             &mut self.db,
             cx,
             &self.context,
             &self.signer,
             &mut self.accumulator_memo,
+            &k_book,
         )
         .await?)
     }
@@ -1417,7 +1419,14 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         cx: &PurposeContexts,
     ) -> Result<fa_notary::AccumulatorVerification, BookError> {
         self.query(cx, |db, book| {
-            Ok(fa_notary::verify_accumulator(db, cx, book, &self.signer)?)
+            let k_book = super::totals_index_key(book);
+            Ok(fa_notary::verify_accumulator_with_totals(
+                db,
+                cx,
+                book,
+                &self.signer,
+                Some(&k_book),
+            )?)
         })
     }
 

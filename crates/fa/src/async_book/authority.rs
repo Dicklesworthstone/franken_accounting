@@ -115,6 +115,11 @@ impl CapabilityIssuancePlan {
 }
 
 impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
+    /// Record an approval of `proposal_digest`, signed with the key set by
+    /// [`Self::sign_with_principal_key`]. An approval counts only with its
+    /// approver's signature (plan §14.5, fa-z46b), so with no key set this
+    /// is refused (FA-REF-205) and the refusal says whether the approver has
+    /// yet to register one.
     pub async fn approve(
         &mut self,
         cx: &PurposeContexts,
@@ -194,14 +199,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 context,
                 capability.holder(),
             )? {
-                Ok(Some(current)) => current,
-                Ok(None) => return Ok(Err(fa_journal::Refusal::new(
-                    fa_journal::refusal::code::APPROVAL_SIGNATURE,
-                    fa_journal::refusal::exit::SAFETY,
-                    "the approving principal has no registered signing key",
-                    "plan §14.5 (non-repudiation); fa-kae",
-                    "register the principal's key with fa principal key add --sign-key <key file> before requesting a detached approval signature",
-                ))),
+                Ok(current) => current,
                 Err(refusal) => return Ok(Err(refusal)),
             };
             let epoch = fa_journal::security_policy_epoch(db)?;
@@ -567,7 +565,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             };
             Ok(Ok((
                 fa_journal::security_policy_epoch(db)?,
-                current.map_or(0, |generation| generation.key.generation),
+                current.key.generation,
             )))
         })?;
         let (epoch, generation) = match coordinates {

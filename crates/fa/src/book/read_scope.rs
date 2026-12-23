@@ -2,7 +2,7 @@
 
 use fa_journal::rows::{AccountRow, PeriodRow};
 use fa_journal::{BookSpec, KernelError};
-use fa_model::Entry;
+use fa_model::{Entry, EntryRef};
 use fa_registers::{BalanceExplanation, TrialBalance};
 use fa_time::DateDay;
 use fgdb_types::{CommitSeq, VId};
@@ -402,6 +402,44 @@ impl ReadScope<'_> {
         }
         with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
             Ok(Ok(fa_journal::post::superseded_by_at(db, book, vid, at)?))
+        }))
+    }
+
+    /// Every entry that ever held the document place `reversal` emptied
+    /// ([`fa_journal::outcome::document_claim::document_holders`]).
+    pub fn document_holders(&self, reversal: VId) -> Outcome<Vec<EntryRef>> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let at = match self.admit_whole_book(None)? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.book.store, core => core.query(&self.purposes, |db, book| {
+            Ok(Ok(fa_journal::outcome::document_claim::document_holders(
+                db, book, reversal, at,
+            )?))
+        }))
+    }
+
+    /// Which of `vids` are recorded and still in force: no standing Reversal
+    /// takes them back.
+    pub fn standing_entries(&self, vids: &[VId]) -> Outcome<Vec<VId>> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let at = match self.admit_whole_book(None)? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.book.store, core => core.query(&self.purposes, |db, _| {
+            let mut standing = Vec::new();
+            for &vid in vids {
+                if fa_journal::outcome::document_claim::stands_at(db, vid, at)? {
+                    standing.push(vid);
+                }
+            }
+            Ok(Ok(standing))
         }))
     }
 
@@ -1253,6 +1291,28 @@ impl ReadScope<'_> {
         ))
     }
 
+    /// [`Book::reversal_schedules_status`] under the scope caveats.
+    pub fn reversal_schedules_status(&self) -> Outcome<Vec<fa_journal::DueReversal>> {
+        self.checkpoint()?;
+        if let Err(refusal) = self.admit_whole_book(None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.reversal_schedules_status(&self.purposes))?,
+        ))
+    }
+
+    /// [`Book::clock_day`] under the scope caveats.
+    pub fn clock_day(&self) -> Outcome<Result<fa_time::DateDay, fa_journal::ClockWaitReason>> {
+        self.checkpoint()?;
+        if let Err(refusal) = self.admit_whole_book(None)? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(
+            with_store!(&self.book.store, core => core.clock_day(&self.purposes))?,
+        ))
+    }
+
     /// [`Book::open_items`] under the scope caveats: open items reach the
     /// whole book up to the admitted recorded frontier.
     pub fn open_items(
@@ -1421,6 +1481,27 @@ impl ReadScope<'_> {
         Ok(Ok(
             with_store!(&self.book.store, core => core.periods(&self.purposes))?,
         ))
+    }
+
+    /// [`Book::recorded_period_states_at`] under the scope caveats: whole-book
+    /// reach at `at`.
+    pub fn recorded_period_states_at(
+        &self,
+        at: CommitSeq,
+        from: DateDay,
+    ) -> Outcome<Vec<(String, fa_time::PeriodState)>> {
+        self.checkpoint()?;
+        if !std::ptr::eq(self.book, self.authority_source)
+            && let Err(refusal) = self.admit_current_source()?
+        {
+            return Ok(Err(refusal));
+        }
+        if let Err(refusal) = self.admit_whole_book(Some(at))? {
+            return Ok(Err(refusal));
+        }
+        Ok(Ok(with_store!(&self.book.store, core => {
+            core.recorded_period_states_at(&self.purposes, at, from)
+        })?))
     }
 
     /// [`Book::accounts`] under the scope caveats: whole-book reach at head.

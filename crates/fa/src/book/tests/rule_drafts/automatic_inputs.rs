@@ -25,11 +25,12 @@ fn private_automatic_inputs_preserve_member_identity_replay_and_exact_promotion(
         )
         .unwrap()
         .unwrap();
-    assert_eq!(batch.idempotency_key(), ordinary.batch.idempotency_key());
+    let ordinary_batch = ordinary.batch.as_ref().expect("derived batch");
+    assert_eq!(batch.idempotency_key(), ordinary_batch.idempotency_key());
     for ((member, ordinary), (rule, inputs)) in batch
         .members()
         .iter()
-        .zip(ordinary.batch.members())
+        .zip(ordinary_batch.members())
         .zip([(&input_free, Inputs::new()), (&f.rule, f.inputs.clone())])
     {
         let proposal = member.proposal();

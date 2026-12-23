@@ -764,8 +764,10 @@ impl Book {
     /// §11.12, SAB 108): the uncorrected proposals' legs in the engagement's
     /// unit attributed to the lines of `income_statement` (the rollover
     /// method) and of `balance_sheet` (the iron curtain method), each a
-    /// definition name `fa statement lint` takes. A covered account that
-    /// maps to no line, or to several, is refused with the lint to run.
+    /// definition name `fa statement lint` takes. A definition that does not
+    /// fit the chart and the roles its accounts hold (an account on no line or
+    /// on several, a listed account missing, no role to place accounts by) is
+    /// refused, naming the accounts and the lint to run.
     /// Out-of-period corrections are on the income statement, reversed. A
     /// carry-forward's turned-around items are on the income statement,
     /// reversed; its still-uncorrected items are on the balance sheet, their
@@ -860,11 +862,24 @@ impl Book {
                 Err(refusal) => return Ok(Err(refusal)),
             }
         }
-        let income =
-            crate::statements::uncorrected_statement(&income_definition, &accounts, &rollover_legs);
+        let roles = match self.account_roles(None, capability)? {
+            Ok((_, roles)) => crate::statements::role_map(&roles),
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let income = crate::statements::uncorrected_statement(
+            &income_definition,
+            &accounts,
+            &roles,
+            &rollover_legs,
+        );
         Ok(income.and_then(|income| {
-            crate::statements::uncorrected_statement(&balance_definition, &accounts, &balance_legs)
-                .map(|balance| Some((income, balance)))
+            crate::statements::uncorrected_statement(
+                &balance_definition,
+                &accounts,
+                &roles,
+                &balance_legs,
+            )
+            .map(|balance| Some((income, balance)))
         }))
     }
 
@@ -975,10 +990,54 @@ impl Book {
         effective_date: DateDay,
         description: &str,
     ) -> Outcome<fa_journal::ScenarioRecorded> {
+        self.open_scenario_with_rule(
+            capability,
+            name,
+            fork,
+            fa_journal::scenario::ScenarioPeriodRule::AsRecorded,
+            effective_date,
+            description,
+        )
+    }
+
+    /// Fork the scenario `name` with an explicit period-state rule (`fa-r8zg.39`).
+    pub fn open_scenario_with_rule(
+        &mut self,
+        capability: fa_journal::Capability,
+        name: &str,
+        fork: fa_journal::ScenarioFork,
+        period_rule: fa_journal::scenario::ScenarioPeriodRule,
+        effective_date: DateDay,
+        description: &str,
+    ) -> Outcome<fa_journal::ScenarioRecorded> {
         let purposes = self.purposes();
-        with_store!(&mut self.store, core => self.runtime.block_on(core.open_scenario(
-            &purposes, capability, name, fork, effective_date, description,
+        with_store!(&mut self.store, core => self.runtime.block_on(core.open_scenario_with_rule(
+            &purposes, capability, name, fork, period_rule, effective_date, description,
         )))
+    }
+
+    /// Recorded trunk period states at `at` for every period ending on or
+    /// after `from`, for a capability with whole-book Read reach at `at`.
+    pub fn recorded_period_states_at(
+        &self,
+        capability: &fa_journal::Capability,
+        at: CommitSeq,
+        from: DateDay,
+    ) -> Outcome<Vec<(String, fa_time::PeriodState)>> {
+        match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope.recorded_period_states_at(at, from),
+            Err(refusal) => Ok(Err(refusal)),
+        }
+    }
+
+    /// [`Self::recorded_period_states_at`] for a scenario's own
+    /// materialization, whose caller is already admitted.
+    pub(crate) fn recorded_period_states_internal(
+        &self,
+        at: CommitSeq,
+        from: DateDay,
+    ) -> Result<Vec<(String, fa_time::PeriodState)>, BookError> {
+        with_store!(&self.store, core => core.recorded_period_states_at(&self.purposes(), at, from))
     }
 
     /// Fork the receivership (plan §15.6 "The trustee or receiver takes

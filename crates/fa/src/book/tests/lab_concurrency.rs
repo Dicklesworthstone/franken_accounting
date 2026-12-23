@@ -1168,7 +1168,10 @@ fn async_timing_adapters_expire_and_reverse_under_the_callers_fault_vfs() {
         assert!(swept.reversals[0].blocked.is_empty());
         assert_eq!(swept.reversals[0].remaining, 0);
         assert_eq!(swept.expiry[0].recorded_at, CommitSeq(before.0 + 1));
-        assert_eq!(swept.reversals[0].recorded_at, CommitSeq(before.0 + 2));
+        assert_eq!(
+            swept.reversals[0].recorded_at,
+            Some(CommitSeq(before.0 + 2))
+        );
         assert!(fixture.book.due_holds(&cx).unwrap().is_empty());
         assert!(fixture.book.due_reversals(&cx).unwrap().is_empty());
         let before = fixture.book.head(&cx).unwrap();
@@ -1179,7 +1182,11 @@ fn async_timing_adapters_expire_and_reverse_under_the_callers_fault_vfs() {
         assert_eq!(fixture.book.head(&cx).unwrap(), before);
         for (period, reversed, watermark) in [
             (&fixture.march, false, swept.expiry[0].recorded_at),
-            (&fixture.april, true, swept.reversals[0].recorded_at),
+            (
+                &fixture.april,
+                true,
+                swept.reversals[0].recorded_at.expect("recorded"),
+            ),
         ] {
             let fold = fixture
                 .book
@@ -1282,7 +1289,7 @@ fn async_book_honors_caller_cancellation_before_reads_and_writes() {
             .unwrap();
         let digest = book.legal_hold_release_digest(&release).unwrap();
         let approval = book
-            .approve(
+            .approve_with_key(
                 &cx,
                 Capability::embedded(VId(2), &["approve"]).unwrap(),
                 digest,

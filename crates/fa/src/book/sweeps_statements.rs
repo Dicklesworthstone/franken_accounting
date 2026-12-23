@@ -25,6 +25,21 @@ impl Book {
         scope.read_entry(vid, None)
     }
 
+    /// Compute the review digests for draft `name` under current read authority
+    /// (`fa-r8zg.43` item 4). Returns `Ok(None)` when the draft has no planned
+    /// intents yet.
+    pub fn draft_review_digest(
+        &mut self,
+        capability: &fa_policy::Capability,
+        name: &str,
+    ) -> Outcome<Option<fa_journal::draft::DraftReviewDigest>> {
+        if let Err(refusal) = self.admit_current(capability)? {
+            return Ok(Err(refusal));
+        }
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.draft_review_digest(&purposes, name)))
+    }
+
     /// Read one explicitly named trunk entry as a posting target under current
     /// `Post` authority. Metadata scope is verified before decoding; absent,
     /// non-entry, and out-of-scope targets all return `None` (Doctrine 8).
@@ -250,6 +265,111 @@ impl Book {
         scope.due_reversals()
     }
 
+    /// Every live scheduled reversal with its status, including those that
+    /// wait for the book's clock (`fa-r8zg.33`, Doctrine 8).
+    pub fn reversal_schedules_status(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Vec<fa_journal::DueReversal>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.reversal_schedules_status()
+    }
+
+    /// The scheduled reversals dated in `period_code` that `transition` (a
+    /// soft close or a close) would leave out, because the journal does not
+    /// hold them (`fa-r8zg.33`). It needs the authority that plans or commits
+    /// the transition. [`Book::admit_close_over_reversals`] judges them.
+    pub fn reversals_left_out(
+        &self,
+        period_code: &str,
+        transition: fa_time::PeriodTransition,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Vec<fa_journal::DueReversal>> {
+        with_store!(&self.store, core => core.reversals_left_out(
+            &self.purposes(), period_code, transition, capability,
+        ))
+    }
+
+    /// The note that the holder of `capability` recorded with this transition
+    /// under `idempotency_key` when it accepted missing reversals for
+    /// `reason`; `None` when it recorded no such transition. An exact retry
+    /// repeats it, because the reversals it names are those of that day.
+    pub fn recorded_close_note(
+        &self,
+        capability: &fa_policy::Capability,
+        period_code: &str,
+        transition: fa_time::PeriodTransition,
+        idempotency_key: &[u8],
+        reason: &str,
+    ) -> Outcome<Option<String>> {
+        with_store!(&self.store, core => core.recorded_close_note(
+            &self.purposes(), capability, period_code, transition, idempotency_key, reason,
+        ))
+    }
+
+    /// [`Book::transition_period`] whose control entry also says `note`, as
+    /// [`Book::admit_close_over_reversals`] words it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_period_noted(
+        &mut self,
+        period_code: &str,
+        t: fa_time::PeriodTransition,
+        principal: VId,
+        reason_code: u16,
+        idempotency_key: &[u8],
+        capability: &fa_journal::Capability,
+        note: Option<&str>,
+    ) -> Outcome<fa_journal::Transitioned> {
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(core.transition_period_noted(
+            &purposes, period_code, t, principal, reason_code, idempotency_key, capability, note,
+        )))
+    }
+
+    /// [`Book::plan_transition`] for a soft close or close that leaves
+    /// scheduled reversals out: the proposal its approvers bind says `note`.
+    /// The caller has passed [`Book::admit_close_over_reversals`], which
+    /// applies the same planning authority.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_transition_noted(
+        &self,
+        capability: &fa_policy::Capability,
+        period_code: &str,
+        t: fa_time::PeriodTransition,
+        principal: VId,
+        reason_code: u16,
+        idempotency_key: &[u8],
+        note: &str,
+    ) -> Outcome<fa_journal::TransitionPlan> {
+        let purposes = self.purposes();
+        if let Err(refusal) = with_store!(&self.store, core => core.query(&purposes, |db, book| {
+            Ok(fa_journal::period::admit_transition_plan(
+                db, book, period_code, t, principal, capability,
+            )?)
+        }))? {
+            return Ok(Err(refusal));
+        }
+        with_store!(&self.store, core => core.plan_transition_noted(
+            &purposes, period_code, t, principal, reason_code, idempotency_key, Some(note),
+        ))
+    }
+
+    /// The day the book's clock has reached: the civil day of its latest
+    /// tick, or why that tick gives no day (Doctrine 8).
+    pub fn clock_day(
+        &self,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Result<DateDay, fa_journal::ClockWaitReason>> {
+        let scope = match self.read_scope(capability.holder(), capability)? {
+            Ok(scope) => scope,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        scope.clock_day()
+    }
+
     /// The latest committed TimeEvidence tick, if any.
     pub fn latest_tick(
         &self,
@@ -318,6 +438,47 @@ impl Book {
         with_store!(&mut self.store, core => core.record_tick(
             &purposes, observed_utc_ns, monotonic_ok, capability,
         ).await)
+    }
+
+    /// Journal this host's clock as TimeEvidence for a caller that lives for
+    /// one command (`fa sweep now` without a daemon, plan §7.1a). It reads
+    /// the clock itself, twice, and records the second reading only if the
+    /// monotonic timer agrees with the time between them; no caller can
+    /// supply an instant. Two readings that disagree record nothing
+    /// (FA-REF-144). The kernel still judges the tick against the book's
+    /// earlier ones and may mark it uncorroborated: read the returned tick.
+    pub fn record_command_tick(
+        &mut self,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::Ticked> {
+        if let Err(refusal) = self.admit_current(capability)? {
+            return Ok(Err(refusal));
+        }
+        let (sample, agreed) = self
+            .runtime
+            .block_on(crate::clock::observe_twice(
+                &self.root,
+                crate::clock::COMMAND_SAMPLE_INTERVAL_NS,
+                crate::clock::COMMAND_CLOCK_DRIFT_NS,
+            ))
+            .map_err(BookError::Clock)?;
+        if !agreed {
+            return Ok(Err(fa_journal::Refusal::new(
+                fa_journal::refusal::code::TICK_UNCORROBORATED,
+                fa_journal::exit::REFUSAL,
+                format!(
+                    "this host's UTC clock and its monotonic timer disagreed by more than {} ms over two readings {} ms apart, so no time was recorded",
+                    crate::clock::COMMAND_CLOCK_DRIFT_NS / 1_000_000,
+                    crate::clock::COMMAND_SAMPLE_INTERVAL_NS / 1_000_000,
+                ),
+                "plan §7.1a (a journaled tick is a judged observation of the host's clock)",
+                "let the host's clock settle (a time-sync step is the usual cause), then run the command again",
+            )));
+        }
+        let purposes = self.purposes();
+        with_store!(&mut self.store, core => self.runtime.block_on(
+            core.record_command_tick(&purposes, sample.utc_ns, capability)
+        ))
     }
 
     /// Expire at most `max_batch` due holds under the caller's context and
@@ -532,9 +693,10 @@ impl Book {
         )
     }
 
-    /// Lint a statement definition against the chart at `known_at` under
-    /// current whole-book read authority (`fa statement lint`; plan §12.1,
-    /// FA-INV-04): the chart a statement folds at that frontier.
+    /// Lint a statement definition against the chart, and the roles its
+    /// accounts held, at `known_at` under current whole-book read authority
+    /// (`fa statement lint`; plan §12.1, FA-INV-04): the chart a statement
+    /// folds at that frontier.
     pub fn lint_statement(
         &self,
         definition: &str,
@@ -545,7 +707,11 @@ impl Book {
             Ok(chart) => chart,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        Ok(crate::statements::lint(definition, &chart))
+        let roles = match self.account_roles(Some(known_at), capability)? {
+            Ok((_, roles)) => crate::statements::role_map(&roles),
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        Ok(crate::statements::lint(definition, &chart, &roles))
     }
 
     /// The register fold of one period (plan §5.3, Doctrine 8).

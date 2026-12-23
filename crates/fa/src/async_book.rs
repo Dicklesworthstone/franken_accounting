@@ -47,6 +47,16 @@ pub(crate) enum ScratchReplayMode {
 type BundleBasis = (fa_notary::Journal, fa_notary::StoredCheckpoint);
 
 /// What a bundle against `state` (default: the latest journaled state) is
+/// Deterministic per-book totals-index blinding key (`K_book`, `fa-r8zg.55`),
+/// domain-separated from the book's seal key and book id so two books never
+/// share salts and minor-1 checkpoints reproduce their `totals_index_root`.
+pub(crate) fn totals_index_key(book: &BookContext) -> [u8; 32] {
+    fa_model::domain_digest(
+        b"fa:totals-index-key:v1",
+        &[&book.book_id.0, &book.seal_key.0],
+    )
+}
+
 /// assembled over, or `None` when there is no such state.
 fn bundle_basis_at<V: Vfs + Clone>(
     db: &Database<V>,
@@ -65,8 +75,12 @@ fn bundle_basis_at<V: Vfs + Clone>(
         None => chain.first(),
         Some(oid) => chain.iter().find(|s| s.oid == oid),
     };
+    let k_book = totals_index_key(book);
     match (stored, state, pin) {
-        (Some(stored), _, _) => fa_notary::bundle_basis(db, cx, book, stored, signer).map(Some),
+        (Some(stored), _, _) => {
+            fa_notary::bundle_basis_with_totals(db, cx, book, stored, signer, Some(&k_book))
+                .map(Some)
+        }
         (None, Some(oid), Some(pin)) => Ok(Some(Err(fa_journal::policy::refusal(
             &fa_policy::Denial::OutOfScope {
                 caveat: "known_at",

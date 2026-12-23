@@ -1224,7 +1224,11 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             };
             // Stock digests bind these exact historical bytes. Re-encoding a
             // legacy BookSpec could silently change the version and digest.
-            let book_spec = self.query(cx, |db, _| {
+            let (book_spec, units) = self.query(cx, |db, book| {
+                let units = crate::certificate::context_at(db, book, certificate.known_at)?
+                    .book()
+                    .units
+                    .clone();
                 let row = db
                     .vertex_at(fa_journal::rows::book_root(), certificate.known_at)
                     .map_err(KernelError::from)?
@@ -1232,11 +1236,12 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     .ok_or_else(|| {
                         KernelError::Corrupt("report proof has no historical Book root".into())
                     })?;
-                Ok(fa_journal::rows::bytes(
+                let book_spec = fa_journal::rows::bytes(
                     &row,
                     fa_model::symbols::property::FA_PAYLOAD,
                     "report proof BookSpec",
-                )?)
+                )?;
+                Ok((book_spec, units))
             })?;
             if !book_spec.starts_with(&2u16.to_le_bytes())
                 || book_spec.len() > fa_notary::report::MAX_FUNCTIONAL_BOOK_BYTES
@@ -1297,7 +1302,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     Err(refusal) => return Ok(Err(refusal)),
                 }
             }
-            Some((book_spec, rates))
+            Some((units, book_spec, rates))
         } else {
             None
         };
@@ -1422,7 +1427,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                 }
             }
         };
-        let assembled = if let Some((book_spec, rates)) = &book_source {
+        let assembled = if let Some((units, book_spec, rates)) = &book_source {
             let Some(registries) = registries.as_deref() else {
                 return Err(KernelError::Corrupt(
                     "report proof lost its required registry closure".into(),
@@ -1437,6 +1442,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     certificate.known_at,
                     &bodies,
                     registries,
+                    units,
                     book_spec,
                     rates,
                 )
@@ -1448,6 +1454,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
                     certificate.known_at,
                     &bodies,
                     registries,
+                    units,
                     book_spec,
                     rates,
                 )
@@ -1518,7 +1525,7 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
             receipt,
             checkpoint,
             documents: book_source
-                .map(|(_, rates)| rates.into_iter().map(|(oid, _)| oid).collect())
+                .map(|(_, _, rates)| rates.into_iter().map(|(oid, _)| oid).collect())
                 .unwrap_or_default(),
         })))
     }

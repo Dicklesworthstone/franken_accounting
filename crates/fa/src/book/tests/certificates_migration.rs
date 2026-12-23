@@ -583,7 +583,7 @@ fn certificate_approvals(book: &mut Book, proposal: &EntryPayload) -> Vec<fa_mod
     [VId(2), VId(3)]
         .into_iter()
         .map(|principal| {
-            book.approve(
+            book.approve_with_key(
                 Capability::embedded(principal, &["approve"]).unwrap(),
                 digest,
             )

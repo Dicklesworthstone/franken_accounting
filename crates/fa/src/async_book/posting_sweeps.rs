@@ -17,6 +17,17 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         )
     }
 
+    /// Compute the review digests for `name` using the closed non-housekeeping
+    /// effective-position rule (`fa-r8zg.43` item 4).
+    pub async fn draft_review_digest(
+        &mut self,
+        cx: &PurposeContexts,
+        name: &str,
+    ) -> Outcome<Option<fa_journal::draft::DraftReviewDigest>> {
+        cx.query().checkpoint().map_err(BookError::Context)?;
+        Ok(fa_journal::draft::draft_review_digest(&mut self.db, cx, &self.context, name).await?)
+    }
+
     /// Commit one entry or retain a catalog-admitted refusal under its key.
     /// A recorded refusal is a separate authorized commit with no entry.
     pub async fn post_recording_refusal(
@@ -304,6 +315,56 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         self.query(cx, |db, book| Ok(fa_journal::due_reversals(db, book)?))
     }
 
+    /// Every live scheduled reversal with its status, including those that
+    /// wait for the book's clock (`fa-r8zg.33`), as the scheduler sees them.
+    /// It reads every entry.
+    pub fn reversal_schedules_status(
+        &self,
+        cx: &PurposeContexts,
+    ) -> Result<Vec<fa_journal::DueReversal>, BookError> {
+        self.query(cx, |db, book| {
+            Ok(fa_journal::reversal_schedules_status(db, book, None)?)
+        })
+    }
+
+    /// The scheduled reversals `transition` would close out of the period
+    /// ([`fa_journal::reversals_left_out`]), under the authority that plans
+    /// or commits that transition.
+    pub fn reversals_left_out(
+        &self,
+        cx: &PurposeContexts,
+        period_code: &str,
+        transition: fa_time::PeriodTransition,
+        capability: &fa_policy::Capability,
+    ) -> Outcome<Vec<fa_journal::DueReversal>> {
+        self.query(cx, |db, book| {
+            if let Err(refusal) = fa_journal::period::admit_transition_plan(
+                db,
+                book,
+                period_code,
+                transition,
+                capability.holder(),
+                capability,
+            )? {
+                return Ok(Err(refusal));
+            }
+            Ok(Ok(fa_journal::reversals_left_out(
+                db,
+                book,
+                period_code,
+                transition,
+            )?))
+        })
+    }
+
+    /// The day the book's clock has reached, or why it gives none.
+    pub fn clock_day(
+        &self,
+        cx: &PurposeContexts,
+    ) -> Result<Result<fa_time::DateDay, fa_journal::ClockWaitReason>, BookError> {
+        self.query(cx, |db, _| Ok(fa_journal::clock_day(db)?))
+    }
+
     /// The book's latest committed TimeEvidence tick, if any (plan §7.1a).
     pub fn latest_tick(&self, cx: &PurposeContexts) -> Result<Option<fa_journal::Tick>, BookError> {
         self.query(cx, |db, _| Ok(fa_journal::latest_tick(db)?))
@@ -332,19 +393,51 @@ impl<V: Vfs + Clone, B: Vfs + Clone> AsyncBook<V, B> {
         monotonic_ok: bool,
         capability: &fa_journal::Capability,
     ) -> Outcome<fa_journal::Ticked> {
+        let source = fa_journal::sweep::SOURCE_DAEMON_CLOCK;
+        self.journal_tick(cx, observed_utc_ns, source, monotonic_ok, capability)
+            .await
+    }
+
+    /// Journal one command's own clock observation as TimeEvidence. Only
+    /// [`crate::Book::record_command_tick`], which takes and judges the two
+    /// samples, calls it, so no caller can hand it an instant.
+    pub(crate) async fn record_command_tick(
+        &mut self,
+        cx: &PurposeContexts,
+        observed_utc_ns: u64,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::Ticked> {
+        let source = fa_journal::sweep::SOURCE_COMMAND_CLOCK;
+        self.journal_tick(cx, observed_utc_ns, source, true, capability)
+            .await
+    }
+
+    async fn journal_tick(
+        &mut self,
+        cx: &PurposeContexts,
+        observed_utc_ns: u64,
+        source: u8,
+        monotonic_ok: bool,
+        capability: &fa_journal::Capability,
+    ) -> Outcome<fa_journal::Ticked> {
+        let (clock, key) = if source == fa_journal::sweep::SOURCE_COMMAND_CLOCK {
+            ("command", "command-tick")
+        } else {
+            ("daemon", "tick")
+        };
         let description = self.seal_text(
             cx,
             &format!(
-                "time evidence: the daemon clock observed {observed_utc_ns} ns (monotonic_ok {monotonic_ok})"
+                "time evidence: the {clock} clock observed {observed_utc_ns} ns (monotonic_ok {monotonic_ok})"
             ),
         )?;
         let req = fa_journal::TickRequest {
             observed_utc_ns,
-            source: fa_journal::sweep::SOURCE_DAEMON_CLOCK,
+            source,
             monotonic_ok,
             principal_ref: capability.holder(),
             capability: capability.clone(),
-            idempotency_key: format!("tick:{observed_utc_ns}").into_bytes(),
+            idempotency_key: format!("{key}:{observed_utc_ns}").into_bytes(),
             description,
         };
         Ok(fa_journal::record_tick(&mut self.db, cx, &self.context, req).await?)
