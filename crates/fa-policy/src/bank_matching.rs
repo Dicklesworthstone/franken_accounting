@@ -17,6 +17,13 @@ use crate::{
 
 pub const BANK_LINE_DOC_DOMAIN: &[u8] = b"fa:bank-line-doc:v1";
 pub const RECON_MATCH_DOMAIN: &[u8] = b"fa:reconciliation-match:v1";
+pub const PERSON_SELECTED_DOMAIN: &[u8] = b"fa:bank-match:person-selected:v1";
+pub const PERSON_SELECTED_LAW_VERSION: u16 = 1;
+/// Maximum open legs searched for multi-leg exact subset sums via Horowitz &
+/// Sahni meet-in-the-middle (`fa-r8zg.34`). Larger windows ask the caller to
+/// narrow the date window.
+pub const MAX_COMBINATION_CANDIDATES: usize = 40;
+const MAX_COMBINATION_EXAMPLES: usize = 3;
 
 /// Errors returned by the Teller reconciliation engine and verifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1037,6 +1044,644 @@ fn match_line<'a>(
     })
 }
 
+/// The three exact shapes admitted by `PersonSelected` v1 (`fa-r8zg.34`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PersonSelectedShape {
+    /// One bank line matched to one full ledger leg.
+    OneToOne,
+    /// One bank line matched to several ledger legs (e.g. a batch deposit).
+    OneToManyBatch,
+    /// Several bank lines matched to stated parts of one ledger leg (split payment).
+    ManyToOneSplit,
+}
+
+/// One bank statement line committed inside a `PersonSelected` match proposal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersonSelectedBankLine {
+    pub line_id: Oid,
+    pub bank_text: String,
+    pub booking_date: DateDay,
+    pub amount: Amount,
+    pub side: Side,
+}
+
+impl PersonSelectedBankLine {
+    pub fn from_line(line: &BankStatementLine) -> Result<Self, ReconciliationError> {
+        let bank_text = if line.counterparty.trim().is_empty() {
+            line.reference.clone()
+        } else if line.reference.trim().is_empty() {
+            line.counterparty.clone()
+        } else {
+            format!("{} | {}", line.counterparty.trim(), line.reference.trim())
+        };
+        Ok(Self {
+            line_id: line.oid()?,
+            bank_text,
+            booking_date: line.booking_date,
+            amount: line.amount,
+            side: line.side,
+        })
+    }
+
+    #[must_use]
+    pub const fn signed_cash_delta(&self) -> i128 {
+        match self.side {
+            Side::Credit => self.amount.mantissa,
+            Side::Debit => -self.amount.mantissa,
+        }
+    }
+}
+
+/// One ledger leg (or exact stated part of a leg) inside a `PersonSelected`
+/// match proposal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersonSelectedLedgerLeg {
+    pub entry_ref: EntryRef,
+    pub leg_ordinal: u16,
+    pub entry_ordinal: u64,
+    pub ledger_text: String,
+    pub effective_date: DateDay,
+    pub date_delta_days: i64,
+    pub leg_amount: Amount,
+    pub matched_amount: Amount,
+    pub side: Side,
+}
+
+impl PersonSelectedLedgerLeg {
+    #[must_use]
+    pub fn from_candidate(
+        entry: &BookCandidateEntry,
+        leg_ordinal: u16,
+        booking_date: DateDay,
+        matched_mantissa: Option<i128>,
+    ) -> Self {
+        let ledger_text = if entry.counterparty.trim().is_empty() {
+            entry.reference.clone()
+        } else if entry.reference.trim().is_empty() {
+            entry.counterparty.clone()
+        } else {
+            format!("{} | {}", entry.counterparty.trim(), entry.reference.trim())
+        };
+        let matched = matched_mantissa.unwrap_or(entry.amount.mantissa);
+        let date_delta_days = i64::from(booking_date.0) - i64::from(entry.effective_date.0);
+        Self {
+            entry_ref: entry.entry_ref,
+            leg_ordinal,
+            entry_ordinal: entry.entry_ordinal,
+            ledger_text,
+            effective_date: entry.effective_date,
+            date_delta_days,
+            leg_amount: entry.amount,
+            matched_amount: Amount::new(entry.amount.unit, matched),
+            side: entry.side,
+        }
+    }
+
+    #[must_use]
+    pub const fn signed_cash_delta(&self) -> i128 {
+        match self.side {
+            Side::Debit => self.matched_amount.mantissa,
+            Side::Credit => -self.matched_amount.mantissa,
+        }
+    }
+}
+
+/// Second bank-match law `PersonSelected` v1 (`fa-r8zg.34`): binds one or more
+/// bank lines and one or more ledger legs with exact zero-tolerance sums, both
+/// original texts, dates and day deltas, proposer identity, and explicit reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersonSelectedMatch {
+    pub law_version: u16,
+    pub bank_lines: Vec<PersonSelectedBankLine>,
+    pub ledger_legs: Vec<PersonSelectedLedgerLeg>,
+    pub proposer: VId,
+    pub reason: String,
+}
+
+impl PersonSelectedMatch {
+    /// Identify which of the three admitted shapes this selection has.
+    pub fn shape(&self) -> Result<PersonSelectedShape, ReconciliationError> {
+        match (self.bank_lines.len(), self.ledger_legs.len()) {
+            (1, 1) => Ok(PersonSelectedShape::OneToOne),
+            (1, n) if n >= 2 => Ok(PersonSelectedShape::OneToManyBatch),
+            (n, 1) if n >= 2 => Ok(PersonSelectedShape::ManyToOneSplit),
+            (0, _) => Err(ReconciliationError::InvalidField("bank_lines")),
+            (_, 0) => Err(ReconciliationError::InvalidField("ledger_legs")),
+            _ => Err(ReconciliationError::InvalidField(
+                "person-selected match must be 1:1, 1:N batch, or N:1 split",
+            )),
+        }
+    }
+
+    /// Validate law version, shape, unit homogeneity, positive bounds, exact
+    /// zero-tolerance sum, uniqueness, and non-empty reason; returns canonical OID.
+    pub fn validate(&self) -> Result<Oid, ReconciliationError> {
+        if self.law_version != PERSON_SELECTED_LAW_VERSION {
+            return Err(ReconciliationError::InvalidField(
+                "unsupported PersonSelected law version",
+            ));
+        }
+        if self.reason.trim().is_empty() || self.reason.len() > 1024 {
+            return Err(ReconciliationError::InvalidField("reason"));
+        }
+        let shape = self.shape()?;
+        let unit = self.bank_lines[0].amount.unit;
+        let mut seen_lines: BTreeSet<Oid> = BTreeSet::new();
+        let mut bank_net: i128 = 0;
+        for line in &self.bank_lines {
+            if !seen_lines.insert(line.line_id) {
+                return Err(ReconciliationError::InvalidField("duplicate bank line_id"));
+            }
+            if line.amount.unit != unit {
+                return Err(ReconciliationError::UnitMismatch {
+                    expected: unit,
+                    actual: line.amount.unit,
+                });
+            }
+            if line.amount.mantissa <= 0 {
+                return Err(ReconciliationError::InvalidField("bank line amount"));
+            }
+            bank_net = bank_net
+                .checked_add(line.signed_cash_delta())
+                .ok_or(ReconciliationError::Overflow("bank line net"))?;
+        }
+
+        let mut seen_legs: BTreeSet<(EntryRef, u16)> = BTreeSet::new();
+        let mut book_net: i128 = 0;
+        for leg in &self.ledger_legs {
+            if !seen_legs.insert((leg.entry_ref, leg.leg_ordinal)) {
+                return Err(ReconciliationError::InvalidField(
+                    "duplicate ledger leg reference",
+                ));
+            }
+            if leg.leg_amount.unit != unit {
+                return Err(ReconciliationError::UnitMismatch {
+                    expected: unit,
+                    actual: leg.leg_amount.unit,
+                });
+            }
+            if leg.matched_amount.unit != unit {
+                return Err(ReconciliationError::UnitMismatch {
+                    expected: unit,
+                    actual: leg.matched_amount.unit,
+                });
+            }
+            if leg.leg_amount.mantissa <= 0
+                || leg.matched_amount.mantissa <= 0
+                || leg.matched_amount.mantissa > leg.leg_amount.mantissa
+            {
+                return Err(ReconciliationError::InvalidField("matched_amount"));
+            }
+            if shape == PersonSelectedShape::ManyToOneSplit && leg.matched_amount != leg.leg_amount
+            {
+                // A split payment may match a stated portion of a leg, or the full leg.
+                // Both are admitted as long as matched_amount <= leg_amount and exact sum holds.
+            }
+            book_net = book_net
+                .checked_add(leg.signed_cash_delta())
+                .ok_or(ReconciliationError::Overflow("book leg net"))?;
+        }
+
+        if bank_net != book_net {
+            let unexplained_delta = bank_net
+                .checked_sub(book_net)
+                .ok_or(ReconciliationError::Overflow("unexplained cash delta"))?;
+            return Err(ReconciliationError::UnexplainedResidual {
+                bank_net_mantissa: bank_net,
+                book_net_mantissa: book_net,
+                unexplained_delta,
+            });
+        }
+        self.oid()
+    }
+
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, ReconciliationError> {
+        let mut w = Writer::with_capacity(256);
+        w.bytes(PERSON_SELECTED_DOMAIN)
+            .u16(self.law_version)
+            .list(&self.bank_lines, |w, line| {
+                w.fixed(&line.line_id.0)
+                    .str(&line.bank_text)
+                    .i32(line.booking_date.0)
+                    .u32(line.amount.unit.0)
+                    .i128(line.amount.mantissa)
+                    .u8(line.side as u8);
+            })
+            .list(&self.ledger_legs, |w, leg| {
+                w.u128(leg.entry_ref.vid.0)
+                    .fixed(&leg.entry_ref.entry_digest)
+                    .u16(leg.leg_ordinal)
+                    .u64(leg.entry_ordinal)
+                    .str(&leg.ledger_text)
+                    .i32(leg.effective_date.0)
+                    .i64(leg.date_delta_days)
+                    .u32(leg.leg_amount.unit.0)
+                    .i128(leg.leg_amount.mantissa)
+                    .u32(leg.matched_amount.unit.0)
+                    .i128(leg.matched_amount.mantissa)
+                    .u8(leg.side as u8);
+            })
+            .u128(self.proposer.0)
+            .str(&self.reason);
+        Ok(w.finish()?)
+    }
+
+    pub fn oid(&self) -> Result<Oid, ReconciliationError> {
+        let bytes = self.canonical_bytes()?;
+        Ok(Oid(domain_digest(PERSON_SELECTED_DOMAIN, &[&bytes])))
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, ReconciliationError> {
+        let mut r = Reader::new(bytes);
+        if r.bytes(64, "person_selected.domain")? != PERSON_SELECTED_DOMAIN {
+            return Err(ReconciliationError::Decode(
+                r.invalid("person_selected.domain"),
+            ));
+        }
+        let law_version = r.u16("person_selected.law_version")?;
+        let bank_count = r.count(256, "person_selected.bank_lines")?;
+        let mut bank_lines = Vec::with_capacity(bank_count);
+        for _ in 0..bank_count {
+            let line_id = Oid(r.fixed("person_selected.line_id")?);
+            let bank_text = r.str(1024, "person_selected.bank_text")?.to_string();
+            let booking_date = DateDay(r.i32("person_selected.booking_date")?);
+            let unit = UnitId(r.u32("person_selected.bank_unit")?);
+            let mantissa = r.i128("person_selected.bank_mantissa")?;
+            let side = match r.u8("person_selected.bank_side")? {
+                0 => Side::Debit,
+                1 => Side::Credit,
+                _ => {
+                    return Err(ReconciliationError::Decode(
+                        r.invalid("person_selected.bank_side"),
+                    ));
+                }
+            };
+            bank_lines.push(PersonSelectedBankLine {
+                line_id,
+                bank_text,
+                booking_date,
+                amount: Amount::new(unit, mantissa),
+                side,
+            });
+        }
+        let leg_count = r.count(256, "person_selected.ledger_legs")?;
+        let mut ledger_legs = Vec::with_capacity(leg_count);
+        for _ in 0..leg_count {
+            let vid = VId(r.u128("person_selected.entry_vid")?);
+            let digest = r.fixed("person_selected.entry_digest")?;
+            let leg_ordinal = r.u16("person_selected.leg_ordinal")?;
+            let entry_ordinal = r.u64("person_selected.entry_ordinal")?;
+            let ledger_text = r.str(1024, "person_selected.ledger_text")?.to_string();
+            let effective_date = DateDay(r.i32("person_selected.effective_date")?);
+            let date_delta_days = r.i64("person_selected.date_delta_days")?;
+            let leg_unit = UnitId(r.u32("person_selected.leg_unit")?);
+            let leg_mantissa = r.i128("person_selected.leg_mantissa")?;
+            let matched_unit = UnitId(r.u32("person_selected.matched_unit")?);
+            let matched_mantissa = r.i128("person_selected.matched_mantissa")?;
+            let side = match r.u8("person_selected.leg_side")? {
+                0 => Side::Debit,
+                1 => Side::Credit,
+                _ => {
+                    return Err(ReconciliationError::Decode(
+                        r.invalid("person_selected.leg_side"),
+                    ));
+                }
+            };
+            ledger_legs.push(PersonSelectedLedgerLeg {
+                entry_ref: EntryRef {
+                    vid,
+                    entry_digest: digest,
+                },
+                leg_ordinal,
+                entry_ordinal,
+                ledger_text,
+                effective_date,
+                date_delta_days,
+                leg_amount: Amount::new(leg_unit, leg_mantissa),
+                matched_amount: Amount::new(matched_unit, matched_mantissa),
+                side,
+            });
+        }
+        let proposer = VId(r.u128("person_selected.proposer")?);
+        let reason = r.str(1024, "person_selected.reason")?.to_string();
+        r.finish()?;
+        Ok(Self {
+            law_version,
+            bank_lines,
+            ledger_legs,
+            proposer,
+            reason,
+        })
+    }
+}
+
+/// Tracks claimed bank lines and cumulative claimed amounts on ledger legs
+/// across all three `PersonSelected` shapes so no bank line, ledger leg, or
+/// portion of a leg can ever be matched twice (`fa-r8zg.34`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LedgerLegClaimTracker {
+    claimed_bank_lines: BTreeSet<Oid>,
+    claimed_leg_amounts: BTreeMap<(EntryRef, u16), i128>,
+}
+
+impl LedgerLegClaimTracker {
+    /// Admit `selection` if every bank line is unclaimed and every ledger leg
+    /// has sufficient remaining unmatched capacity.
+    pub fn apply(&mut self, selection: &PersonSelectedMatch) -> Result<Oid, ReconciliationError> {
+        let oid = selection.validate()?;
+        for line in &selection.bank_lines {
+            if self.claimed_bank_lines.contains(&line.line_id) {
+                return Err(ReconciliationError::InvalidField(
+                    "bank line is already matched",
+                ));
+            }
+        }
+        let mut next_totals: Vec<((EntryRef, u16), i128)> =
+            Vec::with_capacity(selection.ledger_legs.len());
+        for leg in &selection.ledger_legs {
+            let key = (leg.entry_ref, leg.leg_ordinal);
+            let prior = self.claimed_leg_amounts.get(&key).copied().unwrap_or(0);
+            let total = prior
+                .checked_add(leg.matched_amount.mantissa)
+                .ok_or(ReconciliationError::Overflow("claimed leg total"))?;
+            if total > leg.leg_amount.mantissa {
+                return Err(ReconciliationError::InvalidField(
+                    "ledger leg or part of a leg is already matched",
+                ));
+            }
+            next_totals.push((key, total));
+        }
+        for line in &selection.bank_lines {
+            self.claimed_bank_lines.insert(line.line_id);
+        }
+        for (key, total) in next_totals {
+            self.claimed_leg_amounts.insert(key, total);
+        }
+        Ok(oid)
+    }
+
+    #[must_use]
+    pub fn remaining_leg_mantissa(
+        &self,
+        entry_ref: EntryRef,
+        leg_ordinal: u16,
+        leg_amount: i128,
+    ) -> i128 {
+        let used = self
+            .claimed_leg_amounts
+            .get(&(entry_ref, leg_ordinal))
+            .copied()
+            .unwrap_or(0);
+        leg_amount.saturating_sub(used)
+    }
+}
+
+/// An open ledger leg with the exact same amount as an unmatched bank line
+/// inside the date window, plus why the automatic exact law did not match it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NearMissCandidate {
+    pub entry_ordinal: u64,
+    pub entry_ref: EntryRef,
+    pub date_delta_days: i64,
+    pub bank_reference: String,
+    pub ledger_reference: String,
+    pub rejection_reason: String,
+}
+
+/// Exact multi-leg subset-sum outcome for an unmatched bank line (`fa-r8zg.34`).
+/// A combination is offered (`Unique`) **only** when exactly one fits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CombinationSearchOutcome {
+    None,
+    Unique {
+        entry_ordinals: Vec<u64>,
+    },
+    Ambiguous {
+        total_count: u64,
+        first_three: Vec<Vec<u64>>,
+    },
+    TooManyCandidates {
+        count: usize,
+        limit: usize,
+    },
+}
+
+/// Advisory review diagnostics for an unmatched bank line (never automatic).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BankLineSuggestions {
+    pub exact_amount_near_misses: Vec<NearMissCandidate>,
+    pub combinations: CombinationSearchOutcome,
+}
+
+/// Suggest exact-amount near misses and exact multi-leg batch combinations for
+/// an unmatched `line` within `max_date_window_days` (`fa-r8zg.34`).
+///
+/// Multi-leg combinations (`len >= 2`) use Horowitz & Sahni (1974) meet-in-the-middle
+/// exact subset-sum counting for up to `MAX_COMBINATION_CANDIDATES` (40) eligible
+/// legs, returning `Unique` only when the total exact count is 1, `Ambiguous`
+/// with the total count and first 3 combinations when >= 2, and
+/// `TooManyCandidates` above 40 so the caller can narrow the date window.
+pub fn suggest_matches_for_unmatched_line(
+    line: &BankStatementLine,
+    open_entries: &[BookCandidateEntry],
+    max_date_window_days: i32,
+) -> Result<BankLineSuggestions, ReconciliationError> {
+    if line.amount.mantissa <= 0 {
+        return Err(ReconciliationError::InvalidField("bank line amount"));
+    }
+    let target = line.amount.mantissa;
+    let line_ref_norm = normalize_reference(&line.reference);
+
+    let mut exact_amount_near_misses = Vec::new();
+    let mut eligible_for_combo: Vec<&BookCandidateEntry> = Vec::new();
+
+    for entry in open_entries {
+        if entry.amount.unit != line.amount.unit || entry.side == line.side {
+            continue;
+        }
+        if entry.amount.mantissa <= 0 {
+            continue;
+        }
+        let delta = i64::from(line.booking_date.0) - i64::from(entry.effective_date.0);
+        if delta.abs() > i64::from(max_date_window_days) {
+            continue;
+        }
+        if entry.amount.mantissa == target {
+            let entry_ref_norm = normalize_reference(&entry.reference);
+            let reason = if !line_ref_norm.is_empty() && line_ref_norm != entry_ref_norm {
+                format!(
+                    "reference differs: bank `{}` vs ledger `{}`",
+                    line.reference.trim(),
+                    entry.reference.trim()
+                )
+            } else {
+                "not uniquely selected by exact law".to_string()
+            };
+            exact_amount_near_misses.push(NearMissCandidate {
+                entry_ordinal: entry.entry_ordinal,
+                entry_ref: entry.entry_ref,
+                date_delta_days: delta,
+                bank_reference: line.reference.clone(),
+                ledger_reference: entry.reference.clone(),
+                rejection_reason: reason,
+            });
+        } else if entry.amount.mantissa < target {
+            eligible_for_combo.push(entry);
+        }
+    }
+    exact_amount_near_misses.sort_by_key(|c| c.entry_ordinal);
+    eligible_for_combo.sort_by_key(|e| e.entry_ordinal);
+
+    let combinations = find_exact_combinations(target, &eligible_for_combo);
+    Ok(BankLineSuggestions {
+        exact_amount_near_misses,
+        combinations,
+    })
+}
+
+/// Horowitz & Sahni (1974) meet-in-the-middle exact subset-sum counter over
+/// `entries` (sorted by `entry_ordinal`), counting subsets of size >= 2 whose
+/// positive mantissas sum strictly to `target`.
+fn find_exact_combinations(
+    target: i128,
+    entries: &[&BookCandidateEntry],
+) -> CombinationSearchOutcome {
+    let n = entries.len();
+    if n < 2 {
+        return CombinationSearchOutcome::None;
+    }
+    if n > MAX_COMBINATION_CANDIDATES {
+        return CombinationSearchOutcome::TooManyCandidates {
+            count: n,
+            limit: MAX_COMBINATION_CANDIDATES,
+        };
+    }
+    let amounts: Vec<i128> = entries.iter().map(|e| e.amount.mantissa).collect();
+    let ordinals: Vec<u64> = entries.iter().map(|e| e.entry_ordinal).collect();
+    let mid = n / 2;
+
+    // Enumerate half subsets with early pruning whenever partial sum > target.
+    fn enumerate_half(
+        amounts: &[i128],
+        target: i128,
+        idx: usize,
+        sum: i128,
+        mask: u32,
+        count_bits: u8,
+        out: &mut Vec<(i128, u32, u8)>,
+    ) {
+        if idx == amounts.len() {
+            out.push((sum, mask, count_bits));
+            return;
+        }
+        enumerate_half(amounts, target, idx + 1, sum, mask, count_bits, out);
+        if let Some(next_sum) = sum.checked_add(amounts[idx])
+            && next_sum <= target
+        {
+            enumerate_half(
+                amounts,
+                target,
+                idx + 1,
+                next_sum,
+                mask | (1u32 << idx),
+                count_bits + 1,
+                out,
+            );
+        }
+    }
+
+    let mut left_raw = Vec::new();
+    enumerate_half(&amounts[..mid], target, 0, 0, 0, 0, &mut left_raw);
+    let mut right_raw = Vec::new();
+    enumerate_half(&amounts[mid..], target, 0, 0, 0, 0, &mut right_raw);
+
+    // Group right half by exact sum: store total count, count of singletons
+    // (only relevant when left is empty, since total subset size must be >= 2),
+    // and up to MAX_COMBINATION_EXAMPLES representative bitmasks.
+    #[derive(Default)]
+    struct HalfBucket {
+        count_ge2: u64,
+        count_eq1: u64,
+        count_eq0: u64,
+        sample_masks: Vec<(u32, u8)>,
+    }
+
+    let mut right_map: BTreeMap<i128, HalfBucket> = BTreeMap::new();
+    for (sum, mask, bits) in right_raw {
+        let bucket = right_map.entry(sum).or_default();
+        match bits {
+            0 => bucket.count_eq0 = bucket.count_eq0.saturating_add(1),
+            1 => bucket.count_eq1 = bucket.count_eq1.saturating_add(1),
+            _ => bucket.count_ge2 = bucket.count_ge2.saturating_add(1),
+        }
+        if bucket.sample_masks.len() < MAX_COMBINATION_EXAMPLES + 1 {
+            bucket.sample_masks.push((mask, bits));
+        }
+    }
+
+    let mut total_count: u64 = 0;
+    let mut examples: Vec<Vec<u64>> = Vec::new();
+
+    for (l_sum, l_mask, l_bits) in left_raw {
+        let need = target - l_sum;
+        let Some(bucket) = right_map.get(&need) else {
+            continue;
+        };
+        let matching_here = match l_bits {
+            0 => bucket.count_ge2,
+            1 => bucket.count_eq1.saturating_add(bucket.count_ge2),
+            _ => bucket
+                .count_eq0
+                .saturating_add(bucket.count_eq1)
+                .saturating_add(bucket.count_ge2),
+        };
+        if matching_here == 0 {
+            continue;
+        }
+        total_count = total_count.saturating_add(matching_here);
+        if examples.len() < MAX_COMBINATION_EXAMPLES {
+            for &(r_mask, r_bits) in &bucket.sample_masks {
+                if usize::from(l_bits) + usize::from(r_bits) < 2 {
+                    continue;
+                }
+                let mut subset = Vec::new();
+                for (i, &ord) in ordinals[..mid].iter().enumerate() {
+                    if (l_mask & (1u32 << i)) != 0 {
+                        subset.push(ord);
+                    }
+                }
+                for (i, &ord) in ordinals[mid..].iter().enumerate() {
+                    if (r_mask & (1u32 << i)) != 0 {
+                        subset.push(ord);
+                    }
+                }
+                subset.sort_unstable();
+                if !examples.contains(&subset) {
+                    examples.push(subset);
+                    if examples.len() >= MAX_COMBINATION_EXAMPLES {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    match total_count {
+        0 => CombinationSearchOutcome::None,
+        1 => CombinationSearchOutcome::Unique {
+            entry_ordinals: examples.into_iter().next().unwrap_or_default(),
+        },
+        _ => {
+            examples.sort();
+            examples.truncate(MAX_COMBINATION_EXAMPLES);
+            CombinationSearchOutcome::Ambiguous {
+                total_count,
+                first_three: examples,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1625,5 +2270,277 @@ mod tests {
         )
         .unwrap();
         assert_eq!(unmatched[0].matched_entry_ordinal, None);
+    }
+
+    /// Acceptance test for `fa-r8zg.34`: `PersonSelected` v1 requires an exact
+    /// zero-tolerance sum across 1:1, 1:N batch, and N:1 split shapes, records
+    /// both bank and ledger texts/dates/deltas/proposer/reason, and enforces
+    /// single-use of every leg and partial leg amount.
+    #[test]
+    fn person_selected_match_needs_an_exact_sum_and_records_both_texts() {
+        let mut b_line = line(1, 12_500, 100, "ACH DEBIT ACME CHAIRS 0088");
+        b_line.side = Side::Debit;
+        b_line.counterparty = "ACME CHAIRS".into();
+
+        let mut e_leg = entry(10, 12_500, 99, "Office chairs, inv 88");
+        e_leg.side = Side::Credit;
+        e_leg.counterparty = "Acme Office Supply".into();
+
+        // Exact law refuses because the reference texts differ.
+        assert!(!pinned_bank_candidate(&b_line, &e_leg, 3).unwrap());
+
+        // 1:1 PersonSelected v1 succeeds and records both texts, dates, delta, proposer, reason.
+        let one_to_one = PersonSelectedMatch {
+            law_version: PERSON_SELECTED_LAW_VERSION,
+            bank_lines: vec![PersonSelectedBankLine::from_line(&b_line).unwrap()],
+            ledger_legs: vec![PersonSelectedLedgerLeg::from_candidate(
+                &e_leg,
+                0,
+                b_line.booking_date,
+                None,
+            )],
+            proposer: VId(501),
+            reason: "ACH debit for Acme invoice 88".into(),
+        };
+        assert_eq!(one_to_one.shape().unwrap(), PersonSelectedShape::OneToOne);
+        let oid = one_to_one.validate().unwrap();
+        let bytes = one_to_one.canonical_bytes().unwrap();
+        let decoded = PersonSelectedMatch::decode(&bytes).unwrap();
+        assert_eq!(decoded, one_to_one);
+        assert_eq!(decoded.oid().unwrap(), oid);
+        assert!(decoded.bank_lines[0].bank_text.contains("ACME CHAIRS 0088"));
+        assert!(
+            decoded.ledger_legs[0]
+                .ledger_text
+                .contains("Office chairs, inv 88")
+        );
+        assert_eq!(decoded.ledger_legs[0].date_delta_days, 1);
+
+        // Off by 1 cent is refused with exact unexplained delta (no tolerance).
+        let mut off_by_cent = one_to_one.clone();
+        off_by_cent.ledger_legs[0].matched_amount.mantissa = 12_499;
+        assert_eq!(
+            off_by_cent.validate(),
+            Err(ReconciliationError::UnexplainedResidual {
+                bank_net_mantissa: -12_500,
+                book_net_mantissa: -12_499,
+                unexplained_delta: -1,
+            })
+        );
+
+        // Blank reason refused.
+        let mut blank_reason = one_to_one.clone();
+        blank_reason.reason = "   ".into();
+        assert_eq!(
+            blank_reason.validate(),
+            Err(ReconciliationError::InvalidField("reason"))
+        );
+
+        // Unit mismatch refused.
+        let mut bad_unit = one_to_one.clone();
+        bad_unit.ledger_legs[0].leg_amount.unit = UnitId(2);
+        assert!(matches!(
+            bad_unit.validate(),
+            Err(ReconciliationError::UnitMismatch { .. })
+        ));
+
+        // 1:N batch deposit: one bank credit = exact sum of three debit receipts.
+        let batch_line = line(2, 60_000, 105, "BATCH DEPOSIT 0405");
+        let r1 = entry(21, 15_000, 104, "Receipt A");
+        let r2 = entry(22, 20_000, 104, "Receipt B");
+        let r3 = entry(23, 25_000, 105, "Receipt C");
+        let batch = PersonSelectedMatch {
+            law_version: PERSON_SELECTED_LAW_VERSION,
+            bank_lines: vec![PersonSelectedBankLine::from_line(&batch_line).unwrap()],
+            ledger_legs: vec![
+                PersonSelectedLedgerLeg::from_candidate(&r1, 0, batch_line.booking_date, None),
+                PersonSelectedLedgerLeg::from_candidate(&r2, 0, batch_line.booking_date, None),
+                PersonSelectedLedgerLeg::from_candidate(&r3, 0, batch_line.booking_date, None),
+            ],
+            proposer: VId(501),
+            reason: "Three customer checks deposited in one batch".into(),
+        };
+        assert_eq!(batch.shape().unwrap(), PersonSelectedShape::OneToManyBatch);
+        batch.validate().unwrap();
+
+        // N:1 split payment: two bank lines take stated parts of one ledger leg.
+        let split_a = line(3, 40_000, 110, "WIRE PART 1");
+        let split_b = line(4, 60_000, 111, "WIRE PART 2");
+        let big_receipt = entry(30, 100_000, 109, "Customer settlement");
+        let split = PersonSelectedMatch {
+            law_version: PERSON_SELECTED_LAW_VERSION,
+            bank_lines: vec![
+                PersonSelectedBankLine::from_line(&split_a).unwrap(),
+                PersonSelectedBankLine::from_line(&split_b).unwrap(),
+            ],
+            ledger_legs: vec![PersonSelectedLedgerLeg::from_candidate(
+                &big_receipt,
+                0,
+                split_a.booking_date,
+                Some(100_000),
+            )],
+            proposer: VId(501),
+            reason: "Customer paid 1,000.00 in two wires".into(),
+        };
+        assert_eq!(split.shape().unwrap(), PersonSelectedShape::ManyToOneSplit);
+        split.validate().unwrap();
+
+        // Claim tracker enforces single-use across all three shapes + partial legs.
+        let mut tracker = LedgerLegClaimTracker::default();
+        tracker.apply(&one_to_one).unwrap();
+        assert!(tracker.apply(&one_to_one).is_err());
+        tracker.apply(&batch).unwrap();
+        let part1 = PersonSelectedMatch {
+            law_version: PERSON_SELECTED_LAW_VERSION,
+            bank_lines: vec![PersonSelectedBankLine::from_line(&split_a).unwrap()],
+            ledger_legs: vec![PersonSelectedLedgerLeg::from_candidate(
+                &big_receipt,
+                0,
+                split_a.booking_date,
+                Some(40_000),
+            )],
+            proposer: VId(501),
+            reason: "Part 1 of split wire".into(),
+        };
+        let part2 = PersonSelectedMatch {
+            law_version: PERSON_SELECTED_LAW_VERSION,
+            bank_lines: vec![PersonSelectedBankLine::from_line(&split_b).unwrap()],
+            ledger_legs: vec![PersonSelectedLedgerLeg::from_candidate(
+                &big_receipt,
+                0,
+                split_b.booking_date,
+                Some(60_000),
+            )],
+            proposer: VId(501),
+            reason: "Part 2 of split wire".into(),
+        };
+        tracker.apply(&part1).unwrap();
+        assert_eq!(
+            tracker.remaining_leg_mantissa(big_receipt.entry_ref, 0, 100_000),
+            60_000
+        );
+        tracker.apply(&part2).unwrap();
+        assert_eq!(
+            tracker.remaining_leg_mantissa(big_receipt.entry_ref, 0, 100_000),
+            0
+        );
+        // Any further claim against the exhausted leg is refused.
+        let extra_line = line(5, 1, 112, "OVERCLAIM");
+        let overclaim = PersonSelectedMatch {
+            law_version: PERSON_SELECTED_LAW_VERSION,
+            bank_lines: vec![PersonSelectedBankLine::from_line(&extra_line).unwrap()],
+            ledger_legs: vec![PersonSelectedLedgerLeg::from_candidate(
+                &big_receipt,
+                0,
+                extra_line.booking_date,
+                Some(1),
+            )],
+            proposer: VId(501),
+            reason: "Attempt to overclaim leg".into(),
+        };
+        assert!(tracker.apply(&overclaim).is_err());
+    }
+
+    /// Acceptance test for `fa-r8zg.34`: Horowitz & Sahni meet-in-the-middle
+    /// offers a multi-leg combination ONLY when count == 1, reports the exact
+    /// count + first three examples when >= 2, matches brute force on small
+    /// sets, and asks for a narrower date window above 40 candidates.
+    #[test]
+    fn a_combination_is_offered_only_when_exactly_one_adds_up() {
+        // 1. Unique batch combination: only {10, 20, 30} sums to 60_000.
+        let deposit = line(1, 60_000, 100, "BATCH DEP");
+        let open_unique = vec![
+            entry(10, 11_000, 99, "R1"),
+            entry(20, 22_000, 99, "R2"),
+            entry(30, 27_000, 100, "R3"),
+            entry(40, 41_000, 100, "R4"),
+            entry(50, 53_000, 100, "R5"),
+        ];
+        let s1 = suggest_matches_for_unmatched_line(&deposit, &open_unique, 5).unwrap();
+        assert_eq!(
+            s1.combinations,
+            CombinationSearchOutcome::Unique {
+                entry_ordinals: vec![10, 20, 30],
+            }
+        );
+
+        // 2. Ambiguous: 4 combinations sum to 100 ({1,4}, {2,3}, {1,2,5}? let's make exact 4).
+        // Amounts: [10, 20, 30, 40, 50, 60, 70, 80, 90] -> target 100.
+        let ambig_line = line(2, 100, 100, "AMBIG");
+        let open_ambig: Vec<BookCandidateEntry> = [10, 20, 30, 40, 50, 60, 70, 80, 90]
+            .into_iter()
+            .enumerate()
+            .map(|(i, amt)| entry((i + 1) as u64, amt, 100, &format!("E{i}")))
+            .collect();
+        let s2 = suggest_matches_for_unmatched_line(&ambig_line, &open_ambig, 5).unwrap();
+        // Brute-force verify exact count of subsets of size >= 2 summing to 100.
+        let mut brute_count = 0u64;
+        for mask in 0u32..(1u32 << open_ambig.len()) {
+            if mask.count_ones() < 2 {
+                continue;
+            }
+            let sum: i128 = open_ambig
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| (mask & (1u32 << i)) != 0)
+                .map(|(_, e)| e.amount.mantissa)
+                .sum();
+            if sum == 100 {
+                brute_count += 1;
+            }
+        }
+        match s2.combinations {
+            CombinationSearchOutcome::Ambiguous {
+                total_count,
+                first_three,
+            } => {
+                assert_eq!(total_count, brute_count);
+                assert!(total_count >= 4);
+                assert_eq!(first_three.len(), 3);
+                for combo in &first_three {
+                    let sum: i128 = combo
+                        .iter()
+                        .map(|ord| {
+                            open_ambig
+                                .iter()
+                                .find(|e| e.entry_ordinal == *ord)
+                                .unwrap()
+                                .amount
+                                .mantissa
+                        })
+                        .sum();
+                    assert_eq!(sum, 100);
+                }
+            }
+            other => panic!("expected Ambiguous({brute_count}), got {other:?}"),
+        }
+
+        // 3. Exact-amount near miss with differing reference is listed with reason,
+        //    not offered as a multi-leg combination.
+        let single_diff = line(3, 50_000, 100, "ACH ACME 88");
+        let open_near = vec![entry(77, 50_000, 100, "Office chairs inv 88")];
+        let s3 = suggest_matches_for_unmatched_line(&single_diff, &open_near, 5).unwrap();
+        assert_eq!(s3.combinations, CombinationSearchOutcome::None);
+        assert_eq!(s3.exact_amount_near_misses.len(), 1);
+        assert_eq!(s3.exact_amount_near_misses[0].entry_ordinal, 77);
+        assert!(
+            s3.exact_amount_near_misses[0]
+                .rejection_reason
+                .contains("reference differs")
+        );
+
+        // 4. Above 40 open legs asks for a narrower date window instead of timing out.
+        let big_line = line(4, 10_000, 100, "BIG WINDOW");
+        let too_many: Vec<BookCandidateEntry> = (1..=41)
+            .map(|i| entry(i, i128::from(i) * 100, 100, &format!("L{i}")))
+            .collect();
+        let s4 = suggest_matches_for_unmatched_line(&big_line, &too_many, 30).unwrap();
+        assert_eq!(
+            s4.combinations,
+            CombinationSearchOutcome::TooManyCandidates {
+                count: 41,
+                limit: MAX_COMBINATION_CANDIDATES,
+            }
+        );
     }
 }

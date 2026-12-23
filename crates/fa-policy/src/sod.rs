@@ -360,10 +360,12 @@ pub fn shared_lineage(
 /// Key IDs must be [`crate::principal_key::key_id`] of the actual public
 /// key, independent of the principal name and generation.
 ///
-/// This does not promote legacy unsigned approvals to authenticated signers
-/// or replace the ordinary profile, count, principal and lineage checks.
-/// The native caller runs those checks too; this adds the exclusions that
-/// different principal names would otherwise evade.
+/// The native caller refuses an unsigned approval before this runs, so
+/// `signers` holds one element per cited approval. This does not replace the
+/// ordinary profile, count, principal and lineage checks, which the caller
+/// runs too; it adds the exclusions that different principal names would
+/// otherwise evade. It compares keys, not people: one person holding two
+/// registered keys passes.
 pub fn independent_signing_keys(
     rule: &str,
     signers: &[(VId, [u8; 32])],
@@ -1722,7 +1724,7 @@ mod tests {
                 other: PREP.principal,
             })
         );
-        // No cryptographic identity is invented for legacy unsigned records.
+        // With no approval cited there is no signer to compare.
         assert_eq!(independent_signing_keys("legacy", &[], &excluded), Ok(()));
     }
 

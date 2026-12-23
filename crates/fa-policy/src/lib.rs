@@ -46,10 +46,12 @@ pub use capability::{
     possession_digest,
 };
 pub use decision::{
-    BenefitInterval, DECISION_CARD_DOMAIN, DecisionCandidate, DecisionCard, DecisionFeature,
-    DecisionKind, DecisionPolicyRow, DecisionReason, DecisionReplayError, amounts_preserved,
-    decide_bank_match, decide_lantern_threshold, decide_register_checkpoint_cadence,
-    evaluate_decision,
+    BenefitInterval, CALIBRATED_ACTION_NAME, CitedThresholdCard, DECISION_CARD_DOMAIN,
+    DECISION_CARD_VERSION_V1, DECISION_CARD_VERSION_V2, DecisionCandidate, DecisionCard,
+    DecisionFeature, DecisionKind, DecisionPolicyRow, DecisionReason, DecisionReplayError,
+    ThresholdCitationError, amounts_preserved, decide_bank_match, decide_lantern_threshold,
+    decide_lantern_threshold_v1, decide_lantern_threshold_with_card,
+    decide_register_checkpoint_cadence, evaluate_decision,
 };
 pub use denial::Denial;
 pub use op::Op;

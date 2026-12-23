@@ -10,10 +10,12 @@
 //! over the registration statement. Generation `g` is valid from its
 //! recorded sequence until generation `g + 1`'s.
 //!
-//! Once a principal has a key, each approval it records carries a signature
-//! by its current key over [`approval_message`] of the approval's digest;
-//! the signature sits outside that digest, as Appendix A places it. A
-//! signature proves possession of the key, not that a human pressed it.
+//! Every approval carries a signature by its principal's current key over
+//! [`approval_message`] of the approval's digest, so a principal with no key
+//! cannot approve (fa-z46b); the signature sits outside that digest, as
+//! Appendix A places it. A signature proves possession of the key, not that
+//! a human pressed it, and two keys do not prove two people: nothing stops
+//! one person from registering a key under each of two names.
 //!
 //! This crate is pure: [`SignatureVerifier`] is implemented above the kernel
 //! (fa-notary's Ed25519) and passed down by the facade.
@@ -208,7 +210,7 @@ impl std::fmt::Display for KeyError {
             ),
             Self::NoKey => write!(
                 f,
-                "the approving principal has no registered signing key, so a signature has nothing to verify against"
+                "the approving principal has no registered signing key, so nothing shows who approved and the approval does not count"
             ),
             Self::Scheme(scheme) => write!(f, "signature scheme {scheme} is not Ed25519 (1)"),
             Self::NotCurrent {

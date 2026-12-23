@@ -423,7 +423,7 @@ impl Denial {
                 "obtain a capability whose ceilings name this unit".into()
             }
             Self::SelfApproval { .. } | Self::DuplicateApprover { .. } => {
-                "collect the approval from a different principal, acting as the approver: `fa approve --proposal <digest> --as <approver> --json` over this proposal digest".into()
+                "collect the approval from a different principal, acting as the approver: `fa approve --proposal <digest> --as <approver> --sign-key <key-file> --json` over this proposal digest".into()
             }
             Self::SharedSigningKey { .. } => {
                 "collect an approval signed by an independent principal's registered key (`fa approve --proposal <digest> --as <approver> --sign-key <key-file> --json`); the key must be shared with neither a preparer nor another approver, regardless of principal names or key generations".into()
