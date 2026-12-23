@@ -89,6 +89,13 @@ promotion or discard. Changing the invoice or relief contract under the same key
 refuses rather than posting another sale. Saved batch plans are also retryable
 after their successful publication.
 
+The number belongs to the revenue entry, and the book takes it once, whoever
+enters it. To enter a reversed invoice again, name its reversal with
+`--after-reversal <entry>`. The disposals are entries of their own and stay in
+the books until each is reversed, so the command is refused while one from an
+earlier entry of the invoice still stands, and the refusal names the
+`fa reverse` command for each. Otherwise the same goods would leave stock twice.
+
 The executable regression scenarios are in
 `crates/fa-cli/tests/cli/lot_disposal/invoice.rs`.
 

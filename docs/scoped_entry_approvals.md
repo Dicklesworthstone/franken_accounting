@@ -31,8 +31,9 @@ fa approve --review - --digest <review_digest> \
   --book ./book --json < adjustment.review
 ```
 
-The signing key must be the reviewer's registered current key. A principal with
-a registered key cannot substitute an unsigned approval. The native preflight
+The signing key must be the reviewer's registered current key. A reviewer with
+no registered key cannot approve, and an unsigned approval is refused with
+`FA-REF-205`. The native preflight
 checks current issuance, scope and amount authority before the CLI reads the
 signing-key file; the approval transaction checks them again before publication.
 Complete review hex may also be passed directly to `--review`.

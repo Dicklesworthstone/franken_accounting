@@ -41,10 +41,14 @@ fa cash-policy define --file policy.json --policy-version 1 --from 2026-01-01 \
 
 Give the exact saved review and its independently retained digest to the two
 reviewers. Each must be a distinct Human, separate from the preparer, with
-whole-book approval authority. If a reviewer has a registered key, the
-approval must use that key:
+whole-book approval authority. Each approval is signed with that reviewer's own
+registered key. A reviewer who has none makes and registers one first:
 
 ```bash
+fa principal key new --out controller-a.key
+fa principal key add --sign-key controller-a.key \
+  --token controller-a.token --book ./book --json
+
 fa approve --proposal <proposal_digest> \
   --token controller-a.token --sign-key controller-a.key --book ./book --json
 

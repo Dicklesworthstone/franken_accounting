@@ -938,7 +938,8 @@ Steps, with verb names as registered at 8196f5e40. The harness's verb table is c
      - `fa period soft-close`;
      - `fa period close --reason … --yes`;
      - `fa period lock --plan … --approval <vid>`, where the vid is printed by `fa approve --proposal
-       <digest> --as <another principal>`.
+       <digest> --sign-key <key file> --as <another principal>`. Every approver first registers a key
+       (`fa principal key new`, `fa principal key add`; fa-z46b).
    - **Refusals are observations.** Each is captured with its exit code and refusal id. The expected exit
      comes from `registries/refusal_catalog.toml`: `FA-REF-008/010/011/012` are `exit = "safety"` (7),
      and `FA-REF-080/086` are `exit = "refusal"` (3).
@@ -948,7 +949,8 @@ Steps, with verb names as registered at 8196f5e40. The harness's verb table is c
    - `fa statement balance-sheet --for <p> --certify`;
    - `fa statement issue --certificate C:<oid> --for <p> --issued-to sec --document <filing stub>
      --dry-run`;
-   - `fa approve --proposal <digest> --as <non-planner>`, which prints an approval vid;
+   - `fa approve --proposal <digest> --sign-key <key file> --as <non-planner>`, which prints an approval
+     vid;
    - `fa statement issue --plan <file> --approval <vid>`.
 
    The period is then closed or locked.
