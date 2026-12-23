@@ -990,19 +990,23 @@ fn derive<V: Vfs + Clone>(
         (!ids.is_empty()).then_some(ids.as_slice()),
     ) {
         Ok(outcome) => outcome,
-        // `fa gl lots` also lists goods acquired since, so the shortage names
-        // the date it holds for.
+        // `fa gl lots` also lists goods acquired since and goods held under
+        // other dimensions, so the shortage says for what it holds. Whether
+        // there are such goods is not said: a confined preparer may not know.
         Err(LotError::OverRelief {
             requested,
             open_quantity,
         }) => {
             let amount = |mantissa| Amount::new(basis.quantity.unit, mantissa).render(&book.units);
-            return Ok(Err(invalid(format!(
-                "over-relief refused: requested {}, but only {} is open on {}; goods acquired after that date do not count",
+            let mut refusal = invalid(format!(
+                "over-relief refused: requested {}, but only {} is open on {}; goods acquired after that date, or held under other dimensions than the disposal names, do not count",
                 amount(requested),
                 amount(open_quantity),
                 effective.render(),
-            ))));
+            ));
+            refusal.fix = "`fa gl lots --account <code>` lists the lots, each with its open quantity and its dimensions; ask for no more than is open, and name the lots' own dimensions with --dimension"
+                .to_string();
+            return Ok(Err(refusal));
         }
         Err(error) => return Ok(Err(invalid(error))),
     };
