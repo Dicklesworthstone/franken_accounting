@@ -422,6 +422,22 @@ impl ReadScope<'_> {
         }))
     }
 
+    /// The entry whose digest a ledger line, a certificate or a refusal
+    /// prints. Finding it reads the whole book, so a narrower capability is
+    /// refused before anything is read.
+    pub fn entry_by_digest(&self, digest: &[u8; 32]) -> Outcome<Option<VId>> {
+        if let Err(refusal) = self.admit_current_source()? {
+            return Ok(Err(refusal));
+        }
+        let at = match self.admit_whole_book(None)? {
+            Ok(at) => at,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        with_store!(&self.book.store, core => core.query(&self.purposes, |db, _| {
+            Ok(Ok(fa_journal::post::entry_by_digest_at(db, digest, at)?))
+        }))
+    }
+
     /// Which of `vids` are recorded and still in force: no standing Reversal
     /// takes them back.
     pub fn standing_entries(&self, vids: &[VId]) -> Outcome<Vec<VId>> {

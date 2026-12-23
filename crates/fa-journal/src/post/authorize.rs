@@ -744,6 +744,25 @@ pub fn read_entry_at<V: asupersync::fs::Vfs + Clone>(
         .transpose()
 }
 
+/// The entry a report cites. Ledgers, certificates and refusals name an entry
+/// by its digest, because the digest is what they can prove; this leads back
+/// to the entry itself. There is no index over digests, so every entry
+/// recorded up to `seq` is read.
+pub fn entry_by_digest_at<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    digest: &[u8; 32],
+    seq: CommitSeq,
+) -> Result<Option<VId>, KernelError> {
+    for row in crate::op_witness::vertices_at(db, seq)? {
+        if row.labels.contains(&label::ENTRY)
+            && crate::entry_storage::decode_at(db, &row, seq)?.entry_digest == *digest
+        {
+            return Ok(Some(row.vid));
+        }
+    }
+    Ok(None)
+}
+
 /// Decode an entry row bound to its mirrors (CobaltGull 3610): the payload
 /// must agree with the `_fa_effective_day` mirror on the row and, leg by
 /// leg, with each leg vertex's `account_ref` mirror, with no mirror past

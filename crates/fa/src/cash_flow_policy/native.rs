@@ -16,6 +16,19 @@ struct Group {
     legs: Vec<u32>,
 }
 
+/// The policy's rules do not settle one cash line. The refusal opens the entry
+/// and says which decision it waits for.
+fn undecided(digest: &[u8; 32], ordinal: u32, unit: u32) -> Refusal {
+    let entry = fa_journal::evidence::hex(digest);
+    let mut refusal = invalid(format!(
+        "cash entry {entry} leg {ordinal} unit {unit} has mixed, unmapped or non-transfer counterparts; an explicit decision is required",
+    ));
+    refusal.fix = format!(
+        "`fa entry show {entry}` shows the entry. Give each of its other accounts a rule in `account_rules`, or class this whole cash line under `overrides` with entry_digest {entry} and leg_index {ordinal}"
+    );
+    refusal
+}
+
 pub(super) struct Resolved {
     pub policy: CashFlowPolicy,
     pub definition: CashFlowDefinition,
@@ -128,10 +141,7 @@ pub(super) fn resolve<V: Vfs + Clone, B: Vfs + Clone>(
                 if decisions.len() % 256 == 0 { query.checkpoint().map_err(BookError::Context)?; }
                 let (activity, basis) = match overrides.remove(&(digest, ordinal)) {
                     Some(activity) => (activity, CashFlowDecisionBasis::ExplicitOverride),
-                    None => inherited.ok_or_else(|| invalid(format!(
-                        "cash entry {} leg {ordinal} unit {unit} has mixed, unmapped or non-transfer counterparts; an explicit decision is required",
-                        digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
-                    )))?,
+                    None => inherited.ok_or_else(|| undecided(&digest, ordinal, unit))?,
                 };
                 decisions.push(CashFlowPolicyDecision { entry_digest: digest, leg_index: ordinal, activity, basis });
             }

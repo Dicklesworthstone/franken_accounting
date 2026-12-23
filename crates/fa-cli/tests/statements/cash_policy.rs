@@ -523,6 +523,69 @@ fn named_cash_policy_keeps_both_times_and_retained_proofs_after_later_versions()
     ok(&fixture.book, &["verify", "projections"]);
 }
 
+/// One cash line that pays two activities is not settled by account rules. The
+/// refusal and the ledger both cite its entry by digest, and `fa entry show`
+/// opens it from there (bead fa-b8u5).
+#[test]
+fn an_unsettled_cash_line_is_named_by_a_digest_that_entry_show_opens() {
+    let fixture = Fixture::new();
+    let plan = review(&fixture, 1, "2026-01-01", "cash-v1", "operating");
+    activate(&fixture, &plan);
+    let intent = write(
+        &fixture,
+        "two-activities.json",
+        r#"{"idempotency_key":"two-activities","effective_date":"2026-03-20","legs":[{"side":"debit","account":"3000","amount":"10.00 USD"},{"side":"debit","account":"6000","amount":"2.00 USD"},{"side":"credit","account":"1000","amount":"12.00 USD"}]}"#,
+    );
+    let posted = ok(
+        &fixture.book,
+        &[
+            "post",
+            "--intent",
+            intent.to_str().unwrap(),
+            "--evidence",
+            &fixture.evidence,
+        ],
+    );
+    let vid = text(event(&posted, "posted"), "vid");
+
+    let ledger = ok(
+        &fixture.book,
+        &[
+            "gl",
+            "detail",
+            "--account",
+            "1000",
+            "--from",
+            "2026-03-20",
+            "--to",
+            "2026-03-20",
+        ],
+    );
+    let digest = text(&array(data(&ledger[0]), "lines")[0], "entry_digest");
+    let shown = ok(&fixture.book, &["entry", "show", digest]);
+    let by_vid = ok(&fixture.book, &["entry", "show", vid]);
+    assert_eq!(data(&shown[0]), data(&by_vid[0]));
+    assert_eq!(text(data(&shown[0]), "vid"), vid);
+
+    let (exit, events, stderr) = run(&fixture.book, &report_args());
+    assert_eq!(exit, 2, "{events:?}\n{stderr}");
+    let refusal = data(&events[0]).get("refusal").unwrap();
+    assert_eq!(text(refusal, "code"), "FA-REF-100");
+    let fix = refusal.get("fix").unwrap();
+    assert_eq!(text(fix, "command"), format!("fa entry show {digest}"));
+    assert!(text(fix, "text").contains("leg_index 2"), "{fix:?}");
+
+    // A digest of no entry is an answer. A word that is no digest is a usage
+    // error that says what is accepted.
+    let unknown = "ab".repeat(32);
+    let absent = ok(&fixture.book, &["entry", "show", &unknown]);
+    assert_eq!(data(&absent[0]).get("found"), Some(&Json::Bool(false)));
+    assert_eq!(text(data(&absent[0]), "vid"), unknown);
+    let (exit, events, _) = run(&fixture.book, &["entry", "show", &"xy".repeat(32)]);
+    assert_eq!(exit, 2);
+    assert!(text(data(&events[0]), "message").contains("64-hex entry_digest"));
+}
+
 #[test]
 fn named_indirect_cash_reconciles_each_currency_and_refuses_classification_overrides() {
     let fixture = Fixture::new();

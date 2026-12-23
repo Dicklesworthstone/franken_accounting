@@ -101,6 +101,20 @@ flow. Named indirect mode refuses rule, account, split or override fields in
 that file; named direct mode refuses `--policy` entirely. Existing ad-hoc
 `gl cash-flow --policy ...` workflows remain available.
 
+## Entries that the account rules do not settle
+
+A cash line is classified by the accounts on the other side of its entry. If
+one of them has no rule, or if they belong to different activities, the report
+is refused. The refusal names the entry by its digest, and
+`fa entry show <entry_digest>` shows it.
+
+- For an account without a rule, activate a later policy version that has one.
+- `overrides` classes a whole cash line under one activity.
+- A loan payment that covers principal and interest in one cash line cannot be
+  divided under an approved policy yet (`fa-b8u5`). Until then, either post
+  principal and interest as two entries, or use an ad-hoc `splits` policy,
+  which must divide every cash line of the selected interval.
+
 ## Historical selection and evidence
 
 Every later version of a name must have a greater version number and a later

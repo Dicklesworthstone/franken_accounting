@@ -634,7 +634,12 @@ pub(super) fn recover_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// capability alone grants visibility of the resulting complete entry.
 enum EntrySelector<'a> {
     Vid(&'a str, VId),
-    PostingKey { principal: VId, key: &'a str },
+    /// The digest that ledger lines, certificates and refusals print.
+    Digest(&'a str, [u8; 32]),
+    PostingKey {
+        principal: VId,
+        key: &'a str,
+    },
 }
 
 pub(super) fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
@@ -663,19 +668,26 @@ pub(super) fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     key,
                 }
             } else {
-                let vid_s = args.positional.get(2).ok_or_else(|| {
+                let named = args.positional.get(2).ok_or_else(|| {
                     usage(
-                        "entry show needs a vid (32 hex)",
+                        "entry show needs an entry: its vid (32 hex) or its entry_digest (64 hex)",
                         "fa entry show <vid> --book <dir>",
                     )
                 })?;
-                let vid = u128::from_str_radix(vid_s, 16).map_err(|_| {
+                let neither = || {
                     usage(
-                        format!("`{vid_s}` is not a 32-hex vid"),
-                        "use the `vid` from the posted event",
+                        format!("`{named}` is neither a 32-hex vid nor a 64-hex entry_digest"),
+                        "use the `vid` from the posted event, or the `entry_digest` a ledger line or certificate prints",
                     )
-                })?;
-                EntrySelector::Vid(vid_s, VId(vid))
+                };
+                if named.len() == 64 {
+                    let digest =
+                        crate::document::hex32(named, "entry_digest").map_err(|_| neither())?;
+                    EntrySelector::Digest(named, digest)
+                } else {
+                    let vid = u128::from_str_radix(named, 16).map_err(|_| neither())?;
+                    EntrySelector::Vid(named, VId(vid))
+                }
             };
             let who = ctx.principal(args);
             let capability = ctx.capability(args, &["read"])?;
@@ -695,7 +707,7 @@ pub(super) fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         scoped_entry =
                             Some(book.read_entry_scoped_at_head(who, &capability, vid)??);
                     }
-                    EntrySelector::Vid(_, _) => {
+                    EntrySelector::Vid(..) | EntrySelector::Digest(..) => {
                         book.read_scope(who, &capability)??
                             .admit_whole_book(None)??;
                     }
@@ -715,6 +727,16 @@ pub(super) fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                             .read_entry(vid, None)??,
                     },
                 ),
+                EntrySelector::Digest(text, digest) => {
+                    let scope = book.read_scope(who, &capability)??;
+                    match scope.entry_by_digest(&digest)?? {
+                        Some(vid) => {
+                            canonical_vid = format!("{:032x}", vid.0);
+                            (canonical_vid.as_str(), scope.read_entry(vid, None)??)
+                        }
+                        None => (text, None),
+                    }
+                }
                 EntrySelector::PostingKey { .. } => {
                     let Some((vid, entry, at)) = keyed_entry else {
                         out.event(

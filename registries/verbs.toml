@@ -995,14 +995,14 @@ example = "fa recover projections --dry-run --book ./books/myco --json"
 
 [[verb]]
 name = "entry"
-summary = "Read a committed entry by vid, or recover a visible monetary posting by its original principal and key."
+summary = "Read a committed entry by its vid or its entry_digest, or recover a visible monetary posting by its original principal and key."
 writes = false
 subcommands = ["show", "lookup"]
 flags = []
 switches = []
 events = ["entry", "entry_lookup_unknown"]
 exits = [0, 2, 4, 5, 7]
-usage = ["entry show <vid-hex>", "entry lookup <original-posting-principal> <idempotency-key>   (read at HEAD using the current reader's capability after grant rotation. Returns the verified entry, original recorded_at and legs for a visible Original, Adjusting, Pending, Reversal, Replacement or Resolution. Corrections and hold resolutions use their checked single-entry outcome claim. The two entries of an atomic correction have distinct keys. An unavailable claim for a legacy target-derived entry, a batch outcome key or an inaccessible posting yields entry_lookup_unknown. Unknown is never evidence that a retry is safe.)"]
+usage = ["entry show <vid|entry_digest>   (the 32-hex vid a post returns, or the 64-hex entry_digest that ledger lines, certificates and refusals print; a digest is searched for in the whole book, so it needs whole-book read)", "entry lookup <original-posting-principal> <idempotency-key>   (read at HEAD using the current reader's capability after grant rotation. Returns the verified entry, original recorded_at and legs for a visible Original, Adjusting, Pending, Reversal, Replacement or Resolution. Corrections and hold resolutions use their checked single-entry outcome claim. The two entries of an atomic correction have distinct keys. An unavailable claim for a legacy target-derived entry, a batch outcome key or an inaccessible posting yields entry_lookup_unknown. Unknown is never evidence that a retry is safe.)"]
 example = "fa entry show 3f2a… --book ./books/myco --json"
 
 [[verb]]
@@ -6064,7 +6064,7 @@ subcommands = ["show"]
 positionals = ["vid"]
 required = ["vid"]
 dont = ["Don't treat `found: false` as an error: the entry is not in this book; every other field is null."]
-mistakes = ["Passing an `entry_digest` or an `oid` as `vid` (it is the 32-hex vertex id a post result returns)."]
+mistakes = ["Passing an `oid` as `vid`: it is the 32-hex vertex id a post result returns, or the 64-hex `entry_digest` a ledger line prints. A document's `oid` names no entry."]
 
 # ---- fa.time ----------------------------------------------------------------
 

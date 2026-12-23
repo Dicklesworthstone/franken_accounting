@@ -90,7 +90,7 @@ pub(crate) use authorize::{
     checked_entry, checked_entry_staged, entry_of, proposal_write_refusal, recorded_or_conflict,
     reversal_source_in_scope,
 };
-pub use authorize::{BatchMember, read_entry, read_entry_at};
+pub use authorize::{BatchMember, entry_by_digest_at, read_entry, read_entry_at};
 pub(crate) use lineage::{
     exact_side_swap, prepare_replacement_pair, prepare_replacement_pair_admitted,
 };

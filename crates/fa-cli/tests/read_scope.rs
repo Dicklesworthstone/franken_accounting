@@ -312,6 +312,18 @@ fn scoped_tokens_read_inside_their_caveats_and_are_refused_outside_them() {
     // that single entry, and remain refused along with other broad reads.
     let entry = f.ok(&["--token", &march, "entry", "show", &march_vid]);
     assert_eq!(data(&entry), data(&f.ok(&["entry", "show", &march_vid])));
+    // An entry's digest opens the same entry, but finding it searches the
+    // whole book, and that is more than this reader may see.
+    let march_digest = text(data(&entry), "entry_digest");
+    assert_eq!(
+        data(&entry),
+        data(&f.ok(&["entry", "show", march_digest])),
+        "the digest names the same entry"
+    );
+    f.out_of_scope(
+        &["--token", &march, "entry", "show", march_digest],
+        "`periods`",
+    );
     let april_vid = text(data(&f.april), "vid");
     assert_entry_absent(
         &f.ok(&["--token", &march, "entry", "show", april_vid]),
