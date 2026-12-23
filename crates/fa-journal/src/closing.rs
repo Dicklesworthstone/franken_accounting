@@ -201,8 +201,11 @@ pub struct YearEndCloseVerification {
 }
 
 impl YearEndCloseVerification {
+    /// The latest Closing reproduces and left the nominal balances at zero. A
+    /// year without a Closing is green only while it has nothing to close: the
+    /// close itself publishes no entry for such a year (`closing_noop`).
     pub fn is_green(&self) -> bool {
-        self.nominal_zero_at_close == Some(true)
+        self.nominal_zero_at_close.unwrap_or(!self.needs_reclose)
     }
 }
 
@@ -215,7 +218,7 @@ pub struct YearEndCloseCheckpoint {
     fiscal_year: i32,
     base_unit: UnitId,
     known_at: CommitSeq,
-    latest_close: ClosingRecord,
+    latest_close: Option<ClosingRecord>,
     source_digest: [u8; 32],
     review_basis: [u8; 32],
 }
@@ -233,8 +236,17 @@ impl YearEndCloseCheckpoint {
         self.known_at
     }
 
-    pub fn latest_close(&self) -> &ClosingRecord {
-        &self.latest_close
+    /// `None` when the year never had a nominal balance to close.
+    pub fn latest_close(&self) -> Option<&ClosingRecord> {
+        self.latest_close.as_ref()
+    }
+
+    /// The native subject of a completed verification: the latest Closing, or
+    /// the authentic Book when the year needed none. No Entry is invented.
+    pub(crate) fn effect(&self) -> VId {
+        self.latest_close
+            .as_ref()
+            .map_or_else(crate::rows::book_root, |close| close.entry_ref.vid)
     }
 
     /// Commits source entry identities, routes, chart and closing-period
@@ -1863,14 +1875,11 @@ pub(crate) fn year_end_close_checkpoint_at<V: Vfs + Clone>(
             "the fiscal year needs a verified Closing or reclose before its close task can complete",
         )));
     }
-    let Some(latest_close) = verification.latest_close else {
-        return Ok(Err(unsupported("the fiscal year has no verified Closing")));
-    };
     Ok(Ok(YearEndCloseCheckpoint {
         fiscal_year,
         base_unit: verification.base_unit,
         known_at: at,
-        latest_close,
+        latest_close: verification.latest_close,
         source_digest: basis.source_digest,
         review_basis,
     }))

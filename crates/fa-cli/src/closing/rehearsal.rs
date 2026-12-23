@@ -399,10 +399,12 @@ pub(crate) fn render(
                             ("verified_at", Json::Int(i128::from(verified_at.0))),
                             (
                                 "latest_close",
-                                obj(vec![
-                                    ("vid", s(format!("{:032x}", latest_close.vid.0))),
-                                    ("digest", s(hex(&latest_close.entry_digest))),
-                                ]),
+                                latest_close.as_ref().map_or(Json::Null, |close| {
+                                    obj(vec![
+                                        ("vid", s(format!("{:032x}", close.vid.0))),
+                                        ("digest", s(hex(&close.entry_digest))),
+                                    ])
+                                }),
                             ),
                             ("source_digest", s(hex(source_digest))),
                             ("review_basis", s(hex(review_basis))),

@@ -170,6 +170,58 @@ fn closing_checkpoint_cli_rehearses_then_locks_with_original_native_approval() {
     assert_eq!(run(&f.book, &["verify", "close", "FY2026"]).0, 8);
 }
 
+/// A first year with only paid-in capital: `closing_noop` posts nothing, and
+/// the verification and the checklist then finish without a closing entry.
+#[test]
+fn a_company_without_income_or_expense_verifies_and_finishes_its_year() {
+    let f = Fixture::new(true);
+    f.post("capital", "1000", "3000", "500.00");
+    let before = head(&f.book);
+    assert_eq!(text(&f.close_now("dormant"), "event"), "closing_noop");
+    assert_eq!(head(&f.book), before);
+    let verified = ok(&f.book, &["verify", "close", "FY2026"]);
+    assert_eq!(text(&verified, "event"), "close_verified");
+    assert_eq!(get(&verified, "latest_close"), &Json::Null);
+    assert_eq!(get(&verified, "nominal_zero_at_close"), &Json::Null);
+    assert_eq!(get(&verified, "needs_reclose"), &Json::Bool(false));
+
+    start(&f, "dormant", "close");
+    let rehearsed = ok(&f.book, &["close", "dry-run", "--run", "dormant"]);
+    let verification = task(&rehearsed, "verify");
+    assert_eq!(text(verification, "state"), "year-end-verified");
+    assert_eq!(
+        get(get(verification, "verification"), "latest_close"),
+        &Json::Null
+    );
+    let run_tasks = [
+        "close", "run", "--run", "dormant", "--as", CONTROLLER, "--yes",
+    ];
+    let progress = ok(&f.book, &run_tasks);
+    assert_eq!(text(&progress, "state"), "transition-required");
+    let path = f.dir.join("dormant.plan").display().to_string();
+    let finish = ["close", "step", "--run", "dormant", "--task", "finish"];
+    let mut plan = finish.to_vec();
+    plan.extend([
+        "--key",
+        "dormant-finish",
+        "--reason",
+        "AuditComplete",
+        "--dry-run",
+        "--plan-out",
+        &path,
+        "--as",
+        CONTROLLER,
+    ]);
+    ok(&f.book, &plan);
+    let mut commit = finish.to_vec();
+    commit.extend(["--plan", &path, "--as", CONTROLLER, "--yes"]);
+    let finished = ok(&f.book, &commit);
+    assert_eq!(get(get(&finished, "run"), "complete"), &Json::Bool(true));
+
+    f.post("first-sale", "1000", "4000", "1.00");
+    assert_eq!(run(&f.book, &["verify", "close", "FY2026"]).0, 8);
+}
+
 #[test]
 fn closing_checkpoint_cli_rejects_net_zero_source_changes_before_terminal_plan() {
     let f = Fixture::new(true);
@@ -253,6 +305,7 @@ fn closing_checkpoint_cli_rejects_ambiguous_or_unclosed_checks_without_publicati
         );
         assert_eq!(head(&f.book), before);
     }
+    f.post("unclosed-sale", "1000", "4000", "5.00");
     start(&f, "missing-close", "close");
     let before = head(&f.book);
     assert_ne!(

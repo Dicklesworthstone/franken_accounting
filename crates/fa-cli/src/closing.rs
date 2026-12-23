@@ -1104,10 +1104,13 @@ pub(crate) fn verify_close(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             )),
         });
     }
-    ctx.out.event(
-        "close_verified",
-        fields,
-        &format!("FY{year}: nominal native and functional balances were zero at the last close and remain zero"),
-    );
+    let human = if verification.latest_close.is_some() {
+        format!(
+            "FY{year}: nominal native and functional balances were zero at the last close and remain zero"
+        )
+    } else {
+        format!("FY{year}: no income or expense balance to close, so no closing entry was needed")
+    };
+    ctx.out.event("close_verified", fields, &human);
     Ok(())
 }

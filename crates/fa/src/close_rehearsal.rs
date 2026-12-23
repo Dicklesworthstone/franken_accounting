@@ -57,11 +57,12 @@ pub enum CloseTaskRehearsalOutcome {
     /// The original Closing and the complete current fiscal-year basis
     /// verified after every preceding hypothetical monetary task. This read
     /// publishes neither a trunk receipt nor a hypothetical journal entry.
+    /// A year that never had a balance to close has no `latest_close`.
     VerifiedYearEndClose {
         fiscal_year: i32,
         base_unit: u32,
         verified_at: CommitSeq,
-        latest_close: EntryRef,
+        latest_close: Option<EntryRef>,
         source_digest: [u8; 32],
         review_basis: [u8; 32],
     },
@@ -997,8 +998,14 @@ impl CloseRunRehearsal {
                         source_digest,
                         review_basis,
                     } => {
-                        w.u8(3).i32(*fiscal_year).u32(*base_unit).u64(verified_at.0);
-                        latest_close.encode(w);
+                        // Tag 7 is tag 3 without the Closing reference.
+                        w.u8(if latest_close.is_some() { 3 } else { 7 })
+                            .i32(*fiscal_year)
+                            .u32(*base_unit)
+                            .u64(verified_at.0);
+                        if let Some(close) = latest_close {
+                            close.encode(w);
+                        }
                         w.fixed(source_digest);
                         w.fixed(review_basis);
                     }
@@ -1721,7 +1728,7 @@ impl Book {
                         fiscal_year: *fiscal_year,
                         base_unit: verified.base_unit().0,
                         verified_at: verified.known_at(),
-                        latest_close: verified.latest_close().entry_ref,
+                        latest_close: verified.latest_close().map(|close| close.entry_ref),
                         source_digest: *verified.source_digest(),
                         review_basis: *verified.review_basis(),
                     }

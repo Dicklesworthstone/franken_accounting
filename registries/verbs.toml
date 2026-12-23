@@ -6522,7 +6522,7 @@ fields = ["fiscal_year:int","period:string","known_at:seq","latest_close:hex?","
 [[event]]
 name = "close_verified"
 book = true
-doc = "Verification refolded native and retained functional nominal balances at the latest Closing and at the selected prefix. Success requires nominal_zero_at_close=true in both bases and needs_reclose=false. Missing closing evidence, invalid closing balances or later native or functional residuals instead produce an exit-8 verification error carrying the same detail."
+doc = "Verification refolded native and retained functional nominal balances at the latest Closing and at the selected prefix. Success requires nominal_zero_at_close=true in both bases and needs_reclose=false. A year that never had an income or expense balance to close (closing_noop) also verifies, with latest_close and nominal_zero_at_close null. A balance without a Closing, invalid closing balances or later native or functional residuals instead produce an exit-8 verification error carrying the same detail."
 fields = ["fiscal_year:int","known_at:seq","base_unit:string","valuation_basis:string","latest_close:hex?","last_closed_at:seq?","nominal_zero_at_close:bool?","needs_reclose:bool","residuals:[closing_residual]"]
 
 [[event]]
@@ -6650,8 +6650,8 @@ fields = ["instrument:hex","code:string","account:hex","unit_id:int","manifest_o
 
 [[shape]]
 name = "close_year_end_verification"
-doc = "A hypothetical read of the complete fiscal year: the latest intrinsic Closing reproduces and native and functional residuals are zero. source_digest binds the exact checked basis; review_basis binds the same content and contribution order without monetary sequence coordinates translated in scratch after metadata publication. This is not a trunk completion receipt."
-fields = ["fiscal_year:int","base_unit:int","verified_at:seq","latest_close:draft_entry_ref","source_digest:hex","review_basis:hex"]
+doc = "A hypothetical read of the complete fiscal year: the latest intrinsic Closing reproduces and native and functional residuals are zero; latest_close is null when the year never had a balance to close. source_digest binds the exact checked basis; review_basis binds the same content and contribution order without monetary sequence coordinates translated in scratch after metadata publication. This is not a trunk completion receipt."
+fields = ["fiscal_year:int","base_unit:int","verified_at:seq","latest_close:draft_entry_ref?","source_digest:hex","review_basis:hex"]
 
 [[event]]
 name = "close_run_progress"

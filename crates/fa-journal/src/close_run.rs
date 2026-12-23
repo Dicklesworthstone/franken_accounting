@@ -1913,8 +1913,10 @@ fn verify_effect<V: Vfs + Clone>(
                 ))
             })?;
         if Some(*verified.source_digest()) != checkpoint
-            || verified.latest_close().entry_ref.vid != effect
-            || verified.latest_close().recorded_at >= seq
+            || verified.effect() != effect
+            || verified
+                .latest_close()
+                .is_some_and(|close| close.recorded_at >= seq)
         {
             return Err(corrupt(
                 "verification receipt does not reproduce its original closing entry and source basis",
@@ -2439,7 +2441,7 @@ impl TaskVerification {
 
     fn effect(&self) -> VId {
         match self {
-            Self::YearEnd(checkpoint) => checkpoint.latest_close().entry_ref.vid,
+            Self::YearEnd(checkpoint) => checkpoint.effect(),
             Self::Bank(checkpoint) => checkpoint.attestation().vid,
             Self::BankCoverage(_) => crate::rows::book_root(),
             Self::Statement(checkpoint) => checkpoint.issuance().control_entry,
@@ -2569,7 +2571,7 @@ impl TaskCompletion {
             ) => {
                 if verification.fiscal_year() != *fiscal_year
                     || verification.known_at() != db.frontier()?
-                    || verification.latest_close().entry_ref.vid != effect
+                    || verification.effect() != effect
                 {
                     return Ok(Err(stale_checkpoint(&body.id)));
                 }

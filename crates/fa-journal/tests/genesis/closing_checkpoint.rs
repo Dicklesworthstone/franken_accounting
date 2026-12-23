@@ -114,6 +114,8 @@ fn closing_checkpoint_requires_a_real_current_close_and_publishes_atomically() {
     let (mut h, _) = year_end_close_fixture();
     let definition = declaration(&h, "year-end");
     start(&mut h, &definition).unwrap();
+    h.post(h.request(h.invoice(20_000, b"checkpoint-source"), &["post"]))
+        .unwrap();
     let before = h.db.frontier().unwrap();
     let request = task_request(&h);
     assert!(step(&mut h, "year-end", "verify", request).is_err());
@@ -125,8 +127,6 @@ fn closing_checkpoint_requires_a_real_current_close_and_publishes_atomically() {
             .all(|task| task.completion.is_none())
     );
 
-    h.post(h.request(h.invoice(20_000, b"checkpoint-source"), &["post"]))
-        .unwrap();
     let closing = close(&mut h, b"checkpoint-closing");
     let before = h.db.frontier().unwrap();
     let verified = fa_journal::closing::verify_year_end_close_checkpoint(
@@ -139,7 +139,7 @@ fn closing_checkpoint_requires_a_real_current_close_and_publishes_atomically() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(verified.latest_close().entry_ref, closing);
+    assert_eq!(verified.latest_close().unwrap().entry_ref, closing);
     assert!(
         !year_end_close_verify(&h, None).residuals.is_empty(),
         "valid zero-valued cells remain useful public report rows"
@@ -207,6 +207,60 @@ fn closing_checkpoint_requires_a_real_current_close_and_publishes_atomically() {
         completed.receipt
     );
     assert_eq!(h.db.frontier().unwrap(), before);
+}
+
+/// A dormant company, or a first year with nothing but paid-in capital: the
+/// close publishes no entry, so neither the verification nor the checklist may
+/// ask for one. Activity that arrives later still makes the receipt stale.
+#[test]
+fn a_year_with_nothing_to_close_is_verified_without_a_closing_entry() {
+    let (mut h, _) = year_end_close_fixture();
+    assert!(year_end_close_prepare(&h).is_noop());
+    let checked = year_end_close_verify(&h, None);
+    assert!(checked.is_green() && !checked.needs_reclose);
+    assert_eq!(
+        (checked.latest_close, checked.nominal_zero_at_close),
+        (None, None)
+    );
+    let definition = declaration(&h, "dormant");
+    start(&mut h, &definition).unwrap();
+    let request = task_request(&h);
+    let completed = step(&mut h, "dormant", "verify", request).unwrap();
+    assert_eq!(completed.receipt.effect, fa_journal::rows::book_root());
+
+    let late = h
+        .post(h.request(h.invoice(700, b"dormant-first-sale"), &["post"]))
+        .unwrap();
+    assert!(!year_end_close_verify(&h, None).is_green());
+    assert_eq!(
+        plan(&h, "dormant").unwrap_err().code,
+        fa_journal::refusal::code::PLAN_INVALIDATED
+    );
+    assert_eq!(
+        status(&h, "dormant").tasks[0].completion.as_ref(),
+        Some(&completed.receipt),
+        "the receipt still reproduces at its own prefix"
+    );
+
+    // Reversed in full, the year has nothing to close once more.
+    h.post(h.request(
+        h.reversal_of_entry(late.entry_ref(), b"dormant-undo"),
+        &["post"],
+    ))
+    .unwrap();
+    assert!(year_end_close_prepare(&h).is_noop());
+    let definition = declaration(&h, "dormant-again");
+    start(&mut h, &definition).unwrap();
+    let request = task_request(&h);
+    step(&mut h, "dormant-again", "verify", request).unwrap();
+    let mut request = task_request(&h);
+    request.transition_plan = Some(plan(&h, "dormant-again").unwrap());
+    assert!(
+        step(&mut h, "dormant-again", "finish", request)
+            .unwrap()
+            .run
+            .complete
+    );
 }
 
 #[test]
