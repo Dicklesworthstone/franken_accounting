@@ -31,6 +31,7 @@ pub mod close_run;
 pub mod closing;
 pub mod commodity;
 pub mod deposit;
+pub mod document_claim;
 pub mod entry;
 pub mod erasable;
 pub mod fx_settlement;
@@ -44,6 +45,7 @@ pub mod mirrors;
 pub mod obligation;
 pub mod proportional;
 pub mod rea;
+pub mod reader_closure;
 pub mod revaluation;
 pub mod service_recognition;
 pub mod symbols;
@@ -55,7 +57,11 @@ pub use account::AccountType;
 pub use application::{
     ApplicationDifference, ApplicationDifferenceKind, ApplicationDirection, ApplicationTerms,
 };
-pub use asset_cost::{AssetChargeBasis, AssetCostKind, AssetScheduleSpec};
+pub use asset_cost::{
+    AssetAmountSplit, AssetBalanceSplit, AssetChargeBasis, AssetCostKind, AssetDisposalAmounts,
+    AssetDisposalKind, AssetDisposalSpec, AssetFraction, AssetImpairmentSpec, AssetScheduleSpec,
+    FinalPeriodConvention, ReportingFramework,
+};
 pub use canon::{DecodeError, EncodeError, Reader, Writer};
 pub use cash_flow_policy::CashFlowPolicyDefinition;
 pub use close_run::{CloseRunBody, CloseTaskBody, CloseTaskBodyAction};
@@ -63,11 +69,16 @@ pub use closing::YearEndCloseBasis;
 pub use deposit::{
     DepositCapacity, DepositParticipant, DepositProduct, DepositProfileSpec, DepositRole,
 };
+pub use document_claim::{
+    DOCUMENT_CLAIM_FORMAT, DocumentClaimExtension, DocumentIdentity, DocumentKind,
+    DocumentPlaceAction, normalize_document_number, placed_document_key, unseen_in_number,
+};
 pub use entry::{
     BaseTotals, ControlKind, ControlPayload, Disposition, Entry, EntryClass, EntryError,
-    EntryOrigin, EntryPayload, EntryScope, EvidenceRef, ExternalId, IntakeSource, LegPayload,
-    Pending, Residual, SCHEMA_MAJOR, SCHEMA_MAJOR_SCOPE_AWARE, ScheduleTrigger, Settlement,
-    Supersession, SupersessionKind, Tag, TagValue, UnitTotal,
+    EntryOrigin, EntryPayload, EntryScope, EvidenceRef, ExternalId, FX_CARRYING_TRANSFER_EXTENSION,
+    FxCarryingTransferBasis, IntakeSource, LegPayload, Pending, Residual, SCHEMA_MAJOR,
+    SCHEMA_MAJOR_SCOPE_AWARE, ScheduleTrigger, Settlement, Supersession, SupersessionKind, Tag,
+    TagValue, UnitTotal,
 };
 pub use erasable::{Canonical, Erasable, EraseError, SealKey};
 pub use fx_settlement::{FxSettlementComponent, FxSettlementTerms};
@@ -80,7 +91,7 @@ pub use ids::{
     entry_vid, event_vid, external_id_vid, instrument_vid, intent_outcome_vid, legal_entity_vid,
     migration_entry_vid, migration_run_vid, party_value_vid, party_vid, period_vid, principal_vid,
     production_profile_vid, proposed_adjustment_vid, report_certificate_vid, restatement_case_vid,
-    rule_name_vid, rule_version_vid, scenario_vid, statement_definition_vid,
+    rule_name_vid, rule_no_entry_vid, rule_version_vid, scenario_vid, statement_definition_vid,
     statement_issuance_vid, unit_vid,
 };
 pub use intercompany::{IntercompanyPair, IntercompanyPairs};

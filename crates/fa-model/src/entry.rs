@@ -33,17 +33,19 @@ mod wire;
 pub use control::{ControlPayload, IntakeSource};
 pub use wire::{
     ALLOCATION_EXTENSION, APPLICATION_TERMS_EXTENSION, APPLICATION_TERMS_SCHEMA_MINOR,
-    ASSET_CHARGE_EXTENSION, ASSET_CHARGE_SCHEMA_MINOR, AUTO_REVERSE_EXTENSION, BALANCING_EXTENSION,
-    BaseTotals, CAPABILITY_BODY_EXTENSION, CASE_APPROVAL_EXTENSION, CASE_DETERMINATION_EXTENSION,
+    ASSET_CHARGE_EXTENSION, ASSET_CHARGE_SCHEMA_MINOR, ASSET_DISPOSAL_EXTENSION,
+    ASSET_IMPAIRMENT_EXTENSION, AUTO_REVERSE_EXTENSION, BALANCING_EXTENSION, BaseTotals,
+    CAPABILITY_BODY_EXTENSION, CASE_APPROVAL_EXTENSION, CASE_DETERMINATION_EXTENSION,
     CASE_DISCLOSURE_EXTENSION, CASE_DISCLOSURE_SCHEMA_MINOR, CASE_MEMBER_EXTENSION,
     CASE_POSTED_EXTENSION, CASE_REHEARSAL_EXTENSION, CASH_FLOW_POLICY, CASH_FLOW_POLICY_MINOR,
     CLOSE_RUN_EXTENSION, CLOSE_RUN_SCHEMA_MINOR, ControlKind, DATE_BASIS_EXTENSION,
-    DOCUMENTATION_COMPLETION_EXTENSION, DRAFT_BODY_EXTENSION, DRAFT_INTENT_EXTENSION, Disposition,
-    ENGAGEMENT_CARRY_FORWARD_EXTENSION, ENGAGEMENT_PROFILE_EXTENSION, ENTRY_DIGEST_DOMAIN,
-    EVENT_REF_EXTENSION, EXTENSIONS_MINOR, EXTERNAL_SUBLEDGER_EXTENSION, EntryClass, EntryError,
-    EntryOrigin, EntryScope, EvidenceRef, ExternalId, FX_ITEM_CARRYING_SCHEMA_MINOR,
+    DOCUMENT_CLAIM_EXTENSION, DOCUMENTATION_COMPLETION_EXTENSION, DRAFT_BODY_EXTENSION,
+    DRAFT_INTENT_EXTENSION, Disposition, ENGAGEMENT_CARRY_FORWARD_EXTENSION,
+    ENGAGEMENT_PROFILE_EXTENSION, ENTRY_DIGEST_DOMAIN, EVENT_REF_EXTENSION, EXTENSIONS_MINOR,
+    EXTERNAL_SUBLEDGER_EXTENSION, EntryClass, EntryError, EntryOrigin, EntryScope, EvidenceRef,
+    ExternalId, FX_CARRYING_TRANSFER_EXTENSION, FX_ITEM_CARRYING_SCHEMA_MINOR,
     FX_REVALUATION_EXTENSION, FX_SETTLEMENT_TERMS_EXTENSION, FX_SETTLEMENT_TERMS_SCHEMA_MINOR,
-    FX_SETTLEMENT_VALUATION_EXTENSION, INTERCOMPANY_PAIRS_EXTENSION,
+    FX_SETTLEMENT_VALUATION_EXTENSION, FxCarryingTransferBasis, INTERCOMPANY_PAIRS_EXTENSION,
     INTERCOMPANY_PAIRS_SCHEMA_MINOR, KNOWN_EXTENSION_TAGS, LEGAL_HOLD_SCOPE_EXTENSION,
     LOT_DISPOSAL_EXTENSION, LOT_DISPOSAL_SCHEMA_MINOR, LegPayload, OBLIGATION_MATURITY_EXTENSION,
     PRIOR_PERIOD_ADJUSTMENT_EXTENSION, PRIOR_PERIOD_ADJUSTMENT_SCHEMA_MINOR,
@@ -70,6 +72,16 @@ use crate::limits::*;
 use wire::{
     Sink, decode_amount, decode_day, decode_oid, encode_amount, encode_day, encode_oid, invalid,
 };
+
+/// Extensions that describe an entry and change nothing it posts: its source
+/// event, that rule's inputs, its due date and its document. `fa-verify`
+/// keeps its own copy of this list (`report::metadata`).
+pub const DESCRIPTIVE_EXTENSIONS: [u16; 4] = [
+    EVENT_REF_EXTENSION,
+    RULE_INPUTS_EXTENSION,
+    OBLIGATION_MATURITY_EXTENSION,
+    DOCUMENT_CLAIM_EXTENSION,
+];
 
 // ---------------------------------------------------------------------------
 // The proposal
@@ -616,6 +628,44 @@ impl EntryPayload {
                 "requires a canonical source-bound asset charge on Adjusting or its exact Reversal at schema minor 6 or later",
             ));
         }
+        if let Some((_, bytes)) = self
+            .extensions
+            .iter()
+            .find(|(tag, _)| *tag == ASSET_DISPOSAL_EXTENSION)
+            && (self.schema_minor < ASSET_CHARGE_SCHEMA_MINOR
+                || !matches!(self.class, EntryClass::ADJUSTING | EntryClass::REVERSAL)
+                || crate::AssetDisposalSpec::decode(bytes).is_err())
+        {
+            return Err(invalid(
+                "extensions.asset_disposal",
+                "requires a canonical source-bound asset disposal on Adjusting or its exact Reversal at schema minor 6 or later",
+            ));
+        }
+        if let Some((_, bytes)) = self
+            .extensions
+            .iter()
+            .find(|(tag, _)| *tag == ASSET_IMPAIRMENT_EXTENSION)
+            && (self.schema_minor < ASSET_CHARGE_SCHEMA_MINOR
+                || !matches!(self.class, EntryClass::ADJUSTING | EntryClass::REVERSAL)
+                || crate::AssetImpairmentSpec::decode(bytes).is_err())
+        {
+            return Err(invalid(
+                "extensions.asset_impairment",
+                "requires a canonical source-bound asset impairment on Adjusting or its exact Reversal at schema minor 6 or later",
+            ));
+        }
+        if let Some((_, bytes)) = self
+            .extensions
+            .iter()
+            .find(|(tag, _)| *tag == DOCUMENT_CLAIM_EXTENSION)
+            && (self.schema_minor < EXTENSIONS_MINOR
+                || crate::DocumentClaimExtension::decode(bytes).is_err())
+        {
+            return Err(invalid(
+                "extensions.document_claim",
+                "requires a canonical document-claim extension at schema minor 1 or later",
+            ));
+        }
         for leg in &self.legs {
             leg.validate()?;
         }
@@ -943,7 +993,8 @@ impl EntryPayload {
         });
         if self.schema_minor >= EXTENSIONS_MINOR {
             w.list(&self.extensions, |w, (tag, bytes)| {
-                w.u16(*tag).bytes(bytes);
+                let opened = sink.opened_claim(*tag, bytes);
+                w.u16(*tag).bytes(opened.as_deref().unwrap_or(bytes));
             });
         }
     }
@@ -1462,6 +1513,109 @@ impl EntryPayload {
             .find(|(tag, _)| *tag == ASSET_CHARGE_EXTENSION)
             .map(|(_, bytes)| crate::AssetChargeBasis::decode(bytes).map_err(EntryError::from))
             .transpose()
+    }
+
+    /// Bind a fixed-asset disposal (full, partial, scrap, or trade-in) to its
+    /// immutable schedule and observed journal prefix (`fa-r8zg.40`).
+    pub fn set_asset_disposal(
+        &mut self,
+        spec: &crate::AssetDisposalSpec,
+    ) -> Result<(), EntryError> {
+        let bytes = spec.encode()?;
+        crate::AssetDisposalSpec::decode(&bytes)?;
+        self.schema_minor = self.schema_minor.max(ASSET_CHARGE_SCHEMA_MINOR);
+        match self
+            .extensions
+            .binary_search_by_key(&ASSET_DISPOSAL_EXTENSION, |(tag, _)| *tag)
+        {
+            Ok(index) => self.extensions[index].1 = bytes,
+            Err(index) => self
+                .extensions
+                .insert(index, (ASSET_DISPOSAL_EXTENSION, bytes)),
+        }
+        Ok(())
+    }
+
+    pub fn asset_disposal(&self) -> Result<Option<crate::AssetDisposalSpec>, EntryError> {
+        self.extensions
+            .iter()
+            .find(|(tag, _)| *tag == ASSET_DISPOSAL_EXTENSION)
+            .map(|(_, bytes)| crate::AssetDisposalSpec::decode(bytes).map_err(EntryError::from))
+            .transpose()
+    }
+
+    /// Bind a fixed-asset impairment or IFRS impairment reversal to its
+    /// immutable schedule, framework, and memo document (`fa-r8zg.40`).
+    pub fn set_asset_impairment(
+        &mut self,
+        spec: &crate::AssetImpairmentSpec,
+    ) -> Result<(), EntryError> {
+        let bytes = spec.encode()?;
+        crate::AssetImpairmentSpec::decode(&bytes)?;
+        self.schema_minor = self.schema_minor.max(ASSET_CHARGE_SCHEMA_MINOR);
+        match self
+            .extensions
+            .binary_search_by_key(&ASSET_IMPAIRMENT_EXTENSION, |(tag, _)| *tag)
+        {
+            Ok(index) => self.extensions[index].1 = bytes,
+            Err(index) => self
+                .extensions
+                .insert(index, (ASSET_IMPAIRMENT_EXTENSION, bytes)),
+        }
+        Ok(())
+    }
+
+    pub fn asset_impairment(&self) -> Result<Option<crate::AssetImpairmentSpec>, EntryError> {
+        self.extensions
+            .iter()
+            .find(|(tag, _)| *tag == ASSET_IMPAIRMENT_EXTENSION)
+            .map(|(_, bytes)| crate::AssetImpairmentSpec::decode(bytes).map_err(EntryError::from))
+            .transpose()
+    }
+
+    /// Attach or replace a document-number / rule-derivation claim extension
+    /// (`DOCUMENT_CLAIM_EXTENSION = 48`, `fa-r8zg.38`).
+    pub fn set_document_claim(
+        &mut self,
+        claim: &crate::DocumentClaimExtension,
+    ) -> Result<(), EntryError> {
+        let bytes = claim.encode()?;
+        crate::DocumentClaimExtension::decode(&bytes)?;
+        self.schema_minor = self.schema_minor.max(EXTENSIONS_MINOR);
+        match self
+            .extensions
+            .binary_search_by_key(&DOCUMENT_CLAIM_EXTENSION, |(tag, _)| *tag)
+        {
+            Ok(index) => self.extensions[index].1 = bytes,
+            Err(index) => self
+                .extensions
+                .insert(index, (DOCUMENT_CLAIM_EXTENSION, bytes)),
+        }
+        Ok(())
+    }
+
+    pub fn document_claim(&self) -> Result<Option<crate::DocumentClaimExtension>, EntryError> {
+        self.extensions
+            .iter()
+            .find(|(tag, _)| *tag == DOCUMENT_CLAIM_EXTENSION)
+            .map(|(_, bytes)| {
+                crate::DocumentClaimExtension::decode(bytes).map_err(EntryError::from)
+            })
+            .transpose()
+    }
+
+    /// Whether an extension changes or computes something, beyond describing
+    /// the entry ([`DESCRIPTIVE_EXTENSIONS`]).
+    ///
+    /// A rule that needs an ordinary source entry (the purchase behind an
+    /// asset schedule, an invoice settled in its own draft) asks this. It
+    /// never asks for an empty extension list, because invoices and bills
+    /// name their document and often their due date.
+    #[must_use]
+    pub fn has_effect_extension(&self) -> bool {
+        self.extensions
+            .iter()
+            .any(|(tag, _)| !DESCRIPTIVE_EXTENSIONS.contains(tag))
     }
 
     /// Attach or replace the REA `Event` citation (`EVENT_REF_EXTENSION = 6`:

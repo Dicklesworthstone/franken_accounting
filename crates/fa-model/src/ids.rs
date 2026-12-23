@@ -400,6 +400,17 @@ pub fn rule_name_vid(book: Id128, name: &str) -> VId {
     derive_vid(b"fa:vid:rule-name:v1", &[&book.0, name.as_bytes()])
 }
 
+/// `vid(RuleNoEntry) = H("fa:vid:rule-no-entry:v1" ‖ book_id ‖ event ‖
+/// ir_digest)`: where a rule version's run over an event is recorded when it
+/// produced no entry, so one point read answers whether it already ran.
+#[must_use]
+pub fn rule_no_entry_vid(book: Id128, event: VId, ir_digest: &[u8; 32]) -> VId {
+    derive_vid(
+        b"fa:vid:rule-no-entry:v1",
+        &[&book.0, &event.0.to_le_bytes(), ir_digest],
+    )
+}
+
 /// The `dimension_set` value of legal entity `code` in `book`.
 #[must_use]
 pub fn entity_value_vid(book: Id128, code: &str) -> VId {
@@ -425,6 +436,49 @@ pub fn party_value_vid(book: Id128, code: &str) -> VId {
     dimension_value_vid(book, PARTY_DIMENSION_CODE, code)
 }
 
+/// How a dimension behaves when nominal (revenue/expense) accounts close at
+/// year-end (plan §7.5, bead `fa-r8zg.31`).
+///
+/// Every registered dimension explicitly declares its closing treatment; there
+/// is no default, so adding a new dimension kind requires deciding how it closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DimensionClosingTreatment {
+    /// Balancing scope dimension (`legal_entity`, id 1): each entity closes
+    /// into its own equity destination.
+    BalancingScope,
+    /// Analytic dimension (ids 2..=6, 8, 9, 13..=17): closes with its nominal
+    /// account in every `YearEndClose` version (`v1..=v4`); the closing leg
+    /// carries none.
+    ClosesWithAccount,
+    /// Preserved fund dimension (`fund`, id 7): preserved per fund in
+    /// `YearEndClose` v3 and v4; refused in v1..=v2.
+    PreservedFromVersion3,
+    /// Counterparty dimension (`party`, id 12): closes with its nominal
+    /// account in `YearEndClose` v4; refused in v1..=v3.
+    ClosesWithAccountFromVersion4,
+}
+
+impl DimensionClosingTreatment {
+    /// Stable rule name shared with offline verifier parity checks.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::BalancingScope => "balancing_scope",
+            Self::ClosesWithAccount => "closes_with_account",
+            Self::PreservedFromVersion3 => "preserved_from_v3",
+            Self::ClosesWithAccountFromVersion4 => "closes_with_account_from_v4",
+        }
+    }
+}
+
+/// One row of the single dimension-to-closing-treatment table (`fa-r8zg.31`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RegisteredDimensionRule {
+    pub id: u32,
+    pub code: &'static str,
+    pub closing_treatment: DimensionClosingTreatment,
+}
+
 /// A registered dimension kind whose values a book creates with
 /// `fa dimension add` (plan §4.1 `Dimension.kind`, bead fa-ficc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -435,6 +489,9 @@ pub struct DimensionKind {
     pub id: u32,
     /// The `dimension_kind` tag of its Dimension vertex.
     pub tag: i64,
+    /// Explicit year-end closing treatment for nominal legs carrying this
+    /// dimension (no default; `fa-r8zg.31`).
+    pub closing_treatment: DimensionClosingTreatment,
 }
 
 // The schema's Custom kind is shared by named dimensions. The dimension id
@@ -450,68 +507,177 @@ pub const DIMENSION_KINDS: [DimensionKind; 13] = [
         code: "cost_center",
         id: 2,
         tag: 3,
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
     },
     DimensionKind {
         code: "department",
         id: 3,
         tag: 4,
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
     },
     DimensionKind {
         code: "project",
         id: 4,
         tag: 5,
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
     },
     DimensionKind {
         code: "product",
         id: 5,
         tag: 6,
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
     },
     DimensionKind {
         code: "region",
         id: 6,
         tag: 7,
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
     },
     DimensionKind {
         code: "fund",
         id: 7,
         tag: 8,
+        closing_treatment: DimensionClosingTreatment::PreservedFromVersion3,
     },
     DimensionKind {
         code: "grant",
         id: 8,
         tag: 9,
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
     },
     DimensionKind {
         code: "segment",
         id: 9,
         tag: 10,
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
     },
     DimensionKind {
         code: "site",
         id: 13,
         tag: DIMENSION_KIND_CUSTOM,
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
     },
     DimensionKind {
         code: "cell",
         id: 14,
         tag: DIMENSION_KIND_CUSTOM,
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
     },
     DimensionKind {
         code: "route",
         id: 15,
         tag: DIMENSION_KIND_CUSTOM,
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
     },
     DimensionKind {
         code: "contract",
         id: 16,
         tag: DIMENSION_KIND_CUSTOM,
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
     },
     DimensionKind {
         code: "vintage",
         id: 17,
         tag: DIMENSION_KIND_CUSTOM,
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccount,
     },
 ];
+
+/// Complete dimension-to-closing-treatment table covering every registered
+/// leg dimension (`legal_entity`, all [`DIMENSION_KINDS`], and `party`), in
+/// strictly ascending dimension id order with no default (`fa-r8zg.31`).
+pub const ALL_DIMENSION_CLOSING_RULES: [RegisteredDimensionRule; 15] = [
+    RegisteredDimensionRule {
+        id: LEGAL_ENTITY_DIMENSION,
+        code: LEGAL_ENTITY_DIMENSION_CODE,
+        closing_treatment: DimensionClosingTreatment::BalancingScope,
+    },
+    RegisteredDimensionRule {
+        id: DIMENSION_KINDS[0].id,
+        code: DIMENSION_KINDS[0].code,
+        closing_treatment: DIMENSION_KINDS[0].closing_treatment,
+    },
+    RegisteredDimensionRule {
+        id: DIMENSION_KINDS[1].id,
+        code: DIMENSION_KINDS[1].code,
+        closing_treatment: DIMENSION_KINDS[1].closing_treatment,
+    },
+    RegisteredDimensionRule {
+        id: DIMENSION_KINDS[2].id,
+        code: DIMENSION_KINDS[2].code,
+        closing_treatment: DIMENSION_KINDS[2].closing_treatment,
+    },
+    RegisteredDimensionRule {
+        id: DIMENSION_KINDS[3].id,
+        code: DIMENSION_KINDS[3].code,
+        closing_treatment: DIMENSION_KINDS[3].closing_treatment,
+    },
+    RegisteredDimensionRule {
+        id: DIMENSION_KINDS[4].id,
+        code: DIMENSION_KINDS[4].code,
+        closing_treatment: DIMENSION_KINDS[4].closing_treatment,
+    },
+    RegisteredDimensionRule {
+        id: DIMENSION_KINDS[5].id,
+        code: DIMENSION_KINDS[5].code,
+        closing_treatment: DIMENSION_KINDS[5].closing_treatment,
+    },
+    RegisteredDimensionRule {
+        id: DIMENSION_KINDS[6].id,
+        code: DIMENSION_KINDS[6].code,
+        closing_treatment: DIMENSION_KINDS[6].closing_treatment,
+    },
+    RegisteredDimensionRule {
+        id: DIMENSION_KINDS[7].id,
+        code: DIMENSION_KINDS[7].code,
+        closing_treatment: DIMENSION_KINDS[7].closing_treatment,
+    },
+    RegisteredDimensionRule {
+        id: PARTY_DIMENSION,
+        code: PARTY_DIMENSION_CODE,
+        closing_treatment: DimensionClosingTreatment::ClosesWithAccountFromVersion4,
+    },
+    RegisteredDimensionRule {
+        id: DIMENSION_KINDS[8].id,
+        code: DIMENSION_KINDS[8].code,
+        closing_treatment: DIMENSION_KINDS[8].closing_treatment,
+    },
+    RegisteredDimensionRule {
+        id: DIMENSION_KINDS[9].id,
+        code: DIMENSION_KINDS[9].code,
+        closing_treatment: DIMENSION_KINDS[9].closing_treatment,
+    },
+    RegisteredDimensionRule {
+        id: DIMENSION_KINDS[10].id,
+        code: DIMENSION_KINDS[10].code,
+        closing_treatment: DIMENSION_KINDS[10].closing_treatment,
+    },
+    RegisteredDimensionRule {
+        id: DIMENSION_KINDS[11].id,
+        code: DIMENSION_KINDS[11].code,
+        closing_treatment: DIMENSION_KINDS[11].closing_treatment,
+    },
+    RegisteredDimensionRule {
+        id: DIMENSION_KINDS[12].id,
+        code: DIMENSION_KINDS[12].code,
+        closing_treatment: DIMENSION_KINDS[12].closing_treatment,
+    },
+];
+
+/// Look up the explicit year-end closing treatment for leg dimension `id`.
+/// Returns `None` for any unregistered id; callers have no default fallback.
+#[must_use]
+pub const fn dimension_closing_treatment(id: u32) -> Option<DimensionClosingTreatment> {
+    let mut index = 0;
+    while index < ALL_DIMENSION_CLOSING_RULES.len() {
+        let rule = ALL_DIMENSION_CLOSING_RULES[index];
+        if rule.id == id {
+            return Some(rule.closing_treatment);
+        }
+        index += 1;
+    }
+    None
+}
 
 /// The registered kind named `code`.
 #[must_use]
@@ -692,5 +858,42 @@ mod tests {
             format!("{:?}", Id128::TRUNK),
             format!("Id128({})", "0".repeat(32))
         );
+    }
+
+    #[test]
+    fn dimension_closing_rules_cover_every_registered_dimension_without_default() {
+        assert_eq!(ALL_DIMENSION_CLOSING_RULES.len(), DIMENSION_KINDS.len() + 2);
+        for window in ALL_DIMENSION_CLOSING_RULES.windows(2) {
+            assert!(
+                window[0].id < window[1].id,
+                "dimension ids must strictly ascend: {} vs {}",
+                window[0].id,
+                window[1].id
+            );
+        }
+        assert_eq!(
+            dimension_closing_treatment(LEGAL_ENTITY_DIMENSION),
+            Some(DimensionClosingTreatment::BalancingScope)
+        );
+        assert_eq!(
+            dimension_closing_treatment(PARTY_DIMENSION),
+            Some(DimensionClosingTreatment::ClosesWithAccountFromVersion4)
+        );
+        for kind in DIMENSION_KINDS {
+            let rule = ALL_DIMENSION_CLOSING_RULES
+                .iter()
+                .find(|r| r.id == kind.id)
+                .expect("every DIMENSION_KINDS entry must be in ALL_DIMENSION_CLOSING_RULES");
+            assert_eq!(rule.code, kind.code);
+            assert_eq!(rule.closing_treatment, kind.closing_treatment);
+            assert_eq!(
+                dimension_closing_treatment(kind.id),
+                Some(kind.closing_treatment)
+            );
+        }
+        assert_eq!(dimension_closing_treatment(0), None);
+        assert_eq!(dimension_closing_treatment(10), None);
+        assert_eq!(dimension_closing_treatment(11), None);
+        assert_eq!(dimension_closing_treatment(99), None);
     }
 }

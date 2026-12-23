@@ -275,7 +275,154 @@ pub const CASH_FLOW_POLICY_MINOR: u16 = 11;
 /// Complete reciprocal base-unit leg pairs, published atomically in one entry.
 pub const INTERCOMPANY_PAIRS_EXTENSION: u16 = 44;
 pub const INTERCOMPANY_PAIRS_SCHEMA_MINOR: u16 = 12;
+/// Extension 45 (`fa:fx-carrying-transfer:v1`): binds a foreign-currency
+/// Reclassification (`CarryingTransfer`, FX law 12) to its source leg,
+/// carrying basis, prefix `known_at`, and exact native/functional amounts moved
+/// and remaining (`fa-r8zg.27`).
+pub const FX_CARRYING_TRANSFER_EXTENSION: u16 = 45;
+/// Extension 46 (`fa:asset-disposal:v1`): binds a fixed-asset disposal (full,
+/// partial, scrap, or trade-in) or its exact Reversal to its immutable schedule
+/// and journal-derived derecognition/gain-loss amounts (`fa-r8zg.40`).
+pub const ASSET_DISPOSAL_EXTENSION: u16 = 46;
+/// Extension 47 (`fa:asset-impairment:v1`): binds a fixed-asset impairment
+/// write-down or IFRS impairment reversal (or its exact Reversal) to its
+/// immutable schedule, reporting framework, and memo document (`fa-r8zg.40`).
+pub const ASSET_IMPAIRMENT_EXTENSION: u16 = 47;
+/// Extension 48 (`fa:document-claim:v1`): binds a numbered document identity or
+/// `(event, rule_name)` derivation to its place action and optional
+/// `--allow-duplicate` reason (`fa-r8zg.38`).
+pub const DOCUMENT_CLAIM_EXTENSION: u16 = 48;
 pub const PRIOR_PERIOD_ADJUSTMENT_SCHEMA_MINOR: u16 = 3;
+
+const FX_CARRYING_TRANSFER_FORMAT: &[u8] = b"fa:fx-carrying-transfer:v1";
+
+/// Source-bound carrying-transfer basis embedded on extension 45 of a
+/// foreign-currency `Reclassification` (`CarryingTransfer`, FX law 12; `fa-r8zg.27`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FxCarryingTransferBasis {
+    pub source_entry: EntryRef,
+    pub source_ordinal: u16,
+    pub known_at: u64,
+    pub basis_digest: [u8; 32],
+    pub source_remaining_native: i128,
+    pub source_remaining_base: i128,
+    pub moved_native: i128,
+    /// Historical functional cost moved between the foreign-currency accounts
+    /// (carried on legs 0 and 1).
+    pub moved_historical_base: i128,
+    /// Signed accumulated valuation adjustment moved between the source and
+    /// destination FX revaluation routes' valuation accounts (carried on legs
+    /// 2 and 3 when non-zero).
+    pub moved_valuation_base: i128,
+    /// Total functional carrying value moved (`moved_historical_base + moved_valuation_base`).
+    pub moved_base: i128,
+    pub remaining_after_native: i128,
+    pub remaining_after_base: i128,
+    /// Source FX revaluation route valuation account (present iff `moved_valuation_base != 0`).
+    pub source_valuation_account: Option<VId>,
+    /// Destination FX revaluation route valuation account (present iff `moved_valuation_base != 0`).
+    pub destination_valuation_account: Option<VId>,
+}
+
+impl FxCarryingTransferBasis {
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let mut w = Writer::new();
+        w.fixed(FX_CARRYING_TRANSFER_FORMAT);
+        self.source_entry.encode(&mut w);
+        w.u16(self.source_ordinal)
+            .u64(self.known_at)
+            .fixed(&self.basis_digest)
+            .fixed(&self.source_remaining_native.to_le_bytes())
+            .fixed(&self.source_remaining_base.to_le_bytes())
+            .fixed(&self.moved_native.to_le_bytes())
+            .fixed(&self.moved_historical_base.to_le_bytes())
+            .fixed(&self.moved_valuation_base.to_le_bytes())
+            .fixed(&self.moved_base.to_le_bytes())
+            .fixed(&self.remaining_after_native.to_le_bytes())
+            .fixed(&self.remaining_after_base.to_le_bytes())
+            .opt(self.source_valuation_account.as_ref(), |w, vid| {
+                w.u128(vid.0);
+            })
+            .opt(self.destination_valuation_account.as_ref(), |w, vid| {
+                w.u128(vid.0);
+            });
+        w.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(bytes);
+        if r.fixed::<{ FX_CARRYING_TRANSFER_FORMAT.len() }>("fx_carrying_transfer.format")?
+            .as_slice()
+            != FX_CARRYING_TRANSFER_FORMAT
+        {
+            return Err(r.invalid("fx_carrying_transfer.format"));
+        }
+        let source_entry = EntryRef::decode(&mut r)?;
+        let source_ordinal = r.u16("fx_carrying_transfer.source_ordinal")?;
+        let known_at = r.u64("fx_carrying_transfer.known_at")?;
+        let basis_digest = r.fixed::<32>("fx_carrying_transfer.basis_digest")?;
+        let source_remaining_native =
+            i128::from_le_bytes(r.fixed::<16>("fx_carrying_transfer.source_remaining_native")?);
+        let source_remaining_base =
+            i128::from_le_bytes(r.fixed::<16>("fx_carrying_transfer.source_remaining_base")?);
+        let moved_native = i128::from_le_bytes(r.fixed::<16>("fx_carrying_transfer.moved_native")?);
+        let moved_historical_base =
+            i128::from_le_bytes(r.fixed::<16>("fx_carrying_transfer.moved_historical_base")?);
+        let moved_valuation_base =
+            i128::from_le_bytes(r.fixed::<16>("fx_carrying_transfer.moved_valuation_base")?);
+        let moved_base = i128::from_le_bytes(r.fixed::<16>("fx_carrying_transfer.moved_base")?);
+        let remaining_after_native =
+            i128::from_le_bytes(r.fixed::<16>("fx_carrying_transfer.remaining_after_native")?);
+        let remaining_after_base =
+            i128::from_le_bytes(r.fixed::<16>("fx_carrying_transfer.remaining_after_base")?);
+        let source_valuation_account =
+            r.opt("fx_carrying_transfer.source_valuation_account", |r| {
+                r.u128("fx_carrying_transfer.source_valuation_account")
+                    .map(VId)
+            })?;
+        let destination_valuation_account =
+            r.opt("fx_carrying_transfer.destination_valuation_account", |r| {
+                r.u128("fx_carrying_transfer.destination_valuation_account")
+                    .map(VId)
+            })?;
+        let has_val_routes =
+            source_valuation_account.is_some() && destination_valuation_account.is_some();
+        let no_val_routes =
+            source_valuation_account.is_none() && destination_valuation_account.is_none();
+        if source_remaining_native <= 0
+            || source_remaining_base < 0
+            || moved_native <= 0
+            || moved_native > source_remaining_native
+            || moved_historical_base < 0
+            || moved_historical_base.checked_add(moved_valuation_base) != Some(moved_base)
+            || moved_base < 0
+            || moved_base > source_remaining_base
+            || remaining_after_native != source_remaining_native - moved_native
+            || remaining_after_base != source_remaining_base - moved_base
+            || (moved_valuation_base == 0 && !no_val_routes)
+            || (moved_valuation_base != 0 && !has_val_routes)
+        {
+            return Err(r.invalid("fx_carrying_transfer.bounds"));
+        }
+        r.finish()?;
+        Ok(Self {
+            source_entry,
+            source_ordinal,
+            known_at,
+            basis_digest,
+            source_remaining_native,
+            source_remaining_base,
+            moved_native,
+            moved_historical_base,
+            moved_valuation_base,
+            moved_base,
+            remaining_after_native,
+            remaining_after_base,
+            source_valuation_account,
+            destination_valuation_account,
+        })
+    }
+}
 
 /// The immutable source-period claim of a prior-period adjustment.
 /// Accounting admission checks the period, case and retained-earnings
@@ -354,6 +501,10 @@ pub const KNOWN_EXTENSION_TAGS: &[u16] = &[
     FX_SETTLEMENT_TERMS_EXTENSION,
     CASH_FLOW_POLICY,
     INTERCOMPANY_PAIRS_EXTENSION,
+    FX_CARRYING_TRANSFER_EXTENSION,
+    ASSET_DISPOSAL_EXTENSION,
+    ASSET_IMPAIRMENT_EXTENSION,
+    DOCUMENT_CLAIM_EXTENSION,
 ];
 
 // ---------------------------------------------------------------------------
@@ -806,6 +957,22 @@ impl Sink<'_> {
                 }
             },
         }
+    }
+
+    /// The document claim in `bytes` with its reasons opened: a repeated
+    /// command seals the same words afresh and must still be the same
+    /// request. `None` on the wire and for every other extension, whose bytes
+    /// say all there is.
+    pub(super) fn opened_claim(&mut self, tag: u16, bytes: &[u8]) -> Option<Vec<u8>> {
+        if tag != DOCUMENT_CLAIM_EXTENSION || matches!(self, Self::Wire) {
+            return None;
+        }
+        crate::DocumentClaimExtension::decode(bytes)
+            .ok()?
+            .write(|w, reason| {
+                self.erasable(w, reason, crate::document_claim::MAX_DOCUMENT_REASON_BYTES);
+            })
+            .ok()
     }
 }
 

@@ -636,6 +636,67 @@ fn semantic_digest_sees_through_fresh_salts_and_refuses_foreign_keys() {
     );
 }
 
+/// Why a document has no number and why a possible duplicate was allowed are
+/// free text: the entry never holds the words in the clear, and a repeated
+/// command, which seals them afresh, is still the same request.
+#[test]
+fn the_reasons_of_a_document_claim_are_sealed_and_compared_by_their_words() {
+    let seal = |text: &str, salt: u8| {
+        Erasable::seal(&text.to_string(), None, &KEY, [salt; 32], [salt; 24])
+    };
+    let named = |no_number: &str, allowed: &str, salt: u8| {
+        let mut entry = proposal(two_legs());
+        entry
+            .set_document_claim(&crate::DocumentClaimExtension {
+                identity: crate::DocumentIdentity::Unnumbered {
+                    kind: crate::DocumentKind::Receipt,
+                    legal_entity: None,
+                    party: None,
+                    reason: seal(no_number, salt),
+                },
+                action: crate::DocumentPlaceAction::Plain,
+                duplicate_reason: Some(seal(allowed, salt + 1)),
+            })
+            .unwrap();
+        entry
+    };
+    let (lost, second) = ("lost by Ms Keller", "her second taxi that day");
+    let entry = named(lost, second, 3);
+    let bytes = entry.canonical_bytes().unwrap();
+    for words in [lost, second] {
+        assert!(
+            !bytes.windows(words.len()).any(|at| at == words.as_bytes()),
+            "{words}"
+        );
+    }
+
+    let digest = |entry: &EntryPayload| entry.semantic_digest(&KEY).unwrap();
+    let again = named(lost, second, 5);
+    assert_ne!(
+        entry.proposal_digest().unwrap(),
+        again.proposal_digest().unwrap()
+    );
+    assert_eq!(digest(&entry), digest(&again));
+    assert_ne!(digest(&entry), digest(&named("lost", second, 3)));
+    assert_ne!(digest(&entry), digest(&named(lost, "a taxi", 3)));
+    assert_ne!(digest(&entry), digest(&proposal(two_legs())));
+    // The description opens under this key; the claim's reasons must too.
+    let mut foreign = entry.clone();
+    let mut claim = foreign.document_claim().unwrap().unwrap();
+    claim.duplicate_reason = Some(Erasable::seal(
+        &second.to_string(),
+        None,
+        &SealKey([0; 32]),
+        [4; 32],
+        [4; 24],
+    ));
+    foreign.set_document_claim(&claim).unwrap();
+    assert!(matches!(
+        foreign.semantic_digest(&KEY).unwrap_err(),
+        EntryError::Sealed(EraseError::Sealed)
+    ));
+}
+
 #[test]
 fn semantic_digest_sees_through_salt_reordered_external_ids_in_same_system() {
     // Find two pairs of salts for ("erp", "INV-1") and ("erp", "INV-2")
@@ -835,7 +896,7 @@ fn structural_rules_are_enforced() {
         },
         ControlPayload::TimeTick {
             observed_utc_ns: 1_700_000_000_000_000_000,
-            source: 3,
+            source: 4,
             monotonic_ok: true,
         },
     ] {
@@ -847,7 +908,7 @@ fn structural_rules_are_enforced() {
             p.validate().unwrap_err(),
             EntryError::Invalid {
                 what: "control.time_tick",
-                why: "source must be 0..=2 and observed_utc_ns within max_tick_utc_ns",
+                why: "source must be 0..=3 and observed_utc_ns within max_tick_utc_ns",
             }
         );
     }
@@ -2033,4 +2094,32 @@ fn entry_scope_versions_preserve_historical_bytes_and_require_posting_dates() {
             ..
         })
     ));
+}
+
+/// The entry schema registry is the durable record of the format: it lists
+/// every extension a proposal may carry, and no other.
+#[test]
+fn the_schema_registry_lists_every_known_extension() {
+    let schema = include_str!("../../../../registries/object_schemas/entry.toml");
+    let list = schema
+        .lines()
+        .find_map(|line| line.strip_prefix("extension_tags = ["))
+        .expect("the registry lists its extension tags");
+    let mut registered: Vec<u16> = list
+        .trim_end_matches(']')
+        .split(", ")
+        .map(|row| {
+            let (tag, name) = row
+                .trim_matches('"')
+                .split_once(':')
+                .expect("a row is tag:name:version");
+            assert!(name.starts_with("fa:") && name.contains(":v"), "{row}");
+            tag.parse().expect("a row starts with its tag")
+        })
+        .collect();
+    assert!(registered.is_sorted(), "{registered:?}");
+    let mut known = KNOWN_EXTENSION_TAGS.to_vec();
+    known.sort_unstable();
+    registered.dedup();
+    assert_eq!(registered, known);
 }

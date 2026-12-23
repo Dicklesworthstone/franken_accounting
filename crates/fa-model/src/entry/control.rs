@@ -117,6 +117,8 @@ pub enum ControlPayload {
     },
     TimeTick {
         observed_utc_ns: u64,
+        /// 0 DaemonClock, 1 AuthorityDocument, 2 SubstrateMarker, 3
+        /// CommandClock (plan §7.1a). A book's kernel admits 0 and 3.
         source: u8,
         monotonic_ok: bool,
     },
@@ -476,9 +478,9 @@ impl ControlPayload {
                 observed_utc_ns,
                 source,
                 ..
-            } if *source > 2 || *observed_utc_ns > MAX_TICK_UTC_NS => Err(invalid(
+            } if *source > 3 || *observed_utc_ns > MAX_TICK_UTC_NS => Err(invalid(
                 "control.time_tick",
-                "source must be 0..=2 and observed_utc_ns within max_tick_utc_ns",
+                "source must be 0..=3 and observed_utc_ns within max_tick_utc_ns",
             )),
             Self::ImportRun {
                 source,

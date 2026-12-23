@@ -93,6 +93,7 @@ symbols!(
         (MIGRATION_SOURCE_FRAGMENT, "MigrationSourceFragment", 65),
         (ENTRY_FRAGMENT, "EntryFragment", 66),
         (DIMENSION_CONSTRAINT, "DimensionConstraint", 67),
+        (RULE_NO_ENTRY, "RuleNoEntry", 68),
     ]
 );
 
