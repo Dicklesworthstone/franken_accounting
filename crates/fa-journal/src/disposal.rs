@@ -11,6 +11,11 @@
 //! dimension set; quantity and cost never cross those partitions. Foreign-valued
 //! layers still require their own valuation contract. Reversals
 //! restore the recorded applications, never a newly priced disposal.
+//!
+//! Paperwork arrives out of order, so a disposal draws on the lots that were
+//! on hand on its own effective date: acquisitions dated later are left out.
+//! It is refused when a later relief of those lots still stands, or when a
+//! later undo changed what stood on that date.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,7 +28,7 @@ use fa_model::{
     SupersessionKind, entry_vid,
 };
 use fa_money::{
-    Amount, LotCandidate, LotLaw, LotReliefOutcome, Side, UnitId, UnitKind, relieve_lots,
+    Amount, LotCandidate, LotError, LotLaw, LotReliefOutcome, Side, UnitId, UnitKind, relieve_lots,
 };
 use fa_policy::{Capability, Op, Reach};
 use fa_time::DateDay;
@@ -570,6 +575,9 @@ fn prepare_lot_disposal_with_admission<V: Vfs + Clone>(
             targets,
         )? {
             Ok(value) => value,
+            Err(refusal) if draft.is_some() => {
+                return Ok(Err(without_later_entry(refusal, template.effective_date)));
+            }
             Err(refusal) => return Ok(Err(refusal)),
         };
         if let Some(specific_ids) = derived.resolved_targets {
@@ -722,6 +730,9 @@ pub(crate) fn validate_post<V: Vfs + Clone>(
         )
     })? {
         Ok(value) => value,
+        Err(refusal) if draft => {
+            return Ok(Err(without_later_entry(refusal, proposal.effective_date)));
+        }
         Err(refusal) => return Ok(Err(refusal)),
     };
     let Some(prefix_len) = proposal.legs.len().checked_sub(retained.legs.len()) else {
@@ -758,7 +769,9 @@ pub(crate) fn validate_post<V: Vfs + Clone>(
             )
         })? {
             Ok(value) => value,
-            Err(refusal) => return Ok(Err(refusal)),
+            Err(refusal) => {
+                return Ok(Err(without_later_entry(refusal, proposal.effective_date)));
+            }
         };
         if current.source != retained.source || current.legs != retained.legs {
             return Ok(Err(Refusal::new(
@@ -955,7 +968,7 @@ fn derive<V: Vfs + Clone>(
             || !selectable.contains(&(target.vid.0, *ordinal))
         {
             return Ok(Err(invalid(
-                "SpecificId names an absent, exhausted or differently sealed acquisition quantity leg",
+                "SpecificId names an acquisition quantity leg that is absent, exhausted, differently sealed or dated after this disposal",
             )));
         }
     }
@@ -977,6 +990,20 @@ fn derive<V: Vfs + Clone>(
         (!ids.is_empty()).then_some(ids.as_slice()),
     ) {
         Ok(outcome) => outcome,
+        // `fa gl lots` also lists goods acquired since, so the shortage names
+        // the date it holds for.
+        Err(LotError::OverRelief {
+            requested,
+            open_quantity,
+        }) => {
+            let amount = |mantissa| Amount::new(basis.quantity.unit, mantissa).render(&book.units);
+            return Ok(Err(invalid(format!(
+                "over-relief refused: requested {}, but only {} is open on {}; goods acquired after that date do not count",
+                amount(requested),
+                amount(open_quantity),
+                effective.render(),
+            ))));
+        }
         Err(error) => return Ok(Err(invalid(error))),
     };
     let mut quantity = LegPayload::simple(Side::Credit, basis.account, basis.quantity);
@@ -1058,6 +1085,78 @@ struct LotHistory {
     /// reversed applications and their undos. Equal balances alone must not
     /// make changed history equivalent to a retained disposal review.
     sources: Vec<(EntryRef, CommitSeq)>,
+}
+
+/// An effect dated after a disposal that the disposal would have changed, or
+/// that changed the goods on hand on the disposal's date.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct LaterEffect {
+    day: DateDay,
+    entry: VId,
+    /// The entry it undid. `None` for a relief of the same lots.
+    undid: Option<VId>,
+}
+
+impl LaterEffect {
+    fn blocks(self, effective: DateDay) -> Refusal {
+        let (on, day) = (effective.render(), self.day.render());
+        let entry = format!("{:032x}", self.entry.0);
+        let (message, way_out) = match self.undid {
+            None => (
+                format!(
+                    "this disposal is dated {on}, but entry `{entry}` already took goods from the same lots on {day}, at a cost worked out without this disposal"
+                ),
+                format!(
+                    "reverse every relief of these lots dated after {on}, enter this disposal, then enter the others again in the order of their dates; if the goods really left on {day} or later, date it so"
+                ),
+            ),
+            Some(undid) => (
+                format!(
+                    "this disposal is dated {on}, when entry `{:032x}` still stood; entry `{entry}` undid it on {day}",
+                    undid.0
+                ),
+                format!(
+                    "if the goods really left on {day} or later, date the disposal so; otherwise reverse that undo, enter this disposal, then correct the stock again"
+                ),
+            ),
+        };
+        Refusal::new(
+            code::SETTLE_SHAPE,
+            exit::REFUSAL,
+            message,
+            "plan §6.5 (a disposal draws on the lots on hand on its own effective date)",
+            format!("`fa entry show {entry}` shows that entry; {way_out}"),
+        )
+        .at("effective_date", on)
+        .at(LATER_ENTRY, entry)
+        .at("later_date", day)
+    }
+}
+
+const LATER_ENTRY: &str = "later_entry";
+
+/// Preparing a disposal in a confined draft grants no right to read entries
+/// (`DraftSourceAdmission`), so its refusal names neither the entry in the way
+/// nor that entry's date.
+fn without_later_entry(refusal: Refusal, effective: DateDay) -> Refusal {
+    if !refusal
+        .location()
+        .iter()
+        .any(|(key, _)| *key == LATER_ENTRY)
+    {
+        return refusal;
+    }
+    let on = effective.render();
+    Refusal::new(
+        refusal.code,
+        refusal.exit,
+        format!(
+            "this disposal is dated {on}, before an effect already recorded on the same lots"
+        ),
+        refusal.cite,
+        "ask someone who may read this book to prepare the disposal; the refusal then names the entry in the way",
+    )
+    .at("effective_date", on)
 }
 
 #[derive(Default)]
@@ -1203,6 +1302,31 @@ fn fold_lots(
     effective: DateDay,
 ) -> Outcome<LotHistory> {
     let live = liveness(entries, reversals)?;
+    // The disposal draws on the goods on hand on its own date. The latest
+    // effect that changes them afterwards is the one to name: a disposal
+    // dated no earlier than that one passes every other.
+    let mut latest: Option<LaterEffect> = None;
+    // An entry and its undo that are both dated later never touched the goods
+    // of that date. An undo of something that stood then did.
+    for (target, undo) in reversals {
+        let (Some((undone, _)), Some((undoing, _))) = (entries.get(target), entries.get(undo))
+        else {
+            continue;
+        };
+        if undone.proposal.effective_date <= effective
+            && undoing.proposal.effective_date > effective
+            && !live[target]
+            && undone.proposal.legs.iter().any(|leg| {
+                leg.account_ref == basis.account && leg.dimension_set == basis.dimensions
+            })
+        {
+            latest = latest.max(Some(LaterEffect {
+                day: undoing.proposal.effective_date,
+                entry: *undo,
+                undid: Some(*target),
+            }));
+        }
+    }
     let mut applied: BTreeMap<(VId, u16), i128> = BTreeMap::new();
     for (vid, (entry, _)) in entries {
         if !entry.proposal.class.carries_open_items() || !live[vid] {
@@ -1238,12 +1362,18 @@ fn fold_lots(
                             .into(),
                     ));
                 }
+                // A later relief of goods that were on hand on that date was
+                // costed without this disposal. One that took only goods
+                // acquired later is independent of it under every lot law.
                 if target_leg.dimension_set == basis.dimensions
                     && entry.proposal.effective_date > effective
+                    && target.proposal.effective_date <= effective
                 {
-                    return Ok(Err(invalid(
-                        "disposal precedes a retained application on its lot account",
-                    )));
+                    latest = latest.max(Some(LaterEffect {
+                        day: entry.proposal.effective_date,
+                        entry: *vid,
+                        undid: None,
+                    }));
                 }
                 let total = applied
                     .entry((application.target.vid, application.ordinal))
@@ -1254,10 +1384,13 @@ fn fold_lots(
             }
         }
     }
+    if let Some(later) = latest {
+        return Ok(Err(later.blocks(effective)));
+    }
     let mut candidates = Vec::new();
     let mut digests = BTreeMap::new();
     for (vid, (entry, recorded)) in entries {
-        if !live[vid] {
+        if !live[vid] || !entry.proposal.class.carries_open_items() {
             continue;
         }
         let account_legs: Vec<_> = entry
@@ -1267,20 +1400,6 @@ fn fold_lots(
             .enumerate()
             .filter(|(_, leg)| leg.account_ref == basis.account)
             .collect();
-        // An undo after the requested effective date also changes the open
-        // population. Never silently backdate through that recorded effect.
-        if account_legs
-            .iter()
-            .any(|(_, leg)| leg.dimension_set == basis.dimensions)
-            && entry.proposal.effective_date > effective
-        {
-            return Ok(Err(invalid(
-                "disposal precedes an acquisition, application or undo on its lot account",
-            )));
-        }
-        if !entry.proposal.class.carries_open_items() {
-            continue;
-        }
         let mut partitions: BTreeMap<&[(u32, VId)], AcquisitionPartition> = BTreeMap::new();
         for (ordinal, leg) in account_legs {
             if leg.base_amount.is_some() || entry.proposal.base_totals.is_some() {
@@ -1327,7 +1446,11 @@ fn fold_lots(
                     "historical acquisition does not pair each quantity leg with one base-cost leg in the same complete dimension set",
                 )));
             }
-            if dimensions != basis.dimensions.as_slice() {
+            // Goods acquired later were not there to take. Their entries still
+            // pass the shape checks above, as the whole history must.
+            if dimensions != basis.dimensions.as_slice()
+                || entry.proposal.effective_date > effective
+            {
                 continue;
             }
             for ((qty_ordinal, unit, open_quantity), (cost_ordinal, open_cost)) in

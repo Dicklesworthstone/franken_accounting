@@ -211,18 +211,42 @@ impl Fixture {
         request: &LotDisposalRequest,
         key: &[u8],
     ) -> Result<PreparedLotDisposal, Refusal> {
+        self.prepare_on(self.h.day(), request, key)
+    }
+
+    fn prepare_on(
+        &self,
+        day: DateDay,
+        request: &LotDisposalRequest,
+        key: &[u8],
+    ) -> Result<PreparedLotDisposal, Refusal> {
+        let mut template = self.h.proposal(vec![], key, EntryClass::ORIGINAL);
+        template.effective_date = day;
         prepare_lot_disposal(
             &self.h.db,
             &self.h.ctx(),
             &self.h.book,
             &Capability::embedded(PRINCIPAL, &["read", "post"]).unwrap(),
             request,
-            self.h.proposal(vec![], key, EntryClass::ORIGINAL),
+            template,
         )
         .unwrap()
     }
 
+    fn sell_on(&mut self, day: DateDay, quantity: i128, key: &[u8]) -> (EntryPayload, EntryRef) {
+        let proposal = self
+            .prepare_on(day, &self.request(quantity), key)
+            .unwrap()
+            .into_proposal();
+        let posted = self.h.post(posting(proposal.clone())).unwrap();
+        (proposal, posted.entry_ref())
+    }
+
     fn buy(&mut self, key: &[u8], quantity: i128, cost: i128) -> EntryRef {
+        self.buy_on(self.h.day(), key, quantity, cost)
+    }
+
+    fn buy_on(&mut self, day: DateDay, key: &[u8], quantity: i128, cost: i128) -> EntryRef {
         let mut proposal = self.h.proposal(
             vec![
                 LegPayload::simple(
@@ -241,11 +265,31 @@ impl Fixture {
             key,
             EntryClass::ORIGINAL,
         );
+        proposal.effective_date = day;
         for leg in &mut proposal.legs {
             leg.dimension_set = self.dimensions[0].clone();
         }
         self.h.post(posting(proposal)).unwrap().entry_ref()
     }
+}
+
+fn march(day: u8) -> DateDay {
+    DateDay::from_ymd(2026, 3, day).unwrap()
+}
+
+/// The entry a refused disposal names as standing in its way, and its date.
+fn named_in_the_way(refusal: &Refusal) -> Option<(String, String)> {
+    let at = |wanted: &str| {
+        refusal
+            .location()
+            .iter()
+            .find(|(key, _)| *key == wanted)
+            .map(|(_, value)| match value {
+                Locus::Text(text) => text.clone(),
+                Locus::Index(index) => index.to_string(),
+            })
+    };
+    Some((at("later_entry")?, at("later_date")?))
 }
 
 fn undo(proposal: &EntryPayload, target: EntryRef, key: &[u8]) -> EntryPayload {
@@ -868,10 +912,12 @@ impl Rng {
 }
 
 /// One acquisition as the test models it: what was bought and what is still
-/// open. Per-lot open amounts are kept for the laws that relieve lot by lot;
-/// WeightedAverage relieves a pool and is modeled by `History::pool` alone.
+/// open. The laws that relieve lot by lot move the open amounts by the
+/// oracle's relief. WeightedAverage relieves a pool, so the oracle fixes only
+/// its totals and the lots follow the slices the kernel made of them.
 struct ModelLot {
     entry: EntryRef,
+    day: DateDay,
     recorded: u64,
     bought: (i128, i128),
     open: (i128, i128),
@@ -911,11 +957,12 @@ impl History {
 
     fn bought(&mut self, entry: EntryRef, quantity: i128, cost: i128) {
         let at = self.f.h.db.frontier().unwrap();
-        let (_, recorded) = fa_journal::post::read_entry_at(&self.f.h.db, entry.vid, at)
+        let (stored, recorded) = fa_journal::post::read_entry_at(&self.f.h.db, entry.vid, at)
             .unwrap()
             .unwrap();
         self.lots.push(ModelLot {
             entry,
+            day: stored.proposal.effective_date,
             recorded: recorded.0,
             bought: (quantity, cost),
             open: (quantity, cost),
@@ -926,11 +973,46 @@ impl History {
         );
     }
 
-    fn reference_lot(&self, entry_id: u128, recorded: u64, open: (i128, i128)) -> RefLot {
+    /// What was on hand on `day`: the open part of every lot bought by then.
+    fn on_hand(&self, day: DateDay) -> (i128, i128) {
+        self.lots
+            .iter()
+            .filter(|lot| lot.day <= day)
+            .fold((0, 0), |sum, lot| {
+                (
+                    sum.0.checked_add(lot.open.0).unwrap(),
+                    sum.1.checked_add(lot.open.1).unwrap(),
+                )
+            })
+    }
+
+    /// The latest standing disposal dated after `day` that took goods which
+    /// were on hand on `day`.
+    fn in_the_way(&self, day: DateDay) -> Option<(DateDay, VId)> {
+        self.live
+            .iter()
+            .filter(|sale| {
+                sale.proposal.effective_date > day
+                    && sale
+                        .relief
+                        .iter()
+                        .any(|&(index, _, _)| self.lots[index].day <= day)
+            })
+            .map(|sale| (sale.proposal.effective_date, sale.entry.vid))
+            .max()
+    }
+
+    fn reference_lot(
+        &self,
+        entry_id: u128,
+        day: DateDay,
+        recorded: u64,
+        open: (i128, i128),
+    ) -> RefLot {
         RefLot {
             entry_id,
             ordinal: 0,
-            effective_day: self.f.h.day().0,
+            effective_day: day.0,
             recorded_seq: recorded,
             quantity_unit: self.f.share.0,
             open_quantity: open.0,
@@ -939,13 +1021,18 @@ impl History {
         }
     }
 
-    /// The oracle's relief for `quantity`: the open lots one by one, or for
-    /// WeightedAverage the whole pool as one lot, which is the law's
-    /// definition (pooled cost times quantity over pooled quantity, the
+    /// The oracle's relief for `quantity` on `day`: the lots on hand then one
+    /// by one, or for WeightedAverage all of them as one lot, which is the
+    /// law's definition (pooled cost times quantity over pooled quantity, the
     /// remainder in full on exhaustion).
-    fn oracle(&self, quantity: i128, targets: &[usize]) -> (i128, Vec<(usize, i128, i128)>) {
+    fn oracle(
+        &self,
+        day: DateDay,
+        quantity: i128,
+        targets: &[usize],
+    ) -> (i128, Vec<(usize, i128, i128)>) {
         if self.law == LotLaw::WeightedAverage {
-            let pooled = self.reference_lot(0, 0, self.pool);
+            let pooled = self.reference_lot(0, day, 0, self.on_hand(day));
             let outcome = relieve_lots_oracle(
                 &[pooled],
                 self.f.share.0,
@@ -961,8 +1048,8 @@ impl History {
         let reference = self
             .lots
             .iter()
-            .filter(|lot| lot.open.0 > 0)
-            .map(|lot| self.reference_lot(lot.entry.vid.0, lot.recorded, lot.open))
+            .filter(|lot| lot.open.0 > 0 && lot.day <= day)
+            .map(|lot| self.reference_lot(lot.entry.vid.0, lot.day, lot.recorded, lot.open))
             .collect::<Vec<_>>();
         let explicit = targets
             .iter()
@@ -997,14 +1084,21 @@ impl History {
 
     /// Prepares a disposal, checks the kernel's derivation against the
     /// oracle, posts it and moves the model.
-    fn dispose(&mut self, quantity: i128, targets: Vec<usize>, key: &str, context: &str) {
+    fn dispose(
+        &mut self,
+        day: DateDay,
+        quantity: i128,
+        targets: Vec<usize>,
+        key: &str,
+        context: &str,
+    ) {
         let mut request = self.f.request(quantity);
         request.specific_ids = targets
             .iter()
             .map(|&index| (self.lots[index].entry, 0))
             .collect();
-        let (total, relief) = self.oracle(quantity, &targets);
-        let prepared = self.f.prepare_request(&request, key.as_bytes());
+        let (total, relief) = self.oracle(day, quantity, &targets);
+        let prepared = self.f.prepare_on(day, &request, key.as_bytes());
         assert!(
             prepared.is_ok(),
             "{context}: prepare refused {:?}",
@@ -1015,7 +1109,7 @@ impl History {
         assert_eq!(outcome.law, self.law, "{context}");
         assert_eq!(outcome.requested_quantity, quantity, "{context}");
         // The open lots the law considers: SpecificId's selected targets,
-        // every open lot (and WeightedAverage's whole pool) otherwise.
+        // every lot on hand that day (WeightedAverage's pool) otherwise.
         let considered = if self.law == LotLaw::SpecificId {
             targets.iter().fold((0_i128, 0_i128), |sum, &index| {
                 let open = self.lots[index].open;
@@ -1025,7 +1119,7 @@ impl History {
                 )
             })
         } else {
-            self.pool
+            self.on_hand(day)
         };
         assert_eq!(
             (outcome.total_open_quantity, outcome.total_open_cost),
@@ -1033,22 +1127,38 @@ impl History {
             "{context}: open lots the law considers"
         );
         assert_eq!(outcome.total_relieved_cost, total, "{context}");
-        if self.law != LotLaw::WeightedAverage {
-            let mut derived = outcome
-                .slices
-                .iter()
-                .filter(|slice| slice.relieved_quantity != 0 || slice.relieved_cost != 0)
-                .map(|slice| {
-                    let index = self
-                        .lots
-                        .iter()
-                        .position(|lot| lot.entry.vid.0 == slice.entry_id)
-                        .unwrap();
-                    (index, slice.relieved_quantity, slice.relieved_cost)
-                })
-                .collect::<Vec<_>>();
-            derived.sort_unstable();
+        let mut derived = outcome
+            .slices
+            .iter()
+            .filter(|slice| slice.relieved_quantity != 0 || slice.relieved_cost != 0)
+            .map(|slice| {
+                let index = self
+                    .lots
+                    .iter()
+                    .position(|lot| lot.entry.vid.0 == slice.entry_id)
+                    .unwrap();
+                (index, slice.relieved_quantity, slice.relieved_cost)
+            })
+            .collect::<Vec<_>>();
+        derived.sort_unstable();
+        let relief = if self.law == LotLaw::WeightedAverage {
+            let sum = derived.iter().fold((0_i128, 0_i128), |sum, slice| {
+                (
+                    sum.0.checked_add(slice.1).unwrap(),
+                    sum.1.checked_add(slice.2).unwrap(),
+                )
+            });
+            assert_eq!(sum, (quantity, total), "{context}: pooled relief");
+            derived
+        } else {
             assert_eq!(derived, relief, "{context}: per-lot relief");
+            relief
+        };
+        for &(index, _, _) in &relief {
+            assert!(
+                self.lots[index].day <= day,
+                "{context}: relieved goods bought after the sale"
+            );
         }
         let proposal = prepared.into_proposal();
         let posted = self.f.h.post(posting(proposal.clone())).unwrap();
@@ -1090,25 +1200,23 @@ impl History {
         );
     }
 
-    /// The book's recorded applications against the model: every lot's for
-    /// the lot-by-lot laws, and the totals for every law.
+    /// The book's recorded applications against the model: every lot's, and
+    /// the totals.
     fn check_applications(&self, context: &str) {
         let mut applied = (0_i128, 0_i128);
         let mut bought = (0_i128, 0_i128);
         for lot in &self.lots {
             let quantity = self.f.h.applied_to(lot.entry.vid, 0);
             let cost = self.f.h.applied_to(lot.entry.vid, 2);
-            if self.law != LotLaw::WeightedAverage {
-                assert_eq!(
-                    (quantity, cost),
-                    (
-                        lot.bought.0.checked_sub(lot.open.0).unwrap(),
-                        lot.bought.1.checked_sub(lot.open.1).unwrap()
-                    ),
-                    "{context}: applications to lot {:032x}",
-                    lot.entry.vid.0
-                );
-            }
+            assert_eq!(
+                (quantity, cost),
+                (
+                    lot.bought.0.checked_sub(lot.open.0).unwrap(),
+                    lot.bought.1.checked_sub(lot.open.1).unwrap()
+                ),
+                "{context}: applications to lot {:032x}",
+                lot.entry.vid.0
+            );
             applied = (
                 applied.0.checked_add(quantity).unwrap(),
                 applied.1.checked_add(cost).unwrap(),
@@ -1128,14 +1236,14 @@ impl History {
         );
     }
 
-    /// SpecificId selections for `quantity`: open lots in a seeded order
-    /// until they cover it. Other laws take none.
-    fn targets(&self, rng: &mut Rng, quantity: i128) -> Vec<usize> {
+    /// SpecificId selections for `quantity`: lots on hand on `day` in a seeded
+    /// order until they cover it. Other laws take none.
+    fn targets(&self, rng: &mut Rng, day: DateDay, quantity: i128) -> Vec<usize> {
         if self.law != LotLaw::SpecificId {
             return Vec::new();
         }
         let mut candidates = (0..self.lots.len())
-            .filter(|&index| self.lots[index].open.0 > 0)
+            .filter(|&index| self.lots[index].open.0 > 0 && self.lots[index].day <= day)
             .collect::<Vec<_>>();
         for last in (1..candidates.len()).rev() {
             let pick = rng.below(last + 1);
@@ -1170,9 +1278,11 @@ fn lot_relief_matches_reference_over_generated_histories() {
                 let context = format!("{} seed {seed:#x} step {step}", law.name());
                 let action = rng.next() % 8;
                 if (3..=6).contains(&action) && history.pool.0 > 0 {
+                    let day = history.f.h.day();
                     let quantity = rng.upto(history.pool.0);
-                    let targets = history.targets(&mut rng, quantity);
+                    let targets = history.targets(&mut rng, day, quantity);
                     history.dispose(
+                        day,
                         quantity,
                         targets,
                         &format!("{tag}-{step}-dispose"),
@@ -1193,9 +1303,15 @@ fn lot_relief_matches_reference_over_generated_histories() {
             // over the whole history each lot gives up all it was bought at.
             let context = format!("{} seed {seed:#x} exhaustion", law.name());
             if history.pool.0 > 0 {
-                let remaining = history.pool;
-                let targets = history.targets(&mut rng, remaining.0);
-                history.dispose(remaining.0, targets, &format!("{tag}-exhaust"), &context);
+                let (day, remaining) = (history.f.h.day(), history.pool);
+                let targets = history.targets(&mut rng, day, remaining.0);
+                history.dispose(
+                    day,
+                    remaining.0,
+                    targets,
+                    &format!("{tag}-exhaust"),
+                    &context,
+                );
                 assert_eq!(history.live.last().unwrap().pooled, remaining, "{context}");
             }
             history.check_applications(&context);
@@ -1212,6 +1328,184 @@ fn lot_relief_matches_reference_over_generated_histories() {
             }
         }
     }
+}
+
+/// Purchases and sales are entered in one order and dated in another.
+#[test]
+fn out_of_order_lot_relief_matches_reference_over_generated_histories() {
+    let (mut later_goods_left_out, mut refused) = (0, 0);
+    for law in [
+        LotLaw::Fifo,
+        LotLaw::Lifo,
+        LotLaw::WeightedAverage,
+        LotLaw::SpecificId,
+    ] {
+        for seed in [7_u64, 0x2bad_5eed, 0xfeed_f00d] {
+            let mut rng = Rng(seed);
+            let mut history = History::new(law);
+            let tag = format!("{}-dated-{seed:x}", law.name());
+            for step in 0..18 {
+                let context = format!("{} seed {seed:#x} step {step}", law.name());
+                let action = rng.next() % 8;
+                let day = history
+                    .f
+                    .h
+                    .day()
+                    .add_days(i32::try_from(rng.below(17)).unwrap())
+                    .unwrap();
+                let on_hand = history.on_hand(day).0;
+                if (3..=6).contains(&action)
+                    && let Some((later, entry)) = history.in_the_way(day)
+                {
+                    let before = history.f.h.db.frontier().unwrap();
+                    let refusal = history
+                        .f
+                        .prepare_on(day, &history.f.request(1), b"in-the-way")
+                        .unwrap_err();
+                    assert_eq!(refusal.code, fa_journal::refusal::code::SETTLE_SHAPE);
+                    assert_eq!(
+                        named_in_the_way(&refusal),
+                        Some((format!("{:032x}", entry.0), later.render())),
+                        "{context}: {}",
+                        refusal.message
+                    );
+                    assert_eq!(history.f.h.db.frontier().unwrap(), before, "{context}");
+                    refused += 1;
+                } else if (3..=6).contains(&action) && on_hand > 0 {
+                    later_goods_left_out +=
+                        usize::from(history.lots.iter().any(|lot| lot.day > day));
+                    let quantity = rng.upto(on_hand);
+                    let targets = history.targets(&mut rng, day, quantity);
+                    let key = format!("{tag}-{step}-dispose");
+                    history.dispose(day, quantity, targets, &key, &context);
+                } else if action == 7 && !history.live.is_empty() {
+                    let index = rng.below(history.live.len());
+                    history.reverse(index, &format!("{tag}-{step}-reverse"), &context);
+                } else {
+                    let (quantity, cost) = (rng.upto(12), rng.upto(999));
+                    let key = format!("{tag}-{step}-buy");
+                    let entry = history.f.buy_on(day, key.as_bytes(), quantity, cost);
+                    history.bought(entry, quantity, cost);
+                }
+                history.check_applications(&context);
+            }
+        }
+    }
+    // Both situations this test is about must really have come up.
+    assert!(
+        later_goods_left_out >= 12 && refused >= 12,
+        "{later_goods_left_out} sales before a later purchase, {refused} before a later sale"
+    );
+}
+
+#[test]
+fn a_disposal_draws_only_on_goods_on_hand_on_its_date() {
+    // On hand on 15 March: 10 bought for 100, then 10 bought for 20. The
+    // purchase of the 20th is entered before the sale of the 18th.
+    for (law, cost) in [
+        (LotLaw::Fifo, 104),
+        (LotLaw::Lifo, 40),
+        (LotLaw::WeightedAverage, 72),
+        (LotLaw::SpecificId, 40),
+    ] {
+        let mut f = Fixture::new(law);
+        let later = f.buy_on(march(20), b"bought-later", 10, 500);
+        let mut request = f.request(12);
+        if law == LotLaw::SpecificId {
+            // Naming goods that were not there yet is refused.
+            request.specific_ids = vec![(f.acquisitions[1], 0), (later, 0)];
+            let refusal = f.prepare_on(march(18), &request, b"not-yet").unwrap_err();
+            assert!(
+                refusal.message.contains("dated after this disposal"),
+                "{}",
+                refusal.message
+            );
+            request.specific_ids = vec![(f.acquisitions[1], 0), (f.acquisitions[0], 0)];
+        }
+        let prepared = f.prepare_on(march(18), &request, b"sale").unwrap();
+        assert_eq!(prepared.outcome().total_relieved_cost, cost, "{law:?}");
+        f.h.post(posting(prepared.into_proposal())).unwrap();
+        assert_eq!(f.h.applied_to(later.vid, 0), 0, "{law:?}");
+        assert_eq!(f.h.applied_to(later.vid, 2), 0, "{law:?}");
+        if law == LotLaw::SpecificId {
+            continue;
+        }
+
+        // 8 are left on the 18th. The 10 of the 20th do not cover a shortage
+        // then, and do from the 20th on.
+        let short = f
+            .prepare_on(march(18), &f.request(9), b"short")
+            .unwrap_err();
+        assert!(
+            short
+                .message
+                .contains("only 0.000008 SHARE is open on 2026-03-18"),
+            "{law:?}: {}",
+            short.message
+        );
+        f.sell_on(march(20), 9, b"covered");
+    }
+}
+
+#[test]
+fn a_later_relief_blocks_an_earlier_disposal_until_it_is_reversed() {
+    let mut f = Fixture::new(LotLaw::Fifo);
+    let (later, later_ref) = f.sell_on(march(25), 5, b"sale-of-the-25th");
+    let before = f.h.db.frontier().unwrap();
+    let refusal = f
+        .prepare_on(march(18), &f.request(5), b"sale-of-the-18th")
+        .unwrap_err();
+    assert_eq!(refusal.exit, exit::REFUSAL);
+    let id = format!("{:032x}", later_ref.vid.0);
+    assert_eq!(
+        named_in_the_way(&refusal),
+        Some((id.clone(), "2026-03-25".into()))
+    );
+    assert!(
+        refusal.message.contains("2026-03-18") && refusal.message.contains(&id),
+        "{}",
+        refusal.message
+    );
+    assert!(
+        refusal.fix.starts_with(&format!("`fa entry show {id}`"))
+            && refusal.fix.contains("reverse every relief"),
+        "{}",
+        refusal.fix
+    );
+    assert_eq!(f.h.db.frontier().unwrap(), before);
+
+    // The way out it names: reverse the later sale, enter both in date order.
+    f.h.post(posting(undo(&later, later_ref, b"undo-the-25th")))
+        .unwrap();
+    f.sell_on(march(18), 5, b"sale-of-the-18th");
+    f.sell_on(march(25), 5, b"sale-of-the-25th-again");
+    assert_eq!(f.h.applied_to(f.acquisitions[0].vid, 0), 10);
+
+    // A purchase undone on the 22nd still stood on the 18th, so what was on
+    // hand then cannot be read from today's lots.
+    let mut f = Fixture::new(LotLaw::Fifo);
+    let entry = fa_journal::post::read_entry(&f.h.db, f.acquisitions[1].vid)
+        .unwrap()
+        .unwrap()
+        .proposal;
+    let mut undone = undo(&entry, f.acquisitions[1], b"undo-a-purchase");
+    undone.effective_date = march(22);
+    let undone = f.h.post(posting(undone)).unwrap().entry_ref();
+    let refusal = f
+        .prepare_on(march(18), &f.request(1), b"before-the-undo")
+        .unwrap_err();
+    assert_eq!(
+        named_in_the_way(&refusal),
+        Some((format!("{:032x}", undone.vid.0), "2026-03-22".into()))
+    );
+    assert!(
+        refusal
+            .message
+            .contains(&format!("{:032x}", f.acquisitions[1].vid.0)),
+        "{}",
+        refusal.message
+    );
+    f.sell_on(march(22), 10, b"after-the-undo");
 }
 
 #[test]

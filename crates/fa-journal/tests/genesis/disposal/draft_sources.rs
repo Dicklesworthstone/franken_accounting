@@ -218,6 +218,25 @@ fn post_only_draft_disposal_matches_literal_relief_and_promotes_exact_effects() 
 }
 
 #[test]
+fn a_confined_draft_is_not_told_which_later_entry_stops_its_disposal() {
+    let mut f = Fixture::new(LotLaw::Fifo);
+    let name = "early-sale";
+    let planner = f.confined_disposal_planner(name, 6, 60);
+    f.h.open_draft(planner.clone(), name).unwrap();
+    let source = f.draft_disposal_source(&planner, name);
+    let (_, later) = f.sell_on(march(25), 5, b"sale-of-the-25th");
+    let denied = f
+        .prepare_confined_disposal(&source, &f.request(1), b"early")
+        .unwrap_err();
+    assert_eq!(denied.code, code::SETTLE_SHAPE);
+    let shown = format!("{denied:?}");
+    for hidden in [format!("{:032x}", later.vid.0), "2026-03-25".to_string()] {
+        assert!(!shown.contains(&hidden), "{shown}");
+    }
+    assert!(denied.message.contains("2026-03-15"), "{}", denied.message);
+}
+
+#[test]
 fn post_only_draft_disposal_resolves_only_usable_quantity_targets_after_authority() {
     let mut f = Fixture::new(LotLaw::SpecificId);
     let name = "selected-lots";
