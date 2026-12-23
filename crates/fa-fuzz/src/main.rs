@@ -4,6 +4,11 @@
 //! panic is minimized and written there with its replay command;
 //! `--target <name> --replay <file>` reruns one input.
 
+use fa_fuzz::guided::{
+    DEFAULT_MAX_RSS_BYTES, FuzzBudget, run_target_guided, write_all_target_run_records,
+};
+use fa_fuzz::selftest::run_planted_panic_selftest;
+use fa_fuzz::targets::verify_plan_coverage;
 use fa_fuzz::{
     DORMANT_TARGETS, FuzzTarget, LIVE_TARGETS, run_all_smoke, run_target_campaign, run_target_smoke,
 };
@@ -121,10 +126,56 @@ fn main() {
     let mut json = false;
     let mut crash_dir: Option<String> = None;
     let mut replay: Option<String> = None;
+    let mut guided_mode = false;
+    let mut records_dir: Option<String> = None;
+    let mut max_execs = 256usize;
+    let mut max_seconds = 30u64;
+    let mut max_rss_bytes = DEFAULT_MAX_RSS_BYTES;
+    let mut run_selftest = false;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--json" => json = true,
+            "--guided" => guided_mode = true,
+            "--selftest" => run_selftest = true,
+            "--records-dir" => {
+                records_dir = Some(args.next().unwrap_or_else(|| {
+                    eprintln!("--records-dir requires a directory");
+                    std::process::exit(2);
+                }));
+                guided_mode = true;
+            }
+            "--max-execs" => {
+                let raw = args.next().unwrap_or_else(|| {
+                    eprintln!("--max-execs requires a count");
+                    std::process::exit(2);
+                });
+                max_execs = raw.parse().unwrap_or_else(|_| {
+                    eprintln!("--max-execs must be a positive integer");
+                    std::process::exit(2);
+                });
+            }
+            "--max-seconds" => {
+                let raw = args.next().unwrap_or_else(|| {
+                    eprintln!("--max-seconds requires seconds");
+                    std::process::exit(2);
+                });
+                max_seconds = raw.parse().unwrap_or_else(|_| {
+                    eprintln!("--max-seconds must be a positive integer");
+                    std::process::exit(2);
+                });
+            }
+            "--max-rss-mb" => {
+                let raw = args.next().unwrap_or_else(|| {
+                    eprintln!("--max-rss-mb requires megabytes");
+                    std::process::exit(2);
+                });
+                let mb: u64 = raw.parse().unwrap_or_else(|_| {
+                    eprintln!("--max-rss-mb must be a positive integer");
+                    std::process::exit(2);
+                });
+                max_rss_bytes = mb.saturating_mul(1024 * 1024);
+            }
             "--crash-dir" => {
                 crash_dir = Some(args.next().unwrap_or_else(|| {
                     eprintln!("--crash-dir requires a directory");
@@ -167,11 +218,119 @@ fn main() {
             }
             other => {
                 eprintln!(
-                    "unknown argument `{other}`; use --target <name>, --mutations <n>, --crash-dir <dir>, --replay <file>, --json, or --list"
+                    "unknown argument `{other}`; use --target <name>, --mutations <n>, --guided, --records-dir <dir>, --max-execs <n>, --max-seconds <s>, --max-rss-mb <m>, --selftest, --crash-dir <dir>, --replay <file>, --json, or --list"
                 );
                 std::process::exit(2);
             }
         }
+    }
+
+    if run_selftest {
+        if let Err(err) = verify_plan_coverage() {
+            eprintln!("fa-fuzz-smoke: plan coverage check failed: {err}");
+            std::process::exit(1);
+        }
+        let budget = FuzzBudget {
+            max_executions: max_execs.max(1024),
+            max_seconds,
+            max_rss_bytes,
+            max_corpus_entries: 128,
+            seed: 0x000f_a77e_2026,
+            minimize_budget: MINIMIZE_BUDGET,
+        };
+        match run_planted_panic_selftest(&budget) {
+            Ok(report) => {
+                println!(
+                    "fa-fuzz-smoke: selftest=ok planted_caught={} clean_execs={}",
+                    report.crashes_caught.len(),
+                    report.clean_executions
+                );
+                return;
+            }
+            Err(err) => {
+                eprintln!("fa-fuzz-smoke: selftest FAILED: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if guided_mode {
+        let budget = FuzzBudget {
+            max_executions: max_execs,
+            max_seconds,
+            max_rss_bytes,
+            max_corpus_entries: 256,
+            seed: 0x000f_a77e_2026,
+            minimize_budget: MINIMIZE_BUDGET,
+        };
+        if let Some(dir) = records_dir {
+            let outcomes = write_all_target_run_records(std::path::Path::new(&dir), &budget)
+                .unwrap_or_else(|e| {
+                    eprintln!("fa-fuzz-smoke: {e}");
+                    std::process::exit(1);
+                });
+            let mut crashed = false;
+            for o in &outcomes {
+                if json {
+                    println!("{}", o.record.to_json_line());
+                } else {
+                    println!(
+                        "fa-fuzz-smoke: target={} edges={}->{} corpus={} execs={} seconds={} status={}",
+                        o.record.target,
+                        o.record.edges_before,
+                        o.record.edges_after,
+                        o.record.corpus_size,
+                        o.record.executions,
+                        o.record.seconds_str(),
+                        o.record.status
+                    );
+                }
+                if o.crash.is_some() {
+                    crashed = true;
+                }
+            }
+            if crashed {
+                std::process::exit(1);
+            }
+            return;
+        }
+        let targets: Vec<&FuzzTarget> = match selected_target.as_deref() {
+            Some(name) => vec![
+                LIVE_TARGETS
+                    .iter()
+                    .find(|t| t.name == name)
+                    .unwrap_or_else(|| {
+                        eprintln!("unknown live fuzz target `{name}`");
+                        std::process::exit(2);
+                    }),
+            ],
+            None => LIVE_TARGETS.iter().collect(),
+        };
+        let mut crashed = false;
+        for target in targets {
+            let o = run_target_guided(target, &budget);
+            if json {
+                println!("{}", o.record.to_json_line());
+            } else {
+                println!(
+                    "fa-fuzz-smoke: target={} edges={}->{} corpus={} execs={} seconds={} status={}",
+                    o.record.target,
+                    o.record.edges_before,
+                    o.record.edges_after,
+                    o.record.corpus_size,
+                    o.record.executions,
+                    o.record.seconds_str(),
+                    o.record.status
+                );
+            }
+            if o.crash.is_some() {
+                crashed = true;
+            }
+        }
+        if crashed {
+            std::process::exit(1);
+        }
+        return;
     }
 
     let live = |name: &str| {

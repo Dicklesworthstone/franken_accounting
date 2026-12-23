@@ -15,6 +15,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+pub mod guided;
+pub mod selftest;
+pub mod targets;
+
 use fa::{
     AgingCertificate, AgingReconciliationCertificate, AllocationReview, BalanceAllocationReview,
     BalanceRequest, Book, BookKeys, BundleRequest, BundleScope, CashFlowCertificate, Entropy,
@@ -263,11 +267,23 @@ impl DetRng {
 // ---------------------------------------------------------------------------
 
 pub fn fuzz_entry_codec(bytes: &[u8]) {
-    if let Ok(entry) = Entry::decode(bytes) {
-        let _ = entry.proposal.validate();
+    let decoded = Entry::decode(bytes);
+    guided::record_result(100, &decoded);
+    if let Ok(entry) = decoded {
+        guided::record_count_bucket(101, entry.proposal.legs.len());
+        guided::record_count_bucket(102, entry.proposal.unit_totals.len());
+        let _ = guided::record_branch(103, entry.proposal.control.is_some());
+        let _ = guided::record_branch(104, entry.proposal.base_totals.is_some());
+        let _ = guided::record_branch(105, !entry.proposal.supersession.is_empty());
+        let _ = guided::record_branch(106, entry.proposal.pending.is_some());
+        let val = entry.proposal.validate();
+        guided::record_result(107, &val);
         let _ = entry.proposal.proposal_digest();
-        let _ = entry.proposal.canonical_bytes();
-        if let Ok(reencoded) = entry.encode() {
+        let cb = entry.proposal.canonical_bytes();
+        guided::record_result(108, &cb);
+        let enc = entry.encode();
+        guided::record_result(109, &enc);
+        if let Ok(reencoded) = enc {
             let redecoded =
                 Entry::decode(&reencoded).expect("canonical Entry bytes must re-decode");
             assert_eq!(redecoded, entry, "Entry decode-encode-decode fixed point");
@@ -285,28 +301,39 @@ pub fn fuzz_entry_codec(bytes: &[u8]) {
 // ---------------------------------------------------------------------------
 
 pub fn fuzz_payload_decoders(bytes: &[u8]) {
-    let _ = Entry::decode(bytes);
-    if let Ok(unit) = UnitDefinition::decode(bytes)
+    let r = Entry::decode(bytes);
+    guided::record_result(200, &r);
+    let r = UnitDefinition::decode(bytes);
+    guided::record_result(201, &r);
+    if let Ok(unit) = r
         && let Ok(re) = unit.canonical_bytes()
     {
         assert_eq!(UnitDefinition::decode(&re), Ok(unit));
     }
-    if let Ok(view) = RedactedView::decode(bytes)
+    let r = RedactedView::decode(bytes);
+    guided::record_result_dbg(202, &r);
+    if let Ok(view) = r
         && let Ok(re) = view.canonical_bytes()
     {
         assert_eq!(RedactedView::decode(&re), Ok(view));
     }
-    if let Ok(plan) = TransitionPlan::decode(bytes)
+    let r = TransitionPlan::decode(bytes);
+    guided::record_result_dbg(203, &r);
+    if let Ok(plan) = r
         && let Ok(re) = plan.encode()
     {
         assert_eq!(TransitionPlan::decode(&re), Ok(plan));
     }
-    if let Ok(body) = RunBody::decode(bytes)
+    let r = RunBody::decode(bytes);
+    guided::record_result_dbg(204, &r);
+    if let Ok(body) = r
         && let Ok(re) = body.canonical_bytes()
     {
         assert_eq!(RunBody::decode(&re).expect("re-decode RunBody"), body);
     }
-    if let Ok(intent) = PostIntent::decode(bytes)
+    let r = PostIntent::decode(bytes);
+    guided::record_result_dbg(205, &r);
+    if let Ok(intent) = r
         && let Ok(re) = intent.canonical_bytes()
     {
         assert_eq!(
@@ -314,7 +341,9 @@ pub fn fuzz_payload_decoders(bytes: &[u8]) {
             intent
         );
     }
-    if let Ok(cert) = PlanCertificate::decode(bytes)
+    let r = PlanCertificate::decode(bytes);
+    guided::record_result_dbg(206, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(
@@ -322,62 +351,86 @@ pub fn fuzz_payload_decoders(bytes: &[u8]) {
             cert
         );
     }
-    if let Ok(plan) = PostPlan::decode(bytes)
+    let r = PostPlan::decode(bytes);
+    guided::record_result_dbg(207, &r);
+    if let Ok(plan) = r
         && let Ok(re) = plan.canonical_bytes()
     {
         assert_eq!(PostPlan::decode(&re).expect("re-decode PostPlan"), plan);
     }
-    if let Ok(cert) = ReportCertificate::decode(bytes)
+    let r = ReportCertificate::decode(bytes);
+    guided::record_result_dbg(208, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(ReportCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = SummaryCertificate::decode(bytes)
+    let r = SummaryCertificate::decode(bytes);
+    guided::record_result_dbg(209, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(SummaryCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = fa::QueryCertificate::decode(bytes)
+    let r = fa::QueryCertificate::decode(bytes);
+    guided::record_result_dbg(210, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(fa::QueryCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = RollForwardCertificate::decode(bytes)
+    let r = RollForwardCertificate::decode(bytes);
+    guided::record_result_dbg(211, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(RollForwardCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = AgingCertificate::decode(bytes)
+    let r = AgingCertificate::decode(bytes);
+    guided::record_result_dbg(212, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(AgingCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = AgingReconciliationCertificate::decode(bytes)
+    let r = AgingReconciliationCertificate::decode(bytes);
+    guided::record_result_dbg(213, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(AgingReconciliationCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = CashFlowCertificate::decode(bytes)
+    let r = CashFlowCertificate::decode(bytes);
+    guided::record_result_dbg(214, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(CashFlowCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = IndirectCashFlowCertificate::decode(bytes)
+    let r = IndirectCashFlowCertificate::decode(bytes);
+    guided::record_result_dbg(215, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(IndirectCashFlowCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = StatementDiffCertificate::decode(bytes)
+    let r = StatementDiffCertificate::decode(bytes);
+    guided::record_result_dbg(216, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(StatementDiffCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = ScenarioDiffCertificate::decode(bytes)
+    let r = ScenarioDiffCertificate::decode(bytes);
+    guided::record_result_dbg(217, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(ScenarioDiffCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(review) = AllocationReview::decode(bytes)
+    let r = AllocationReview::decode(bytes);
+    guided::record_result_dbg(218, &r);
+    if let Ok(review) = r
         && let Ok(re) = review.canonical_bytes()
     {
         assert_eq!(
@@ -385,7 +438,9 @@ pub fn fuzz_payload_decoders(bytes: &[u8]) {
             review
         );
     }
-    if let Ok(review) = BalanceAllocationReview::decode(bytes)
+    let r = BalanceAllocationReview::decode(bytes);
+    guided::record_result_dbg(219, &r);
+    if let Ok(review) = r
         && let Ok(re) = review.canonical_bytes()
     {
         assert_eq!(
@@ -393,7 +448,9 @@ pub fn fuzz_payload_decoders(bytes: &[u8]) {
             review
         );
     }
-    if let Ok(review) = SettlementReview::decode(bytes)
+    let r = SettlementReview::decode(bytes);
+    guided::record_result_dbg(220, &r);
+    if let Ok(review) = r
         && let Ok(re) = review.canonical_bytes()
     {
         assert_eq!(
@@ -401,7 +458,9 @@ pub fn fuzz_payload_decoders(bytes: &[u8]) {
             review
         );
     }
-    if let Ok(review) = SettlementGroupReview::decode(bytes)
+    let r = SettlementGroupReview::decode(bytes);
+    guided::record_result_dbg(221, &r);
+    if let Ok(review) = r
         && let Ok(re) = review.canonical_bytes()
     {
         assert_eq!(
@@ -416,27 +475,35 @@ pub fn fuzz_payload_decoders(bytes: &[u8]) {
 // ---------------------------------------------------------------------------
 
 pub fn fuzz_notary_state_and_proofs(bytes: &[u8]) {
-    if let Ok(state) = AccumulatorState::decode(bytes)
+    let r = AccumulatorState::decode(bytes);
+    guided::record_result_dbg(300, &r);
+    if let Ok(state) = r
         && let Ok(re) = state.canonical_bytes()
     {
         assert_eq!(AccumulatorState::decode(&re), Ok(state));
     }
-    if let Ok(cp) = TransparencyCheckpoint::decode(bytes)
+    let r = TransparencyCheckpoint::decode(bytes);
+    guided::record_result_dbg(301, &r);
+    if let Ok(cp) = r
         && let Ok(re) = cp.canonical_bytes()
     {
         assert_eq!(TransparencyCheckpoint::decode(&re), Ok(cp));
     }
-    if let Ok(receipt) = ProductionReceipt::decode(bytes)
+    let r = ProductionReceipt::decode(bytes);
+    guided::record_result(302, &r);
+    if let Ok(receipt) = r
         && let Ok(re) = receipt.canonical_bytes()
     {
         assert_eq!(ProductionReceipt::decode(&re), Ok(receipt));
     }
-    if let Ok(cp) = fa_verify::Checkpoint::decode(bytes) {
+    let r = fa_verify::Checkpoint::decode(bytes);
+    guided::record_result(303, &r);
+    if let Ok(cp) = r {
         let re = cp.encode();
         assert_eq!(fa_verify::Checkpoint::decode(&re), Ok(cp));
     }
-    let _ = fa_verify::LeafEnvelope::decode(bytes);
-    let _ = fa_verify::verify_state(bytes);
+    guided::record_result(304, &fa_verify::LeafEnvelope::decode(bytes));
+    guided::record_result(305, &fa_verify::verify_state(bytes));
 }
 
 // ---------------------------------------------------------------------------
@@ -449,21 +516,40 @@ pub fn fuzz_fa_verify_inputs(bytes: &[u8]) {
     let trusted_cp = &golden.verify_checkpoint;
     let signed_cp = &golden.signed_checkpoint;
 
-    let _ = fa_verify::verify_checkpoint(bytes, &trusted_keys);
-    let _ = fa_verify::verify_state(bytes);
-    let _ = fa_verify::verify_inclusion(bytes, trusted_cp);
-    let _ = fa_verify::verify_consistency(bytes, trusted_cp, trusted_cp);
-    let _ = fa_verify::verify_prefix(bytes, trusted_cp);
-    let _ = fa_verify::verify_balance(bytes, trusted_cp);
-    let _ = fa_verify::verify_scope(bytes, signed_cp, &golden.scope_claim, None);
-    let _ = fa_verify::verify_bundle(bytes, &trusted_keys, None);
+    guided::record_result(400, &fa_verify::verify_checkpoint(bytes, &trusted_keys));
+    guided::record_result(401, &fa_verify::verify_state(bytes));
+    guided::record_result(402, &fa_verify::verify_inclusion(bytes, trusted_cp));
+    guided::record_result(
+        403,
+        &fa_verify::verify_consistency(bytes, trusted_cp, trusted_cp),
+    );
+    guided::record_result(404, &fa_verify::verify_prefix(bytes, trusted_cp));
+    guided::record_result(405, &fa_verify::verify_balance(bytes, trusted_cp));
+    guided::record_result(
+        406,
+        &fa_verify::verify_scope(bytes, signed_cp, &golden.scope_claim, None),
+    );
+    let b = fa_verify::verify_bundle(bytes, &trusted_keys, None);
+    guided::record_result(407, &b);
+    if let Ok(rep) = &b {
+        let _ = guided::record_branch(408, rep.verified());
+    }
     if bytes.len() >= 2 {
         let split = (bytes[0] as usize) % bytes.len();
         let (left, right) = bytes.split_at(split);
-        let _ = fa_verify::verify_bundle(left, &trusted_keys, Some(right));
+        guided::record_result(
+            409,
+            &fa_verify::verify_bundle(left, &trusted_keys, Some(right)),
+        );
     }
-    let _ = fa_verify::redaction::verify_view_for(bytes, &golden.scope_root, &[0]);
-    let _ = fa_verify::disclosure::verify(bytes, &[0], &golden.scope_root);
+    guided::record_result(
+        410,
+        &fa_verify::redaction::verify_view_for(bytes, &golden.scope_root, &[0]),
+    );
+    guided::record_result(
+        411,
+        &fa_verify::disclosure::verify(bytes, &[0], &golden.scope_root),
+    );
 }
 
 /// fa-verify ads over untrusted text: the bundle and receipt are the golden,
@@ -475,16 +561,25 @@ pub fn fuzz_ads_extract(bytes: &[u8]) {
     let text = String::from_utf8_lossy(bytes);
     let keys = [g.public_key];
     let receipt = Some(g.receipt_bytes.as_slice());
-    let judge = |certificate: &str, chart: &str, gl: &str, tb: &str| {
-        let _ =
+    let judge = |site: u32, certificate: &str, chart: &str, gl: &str, tb: &str| {
+        let res =
             fa_verify::ads::verify_ads(certificate, chart, gl, tb, &g.bundle_bytes, &keys, receipt);
+        guided::record_result(site, &res);
+        if let Ok(rep) = res {
+            let _ = guided::record_branch(site + 10, rep.verified());
+            guided::record_count_bucket(site + 20, rep.failures.len());
+            for fail in rep.failures.iter().take(4) {
+                guided::record_err_template(site + 30, fail);
+            }
+        }
     };
     let ads = &g.ads_package;
     let chart = ads.chart_of_accounts.as_str();
-    judge(&ads.certificate_toml, chart, &text, &ads.trial_balance);
-    judge(&ads.certificate_toml, chart, &ads.gl_detail, &text);
-    judge(&text, chart, &ads.gl_detail, &ads.trial_balance);
+    judge(450, &ads.certificate_toml, chart, &text, &ads.trial_balance);
+    judge(451, &ads.certificate_toml, chart, &ads.gl_detail, &text);
+    judge(452, &text, chart, &ads.gl_detail, &ads.trial_balance);
     judge(
+        453,
         &ads.certificate_toml,
         &text,
         &ads.gl_detail,
@@ -503,7 +598,7 @@ pub fn fuzz_interop_readers(bytes: &[u8]) {
     let text = text.as_ref();
     if let Ok(units) = fa_formats::UnitCatalog::embedded() {
         let golden = &golden_seeds().ads_package;
-        for slot in 0..4 {
+        for slot in 0..4u32 {
             let mut package = golden.clone();
             let file = match slot {
                 0 => &mut package.chart_of_accounts,
@@ -512,20 +607,43 @@ pub fn fuzz_interop_readers(bytes: &[u8]) {
                 _ => &mut package.certificate_toml,
             };
             text.clone_into(file);
-            let _ = fa_formats::ads::read_ads_package(&package, &units);
+            guided::record_result(
+                500 + slot,
+                &fa_formats::ads::read_ads_package(&package, &units),
+            );
         }
-        let _ = fa_formats::saft::read_saft_xml(text, &units);
-        let _ = fa_formats::csv_gl::read_csv_gl(text, &units);
-        let _ = fa_formats::beancount::read_beancount(text, &units);
-        let _ = fa_formats::beancount::read_hledger(text, &units);
-        let _ = fa_formats::fwc::parse_fwc_plaid_transactions_sync(text, &units);
+        guided::record_result(504, &fa_formats::saft::read_saft_xml(text, &units));
+        guided::record_result(505, &fa_formats::csv_gl::read_csv_gl(text, &units));
+        guided::record_result(506, &fa_formats::beancount::read_beancount(text, &units));
+        guided::record_result(507, &fa_formats::beancount::read_hledger(text, &units));
+        guided::record_result(
+            508,
+            &fa_formats::fwc::parse_fwc_plaid_transactions_sync(text, &units),
+        );
     }
-    let _ = fa_formats::csv_gl::verify_ndjson_gl_stream(text);
-    let _ = fa_formats::xbrl::read_xbrl_instance_xml(text);
-    let _ = fa_formats::xbrl::parse_xbrl_taxonomy_schema_xml(text);
-    let _ = fa_formats::xbrl::parse_xbrl_calculation_linkbase_xml(text);
-    let _ = fa_formats::xbrl::verify_format_journal_xbrl_xml(text);
-    let _ = fa_formats::load_file::parse_concordance_dat(text);
+    guided::record_result(509, &fa_formats::csv_gl::verify_ndjson_gl_stream(text));
+    guided::record_result(510, &fa_formats::xbrl::read_xbrl_instance_xml(text));
+    guided::record_result(511, &fa_formats::xbrl::parse_xbrl_taxonomy_schema_xml(text));
+    guided::record_result(
+        512,
+        &fa_formats::xbrl::parse_xbrl_calculation_linkbase_xml(text),
+    );
+    guided::record_result(513, &fa_formats::xbrl::verify_format_journal_xbrl_xml(text));
+    guided::record_result(514, &fa_formats::load_file::parse_concordance_dat(text));
+    guided::record_result(515, &fa_formats::xbrl::read_xbrl_filing(text));
+    let csv_layout = fa_formats::xbrl::CsvFilingLayout {
+        delimiter: ',',
+        has_header: true,
+        concept_col: 0,
+        period_col: 1,
+        unit_col: Some(2),
+        value_col: 3,
+        decimals_col: Some(4),
+        scale_col: Some(5),
+        sign_col: Some(6),
+        dimension_cols: vec![("axis".into(), 7)],
+    };
+    guided::record_result(516, &fa_formats::xbrl::read_csv_filing(text, &csv_layout));
 }
 
 // ---------------------------------------------------------------------------
@@ -535,32 +653,47 @@ pub fn fuzz_interop_readers(bytes: &[u8]) {
 pub fn fuzz_registry_toml(bytes: &[u8]) {
     let cow = String::from_utf8_lossy(bytes);
     let text = cow.as_ref();
-    let _ = fa_registry::toml::parse(text);
+    guided::record_result(550, &fa_registry::toml::parse(text));
     if let Ok(classes) = EntryClasses::embedded() {
-        let _ = Admissibility::parse(&classes, text);
-        let _ = EvidencePolicy::from_text(text, &classes);
+        guided::record_result(551, &Admissibility::parse(&classes, text));
+        guided::record_result(552, &EvidencePolicy::from_text(text, &classes));
         if let Ok(adm) = Admissibility::embedded(&classes) {
-            let _ = SodPolicy::parse(text, &classes, &adm);
+            guided::record_result(553, &SodPolicy::parse(text, &classes, &adm));
         }
     }
-    let _ = fa_registry::reason_codes::ReasonCodes::from_text(text);
+    guided::record_result(
+        554,
+        &fa_registry::reason_codes::ReasonCodes::from_text(text),
+    );
     if let Ok(exits) = ExitCodes::embedded() {
-        let _ = fa_registry::refusal_catalog::RefusalCatalog::from_text(text, &exits);
+        guided::record_result(
+            555,
+            &fa_registry::refusal_catalog::RefusalCatalog::from_text(text, &exits),
+        );
     }
     if let Ok(policy) = EvidencePolicy::embedded() {
-        let _ = fa_registry::redaction_contracts::RedactionContracts::from_text(text, &policy);
+        guided::record_result(
+            556,
+            &fa_registry::redaction_contracts::RedactionContracts::from_text(text, &policy),
+        );
     }
-    let _ = fa_registry::procedures::Procedures::from_text(text);
-    let _ = Topology::parse(text);
+    guided::record_result(557, &fa_registry::procedures::Procedures::from_text(text));
+    guided::record_result(558, &Topology::parse(text));
     if let (Ok(inv), Ok(refusals)) = (
         fa_registry::invariants::Invariants::embedded(),
         fa_registry::refusal_catalog::RefusalCatalog::embedded(),
     ) {
-        let _ = fa_registry::threat_model::ThreatModel::parse(text, &inv, &refusals);
-        let _ = fa_registry::mutants::MutantLedger::parse(text, &inv, &refusals);
+        guided::record_result(
+            559,
+            &fa_registry::threat_model::ThreatModel::parse(text, &inv, &refusals),
+        );
+        guided::record_result(
+            560,
+            &fa_registry::mutants::MutantLedger::parse(text, &inv, &refusals),
+        );
     }
-    let _ = fa_registry::invariants::Invariants::parse(text);
-    let _ = fa_cli::verbs::Registry::parse(text);
+    guided::record_result(561, &fa_registry::invariants::Invariants::parse(text));
+    guided::record_result(562, &fa_cli::verbs::Registry::parse(text));
 }
 
 // ---------------------------------------------------------------------------
@@ -587,9 +720,23 @@ pub fn argv_from_bytes(bytes: &[u8]) -> Vec<String> {
 pub fn fuzz_cli_args(bytes: &[u8]) {
     let argv = argv_from_bytes(bytes);
     if let Ok(reg) = fa_cli::verbs::registry() {
-        let _ = fa_cli::args::parse(&argv, &reg.value_flags(), &reg.switches());
+        match fa_cli::args::parse(&argv, &reg.value_flags(), &reg.switches()) {
+            Ok(parsed) => {
+                guided::record_loc(600, 1);
+                guided::record_count_bucket(601, parsed.positional.len());
+                guided::record_count_bucket(602, parsed.flags.len());
+                guided::record_count_bucket(603, parsed.switches.len());
+            }
+            Err(err) => guided::record_err_template(600, &err.message),
+        }
     }
-    let _ = fa_cli::cli::parse_cli_invocation(&argv);
+    match fa_cli::cli::parse_cli_invocation(&argv) {
+        Ok(parsed) => {
+            guided::record_loc(604, 1);
+            guided::record_count_bucket(605, parsed.positional.len());
+        }
+        Err(err) => guided::record_err_template(604, &err.message),
+    }
 }
 
 /// fa-yrhb: the daemon wire, which `fad` reads from its socket before any
@@ -605,9 +752,20 @@ pub fn fuzz_daemon_wire(bytes: &[u8]) {
         return;
     };
     let (max, protocol) = (reg.daemon.max_frame_bytes, reg.daemon.protocol);
-    let drain = |decoder: &mut Decoder, frames: &mut Vec<Vec<u8>>| {
-        while let Ok(Some(frame)) = decoder.next_frame() {
-            frames.push(frame);
+    let drain = |decoder: &mut Decoder, frames: &mut Vec<Vec<u8>>| loop {
+        match decoder.next_frame() {
+            Ok(Some(frame)) => {
+                guided::record_loc(650, 1);
+                frames.push(frame);
+            }
+            Ok(None) => {
+                guided::record_loc(650, 0);
+                break;
+            }
+            Err(err) => {
+                guided::record_err_template(650, &err.to_string());
+                break;
+            }
         }
     };
     let split = bytes
@@ -619,23 +777,32 @@ pub fn fuzz_daemon_wire(bytes: &[u8]) {
     drain(&mut decoder, &mut frames);
     decoder.push(&bytes[split..]);
     drain(&mut decoder, &mut frames);
-    let _ = decoder.finish();
+    guided::record_result(651, &decoder.finish());
+    guided::record_count_bucket(652, frames.len());
     for payload in frames.iter().map(Vec::as_slice).chain([bytes]) {
-        let Ok(value) = canonical(payload) else {
+        let can = canonical(payload);
+        guided::record_result(653, &can);
+        let Ok(value) = can else {
             continue;
         };
-        if let Ok(request) = Request::from_json(&value, protocol) {
+        let req = Request::from_json(&value, protocol);
+        guided::record_result(654, &req);
+        if let Ok(request) = req {
             let again = canonical(request.to_json(protocol).render().as_bytes())
                 .and_then(|v| Request::from_json(&v, protocol));
             assert_eq!(again, Ok(request), "a request re-encodes without loss");
         }
-        if let Ok(response) = Response::from_json(&value, protocol) {
+        let resp = Response::from_json(&value, protocol);
+        guided::record_result(655, &resp);
+        if let Ok(response) = resp {
             let again = canonical(response.to_json(protocol).render().as_bytes())
                 .and_then(|v| Response::from_json(&v, protocol));
             assert_eq!(again, Ok(response), "a response re-encodes without loss");
         }
     }
-    if let Ok(frame) = encode(bytes, max) {
+    let enc = encode(bytes, max);
+    guided::record_result(656, &enc);
+    if let Ok(frame) = enc {
         let mut decoder = Decoder::new(max);
         decoder.push(&frame);
         assert_eq!(decoder.next_frame(), Ok(Some(bytes.to_vec())));
@@ -650,7 +817,9 @@ pub fn fuzz_daemon_wire(bytes: &[u8]) {
 pub fn fuzz_chart_import_json(bytes: &[u8]) {
     let cow = String::from_utf8_lossy(bytes);
     let text = cow.as_ref();
-    if let Ok(parsed) = fa_verbs::json::parse(text) {
+    let parsed_res = fa_verbs::json::parse(text);
+    guided::record_result_dbg(700, &parsed_res);
+    if let Ok(parsed) = parsed_res {
         let rendered = parsed.render();
         let reparsed =
             fa_verbs::json::parse(&rendered).expect("rendered Json must re-parse cleanly");
@@ -669,7 +838,11 @@ pub fn fuzz_chart_import_json(bytes: &[u8]) {
     if let Ok(units) = UnitRegistry::embedded()
         && let Some(usd) = units.lookup("USD")
     {
-        let _ = fa_cli::cli::parse_chart_specs("fuzz.json", text, usd, &units);
+        let specs = fa_cli::cli::parse_chart_specs("fuzz.json", text, usd, &units);
+        guided::record_result_dbg(701, &specs);
+        if let Ok(list) = specs {
+            guided::record_count_bucket(702, list.len());
+        }
     }
 }
 
@@ -678,23 +851,41 @@ pub fn fuzz_chart_import_json(bytes: &[u8]) {
 /// (ISO 20022 `camt.053`/`camt.052`, BAI2, OFX/QBO, CSV, SWIFT MT940) on arbitrary bytes.
 pub fn fuzz_legacy_gl_formats(bytes: &[u8]) {
     let text = String::from_utf8_lossy(bytes);
-    let _ = fa_formats::legacy::LegacyColumnMap::parse_toml(&text);
+    guided::record_result(750, &fa_formats::legacy::LegacyColumnMap::parse_toml(&text));
     if let Ok(units) = fa_formats::UnitCatalog::embedded() {
         let mut map = fa_formats::legacy::AccountMap::new(["1000", "2000", "3000", "4000", "5000"]);
         map.insert("Checking", "1000");
         map.insert("Opening Equity", "3000");
-        let _ = fa_formats::legacy::parse_quickbooks_iif(&text, &units, &map, "USD");
-        let _ = fa_formats::legacy::parse_quickbooks_csv(&text, &units, &map, "USD");
-        let _ = fa_formats::legacy::parse_xero_csv(&text, &units, &map, "USD");
-        let _ = fa_formats::legacy::parse_netsuite_csv(&text, &units, &map, "USD");
-        let _ = fa_formats::legacy::parse_beancount_ledger(&text, &units, &map);
-        let _ = fa_formats::legacy::parse_hledger_journal(&text, &units, &map);
-        let _ = fa_formats::bank::parse_camt053(&text, &units);
-        let _ = fa_formats::bank::parse_camt052(&text, &units);
-        let _ = fa_formats::bank::parse_bai2(&text, &units);
-        let _ = fa_formats::bank::parse_ofx_qbo(&text, &units);
-        let _ = fa_formats::bank::parse_bank_csv(&text, &units);
-        let _ = fa_formats::bank::parse_mt940(&text, &units);
+        guided::record_result(
+            751,
+            &fa_formats::legacy::parse_quickbooks_iif(&text, &units, &map, "USD"),
+        );
+        guided::record_result(
+            752,
+            &fa_formats::legacy::parse_quickbooks_csv(&text, &units, &map, "USD"),
+        );
+        guided::record_result(
+            753,
+            &fa_formats::legacy::parse_xero_csv(&text, &units, &map, "USD"),
+        );
+        guided::record_result(
+            754,
+            &fa_formats::legacy::parse_netsuite_csv(&text, &units, &map, "USD"),
+        );
+        guided::record_result(
+            755,
+            &fa_formats::legacy::parse_beancount_ledger(&text, &units, &map),
+        );
+        guided::record_result(
+            756,
+            &fa_formats::legacy::parse_hledger_journal(&text, &units, &map),
+        );
+        guided::record_result(757, &fa_formats::bank::parse_camt053(&text, &units));
+        guided::record_result(758, &fa_formats::bank::parse_camt052(&text, &units));
+        guided::record_result(759, &fa_formats::bank::parse_bai2(&text, &units));
+        guided::record_result(760, &fa_formats::bank::parse_ofx_qbo(&text, &units));
+        guided::record_result(761, &fa_formats::bank::parse_bank_csv(&text, &units));
+        guided::record_result(762, &fa_formats::bank::parse_mt940(&text, &units));
     }
 }
 
@@ -715,15 +906,21 @@ pub fn fuzz_gql_profile(bytes: &[u8]) {
     );
     match compiled {
         Ok(profiled) => {
+            guided::record_loc(800, 1);
             if let fa::QuerySelection::Native(native) = &profiled.selection {
+                guided::record_loc(801, 1);
                 let statement = native.statement(u64::MAX);
                 assert!(
                     statement.contains(" FOR SYSTEM_TIME AS OF SEQ 18446744073709551615 "),
                     "the resolved sequence is written into the native read: {statement}"
                 );
+            } else {
+                guided::record_loc(801, 2);
             }
         }
         Err(refusal) => {
+            guided::record_err_template(800, &format!("{refusal:?}"));
+            guided::record_count_bucket(802, refusal.at);
             assert!(
                 refusal.at <= text.len(),
                 "a refusal's offset lies inside the statement"
@@ -747,6 +944,8 @@ pub fn fuzz_canon_source(bytes: &[u8]) {
     let text = String::from_utf8_lossy(bytes);
     match fa_canon::compile(&text, &units) {
         Ok(rule) => {
+            guided::record_loc(850, 1);
+            guided::record_count_bucket(851, rule.ir().len());
             let again =
                 fa_canon::compile(&text, &units).expect("a rule that compiled compiles again");
             assert_eq!(again.ir(), rule.ir(), "compilation is deterministic");
@@ -756,6 +955,8 @@ pub fn fuzz_canon_source(bytes: &[u8]) {
             assert_eq!(decoded.ir_digest(), rule.ir_digest());
         }
         Err(error) => {
+            guided::record_err_template(850, &error.to_string());
+            guided::record_count_bucket(852, usize::try_from(error.line).unwrap_or(usize::MAX));
             // The lexer counts lines from 1 at each '\n'.
             let last_line = text.matches('\n').count() + 1;
             assert!(
@@ -764,7 +965,9 @@ pub fn fuzz_canon_source(bytes: &[u8]) {
             );
         }
     }
-    if let Ok(rule) = fa_canon::CompiledRule::decode(bytes, &units) {
+    let ir = fa_canon::CompiledRule::decode(bytes, &units);
+    guided::record_result(853, &ir);
+    if let Ok(rule) = ir {
         assert_eq!(rule.ir(), bytes, "the decoder accepts only canonical IR");
     }
 }
@@ -1530,39 +1733,50 @@ pub fn fuzz_mcp_args(bytes: &[u8]) {
     let (mcp, reg) = mcp_registries();
     let text = String::from_utf8_lossy(bytes);
     if text.len() <= 4096 {
-        let _ = fa_mcp::registry::shell_split(&text);
-        let _ = mcp.calls_in_text(reg, &text);
+        let tokens = fa_mcp::registry::shell_split(&text);
+        guided::record_count_bucket(901, tokens.len());
+        let calls = mcp.calls_in_text(reg, &text);
+        guided::record_count_bucket(902, calls.len());
     }
-    let wire = match fa_mcp::dispatch::parse_wire_json(&text) {
+    let wire_opt = fa_mcp::dispatch::parse_wire_json(&text);
+    guided::record_option(903, &wire_opt);
+    let wire = match wire_opt {
         Some(v) => v,
         None => {
-            let Ok(parsed) = fa_cli::json::parse(&text) else {
+            let parsed = fa_cli::json::parse(&text);
+            guided::record_result_dbg(904, &parsed);
+            let Ok(parsed) = parsed else {
                 return;
             };
             fa_mcp::dispatch::to_wire(&parsed)
         }
     };
-    if let Some(cli_json) = fa_mcp::dispatch::from_wire(&wire) {
+    let from_w = fa_mcp::dispatch::from_wire(&wire);
+    guided::record_option(905, &from_w);
+    if let Some(cli_json) = from_w {
         let _ = fa_mcp::dispatch::to_wire(&cli_json);
     }
-    let _ = fa_mcp::registry::forbidden_argument(&wire);
-    let _ = fa_mcp::detect::floats(&wire);
+    guided::record_option(906, &fa_mcp::registry::forbidden_argument(&wire));
+    guided::record_option(907, &fa_mcp::detect::floats(&wire));
 
     if !mcp.tools.is_empty() {
         let selector = usize::from(bytes.first().copied().unwrap_or(0)) % mcp.tools.len();
         let tool = &mcp.tools[selector];
-        let _ = tool.forbidden_path_argument(&wire);
-        let _ = tool.invocation(mcp, reg, &wire);
-        let _ = fa_mcp::detect::instants(tool, &wire);
-        let _ = fa_mcp::detect::placeholders(tool, &wire);
+        guided::record_option(908, &tool.forbidden_path_argument(&wire));
+        guided::record_result_dbg(909, &tool.invocation(mcp, reg, &wire));
+        guided::record_option(910, &fa_mcp::detect::instants(tool, &wire));
+        guided::record_option(911, &fa_mcp::detect::placeholders(tool, &wire));
         if let Some(post_tool) = mcp.tool_by_wire("fa_post_post") {
-            let _ = post_tool.forbidden_path_argument(&wire);
-            let _ = post_tool.invocation(mcp, reg, &wire);
+            guided::record_option(912, &post_tool.forbidden_path_argument(&wire));
+            guided::record_result_dbg(913, &post_tool.invocation(mcp, reg, &wire));
         }
     }
     if !fa_mcp::registry::MACROS.is_empty() {
         let idx = usize::from(bytes.get(1).copied().unwrap_or(0)) % fa_mcp::registry::MACROS.len();
-        let _ = fa_mcp::registry::MACROS[idx].forbidden_path_argument(&wire);
+        guided::record_option(
+            914,
+            &fa_mcp::registry::MACROS[idx].forbidden_path_argument(&wire),
+        );
     }
 }
 
@@ -1571,21 +1785,36 @@ pub fn fuzz_mcp_args(bytes: &[u8]) {
 pub fn fuzz_bundle(bytes: &[u8]) {
     let golden = golden_seeds();
     let keys = [golden.public_key];
-    let _ = fa_verify::verify_bundle(bytes, &keys, None);
-    let _ = fa_verify::verify_bundle(bytes, &keys, Some(&golden.receipt_bytes));
-    let _ = fa_verify::verify_bundle(&golden.bundle_bytes, &keys, Some(bytes));
-    let _ = fa_verify::report::verify_report(bytes, &keys, None, None);
-    let _ = fa_verify::report::verify_report(
-        bytes,
-        &keys,
-        Some(&golden.verify_checkpoint),
-        Some(&golden.receipt_bytes),
+    guided::record_result(950, &fa_verify::verify_bundle(bytes, &keys, None));
+    guided::record_result(
+        951,
+        &fa_verify::verify_bundle(bytes, &keys, Some(&golden.receipt_bytes)),
+    );
+    guided::record_result(
+        952,
+        &fa_verify::verify_bundle(&golden.bundle_bytes, &keys, Some(bytes)),
+    );
+    guided::record_result(
+        953,
+        &fa_verify::report::verify_report(bytes, &keys, None, None),
+    );
+    guided::record_result(
+        954,
+        &fa_verify::report::verify_report(
+            bytes,
+            &keys,
+            Some(&golden.verify_checkpoint),
+            Some(&golden.receipt_bytes),
+        ),
     );
     if bytes.len() >= 2 {
         let split = (bytes[0] as usize) % bytes.len();
         let (left, right) = bytes.split_at(split);
-        let _ = fa_verify::verify_bundle(left, &keys, Some(right));
-        let _ = fa_verify::report::verify_report(left, &keys, None, Some(right));
+        guided::record_result(955, &fa_verify::verify_bundle(left, &keys, Some(right)));
+        guided::record_result(
+            956,
+            &fa_verify::report::verify_report(left, &keys, None, Some(right)),
+        );
     }
 }
 
@@ -1595,7 +1824,9 @@ pub fn fuzz_bundle(bytes: &[u8]) {
 pub fn fuzz_certificate(bytes: &[u8]) {
     let golden = golden_seeds();
     let keys = [golden.public_key];
-    if let Ok(cert) = PlanCertificate::decode(bytes)
+    let r = PlanCertificate::decode(bytes);
+    guided::record_result_dbg(970, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(
@@ -1603,62 +1834,85 @@ pub fn fuzz_certificate(bytes: &[u8]) {
             cert
         );
     }
-    if let Ok(cert) = ReportCertificate::decode(bytes)
+    let r = ReportCertificate::decode(bytes);
+    guided::record_result_dbg(971, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(ReportCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = SummaryCertificate::decode(bytes)
+    let r = SummaryCertificate::decode(bytes);
+    guided::record_result_dbg(972, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(SummaryCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = fa::QueryCertificate::decode(bytes)
+    let r = fa::QueryCertificate::decode(bytes);
+    guided::record_result_dbg(973, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(fa::QueryCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = RollForwardCertificate::decode(bytes)
+    let r = RollForwardCertificate::decode(bytes);
+    guided::record_result_dbg(974, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(RollForwardCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = AgingCertificate::decode(bytes)
+    let r = AgingCertificate::decode(bytes);
+    guided::record_result_dbg(975, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(AgingCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = AgingReconciliationCertificate::decode(bytes)
+    let r = AgingReconciliationCertificate::decode(bytes);
+    guided::record_result_dbg(976, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(AgingReconciliationCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = CashFlowCertificate::decode(bytes)
+    let r = CashFlowCertificate::decode(bytes);
+    guided::record_result_dbg(977, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(CashFlowCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = IndirectCashFlowCertificate::decode(bytes)
+    let r = IndirectCashFlowCertificate::decode(bytes);
+    guided::record_result_dbg(978, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(IndirectCashFlowCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = StatementDiffCertificate::decode(bytes)
+    let r = StatementDiffCertificate::decode(bytes);
+    guided::record_result_dbg(979, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(StatementDiffCertificate::decode(&re), Ok(cert));
     }
-    if let Ok(cert) = ScenarioDiffCertificate::decode(bytes)
+    let r = ScenarioDiffCertificate::decode(bytes);
+    guided::record_result_dbg(980, &r);
+    if let Ok(cert) = r
         && let Ok(re) = cert.canonical_bytes()
     {
         assert_eq!(ScenarioDiffCertificate::decode(&re), Ok(cert));
     }
-    let _ = fa_verify::report::verify_report_expected(
-        bytes,
-        &keys,
-        Some(&golden.verify_checkpoint),
-        None,
-        Some(&[0x55; 32]),
+    guided::record_result(
+        981,
+        &fa_verify::report::verify_report_expected(
+            bytes,
+            &keys,
+            Some(&golden.verify_checkpoint),
+            None,
+            Some(&[0x55; 32]),
+        ),
     );
 }
 
@@ -2047,6 +2301,172 @@ mod tests {
         assert!(
             caught,
             "cli_args smoke campaign must catch a planted panic on --book \"\""
+        );
+    }
+
+    /// fa-yrhb (2026-12-22 requirement 2): for every decoder target that reads
+    /// outside input, the coverage-guided retained corpus covers strictly more
+    /// edges than its seed corpus alone, verified by independent replay; and
+    /// two distinct garbage inputs hitting the same check produce identical
+    /// edges (anti-tautology check).
+    #[test]
+    fn the_retained_corpus_covers_more_edges_than_its_seeds() {
+        // Anti-tautology: two distinct malformed inputs that fail at the exact
+        // same check in `entry_codec` must produce identical edge traces.
+        let e1 = guided::with_edge_trace(|| fuzz_entry_codec(b"\xde\xad\xbe\xef"));
+        let e2 = guided::with_edge_trace(|| fuzz_entry_codec(b"\xca\xfe\xba\xbe"));
+        assert!(!e1.is_empty(), "entry_codec must emit real edges");
+        assert_eq!(
+            e1, e2,
+            "distinct garbage inputs failing at the same check must emit identical edges"
+        );
+
+        let budget = guided::FuzzBudget::for_target_smoke(0xfa_2026_1222);
+        for target in LIVE_TARGETS {
+            let seeds = seeds_for_target(target.name);
+            let seed_edges = guided::measure_corpus_edges(target.run, &seeds);
+            let outcome = guided::run_target_guided(target, &budget);
+            assert!(
+                outcome.crash.is_none(),
+                "live target `{}` unexpectedly crashed during guided campaign",
+                target.name
+            );
+            let retained_edges = guided::measure_corpus_edges(target.run, &outcome.retained_corpus);
+            assert_eq!(
+                outcome.record.edges_before, seed_edges,
+                "edges_before mismatch on `{}`",
+                target.name
+            );
+            assert_eq!(
+                outcome.record.edges_after, retained_edges,
+                "edges_after mismatch on `{}`",
+                target.name
+            );
+            assert!(
+                retained_edges > seed_edges,
+                "retained corpus for `{}` must cover strictly more edges than its seeds alone (before={seed_edges}, after={retained_edges}, execs={})",
+                target.name,
+                outcome.record.executions
+            );
+            assert!(
+                outcome.retained_corpus.len() > seeds.len(),
+                "retained corpus for `{}` must retain newly discovered edge-expanding inputs",
+                target.name
+            );
+        }
+    }
+
+    /// fa-yrhb (2026-12-22 requirement 1): every target writes a parseable run
+    /// record naming edges covered before and after, corpus size, executions,
+    /// elapsed seconds, budgets, and tool identity/version; malformed records
+    /// are refused.
+    #[test]
+    fn each_target_writes_a_run_record_with_edges_before_and_after() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("fa-fuzz-records-{}-{nanos}", std::process::id()));
+        let budget = guided::FuzzBudget::for_target_smoke(0xfa_2026_9001);
+        let outcomes = guided::write_all_target_run_records(&dir, &budget)
+            .expect("write all target run records");
+        assert_eq!(outcomes.len(), LIVE_TARGETS.len());
+
+        let summary_text =
+            std::fs::read_to_string(dir.join("summary.jsonl")).expect("summary.jsonl");
+        let summary_lines: Vec<&str> = summary_text.lines().collect();
+        assert_eq!(summary_lines.len(), LIVE_TARGETS.len());
+
+        for (target, line) in LIVE_TARGETS.iter().zip(&summary_lines) {
+            let path = dir.join(format!("{}.toml", target.name));
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|e| panic!("missing record {}: {e}", path.display()));
+            let rec = guided::FuzzRunRecord::parse_toml(&text)
+                .unwrap_or_else(|e| panic!("invalid record for `{}`: {e}", target.name));
+            assert_eq!(rec.target, target.name);
+            assert_eq!(rec.tool, guided::TOOL_NAME);
+            assert_eq!(rec.tool_version, guided::TOOL_VERSION);
+            assert!(rec.seed_count >= 1);
+            assert!(rec.corpus_size > rec.seed_count);
+            assert!(rec.edges_before >= 1);
+            assert!(rec.edges_after > rec.edges_before);
+            assert!(rec.executions >= budget.max_executions);
+            assert!(rec.max_seconds > 0);
+            assert!(rec.max_rss_bytes > 0);
+            assert_eq!(rec.status, "ok");
+            assert!(
+                line.contains("\"event\":\"fuzz_run_record\"")
+                    && line.contains(&format!("\"target\":\"{}\"", target.name))
+                    && line.contains(&format!("\"edges_before\":{}", rec.edges_before))
+                    && line.contains(&format!("\"edges_after\":{}", rec.edges_after)),
+                "{line}"
+            );
+        }
+
+        // Planted negatives: inverted edge counts and missing fields are refused.
+        let bad_edges = "target = \"entry_codec\"\ntool = \"fa-fuzz-guided\"\ntool_version = \"0.0.1\"\nseed_count = 2\ncorpus_size = 3\nedges_before = 10\nedges_after = 5\nexecutions = 100\nelapsed_ms = 50\nseconds = \"0.050\"\nmax_seconds = 10\nmax_rss_bytes = 1024\ncorpus_bytes = 10\nstatus = \"ok\"\n";
+        assert!(guided::FuzzRunRecord::parse_toml(bad_edges).is_err());
+        let missing_tool = "target = \"entry_codec\"\nseed_count = 1\ncorpus_size = 1\n";
+        assert!(guided::FuzzRunRecord::parse_toml(missing_tool).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// fa-yrhb (2026-12-22 requirement 3): a planted multi-step decoder fault
+    /// behind four independent byte gates is NOT reached by unguided random
+    /// mutation within the budget, and IS reached (and minimized) by
+    /// coverage-guided search under the exact same seed, mutator, and budget.
+    #[test]
+    fn guided_search_reaches_a_planted_fault_that_random_input_does_not() {
+        let seeds = vec![vec![0u8; 8]];
+        let budget = guided::FuzzBudget {
+            max_executions: 15_000,
+            max_seconds: 15,
+            max_rss_bytes: guided::DEFAULT_MAX_RSS_BYTES,
+            max_corpus_entries: 128,
+            seed: 0x000f_a77e_2026_0007,
+            minimize_budget: 2048,
+        };
+
+        let unguided = guided::run_unguided_campaign(
+            "planted_multi_step",
+            guided::planted_multi_step_framed_decoder,
+            &seeds,
+            &budget,
+        );
+        assert!(
+            unguided.crash.is_none(),
+            "unguided random search must not reach the 4-step fault in {} execs",
+            budget.max_executions
+        );
+        assert_eq!(unguided.record.executions, budget.max_executions);
+
+        let guided_res = guided::run_guided_campaign(
+            "planted_multi_step",
+            guided::planted_multi_step_framed_decoder,
+            &seeds,
+            &budget,
+        );
+        let crash = guided_res
+            .crash
+            .as_ref()
+            .expect("coverage-guided search must reach the 4-step fault within budget");
+        assert!(
+            guided_res.record.executions < budget.max_executions,
+            "guided search should hit the fault well before budget exhaustion ({})",
+            guided_res.record.executions
+        );
+        assert!(
+            guided_res.record.edges_after > guided_res.record.edges_before,
+            "guided search must expand edges across intermediate gates (before={}, after={})",
+            guided_res.record.edges_before,
+            guided_res.record.edges_after
+        );
+        assert_eq!(guided_res.record.status, "crash");
+        assert!(
+            panics(guided::planted_multi_step_framed_decoder, &crash.minimized),
+            "minimized crash reproducer must still trigger the planted fault"
         );
     }
 }
