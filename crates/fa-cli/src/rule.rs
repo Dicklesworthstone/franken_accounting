@@ -28,7 +28,7 @@ use crate::args::Args;
 use crate::cli::{
     Ctx, Fail, Out, check_post_planning_options, document_claim, emit_batch_plan, emit_post_plan,
     find_event, hex, known_at_read_flag, parse_vid, plan_batch_into_draft, plan_intent_into_draft,
-    read_plan_bytes, usage,
+    read_plan_bytes, usage, write_new_output_file,
 };
 use crate::json::{Json, obj, s};
 
@@ -36,11 +36,9 @@ const CHECK: &str = "fa rule check <rule-file|->";
 const PROPOSE: &str = "fa rule propose <rule-file|-> [--key K]";
 const LIST: &str = "fa rule list [--as-known-at HEAD|<seq>]";
 const SHOW: &str = "fa rule show <ir_digest> [--as-known-at HEAD|<seq>]";
-const ACTIVATE: &str =
-    "fa rule activate <ir_digest> --from YYYY-MM-DD [--until YYYY-MM-DD] [--key K] --dry-run";
+const ACTIVATE: &str = "fa rule activate <ir_digest> --from YYYY-MM-DD [--until YYYY-MM-DD] [--key K] --dry-run [--plan-out <new-file>]";
 const COMMIT: &str = "fa rule activate --plan <file|-> --approval <vid> --approval <vid>";
-const WITHDRAW: &str =
-    "fa rule withdraw <rule-name> --from YYYY-MM-DD --reason <text> [--key K] --dry-run";
+const WITHDRAW: &str = "fa rule withdraw <rule-name> --from YYYY-MM-DD --reason <text> [--key K] --dry-run [--plan-out <new-file>]";
 const COMMIT_WITHDRAWAL: &str =
     "fa rule withdraw --plan <file|-> --approval <vid> --approval <vid>";
 const DERIVE: &str = "fa rule derive --event <code|vid> [--input <rule-name>.<input>=<value>]... [--rule <ir_digest> [--input <input>=<value>]... [--key K] [--after-reversal <reversal vid> | --in-addition-to <entry vid>]] [--dry-run [--plan-out <new-file>] | --draft <name>]";
@@ -465,6 +463,15 @@ fn force_dates(from: DateDay, until: Option<DateDay>) -> String {
     }
 }
 
+/// Write a planned rule change to the new file `--plan-out` names, where
+/// `--plan` reads it back.
+fn save_plan(ctx: &Ctx<'_>, args: &Args, bytes: &[u8], what: &str) -> Result<(), Fail> {
+    match args.flag("--plan-out") {
+        None => Ok(()),
+        Some(path) => write_new_output_file(&ctx.files, path, bytes, what, "--plan-out"),
+    }
+}
+
 /// `fa rule activate`: plan with `--dry-run`, or commit an approved plan.
 fn activate(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let approvals = args.flag_all("--approval");
@@ -546,9 +553,11 @@ fn plan_activation(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let proposal = plan
         .proposal_digest(book.context())
         .map_err(|e| Fail::Internal(format!("rule activation digest: {e}")))?;
-    let encoded = hex(&plan
+    let bytes = plan
         .encode()
-        .map_err(|e| Fail::Internal(format!("rule activation plan encoding: {e}")))?);
+        .map_err(|e| Fail::Internal(format!("rule activation plan encoding: {e}")))?;
+    save_plan(ctx, args, &bytes, "rule activation plan")?;
+    let encoded = hex(&bytes);
     if let Some(until) = plan.effective_until {
         ctx.out.warn(format!(
             "after {} no version of rule {} is in force: a version this one replaces does not come back by itself",
@@ -867,9 +876,11 @@ fn plan_withdrawal(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let proposal = plan
         .proposal_digest(book.context())
         .map_err(|e| Fail::Internal(format!("rule withdrawal digest: {e}")))?;
-    let encoded = hex(&plan
+    let bytes = plan
         .encode()
-        .map_err(|e| Fail::Internal(format!("rule withdrawal plan encoding: {e}")))?);
+        .map_err(|e| Fail::Internal(format!("rule withdrawal plan encoding: {e}")))?;
+    save_plan(ctx, args, &bytes, "rule withdrawal plan")?;
+    let encoded = hex(&bytes);
     let effect = withdrawal_effect(&plan.rule_name, &gap);
     ctx.out.at_book(&book)?;
     ctx.out.event(

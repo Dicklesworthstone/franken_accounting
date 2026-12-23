@@ -688,7 +688,7 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
     let definition = StatementDefinition::embedded(mode).map_err(|error| {
         usage(
             format!("statement definition: {error}"),
-            "fa statement balance-sheet|income-statement --for <period> --json",
+            "fa statement balance-sheet|income-statement --for <period> --json; the cash flow statement is fa gl cash-flow --account <cash accounts> --from YYYY-MM-DD --to YYYY-MM-DD --policy <file.json|-> | --policy-name <name>",
         )
     })?;
     let compare_raw = args.flag("--compare").map(String::from);

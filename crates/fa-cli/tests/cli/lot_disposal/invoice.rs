@@ -15,7 +15,7 @@ use fgdb_types::{CommitSeq, VId};
 
 const FIFO_THREE: &str = "qty=3 unit_price=\"25.00 USD\" inventory=1400 quantity_unit=SHARE quantity_offset=1499 cost_offset=5100 lot_law=FIFO";
 
-fn fixture(law: &str) -> std::io::Result<(PathBuf, PathBuf, String)> {
+pub(super) fn fixture(law: &str) -> std::io::Result<(PathBuf, PathBuf, String)> {
     let (dir, book, evidence) = sale_fixture(law)?;
     let party = write(
         &dir,
@@ -192,6 +192,33 @@ fn assert_sale_and_cost(
         assert_eq!(leg.side, side);
         assert_eq!(leg.amount, amount);
     }
+}
+
+/// Enter an invoice with one stock line dated `date`, and return the date and
+/// the cost of the relief posted with it.
+pub(super) fn dated_sale_and_its_cost(
+    book: &Path,
+    evidence: &str,
+    number: &str,
+    date: &str,
+    line: &str,
+) -> (String, String) {
+    let mut args = invoice_args(evidence, number, &[line]);
+    let at = args.iter().position(|word| word == "2026-03-15").unwrap();
+    args[at] = date.to_string();
+    let posted = doc(&invoke(book, "invoice with stock", &args));
+    let entries = members(book, &posted);
+    let book = open(book);
+    let units = &book.context().units;
+    let disposal = entries
+        .iter()
+        .find(|(entry, _)| entry.proposal.lot_disposal_basis().unwrap().is_some())
+        .unwrap();
+    let legs = &disposal.0.proposal.legs;
+    (
+        disposal.0.proposal.effective_date.render(),
+        legs[3].amount.render(units),
+    )
 }
 
 fn acquisition(dir: &Path, book: &Path, evidence: &str, key: &str) {

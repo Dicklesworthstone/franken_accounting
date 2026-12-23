@@ -519,6 +519,8 @@ fn manual_cost_plugs_and_unapproved_policy_changes_fail_without_posting() -> std
                 text(&reviewed, "proposal_digest"),
                 "--as",
                 principal,
+                "--sign-key",
+                &signing_key(&book, principal),
                 "--json",
             ],
         ));
@@ -1665,6 +1667,112 @@ fn dispose_dry_run_names_law_and_derived_legs() -> std::io::Result<()> {
             "{law}: {out}"
         );
         assert_eq!(frontier(&book), before, "{law}: the review wrote");
+    }
+    Ok(())
+}
+
+/// Purchases are entered first, sales afterwards, as paperwork arrives. Under
+/// LIFO a purchase dated after the sale would be taken first if it counted:
+/// 2.00 a share instead of 10.00.
+#[test]
+fn a_sale_entered_after_a_later_purchase_takes_the_goods_of_its_own_date() -> std::io::Result<()> {
+    // 10 SHARE at 10.00 on 03-05, 10 SHARE at 2.00 on 03-10.
+    let (_dir, book, evidence) = invoice::fixture("LIFO")?;
+    let dispose = |date: &'static str, key: &'static str, quantity: &'static str| {
+        vec![
+            "dispose",
+            "--account",
+            "1400",
+            "--quantity",
+            quantity,
+            "--quantity-offset",
+            "1499",
+            "--cost-offset",
+            "5100",
+            "--date",
+            date,
+            "--key",
+            key,
+            "--evidence",
+            evidence.as_str(),
+            "--json",
+        ]
+    };
+    let refused = |step: &str, args: &[&str]| {
+        let before = frontier(&book);
+        let (code, out, err) = run(&book, step, args);
+        assert_eq!(code, 3, "{step}: {out}\n{err}");
+        assert_eq!(frontier(&book), before, "{step}: a refusal wrote");
+        doc(&out)
+    };
+
+    ok(
+        &book,
+        "sale of the 7th",
+        &dispose("2026-03-07", "sale-7", "4.000000 SHARE"),
+    );
+    assert_eq!(
+        remaining_lots(&book, "1400"),
+        [
+            ("10.000000 SHARE".to_string(), "20.00 USD".to_string()),
+            ("6.000000 SHARE".to_string(), "60.00 USD".to_string()),
+        ]
+    );
+    let line = "qty=2 unit_price=\"25.00 USD\" inventory=1400 quantity_unit=SHARE quantity_offset=1499 cost_offset=5100 lot_law=LIFO";
+    assert_eq!(
+        invoice::dated_sale_and_its_cost(&book, &evidence, "INV-8", "2026-03-08", line),
+        ("2026-03-08".to_string(), "20.00 USD".to_string())
+    );
+
+    // 4 are left on the 9th; `fa gl lots` shows 14, so the shortage says for
+    // which day it holds.
+    let short = refused(
+        "more than was there",
+        &dispose("2026-03-09", "sale-9", "5.000000 SHARE"),
+    );
+    assert!(
+        text(&short, "message").contains("only 4.000000 SHARE is open on 2026-03-09"),
+        "{short:?}"
+    );
+
+    // A sale of the 20th takes 10 at 2.00 and 1 at 10.00, so a sale of the
+    // 9th would have changed its cost.
+    let later = doc(&ok(
+        &book,
+        "sale of the 20th",
+        &dispose("2026-03-20", "sale-20", "11.000000 SHARE"),
+    ));
+    let later = text(&later, "vid").to_string();
+    let blocked = refused(
+        "a sale before a recorded sale",
+        &dispose("2026-03-09", "sale-9", "3.000000 SHARE"),
+    );
+    let place = blocked.get("refusal").unwrap().get("where").unwrap();
+    assert_eq!(text(place, "later_entry"), later);
+    assert_eq!(text(place, "later_date"), "2026-03-20");
+    let shown = format!("fa entry show {later}");
+    assert!(text(&blocked, "fix").contains(&shown), "{blocked:?}");
+    let words: Vec<_> = shown.split(' ').skip(1).chain(["--json"]).collect();
+    ok(&book, "the entry it names", &words);
+
+    // Its way out: reverse the later sale and enter both in date order.
+    ok(
+        &book,
+        "reverse the later sale",
+        &["reverse", &later, "--reason", "DataEntryError", "--json"],
+    );
+    ok(
+        &book,
+        "sale of the 9th",
+        &dispose("2026-03-09", "sale-9", "3.000000 SHARE"),
+    );
+    ok(
+        &book,
+        "sale of the 20th again",
+        &dispose("2026-03-20", "sale-20-again", "11.000000 SHARE"),
+    );
+    for (quantity, cost) in remaining_lots(&book, "1400") {
+        assert_eq!((&*quantity, &*cost), ("0.000000 SHARE", "0.00 USD"));
     }
     Ok(())
 }

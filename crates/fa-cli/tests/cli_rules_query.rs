@@ -617,13 +617,23 @@ fn a_withdrawn_rule_stops_deriving_and_the_refusal_names_it() -> std::io::Result
             "approval_vid",
         )
     };
-    // `rule <argv> --dry-run`: the plan, and the file holding its bytes.
+    // `rule <argv> --dry-run --plan-out`: the plan, and the file it saved. A
+    // file that exists is not overwritten, and without --dry-run there is no
+    // plan to save.
     let plan = |file: &str, argv: &[&str]| -> (Json, String) {
+        let path = dir.join(file).display().to_string();
         let mut line = vec!["rule"];
         line.extend(argv);
-        line.extend(["--dry-run", "--json"]);
+        line.extend(["--plan-out", &path, "--json"]);
+        let (code, out, err) = run(&line);
+        assert_eq!(code, 2, "{line:?}\n{out}\n{err}");
+        assert!(!Path::new(&path).exists(), "{path}");
+        line.push("--dry-run");
         let planned = doc(&ok(&line));
-        let path = write(&dir, file, text(&planned, "bytes"));
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(fa_journal::evidence::hex(&saved), text(&planned, "bytes"));
+        assert_eq!(run(&line).0, 2, "{path} was overwritten");
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
         (planned, path)
     };
     let commit_line = |mode: &str, path: &str, approvals: &[&str]| -> Vec<String> {
