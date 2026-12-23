@@ -4462,8 +4462,8 @@ fields = ["id:string", "kind:string", "period:string", "entry_vids:[hex]", "summ
 
 [[shape]]
 name = "lot_item"
-doc = "One cost-basis lot on an `AnyUnit` account: its acquiring entry and leg ordinals (`qty_ordinal` in the non-base quantity unit, `cost_ordinal` in the book's base unit), original/relieved/open quantities and costs, and ordered `RELIEVES` applications."
-fields = ["dimensions:[batch_plan_dimension]", "entry:hex", "entry_digest:hex", "qty_ordinal:int", "cost_ordinal:int", "side:string", "effective_date:date", "recorded_at:seq", "original_quantity:amount", "relieved_quantity:amount", "open_quantity:amount", "original_cost:amount", "relieved_cost:amount", "open_cost:amount", "relieves:[lot_relief]"]
+doc = "One cost-basis lot on an `AnyUnit` account: its acquiring entry and leg ordinals (`qty_ordinal` in the non-base quantity unit, `cost_ordinal` in the book's base unit), original/relieved/open quantities and costs, and ordered `RELIEVES` applications. `partition` names the lot's dimensions the way `fa dispose --dimension` takes them (`fund:GEN`), empty for a lot without dimensions."
+fields = ["dimensions:[batch_plan_dimension]", "partition:[string]", "entry:hex", "entry_digest:hex", "qty_ordinal:int", "cost_ordinal:int", "side:string", "effective_date:date", "recorded_at:seq", "original_quantity:amount", "relieved_quantity:amount", "open_quantity:amount", "original_cost:amount", "relieved_cost:amount", "open_cost:amount", "relieves:[lot_relief]"]
 
 [[shape]]
 name = "lot_relief"
