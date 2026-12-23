@@ -131,15 +131,21 @@ fn required<'a>(args: &'a Args, name: &str) -> Result<&'a str, Fail> {
         .ok_or_else(|| usage(format!("{name} is required"), DISPOSE_USAGE))
 }
 
-fn options(args: &Args, flags: &[&str], switches: &[&str]) -> Result<(), Fail> {
+/// Refuse a flag or switch the verb accepts but this operation ignores.
+pub(crate) fn options(
+    args: &Args,
+    flags: &[&str],
+    switches: &[&str],
+    example: &str,
+) -> Result<(), Fail> {
     const GLOBAL: &[&str] = &[
         "--book", "--keys", "--as", "--via", "--format", "--token", "--grant",
     ];
     for (name, values) in &args.flags {
         if !flags.contains(&name.as_str()) && !GLOBAL.contains(&name.as_str()) {
             return Err(usage(
-                format!("{name} is not used by this lot operation"),
-                DISPOSE_USAGE,
+                format!("{name} is not used by this operation"),
+                example,
             ));
         }
         if values.len() > 1
@@ -148,10 +154,7 @@ fn options(args: &Args, flags: &[&str], switches: &[&str]) -> Result<(), Fail> {
                 "--target" | "--evidence" | "--approval" | "--grant" | "--dimension"
             )
         {
-            return Err(usage(
-                format!("{name} must be supplied only once"),
-                DISPOSE_USAGE,
-            ));
+            return Err(usage(format!("{name} must be supplied only once"), example));
         }
     }
     let mut seen = BTreeSet::new();
@@ -165,7 +168,7 @@ fn options(args: &Args, flags: &[&str], switches: &[&str]) -> Result<(), Fail> {
         {
             return Err(usage(
                 format!("unexpected or repeated switch {name}"),
-                DISPOSE_USAGE,
+                example,
             ));
         }
     }
@@ -198,7 +201,12 @@ fn review_mode(args: &Args) -> Result<bool, Fail> {
     Ok(review)
 }
 
-fn approvals(args: &Args, proposal: &EntryPayload) -> Result<Vec<ApprovalRef>, Fail> {
+/// The `--approval` flags as references that bind `proposal`.
+pub(crate) fn approvals(
+    args: &Args,
+    proposal: &EntryPayload,
+    example: &str,
+) -> Result<Vec<ApprovalRef>, Fail> {
     let digest = proposal
         .proposal_digest()
         .map_err(|error| Fail::Internal(error.to_string()))?;
@@ -210,7 +218,7 @@ fn approvals(args: &Args, proposal: &EntryPayload) -> Result<Vec<ApprovalRef>, F
             if !seen.insert(approval_vid) {
                 return Err(usage(
                     "the same approval is supplied more than once",
-                    POLICY_USAGE,
+                    example,
                 ));
             }
             Ok(ApprovalRef {
@@ -221,20 +229,32 @@ fn approvals(args: &Args, proposal: &EntryPayload) -> Result<Vec<ApprovalRef>, F
         .collect()
 }
 
-fn restore<R: RetainedReview>(
+/// Read back an unchanged `noun` review ("lot", "limit") of this book.
+pub(crate) fn restore<R: RetainedReview>(
     files: &Files,
     bound: bool,
     args: &Args,
     book: &Book,
+    noun: &str,
 ) -> Result<R, Fail> {
-    let bytes = read_review_bytes(files, required(args, "--review")?, bound)?;
+    let given = |name: &str| {
+        args.flag(name)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                usage(
+                    format!("{name} is required to restore a {noun} review"),
+                    "--review <file|hex|-> --digest <review_digest>",
+                )
+            })
+    };
+    let bytes = read_review_bytes(files, given("--review")?, bound)?;
     let intent = R::decode_review(&bytes).map_err(|error| {
         usage(
-            format!("invalid lot review: {error}"),
+            format!("invalid {noun} review: {error}"),
             "restore the unchanged review bytes",
         )
     })?;
-    let expected = parse_digest(required(args, "--digest")?, "review digest")?;
+    let expected = parse_digest(given("--digest")?, "review digest")?;
     if intent
         .review_digest()
         .map_err(|error| Fail::Internal(error.to_string()))?
@@ -244,20 +264,22 @@ fn restore<R: RetainedReview>(
         || !intent.approval_free()
     {
         return Err(usage(
-            "lot review digest, book or approval-free shape does not match",
+            format!("{noun} review digest, book or approval-free shape does not match"),
             "supply the independently retained review_digest and exact original bytes",
         ));
     }
     Ok(intent)
 }
 
-fn emit_review<R: RetainedReview>(
+/// Print, and with `--review-out` save, the exact bytes approvers bind.
+/// `summary` is the human text above the digests of `event`.
+pub(crate) fn emit_review<R: RetainedReview>(
     out: &Out,
     files: &Files,
     args: &Args,
     book: &Book,
     intent: &R,
-    event: &str,
+    (event, summary): (&str, &str),
     mut fields: Vec<(&str, Json)>,
 ) -> Result<(), Fail> {
     let bytes = intent
@@ -280,7 +302,8 @@ fn emit_review<R: RetainedReview>(
         ("file", args.flag("--review-out").map_or(Json::Null, s)),
     ]);
     out.at_book(book)?;
-    out.event(event, fields, &format!("Lot review {}\nProposal {}\nRetain these exact bytes for approval or posting. No accounting entry was published.", hex(&digest), hex(&proposal_digest)));
+    let proposal_digest = hex(&proposal_digest);
+    out.event(event, fields, &format!("{summary}\nReview {}\nProposal {proposal_digest}\nNothing was written to the book. Keep these exact bytes. An approver who did not prepare them runs `fa approve --proposal {proposal_digest} --sign-key <key file>`.", hex(&digest)));
     Ok(())
 }
 
@@ -299,7 +322,7 @@ pub(crate) fn policy_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 }
 
 fn policy_show(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    options(args, &["--account", "--as-known-at"], &[])?;
+    options(args, &["--account", "--as-known-at"], &[], POLICY_USAGE)?;
     let account = required(args, "--account")?;
     let capability = ctx.capability(args, &["read"])?;
     let mut requested_at = None;
@@ -397,6 +420,7 @@ fn policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "--approval",
         ],
         &["--review-only"],
+        POLICY_USAGE,
     )?;
     let review_only = review_mode(args)?;
     let capability = ctx.capability(args, &["read", "schema_change"])?;
@@ -434,7 +458,7 @@ fn policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "fa chart lot-policy set --review <file|hex|-> --digest <review_digest> --approval <vid> --approval <vid>",
                 ));
             }
-            let intent = restore::<SchemaControlReview>(&ctx.files, bound, args, book)?;
+            let intent = restore::<SchemaControlReview>(&ctx.files, bound, args, book, "lot")?;
             let policy = match &intent.proposal().control {
                 Some(fa_model::ControlPayload::SchemaChange {
                     kind,
@@ -450,7 +474,7 @@ fn policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     ));
                 }
             };
-            let approval_refs = approvals(args, intent.proposal())?;
+            let approval_refs = approvals(args, intent.proposal(), POLICY_USAGE)?;
             restored_policy = Some((intent, policy, approval_refs));
         } else {
             if args.flag("--digest").is_some() || args.flag("--approval").is_some() {
@@ -504,7 +528,7 @@ fn policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let approval_refs = if review_only {
             Vec::new()
         } else {
-            approvals(args, intent.proposal())?
+            approvals(args, intent.proposal(), POLICY_USAGE)?
         };
         (intent, policy, approval_refs)
     };
@@ -515,7 +539,7 @@ fn policy_set(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             args,
             &book,
             &intent,
-            "lot_policy_review",
+            ("lot_policy_review", "Lot policy change, not recorded yet"),
             vec![
                 ("account_vid", s(format!("{:032x}", policy.account.0))),
                 ("law", s(policy.law.name())),
@@ -615,6 +639,7 @@ pub(crate) fn dispose_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "--scenario",
         ],
         &["--dry-run", "--review-only"],
+        DISPOSE_USAGE,
     )?;
     check_post_planning_options(args)?;
     let review_only = review_mode(args)?;
@@ -676,7 +701,7 @@ pub(crate) fn dispose_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     "fa dispose --review <file|hex|-> --digest <review_digest> [--dry-run]",
                 ));
             }
-            let intent = restore::<PostIntent>(&ctx.files, bound, args, book)?;
+            let intent = restore::<PostIntent>(&ctx.files, bound, args, book, "lot")?;
             let _ = intent
                 .proposal()
                 .lot_disposal_basis()
@@ -826,7 +851,7 @@ pub(crate) fn dispose_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             args,
             &book,
             &intent,
-            "lot_disposal_review",
+            ("lot_disposal_review", "Lot disposal, not posted yet"),
             vec![
                 ("account_vid", s(format!("{:032x}", basis.account.0))),
                 ("known_at", Json::Int(i128::from(basis.known_at.0))),

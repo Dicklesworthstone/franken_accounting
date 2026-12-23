@@ -232,7 +232,13 @@ pub(super) fn finish(
         );
     }
     if args.switch("--dry-run") || out.is_bound_agent() {
-        let plan = book.plan_replacement(reversal, replacement, &capability)??;
+        let plan = book
+            .plan_replacement(reversal.clone(), replacement.clone(), &capability)?
+            .map_err(|refusal| {
+                document_claim::explained(out, &capability, refusal, |reader| {
+                    book.plan_replacement(reversal, replacement, reader)
+                })
+            })?;
         return emit_replacement_plan(out, book, files, args, &plan, &capability);
     }
     let target = reversal_req
@@ -245,6 +251,7 @@ pub(super) fn finish(
     let (reversal_posted, replacement_posted) =
         book.post_replacement_pair(reversal_req, replacement_req)??;
     out.at_book(book)?;
+    document_claim::note_repeat(out, book, &capability, &replacement_posted)?;
     let entry = |posted: &Posted| match posted {
         Posted::Committed {
             entry_ref, period, ..
@@ -367,7 +374,7 @@ fn emit(
         write_review_file(files, path, &bytes)?;
     }
     human.push_str(&format!(
-        "\nApprove each required member's proposal_digest with fa approve --proposal <digest>. Restore the unchanged pair with fa replace --review <file|hex|-> --digest {} --approval <replacement-approval-vid> (and --reversal-approval for the reversal). The kernel will then check all current laws and approvals; this review is not a successful rehearsal or a posting permit.",
+        "\nApprove each required member's proposal_digest with fa approve --proposal <digest> --sign-key <key file>. Restore the unchanged pair with fa replace --review <file|hex|-> --digest {} --approval <replacement-approval-vid> (and --reversal-approval for the reversal). The kernel will then check all current laws and approvals; this review is not a successful rehearsal or a posting permit.",
         hex(&digest)
     ));
     out.event(

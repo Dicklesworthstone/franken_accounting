@@ -515,6 +515,122 @@ fn work_budget(args: &Args) -> Result<Option<u64>, Fail> {
         .transpose()
 }
 
+/// How many test schemes `--power` plants, and the seed they are drawn from.
+/// A certificate has no place for the measurement, so the two do not combine.
+fn power_request(
+    args: &Args,
+    sub: Option<&str>,
+    certify: bool,
+) -> Result<Option<fa_lantern::PowerRequest>, Fail> {
+    const EXAMPLE: &str = "fa procedure run jet.round_amounts --power 40 --power-seed 7 --json";
+    for flag in ["--power", "--power-seed"] {
+        if args.flag_all(flag).len() > 1 {
+            return Err(usage(
+                format!("procedure run takes only one {flag}"),
+                EXAMPLE,
+            ));
+        }
+    }
+    let seed = args.flag("--power-seed");
+    let Some(power) = args.flag("--power") else {
+        return match seed {
+            None => Ok(None),
+            Some(_) => Err(usage(
+                "--power-seed chooses the schemes --power plants; give both",
+                EXAMPLE,
+            )),
+        };
+    };
+    if sub != Some("run") {
+        return Err(usage("--power applies to a run", EXAMPLE));
+    }
+    if certify {
+        return Err(usage(
+            "a procedure certificate does not record --power",
+            "run once with --certify, and once with --power",
+        ));
+    }
+    let max = fa_lantern::MAX_POWER_TRIALS;
+    let trials = power
+        .parse::<u32>()
+        .ok()
+        .filter(|n| (1..=max).contains(n))
+        .ok_or_else(|| {
+            usage(
+                format!("--power `{power}` is not a number of test schemes from 1 to {max}"),
+                EXAMPLE,
+            )
+        })?;
+    let seed = match seed {
+        None => 0,
+        Some(text) => text.parse::<u64>().map_err(|_| {
+            usage(
+                format!("--power-seed `{text}` is not a whole number from 0"),
+                EXAMPLE,
+            )
+        })?,
+    };
+    Ok(Some(fa_lantern::PowerRequest { trials, seed }))
+}
+
+/// What planting test schemes showed: the sentence human mode prints, and the
+/// event's `power`.
+fn power_json(
+    report: &fa_lantern::SeededPowerReport,
+    units: &fa_money::UnitRegistry,
+) -> Result<(String, Json), Fail> {
+    let count = |n: u32| Json::Int(i128::from(n));
+    let summary = report.human_summary();
+    let mut schemes = Vec::with_capacity(report.trials.len());
+    for trial in &report.trials {
+        schemes.push(obj(vec![
+            ("trial", count(trial.trial)),
+            ("size", s(trial.bucket.label())),
+            ("amount", s(super::render_amount(trial.amount, units)?)),
+            (
+                "entries",
+                Json::Arr(
+                    trial
+                        .planted_digests
+                        .iter()
+                        .map(|digest| s(hex(digest)))
+                        .collect(),
+                ),
+            ),
+            ("found", Json::Bool(trial.detected)),
+        ]));
+    }
+    let json = obj(vec![
+        ("measured", Json::Bool(report.measured)),
+        (
+            "reason",
+            report.unmeasured_reason.as_ref().map_or(Json::Null, s),
+        ),
+        ("claim", s(report.claim.name())),
+        ("seed", s(report.seed.to_string())),
+        ("summary", s(&summary)),
+        (
+            "sizes",
+            Json::Arr(
+                report
+                    .buckets
+                    .iter()
+                    .map(|bucket| {
+                        obj(vec![
+                            ("size", s(bucket.bucket.label())),
+                            ("unit", s(&bucket.unit_code)),
+                            ("planted", count(bucket.planted)),
+                            ("found", count(bucket.detected)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("schemes", Json::Arr(schemes)),
+    ]);
+    Ok((summary, json))
+}
+
 fn fiscal_family(
     ctx: &mut Ctx<'_>,
     args: &Args,
@@ -539,17 +655,25 @@ fn fiscal_family(
     ctx.out.at_prefix(&book, at);
     selection.emit(&ctx.out, &batch.scope, &batch.population)?;
     let mut ran = Vec::new();
+    let mut untested = Untested::default();
     for run in &batch.runs {
-        emit_run(&ctx.out, run, &fa_lantern::ProcedureDetail::None, None);
+        emit_run(
+            &ctx.out,
+            run,
+            &fa_lantern::ProcedureDetail::None,
+            None,
+            None,
+        );
         ran.push(s(&run.procedure));
+        untested.note(run.require_tested());
     }
     let refused = batch
         .refused
         .iter()
         .map(|(id, error)| refusal_row(id, error))
         .collect();
-    emit_family(&ctx.out, &args.positional[0], ran, refused);
-    Ok(())
+    emit_family(&ctx.out, &args.positional[0], ran, &untested, refused);
+    untested.refuse_if_required(args)
 }
 
 fn refusal_row(id: &str, error: &fa_lantern::LanternError) -> Json {
@@ -583,6 +707,7 @@ fn procedure_family(ctx: &mut Ctx<'_>, args: &Args, family: &str, fix: &str) -> 
         .filter(|row| row.id.starts_with(&prefix))
         .collect();
     let mut ran = Vec::new();
+    let mut untested = Untested::default();
     let mut refused = Vec::new();
     for row in members {
         let mut run = args.clone();
@@ -593,8 +718,11 @@ fn procedure_family(ctx: &mut Ctx<'_>, args: &Args, family: &str, fix: &str) -> 
         ) {
             run.flags.remove("--effective-through");
         }
-        match procedure_cmd(ctx, &run) {
-            Ok(()) => ran.push(s(&row.id)),
+        match procedure_command(ctx, &run) {
+            Ok(tested) => {
+                ran.push(s(&row.id));
+                untested.note(tested);
+            }
             Err(Fail::Book(BookError::Lantern(
                 error @ (fa_lantern::LanternError::RoleUnassigned { .. }
                 | fa_lantern::LanternError::Parameter { .. }),
@@ -602,14 +730,21 @@ fn procedure_family(ctx: &mut Ctx<'_>, args: &Args, family: &str, fix: &str) -> 
             Err(other) => return Err(other),
         }
     }
-    emit_family(&ctx.out, family, ran, refused);
-    Ok(())
+    emit_family(&ctx.out, family, ran, &untested, refused);
+    untested.refuse_if_required(args)
 }
 
-fn emit_family(out: &super::Out, family: &str, ran: Vec<Json>, refused: Vec<Json>) {
+fn emit_family(
+    out: &super::Out,
+    family: &str,
+    ran: Vec<Json>,
+    untested: &Untested,
+    refused: Vec<Json>,
+) {
     let human = format!(
-        "fa {family}: {} procedure(s) ran, {} refused",
+        "fa {family}: {} procedure(s) ran, {} of them with nothing to test, {} refused",
         ran.len(),
+        untested.procedures.len(),
         refused.len()
     );
     out.event(
@@ -617,6 +752,10 @@ fn emit_family(out: &super::Out, family: &str, ran: Vec<Json>, refused: Vec<Json
         vec![
             ("family", s(family)),
             ("ran", Json::Arr(ran)),
+            (
+                "not_tested",
+                Json::Arr(untested.procedures.iter().map(s).collect()),
+            ),
             ("refused", Json::Arr(refused)),
         ],
         &human,
@@ -703,23 +842,155 @@ fn liquidity_summary(out: &super::Out, scope: &fa_lantern::solvency::UnitCashFlo
     ])
 }
 
+/// What a run tested: its outcome, the records it had by kind, and for a run
+/// that tested nothing or only a part, why and what to add.
+fn coverage_json(coverage: &fa_lantern::coverage::ProcedureCoverageReport) -> Json {
+    use fa_lantern::coverage::CoverageOutcome;
+    let count = |n: u64| Json::Int(i128::from(n));
+    let (missing, limits) = match &coverage.outcome {
+        CoverageOutcome::Tested => (&[][..], &[][..]),
+        CoverageOutcome::NotTested { missing } => (missing.as_slice(), &[][..]),
+        CoverageOutcome::PartlyTested { limits } => (&[][..], limits.as_slice()),
+    };
+    obj(vec![
+        ("outcome", s(coverage.label())),
+        ("summary", coverage.human_summary().map_or(Json::Null, s)),
+        (
+            "examined",
+            Json::Arr(
+                coverage
+                    .examined
+                    .iter()
+                    .map(|(kind, n)| obj(vec![("kind", s(kind.as_str())), ("count", count(*n))]))
+                    .collect(),
+            ),
+        ),
+        (
+            "missing",
+            Json::Arr(
+                missing
+                    .iter()
+                    .map(|gap| {
+                        obj(vec![
+                            ("kind", s(gap.kind.as_str())),
+                            ("required", count(gap.required)),
+                            ("observed", count(gap.observed)),
+                            ("message", s(&gap.message)),
+                            ("add_command", s(&gap.add_command)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("limits", Json::Arr(limits.iter().map(s).collect())),
+    ])
+}
+
+/// The members of a family that had nothing to test, with what they lack.
+#[derive(Default)]
+struct Untested {
+    procedures: Vec<String>,
+    missing: Vec<String>,
+    add: Vec<String>,
+}
+
+impl Untested {
+    /// Note `outcome`, a run's [`fa_lantern::ProcedureRun::require_tested`].
+    fn note(&mut self, outcome: Result<(), fa_lantern::LanternError>) {
+        if let Err(fa_lantern::LanternError::NotTested {
+            procedures,
+            missing,
+            add,
+        }) = outcome
+        {
+            self.procedures.extend(procedures);
+            for (all, new) in [(&mut self.missing, missing), (&mut self.add, add)] {
+                for one in new {
+                    if !all.contains(&one) {
+                        all.push(one);
+                    }
+                }
+            }
+        }
+    }
+
+    /// With `--require-tested`, refuse (exit 3) once every run is reported.
+    fn refuse_if_required(self, args: &Args) -> Result<(), Fail> {
+        if !args.switch(REQUIRE_TESTED) || self.procedures.is_empty() {
+            return Ok(());
+        }
+        Err(BookError::Lantern(fa_lantern::LanternError::NotTested {
+            procedures: self.procedures,
+            missing: self.missing,
+            add: self.add,
+        })
+        .into())
+    }
+}
+
 pub(crate) fn emit_run(
     out: &super::Out,
     run: &fa_lantern::ProcedureRun,
     detail: &fa_lantern::ProcedureDetail,
     digest: Option<&str>,
+    power: Option<(String, Json)>,
 ) {
     // Human mode prints one finding per line; robot mode carries
     // them in the event alone (stdout is one JSON object a line).
     for f in run.findings.iter().filter(|_| !out.json) {
         out.line(finding_text(&run.procedure, f));
     }
-    let human = format!(
-        "{}: {} finding(s) over {} entries",
-        run.procedure,
-        run.findings.len(),
-        run.population
-    );
+    let human = match &run.coverage {
+        Some(cov) if cov.is_not_tested() => {
+            let summary = cov
+                .human_summary()
+                .unwrap_or_else(|| "Nothing was tested.".to_string());
+            format!("{}: {summary}", run.procedure)
+        }
+        Some(cov) if cov.is_partly_tested() => {
+            if !out.json
+                && let Some(summary) = cov.human_summary()
+            {
+                out.line(summary);
+            }
+            format!(
+                "{}: {} finding(s) over {} entries (partly tested)",
+                run.procedure,
+                run.findings.len(),
+                run.population
+            )
+        }
+        None => {
+            if !out.json {
+                out.line("coverage not recorded");
+            }
+            format!(
+                "{}: {} finding(s) over {} entries",
+                run.procedure,
+                run.findings.len(),
+                run.population
+            )
+        }
+        Some(_) => format!(
+            "{}: {} finding(s) over {} entries",
+            run.procedure,
+            run.findings.len(),
+            run.population
+        ),
+    };
+    if !out.json {
+        out.line(run.calibration.human_line());
+        if let Some((summary, _)) = &power {
+            out.line(summary);
+        }
+        if run.decision_card.version == fa_policy::DECISION_CARD_VERSION_V1
+            && run.decision_card.chosen.action == fa_policy::CALIBRATED_ACTION_NAME
+        {
+            out.line(
+                "note: retained v1 decision-card label `split_conformal_calibrated` did not reflect split-conformal calibration",
+            );
+        }
+    }
     let mut fields = vec![
         ("procedure", s(&run.procedure)),
         ("version", Json::Int(i128::from(run.version))),
@@ -754,6 +1025,12 @@ pub(crate) fn emit_run(
         ("inputs_digest", s(hex(&run.inputs_digest))),
         ("population", Json::Int(i128::from(run.population))),
         (
+            "coverage",
+            run.coverage.as_ref().map_or(Json::Null, coverage_json),
+        ),
+        ("calibration", s(run.calibration.human_line())),
+        ("power", power.map_or(Json::Null, |(_, json)| json)),
+        (
             "work",
             obj(vec![
                 ("entries", Json::Int(i128::from(run.work.entries))),
@@ -775,6 +1052,14 @@ pub(crate) fn emit_run(
                 .map(|scope| liquidity_summary(out, scope))
                 .collect(),
         ),
+        fa_lantern::ProcedureDetail::PayrollGhost(ghost) => {
+            if !out.json && run.coverage.is_none() {
+                for (signal, reason) in &ghost.untested_signals {
+                    out.line(format!("not tested ({signal}): {reason}"));
+                }
+            }
+            Json::Null
+        }
         fa_lantern::ProcedureDetail::None => {
             if !out.json && run.procedure == fa_lantern::cutoff::SolvencyCashFlowTest::ID {
                 out.line("Unscheduled book screen. No contractual breach date is available.");
@@ -790,8 +1075,27 @@ pub(crate) fn emit_run(
 /// Lantern's registered procedures over the book's trunk, a pure read
 /// (plan §11; FA-INV-04: a finding is derived, never authoritative).
 pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    let mut untested = Untested::default();
+    untested.note(procedure_command(ctx, args)?);
+    untested.refuse_if_required(args)
+}
+
+/// Turns a run that had nothing to test into exit 3, for scripts.
+const REQUIRE_TESTED: &str = "--require-tested";
+
+/// The command, and whether the procedure it ran had anything to test.
+fn procedure_command(
+    ctx: &mut Ctx<'_>,
+    args: &Args,
+) -> Result<Result<(), fa_lantern::LanternError>, Fail> {
     let out = &ctx.out;
     let sub = args.positional.get(1).map(String::as_str);
+    if args.switch(REQUIRE_TESTED) && sub != Some("run") {
+        return Err(usage(
+            "--require-tested applies to a run",
+            "fa procedure run jet.round_amounts --require-tested --json",
+        ));
+    }
     let example = "fa procedure run jet.round_amounts --book <dir> --json";
     let certify = args.switch("--certify") || args.flag("--certificate-out").is_some();
     if certify && sub != Some("run") {
@@ -808,6 +1112,43 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
         return Err(usage(
             "--certificate-out requires exactly one new file path",
             "fa procedure run jet.round_amounts --certificate-out run.cert --json",
+        ));
+    }
+    if args.flag("--output").is_some() && sub != Some("calibrate") {
+        return Err(usage(
+            "--output applies to `procedure calibrate`",
+            "fa procedure calibrate jet.round_amounts --parameter round_power --file cal.json --output card.bin --json",
+        ));
+    }
+    if args.flag_all("--output").len() > 1
+        || args
+            .flag("--output")
+            .is_some_and(|path| path.is_empty() || path == "-")
+    {
+        return Err(usage(
+            "--output requires exactly one new file path",
+            "fa procedure calibrate jet.round_amounts --parameter round_power --file cal.json --output card.bin --json",
+        ));
+    }
+    if args.flag("--threshold-card").is_some() && sub != Some("run") {
+        return Err(usage(
+            "--threshold-card applies to `procedure run`",
+            "fa procedure run jet.round_amounts --threshold-card <64-hex oid> --json",
+        ));
+    }
+    if args.flag_all("--threshold-card").len() > 1
+        || args.flag("--threshold-card").is_some_and(str::is_empty)
+    {
+        return Err(usage(
+            "--threshold-card requires one retained document oid",
+            "fa procedure run jet.round_amounts --threshold-card <64-hex oid> --json",
+        ));
+    }
+    let power = power_request(args, sub, certify)?;
+    if args.flag("--threshold-card").is_some() && power.is_some() {
+        return Err(usage(
+            "--power does not combine with --threshold-card",
+            "run once with --threshold-card, and once with --power",
         ));
     }
     match sub {
@@ -858,7 +1199,7 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 ],
                 &format!("{} registered procedure(s)", rows.len()),
             );
-            Ok(())
+            Ok(Ok(()))
         }
         Some("run") => {
             let selector = args
@@ -877,7 +1218,16 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     ));
                 }
             }
-            let params = procedure_parameters(args, id, version)?;
+            let mut params = procedure_parameters(args, id, version)?;
+            let threshold_card_oid = args
+                .flag("--threshold-card")
+                .map(|raw| document::hex32(raw, "--threshold-card").map(fa_model::Oid))
+                .transpose()?;
+            let explicit_param_names: std::collections::BTreeSet<&str> = args
+                .flag_all("--param")
+                .iter()
+                .filter_map(|assignment| assignment.split_once('=').map(|(name, _)| name.trim()))
+                .collect();
             let effective_through = match args.flag("--effective-through") {
                 None => None,
                 Some(d) => Some(DateDay::parse(d).map_err(|e| {
@@ -988,6 +1338,54 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     .map(|text| parse_vid(text.strip_prefix("E:").unwrap_or(text), "--source"))
                     .transpose()?,
             };
+            let threshold_card = match threshold_card_oid {
+                Some(oid) => {
+                    let row = match version {
+                        Some(v) => fa_lantern::bind_version(id, v),
+                        None => fa_lantern::bind(id),
+                    }
+                    .map_err(lantern_usage)?;
+                    let (card_kind, card) =
+                        book.read_threshold_card_document(&read_cap, &oid, known_at)??;
+                    if card.procedure_id != row.id {
+                        return Err(usage(
+                            format!(
+                                "threshold card is for `{}` but this run is for `{}`",
+                                card.procedure_id, row.id
+                            ),
+                            "cite a threshold card calibrated for this exact procedure id and version",
+                        ));
+                    }
+                    if card.procedure_version != row.version {
+                        return Err(usage(
+                            format!(
+                                "threshold card is for `{}@{}` but this run is `{}@{}`",
+                                row.id, card.procedure_version, row.id, row.version
+                            ),
+                            "calibrate a threshold card for the exact procedure version being run",
+                        ));
+                    }
+                    if explicit_param_names.contains(card.parameter_name.as_str()) {
+                        let given = params.get(&card.parameter_name).map_err(lantern_usage)?;
+                        if given != card.selected_threshold {
+                            return Err(usage(
+                                format!(
+                                    "--param {}={given} conflicts with threshold card's calibrated threshold {}",
+                                    card.parameter_name, card.selected_threshold
+                                ),
+                                "omit --param for the calibrated parameter or pass the threshold card's selected threshold",
+                            ));
+                        }
+                    } else {
+                        params = params
+                            .set(&card.parameter_name, card.selected_threshold)
+                            .map_err(lantern_usage)?;
+                    }
+                    Some((card_kind, card))
+                }
+                None => None,
+            };
+            let mut measured = None;
             let (run, detail, artifact) = if let Some(cap) = &protected_cap {
                 let request = fa::ProcedureRequest {
                     procedure: id.to_string(),
@@ -999,12 +1397,22 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     budget,
                 };
                 if certify {
-                    let certified = book.certify_procedure_with_history(who, cap, &request)??;
+                    let certified = book.certify_procedure_with_history_and_threshold_card(
+                        who,
+                        cap,
+                        &request,
+                        threshold_card.as_ref().map(|(kind, card)| (*kind, card)),
+                    )??;
                     let artifact = fa::ReportArtifact::try_from(&certified.certificate)?;
                     (certified.report, certified.detail, Some(artifact))
                 } else {
                     (
-                        book.run_procedure_with_history(who, cap, &request)??,
+                        book.run_procedure_with_history_and_threshold_card(
+                            who,
+                            cap,
+                            &request,
+                            threshold_card.as_ref().map(|(_, card)| card),
+                        )??,
                         fa_lantern::ProcedureDetail::None,
                         None,
                     )
@@ -1017,7 +1425,17 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     None => fa_lantern::catalog::build(id, params, inputs),
                 }
                 .map_err(lantern_usage)?;
-                if id == fa_lantern::cutoff::SolvencyCashFlowTest::ID {
+                if let Some((_, card)) = &threshold_card {
+                    let (run, detail) = book.run_procedure_with_threshold_card(
+                        &read_cap,
+                        built.as_ref(),
+                        known_at,
+                        effective_through,
+                        budget,
+                        card,
+                    )??;
+                    (run, detail, None)
+                } else if id == fa_lantern::cutoff::SolvencyCashFlowTest::ID {
                     let (run, detail) = book.run_procedure_detailed(
                         &read_cap,
                         built.as_ref(),
@@ -1026,6 +1444,17 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                         budget,
                     )??;
                     (run, detail, None)
+                } else if let Some(power) = power.filter(|_| fa_lantern::has_planter(id)) {
+                    let (run, report) = book.run_procedure_with_power(
+                        &read_cap,
+                        built.as_ref(),
+                        known_at,
+                        effective_through,
+                        budget,
+                        power,
+                    )??;
+                    measured = Some(report);
+                    (run, fa_lantern::ProcedureDetail::None, None)
                 } else {
                     (
                         book.run_procedure(
@@ -1054,28 +1483,50 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     .effective_through
                     .map_or_else(|| "all".into(), |day| format!("through:{}", day.render())),
             );
-            emit_run(out, &run, &detail, digest.as_deref());
+            let power = measured
+                .or_else(|| {
+                    let power = power?;
+                    Some(fa_lantern::SeededPowerReport::without_planter(
+                        &run, power.seed,
+                    ))
+                })
+                .map(|report| power_json(&report, &book.context().units))
+                .transpose()?;
+            emit_run(out, &run, &detail, digest.as_deref(), power);
             if let (Some(artifact), Some((bytes, retained))) = (artifact.as_ref(), retained) {
                 notary::emit_report_artifact(
                     out,
                     args,
                     artifact,
-                    "fa:procedure-output:v1",
+                    if threshold_card.is_some() {
+                        "fa:procedure-output:v2"
+                    } else {
+                        "fa:procedure-output:v1"
+                    },
                     &bytes,
                     &retained,
                 );
             }
-            Ok(())
+            Ok(run.require_tested())
         }
         Some("calibrate") => {
-            const CAL_EXAMPLE: &str = "fa procedure calibrate <procedure_id> --parameter <name> --file <calibration.json|-> [--alpha-bps 500] [--delta-bps 500] [--policy-epoch <64-hex>] --book <dir> --json";
+            const CAL_EXAMPLE: &str = "fa procedure calibrate <procedure_id[@version]> --parameter <name> --file <calibration.json|-> [--alpha-bps 500] [--delta-bps 500] [--policy-epoch <64-hex>] [--output <new-card-file>] --book <dir> --json";
             let selector = args
                 .positional
                 .get(2)
                 .ok_or_else(|| usage("procedure calibrate needs a procedure id", CAL_EXAMPLE))?;
-            let (id, _version) = procedure_selector(selector)?;
+            let (id, version) = procedure_selector(selector)?;
             if let Some(extra) = args.positional.get(3) {
                 return Err(usage(format!("unexpected argument `{extra}`"), CAL_EXAMPLE));
+            }
+            let card_out = args.flag("--output");
+            if let Some(path) = card_out
+                && ctx.files.resolve(path).exists()
+            {
+                return Err(usage(
+                    format!("cannot create threshold card file {path}: file already exists"),
+                    "choose a new --output path; an existing file is never overwritten",
+                ));
             }
             let param_name = args.require("--parameter", "<parameter_name>")?;
             let file_path = args.require("--file", "<calibration.json|->")?;
@@ -1126,12 +1577,13 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     "clean_scores"
                         | "labeled_items"
                         | "candidate_thresholds"
+                        | "calibration_entries"
                         | "ebh_hypotheses"
                         | "fdr_alpha_bps"
                 ) {
                     return Err(usage(
                         format!("unknown field `{k}` in calibration input"),
-                        "allowed fields: clean_scores, labeled_items, candidate_thresholds, ebh_hypotheses, fdr_alpha_bps",
+                        "allowed fields: clean_scores, labeled_items, candidate_thresholds, calibration_entries, ebh_hypotheses, fdr_alpha_bps",
                     ));
                 }
             }
@@ -1224,6 +1676,26 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     };
                     candidate_thresholds.push(*n);
                 }
+            }
+            let mut calibration_entries: Option<Vec<[u8; 32]>> = None;
+            if let Some((_, val)) = fields.iter().find(|(k, _)| k == "calibration_entries") {
+                let Json::Arr(items) = val else {
+                    return Err(usage(
+                        "`calibration_entries` must be an array of 64-hex entry digests",
+                        CAL_EXAMPLE,
+                    ));
+                };
+                let mut digests = Vec::with_capacity(items.len());
+                for item in items {
+                    let Json::Str(hex_str) = item else {
+                        return Err(usage(
+                            "`calibration_entries` elements must be 64-hex entry digest strings",
+                            CAL_EXAMPLE,
+                        ));
+                    };
+                    digests.push(document::hex32(hex_str, "calibration_entries")?);
+                }
+                calibration_entries = Some(digests);
             }
             let fdr_alpha_bps: u32 = match fields.iter().find(|(k, _)| k == "fdr_alpha_bps") {
                 Some((_, Json::Int(n))) => u32::try_from(*n).map_err(|_| {
@@ -1352,6 +1824,41 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 delta_bps,
                 requested_epoch,
             )??;
+            if let Some(path) = card_out {
+                let entries = calibration_entries.ok_or_else(|| {
+                    usage(
+                        "--output requires `calibration_entries` (one unique 64-hex entry digest per clean score) so procedure runs can verify disjointness",
+                        CAL_EXAMPLE,
+                    )
+                })?;
+                let row = match version {
+                    Some(v) => fa_lantern::bind_version(id, v),
+                    None => fa_lantern::bind(id),
+                }
+                .map_err(lantern_usage)?;
+                let retained = fa_lantern::RetainedThresholdCard::from_card(
+                    &card,
+                    row.version,
+                    clean_scores.clone(),
+                    entries,
+                );
+                retained.validate_conformal_integrity().map_err(|error| {
+                    usage(
+                        format!("cannot write threshold card: {error}"),
+                        "provide one unique 64-hex digest in `calibration_entries` for each element of `clean_scores`",
+                    )
+                })?;
+                let bytes = retained
+                    .canonical_bytes()
+                    .map_err(|e| Fail::Internal(format!("encoding threshold card: {e}")))?;
+                crate::proof::write_new(
+                    &ctx.files.resolve(path),
+                    path,
+                    &bytes,
+                    "threshold card",
+                    "--output",
+                )?;
+            }
             let ebh_card = match ebh_hypotheses.as_deref() {
                 Some(hypotheses) => Some(book.calibrate_findings_ebh(
                     &capability,
@@ -1362,6 +1869,14 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 None => None,
             };
             out.at_book(&book)?;
+            if !out.json {
+                out.line(fa_lantern::EXCHANGEABILITY_STATEMENT);
+                if let Some(path) = card_out {
+                    out.line(format!(
+                        "Retained threshold card written to {path} (retain with `fa document add {path} --kind Workpaper`)"
+                    ));
+                }
+            }
             let wilson_json = |w: &fa_lantern::WilsonIntervalBps| {
                 obj(vec![
                     ("successes", Json::Int(i128::from(w.successes))),
@@ -1523,7 +2038,7 @@ pub(crate) fn procedure_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     ),
                 );
             }
-            Ok(())
+            Ok(Ok(()))
         }
         _ => Err(unhandled("procedure", sub)),
     }

@@ -23,7 +23,7 @@ use crate::json::{Json, obj, s};
 
 const ADD: &str = "fa dimension add <dimension> <code> --name <name> [--parent <code>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--key K]";
 const LIST: &str = "fa dimension list [<dimension>] [--as-known-at HEAD|<seq>]";
-const REQUIRE: &str = "fa dimension require <dimension> <account> [--remove] [--key K]";
+const REQUIRE: &str = "fa dimension require <dimension|party> <account> [--remove] [--key K]";
 const CLOSE: &str = "fa dimension close <dimension> <code> --on YYYY-MM-DD [--key K]";
 const CONSTRAIN: &str = "fa dimension constrain <dimension> <account> [--allow <code>]... [--forbid <code>]... [--allow-none | --clear] [--key K]";
 const CONSTRAINTS: &str = "fa dimension constraints [<dimension>] [--as-known-at HEAD|<seq>]";
@@ -262,7 +262,9 @@ fn require(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             REQUIRE,
         ));
     };
-    registered(dimension, REQUIRE)?;
+    if dimension != fa_model::PARTY_DIMENSION_CODE {
+        registered(dimension, REQUIRE)?;
+    }
     let required = !args.switch("--remove");
     let who = ctx.principal(args);
     let cap = ctx.capability(args, &["read", "schema_change"])?;
@@ -660,7 +662,7 @@ fn list(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 /// certificate (native v8 or functional v13) that `fa replay` re-executes.
 /// Only the plain stock, activity and as-of selections.
 pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
-    const TB: &str = "fa tb ((--period <code>)... | --fiscal-year N) --dimension <dimension>=<value> [--functional] [--activity] [--certify [--certificate-out <new-file>]] | fa tb --as-of YYYY-MM-DD --dimension <dimension>=<value> [--functional]";
+    const TB: &str = "fa tb ((--period <code>)... | --fiscal-year N) --dimension <dimension|party>=<value> [--functional] [--activity] [--certify [--certificate-out <new-file>]] | fa tb --as-of YYYY-MM-DD --dimension <dimension|party>=<value> [--functional] (note: party and analytic dimensions close with their nominal account; for a closed year's per-party or 1099-style totals, pass --activity over the year's operating/fiscal periods so Closing entries are excluded)";
     for flag in [
         "--root",
         "--branch",
@@ -707,7 +709,9 @@ pub(crate) fn tb(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             TB,
         ));
     };
-    registered(dimension, TB)?;
+    if dimension != fa_model::PARTY_DIMENSION_CODE {
+        registered(dimension, TB)?;
+    }
     let as_of = if let Some(date) = args.flag("--as-of") {
         if args.flag("--period").is_some()
             || args.flag("--fiscal-year").is_some()

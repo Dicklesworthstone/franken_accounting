@@ -1005,7 +1005,7 @@ fn capability_issue(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             ],
             &if required_approvals > 0 {
                 format!(
-                    "prepared capability issuance {} for {holder}; two independent Human approvers approve proposal_digest {} with `fa approve --proposal <digest>`, then commit with `fa capability issue --plan <plan> --approval <vid> --approval <vid> --out <token>`",
+                    "prepared capability issuance {} for {holder}; two independent Human approvers approve proposal_digest {} with `fa approve --proposal <digest> --sign-key <key file>`, then commit with `fa capability issue --plan <plan> --approval <vid> --approval <vid> --out <token>`",
                     hex(&commitment),
                     hex(&plan.proposal_digest),
                 )

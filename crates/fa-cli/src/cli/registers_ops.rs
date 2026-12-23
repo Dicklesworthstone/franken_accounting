@@ -745,6 +745,7 @@ pub(super) fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         "supersedes",
                         "application",
                         "fx_differences",
+                        "document",
                     ] {
                         fields.push((absent, Json::Null));
                     }
@@ -810,6 +811,8 @@ pub(super) fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         crate::application::review(&entry.proposal)?;
                     let (fx_differences, fx_difference_lines) =
                         crate::fx::settlement_difference_review(&entry.proposal)?;
+                    let (document, document_lines) =
+                        super::document_claim::shown(&entry.proposal, vid_s, seal_key)?;
                     let fields = vec![
                         ("found", Json::Bool(true)),
                         ("vid", s(vid_s)),
@@ -830,6 +833,7 @@ pub(super) fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                         ("legs", Json::Arr(legs)),
                         ("application", application),
                         ("fx_differences", fx_differences),
+                        ("document", document),
                         (
                             "supersedes",
                             Json::Arr(
@@ -852,6 +856,10 @@ pub(super) fn entry_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     );
                     if let Some(day) = entry.proposal.document_date {
                         human.push_str(&format!("\ndocument dated {}", day.render()));
+                    }
+                    for line in &document_lines {
+                        human.push('\n');
+                        human.push_str(line);
                     }
                     if !application_lines.is_empty() {
                         human.push('\n');

@@ -929,7 +929,13 @@ fn select_branch<'b>(
         book.rehearse_draft_at(reader.holder(), &reader, name, head)??
             .0
     } else if let Some(name) = scenario {
-        book.materialize_scenario(&reader, name)??.book
+        let materialized = book.materialize_scenario(&reader, name)??;
+        if let Some(notice) = materialized.period_rule_notice() {
+            let mut s = said.borrow_mut();
+            s.warnings.push(notice.clone());
+            s.branch_notice = Some(notice);
+        }
+        materialized.book
     } else {
         return Err(unknown());
     };

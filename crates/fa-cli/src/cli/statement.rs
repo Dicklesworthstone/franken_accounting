@@ -1,6 +1,8 @@
 //! `fa statement` commands, lint, certificate diffs/traces, and presentation
 //! rounding helpers (fa-r8zg.5).
 
+use std::collections::BTreeSet;
+
 use fa::book::Book;
 use fa::{
     ReportSelection, Statement, StatementDefinition, StatementDiffRequest, StatementEntryEvent,
@@ -22,6 +24,162 @@ use super::{
     render_request, statement_equity_diff_from_certificates, statement_equity_roll_forward,
     statement_render_fail, unit_format_specs, units_at_known_at, usage, write_rendering,
 };
+
+fn resolve_statement_selector(
+    calendar: &fa_time::FiscalCalendar,
+    raw: &str,
+) -> Result<fa_time::ResolvedPeriodSelector, Fail> {
+    fa_time::resolve_period_selector(calendar, raw).map_err(|err| {
+        let fix = match &err {
+            fa_time::PeriodSelectorError::UnsupportedQuarter {
+                suggested_range,
+                full_year_range,
+                ..
+            } => format!(
+                "use an explicit period range instead: --for {suggested_range} (or full year --for {full_year_range})"
+            ),
+            fa_time::PeriodSelectorError::ReversedRange { start, end, .. } => format!(
+                "put the earlier period first: --for {end}..{start}"
+            ),
+            _ => "select a period (FY2026-P03), quarter (FY2026-Q1), fiscal year (FY2026), or range (FY2026-P01..FY2026-P06); `fa period list --json` lists available periods".to_string(),
+        };
+        Fail::Refusal(fa_journal::Refusal::new(
+            fa::statements::STATEMENT_INVALID,
+            exit::REFUSAL,
+            err.to_string(),
+            "plan §7.2 / §12.5 (period selectors resolve deterministically through the book's calendar)",
+            fix,
+        ))
+    })
+}
+
+/// Resolve a `--for` or `--compare` selector against `calendar`. For a plain
+/// unknown single period code, fall back to `[raw]` so scope-caveat admission
+/// still runs before unknown-period lookup preserves Doctrine 8 ordering.
+pub(super) fn expand_statement_selector(
+    calendar: &fa_time::FiscalCalendar,
+    raw: &str,
+) -> Result<(Vec<String>, Option<String>), Fail> {
+    match resolve_statement_selector(calendar, raw) {
+        Ok(resolved) => {
+            let last_chronological = resolved.periods.last().cloned();
+            let mut periods = resolved.periods;
+            periods.sort();
+            periods.dedup();
+            Ok((periods, last_chronological))
+        }
+        Err(err) => {
+            let is_compound = raw.contains("..")
+                || raw
+                    .strip_prefix("FY")
+                    .is_some_and(|rest| !rest.contains('-') || rest.contains("-Q"));
+            if is_compound {
+                Err(err)
+            } else {
+                Ok((vec![raw.to_string()], Some(raw.to_string())))
+            }
+        }
+    }
+}
+
+/// Where a restatement view pins a statement over more than one period (plan
+/// §7.4, `fa-r8zg.35`): the first issuance of exactly those periods and, for
+/// `--as-originally-reported` without one, the first Lock of the last period.
+/// The issuance of one month never speaks for the quarter or year it ends.
+pub(super) fn reported_range(
+    book: &Book,
+    capability: &Capability,
+    view: &crate::issuance::ReportedView,
+    selector: &str,
+    periods: &[String],
+    last: &str,
+) -> Result<(CommitSeq, Option<fa::ReportCertificate>), Fail> {
+    use crate::issuance::ReportedView;
+    let wanted: BTreeSet<&str> = periods.iter().map(String::as_str).collect();
+    let is_range =
+        |columns: &[String]| columns.iter().map(String::as_str).collect::<BTreeSet<_>>() == wanted;
+    let columns = |source: &fa::ReportCertificate| -> Result<(bool, bool), Fail> {
+        let selection = source
+            .selection
+            .statement_metadata()
+            .map_err(|error| Fail::Internal(format!("reported statement: {error}")))?
+            .ok_or_else(|| Fail::Internal("a reported statement has no periods".into()))?;
+        Ok((is_range(selection.periods), is_range(selection.comparative)))
+    };
+    if let ReportedView::ReportedIn(certificate) = view {
+        let source = book.reported_statement(capability, certificate, last)??;
+        let (primary, comparative) = columns(&source)?;
+        if !primary && !comparative {
+            return Err(fa_journal::issuance::not_reported_in(format!(
+                "certificate {} reports `{last}`, not `{selector}` as one column",
+                hex(certificate)
+            ))
+            .into());
+        }
+        return Ok((source.known_at, Some(source)));
+    }
+    let mut issued = Vec::new();
+    for period in periods {
+        issued.extend(book.statement_issuances(capability, Some(period))??);
+    }
+    issued.sort_by_key(|record| record.recorded_at);
+    for record in issued {
+        if let ReportedView::IssuedTo(audience) = view
+            && record.issuance.issued_to != *audience
+        {
+            continue;
+        }
+        let source = match book.reported_statement(
+            capability,
+            &record.issuance.certificate,
+            &record.issuance.period,
+        )? {
+            Ok(source) => source,
+            // A cash flow or another supplementary certificate.
+            Err(refusal) if refusal.code == fa_journal::refusal::code::NOT_REPORTED_IN => continue,
+            Err(refusal) => return Err(refusal.into()),
+        };
+        if columns(&source)?.0 {
+            return Ok((source.known_at, Some(source)));
+        }
+    }
+    let issue = format!(
+        "`fa statement issue --certificate C:<oid> --for {last} --issued-to <audience> --dry-run`"
+    );
+    if let ReportedView::IssuedTo(audience) = view {
+        return Err(fa_journal::Refusal::new(
+            fa_journal::refusal::code::NOT_ISSUED_TO,
+            exit::REFUSAL,
+            format!(
+                "`{selector}` has no statement issuance to {} that covers exactly those periods",
+                audience.name()
+            ),
+            "plan §7.4 (AS ISSUED TO <audience> selects a specific issuance; one month's never stands for a range)",
+            format!(
+                "list what was issued with `fa statement issuances --for {last} --json`; record a certified statement of the whole range with {issue}"
+            ),
+        )
+        .into());
+    }
+    book.period_transitions(capability, last)??
+        .into_iter()
+        .find(|transition| transition.to == fa_time::PeriodState::Locked)
+        .map(|lock| (lock.recorded_at, None))
+        .ok_or_else(|| {
+            fa_journal::Refusal::new(
+                fa_journal::refusal::code::NOT_ORIGINALLY_REPORTED,
+                exit::REFUSAL,
+                format!(
+                    "`{selector}` was never issued as one statement and its last period `{last}` was never locked, so nothing was originally reported"
+                ),
+                "plan §7.4 (AS ORIGINALLY REPORTED pins the first issuance of the range, else the first Lock of its last period)",
+                format!(
+                    "read it as currently stated (omit --as-originally-reported); record a certified statement of the whole range with {issue}; or lock the last period once it is final: fa period lock {last} --reason AuditComplete --yes"
+                ),
+            )
+            .into()
+        })
+}
 
 /// `fa statement lint --definition <name> [--as-known-at HEAD|<seq>]`: does
 /// the definition partition the chart a statement folds at that frontier
@@ -110,22 +268,49 @@ pub(crate) fn render_statement_lint(
     let definition = &report.definition_name;
     let strings = |items: &[String]| Json::Arr(items.iter().map(s).collect());
     let clean = report.is_clean();
-    let human = if clean {
+    let mut human = if clean {
         format!(
             "{definition} partitions the chart at {}: {} covered leaves, each mapped once",
             at.0, report.covered_leaf_count
         )
     } else {
         format!(
-            "{definition} does not partition the chart at {}: {} unmapped, {} multiply mapped, {} unknown, {} summary, {} outside coverage",
+            "{definition} does not fit the chart at {}: {} unmapped, {} multiply mapped, {} unknown, {} summary, {} outside coverage, {} of another type, {} on a line their role does not belong on",
             at.0,
             report.unmapped_leaves.len(),
             report.multiply_mapped_leaves.len(),
             report.unknown_referenced_codes.len(),
             report.summary_referenced_codes.len(),
-            report.outside_coverage_codes.len()
+            report.outside_coverage_codes.len(),
+            report.mismatched_type_codes.len(),
+            report.misrouted_catch_all_absorptions.len()
         )
     };
+    if !report.missing_required_roles.is_empty() {
+        human.push_str(&format!(
+            "\nno account of the chart has a role, and {definition} places accounts by role ({}); fa chart role <account> <role> assigns one",
+            report.missing_required_roles.join(", ")
+        ));
+    }
+    if !report.unheld_roles.is_empty() {
+        human.push_str(&format!(
+            "\nno account has the role that places one on its line: {}",
+            report.unheld_roles.join(", ")
+        ));
+    }
+    for absorbed in &report.catch_all_absorptions {
+        human.push_str(&format!(
+            "\n{} {} is on {}, which takes what no other line claims{}",
+            absorbed.account_code,
+            absorbed.account_name,
+            absorbed.line_code,
+            absorbed
+                .conflicting_line_roles
+                .iter()
+                .map(|(line, role)| format!("; its role {role} belongs on {line}"))
+                .collect::<String>()
+        ));
+    }
     ctx.out.event(
         "statement_lint",
         vec![
@@ -160,6 +345,41 @@ pub(crate) fn render_statement_lint(
             (
                 "outside_coverage_codes",
                 strings(&report.outside_coverage_codes),
+            ),
+            (
+                "wrong_type_codes",
+                Json::Arr(
+                    report
+                        .mismatched_type_codes
+                        .iter()
+                        .map(|mismatch| s(&mismatch.code))
+                        .collect(),
+                ),
+            ),
+            ("missing_roles", strings(&report.missing_required_roles)),
+            ("unheld_roles", strings(&report.unheld_roles)),
+            (
+                "absorbed",
+                Json::Arr(
+                    report
+                        .catch_all_absorptions
+                        .iter()
+                        .map(|absorbed| {
+                            let belongs_on: Vec<String> = absorbed
+                                .conflicting_line_roles
+                                .iter()
+                                .map(|(line, _)| line.clone())
+                                .collect();
+                            obj(vec![
+                                ("account", s(&absorbed.account_code)),
+                                ("name", s(&absorbed.account_name)),
+                                ("line", s(&absorbed.line_code)),
+                                ("roles", strings(&absorbed.account_roles)),
+                                ("belongs_on", strings(&belongs_on)),
+                            ])
+                        })
+                        .collect(),
+                ),
             ),
             ("empty_lines", strings(&report.empty_account_lines)),
             (
@@ -359,15 +579,7 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 )
             })?)),
         };
-        let selection = StatementSelection {
-            definition,
-            periods: vec![period.to_string()],
-            comparative: args
-                .flag("--compare")
-                .into_iter()
-                .map(String::from)
-                .collect(),
-        };
+        let compare_raw = args.flag("--compare").map(String::from);
         let who = ctx.principal(args);
         let certify = args.switch("--certify") || args.flag("--certificate-out").is_some();
         let capability = ctx.capability(
@@ -378,7 +590,20 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 &["read"]
             },
         )?;
+        let mut selection = StatementSelection {
+            definition,
+            periods: vec![period.to_string()],
+            comparative: compare_raw.iter().cloned().collect(),
+        };
         let mut book = ctx.books.open_admitted(args, |book| {
+            let spec = book.read_scope(who, &capability)??.spec()??;
+            let (periods, _) = expand_statement_selector(&spec.calendar, period)?;
+            let comparative = match &compare_raw {
+                Some(raw) => expand_statement_selector(&spec.calendar, raw)?.0,
+                None => Vec::new(),
+            };
+            selection.periods = periods;
+            selection.comparative = comparative;
             prepare_certificate_history(
                 book,
                 &capability,
@@ -466,14 +691,11 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             "fa statement balance-sheet|income-statement --for <period> --json",
         )
     })?;
+    let compare_raw = args.flag("--compare").map(String::from);
     let mut selection = StatementSelection {
         definition,
         periods: vec![period.to_string()],
-        comparative: args
-            .flag("--compare")
-            .into_iter()
-            .map(String::from)
-            .collect(),
+        comparative: compare_raw.iter().cloned().collect(),
     };
     let certify = args.switch("--certify") || args.flag("--certificate-out").is_some();
     let view = crate::issuance::reported_view(
@@ -489,25 +711,35 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
             &["read"]
         },
     )?;
-    // Each column's reach is judged against the scope caveats before the
-    // book is stamped or any column/transition is read (doctrine 8, fa-0x0),
-    // and the pinned coordinate is judged again before the fold.
-    let reach = if functional {
-        ReportSelection::FunctionalStatement(Box::new(selection.clone()))
-    } else {
-        ReportSelection::from(selection.clone())
-    };
     let is_scenario_branch = args
         .flag("--branch")
         .is_some_and(|branch| branch != "trunk");
     let mut resolved_coordinate = None;
     let mut admitted_seq = None;
+    let mut last_primary_period: Option<String> = None;
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted_unstamped(args, |book| {
         if certify {
             admit_direct_certification(book, &capability, "certifying and retaining a statement")?;
         }
         let scope = book.read_scope(who, &capability)??;
+        let spec = scope.spec()??;
+        let (periods, last_period) = expand_statement_selector(&spec.calendar, period)?;
+        let comparative = match &compare_raw {
+            Some(raw) => expand_statement_selector(&spec.calendar, raw)?.0,
+            None => Vec::new(),
+        };
+        selection.periods = periods;
+        selection.comparative = comparative;
+        last_primary_period = last_period;
+        // Each resolved column's reach is judged against the scope caveats
+        // before the book is stamped or any column/transition is read
+        // (doctrine 8, fa-0x0), and again at the pinned coordinate before folding.
+        let reach = if functional {
+            ReportSelection::FunctionalStatement(Box::new(selection.clone()))
+        } else {
+            ReportSelection::from(selection.clone())
+        };
         if !is_scenario_branch {
             let coordinate = known_at_read_flag(args, book, out, &capability)?;
             let seq = scope.admit_report(&reach, coordinate.0)??;
@@ -519,6 +751,11 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
         }
         Ok(())
     })?;
+    let reach = if functional {
+        ReportSelection::FunctionalStatement(Box::new(selection.clone()))
+    } else {
+        ReportSelection::from(selection.clone())
+    };
     let (mut known_at, requested_utc_ns) = match resolved_coordinate {
         Some(coordinate) => coordinate,
         None => known_at_read_flag(args, &book, &ctx.out, &capability)?,
@@ -533,13 +770,31 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
     // Plan §7.4: native views retain their coordinate semantics. Functional
     // issued views replay the saved question and inherit omitted comparatives;
     // selecting an old prefix alone cannot establish the issued valuation basis.
+    // A multi-period range has its own rule, `reported_range` (`fa-r8zg.35`).
+    let reported_period = last_primary_period.as_deref().unwrap_or(period);
+    let is_range = selection.periods.len() > 1;
     let mut reported_source = None;
     if let Some(view) = &view {
         book.read_scope(who, &capability)??
             .admit_report(&reach, known_at)??;
         if functional {
-            let (at, source) =
-                crate::issuance::reported_statement_source(&book, &capability, view, period)?;
+            let (at, source) = if is_range {
+                reported_range(
+                    &book,
+                    &capability,
+                    view,
+                    period,
+                    &selection.periods,
+                    reported_period,
+                )?
+            } else {
+                crate::issuance::reported_statement_source(
+                    &book,
+                    &capability,
+                    view,
+                    reported_period,
+                )?
+            };
             known_at = Some(at);
             if let Some(source) = source {
                 let ReportSelection::FunctionalStatement(saved) = &source.selection else {
@@ -564,12 +819,22 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                 selection = (**saved).clone();
                 reported_source = Some(source);
             }
+        } else if is_range {
+            let (at, _) = reported_range(
+                &book,
+                &capability,
+                view,
+                period,
+                &selection.periods,
+                reported_period,
+            )?;
+            known_at = Some(at);
         } else {
             known_at = Some(crate::issuance::reported_known_at(
                 &book,
                 &capability,
                 view,
-                period,
+                reported_period,
             )?);
         }
     }
@@ -646,7 +911,11 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
     // Render every amount, column and mapping before retaining a certificate
     // or emitting a success. Missing units never become printable fallbacks.
     let render_units = crate::cli::units_at_known_at(&book, CommitSeq(statement.known_at));
-    let rendered = statement_presentation_basis(&statement, &render_units, functional)?;
+    let rendered = with_incomplete_periods(
+        statement_presentation_basis(&statement, &render_units, functional)?,
+        &book.read_scope(who, &capability)??,
+        &statement,
+    )?;
     let presented = presentation
         .map(|request| present_statement(&statement, &render_units, request))
         .transpose()?;
@@ -666,6 +935,25 @@ pub(crate) fn statement_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> 
                     .map_err(|e| statement_render_fail("presented statement IR", e))?;
             }
             if functional {
+                let left_out = statement
+                    .excluded_quantity_units
+                    .iter()
+                    .flatten()
+                    .map(|quantity| {
+                        render_units
+                            .lookup(&quantity.unit)
+                            .map(|unit| unit.0)
+                            .ok_or_else(|| {
+                                Fail::Internal(format!("unit {} is not registered", quantity.unit))
+                            })
+                    })
+                    .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+                ir = ir
+                    .with_left_out_quantities(
+                        &statement,
+                        &unit_format_specs(&render_units, left_out)?,
+                    )
+                    .map_err(|e| statement_render_fail("left-out quantities", e))?;
                 let unit = functional_statement_unit(&statement, &render_units)?;
                 ir.definition_name
                     .push_str(&format!(" (functional {unit}; retained base amounts)"));
@@ -1433,6 +1721,59 @@ fn functional_statement_unit(
     registered_unit_code(fa_money::UnitId(unit), units)
 }
 
+/// Null while every column is one period; [`with_incomplete_periods`] fills it
+/// in for a range.
+const INCOMPLETE_PERIODS: &str = "incomplete_periods";
+
+/// The quantities (hours, shares) that a report in the book's currency leaves
+/// out because they have no value in it (`fa-r8zg.32`).
+pub(crate) const EXCLUDED_QUANTITY_UNITS: &str = "excluded_quantity_units";
+
+/// One left-out unit: the statement column, if the report has columns, the
+/// unit code and its number of legs.
+pub(crate) type ExcludedQuantity<'a> = (Option<&'a str>, &'a str, u64);
+
+pub(crate) fn excluded_quantities_json(quantities: &[ExcludedQuantity<'_>]) -> Json {
+    Json::Arr(
+        quantities
+            .iter()
+            .map(|(column, unit, legs)| {
+                obj(vec![
+                    ("column", column.map_or(Json::Null, s)),
+                    ("unit", s(*unit)),
+                    ("legs", Json::Int(i128::from(*legs))),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// The sentence a reader needs beside the amounts; `None` when nothing was
+/// left out.
+pub(crate) fn excluded_quantities_note(
+    quantities: &[ExcludedQuantity<'_>],
+    base: &str,
+) -> Option<String> {
+    if quantities.is_empty() {
+        return None;
+    }
+    let units: Vec<_> = quantities
+        .iter()
+        .map(|(column, unit, legs)| {
+            let column = column.map_or(String::new(), |column| format!(" in {column}"));
+            let legs = match legs {
+                1 => "1 leg".to_string(),
+                legs => format!("{legs} legs"),
+            };
+            format!("{unit}{column} ({legs})")
+        })
+        .collect();
+    Some(format!(
+        "Not included, because quantities have no value in {base}: {}. The same report without --functional shows them.",
+        units.join(", ")
+    ))
+}
+
 pub(crate) fn statement_presentation_basis(
     statement: &Statement,
     units: &fa_money::UnitRegistry,
@@ -1445,6 +1786,11 @@ pub(crate) fn statement_presentation_basis(
         "{} · definition version {} · known at {}\n",
         statement.definition_name, statement.definition_version, statement.known_at,
     );
+    let is_activity = statement
+        .columns
+        .first()
+        .is_some_and(|column| column.effective_from.is_some());
+    let mut adjustment_periods: Vec<String> = Vec::new();
     let columns = statement
         .columns
         .iter()
@@ -1454,6 +1800,11 @@ pub(crate) fn statement_presentation_basis(
             } else {
                 "stock"
             };
+            for p in &column.periods {
+                if p.contains("-A") && !adjustment_periods.contains(p) {
+                    adjustment_periods.push(p.clone());
+                }
+            }
             human.push_str(&format!(
                 "{}: {} · {mode}{} through {}\n",
                 column.label,
@@ -1477,11 +1828,61 @@ pub(crate) fn statement_presentation_basis(
             ])
         })
         .collect();
+    if is_activity {
+        human.push_str("Closing rule: Closing entries are excluded from flow activity.\n");
+    } else {
+        human
+            .push_str("Closing rule: Closing entries are included in period-end stock balances.\n");
+    }
+    if !adjustment_periods.is_empty() {
+        human.push_str(&format!(
+            "Adjustment periods included: {}\n",
+            adjustment_periods.join(", ")
+        ));
+    }
     human.push_str(&format!("{:<34}", "line"));
     for column in &statement.columns {
-        human.push_str(&format!(" {:>24}", column.label));
+        let header = match column.effective_from {
+            Some(from) => format!(
+                "{} ({}..{})",
+                column.label,
+                from.render(),
+                column.effective_through.render()
+            ),
+            None => format!("{} ({})", column.label, column.effective_through.render()),
+        };
+        human.push_str(&format!(" {header:>24}"));
     }
     human.push('\n');
+
+    // `fa-r8zg.35` item 7: show only units with activity/balances in range
+    // (dropping registered units that are all-zero across every line and
+    // column). Keep the base unit (id 0, or the first present unit) when the
+    // statement is completely empty so an empty book still renders its lines.
+    // Certificates continue pinning the complete underlying `Statement` bytes.
+    let mut all_unit_ids: BTreeSet<u32> = BTreeSet::new();
+    let mut used_unit_ids: BTreeSet<u32> = BTreeSet::new();
+    for line in &statement.lines {
+        all_unit_ids.insert(line.unit_id);
+        if line.amounts.iter().any(|mantissa| *mantissa != 0) {
+            used_unit_ids.insert(line.unit_id);
+        }
+    }
+    if used_unit_ids.is_empty() {
+        if all_unit_ids.contains(&0) {
+            used_unit_ids.insert(0);
+        } else if let Some(&first) = all_unit_ids.iter().next() {
+            used_unit_ids.insert(first);
+        }
+    }
+    let omitted_zero_units = all_unit_ids.len().saturating_sub(used_unit_ids.len());
+
+    let units_shown = used_unit_ids
+        .iter()
+        .map(|id| registered_unit_code(fa_money::UnitId(*id), units).map(s))
+        .collect::<Result<Vec<_>, Fail>>()?;
+    let units_omitted = i128::try_from(omitted_zero_units).unwrap_or(i128::MAX);
+
     let mut lines = Vec::with_capacity(statement.lines.len());
     for line in &statement.lines {
         if line.amounts.len() != statement.columns.len() {
@@ -1494,6 +1895,9 @@ pub(crate) fn statement_presentation_basis(
         }
         let unit = fa_money::UnitId(line.unit_id);
         let code = registered_unit_code(unit, units)?;
+        if !used_unit_ids.contains(&line.unit_id) {
+            continue;
+        }
         let amounts = line
             .amounts
             .iter()
@@ -1510,6 +1914,11 @@ pub(crate) fn statement_presentation_basis(
             ("unit", s(code)),
             ("amounts", Json::Arr(amounts.iter().map(s).collect())),
         ]));
+    }
+    if omitted_zero_units > 0 {
+        human.push_str(&format!(
+            "Omitted {omitted_zero_units} registered unit(s) with zero activity in range.\n"
+        ));
     }
     let mappings = statement
         .mappings
@@ -1542,6 +1951,9 @@ pub(crate) fn statement_presentation_basis(
         ("known_at", Json::Int(i128::from(statement.known_at))),
         ("columns", Json::Arr(columns)),
         ("lines", Json::Arr(lines)),
+        ("units_shown", Json::Arr(units_shown)),
+        ("units_omitted", Json::Int(units_omitted)),
+        (INCOMPLETE_PERIODS, Json::Null),
         ("mappings", Json::Arr(mappings)),
         (
             "scope",
@@ -1560,7 +1972,27 @@ pub(crate) fn statement_presentation_basis(
             ("valuation_basis", s("retained-base-amounts")),
         ]);
         human.push_str(&format!("Scope: one book, functional currency {unit}; retained base amounts verified under their original laws.\n"));
+        let quantities = statement.excluded_quantity_units.as_ref().map(|excluded| {
+            excluded
+                .iter()
+                .map(|unit| (Some(unit.column.as_str()), unit.unit.as_str(), unit.legs))
+                .collect::<Vec<ExcludedQuantity<'_>>>()
+        });
+        fields.push((
+            EXCLUDED_QUANTITY_UNITS,
+            quantities
+                .as_deref()
+                .map_or(Json::Null, excluded_quantities_json),
+        ));
+        if let Some(note) = quantities
+            .as_deref()
+            .and_then(|quantities| excluded_quantities_note(quantities, &unit))
+        {
+            human.push_str(&note);
+            human.push('\n');
+        }
     } else {
+        fields.push((EXCLUDED_QUANTITY_UNITS, Json::Null));
         fields.extend([
             ("functional", Json::Bool(false)),
             ("base_unit", Json::Null),
@@ -1569,6 +2001,50 @@ pub(crate) fn statement_presentation_basis(
         human.push_str(
             "Scope: one book, exact native units; no FX conversion or presentation rounding.\n",
         );
+    }
+    Ok((fields, human))
+}
+
+/// Name the periods of a multi-period column that were not closed at the
+/// statement's own coordinate (`fa-r8zg.35`). That coordinate decides, never
+/// the head, so a replay names the same periods as the original.
+fn with_incomplete_periods(
+    (mut fields, mut human): StatementPresentation,
+    scope: &fa::ReadScope<'_>,
+    statement: &Statement,
+) -> Result<StatementPresentation, Fail> {
+    let ranges: BTreeSet<&str> = statement
+        .columns
+        .iter()
+        .filter(|column| column.periods.len() > 1)
+        .flat_map(|column| column.periods.iter().map(String::as_str))
+        .collect();
+    if ranges.is_empty() {
+        return Ok((fields, human));
+    }
+    let known_at = Some(CommitSeq(statement.known_at));
+    let mut incomplete = Vec::new();
+    for code in ranges {
+        let closed = scope.period_at(code, known_at)??.is_some_and(|period| {
+            matches!(
+                period.state,
+                fa_time::PeriodState::Closed | fa_time::PeriodState::Locked
+            )
+        });
+        if !closed {
+            incomplete.push(code.to_string());
+        }
+    }
+    if !incomplete.is_empty() {
+        human.push_str(&format!(
+            "Incomplete: not closed at this coordinate: {}\n",
+            incomplete.join(", ")
+        ));
+    }
+    for (name, value) in &mut fields {
+        if *name == INCOMPLETE_PERIODS {
+            *value = Json::Arr(incomplete.iter().map(s).collect());
+        }
     }
     Ok((fields, human))
 }
@@ -1758,11 +2234,16 @@ fn emit_statement(
 pub(crate) fn render_statement(
     out: &Out,
     book: &Book,
+    capability: &Capability,
     statement: &Statement,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
     let units = crate::cli::units_at_known_at(book, CommitSeq(statement.known_at));
-    let rendered = statement_presentation(statement, &units)?;
+    let rendered = with_incomplete_periods(
+        statement_presentation(statement, &units)?,
+        &book.read_scope(capability.holder(), capability)??,
+        statement,
+    )?;
     emit_statement(out, statement, rendered, certificate);
     Ok(())
 }
@@ -1772,11 +2253,16 @@ pub(crate) fn render_statement(
 pub(crate) fn render_functional_statement(
     out: &Out,
     book: &Book,
+    capability: &Capability,
     statement: &Statement,
     certificate: Option<&str>,
 ) -> Result<(), Fail> {
     let units = crate::cli::units_at_known_at(book, CommitSeq(statement.known_at));
-    let rendered = statement_presentation_basis(statement, &units, true)?;
+    let rendered = with_incomplete_periods(
+        statement_presentation_basis(statement, &units, true)?,
+        &book.read_scope(capability.holder(), capability)??,
+        statement,
+    )?;
     emit_statement(out, statement, rendered, certificate);
     Ok(())
 }

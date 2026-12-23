@@ -5,9 +5,11 @@ mod consumption;
 use std::collections::BTreeSet;
 
 use fa::{AssetChargeRequest, Book, PostIntent, SchemaControlReview, StoredAssetSchedule};
+use fa_journal::asset_cost::{AssetDisposalRequest, AssetImpairmentRequest};
 use fa_model::{
-    ApprovalRef, AssetCostKind, AssetScheduleSpec, ControlPayload, EntryClass, EntryOrigin,
-    EntryPayload, EntryRef, EvidenceRef, Id128, Oid, PeriodRef, account_vid, domain_digest,
+    ApprovalRef, AssetCostKind, AssetDisposalKind, AssetFraction, AssetScheduleSpec,
+    ControlPayload, EntryClass, EntryOrigin, EntryPayload, EntryRef, EvidenceRef,
+    FinalPeriodConvention, Id128, Oid, PeriodRef, ReportingFramework, account_vid, domain_digest,
 };
 use fa_money::{RoundingLaw, Side};
 use fa_policy::{Capability, Op};
@@ -22,7 +24,7 @@ use crate::cli::{
 };
 use crate::json::{Json, obj, s};
 
-const SCHEDULE_USAGE: &str = "fa schedule asset create NAME --kind depreciation|amortization --acquisition VID --leg N --first-period FY2026-P01 --periods 36 --salvage '0 USD' --expense 6100 --accumulated 1590 --rounding-law HalfEven --date YYYY-MM-DD --key KEY [--review-only]; or schedule asset show NAME | list | register [--as-known-at SEQ]";
+const SCHEDULE_USAGE: &str = "fa schedule asset create NAME --kind depreciation|amortization --acquisition VID --leg N --first-period FY2026-P01 --periods 36 --salvage '0 USD' --expense 6700 --accumulated 1590 --rounding-law HalfEven --date YYYY-MM-DD --key KEY [--review-only]; or schedule asset show NAME | list | register [--as-known-at SEQ]";
 const REGISTER_BASIS: &str =
     "all schedule effects recorded through known_at; no effective-date cutoff";
 const CHARGE_USAGE: &str = "fa depreciate|amortize --schedule NAME --period FY2026-P01 --key KEY --evidence D:<oid> [--review-only | --dry-run [--plan-out FILE]]; resume with --review <file|hex|-> --digest <review_digest> [--approval VID] [--draft NAME]";
@@ -668,7 +670,7 @@ fn template(
         .ok_or_else(|| {
             usage(
                 "the selected period has not been materialized",
-                "fa period add-year --year YYYY",
+                "fa period create --fiscal-year YYYY",
             )
         })?;
     let effective_date = definition
@@ -975,4 +977,487 @@ fn charge(ctx: &mut Ctx<'_>, args: &Args, kind: AssetCostKind) -> Result<(), Fai
     })??;
     ctx.out.at_book(&book)?;
     emit_posted(&ctx.out, posted, "Adjusting", false, None, None)
+}
+
+const ASSET_DISPOSE_USAGE: &str = "fa asset dispose --schedule NAME --date YYYY-MM-DD --proceeds AMOUNT --gain-loss ACCOUNT --final-period none|half|full [--proceeds-account ACCOUNT] [--fraction N/D] [--kind sale|scrap|trade-in] [--new-asset ACCOUNT] [--rounding-law HalfEven] --key KEY --evidence D:<oid> [--dry-run [--plan-out FILE]]";
+const ASSET_IMPAIR_USAGE: &str = "fa asset impair --schedule NAME --date YYYY-MM-DD --carrying AMOUNT --loss ACCOUNT --framework us-gaap|ifrs [--reversal] --key KEY --evidence D:<oid> [--dry-run [--plan-out FILE]]";
+
+fn parse_fraction(raw: &str) -> Result<AssetFraction, Fail> {
+    let (num, den) = raw.split_once('/').ok_or_else(|| {
+        usage(
+            "--fraction must have the form N/D (e.g. 1/2)",
+            ASSET_DISPOSE_USAGE,
+        )
+    })?;
+    let numerator: u64 = num.trim().parse().map_err(|_| {
+        usage(
+            "--fraction numerator must be a positive integer",
+            ASSET_DISPOSE_USAGE,
+        )
+    })?;
+    let denominator: u64 = den.trim().parse().map_err(|_| {
+        usage(
+            "--fraction denominator must be a positive integer",
+            ASSET_DISPOSE_USAGE,
+        )
+    })?;
+    AssetFraction::new(numerator, denominator).ok_or_else(|| {
+        usage(
+            "--fraction must satisfy 0 < numerator <= denominator",
+            ASSET_DISPOSE_USAGE,
+        )
+    })
+}
+
+fn period_code_for_date(
+    book: &Book,
+    capability: &Capability,
+    date: DateDay,
+) -> Result<String, Fail> {
+    let periods = book.periods(capability)??;
+    periods
+        .into_iter()
+        .find(|p| p.kind == fa_time::PeriodKind::Normal && p.start <= date && date < p.end)
+        .map(|p| p.code)
+        .ok_or_else(|| {
+            usage(
+                format!("no installed normal period contains date {date}"),
+                "create and open the fiscal year containing --date first",
+            )
+        })
+}
+
+/// `fa asset dispose|impair ...` (`fa-r8zg.40`).
+pub(crate) fn asset_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    match args.positional.get(1).map(String::as_str) {
+        Some("dispose") => asset_dispose(ctx, args),
+        Some("impair") => asset_impair(ctx, args),
+        _ => Err(usage(
+            "asset requires a subcommand: dispose or impair",
+            ASSET_DISPOSE_USAGE,
+        )),
+    }
+}
+
+fn asset_dispose(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if args.positional.len() != 2 {
+        return Err(usage(
+            "asset dispose takes named flags only",
+            ASSET_DISPOSE_USAGE,
+        ));
+    }
+    options(
+        args,
+        &[
+            "--schedule",
+            "--date",
+            "--proceeds",
+            "--proceeds-account",
+            "--gain-loss",
+            "--final-period",
+            "--fraction",
+            "--kind",
+            "--new-asset",
+            "--rounding-law",
+            "--key",
+            "--description",
+            "--evidence",
+            "--plan-out",
+        ],
+        &["--dry-run"],
+    )?;
+    check_post_planning_options(args)?;
+
+    let schedule_name = required(args, "--schedule")?.to_string();
+    let disposal_date = DateDay::parse(required(args, "--date")?)
+        .map_err(|e| usage(format!("--date: {e}"), ASSET_DISPOSE_USAGE))?;
+    let final_period_raw = required(args, "--final-period").map_err(|_| {
+        usage(
+            "--final-period none|half|full is required (no default convention)",
+            ASSET_DISPOSE_USAGE,
+        )
+    })?;
+    let final_period = FinalPeriodConvention::from_name(final_period_raw).ok_or_else(|| {
+        usage(
+            format!("--final-period must be none, half or full, not `{final_period_raw}`"),
+            ASSET_DISPOSE_USAGE,
+        )
+    })?;
+    let fraction = match args.flag("--fraction") {
+        Some(raw) => parse_fraction(raw)?,
+        None => AssetFraction::FULL,
+    };
+    let rounding_law = match args.flag("--rounding-law") {
+        Some(raw) => RoundingLaw::from_name(raw).ok_or_else(|| {
+            usage(
+                format!("unknown --rounding-law `{raw}`"),
+                ASSET_DISPOSE_USAGE,
+            )
+        })?,
+        None => RoundingLaw::HalfEven,
+    };
+    let gain_loss_code = required(args, "--gain-loss")?.to_string();
+    let proceeds_raw = required(args, "--proceeds")?.to_string();
+    let key = required(args, "--key")?.as_bytes().to_vec();
+
+    let principal = ctx.principal(args);
+    let capability = ctx.capability(args, &["read", "post"])?;
+    let dry_run = args.switch("--dry-run");
+    if !dry_run {
+        fa_policy::admit_direct_write(&capability)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    }
+    let mut book = ctx
+        .books
+        .open_admitted(args, |book| admit(book, &capability, Op::Post))?;
+
+    let schedule = book
+        .asset_schedules(None, &capability)??
+        .into_iter()
+        .find(|s| s.spec.name == schedule_name)
+        .ok_or_else(|| {
+            usage(
+                format!("asset schedule `{schedule_name}` does not exist"),
+                "fa schedule asset list",
+            )
+        })?;
+    let proceeds = fa_journal::parse_amount_on(
+        &book.context().units,
+        book.unit_cutovers(),
+        &proceeds_raw,
+        disposal_date,
+    )
+    .map_err(|e| usage(format!("--proceeds: {e}"), ASSET_DISPOSE_USAGE))?;
+    let kind = match args.flag("--kind") {
+        Some(raw) => AssetDisposalKind::from_name(raw).ok_or_else(|| {
+            usage(
+                format!("--kind must be sale, scrap or trade-in, not `{raw}`"),
+                ASSET_DISPOSE_USAGE,
+            )
+        })?,
+        None if args.flag("--new-asset").is_some() => AssetDisposalKind::TradeIn,
+        None if proceeds.mantissa == 0 && args.flag("--proceeds-account").is_none() => {
+            AssetDisposalKind::Scrap
+        }
+        None => AssetDisposalKind::Sale,
+    };
+    let book_id = book.context().book_id;
+    let proceeds_account = args
+        .flag("--proceeds-account")
+        .map(|code| account_vid(book_id, code));
+    let replacement_asset_account = args
+        .flag("--new-asset")
+        .map(|code| account_vid(book_id, code));
+    let gain_loss_account = account_vid(book_id, &gain_loss_code);
+    let period_code = period_code_for_date(&book, &capability, disposal_date)?;
+    let evidence = crate::document::parse_evidence(&obj(Vec::new()), args, &mut book)?;
+    let description = args.flag("--description").unwrap_or("Fixed-asset disposal");
+    let template = charge_template(
+        &book,
+        principal,
+        &period_code,
+        disposal_date,
+        key,
+        description,
+        evidence,
+    )?;
+    let request = AssetDisposalRequest {
+        schedule: schedule.entry,
+        kind,
+        disposal_date,
+        final_period,
+        fraction,
+        proceeds,
+        proceeds_account,
+        gain_loss_account,
+        rounding_law,
+        replacement_asset_account,
+    };
+    let prepared = book.prepare_asset_disposal(&capability, &request, &template)??;
+    let intent = PostIntent::new(prepared.proposal(template)?, Vec::new())
+        .map_err(|e| usage(format!("asset disposal: {e}"), ASSET_DISPOSE_USAGE))?;
+    if dry_run {
+        let plan = book.plan(intent, &capability)??;
+        return emit_post_plan(&ctx.out, &book, &ctx.files, args, &plan, &capability);
+    }
+    let posted = book.post(fa_journal::PostRequest {
+        proposal: intent.proposal().clone(),
+        approvals: intent.approvals().to_vec(),
+        capability,
+        plan_certificate: None,
+    })??;
+    ctx.out.at_book(&book)?;
+    emit_posted(&ctx.out, posted, "Adjusting", false, None, None)
+}
+
+fn asset_impair(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if args.positional.len() != 2 {
+        return Err(usage(
+            "asset impair takes named flags only",
+            ASSET_IMPAIR_USAGE,
+        ));
+    }
+    options(
+        args,
+        &[
+            "--schedule",
+            "--date",
+            "--carrying",
+            "--loss",
+            "--framework",
+            "--key",
+            "--description",
+            "--evidence",
+            "--plan-out",
+        ],
+        &["--reversal", "--dry-run"],
+    )?;
+    check_post_planning_options(args)?;
+
+    let schedule_name = required(args, "--schedule")?.to_string();
+    let impairment_date = DateDay::parse(required(args, "--date")?)
+        .map_err(|e| usage(format!("--date: {e}"), ASSET_IMPAIR_USAGE))?;
+    let framework_raw = required(args, "--framework")?;
+    let framework = ReportingFramework::from_name(framework_raw).ok_or_else(|| {
+        usage(
+            format!("--framework must be us-gaap or ifrs, not `{framework_raw}`"),
+            ASSET_IMPAIR_USAGE,
+        )
+    })?;
+    let carrying_raw = required(args, "--carrying")?.to_string();
+    let loss_code = required(args, "--loss")?.to_string();
+    let key = required(args, "--key")?.as_bytes().to_vec();
+    let is_reversal = args.switch("--reversal");
+
+    let principal = ctx.principal(args);
+    let capability = ctx.capability(args, &["read", "post"])?;
+    let dry_run = args.switch("--dry-run");
+    if !dry_run {
+        fa_policy::admit_direct_write(&capability)
+            .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+    }
+    let mut book = ctx
+        .books
+        .open_admitted(args, |book| admit(book, &capability, Op::Post))?;
+
+    let schedule = book
+        .asset_schedules(None, &capability)??
+        .into_iter()
+        .find(|s| s.spec.name == schedule_name)
+        .ok_or_else(|| {
+            usage(
+                format!("asset schedule `{schedule_name}` does not exist"),
+                "fa schedule asset list",
+            )
+        })?;
+    let recoverable_amount = fa_journal::parse_amount_on(
+        &book.context().units,
+        book.unit_cutovers(),
+        &carrying_raw,
+        impairment_date,
+    )
+    .map_err(|e| usage(format!("--carrying: {e}"), ASSET_IMPAIR_USAGE))?;
+    let evidence = crate::document::parse_evidence(&obj(Vec::new()), args, &mut book)?;
+    let memo_document = evidence.first().map(|ev| ev.document_oid).ok_or_else(|| {
+        usage(
+            "asset impair requires a memo --evidence D:<oid> document",
+            ASSET_IMPAIR_USAGE,
+        )
+    })?;
+    let period_code = period_code_for_date(&book, &capability, impairment_date)?;
+    let description = args.flag("--description").unwrap_or(if is_reversal {
+        "Fixed-asset impairment reversal"
+    } else {
+        "Fixed-asset impairment"
+    });
+    let template = charge_template(
+        &book,
+        principal,
+        &period_code,
+        impairment_date,
+        key,
+        description,
+        evidence,
+    )?;
+    let request = AssetImpairmentRequest {
+        schedule: schedule.entry,
+        impairment_date,
+        framework,
+        recoverable_amount,
+        impairment_loss_account: account_vid(book.context().book_id, &loss_code),
+        is_reversal,
+        memo_document,
+    };
+    let prepared = book.prepare_asset_impairment(&capability, &request, &template)??;
+    let intent = PostIntent::new(prepared.proposal(template)?, Vec::new())
+        .map_err(|e| usage(format!("asset impairment: {e}"), ASSET_IMPAIR_USAGE))?;
+    if dry_run {
+        let plan = book.plan(intent, &capability)??;
+        return emit_post_plan(&ctx.out, &book, &ctx.files, args, &plan, &capability);
+    }
+    let posted = book.post(fa_journal::PostRequest {
+        proposal: intent.proposal().clone(),
+        approvals: intent.approvals().to_vec(),
+        capability,
+        plan_certificate: None,
+    })??;
+    ctx.out.at_book(&book)?;
+    emit_posted(&ctx.out, posted, "Adjusting", false, None, None)
+}
+
+/// `fa verify assets [--as-known-at HEAD|<seq>]` (`fa-r8zg.40`).
+/// Ties scheduled cost and accumulated depreciation to ledger accounts and
+/// lists non-scheduled fixed-asset accounts (e.g. Land) as `"not scheduled"`.
+pub(crate) fn verify_assets(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
+    if args.positional.len() != 2
+        || args.flag("--period").is_some()
+        || args.flag("--fiscal-year").is_some()
+    {
+        return Err(usage(
+            "verify assets checks the fixed-asset register against the ledger at one recorded prefix and takes no period filter",
+            "fa verify assets [--as-known-at HEAD|<seq>] --book <dir> --json",
+        ));
+    }
+    let capability = ctx.capability(args, &["read", "verify"])?;
+    let out = &ctx.out;
+    let mut resolved_known_at = None;
+    let mut book = ctx.books.open_admitted_unstamped(args, |book| {
+        admit(book, &capability, Op::Verify)?;
+        let (known_at, _) = known_at_read_flag(args, book, out, &capability)?;
+        resolved_known_at = Some(known_at);
+        Ok(())
+    })?;
+    let known_at = resolved_known_at.flatten();
+    let rec = book.reconcile_asset_register(known_at, &capability)??;
+    out.at_prefix(&book, rec.known_at);
+    let render = |amt| render_amount(amt, &book.context().units).map(s);
+
+    let schedules = rec
+        .schedules
+        .iter()
+        .map(|row| {
+            Ok(obj(vec![
+                ("name", s(&row.schedule.spec.name)),
+                ("kind", s(row.schedule.spec.kind.name())),
+                ("original_cost", render(row.original_cost)?),
+                ("active_cost", render(row.active_cost)?),
+                ("accumulated", render(row.accumulated)?),
+                ("carrying_amount", render(row.carrying_amount)?),
+                ("net_impairment", render(row.net_impairment)?),
+                (
+                    "retired_by",
+                    row.retired_by
+                        .map_or(Json::Null, |r| s(format!("{:032x}", r.vid.0))),
+                ),
+            ]))
+        })
+        .collect::<Result<Vec<_>, Fail>>()?;
+    let account_ties = rec
+        .account_ties
+        .iter()
+        .map(|row| {
+            Ok(obj(vec![
+                ("account", s(&row.account_code)),
+                ("name", s(&row.account_name)),
+                (
+                    "is_accumulated_contra",
+                    Json::Bool(row.is_accumulated_contra),
+                ),
+                ("register_balance", render(row.register_balance)?),
+                ("ledger_balance", render(row.ledger_balance)?),
+                ("difference", render(row.difference)?),
+            ]))
+        })
+        .collect::<Result<Vec<_>, Fail>>()?;
+    let unscheduled = rec
+        .unscheduled_assets
+        .iter()
+        .map(|row| {
+            Ok(obj(vec![
+                ("account", s(&row.account_code)),
+                ("name", s(&row.account_name)),
+                ("status", s(row.status)),
+                ("ledger_balance", render(row.ledger_balance)?),
+            ]))
+        })
+        .collect::<Result<Vec<_>, Fail>>()?;
+    let differences = rec
+        .differences
+        .iter()
+        .map(|row| {
+            Ok(obj(vec![
+                ("account", s(&row.account_code)),
+                (
+                    "is_accumulated_contra",
+                    Json::Bool(row.is_accumulated_contra),
+                ),
+                ("register_balance", render(row.register_balance)?),
+                ("ledger_balance", render(row.ledger_balance)?),
+                ("difference", render(row.difference)?),
+                ("detail", s(&row.detail)),
+            ]))
+        })
+        .collect::<Result<Vec<_>, Fail>>()?;
+
+    let fields = vec![
+        ("known_at", Json::Int(i128::from(rec.known_at.0))),
+        ("tied", Json::Bool(rec.tied())),
+        ("schedules", Json::Arr(schedules)),
+        ("account_ties", Json::Arr(account_ties)),
+        ("unscheduled_assets", Json::Arr(unscheduled)),
+        ("differences", Json::Arr(differences)),
+        ("total_scheduled_cost", render(rec.total_scheduled_cost)?),
+        (
+            "total_scheduled_accumulated",
+            render(rec.total_scheduled_accumulated)?,
+        ),
+        (
+            "total_unscheduled_cost",
+            render(rec.total_unscheduled_cost)?,
+        ),
+        (
+            "total_ledger_scheduled_cost",
+            render(rec.total_ledger_scheduled_cost)?,
+        ),
+        (
+            "total_ledger_scheduled_accumulated",
+            render(rec.total_ledger_scheduled_accumulated)?,
+        ),
+    ];
+
+    if rec.tied() {
+        let mut lines = vec![format!(
+            "asset register tied to ledger at sequence {}: {} scheduled asset(s), {} unscheduled asset account(s)",
+            rec.known_at.0,
+            rec.schedules.len(),
+            rec.unscheduled_assets.len()
+        )];
+        for u in &rec.unscheduled_assets {
+            lines.push(format!(
+                "  {} {}: {} ({})",
+                u.account_code,
+                u.account_name,
+                render_amount(u.ledger_balance, &book.context().units)?,
+                u.status
+            ));
+        }
+        out.event("assets_verified", fields, &lines.join("\n"));
+        Ok(())
+    } else {
+        let summary = rec
+            .differences
+            .iter()
+            .map(|d| d.detail.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        Err(Fail::Verification {
+            message: format!("asset register does not tie to ledger: {summary}"),
+            detail: obj(fields),
+            cite: Some("plan §7.6 / fa-r8zg.40 (fixed-asset register-to-ledger tie-out)".into()),
+            fix: Some(
+                "reverse any hand-posted sale/retirement and post it through `fa asset dispose --schedule <name> ... --final-period none|half|full`"
+                    .into(),
+            ),
+        })
+    }
 }

@@ -1038,6 +1038,22 @@ fn uncorrected_statement_json(
         ("definition", s(&statement.definition)),
         ("title", s(&statement.title)),
         ("lines", Json::Arr(lines)),
+        (
+            "absorbed",
+            Json::Arr(
+                statement
+                    .absorbed
+                    .iter()
+                    .map(|absorbed| {
+                        obj(vec![
+                            ("account", s(&absorbed.account)),
+                            ("name", s(&absorbed.name)),
+                            ("line", s(&absorbed.line)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
     ]))
 }
 

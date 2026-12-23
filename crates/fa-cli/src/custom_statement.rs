@@ -210,7 +210,7 @@ fn define(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         ("principal", s(format!("{:032x}", plan.principal_ref.0))),
         ("proposal_digest", s(hex(&digest))),
         ("bytes", s(hex(&bytes))),
-    ], &format!("Reviewed {} v{} from {}. Two independent Human approvers approve {} with fa approve --proposal <digest>; then {ACTIVATE}.\nCanonical review bytes:\n{}",
+    ], &format!("Reviewed {} v{} from {}. Two independent Human approvers approve {} with fa approve --proposal <digest> --sign-key <key file>; then {ACTIVATE}.\nCanonical review bytes:\n{}",
         plan.definition.name, plan.definition.version, plan.effective_from.render(), hex(&digest), hex(&bytes)));
     Ok(())
 }

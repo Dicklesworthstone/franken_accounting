@@ -148,7 +148,7 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if let Some(other) = sub.filter(|s| *s != "approve") {
         return Err(usage(
             format!("`fa allocate` has no subcommand `{other}`"),
-            "fa allocate --intent <file.json|->, fa allocate --review <file|-|hex> --digest <64-hex>, or fa allocate approve --review <file|-|hex> --digest <64-hex>",
+            "fa allocate --intent <file.json|->, fa allocate --review <file|-|hex> --digest <64-hex>, or fa allocate approve --review <file|-|hex> --digest <64-hex> --sign-key <key file>",
         ));
     }
     if sub == Some("approve") || args.switch("--approve") {
@@ -158,8 +158,8 @@ pub(super) fn allocate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             || args.switch("--dry-run")
         {
             return Err(usage(
-                "allocate approve takes only --review <file|-|hex> and --digest <64-hex>",
-                "fa allocate approve --review <file|-|hex> --digest <review_digest>",
+                "allocate approve takes only --review <file|-|hex>, --digest <64-hex> and --sign-key <key file>",
+                "fa allocate approve --review <file|-|hex> --digest <review_digest> --sign-key <key file>",
             ));
         }
         let review_arg = args.require("--review", "<file|-|hex>")?;
@@ -714,7 +714,7 @@ pub(super) fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if let Some(other) = sub.filter(|s| *s != "approve") {
         return Err(usage(
             format!("`fa settle` has no subcommand `{other}`"),
-            "fa settle --intent <file.json|->, fa settle --review <file|-|hex> [--digest <64-hex>], or fa settle approve --review <file|-|hex> --digest <64-hex>",
+            "fa settle --intent <file.json|->, fa settle --review <file|-|hex> [--digest <64-hex>], or fa settle approve --review <file|-|hex> --digest <64-hex> --sign-key <key file>",
         ));
     }
     if sub == Some("approve") || args.switch("--approve") {
@@ -724,8 +724,8 @@ pub(super) fn settle_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             || args.switch("--dry-run")
         {
             return Err(usage(
-                "settle approve takes only --review <file|-|hex> and --digest <64-hex>",
-                "fa settle approve --review <file|-|hex> --digest <review_digest>",
+                "settle approve takes only --review <file|-|hex>, --digest <64-hex> and --sign-key <key file>",
+                "fa settle approve --review <file|-|hex> --digest <review_digest> --sign-key <key file>",
             ));
         }
         let review_arg = args.require("--review", "<file|-|hex>")?;

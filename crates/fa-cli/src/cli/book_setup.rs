@@ -738,7 +738,7 @@ pub(crate) fn demo_error_to_fail(error: fa_demo::DemoError) -> Fail {
             detail: Json::Null,
             cite: Some("plan §15.3 (exit 8 verification failure), §16 (self-verified demo init)".into()),
             fix: Some(
-                "inspect the demo book with `fa verify all --book <dir>` and report the verification mismatch"
+                "inspect the demo book with `fa verify book --book <dir>` and report the verification mismatch"
                     .into(),
             ),
         },

@@ -52,6 +52,7 @@ pub(super) fn post_plan_only(verb: &str, args: &Args) -> bool {
     (matches!(
         verb,
         "post"
+            | "asset"
             | "dispose"
             | "allocate"
             | "settle"
@@ -101,12 +102,15 @@ fn correction_draft_only(verb: &str, args: &Args) -> bool {
 /// publish the close; promotion or approved case Post independently admits it.
 /// The handler validates the review, digest and incompatible modes before it
 /// plans anything, and the kernel admits only a complete singleton close.
+/// With `--scenario` the handler only ever appends to that scenario, reviewed
+/// or derived (`fa-r8zg.39`): nothing to confirm, and no clock tick on trunk.
 pub(super) fn closing_draft_only(verb: &str, args: &Args) -> bool {
     verb == "close"
         && args.positional.get(1).map(String::as_str) == Some("year-end")
-        && (args.flag("--draft").is_some() || args.flag("--scenario").is_some())
-        && args.flag("--review").is_some()
-        && args.flag("--digest").is_some()
+        && (args.flag("--scenario").is_some()
+            || (args.flag("--draft").is_some()
+                && args.flag("--review").is_some()
+                && args.flag("--digest").is_some()))
 }
 
 /// A retained FX review can only append to a dedicated owned singleton draft.
@@ -335,9 +339,12 @@ fn bound_payload_class(verb: &str, args: &Args) -> Option<EntryClass> {
             Some(EntryClass::SCHEMA_CONTROL)
         }
         ("chart", Some("lot-policy")) if sub2 == Some("set") => Some(EntryClass::SCHEMA_CONTROL),
+        ("chart", Some("limit")) if matches!(sub2, Some("set" | "clear")) => {
+            Some(EntryClass::SCHEMA_CONTROL)
+        }
         ("rule", Some("propose")) => Some(EntryClass::SCHEMA_CONTROL),
         ("cash-policy", Some("define" | "activate"))
-        | ("rule", Some("activate"))
+        | ("rule", Some("activate" | "withdraw"))
         | ("statement", Some("define" | "activate"))
         | ("capability", Some("issue" | "revoke"))
         | ("checkpoint", Some("policy-set"))
@@ -473,6 +480,7 @@ pub fn bound_command_admissible(
     let is_monetary_trunk_post = matches!(
         verb,
         "post"
+            | "asset"
             | "dispose"
             | "commit"
             | "reverse"
@@ -503,6 +511,7 @@ pub fn bound_command_admissible(
     let agent_rehearsal = (matches!(
         verb,
         "post"
+            | "asset"
             | "reverse"
             | "reclass"
             | "reserve"
@@ -614,11 +623,14 @@ pub(super) fn admit_bound_command(ctx: &Ctx<'_>, verb: &Verb, args: &Args) -> Re
             || (verb.name == "close" && matches!(sub, Some("map" | "year-end")))
             || matches!(
                 verb.name.as_str(),
-                "allocate" | "settle" | "approve" | "dispose" | "depreciate" | "amortize"
+                "allocate" | "settle" | "approve" | "asset" | "dispose" | "depreciate" | "amortize"
             )
             || (verb.name == "fx"
                 && (sub == Some("revalue") || (sub == Some("routes") && sub2 == Some("set"))))
             || (verb.name == "chart" && sub == Some("lot-policy") && sub2 == Some("set"))
+            || (verb.name == "chart"
+                && sub == Some("limit")
+                && matches!(sub2, Some("set" | "clear")))
             || (verb.name == "checkpoint" && sub == Some("policy-set"))
             || (verb.name == "document" && sub == Some("external-policy-set"))
             || (verb.name == "schedule"

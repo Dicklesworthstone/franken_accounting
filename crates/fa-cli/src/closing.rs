@@ -65,6 +65,7 @@ const FLAGS: &[&str] = &[
     "--statement",
     "--comparative",
     "--schedule-entry",
+    "--accept-waiting",
 ];
 const SWITCHES: &[&str] = &[
     "--dry-run",
@@ -631,15 +632,14 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     if scenario.is_some()
         && (draft.is_some()
-            || args.flag("--review").is_none()
             || review_only
             || args.switch("--dry-run")
             || args.flag("--plan-out").is_some()
             || args.flag("--approval").is_some())
     {
         return Err(usage(
-            "--scenario rehearses one unchanged Locked-period closing review; its approvals belong to the case manifest",
-            "fa close year-end --review reclose.review --digest <review_digest> --scenario <owned-empty-scenario>",
+            "--scenario rehearses either an unchanged --review in a case scenario or a derived --fiscal-year/--period reclose in an open-for-scenario branch",
+            "fa close year-end --fiscal-year 2025 --period FY2025-CLOSE --key reclose --scenario <open-for-scenario-branch>",
         ));
     }
     if scenario.is_some() {
@@ -660,11 +660,11 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         let _ = required(args, "--draft")?;
     }
     let principal = ctx.principal(args);
-    let capability = if case_review || scenario.is_some() {
+    let capability = if case_review || (scenario.is_some() && args.flag("--review").is_some()) {
         let capability = ctx.capability(args, &["read", "post", "restate"])?;
         require_ops(&capability, &[fa::Op::Read, fa::Op::Post, fa::Op::Restate])?;
         capability
-    } else if review_only || draft.is_some() {
+    } else if review_only || draft.is_some() || scenario.is_some() {
         let capability = ctx.capability(args, &["read", "post"])?;
         require_ops(&capability, &[fa::Op::Read, fa::Op::Post])?;
         capability
@@ -754,7 +754,7 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         closing_period: required(args, "--period")?.to_string(),
     };
     let _ = required(args, "--key")?;
-    if !review_only && !args.switch("--dry-run") {
+    if !review_only && !args.switch("--dry-run") && scenario.is_none() {
         if capability.profile() == fa_policy::Profile::Agent {
             return Err(Fail::Refusal(fa_journal::policy::refusal(
                 &fa_policy::Denial::AgentOnTrunk,
@@ -765,13 +765,21 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     let mut preparation = None;
     let mut book = ctx.books.open_admitted(args, |book| {
-        preparation = Some(if case_review {
-            book.prepare_year_end_close_for_case(&request, &capability)??
-        } else if review_only {
-            book.prepare_year_end_close_for_draft(&request, &capability)??
+        if let Some(name) = scenario {
+            preparation = Some(book.prepare_year_end_close_for_open_scenario(
+                name,
+                &request,
+                &capability,
+            )??);
         } else {
-            book.prepare_year_end_close(&request, &capability)??
-        });
+            preparation = Some(if case_review {
+                book.prepare_year_end_close_for_case(&request, &capability)??
+            } else if review_only {
+                book.prepare_year_end_close_for_draft(&request, &capability)??
+            } else {
+                book.prepare_year_end_close(&request, &capability)??
+            });
+        }
         Ok(())
     })?;
     let prepared =
@@ -803,6 +811,9 @@ fn year_end(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let proposal = proposal(&mut book, args, &prepared, principal)?;
     let intent = PostIntent::new(proposal, Vec::new())
         .map_err(|error| usage(format!("closing proposal: {error}"), EXAMPLE))?;
+    if let Some(name) = scenario {
+        return plan_review_into_scenario(&ctx.out, &mut book, capability, name, intent);
+    }
     if review_only {
         let bytes = intent
             .canonical_bytes()

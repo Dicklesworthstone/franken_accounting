@@ -1,11 +1,13 @@
 //! Draft lifecycle and scenario counterfactual planning handlers
 //! (plan §15.2; extracted from `cli.rs`, `fa-r8zg.5`).
 
+use std::collections::BTreeMap;
+
 use fa::book::Book;
 use fa::{PostBatch, PostIntent};
 use fa_journal::Capability;
 use fa_model::EntryClass;
-use fa_money::Amount;
+use fa_money::{Amount, Side, UnitId};
 use fa_time::DateDay;
 use fgdb_types::VId;
 
@@ -15,9 +17,11 @@ use crate::json::{Json, obj, s};
 use super::{
     BuiltPost, Ctx, Fail, Out, admit_whole_book_read, batch_plan, build_post_request,
     build_post_request_with_prior, date_flag, draft_preview_only, hex, parse_digest, parse_json,
-    post_batch_document, prepare_balancing_request, render_amount, req_str, scenario_batch,
-    unhandled, usage,
+    plan_dimensions_text, post_batch_document, prepare_balancing_request, render_amount, req_str,
+    scenario_batch, side_name, unhandled, usage,
 };
+
+const DEFAULT_DRAFT_SHOW_LIMIT: usize = 50;
 
 /// The undated control records' recorded date: `--date`, else the book's
 /// opening date (as `fa capability` uses).
@@ -286,13 +290,13 @@ pub(super) fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         Some("show") => {
             let name = draft_name(args, "show")?.to_string();
             let bound = ctx.authority.is_some() || args.flag("--token").is_some();
-            let (book, view, show_evidence) = if bound {
-                let capability = ctx.capability(args, &["read"])?;
+            let capability = ctx.capability(args, &["read"])?;
+            let whole_book_read = !bound
+                || fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None).is_ok();
+            let (mut book, view, show_evidence) = if bound {
                 // The container admits branch-confined readers even when they
                 // cannot observe the whole book. Decide before reading history.
-                let show_evidence = capability.redaction().is_none()
-                    && fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
-                        .is_ok();
+                let show_evidence = capability.redaction().is_none() && whole_book_read;
                 let mut found = None;
                 let book = ctx.books.open_admitted(args, |book| {
                     found = book.draft_admitted(&capability, &name)??;
@@ -308,7 +312,6 @@ pub(super) fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 };
                 (book, view, show_evidence)
             } else {
-                let capability = ctx.capability(args, &["read"])?;
                 let book = ctx.books.open(args)?;
                 let Some(view) = book.draft(&capability, &name)?? else {
                     return Err(fa_journal::draft::unknown_draft_refusal(
@@ -320,6 +323,13 @@ pub(super) fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 };
                 (book, view, true)
             };
+            let review_human = render_draft_review_human(
+                &mut book,
+                &capability,
+                &view,
+                whole_book_read,
+                show_evidence,
+            )?;
             ctx.out.at_book(&book)?;
             let intents: Vec<Json> = view
                 .intents
@@ -346,11 +356,7 @@ pub(super) fn draft_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     ("intents", Json::Arr(intents)),
                     ("promoted_entries", entries),
                 ],
-                &format!(
-                    "draft {name}: {}, {} planned intent(s)",
-                    view.state.name(),
-                    view.intents.len()
-                ),
+                &review_human,
             );
             Ok(())
         }
@@ -463,6 +469,301 @@ pub(super) fn draft_record_fields(
     ]
 }
 
+fn open_erasable_or_erased(
+    seal_key: &fa_model::SealKey,
+    field: &fa_model::Erasable<String>,
+    max_bytes: usize,
+) -> String {
+    match field.open(seal_key, max_bytes) {
+        Ok(text) => text,
+        Err(fa_model::EraseError::Sealed) => "[erased]".to_string(),
+        Err(_) => "[unreadable]".to_string(),
+    }
+}
+
+fn resolve_entry_period(book: &Book, proposal: &fa_model::EntryPayload) -> String {
+    if let Some(ref p) = proposal.effective_period {
+        return p.code.clone();
+    }
+    let cal = &book.context().calendar;
+    cal.fiscal_year_of(proposal.effective_date)
+        .and_then(|fy| cal.periods_for_year(fy))
+        .ok()
+        .and_then(|periods| {
+            fa_time::resolve_period(&periods, proposal.effective_date, None)
+                .ok()
+                .map(|p| p.code.clone())
+        })
+        .unwrap_or_else(|| "unknown-period".to_string())
+}
+
+/// Complete human-readable draft review screen (`fa-r8zg.43` items 1–4, 6):
+/// attention flags, per-period effect table, entry legs/parties/dimensions/
+/// descriptions/memos/evidence grades, bounded paging, and bound review digest.
+/// Strictly respects reader scope: hidden accounts show only hidden leg counts.
+fn render_draft_review_human(
+    book: &mut Book,
+    capability: &Capability,
+    view: &fa_journal::DraftView,
+    whole_book_read: bool,
+    show_evidence: bool,
+) -> Result<String, Fail> {
+    let mut lines = vec![format!(
+        "draft {}: {}, {} planned intent(s), owner {:032x}",
+        view.body.name,
+        view.state.name(),
+        view.intents.len(),
+        view.body.owner.0
+    )];
+
+    // Resolve visible accounts (scoped capabilities only observe allowed account codes).
+    let mut account_map: BTreeMap<VId, (String, String)> = BTreeMap::new();
+    let allowed_codes = capability.accounts();
+    if let Ok(Ok(accounts)) = book.accounts(capability) {
+        for acct in accounts {
+            if allowed_codes.is_none_or(|set| set.contains(&acct.code)) {
+                account_map.insert(acct.vid, (acct.code, acct.name));
+            }
+        }
+    }
+    let mut doc_map: BTreeMap<fa_model::Oid, (u8, u8)> = BTreeMap::new();
+    if show_evidence && let Ok(Ok(docs)) = book.documents(capability, None) {
+        for d in docs {
+            doc_map.insert(d.oid, (d.kind, d.grade));
+        }
+    }
+
+    let seal_key = &book.context().seal_key;
+    let units = &book.context().units;
+    let ceilings = capability.ceilings();
+
+    // 1. Attention section at the top.
+    let mut attention = Vec::new();
+    if capability.holder() == view.body.owner {
+        attention.push(
+            "ATTENTION: you are the owner of this draft; a different Human approver must promote it (SoD)".to_string(),
+        );
+    }
+    for (idx, planned) in view.intents.iter().enumerate() {
+        let p = planned.intent.proposal();
+        let class_name = p.class.name().unwrap_or("?");
+        if p.evidence.is_empty() && !p.legs.is_empty() {
+            attention.push(format!(
+                "ATTENTION: entry #{} ({class_name} {}) cites no evidence document",
+                idx + 1,
+                p.effective_date.render()
+            ));
+        }
+        if !ceilings.is_empty() {
+            for leg in &p.legs {
+                if let Some(&cap_max) = ceilings.get(&leg.amount.unit)
+                    && leg.amount.mantissa > cap_max
+                {
+                    let amt = render_amount(leg.amount, units)
+                        .unwrap_or_else(|_| format!("{}", leg.amount.mantissa));
+                    let lim = render_amount(Amount::new(leg.amount.unit, cap_max), units)
+                        .unwrap_or_else(|_| format!("{cap_max}"));
+                    attention.push(format!(
+                        "ATTENTION: entry #{} ({class_name} {}) leg {amt} exceeds your ceiling {lim}",
+                        idx + 1,
+                        p.effective_date.render()
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+    if !attention.is_empty() {
+        lines.extend(attention);
+    }
+
+    // 2. Aggregate visible effect table per (period, account, unit_id).
+    let mut effects: BTreeMap<(String, VId, u32), (i128, i128)> = BTreeMap::new();
+    let mut hidden_total = 0usize;
+    let mut touched_periods: BTreeMap<String, ()> = BTreeMap::new();
+    for planned in &view.intents {
+        let p = planned.intent.proposal();
+        let period = resolve_entry_period(book, p);
+        for leg in &p.legs {
+            let visible = if whole_book_read {
+                true
+            } else {
+                account_map.contains_key(&leg.account_ref)
+            };
+            if !visible {
+                hidden_total += 1;
+                continue;
+            }
+            touched_periods.insert(period.clone(), ());
+            let slot = effects
+                .entry((period.clone(), leg.account_ref, leg.amount.unit.0))
+                .or_insert((0, 0));
+            match leg.side {
+                Side::Debit => slot.0 = slot.0.saturating_add(leg.amount.mantissa),
+                Side::Credit => slot.1 = slot.1.saturating_add(leg.amount.mantissa),
+            }
+        }
+    }
+    if !effects.is_empty() {
+        let mut current_balances: BTreeMap<(String, VId, u32), i128> = BTreeMap::new();
+        if whole_book_read {
+            for period in touched_periods.keys() {
+                if let Ok(Ok(tb)) = book.trial_balance(capability, std::slice::from_ref(period)) {
+                    for row in tb.rows {
+                        current_balances.insert(
+                            (period.clone(), row.account, row.unit_id),
+                            row.debits.saturating_sub(row.credits),
+                        );
+                    }
+                }
+            }
+        }
+        lines.push("Effect summary:".to_string());
+        for ((period, acct_vid, unit_id), (dr, cr)) in &effects {
+            let delta = dr.saturating_sub(*cr);
+            let (code, acct_name) = account_map.get(acct_vid).map_or_else(
+                || (format!("{:032x}", acct_vid.0), String::new()),
+                |v| v.clone(),
+            );
+            let change = render_amount(Amount::new(UnitId(*unit_id), delta), units)
+                .unwrap_or_else(|_| format!("{delta}"));
+            if whole_book_read {
+                let before = current_balances
+                    .get(&(period.clone(), *acct_vid, *unit_id))
+                    .copied()
+                    .unwrap_or(0);
+                let after = before.saturating_add(delta);
+                let before_str = render_amount(Amount::new(UnitId(*unit_id), before), units)
+                    .unwrap_or_else(|_| format!("{before}"));
+                let after_str = render_amount(Amount::new(UnitId(*unit_id), after), units)
+                    .unwrap_or_else(|_| format!("{after}"));
+                lines.push(format!(
+                    "  {period}  {code} ({acct_name})  before={before_str}  change={change}  after={after_str}"
+                ));
+            } else {
+                lines.push(format!("  {period}  {code} ({acct_name})  change={change}"));
+            }
+        }
+        if hidden_total > 0 {
+            lines.push(format!(
+                "  ({hidden_total} leg(s) outside your account scope omitted from effect table)"
+            ));
+        }
+    }
+
+    // 3. Detailed entry list (bounded to DEFAULT_DRAFT_SHOW_LIMIT with explicit omission count).
+    let total = view.intents.len();
+    let shown = total.min(DEFAULT_DRAFT_SHOW_LIMIT);
+    for (idx, planned) in view.intents.iter().take(shown).enumerate() {
+        let p = planned.intent.proposal();
+        let class_name = p.class.name().unwrap_or("?");
+        let desc = open_erasable_or_erased(
+            seal_key,
+            &p.description,
+            fa_model::limits::MAX_DESCRIPTION_BYTES,
+        );
+        let key_display = std::str::from_utf8(&p.idempotency_key)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|_| hex(&p.idempotency_key));
+        lines.push(format!(
+            "  #{} {} {} key={} desc=\"{}\"",
+            idx + 1,
+            class_name,
+            p.effective_date.render(),
+            key_display,
+            desc
+        ));
+        let mut entry_hidden = 0usize;
+        for leg in &p.legs {
+            let visible = if whole_book_read {
+                true
+            } else {
+                account_map.contains_key(&leg.account_ref)
+            };
+            if !visible {
+                entry_hidden += 1;
+                continue;
+            }
+            let (code, acct_name) = account_map.get(&leg.account_ref).map_or_else(
+                || (format!("{:032x}", leg.account_ref.0), String::new()),
+                |v| v.clone(),
+            );
+            let amt = render_amount(leg.amount, units)
+                .unwrap_or_else(|_| format!("{}", leg.amount.mantissa));
+            let dims = if leg.dimension_set.is_empty() {
+                String::new()
+            } else {
+                format!(" dims=[{}]", plan_dimensions_text(&leg.dimension_set))
+            };
+            let memo = leg.memo.as_ref().map_or_else(String::new, |m| {
+                format!(
+                    " memo=\"{}\"",
+                    open_erasable_or_erased(seal_key, m, fa_model::limits::MAX_MEMO_BYTES)
+                )
+            });
+            lines.push(format!(
+                "    {}  {} ({})  {}{dims}{memo}",
+                side_name(leg.side),
+                code,
+                acct_name,
+                amt
+            ));
+        }
+        if entry_hidden > 0 {
+            lines.push(format!(
+                "    ({entry_hidden} leg(s) outside your account scope)"
+            ));
+        }
+        if show_evidence && !p.evidence.is_empty() {
+            let ev_parts: Vec<String> = p
+                .evidence
+                .iter()
+                .map(|e| {
+                    let meta = doc_map
+                        .get(&e.document_oid)
+                        .map_or_else(String::new, |(kind, grade)| {
+                            format!(" kind={kind} grade={grade}")
+                        });
+                    format!("doc:{} (role={}{meta})", hex(&e.document_oid.0), e.role)
+                })
+                .collect();
+            lines.push(format!("    evidence: {}", ev_parts.join(", ")));
+        }
+    }
+    if total > shown {
+        lines.push(format!(
+            "  ... omitted {} of {total} planned entries",
+            total - shown
+        ));
+    }
+
+    // 4. Bound review digest for promotion (`--expect-source`).
+    if let Ok(Ok(Some(review))) = book.draft_review_digest(capability, &view.body.name) {
+        if whole_book_read {
+            let digest_hex = hex(&review.source_digest);
+            lines.push(format!(
+                "source_digest: {digest_hex} (effective_seq {})",
+                review.effective_known_at.0
+            ));
+            lines.push(format!(
+                "promote: fa draft promote {} --expect-source {digest_hex} --as <approver> --yes",
+                view.body.name
+            ));
+        } else if let Some(entries_digest) = review.entries_only_digest {
+            let digest_hex = hex(&entries_digest);
+            lines.push(format!(
+                "entries_only_digest: {digest_hex} (draft entries only; later trunk commits not checked)"
+            ));
+            lines.push(format!(
+                "promote: fa draft promote {} --expect-source {digest_hex} --as <approver> --yes",
+                view.body.name
+            ));
+        }
+    }
+
+    Ok(lines.join("\n"))
+}
+
 /// `fa post|reverse|reserve|resolve --draft <name>` and `fa draft plan`
 /// (plan §15.2 `plan_in_draft`): build the intent exactly as the command
 /// would post it, rehearse it under every posting law, and journal it into
@@ -490,11 +791,17 @@ pub(super) fn plan_document_into_draft(
         return post_batch_document(ctx, args, doc, Some(name));
     }
     let who = ctx.principal(args);
-    let capability = ctx.capability(args, crate::fx::posting_ops(doc))?;
+    let capability = ctx.capability(args, crate::fx::request_ops(args, doc))?;
+    let with_read = ctx.capability(args, &["read", "post"])?;
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         crate::fx::admit_draft_intent_sources(book, &capability, doc, name)
     })?;
+    let capability = if crate::fx::transfers_carrying_value(&book, doc) {
+        with_read.clone()
+    } else {
+        capability
+    };
     let earlier = batch_plan::draft_entries(&mut book, &capability, name, doc)?;
     let BuiltPost { request: req, .. } = build_post_request_with_prior(
         out,
@@ -508,15 +815,10 @@ pub(super) fn plan_document_into_draft(
         Some(name),
     )?;
     let req = prepare_balancing_request(args, req)?;
-    // Check PossibleDuplicate for Agent-profile/Agent-operator draft staging
-    // (plan §10.4; fa-d5un), including earlier entries already staged in this
-    // draft, unless `--allow-duplicate <reason>` explicitly opts in.
-    let staged_entries: Vec<fa_model::Entry> = if args.flag("--allow-duplicate").is_none()
-        && (out.is_bound_agent()
-            || req.capability.profile() == fa_policy::Profile::Agent
-            || req.capability.operator_kind() == fa_policy::OperatorKind::Agent)
-    {
-        match book.draft_entries(&req.capability, name) {
+    // A similar entry (plan §10.4; fa-d5un) may be recorded, or staged earlier
+    // in this draft; `--allow-duplicate <reason>` has already answered both.
+    let staged_entries: Vec<fa_model::Entry> = if args.flag("--allow-duplicate").is_none() {
+        match book.draft_entries(&with_read, name) {
             Ok(Ok(entries)) => entries,
             _ => Vec::new(),
         }
@@ -530,12 +832,12 @@ pub(super) fn plan_document_into_draft(
             staged_peers.push((vid, &entry.proposal));
         }
     }
-    super::posting::enforce_agent_duplicate_opt_in(
+    super::posting::check_similar_entries(
         out,
         &book,
         args,
         &req.proposal,
-        &req.capability,
+        &with_read,
         &staged_peers,
     )?;
     let intent = PostIntent::new(req.proposal, req.approvals).map_err(|e| {
@@ -715,7 +1017,7 @@ pub(crate) fn plan_document_into_scenario(
         if reads_target || doc.get("relates_to").is_some() || args.flag("--relates-to").is_some() {
             &["read", "post"]
         } else {
-            crate::fx::posting_ops(doc)
+            crate::fx::request_ops(args, doc)
         };
     let capability = ctx.capability(args, implied)?;
     let out = &ctx.out;
@@ -816,6 +1118,7 @@ pub(super) fn build_scenario_source_request(
     name: &str,
 ) -> Result<(BuiltPost, Option<PostIntent>), Fail> {
     let key = req_str(doc, "idempotency_key", "intent")?;
+    let key = super::document_claim::request_key(book, capability, args, key)?;
     let source_key = if args
         .positional
         .first()

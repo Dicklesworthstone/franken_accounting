@@ -394,6 +394,21 @@ fn parse_connector_spec(text: &str) -> Result<(String, String), Fail> {
     Ok((name.to_string(), version.to_string()))
 }
 
+fn parse_signer_key_spec(text: &str) -> Result<([u8; 32], Option<String>), Fail> {
+    if let Some((pk_hex, party)) = text.split_once('@') {
+        let public_key = hex32(pk_hex, "--signer-key")?;
+        if party.is_empty() || party.trim() != party {
+            return Err(usage(
+                format!("--signer-key `{text}` requires a trimmed non-empty party after `@`"),
+                "pass --signer-key <64-hex>@<party> matching the enrolled document_signer anchor",
+            ));
+        }
+        Ok((public_key, Some(party.to_string())))
+    } else {
+        Ok((hex32(text, "--signer-key")?, None))
+    }
+}
+
 fn add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let path = args.positional.get(2).ok_or_else(|| {
@@ -423,9 +438,7 @@ fn add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "pass --connector <name>:<version> --transcript <canonical-transcript>",
         ));
     }
-    let parsed_signer_key = signer_key_arg
-        .map(|k| hex32(k, "--signer-key"))
-        .transpose()?;
+    let parsed_signer_key = signer_key_arg.map(parse_signer_key_spec).transpose()?;
     let parsed_signature = signature_arg
         .map(|sig| hex64(sig, "--signature"))
         .transpose()?;
@@ -457,10 +470,10 @@ fn add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     crate::intake_provenance::check_mime(&policy, mime)?;
     let bytes = crate::intake::read_document(&ctx.files, path)?;
     let proof = if has_sig_proof {
-        let Some(public_key) = parsed_signer_key else {
+        let Some((public_key, signer_party)) = parsed_signer_key else {
             return Err(usage(
-                "--signature requires --signer-key <64-hex>",
-                "pass both --signer-key <64-hex> and --signature <128-hex>",
+                "--signature requires --signer-key <64-hex>[@<party>]",
+                "pass both --signer-key <64-hex>@<party> and --signature <128-hex>",
             ));
         };
         let Some(signature) = parsed_signature else {
@@ -472,13 +485,14 @@ fn add(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     hex(&commit),
                     hex(&msg)
                 ),
-                "sign the displayed message bytes with the TrustAnchorSet Ed25519 key and pass --signature <128-hex>",
+                "sign the displayed message bytes with the TrustAnchorSet document_signer Ed25519 key and pass --signer-key <64-hex>@<party> --signature <128-hex>",
             ));
         };
         Some(DocumentProvenanceProof::ThirdPartySigned(
             ThirdPartySignatureProof {
                 public_key,
                 signature,
+                signer_party,
             },
         ))
     } else if let Some((connector_name, connector_version)) = parsed_connector {

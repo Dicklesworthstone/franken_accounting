@@ -16,6 +16,7 @@ use crate::args::Args;
 use crate::json::{Json, obj, s};
 use crate::notary;
 
+use super::statement::{expand_statement_selector, reported_range};
 use super::{
     Ctx, Fail, Files, GlWindow, Out, ReadSource, admit_direct_certification, admit_whole_book_read,
     hex, known_at_read_flag, parse_gl_units, parse_gl_window, registered_unit_code, render_amount,
@@ -914,7 +915,7 @@ pub(super) fn gl_certificate_preflight(
     Ok(())
 }
 
-const EQUITY_ROLL_FORWARD_EXAMPLE: &str = "fa statement equity-roll-forward (--for FY2026-P01 | --from 2026-01-01 --to 2026-12-31) [--as-originally-reported | --as-currently-stated] [--issuance 3100 --distribution 3200] [--certify | --certificate-out <new-file>] --book <dir>";
+const EQUITY_ROLL_FORWARD_EXAMPLE: &str = "fa statement equity-roll-forward (--for FY2026 | --for FY2026-P01 | --from 2026-01-01 --to 2026-12-31) [--as-originally-reported | --as-currently-stated] [--issuance 3100 --distribution 3200] [--certify | --certificate-out <new-file>] --book <dir>";
 
 /// Compare the two original equity reports under a separately chosen question.
 /// A role, date or recorded frontier is never inferred from either artifact.
@@ -1083,7 +1084,7 @@ pub(super) fn statement_equity_roll_forward(ctx: &mut Ctx<'_>, args: &Args) -> R
             .is_some_and(|period| period.trim().is_empty())
     {
         return Err(usage(
-            "equity-roll-forward --for selects exactly one nonempty period",
+            "equity-roll-forward --for takes one selector: a period, a fiscal year, a quarter or a range",
             EQUITY_ROLL_FORWARD_EXAMPLE,
         ));
     }
@@ -1133,6 +1134,16 @@ pub(super) fn statement_equity_roll_forward(ctx: &mut Ctx<'_>, args: &Args) -> R
     } else {
         out.at_book(&book)?;
     }
+    // A year, a quarter or a range resolves through the book's calendar, as
+    // for every other statement (`fa-r8zg.35`).
+    let selected = period
+        .map(|selector| -> Result<_, Fail> {
+            let spec = book.read_scope(who, &capability)??.spec()??;
+            let (periods, last) = expand_statement_selector(&spec.calendar, selector)?;
+            let last = last.unwrap_or_else(|| selector.to_string());
+            Ok((selector, periods, last))
+        })
+        .transpose()?;
     if let Some(view) = &view {
         // Resolve the period's issuance/Lock only after current whole-book
         // authority, then judge the selected historical prefix again below.
@@ -1142,31 +1153,38 @@ pub(super) fn statement_equity_roll_forward(ctx: &mut Ctx<'_>, args: &Args) -> R
             &[],
             "resolving an equity restatement view",
         )?;
-        known_at = Some(crate::issuance::reported_known_at(
-            &book,
-            &capability,
-            view,
-            period
-                .ok_or_else(|| Fail::Internal("equity restatement view lost its period".into()))?,
-        )?);
+        let (selector, periods, last) = selected
+            .as_ref()
+            .ok_or_else(|| Fail::Internal("equity restatement view lost its period".into()))?;
+        known_at = Some(if periods.len() > 1 {
+            reported_range(&book, &capability, view, selector, periods, last)?.0
+        } else {
+            crate::issuance::reported_known_at(&book, &capability, view, last)?
+        });
     }
     book.prepare_report_history(who, &capability, known_at)??;
     if let Some(seq) = known_at {
         out.known_at(seq);
     }
-    let window = if let Some(period) = period {
+    let window = if let Some((selector, periods, _)) = &selected {
         let scope = book.read_scope(who, &capability)??;
         scope.admit_whole_book(known_at)??;
-        let row = scope.period_at(period, known_at)??.ok_or_else(|| {
-            usage(
-                format!("no period `{period}` at the selected known-at"),
-                "select a period recorded at that prefix",
-            )
-        })?;
-        let from = row.start;
+        let mut bounds: Option<(DateDay, DateDay)> = None;
+        for period in periods {
+            let row = scope.period_at(period, known_at)??.ok_or_else(|| {
+                usage(
+                    format!("no period `{period}` at the selected known-at"),
+                    "select a period recorded at that prefix",
+                )
+            })?;
+            bounds = Some(bounds.map_or((row.start, row.end), |(from, end)| {
+                (from.min(row.start), end.max(row.end))
+            }));
+        }
+        let (from, end) =
+            bounds.ok_or_else(|| Fail::Internal(format!("`{selector}` resolved to no period")))?;
         let to = DateDay(
-            row.end
-                .0
+            end.0
                 .checked_sub(1)
                 .ok_or_else(|| Fail::Internal("equity report period end underflow".into()))?,
         );

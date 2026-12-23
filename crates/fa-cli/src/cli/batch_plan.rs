@@ -654,6 +654,7 @@ pub(super) fn commit(ctx: &mut Ctx<'_>, args: &Args, plan: BatchPlan) -> Result<
         .collect();
     ctx.out
         .at_write(&book, posted.recorded_at, posted.already_recorded)?;
+    super::document_claim::note_repeated_batch(&ctx.out, &book, &capability, &posted)?;
     ctx.out.event(
         "batch_plan_committed",
         vec![

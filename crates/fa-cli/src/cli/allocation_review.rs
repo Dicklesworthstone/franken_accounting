@@ -50,12 +50,87 @@ pub(super) fn approve_any_review_bytes(
         || bytes.starts_with(b"FA-SETTLEMENT-REVIEW\0")
     {
         approve_settlement_review_bytes(ctx, args, bytes, digest)
+    } else if bytes.starts_with(fa::SchemaControlReview::MAGIC) {
+        approve_schema_review_bytes(ctx, args, bytes, digest)
     } else {
         Err(usage(
             "unrecognized review artifact format",
-            "supply a review exported by `fa post --review-out`, `fa close year-end --review-out`, `fa allocate --review-out` or `fa settle --review-out`",
+            "supply a review exported by `fa post --review-out`, `fa close year-end --review-out`, `fa allocate --review-out`, `fa settle --review-out`, `fa chart lot-policy set --review-out` or `fa chart limit set --review-out`",
         ))
     }
+}
+
+/// Approve a reviewed schema control: a lot policy, an asset schedule or an
+/// account limit. The approver's copy must be the exact bytes `digest` names
+/// before the proposal they state is signed.
+fn approve_schema_review_bytes(
+    ctx: &mut Ctx<'_>,
+    args: &Args,
+    bytes: &[u8],
+    digest: [u8; 32],
+) -> Result<(), Fail> {
+    let internal = |error: fa::IntentError| Fail::Internal(error.to_string());
+    let review = fa::SchemaControlReview::decode(bytes).map_err(|error| {
+        usage(
+            format!("invalid schema review: {error}"),
+            "supply the unchanged review saved with --review-out",
+        )
+    })?;
+    if review.digest().map_err(internal)? != digest {
+        return Err(usage(
+            "schema review digest does not match",
+            "supply the unchanged review with its independently retained review_digest, not its proposal_digest",
+        ));
+    }
+    let proposal = review.reviewed();
+    let proposal_digest = proposal
+        .proposal_digest()
+        .map_err(|error| Fail::Internal(error.to_string()))?;
+    let capability = ctx.capability(args, &["read", "approve"])?;
+    let routed_through_daemon = ctx.routed_through_daemon();
+    let files = &ctx.files;
+    let mut key = None;
+    let mut book = ctx.books.open_admitted(args, |book| {
+        fa_policy::admit_base(
+            &capability,
+            &fa_policy::Intent {
+                principal: capability.holder(),
+                trunk: true,
+                op: fa_policy::Op::Approve,
+                book: book.context().book_id,
+                legs: &[],
+            },
+        )
+        .and_then(|()| {
+            fa_policy::require(
+                &capability,
+                fa_policy::Op::Read,
+                "approving a schema review",
+            )
+        })
+        .and_then(|()| fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None))
+        .and_then(|()| fa_policy::require_class(&capability, None))
+        .map_err(|denial| Fail::Refusal(fa_journal::policy::refusal(&denial)))?;
+        book.admit_current(&capability)??;
+        if proposal.book_id != book.context().book_id {
+            return Err(usage(
+                "the schema review was prepared for another book",
+                "name the review's own book with --book",
+            ));
+        }
+        key = crate::principal::load_principal_key_from_files(
+            files,
+            routed_through_daemon,
+            args,
+            "--sign-key",
+        )?;
+        Ok(())
+    })?;
+    let approved = match &key {
+        Some(key) => book.approve_signed(capability, proposal_digest, key)??,
+        None => book.approve(capability, proposal_digest)??,
+    };
+    emit_approved(&ctx.out, &book, approved)
 }
 
 /// Validate the portable, approval-free entry and the independently held

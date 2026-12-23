@@ -28,7 +28,7 @@ mod equity;
 const OPEN_EXAMPLE: &str = "fa case open --kind Restatement|Revision|PriorPeriodAdjustment|PolicyChangeRetrospective --periods <code>[,<code>]... [--narrative <oid>] [--determined-on YYYY-MM-DD --authority <oid>] [--key K] --json";
 const DETERMINE_EXAMPLE: &str =
     "fa case determine <case> --on YYYY-MM-DD --authority <oid> [--key K] --json";
-const APPROVE_EXAMPLE: &str = "fa case approve <case> --dry-run --json (prints the manifest digest); fa approve --proposal <digest> --as <approver> (twice); fa case approve <case> --approval <vid> --approval <vid> --json";
+const APPROVE_EXAMPLE: &str = "fa case approve <case> --dry-run --json (prints the manifest digest); fa approve --proposal <digest> --sign-key <key file> --as <approver> (twice); fa case approve <case> --approval <vid> --approval <vid> --json";
 const DISCLOSE_EXAMPLE: &str = "fa case disclose <case> --document <oid> --certificate <digest>... [--key K] [--date YYYY-MM-DD] --json  (first run fa case diff <case> --statements --certify; the Disclosure document needs another principal's review)";
 const CLOSE_EXAMPLE: &str = "fa case close <case> [--key K] [--date YYYY-MM-DD] --json";
 const POST_EXAMPLE: &str = "fa case post <case> [--key K] [--date YYYY-MM-DD] --json  (after fa case approve; needs restate and post)";
@@ -491,7 +491,7 @@ fn approve(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ("preparers", Json::Arr(preparers)),
             ],
             &format!(
-                "case {ordinal}'s manifest: {} entr{}; digest {}\nTwo Human approvers who planned none of them approve it with `fa approve --proposal {}`; then `fa case approve {ordinal} --approval <vid> --approval <vid>`",
+                "case {ordinal}'s manifest: {} entr{}; digest {}\nTwo Human approvers who planned none of them approve it with `fa approve --proposal {} --sign-key <key file>`; then `fa case approve {ordinal} --approval <vid> --approval <vid>`",
                 manifest.entries.len(),
                 if manifest.entries.len() == 1 { "y" } else { "ies" },
                 hex(&digest),

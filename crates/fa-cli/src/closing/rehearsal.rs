@@ -1,6 +1,6 @@
 //! Combined native rehearsal of an existing reviewed close graph.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fa::{
     BankInstrumentCoverageItem, CloseRunRehearsal, CloseStatementSelection,
@@ -14,6 +14,7 @@ use super::{options, required};
 use crate::args::Args;
 use crate::cli::{Ctx, Fail, Out, hex, render_amount, usage};
 use crate::json::{Json, obj, s};
+use crate::recurring::scheduled;
 
 const EXAMPLE: &str = "fa close dry-run --run december [--statement balance-sheet --statement definition:company-income --functional --comparative FY2025-P12] [--certify | --certificate-out <new-file>] --json";
 
@@ -208,7 +209,8 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             selections,
         )??;
         ctx.out.at_book(&book)?;
-        return render(&ctx.out, &book, &report, None);
+        let left_out = left_out(&book, &capability, &report)?;
+        return render(&ctx.out, &book, &report, None, Some(&left_out));
     }
     let certified = book.certify_close_run_rehearsal_with_financial_statements(
         principal,
@@ -231,7 +233,14 @@ pub(super) fn run(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     }
     ctx.out.at_book(&book)?;
     let digest = hex(artifact.digest());
-    render(&ctx.out, &book, &certified.report, Some(&digest))?;
+    let left_out = left_out(&book, &capability, &certified.report)?;
+    render(
+        &ctx.out,
+        &book,
+        &certified.report,
+        Some(&digest),
+        Some(&left_out),
+    )?;
     crate::notary::emit_report_artifact(
         &ctx.out,
         args,
@@ -255,11 +264,52 @@ fn exact_statement(output: &ReportOutput) -> Result<&fa::Statement, Fail> {
     }
 }
 
+/// The scheduled reversals that the run's pending soft close or close would
+/// leave out: those of its period that neither the journal nor this rehearsal
+/// holds (fa-r8zg.33). The close itself refuses them.
+fn left_out(
+    book: &fa::Book,
+    capability: &fa_policy::Capability,
+    report: &CloseRunRehearsal,
+) -> Result<Vec<scheduled::Item>, Fail> {
+    if !report.tasks.iter().any(|task| {
+        matches!(
+            task.outcome,
+            CloseTaskRehearsalOutcome::AwaitingNativeTransitionReview { to: 2 | 3 }
+        )
+    }) {
+        return Ok(Vec::new());
+    }
+    let rehearsed: BTreeSet<_> = report
+        .tasks
+        .iter()
+        .filter_map(|task| match &task.outcome {
+            CloseTaskRehearsalOutcome::Rehearsed { entries, .. } => Some(entries),
+            _ => None,
+        })
+        .flatten()
+        .map(|entry| entry.vid)
+        .collect();
+    let periods = book.periods(capability)??;
+    Ok(book
+        .reversal_schedules_status(capability)??
+        .iter()
+        .filter(|due| {
+            due.schedule.period == report.period
+                && !rehearsed.contains(&fa_journal::rows::reversal_vid(due.schedule.target.vid))
+        })
+        .map(|due| scheduled::unrecorded(book, &periods, due))
+        .collect())
+}
+
+/// `left_out` is `None` for a replayed certificate: what the journal lacks
+/// today says nothing about the prefix the certificate was made at.
 pub(crate) fn render(
     out: &Out,
     book: &fa::Book,
     report: &CloseRunRehearsal,
     certificate: Option<&str>,
+    left_out: Option<&[scheduled::Item]>,
 ) -> Result<(), Fail> {
     let units = crate::cli::units_at_known_at(book, report.source_known_at);
     let money =
@@ -648,6 +698,16 @@ pub(crate) fn render(
     }) {
         human.push("The final period transition still requires its native review and any independent approvals; this rehearsal changes no period state.".into());
     }
+    if let Some(left_out) = left_out
+        && !left_out.is_empty()
+    {
+        human.push(format!(
+            "NOT READY TO CLOSE: {} scheduled reversal(s) of {} are not in the journal; the close refuses until they are, or until its plan accepts leaving them out",
+            left_out.len(),
+            report.period
+        ));
+        human.extend(left_out.iter().map(|item| format!("  {}", item.line())));
+    }
     out.known_at(report.source_known_at);
     out.effective(format!("period:{}", report.period));
     out.event_with_certificate(
@@ -677,6 +737,12 @@ pub(crate) fn render(
             ("tasks", Json::Arr(tasks)),
             ("rows", Json::Arr(rows)),
             ("statements", Json::Arr(statements)),
+            (
+                "waiting_reversals",
+                left_out.map_or(Json::Null, |items| {
+                    Json::Arr(items.iter().map(scheduled::Item::json).collect())
+                }),
+            ),
         ],
         &human.join("\n"),
         certificate,

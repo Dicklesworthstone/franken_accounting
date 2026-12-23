@@ -905,10 +905,22 @@ pub(super) fn status(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             let digest = hex(&member.checkpoint.issuance().issuance.certificate);
             match &member.report {
                 fa::CompletedCloseReport::Native(fa::ReportOutput::Statement(report)) => {
-                    crate::cli::render_statement(&ctx.out, &book, report, Some(&digest))?
+                    crate::cli::render_statement(
+                        &ctx.out,
+                        &book,
+                        &capability,
+                        report,
+                        Some(&digest),
+                    )?
                 }
                 fa::CompletedCloseReport::Native(fa::ReportOutput::FunctionalStatement(report)) => {
-                    crate::cli::render_functional_statement(&ctx.out, &book, report, Some(&digest))?
+                    crate::cli::render_functional_statement(
+                        &ctx.out,
+                        &book,
+                        &capability,
+                        report,
+                        Some(&digest),
+                    )?
                 }
                 fa::CompletedCloseReport::Native(fa::ReportOutput::CustomStatement(report)) => {
                     let periods = report
@@ -1306,6 +1318,8 @@ pub(super) struct CloseStepArguments<'a> {
     name: &'a str,
     task: &'a str,
     preview: Option<(&'a str, &'a str)>,
+    /// Why this close goes ahead without its scheduled reversals.
+    accept_waiting: Option<&'a str>,
     plan: Option<&'a str>,
     approvals: Vec<fgdb_types::VId>,
     rehearsal: Option<[u8; 32]>,
@@ -1326,11 +1340,13 @@ pub(super) fn close_step_arguments(args: &Args) -> Result<CloseStepArguments<'_>
             "--plan-out",
             "--approval",
             "--rehearsal",
+            "--accept-waiting",
         ],
         &["--dry-run"],
     )?;
     let name = required(args, "--run")?;
     let task = required(args, "--task")?;
+    let accept_waiting = crate::cli::accept_waiting(args)?;
     let preview = args.switch("--dry-run") || args.flag("--plan-out").is_some();
     let plan = args.flag("--plan");
     let approvals = args.flag_all("--approval");
@@ -1349,6 +1365,12 @@ pub(super) fn close_step_arguments(args: &Args) -> Result<CloseStepArguments<'_>
         return Err(usage(
             "the plan already binds its key, reason and description",
             "pass --plan <file> and the approvals of its proposal_digest",
+        ));
+    }
+    if accept_waiting.is_some() && !preview {
+        return Err(usage(
+            "--accept-waiting belongs to the plan of a soft-close or close task",
+            "fa close step --run <name> --task <id> --dry-run --key <key> --reason <reason> --accept-waiting <why>",
         ));
     }
     if !preview && plan.is_none() {
@@ -1379,6 +1401,7 @@ pub(super) fn close_step_arguments(args: &Args) -> Result<CloseStepArguments<'_>
         name,
         task,
         preview,
+        accept_waiting,
         plan,
         approvals,
         rehearsal,
@@ -1390,6 +1413,7 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         name,
         task,
         preview,
+        accept_waiting,
         plan,
         approvals,
         rehearsal,
@@ -1451,13 +1475,34 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     reasons.listing(scope),
                 )
             })?;
+        // The plan carries the acceptance, so its approvers bind it too
+        // (fa-r8zg.33).
+        let note = book.admit_close_over_reversals(
+            &view.body.period,
+            transition,
+            &capability,
+            accept_waiting,
+        )??;
+        let description = match &note {
+            Some(note) => format!("{description}; {note}"),
+            None => description.to_owned(),
+        };
+        if description.len() > fa_model::limits::MAX_DESCRIPTION_BYTES {
+            return Err(usage(
+                format!(
+                    "the description and the --accept-waiting note exceed {} bytes together",
+                    fa_model::limits::MAX_DESCRIPTION_BYTES
+                ),
+                "shorten --description or --accept-waiting",
+            ));
+        }
         let plan = book.plan_close_task_transition(
             name,
             task,
             &capability,
             reason,
             key.as_bytes(),
-            description,
+            &description,
         )??;
         let digest = book.plan_digest(&plan)??;
         let bytes = plan
@@ -1514,6 +1559,14 @@ pub(super) fn step(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         })
         .transpose()?;
     let approvals = if let Some(plan) = &plan {
+        let transition = match plan.to {
+            fa_time::PeriodState::SoftClosed => Some(PeriodTransition::SoftClose),
+            fa_time::PeriodState::Closed => Some(PeriodTransition::Close),
+            _ => None,
+        };
+        if let Some(transition) = transition {
+            book.admit_planned_close(plan, transition, &capability)??;
+        }
         let digest = book.plan_digest(plan)??;
         approvals
             .into_iter()

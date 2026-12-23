@@ -19,9 +19,9 @@ use crate::json::{Json, obj, s};
 
 use super::{
     Ctx, Fail, Files, Out, RetainedReview, batch_plan, build_scenario_source_request,
-    correction_review, emit_post_plan, emit_posted, gate, hex, parse_json, plan_batch_into_draft,
-    plan_document_into_draft, plan_document_into_scenario, read_review_bytes, render_amount,
-    req_str, scenario_batch, usage, write_review_file,
+    correction_review, document_claim, emit_post_plan, emit_posted, gate, hex, parse_json,
+    plan_batch_into_draft, plan_document_into_draft, plan_document_into_scenario,
+    read_review_bytes, render_amount, req_str, scenario_batch, usage, write_review_file,
 };
 
 /// A 64-hex digest from a flag.
@@ -460,7 +460,7 @@ fn correction(
         }
     }
     let who = ctx.principal(args);
-    let capability = ctx.capability(args, crate::fx::posting_ops(&doc))?;
+    let capability = ctx.capability(args, crate::fx::request_ops(args, &doc))?;
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         crate::fx::admit_intent_sources(book, &capability, &doc)
@@ -551,6 +551,11 @@ fn correction(
             kind: fa_model::SupersessionKind::Replaces,
             reason_code: reason.code,
         });
+    document_claim::keep_place(
+        &mut replacement_req.proposal,
+        &target.proposal,
+        target.entry_ref(vid),
+    )?;
     correction_review::finish(
         out,
         &mut book,
@@ -667,6 +672,12 @@ pub(crate) fn recurring_template(
             "provide an Original entry intent with explicit legs and a start effective_date",
         ));
     }
+    if doc.get("document").is_some() {
+        return Err(usage(
+            "a recurring template posts every period, and a document has one number",
+            "remove `document` from the template; enter each period's own document with fa bill or fa invoice --number",
+        ));
+    }
     Ok(build_post_request(
         out,
         book,
@@ -742,12 +753,18 @@ pub(super) fn post_batch_document(
         ));
     };
     let who = ctx.principal(args);
-    let capability = ctx.capability(args, crate::fx::posting_ops(doc))?;
+    let capability = ctx.capability(args, crate::fx::request_ops(args, doc))?;
+    let with_read = ctx.capability(args, &["read", "post"])?;
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| match draft {
         Some(name) => crate::fx::admit_draft_intent_sources(book, &capability, doc, name),
         None => crate::fx::admit_intent_sources(book, &capability, doc),
     })?;
+    let capability = if crate::fx::transfers_carrying_value(&book, doc) {
+        with_read
+    } else {
+        capability
+    };
     let mut intents = Vec::with_capacity(members.len());
     let mut classes = Vec::with_capacity(members.len());
     let mut earlier = batch_plan::PriorEntries::new();
@@ -828,11 +845,18 @@ pub(crate) fn submit_post_batch(
         return plan_batch_into_draft(out, book, capability, name, batch);
     }
     if args.switch("--dry-run") || out.is_bound_agent() {
-        let plan = book.plan_batch(batch, &capability)??;
+        let plan = book
+            .plan_batch(batch.clone(), &capability)?
+            .map_err(|refusal| {
+                document_claim::explained(out, &capability, refusal, |reader| {
+                    book.plan_batch(batch, reader)
+                })
+            })?;
         return batch_plan::emit(out, book, files, args, &plan, &capability);
     }
     let posted = book.post_batch(batch, &capability)??;
     out.at_write(book, posted.recorded_at, posted.already_recorded)?;
+    document_claim::note_repeated_batch(out, book, &capability, &posted)?;
     let members_json: Vec<Json> = posted
         .entries
         .iter()
@@ -1159,6 +1183,7 @@ fn post_timing(args: &Args, doc: &Json, class: EntryClass) -> Result<PostTiming,
         "fx",
         "application",
         "intercompany_pairs",
+        "document",
         "external_subledger",
         "obligation_maturity",
         "receivable_maturity",
@@ -1317,6 +1342,49 @@ pub(super) fn build_post_request(
     )
 }
 
+/// What an exact Reversal keeps from its target, byte for byte, with the lowest
+/// schema minor that may carry it. The kernel requires each of them on the
+/// Reversal as well, so one missing here makes every entry of that kind
+/// impossible to reverse.
+const KEPT_BY_REVERSAL: [(u16, u16); 9] = [
+    (
+        fa_model::entry::FX_SETTLEMENT_VALUATION_EXTENSION,
+        fa_model::entry::FX_ITEM_CARRYING_SCHEMA_MINOR,
+    ),
+    (
+        fa_model::entry::LOT_DISPOSAL_EXTENSION,
+        fa_model::entry::LOT_DISPOSAL_SCHEMA_MINOR,
+    ),
+    (
+        fa_model::entry::ASSET_CHARGE_EXTENSION,
+        fa_model::entry::ASSET_CHARGE_SCHEMA_MINOR,
+    ),
+    (
+        fa_model::entry::APPLICATION_TERMS_EXTENSION,
+        fa_model::entry::APPLICATION_TERMS_SCHEMA_MINOR,
+    ),
+    (
+        fa_model::entry::FX_SETTLEMENT_TERMS_EXTENSION,
+        fa_model::entry::FX_SETTLEMENT_TERMS_SCHEMA_MINOR,
+    ),
+    (
+        fa_model::entry::INTERCOMPANY_PAIRS_EXTENSION,
+        fa_model::entry::INTERCOMPANY_PAIRS_SCHEMA_MINOR,
+    ),
+    (
+        fa_model::entry::FX_CARRYING_TRANSFER_EXTENSION,
+        fa_model::entry::EXTENSIONS_MINOR,
+    ),
+    (
+        fa_model::entry::ASSET_DISPOSAL_EXTENSION,
+        fa_model::entry::ASSET_CHARGE_SCHEMA_MINOR,
+    ),
+    (
+        fa_model::entry::ASSET_IMPAIRMENT_EXTENSION,
+        fa_model::entry::ASSET_CHARGE_SCHEMA_MINOR,
+    ),
+];
+
 /// A batch may resolve only earlier members' sealed proposals. These are
 /// request construction inputs; the carried native transaction independently
 /// checks their identities, digests, admission and open amounts before commit.
@@ -1445,6 +1513,7 @@ pub(super) fn build_post_request_with_prior(
     let mut target_date = None;
     let mut target_period = None;
     let key = req_str(doc, "idempotency_key", "intent")?;
+    let key = document_claim::request_key(book, &capability, args, key)?;
     let description = doc.get("description").and_then(Json::as_str).unwrap_or("");
     // The source document's own date (Appendix A `document_date`): recorded
     // on the entry, and judged against its period for cutoff (plan §5.1).
@@ -1474,12 +1543,8 @@ pub(super) fn build_post_request_with_prior(
     let mut reversal_detail = None;
     let mut reversal_base_totals = None;
     let mut reversal_rate_evidence = Vec::new();
-    let mut reversal_valuation_basis = None;
-    let mut reversal_lot_basis = None;
-    let mut reversal_asset_basis = None;
-    let mut reversal_application_terms = None;
-    let mut reversal_fx_settlement_terms = None;
-    let mut reversal_intercompany_pairs = None;
+    let mut kept_by_reversal = Vec::new();
+    let mut put_back = None;
     let mut target_evidence = Vec::new();
     let legs: Vec<LegPayload> = if class == EntryClass::RECLASSIFICATION {
         // A Reclassification names its target and moves part of its legs to
@@ -1753,42 +1818,12 @@ pub(super) fn build_post_request_with_prior(
         target_date = Some(target.proposal.effective_date);
         target_period = target.proposal.effective_period.clone();
         reversal_base_totals = target.proposal.base_totals.clone();
-        reversal_valuation_basis = target
-            .proposal
-            .extensions
-            .iter()
-            .find(|(tag, _)| *tag == fa_model::entry::FX_SETTLEMENT_VALUATION_EXTENSION)
-            .cloned();
-        reversal_lot_basis = target
-            .proposal
-            .extensions
-            .iter()
-            .find(|(tag, _)| *tag == fa_model::entry::LOT_DISPOSAL_EXTENSION)
-            .cloned();
-        reversal_asset_basis = target
-            .proposal
-            .extensions
-            .iter()
-            .find(|(tag, _)| *tag == fa_model::entry::ASSET_CHARGE_EXTENSION)
-            .cloned();
-        reversal_application_terms = target
-            .proposal
-            .extensions
-            .iter()
-            .find(|(tag, _)| *tag == fa_model::entry::APPLICATION_TERMS_EXTENSION)
-            .cloned();
-        reversal_fx_settlement_terms = target
-            .proposal
-            .extensions
-            .iter()
-            .find(|(tag, _)| *tag == fa_model::entry::FX_SETTLEMENT_TERMS_EXTENSION)
-            .cloned();
-        reversal_intercompany_pairs = target
-            .proposal
-            .extensions
-            .iter()
-            .find(|(tag, _)| *tag == fa_model::entry::INTERCOMPANY_PAIRS_EXTENSION)
-            .cloned();
+        for (tag, bytes) in &target.proposal.extensions {
+            if let Some((_, minor)) = KEPT_BY_REVERSAL.iter().find(|(kept, _)| kept == tag) {
+                kept_by_reversal.push(((*tag, bytes.clone()), *minor));
+            }
+        }
+        put_back = document_claim::put_back(book, &capability, earlier, &target, vid)?;
         if let Some(totals) = &mut reversal_base_totals {
             std::mem::swap(&mut totals.debits, &mut totals.credits);
             reversal_rate_evidence = target
@@ -2147,43 +2182,15 @@ pub(super) fn build_post_request_with_prior(
             .unwrap_or_default(),
         tags: Vec::new(),
     };
-    if let Some(extension) = reversal_valuation_basis {
-        proposal.schema_minor = fa_model::entry::FX_ITEM_CARRYING_SCHEMA_MINOR;
+    for (extension, minor) in kept_by_reversal {
+        proposal.schema_minor = proposal.schema_minor.max(minor);
         proposal.extensions.push(extension);
-        proposal.extensions.sort_by_key(|(tag, _)| *tag);
     }
-    if let Some(extension) = reversal_lot_basis {
-        proposal.schema_minor = fa_model::entry::LOT_DISPOSAL_SCHEMA_MINOR;
-        proposal.extensions.push(extension);
-        proposal.extensions.sort_by_key(|(tag, _)| *tag);
-    }
-    if let Some(extension) = reversal_asset_basis {
-        proposal.schema_minor = proposal
-            .schema_minor
-            .max(fa_model::entry::ASSET_CHARGE_SCHEMA_MINOR);
-        proposal.extensions.push(extension);
-        proposal.extensions.sort_by_key(|(tag, _)| *tag);
-    }
-    if let Some(extension) = reversal_application_terms {
-        proposal.schema_minor = proposal
-            .schema_minor
-            .max(fa_model::entry::APPLICATION_TERMS_SCHEMA_MINOR);
-        proposal.extensions.push(extension);
-        proposal.extensions.sort_by_key(|(tag, _)| *tag);
-    }
-    if let Some(extension) = reversal_fx_settlement_terms {
-        proposal.schema_minor = proposal
-            .schema_minor
-            .max(fa_model::entry::FX_SETTLEMENT_TERMS_SCHEMA_MINOR);
-        proposal.extensions.push(extension);
-        proposal.extensions.sort_by_key(|(tag, _)| *tag);
-    }
-    if let Some(extension) = reversal_intercompany_pairs {
-        proposal.schema_minor = proposal
-            .schema_minor
-            .max(fa_model::entry::INTERCOMPANY_PAIRS_SCHEMA_MINOR);
-        proposal.extensions.push(extension);
-        proposal.extensions.sort_by_key(|(tag, _)| *tag);
+    proposal.extensions.sort_by_key(|(tag, _)| *tag);
+    if let Some(claim) = put_back {
+        proposal
+            .set_document_claim(&claim)
+            .map_err(|error| Fail::Internal(error.to_string()))?;
     }
     for evidence in reversal_rate_evidence {
         if !proposal.evidence.contains(&evidence) {
@@ -2244,6 +2251,14 @@ pub(super) fn build_post_request_with_prior(
         }
     }
     attach_intercompany_pairs(doc, &mut proposal)?;
+    document_claim::attach(
+        book,
+        &capability,
+        earlier,
+        doc,
+        parse_allow_duplicate(args)?,
+        &mut proposal,
+    )?;
     let proposal =
         crate::external_subledger::value_intent(book, &capability, doc, proposal, draft)?;
     let proposal = crate::fx::value_intent(book, &capability, doc, proposal, draft)?;
@@ -2442,6 +2457,12 @@ pub(super) fn parse_allow_duplicate(args: &Args) -> Result<Option<String>, Fail>
             "fa post --intent entry.json --allow-duplicate \"<reason>\"",
         ));
     }
+    if !values.is_empty() && args.flag("--scenario").is_some() {
+        return Err(usage(
+            "--allow-duplicate answers a warning about recorded entries; a scenario run checks none",
+            "omit --allow-duplicate for scenario runs",
+        ));
+    }
     let Some(raw) = values.first() else {
         return Ok(None);
     };
@@ -2467,9 +2488,11 @@ pub(super) fn parse_allow_duplicate(args: &Args) -> Result<Option<String>, Fail>
     Ok(Some(trimmed.to_string()))
 }
 
-/// Enforce the `PossibleDuplicate` opt-in gate for Agent-profile / Agent-operator
-/// postings (plan §10.4; bead fa-d5un).
-pub(super) fn enforce_agent_duplicate_opt_in(
+/// Say that a similar entry already stands (plan §10.4; beads fa-d5un and
+/// fa-r8zg.38). An Agent needs `--allow-duplicate <reason>` to go on. A
+/// person is told and goes on, unless a document number cannot tell the two
+/// entries apart because one of them has none: then the reason is needed too.
+pub(crate) fn check_similar_entries(
     out: &Out,
     book: &Book,
     args: &Args,
@@ -2487,14 +2510,21 @@ pub(super) fn enforce_agent_duplicate_opt_in(
         ));
         return Ok(());
     }
-    if !is_agent {
-        return Ok(());
-    }
-    if let Some(warning) =
-        book.possible_duplicate_warning(proposal, capability, None, extra_peers)?
+    if let Some((warning, needs_reason)) =
+        book.similar_entries(proposal, capability, extra_peers)?
     {
+        if !is_agent && !needs_reason {
+            out.warn(warning.message);
+            return Ok(());
+        }
         let mut refusal = fa::possible_duplicate_refusal(&warning);
-        if let Some(verb @ ("invoice" | "bill")) = args.positional.first().map(String::as_str)
+        if needs_reason {
+            refusal.message.push_str(
+                "; one of the entries has no document number, so nothing else tells them apart",
+            );
+        }
+        if let Some(verb @ ("invoice" | "bill" | "receipt" | "payment")) =
+            args.positional.first().map(String::as_str)
             && let Some(entry) = warning.entries.first()
         {
             refusal.fix = format!(
@@ -2525,7 +2555,7 @@ pub(crate) fn post_document(
     if review_mode && (args.switch("--dry-run") || doc.get("intents").is_some()) {
         return Err(usage(
             "a review seals one entry proposal for approval: no --dry-run or batch; nothing was posted",
-            "fa post --intent entry.json --review-out review.bin (then fa approve --review review.bin --digest <review_digest> --as <approver>)",
+            "fa post --intent entry.json --review-out review.bin (then fa approve --review review.bin --digest <review_digest> --sign-key <key file> --as <approver>)",
         ));
     }
     if forced.is_none() && doc.get("intents").is_some() {
@@ -2539,11 +2569,17 @@ pub(crate) fn post_document(
     }
     check_post_planning_options(args)?;
     let who = ctx.principal(args);
-    let capability = ctx.capability(args, crate::fx::posting_ops(&doc))?;
+    let capability = ctx.capability(args, crate::fx::request_ops(args, &doc))?;
+    let with_read = ctx.capability(args, &["read", "post"])?;
     let out = &ctx.out;
     let mut book = ctx.books.open_admitted(args, |book| {
         crate::fx::admit_intent_sources(book, &capability, &doc)
     })?;
+    let capability = if crate::fx::transfers_carrying_value(&book, &doc) {
+        with_read.clone()
+    } else {
+        capability
+    };
     let BuiltPost {
         request: req,
         class_name,
@@ -2580,10 +2616,17 @@ pub(crate) fn post_document(
                 "check the entry intent",
             )
         })?;
-        let plan = book.plan(intent, &req.capability)??;
+        let plan = book
+            .plan(intent.clone(), &req.capability)?
+            .map_err(|refusal| {
+                document_claim::explained(out, &req.capability, refusal, |reader| {
+                    book.plan(intent, reader)
+                })
+            })?;
         return emit_post_plan(out, &book, &ctx.files, args, &plan, &req.capability);
     }
-    enforce_agent_duplicate_opt_in(out, &book, args, &req.proposal, &req.capability, &[])?;
+    check_similar_entries(out, &book, args, &req.proposal, &with_read, &[])?;
+    let capability = req.capability.clone();
     // `--balancing <leg>` (post and reserve): the leg moves at most what its
     // account's limit admits, decided inside the posting transaction; the
     // event names what was asked and what moved.
@@ -2644,6 +2687,7 @@ pub(crate) fn post_document(
         posted.recorded_at(),
         matches!(posted, fa_journal::Posted::AlreadyRecorded { .. }),
     )?;
+    document_claim::note_repeat(out, &book, &capability, &posted)?;
     emit_posted(
         out,
         posted,
@@ -2709,7 +2753,7 @@ fn emit_post_review(
             ("file", args.flag("--review-out").map_or(Json::Null, s)),
         ],
         &format!(
-            "review {class_name} proposal {}{}; an approver records fa approve --review <file|hex> --digest {} --as <approver>, then fa post --review <file|hex> --digest {} --approval <vid>; nothing was published",
+            "review {class_name} proposal {}{}; an approver records fa approve --review <file|hex> --digest {} --sign-key <key file> --as <approver>, then fa post --review <file|hex> --digest {} --approval <vid>; nothing was published",
             hex(&proposal_digest),
             amounts.as_ref().map_or(String::new(), |(requested, moved)| format!(" (requested {requested}, reviewed movement {moved})")),
             hex(&review_digest),
@@ -2876,7 +2920,11 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         book.admit_current(&capability)??;
         Ok(())
     })?;
-    let plan = book.plan(intent, &capability)??;
+    let plan = book.plan(intent.clone(), &capability)?.map_err(|refusal| {
+        document_claim::explained(out, &capability, refusal, |reader| {
+            book.plan(intent, reader)
+        })
+    })?;
     if balancing && plan.certificate().proposal_digest != digest {
         return Err(Fail::Refusal(fa_journal::refusal::Refusal::new(
             fa_journal::refusal::code::PLAN_INVALIDATED,
@@ -2895,6 +2943,7 @@ fn post_review(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         posted.recorded_at(),
         matches!(posted, fa_journal::Posted::AlreadyRecorded { .. }),
     )?;
+    document_claim::note_repeat(out, &book, &capability, &posted)?;
     let amounts = balancing_review_amounts(&book, review.proposal())?;
     emit_posted(out, posted, &class_name, false, None, amounts)
 }

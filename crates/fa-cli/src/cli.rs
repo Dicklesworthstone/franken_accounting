@@ -101,9 +101,12 @@ use cash_flow::{
 };
 mod chart_period;
 pub use chart_period::parse_chart_specs;
-pub(crate) use chart_period::{admit_whole_book_read, admit_whole_book_read_class, emit_approved};
+pub(crate) use chart_period::{
+    accept_waiting, admit_whole_book_read, admit_whole_book_read_class, emit_approved,
+};
 use chart_period::{approve_cmd, chart_cmd, period_cmd};
 mod correction_review;
+pub(crate) mod document_claim;
 mod draft_scenario;
 use draft_scenario::{
     build_scenario_source_request, draft_cmd, draft_record_fields, emit_draft_intent_planned,
@@ -145,9 +148,9 @@ use posting::{
 };
 pub(crate) use posting::{
     build_original_post_intent, build_proposal_from_intent, build_recon_post_request,
-    build_scenario_invoice_intent, check_post_planning_options, lineage_json, parse_digest,
-    parse_vid, post_document, recurring_template, restore_post_review, reverse_cmd,
-    submit_post_batch,
+    build_scenario_invoice_intent, check_post_planning_options, check_similar_entries,
+    lineage_json, parse_digest, parse_vid, post_document, recurring_template, restore_post_review,
+    reverse_cmd, submit_post_batch,
 };
 mod procedure;
 use procedure::{benford_cmd, jet_cmd, trace_cmd};
@@ -175,7 +178,8 @@ use reports::{GlWindow, gl_known_at, parse_gl_window, tb_net, validate_trial_bal
 mod scenario_batch;
 mod statement;
 pub(crate) use statement::{
-    StatementPresentation, emit_certified_statement_diff, emit_certified_statement_trace,
+    EXCLUDED_QUANTITY_UNITS, StatementPresentation, emit_certified_statement_diff,
+    emit_certified_statement_trace, excluded_quantities_json, excluded_quantities_note,
     max_publications, render_functional_statement, render_statement, render_statement_diff,
     render_statement_lint, render_statement_trace, statement_cmd, statement_presentation,
     statement_presentation_basis,
@@ -280,6 +284,7 @@ const HANDLERS: &[(&str, Handler)] = &[
     ("demo", demo_cmd),
     ("schedule", crate::recurring::schedule_cmd),
     ("dispose", crate::disposal::dispose_cmd),
+    ("asset", crate::asset::asset_cmd),
     ("depreciate", crate::asset::depreciate),
     ("amortize", crate::asset::amortize),
     ("cash-policy", crate::cash_policy::command),
@@ -515,6 +520,8 @@ struct Said {
     /// The branch a `--branch` read selected (`scenario:<name>`); trunk
     /// when absent.
     branch: Option<String>,
+    /// Required disclosure when reading an `open-for-scenario` branch (`fa-r8zg.39`).
+    branch_notice: Option<String>,
 }
 
 /// Where a robot line sits (plan §4.8): the book's id, and the branch
@@ -744,7 +751,7 @@ impl Out {
         self
     }
 
-    fn is_bound(&self) -> bool {
+    pub(crate) fn is_bound(&self) -> bool {
         self.said.borrow().authority.is_some()
     }
 
@@ -963,6 +970,10 @@ impl Out {
                 OutputFormat::Json | OutputFormat::Human => self.line(line.render()),
             }
         } else if !human.is_empty() {
+            let notice = self.said.borrow().branch_notice.clone();
+            if let Some(notice) = notice {
+                self.line(notice);
+            }
             self.line(human);
         }
     }
@@ -977,10 +988,21 @@ impl Out {
 
 // ---- Books, BookRef, BookSource, Files, Stdin -> crates/fa-cli/src/cli/books_io.rs (fa-r8zg.5) ----
 
+/// Whether the daemon journaled its own clock before handing over a command
+/// that needs current TimeEvidence (plan §7.1a). It never journals twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaemonClock {
+    /// `--bootstrap-system`: a corroborated daemon tick precedes the command.
+    Recorded,
+    /// The daemon records no time, so such a command journals its own reading.
+    Off,
+}
+
 #[derive(Clone, Debug)]
 struct DaemonFiles {
     book_dir: PathBuf,
     files_root: Option<PathBuf>,
+    clock: DaemonClock,
 }
 
 /// Everything a command runs against.
@@ -1007,6 +1029,13 @@ impl Ctx<'_> {
     /// signing key is the client's and is never read here (plan §14.5).
     pub(crate) fn routed_through_daemon(&self) -> bool {
         self.daemon_files.is_some()
+    }
+
+    /// The daemon already journaled its clock for this command.
+    pub(crate) fn time_already_recorded(&self) -> bool {
+        self.daemon_files
+            .as_ref()
+            .is_some_and(|daemon| daemon.clock == DaemonClock::Recorded)
     }
 
     /// A bound host reuses the launch capability verbatim. The handler's
@@ -1054,12 +1083,14 @@ pub fn run_for_daemon(
         files_root,
         client_cwd,
         stdin,
+        DaemonClock::Off,
         env_work_witness(),
         capture,
     )
 }
 
-/// [`run_for_daemon`] with an explicit counted-work witness switch (`fa-0hs4.6`).
+/// [`run_for_daemon`] with an explicit counted-work witness switch
+/// (`fa-0hs4.6`) and the daemon's [`DaemonClock`].
 #[allow(clippy::too_many_arguments)]
 pub fn run_for_daemon_with_witness(
     argv: &[String],
@@ -1068,12 +1099,14 @@ pub fn run_for_daemon_with_witness(
     files_root: Option<PathBuf>,
     client_cwd: Option<PathBuf>,
     stdin: Stdin,
+    clock: DaemonClock,
     work_witness: bool,
     capture: bool,
 ) -> (u8, Captured) {
     let daemon_files = DaemonFiles {
         book_dir: dir.clone(),
         files_root: files_root.clone(),
+        clock,
     };
     let files = Files {
         cwd: client_cwd,
@@ -1113,12 +1146,14 @@ pub fn run_for_daemon_bound(
         client_cwd,
         stdin,
         authority,
+        DaemonClock::Off,
         env_work_witness(),
         capture,
     )
 }
 
-/// [`run_for_daemon_bound`] with an explicit counted-work witness switch (`fa-0hs4.6`).
+/// [`run_for_daemon_bound`] with an explicit counted-work witness switch
+/// (`fa-0hs4.6`) and the daemon's [`DaemonClock`].
 #[allow(clippy::too_many_arguments)]
 pub fn run_for_daemon_bound_with_witness(
     argv: &[String],
@@ -1128,12 +1163,14 @@ pub fn run_for_daemon_bound_with_witness(
     client_cwd: Option<PathBuf>,
     stdin: Stdin,
     authority: &LaunchAuthority,
+    clock: DaemonClock,
     work_witness: bool,
     capture: bool,
 ) -> (u8, Captured) {
     let daemon_files = DaemonFiles {
         book_dir: dir.clone(),
         files_root,
+        clock,
     };
     let files = Files {
         cwd: client_cwd,
@@ -1170,6 +1207,8 @@ pub fn preflight_for_daemon(
     let daemon_files = DaemonFiles {
         book_dir: dir.clone(),
         files_root,
+        // This pass runs no handler; the tick it asks for comes after it.
+        clock: DaemonClock::Off,
     };
     let mut needs_tick = false;
     let result = run_scoped_with(
@@ -1236,7 +1275,7 @@ fn needs_command_time_evidence(verb: &str, args: &Args) -> bool {
         ("close", Some("step")) => !close_task_plan_only(verb, args),
         ("close", Some("run")) => true,
         ("statement", Some("issue")) => !args.switch("--dry-run") && args.flag("--plan").is_some(),
-        ("schedule", Some("sweep")) => !args.switch("--dry-run"),
+        ("schedule", Some("sweep")) => !args.switch("--dry-run") && !args.switch("--no-tick"),
         _ => false,
     }
 }
@@ -2294,7 +2333,20 @@ fn dispatch_with(
                 verb.name
             ))
         })?;
-    execute(ctx, verb, args, handler)
+    // The kernel names what an entry file would say; a command says it with
+    // the flags it takes.
+    let told_to = |refusal| {
+        let refusal = document_claim::offered_to(verb, args, refusal);
+        crate::typed::name_the_flag(verb, args, refusal)
+    };
+    execute(ctx, verb, args, handler).map_err(|fail| match fail {
+        Fail::Refusal(refusal) => Fail::Refusal(told_to(refusal)),
+        Fail::RefusalDetail(told) => {
+            let (refusal, detail) = *told;
+            Fail::RefusalDetail(Box::new((told_to(refusal), detail)))
+        }
+        other => other,
+    })
 }
 
 // ---- bound_admission -> crates/fa-cli/src/cli/bound_admission.rs (fa-r8zg.5) ----

@@ -213,6 +213,12 @@ fn availability_drift_rows_render_to_the_schema() {
         credits_pending: 0,
         generation: 1,
     };
+    let limit = BalanceLimit {
+        lower: Some(0),
+        upper: None,
+        scope: fa_journal::LimitScope::Lifetime,
+    };
+    let inherited = fa_journal::limit::CellLimitState::Inherited(limit);
     let v = fa_registers::AvailabilityVerification {
         known_at: CommitSeq(9),
         accounts_checked: 2,
@@ -222,11 +228,8 @@ fn availability_drift_rows_render_to_the_schema() {
             code: "1000".into(),
             period: None,
             normal: Side::Debit,
-            limit: BalanceLimit {
-                lower: Some(0),
-                upper: None,
-                scope: fa_journal::LimitScope::Lifetime,
-            },
+            limit,
+            limit_state: inherited,
             cell: cell(4_000),
             net: 4_000,
             pending_out: 0,
@@ -242,6 +245,8 @@ fn availability_drift_rows_render_to_the_schema() {
                 stored_account_code: Some("1100".into()),
                 period: None,
                 stored_period: None,
+                stored_limit_state: Some(inherited),
+                refolded_limit_state: inherited,
             },
             fa_registers::AvailabilityDrift {
                 account: VId(3),
@@ -253,6 +258,8 @@ fn availability_drift_rows_render_to_the_schema() {
                 // A budget cap's cell that claims another period.
                 period: Some("FY2026-P03".into()),
                 stored_period: Some("FY2026-P04".into()),
+                stored_limit_state: None,
+                refolded_limit_state: inherited,
             },
         ],
     };
@@ -385,9 +392,17 @@ fn retained_case_reclose_scenario_append_needs_no_publication_tick() {
             false,
         ),
         (vec!["--case-review", "--review-out", "review"], false),
-        (vec!["--scenario", "reclose"], true),
-        (vec!["--review", "aa", "--scenario", "reclose"], true),
+        // Whatever else the command names, a close with --scenario goes to
+        // that scenario or is refused. It never writes to trunk.
+        (vec!["--scenario", "reclose"], false),
+        (vec!["--review", "aa", "--scenario", "reclose"], false),
+        (
+            vec!["--review", "aa", "--digest", "bb", "--draft", "reclose"],
+            false,
+        ),
+        (vec!["--review", "aa", "--draft", "reclose"], true),
         (vec!["--case-review"], true),
+        (vec![], true),
     ] {
         let argv: Vec<String> = ["close", "year-end"]
             .into_iter()
@@ -444,7 +459,7 @@ fn statement_render_and_demo_verification_failures_preserve_exit_classes() {
     )) {
         Fail::Verification { message, fix, .. } => {
             assert!(message.contains("FY2026-P01"));
-            assert!(fix.as_deref().is_some_and(|h| h.contains("fa verify all")));
+            assert!(fix.as_deref().is_some_and(|h| h.contains("fa verify book")));
         }
         _ => panic!("expected Fail::Verification (exit 8)"),
     }

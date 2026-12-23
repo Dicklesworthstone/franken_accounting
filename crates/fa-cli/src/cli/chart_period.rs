@@ -13,6 +13,7 @@ use fgdb_types::VId;
 
 use crate::args::{Args, UsageError, nearest};
 use crate::json::{self, Json, obj, s};
+use crate::recurring::scheduled;
 use crate::templates;
 
 use super::{
@@ -334,15 +335,39 @@ pub(super) fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             "fa chart role <account> <role> --remove",
         ));
     }
+    // `chart limit` checks its own inputs; no other chart command reads these.
+    let limit_only = [
+        "--lower",
+        "--upper",
+        "--scope",
+        "--from-period",
+        "--reason",
+        "--evidence",
+    ];
+    let misplaced = limit_only
+        .into_iter()
+        .find(|name| args.flag(name).is_some())
+        .or_else(|| {
+            args.switch("--allow-existing-breach")
+                .then_some("--allow-existing-breach")
+        });
+    if let Some(name) = misplaced
+        && sub != Some("limit")
+    {
+        return Err(usage(
+            format!("{name} is an input to chart limit only"),
+            "fa chart limit set <code> --upper <amount> --reason <why> --review-out <new-file>",
+        ));
+    }
     if args.flag("--as-known-at").is_some()
         && !matches!(
             (sub, args.positional.get(2).map(String::as_str)),
-            (Some("roles"), _) | (Some("lot-policy"), Some("show"))
+            (Some("roles"), _) | (Some("lot-policy" | "limit"), Some("show"))
         )
     {
         return Err(usage(
-            "--as-known-at is an input to chart roles and chart lot-policy show",
-            "fa chart roles --as-known-at <seq> | fa chart lot-policy show --account <code> --as-known-at <seq>",
+            "--as-known-at is an input to chart roles, chart limit show and chart lot-policy show",
+            "fa chart roles --as-known-at <seq> | fa chart limit show <code> --as-known-at <seq> | fa chart lot-policy show --account <code> --as-known-at <seq>",
         ));
     }
     match sub {
@@ -455,6 +480,7 @@ pub(super) fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             Ok(())
         }
         Some("lot-policy") => crate::disposal::policy_cmd(ctx, args),
+        Some("limit") => crate::account_limit::limit_cmd(ctx, args),
         Some(action @ ("open" | "close" | "promote")) => chart_lifecycle(ctx, args, action),
         Some("templates") => {
             if let Some(extra) = args.positional.get(2) {
@@ -520,7 +546,7 @@ pub(super) fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 _ => return Err(usage("chart show needs exactly one account code", EXAMPLE)),
             };
             let capability = ctx.capability(args, &["read"])?;
-            let book = ctx.books.open_admitted(args, |book| {
+            let mut book = ctx.books.open_admitted(args, |book| {
                 fa_policy::admit_read(&capability, capability.holder(), book.context().book_id)
                     .and_then(|()| {
                         fa_policy::reach(&capability, &fa_policy::Reach::whole_book(true), None)
@@ -531,7 +557,6 @@ pub(super) fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             })?;
             let head = book.head(&capability)??;
             let chart = book.chart_at(head, &capability)??;
-            let units = &book.context().units;
             let accounts = chart.accounts();
             let Some(account) = accounts.values().find(|a| &a.code == code) else {
                 let codes: Vec<&str> = accounts.values().map(|a| a.code.as_str()).collect();
@@ -558,8 +583,25 @@ pub(super) fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             } else {
                 "credit"
             };
+            let history = book.account_limit_history(account.vid, Some(head), &capability)??;
+            let units = &book.context().units;
+            let limit_changes = history
+                .changes
+                .iter()
+                .map(|change| {
+                    crate::account_limit::change_json(
+                        change,
+                        match account.unit_policy {
+                            UnitPolicy::Single(unit) => Some(unit),
+                            _ => None,
+                        },
+                        units,
+                    )
+                })
+                .collect::<Result<Vec<_>, _>>()?;
             let mut fields = account_fields(account, units)?;
             fields.extend([
+                ("limit_changes", Json::Arr(limit_changes)),
                 ("normal_side", s(side)),
                 ("parent", parent.as_ref().map_or(Json::Null, s)),
                 ("children", Json::Arr(children.iter().map(s).collect())),
@@ -569,7 +611,7 @@ pub(super) fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 ("created_at", Json::Int(i128::from(account.created_at.0))),
             ]);
             let human = format!(
-                "{} {} ({}, {}, {}-normal){}{}{}",
+                "{} {} ({}, {}, {}-normal){}{}{}{}",
                 account.code,
                 account.name,
                 AccountType(account.account_type).name().unwrap_or("?"),
@@ -584,6 +626,10 @@ pub(super) fn chart_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 effectivity
                     .closed
                     .map_or_else(String::new, |d| format!("\n  closed on {}", d.render())),
+                match history.changes.len() {
+                    0 => String::new(),
+                    n => format!("\n  limit changed {n} time(s): fa chart limit show {code}"),
+                },
             );
             out.event("chart_account", vec![("account", obj(fields))], &human);
             Ok(())
@@ -633,6 +679,61 @@ fn account_fields(
 // ---------------------------------------------------------------------------
 // period
 // ---------------------------------------------------------------------------
+
+const ACCEPT_WAITING_USAGE: &str = "fa period soft-close <code> --accept-waiting <why> | fa period close <code> --reason Scheduled --accept-waiting <why> --yes   (closes without the scheduled reversals that are not in the journal, and records why; with --plan, the plan already carries it)";
+const MAX_ACCEPT_WAITING_BYTES: usize = 512;
+
+/// The reason a close goes ahead without its scheduled reversals. It is
+/// sealed into the transition's description, so it is bounded with it.
+pub(crate) fn accept_waiting(args: &Args) -> Result<Option<&str>, Fail> {
+    let given = args.flag_all("--accept-waiting");
+    let reason: &str = match given.as_slice() {
+        [] => return Ok(None),
+        [reason] => reason,
+        _ => {
+            return Err(usage(
+                "--accept-waiting must be supplied only once",
+                ACCEPT_WAITING_USAGE,
+            ));
+        }
+    };
+    if reason.trim().is_empty() || reason.len() > MAX_ACCEPT_WAITING_BYTES {
+        return Err(usage(
+            format!("--accept-waiting needs a reason of 1..={MAX_ACCEPT_WAITING_BYTES} bytes"),
+            ACCEPT_WAITING_USAGE,
+        ));
+    }
+    if args.flag("--plan").is_some() {
+        return Err(usage(
+            "--accept-waiting does not apply to --plan: the plan carries what its approvals bind",
+            ACCEPT_WAITING_USAGE,
+        ));
+    }
+    Ok(Some(reason))
+}
+
+/// The scheduled reversals and recurring entries of a period just opened;
+/// `None` under a capability that may open a period but not read the book.
+fn opened_schedule(
+    book: &Book,
+    capability: &Capability,
+    tr: &fa_journal::Transitioned,
+) -> Result<Option<Vec<scheduled::Item>>, Fail> {
+    if !capability.holds(fa_policy::Op::Read) {
+        return Ok(None);
+    }
+    let mut items: Vec<_> = tr
+        .minted
+        .iter()
+        .map(|(target, reversal)| scheduled::minted(&tr.period, target.vid, reversal.vid))
+        .collect();
+    items.extend(
+        scheduled::automatic(book, capability)?
+            .into_iter()
+            .filter(|item| item.period.as_deref() == Some(tr.period.as_str())),
+    );
+    Ok(Some(items))
+}
 
 struct OpeningPreview {
     scheduled: Vec<Json>,
@@ -704,6 +805,13 @@ fn opening_preview(
 pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let out = &ctx.out;
     let sub = args.positional.get(1).map(String::as_str);
+    let accept_waiting = accept_waiting(args)?;
+    if accept_waiting.is_some() && !matches!(sub, Some("soft-close" | "close")) {
+        return Err(usage(
+            "--accept-waiting applies only to a soft close or a close",
+            ACCEPT_WAITING_USAGE,
+        ));
+    }
     if confirm_plan_digest(args)?.is_some() {
         if !matches!(
             sub,
@@ -887,10 +995,12 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
             // Opening may publish due scheduled reversals atomically with the
             // period transition. The embedded owner authorizes both effects;
             // a launch-bound capability remains unchanged in `capability`.
-            let implied_ops = if matches!(transition, PeriodTransition::Open) {
-                vec![op.name(), "post", "read"]
-            } else {
-                vec![op.name()]
+            // A close names the scheduled reversals it would leave out, which
+            // are the book's content.
+            let implied_ops = match transition {
+                PeriodTransition::Open => vec![op.name(), "post", "read"],
+                PeriodTransition::SoftClose | PeriodTransition::Close => vec![op.name(), "read"],
+                PeriodTransition::Lock | PeriodTransition::Reopen { .. } => vec![op.name()],
             };
             let capability = ctx.capability(args, &implied_ops)?;
             // The default key observes the period's current version below.
@@ -946,6 +1056,36 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     OPERATOR_PLAN_GUIDANCE.into(),
                 )]
             };
+            // A close must not leave out a reversal the book scheduled for
+            // this period (fa-r8zg.33). With --accept-waiting it may, and the
+            // note says so in the journal. A plan carries its own note.
+            let note = if args.flag("--plan").is_none() {
+                book.admit_close_over_reversals(code, transition, &capability, accept_waiting)??
+            } else {
+                None
+            };
+            let plan_transition =
+                |book: &Book, key: &[u8]| -> Result<fa_journal::TransitionPlan, Fail> {
+                    Ok(match &note {
+                        Some(note) => book.plan_transition_noted(
+                            &capability,
+                            code,
+                            transition,
+                            who,
+                            given_reason()?,
+                            key,
+                            note,
+                        )??,
+                        None => book.plan_transition(
+                            &capability,
+                            code,
+                            transition,
+                            who,
+                            given_reason()?,
+                            key,
+                        )??,
+                    })
+                };
             // A plan seals the description once (R4), so an approval
             // recorded by another principal, in another process, binds the
             // proposal the commit rebuilds from the plan's inputs. Plan files
@@ -962,14 +1102,7 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 {
                     book.plan_open_transition(code, who, given_reason()?, &key, &capability)??
                 } else {
-                    book.plan_transition(
-                        &capability,
-                        code,
-                        transition,
-                        who,
-                        given_reason()?,
-                        &key,
-                    )??
+                    plan_transition(&book, &key)?
                 };
                 let digest = book.plan_digest(&plan)??;
                 let bytes = plan
@@ -1048,14 +1181,7 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 let plan = if matches!(transition, PeriodTransition::Open) {
                     book.plan_open_transition(code, who, given_reason()?, &key, &capability)??
                 } else {
-                    book.plan_transition(
-                        &capability,
-                        code,
-                        transition,
-                        who,
-                        given_reason()?,
-                        &key,
-                    )??
+                    plan_transition(&book, &key)?
                 };
                 let digest = book.plan_digest(&plan)??;
                 let bytes = plan
@@ -1095,6 +1221,7 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 );
                 return Ok(());
             }
+            let mut left_out = Vec::new();
             let tr = match args.flag("--plan") {
                 Some(path) => {
                     let bytes =
@@ -1127,25 +1254,40 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                             })
                         })
                         .collect::<Result<Vec<_>, Fail>>()?;
+                    book.admit_planned_close(&plan, transition, &capability)??;
+                    left_out = book.reversals_left_out(code, transition, &capability)??;
                     book.transition_planned(&plan, transition, &capability, &approvals)??
                 }
                 None if !approval_flags.is_empty() => {
                     return Err(usage(
                         "--approval binds a planned proposal",
                         format!(
-                            "plan first with `fa period {t} {code} --plan-out <file>`, approve its proposal_digest with `fa approve --proposal`, then commit with `--plan <file> --approval <vid>`"
+                            "plan first with `fa period {t} {code} --plan-out <file>`, approve its proposal_digest with `fa approve --proposal <proposal_digest> --sign-key <key file>`, then commit with `--plan <file> --approval <vid>`"
                         ),
                     ));
                 }
                 None => {
                     let key = transition_key(&book)?;
-                    book.transition_period(
+                    // The same command again, after the period closed: its
+                    // request is the one on record, with the note of that day.
+                    let recorded = match accept_waiting {
+                        Some(reason) => {
+                            book.recorded_close_note(&capability, code, transition, &key, reason)??
+                        }
+                        None => None,
+                    };
+                    let note = recorded.or(note);
+                    if note.is_some() {
+                        left_out = book.reversals_left_out(code, transition, &capability)??;
+                    }
+                    book.transition_period_noted(
                         code,
                         transition,
                         who,
                         given_reason()?,
                         &key,
                         &capability,
+                        note.as_deref(),
                     )??
                 }
             };
@@ -1176,6 +1318,30 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 );
                 return Ok(());
             }
+            // What the book scheduled for this period and where each item
+            // stands: minted by this opening, waiting or blocked after it, or
+            // left out by this close.
+            let items = if matches!(transition, PeriodTransition::Open) {
+                opened_schedule(&book, &capability, &tr)?
+            } else {
+                (left_out.is_empty() || fa::may_name_reversals(&capability))
+                    .then(|| left_out.iter().map(scheduled::left_out).collect())
+            };
+            let mut human = format!(
+                "{}: {} → {} (recorded at {})",
+                tr.period,
+                tr.from.name(),
+                tr.to.name(),
+                tr.recorded_at.0
+            );
+            for item in items.iter().flatten() {
+                human.push_str(&format!("\n  {}", item.line()));
+            }
+            if accept_waiting.is_some() && left_out.is_empty() {
+                human.push_str(
+                    "\n  no scheduled reversal was missing, so --accept-waiting recorded nothing",
+                );
+            }
             out.event(
                 "period_transitioned",
                 vec![
@@ -1184,14 +1350,14 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     ("to", s(tr.to.name())),
                     ("control_entry", s(format!("{:032x}", tr.control_entry.0))),
                     ("recorded_at", Json::Int(i128::from(tr.recorded_at.0))),
+                    (
+                        "scheduled",
+                        items.map_or(Json::Null, |items| {
+                            Json::Arr(items.iter().map(scheduled::Item::json).collect())
+                        }),
+                    ),
                 ],
-                &format!(
-                    "{}: {} → {} (recorded at {})",
-                    tr.period,
-                    tr.from.name(),
-                    tr.to.name(),
-                    tr.recorded_at.0
-                ),
+                &human,
             );
             Ok(())
         }
@@ -1205,7 +1371,9 @@ pub(super) fn period_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
 
 /// `fa approve --proposal <digest>` (R4) or `fa approve --review <file|-|hex> --digest <64-hex>`:
 /// record an Approval binding a planned proposal's digest or a portable entry,
-/// allocation or settlement review under the caller's capability.
+/// allocation or settlement review under the caller's capability. The kernel
+/// refuses an approval its approver's registered key did not sign (fa-z46b),
+/// so each form needs `--sign-key` or a detached `--approval-signature`.
 pub(super) fn approve_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if crate::principal::detached_approval(ctx, args)? {
         return Ok(());
@@ -1271,7 +1439,7 @@ pub(super) fn approve_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         if args.flag("--proposal").is_some() {
             return Err(usage(
                 "supply either --proposal <digest> or --review <file|-|hex> --digest <64-hex>, not both",
-                "fa approve --review <file|-|hex> --digest <review_digest>",
+                "fa approve --review <file|-|hex> --digest <review_digest> --sign-key <key file>",
             ));
         }
         let digest_text = args.require("--digest", "<64-hex review_digest>")?;
@@ -1295,13 +1463,13 @@ pub(super) fn approve_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.flag("--digest").is_some() {
         return Err(usage(
             "--digest requires --review",
-            "fa approve --review <file|-|hex> --digest <review_digest>, or fa approve --proposal <proposal_digest>",
+            "fa approve --review <file|-|hex> --digest <review_digest> --sign-key <key file>, or fa approve --proposal <proposal_digest> --sign-key <key file>",
         ));
     }
     let text = args.flag("--proposal").ok_or_else(|| {
         usage(
             "approve needs --proposal <digest> (or --review <file|-|hex> --digest <review_digest>)",
-            "fa approve --proposal <proposal_digest> (64 hex, printed by `fa period <t> <code> --plan-out <file>`)",
+            "fa approve --proposal <proposal_digest> --sign-key <key file> (the digest is 64 hex, printed by `fa period <t> <code> --plan-out <file>`)",
         )
     })?;
     let digest = parse_digest(text, "--proposal")?;
@@ -1339,7 +1507,7 @@ pub(super) fn approve_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     emit_approved(&ctx.out, &book, approved)
 }
 
-const APPROVAL_GROUP_EXAMPLE: &str = "fa approve --proposals '<JSON array of 64-hex digests>' --as <approver>, or --proposals - for stdin; at most 4096 unique digests and 1 MiB";
+const APPROVAL_GROUP_EXAMPLE: &str = "fa approve --proposals '<JSON array of 64-hex digests>' --sign-key <key file> --as <approver>, or --proposals - for stdin; at most 4096 unique digests and 1 MiB";
 const MAX_APPROVAL_GROUP_BYTES: usize = 1024 * 1024;
 const MAX_APPROVAL_GROUP_MEMBERS: usize = 4096;
 

@@ -133,7 +133,7 @@ impl<'a> Request<'a> {
             ));
         } else if matches!(self, Self::Plan) {
             view.human.push(format!(
-                "  approve this statement set with fa approve --proposal {} --as <approver>",
+                "  approve this statement set with fa approve --proposal {} --sign-key <key file> --as <approver>",
                 hex(&result.proposal_digest.0)
             ));
         } else {

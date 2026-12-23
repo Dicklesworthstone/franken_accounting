@@ -160,11 +160,13 @@ fn verify_usage_at(
 /// The targets `fa verify book` runs, cheapest first (plan §15.3 Proofs;
 /// fa-waow). Fiscal-year closing and external export verification require
 /// their own selected year or artifact.
-const BOOK_VERIFY_TARGETS: [&str; 14] = [
+const BOOK_VERIFY_TARGETS: [&str; 16] = [
     "projections",
     "periods",
     "schedules",
+    "assets",
     "accumulator",
+    "documents",
     "open-items",
     "availability",
     "usage",
@@ -444,16 +446,17 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     if args.flag("--as-known-at").is_some()
         && !matches!(
             target,
-            Some("periods" | "close" | "usage" | "fx-conversion" | "search")
+            Some("periods" | "close" | "usage" | "fx-conversion" | "search" | "assets")
         )
     {
         return Err(usage(
-            "--as-known-at is supported only by verify periods, verify close, verify usage, verify fx-conversion and verify search",
-            "select periods, close, usage, fx-conversion or search for historical verification, or omit --as-known-at",
+            "--as-known-at is supported only by verify periods, verify close, verify usage, verify fx-conversion, verify search and verify assets",
+            "select periods, close, usage, fx-conversion, search or assets for historical verification, or omit --as-known-at",
         ));
     }
     match target {
         Some("book") => verify_book(ctx, args),
+        Some("assets") => crate::asset::verify_assets(ctx, args),
         Some("export") => crate::export::verify_export(ctx, args),
         Some("fx-conversion") => verify_fx_conversion(ctx, args),
         Some("search") => verify_search(ctx, args),
@@ -859,6 +862,51 @@ pub(super) fn verify_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     fix: None,
                 })
             }
+        }
+        Some("documents") => {
+            let capability = ctx.capability(args, &["read", "verify"])?;
+            let book = ctx.books.open_admitted(args, |book| {
+                admit_whole_book_read(
+                    book,
+                    &capability,
+                    &[fa_policy::Op::Verify],
+                    "verifying which documents are entered",
+                )
+            })?;
+            let (known_at, v) = match book.verify_document_claims(&capability) {
+                Ok(result) => result?,
+                Err(BookError::Kernel(fa_journal::KernelError::Corrupt(problem))) => {
+                    return Err(Fail::Verification {
+                        message: format!(
+                            "the record of which documents are entered differs from the journal: {problem}"
+                        ),
+                        detail: obj(vec![("problem", s(&problem))]),
+                        cite: Some(
+                            "FA-INV-04 (document claims refold from the immutable entries; bead fa-r8zg.38)"
+                                .into(),
+                        ),
+                        fix: Some(
+                            "keep this finding (fa verify documents --json) and the book as it is; the entries themselves are the record"
+                                .into(),
+                        ),
+                    });
+                }
+                Err(error) => return Err(error.into()),
+            };
+            out.event(
+                "documents_verified",
+                vec![
+                    ("known_at", Json::Int(i128::from(known_at.0))),
+                    ("documents", Json::Int(v.claims_verified as i128)),
+                    ("places", Json::Int(v.total_places as i128)),
+                    ("live_entries", Json::Int(v.total_live_entries as i128)),
+                ],
+                &format!(
+                    "documents verified by refold: {} numbered documents and rule derivations, {} live entries",
+                    v.claims_verified, v.total_live_entries
+                ),
+            );
+            Ok(())
         }
         Some("open-items") => {
             let capability = ctx.capability(args, &["read", "verify"])?;
