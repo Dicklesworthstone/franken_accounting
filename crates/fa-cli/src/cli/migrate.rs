@@ -139,71 +139,85 @@ fn parse_migration_tb_lines(
         resolve_unit_on(book, base_code, effective_date).unwrap_or_else(|| book.base_unit());
     let mut out = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
-        let acct = item
-            .get("account")
-            .or_else(|| item.get("account_code"))
-            .and_then(Json::as_str)
-            .ok_or_else(|| {
-                usage(
-                    format!("{what}[{idx}]: `account` (or `account_code`) must be a string"),
-                    "{\"account\": \"1000\", \"debit\": \"10.00\"}",
-                )
-            })?;
-        let unit = match item.get("unit").and_then(Json::as_str) {
-            None => default_unit,
-            Some(code) => resolve_unit_on(book, code, effective_date).ok_or_else(|| {
-                usage(
-                    format!("{what}[{idx}]: unknown unit `{code}`"),
-                    "use a registered unit code such as USD",
-                )
-            })?,
-        };
-        let unit_spelling = registered_unit_spelling(unit, &ctx.units)?;
-        let (line_unit, mantissa) = if let Some(Json::Int(m)) = item.get("mantissa") {
-            (unit, *m)
-        } else if let Some(d_str) = item.get("debit").and_then(Json::as_str) {
-            let amt = parse_tb_amount_str(
-                d_str,
-                &unit_spelling,
-                book,
-                effective_date,
-                &format!("{what}[{idx}].debit"),
-            )?;
-            (amt.unit, amt.mantissa)
-        } else if let Some(c_str) = item.get("credit").and_then(Json::as_str) {
-            let amt = parse_tb_amount_str(
-                c_str,
-                &unit_spelling,
-                book,
-                effective_date,
-                &format!("{what}[{idx}].credit"),
-            )?;
-            let neg = amt.mantissa.checked_neg().ok_or_else(|| {
-                usage(
-                    format!("{what}[{idx}]: credit amount overflows"),
-                    "\"credit\": \"10.00\"",
-                )
-            })?;
-            (amt.unit, neg)
-        } else if let Some(n_str) = item.get("net").and_then(Json::as_str) {
-            let amt = parse_tb_amount_str(
-                n_str,
-                &unit_spelling,
-                book,
-                effective_date,
-                &format!("{what}[{idx}].net"),
-            )?;
-            (amt.unit, amt.mantissa)
-        } else {
+        let at = format!("{what}[{idx}]");
+        only_fields(
+            item,
+            &[
+                "account",
+                "account_code",
+                "unit",
+                "debit",
+                "credit",
+                "net",
+                "mantissa",
+            ],
+            &at,
+            "a trial balance line has an account, a unit and one amount; dimensions, parties and memos belong on the legs that `fa migrate stage` posts",
+        )?;
+        let Some((_, Json::Str(account))) = one_of(item, &["account", "account_code"], &at)? else {
             return Err(usage(
-                format!(
-                    "{what}[{idx}]: supply `debit`, `credit`, `net`, or `mantissa` on each trial balance line"
-                ),
+                format!("{at}: `account` (or `account_code`) must be a string"),
                 "{\"account\": \"1000\", \"debit\": \"10.00\"}",
             ));
         };
+        let stated = match text_field(item, "unit", &at)? {
+            None => None,
+            Some(code) => Some(resolve_unit_on(book, code, effective_date).ok_or_else(|| {
+                usage(
+                    format!("{at}: unknown unit `{code}`"),
+                    "use a registered unit code such as USD",
+                )
+            })?),
+        };
+        let unit = stated.unwrap_or(default_unit);
+        let (line_unit, mantissa) = match one_of(
+            item,
+            &["debit", "credit", "net", "mantissa"],
+            &at,
+        )? {
+            Some(("mantissa", Json::Int(mantissa))) => (unit, *mantissa),
+            Some(("mantissa", _)) => {
+                return Err(usage(
+                    format!("{at}: `mantissa` must be an integer"),
+                    "{\"account\": \"1000\", \"unit\": \"USD\", \"mantissa\": 1000}",
+                ));
+            }
+            Some((side, Json::Str(text))) => {
+                let spelling = registered_unit_spelling(unit, &ctx.units)?;
+                let at = format!("{at}.{side}");
+                let amount = parse_tb_amount_str(text, &spelling, book, effective_date, &at)?;
+                if stated.is_some_and(|stated| stated != amount.unit) {
+                    return Err(usage(
+                        format!("{at}: `{text}` is not in the line's `unit`, {spelling}"),
+                        "name the unit once, or the same unit twice",
+                    ));
+                }
+                let mantissa = if side == "credit" {
+                    amount.mantissa.checked_neg().ok_or_else(|| {
+                        usage(format!("{at}: amount overflows"), "\"credit\": \"10.00\"")
+                    })?
+                } else {
+                    amount.mantissa
+                };
+                (amount.unit, mantissa)
+            }
+            Some((side, _)) => {
+                return Err(usage(
+                    format!("{at}: `{side}` must be a string"),
+                    "{\"account\": \"1000\", \"debit\": \"10.00\"}",
+                ));
+            }
+            None => {
+                return Err(usage(
+                    format!(
+                        "{at}: supply `debit`, `credit`, `net`, or `mantissa` on each trial balance line"
+                    ),
+                    "{\"account\": \"1000\", \"debit\": \"10.00\"}",
+                ));
+            }
+        };
         out.push(fa_journal::TrialBalanceLine {
-            account_code: acct.to_string(),
+            account_code: account.clone(),
             unit: line_unit,
             mantissa,
         });
@@ -211,14 +225,85 @@ fn parse_migration_tb_lines(
     Ok(out)
 }
 
+/// A run file is the declaration the finished migration is tied out against,
+/// so a field nobody reads is refused and never dropped.
+fn only_fields(item: &Json, known: &[&str], at: &str, about: &str) -> Result<(), Fail> {
+    let Json::Obj(fields) = item else {
+        return Err(usage(format!("{at} must be a JSON object"), about));
+    };
+    match fields
+        .iter()
+        .find(|(field, _)| !known.contains(&field.as_str()))
+    {
+        Some((field, _)) => Err(usage(
+            format!("{at}: unknown field `{field}`"),
+            format!("fields: {}; {about}", known.join(", ")),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The one field of `names` that is given. Two could contradict each other,
+/// and a trial balance that loses one of them ties out to the wrong totals.
+fn one_of<'a>(
+    item: &'a Json,
+    names: &[&'static str],
+    at: &str,
+) -> Result<Option<(&'static str, &'a Json)>, Fail> {
+    let mut given = names.iter().filter_map(|name| {
+        let value = item.get(name).filter(|value| **value != Json::Null)?;
+        Some((*name, value))
+    });
+    let first = given.next();
+    match (first, given.next()) {
+        (Some((one, _)), Some((other, _))) => Err(usage(
+            format!("{at}: give `{one}` or `{other}`, not both"),
+            "of an amount, `net` is debits less credits",
+        )),
+        _ => Ok(first),
+    }
+}
+
+/// An optional text field. Another type is refused, not read as absent.
+fn text_field<'a>(item: &'a Json, name: &str, at: &str) -> Result<Option<&'a str>, Fail> {
+    match item.get(name) {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Str(text)) => Ok(Some(text)),
+        Some(_) => Err(usage(
+            format!("{at}: `{name}` must be a string"),
+            format!("\"{name}\": \"...\""),
+        )),
+    }
+}
+
 fn parse_migration_run_body(
     book: &Book,
     args: &Args,
     doc: &Json,
 ) -> Result<fa_journal::RunBody, Fail> {
-    let run_key = doc
-        .get("run_key")
-        .and_then(Json::as_str)
+    const RUN: &str = "migration run";
+    only_fields(
+        doc,
+        &[
+            "run_key",
+            "source_system",
+            "mode",
+            "trial_balance",
+            "opening_date",
+            "sole_opening_source",
+            "lines",
+            "periods",
+            "detail_base",
+            "idempotency_key",
+            "description",
+        ],
+        RUN,
+        "the entries themselves come with `fa migrate stage`",
+    )?;
+    for name in ["idempotency_key", "description"] {
+        text_field(doc, name, RUN)?;
+    }
+    let run_key = text_field(doc, "run_key", RUN)?
         .or_else(|| args.flag("--run"))
         .or_else(|| args.flag("--key"))
         .ok_or_else(|| {
@@ -228,16 +313,10 @@ fn parse_migration_run_body(
             )
         })?
         .to_string();
-    let source_system = doc
-        .get("source_system")
-        .and_then(Json::as_str)
+    let source_system = text_field(doc, "source_system", RUN)?
         .unwrap_or("legacy")
         .to_string();
-    let mode_str = doc
-        .get("mode")
-        .and_then(Json::as_str)
-        .unwrap_or("OpeningOnly");
-    let mode = match mode_str {
+    let mode = match text_field(doc, "mode", RUN)?.unwrap_or("OpeningOnly") {
         "OpeningOnly" | "opening_only" | "opening-only" => fa_journal::RunMode::OpeningOnly,
         "PeriodBalances" | "period_balances" | "period-balances" => {
             fa_journal::RunMode::PeriodBalances
@@ -250,9 +329,7 @@ fn parse_migration_run_body(
             ));
         }
     };
-    let tb_str = doc
-        .get("trial_balance")
-        .and_then(Json::as_str)
+    let tb_str = text_field(doc, "trial_balance", RUN)?
         .or_else(|| args.flag("--evidence"))
         .ok_or_else(|| {
             usage(
@@ -288,18 +365,20 @@ fn parse_migration_run_body(
         Some(Json::Arr(items)) => {
             let mut ps = Vec::with_capacity(items.len());
             for (i, p) in items.iter().enumerate() {
-                let code = p
-                    .get("period")
-                    .or_else(|| p.get("period_code"))
-                    .and_then(Json::as_str)
-                    .ok_or_else(|| {
-                        usage(
-                            format!("periods[{i}]: `period` (or `period_code`) must be a string"),
-                            "\"period\": \"FY2025-P12\"",
-                        )
-                    })?
-                    .to_string();
-                let p_tb = match p.get("trial_balance").and_then(Json::as_str) {
+                let at = format!("periods[{i}]");
+                only_fields(
+                    p,
+                    &["period", "period_code", "trial_balance", "lines"],
+                    &at,
+                    "`lines` are the balances at the end of the period",
+                )?;
+                let Some((_, Json::Str(code))) = one_of(p, &["period", "period_code"], &at)? else {
+                    return Err(usage(
+                        format!("{at}: `period` (or `period_code`) must be a string"),
+                        "\"period\": \"FY2025-P12\"",
+                    ));
+                };
+                let p_tb = match text_field(p, "trial_balance", &at)? {
                     Some(s_oid) => Oid(document::hex32(s_oid, "period.trial_balance")?),
                     None => trial_balance,
                 };
@@ -307,10 +386,10 @@ fn parse_migration_run_body(
                     book,
                     p.get("lines"),
                     opening_date,
-                    &format!("periods[{i}].lines"),
+                    &format!("{at}.lines"),
                 )?;
                 ps.push(fa_journal::PeriodBalance {
-                    period_code: code,
+                    period_code: code.clone(),
                     trial_balance: p_tb,
                     lines: p_lines,
                 });
@@ -649,17 +728,13 @@ pub(super) fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 capability.clone(),
             )?;
             proposal.class = EntryClass::MIGRATION;
-            let source_system = doc
-                .get("source_system")
-                .and_then(Json::as_str)
+            const CHUNK: &str = "migration chunk";
+            let source_system = text_field(&doc, "source_system", CHUNK)?
                 .map(str::to_string)
                 .or_else(|| run_row.as_ref().map(|r| r.body.source_system.clone()))
                 .unwrap_or_else(|| "legacy".to_string());
             let default_source_id = String::from_utf8_lossy(&proposal.idempotency_key).into_owned();
-            let source_id_str = doc
-                .get("source_id")
-                .and_then(Json::as_str)
-                .unwrap_or(&default_source_id);
+            let source_id_str = text_field(&doc, "source_id", CHUNK)?.unwrap_or(&default_source_id);
             let source_id = book.seal_text(source_id_str)?;
             let source_recorded_at_ns = match doc.get("source_recorded_at_ns") {
                 None | Some(Json::Null) => None,
@@ -676,15 +751,15 @@ pub(super) fn migrate_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                     ));
                 }
             };
-            let source_entered_by = match doc.get("source_entered_by").and_then(Json::as_str) {
+            let source_entered_by = match text_field(&doc, "source_entered_by", CHUNK)? {
                 Some(v) => Some(book.seal_text(v)?),
                 None => None,
             };
-            let source_approved_by = match doc.get("source_approved_by").and_then(Json::as_str) {
+            let source_approved_by = match text_field(&doc, "source_approved_by", CHUNK)? {
                 Some(v) => Some(book.seal_text(v)?),
                 None => None,
             };
-            let batch_oid = match doc.get("batch_oid").and_then(Json::as_str) {
+            let batch_oid = match text_field(&doc, "batch_oid", CHUNK)? {
                 Some(b_str) => Oid(document::hex32(b_str, "batch_oid")?),
                 None => proposal
                     .evidence

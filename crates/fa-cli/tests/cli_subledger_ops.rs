@@ -824,6 +824,54 @@ fn docket_steward_and_migration_controls_round_trip() -> std::io::Result<()> {
             }}"#
         ),
     );
+    // The file declares what the migration is tied out against. A field or a
+    // value that would be ignored is refused, and the refusal names it.
+    let declared = std::fs::read_to_string(&run_intent)?;
+    for (written, instead, named) in [
+        (
+            r#""unit":"USD","debit":"500.00""#,
+            r#""unit":"USD","debit":"500.00","dimensions":{"fund":"GEN"}"#,
+            "lines[0]: unknown field `dimensions`",
+        ),
+        (
+            r#""debit":"500.00""#,
+            r#""debit":"500.00","credit":"20.00""#,
+            "lines[0]: give `debit` or `credit`, not both",
+        ),
+        (
+            r#""debit":"500.00""#,
+            r#""debit":"500.00 EUR""#,
+            "lines[0].debit: `500.00 EUR` is not in the line's `unit`, USD",
+        ),
+        (
+            r#""debit":"500.00""#,
+            r#""debit":500"#,
+            "lines[0]: `debit` must be a string",
+        ),
+        (
+            r#""mode":"OpeningOnly""#,
+            r#""mode":3"#,
+            "migration run: `mode` must be a string",
+        ),
+        (
+            r#""mode":"OpeningOnly""#,
+            r#""mode":"OpeningOnly","opening_period":"FY2026-OPEN""#,
+            "migration run: unknown field `opening_period`",
+        ),
+    ] {
+        let changed = declared.replacen(written, instead, 1);
+        assert_ne!(changed, declared, "{written}");
+        let file = write(&dir, "mig_refused.json", &changed);
+        let (code, out, _) = fa(
+            Some(&book),
+            &["migrate", "open", "--intent", &file, "--json"],
+        );
+        assert_eq!(code, 2, "{instead}: {out}");
+        assert!(
+            text(&doc(&out), "message").contains(named),
+            "{named}: {out}"
+        );
+    }
     let mig_opened = ok(&["migrate", "open", "--intent", &run_intent, "--json"]);
     assert_eq!(field(&mig_opened, "event"), Some("migration_controlled"));
     assert_eq!(field(&mig_opened, "to"), Some("Open"));
