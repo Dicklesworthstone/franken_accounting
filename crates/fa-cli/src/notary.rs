@@ -1772,7 +1772,7 @@ pub(crate) fn replay_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
         )?;
         true
     } else if let Some(report) = lots {
-        crate::lots::render(&ctx.out, &book, &report, None, Some(&digest))?;
+        crate::lots::render(&ctx.out, &book, &capability, &report, None, Some(&digest))?;
         true
     } else if let Some((report, presentation)) = detail {
         crate::cli::render_general_ledger(&ctx.out, &report, presentation, Some(&digest));

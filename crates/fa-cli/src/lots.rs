@@ -1,21 +1,25 @@
 //! Shared presentation for live and replayed native lot schedules.
 
+use std::collections::BTreeMap;
+
 use fa::{Book, LotsReport};
 use fa_model::{Id128, dimension_kind, dimension_value_vid};
 use fa_money::Side;
+use fa_policy::Capability;
 use fgdb_types::VId;
 
 use crate::args::Args;
 use crate::cli::{
     Fail, Out, hex, plan_dimensions_json, registered_unit_code, render_amount, usage,
 };
+use crate::dimension::{code_of, value_codes};
 use crate::json::{Json, obj, s};
 
 /// An exact lot partition, never a subtree or a partial-dimension filter.
 /// The posting kernel authenticates each selected identity and its valid time.
 pub(crate) fn dimensions(args: &Args, book: Id128) -> Result<Vec<(u32, VId)>, Fail> {
     const EXAMPLE: &str = "--dimension legal_entity:PARENT --dimension cost_center:WAREHOUSE";
-    let mut selected = std::collections::BTreeMap::new();
+    let mut selected = BTreeMap::new();
     for raw in args.flag_all("--dimension") {
         let (code, value) = raw
             .split_once(':')
@@ -50,6 +54,7 @@ pub(crate) fn dimensions(args: &Args, book: Id128) -> Result<Vec<(u32, VId)>, Fa
 pub(crate) fn render(
     out: &Out,
     book: &Book,
+    capability: &Capability,
     report: &LotsReport,
     disposal_plan: Option<Json>,
     certificate: Option<&str>,
@@ -57,6 +62,49 @@ pub(crate) fn render(
     let units = crate::cli::units_at_known_at(book, report.known_at);
     let units = units.as_ref();
     let base_unit_code = registered_unit_code(report.base_unit, units)?;
+    let codes = if report.lots.iter().all(|lot| lot.dimensions.is_empty()) {
+        BTreeMap::new()
+    } else {
+        value_codes(book, capability, report.known_at)?
+    };
+    // Each dimension as `--dimension` takes it, so a disposal can name the lot.
+    let partition = |dimensions: &[(u32, VId)]| -> Vec<String> {
+        dimensions
+            .iter()
+            .map(|(dimension, value)| {
+                let value = codes
+                    .get(&(*dimension, *value))
+                    .cloned()
+                    .unwrap_or_else(|| format!("{:032x}", value.0));
+                format!("{}:{value}", code_of(*dimension))
+            })
+            .collect()
+    };
+    let mut listing = format!(
+        "lots for {} ({}) at {}: {} lot(s)",
+        report.account_code,
+        report.account_name,
+        report.known_at.0,
+        report.lots.len()
+    );
+    if !report.lots.is_empty() {
+        listing.push_str(&format!(
+            "\n{:<10} {:<35} {:>22} {:>22} {:>16} {:>16}  dimensions",
+            "acquired", "lot", "acquired quantity", "open quantity", "cost", "open cost"
+        ));
+    }
+    for lot in &report.lots {
+        listing.push_str(&format!(
+            "\n{:<10} {:<35} {:>22} {:>22} {:>16} {:>16}  {}",
+            lot.effective_date.render(),
+            format!("{:032x}:{}", lot.entry.0, lot.qty_ordinal),
+            render_amount(lot.original_quantity, units)?,
+            render_amount(lot.open_quantity, units)?,
+            render_amount(lot.original_cost, units)?,
+            render_amount(lot.open_cost, units)?,
+            partition(&lot.dimensions).join(" ")
+        ));
+    }
     let lots: Vec<Json> = report
         .lots
         .iter()
@@ -95,6 +143,10 @@ pub(crate) fn render(
                 ("qty_ordinal", Json::Int(i128::from(lot.qty_ordinal))),
                 ("cost_ordinal", Json::Int(i128::from(lot.cost_ordinal))),
                 ("dimensions", plan_dimensions_json(&lot.dimensions)),
+                (
+                    "partition",
+                    Json::Arr(partition(&lot.dimensions).into_iter().map(s).collect()),
+                ),
                 (
                     "side",
                     s(match lot.side {
@@ -142,13 +194,7 @@ pub(crate) fn render(
             ("lots", Json::Arr(lots)),
             ("disposal_plan", disposal_plan.unwrap_or(Json::Null)),
         ],
-        &format!(
-            "lots for {} ({}) at {}: {} lot(s)",
-            report.account_code,
-            report.account_name,
-            report.known_at.0,
-            report.lots.len()
-        ),
+        &listing,
         certificate,
     );
     Ok(())

@@ -5,14 +5,17 @@
 //! `"dimensions": {"cost_center": "CC10"}`. The kernel checks each tagged
 //! value exists in its dimension and is effective on the entry's date.
 
-use fa::TrialBalanceSelection;
+use std::collections::BTreeMap;
+
 use fa::dimension::{
     DimensionCloseSpec, DimensionConstraintSpec, DimensionRequirementSpec, DimensionValueRow,
     DimensionValueSpec,
 };
+use fa::{Book, TrialBalanceSelection};
 use fa_model::{Id128, account_vid, dimension_kind, dimension_value_vid};
+use fa_policy::Capability;
 use fa_time::DateDay;
-use fgdb_types::VId;
+use fgdb_types::{CommitSeq, VId};
 
 use crate::args::Args;
 use crate::cli::{
@@ -39,6 +42,31 @@ pub(crate) fn code_of(id: u32) -> &'static str {
         fa_model::PARTY_DIMENSION => fa_model::PARTY_DIMENSION_CODE,
         other => fa_model::dimension_kind_of(other).map_or("unregistered", |kind| kind.code),
     }
+}
+
+/// The codes behind the dimension values a report holds as ids: those of the
+/// registered dimensions and of the book's legal entities. A caller who may
+/// not list them gets none, and still sees the ids.
+pub(crate) fn value_codes(
+    book: &Book,
+    capability: &Capability,
+    known_at: CommitSeq,
+) -> Result<BTreeMap<(u32, VId), String>, Fail> {
+    let Ok((_, values, _)) = book.dimension_values(Some(known_at), capability)? else {
+        return Ok(BTreeMap::new());
+    };
+    let mut codes: BTreeMap<_, _> = values
+        .into_iter()
+        .map(|row| ((row.dimension_id, row.vid), row.spec.code))
+        .collect();
+    if let Ok(spec) = book.spec(capability)? {
+        let book_id = book.context().book_id;
+        codes.extend(spec.entities.into_iter().map(|entity| {
+            let value = fa_model::entity_value_vid(book_id, &entity.code);
+            ((fa_model::LEGAL_ENTITY_DIMENSION, value), entity.code)
+        }));
+    }
+    Ok(codes)
 }
 
 pub(crate) fn dimension_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {

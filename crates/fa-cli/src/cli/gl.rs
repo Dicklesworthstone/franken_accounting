@@ -2712,7 +2712,14 @@ pub(super) fn gl_cmd(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
                 _ => None,
             };
             let digest = artifact.as_ref().map(|artifact| hex(artifact.digest()));
-            crate::lots::render(out, &book, &report, disposal_plan, digest.as_deref())?;
+            crate::lots::render(
+                out,
+                &book,
+                &capability,
+                &report,
+                disposal_plan,
+                digest.as_deref(),
+            )?;
             if let (Some(artifact), Some((bytes, retained)), Some(expected)) =
                 (artifact.as_ref(), retained, expected.as_ref())
             {
