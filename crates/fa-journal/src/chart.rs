@@ -1101,6 +1101,35 @@ fn decode_promote_to_summary(payload: &[u8]) -> Result<(String, DateDay), Decode
     Ok((code, promotion_date))
 }
 
+/// The account that opening it by itself (schema change 2) adds, with the row
+/// that control writes at `recorded_at`. `None` for every other control; a
+/// chart install (1) declares its accounts in one body of its own.
+pub fn opened_account(
+    book: Id128,
+    control: &ControlPayload,
+    recorded_at: CommitSeq,
+) -> Result<Option<AccountRow>, KernelError> {
+    let ControlPayload::SchemaChange {
+        kind: 2,
+        canonical_bytes,
+    } = control
+    else {
+        return Ok(None);
+    };
+    let (spec, _, _) = decode_open_account(canonical_bytes)
+        .map_err(|error| corrupt(format!("schema change 2: {error}")))?;
+    let mut accounts = BTreeMap::new();
+    let vid = insert_account_spec(
+        book,
+        recorded_at,
+        recorded_at,
+        spec,
+        &mut accounts,
+        &mut BTreeMap::new(),
+    )?;
+    Ok(accounts.remove(&vid))
+}
+
 /// The existing account a schema control gives a new row: by closing it (3),
 /// promoting it (4), making it a native subledger's control account (15) or
 /// changing its balance limit (33). `None` when it rewrites no account.

@@ -847,6 +847,105 @@ fn statement_status_accepts_later_dimension_constraint_control() {
 }
 
 #[test]
+fn accounts_added_later_supersede_a_statement_unless_their_rows_are_forged() {
+    // Two accounts are opened after the statement is certified, and the first
+    // is closed again. A row changed behind the journal's back is found both
+    // for the account that a control rewrote and for the untouched one.
+    for (forged, finding) in [
+        (
+            "1100",
+            "account `1100` differs from its immutable declaration",
+        ),
+        ("1200", "does not bind account `1200`"),
+    ] {
+        let mut h = Harness::new(SymbolTable::compiled().digest().0);
+        h.populate();
+        let cx = h.cx();
+        let schema = cap(&["schema_change"]);
+        let certified = h
+            .book
+            .certify_report(
+                &cx,
+                crate::ReportSelection::Statement(Box::new(crate::StatementSelection {
+                    definition: crate::StatementDefinition::embedded("balance-sheet").unwrap(),
+                    periods: vec![PERIOD.into()],
+                    comparative: Vec::new(),
+                })),
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let mut opened = Vec::new();
+        for code in ["1100", "1200"] {
+            let account = AccountSpec {
+                code: code.into(),
+                name: code.into(),
+                account_type: AccountType::ASSET.0,
+                normal_balance: 0,
+                is_leaf: true,
+                unit_policy: UnitPolicy::AnyCurrency,
+                parent_code: None,
+                limit: None,
+            };
+            let recorded = h
+                .runtime
+                .block_on(h.book.open_account(
+                    &cx,
+                    &account,
+                    day(),
+                    None,
+                    PRINCIPAL,
+                    day(),
+                    code.as_bytes(),
+                    &schema,
+                ))
+                .unwrap()
+                .unwrap();
+            opened.push(recorded.control_entry);
+        }
+        h.runtime
+            .block_on(h.book.close_account(
+                &cx,
+                "1100",
+                DateDay::from_ymd(2026, 1, 20).unwrap(),
+                PRINCIPAL,
+                day(),
+                b"close-1100",
+                &schema,
+            ))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            h.book
+                .certificate_status(&cx, &certified.certificate)
+                .unwrap()
+                .unwrap(),
+            super::CertificateStatus::SupersededBy {
+                checked_at: h.head(),
+                later_entries: opened,
+                cases: Vec::new(),
+            }
+        );
+
+        let mut batch = WriteBatch::new(relation::IN_BOOK);
+        batch.set_vertex_property(
+            account_vid(BOOK, forged),
+            property::NAME,
+            Some(fa_journal::rows::scalar_text("forged name", "Forged").unwrap()),
+        );
+        h.runtime
+            .block_on(h.book.db.write(&cx.commit(), batch))
+            .unwrap();
+        let answer = match h.book.certificate_status(&cx, &certified.certificate) {
+            Ok(Ok(status)) => panic!("{forged}: {status:?}"),
+            Ok(Err(refusal)) => refusal.message,
+            Err(error) => error.to_string(),
+        };
+        assert!(answer.contains(finding), "{forged}: {answer}");
+    }
+}
+
+#[test]
 fn certified_read_row_and_record_budgets_refuse_at_exact_boundaries_and_never_exit_five() {
     use fgdb::QueryResult;
     use fgdb_gql::{GqlParameters, GqlQueryPolicy};

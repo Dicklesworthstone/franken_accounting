@@ -3146,6 +3146,18 @@ pub(crate) fn status<V: Vfs + Clone>(
             Entry::decode(&leaf.payload).map_err(fa_journal::KernelError::from)?,
         );
     }
+    // A close, a promotion, a native subledger or a new balance limit gives an
+    // account another row.
+    let mut rewriting = BTreeMap::new();
+    for leaf in &journal.leaves {
+        if leaf.envelope.commit_seq > certificate.known_at
+            && let Some(control) = &entries[&leaf.vid].proposal.control
+            && let Some(account) = fa_journal::chart::rewritten_account(book.book_id, control)?
+        {
+            rewriting.insert(leaf.vid, account);
+        }
+    }
+    let rewritten: BTreeSet<VId> = rewriting.values().copied().collect();
     let (additional_report, chart_entries) = match statement_chart_additions(
         db,
         &query,
@@ -3154,6 +3166,7 @@ pub(crate) fn status<V: Vfs + Clone>(
         &report,
         &journal,
         &entries,
+        &rewritten,
     )? {
         Ok(additions) => additions,
         Err(refusal) => return Ok(Err(refusal)),
@@ -3201,19 +3214,9 @@ pub(crate) fn status<V: Vfs + Clone>(
         .as_ref()
         .or(dimension_report.as_ref())
         .unwrap_or(&report);
-    // A close, a promotion, a native subledger or a new balance limit gives an
-    // account another row. A report that prints what changed is superseded by
-    // that control, once the journaled chart accounts for the row at the head.
-    let mut rewriting = BTreeMap::new();
-    for leaf in &journal.leaves {
-        if leaf.envelope.commit_seq > certificate.known_at
-            && let Some(control) = &entries[&leaf.vid].proposal.control
-            && let Some(account) = fa_journal::chart::rewritten_account(book.book_id, control)?
-        {
-            rewriting.insert(leaf.vid, account);
-        }
-    }
-    let rewritten = rewriting.values().copied().collect();
+    // A report that prints what an account's new row changed is superseded by
+    // the control that wrote it, once the journaled chart accounts for the row
+    // at the head.
     let changed = match changed_account_metadata(db, &query, relevance_report, &rewritten, head)? {
         Ok(changed) => changed,
         Err(refusal) => return Ok(Err(refusal)),
@@ -3337,8 +3340,11 @@ pub(crate) fn status<V: Vfs + Clone>(
 
 /// Extend only the account-membership view used for later-entry relevance.
 /// The historical output remains untouched for replay and exact comparison.
-/// A chart install is relevant even when its new covered leaves have no legs:
-/// the statement's mandatory partition records those zero accounts too.
+/// An account imported or opened later is relevant even when it is a covered
+/// leaf without legs: the statement's mandatory partition records those zero
+/// accounts too. `rewritten` are the accounts that a later control gave
+/// another row.
+#[allow(clippy::too_many_arguments)]
 fn statement_chart_additions<V: Vfs + Clone>(
     db: &Database<V>,
     cx: &QueryCx,
@@ -3347,6 +3353,7 @@ fn statement_chart_additions<V: Vfs + Clone>(
     report: &ReportOutput,
     journal: &Journal,
     entries: &BTreeMap<VId, Entry>,
+    rewritten: &BTreeSet<VId>,
 ) -> Outcome<(Option<ReportOutput>, BTreeSet<VId>)> {
     type Wrap = fn(Box<fa_statements::Statement>) -> ReportOutput;
     let (partition, statement, wrap, is_native_statement): (
@@ -3407,13 +3414,33 @@ fn statement_chart_additions<V: Vfs + Clone>(
         {
             continue;
         }
-        let canonical_bytes = match &entry.proposal.control {
+        let added_at = leaf.envelope.commit_seq;
+        let declared: Vec<AccountRow> = match &entry.proposal.control {
             Some(ControlPayload::SchemaChange {
                 kind: 1,
                 canonical_bytes,
-            }) => canonical_bytes,
+            }) => match statement_chart_accounts(canonical_bytes, book.book_id, added_at) {
+                Ok(accounts) => accounts,
+                Err(error) => {
+                    return Ok(Err(invalid(format!(
+                        "chart install {:032x} does not decode canonically: {error}",
+                        leaf.vid.0
+                    ))));
+                }
+            },
+            Some(control @ ControlPayload::SchemaChange { kind: 2, .. }) => {
+                match fa_journal::chart::opened_account(book.book_id, control, added_at) {
+                    Ok(account) => account.into_iter().collect(),
+                    Err(error) => {
+                        return Ok(Err(invalid(format!(
+                            "account opening {:032x} does not decode: {error}",
+                            leaf.vid.0
+                        ))));
+                    }
+                }
+            }
             Some(ControlPayload::SchemaChange {
-                kind: 2..=11 | fa_model::deposit::SCHEMA_CHANGE_RECORD_DEPOSIT_PROFILE,
+                kind: 3..=11 | fa_model::deposit::SCHEMA_CHANGE_RECORD_DEPOSIT_PROFILE,
                 ..
             }) => continue,
             Some(ControlPayload::SchemaChange {
@@ -3478,17 +3505,6 @@ fn statement_chart_additions<V: Vfs + Clone>(
                 return Ok(Err(invalid("chart install lacks its recorded chart body")));
             }
         };
-        let declared =
-            match statement_chart_accounts(canonical_bytes, book.book_id, leaf.envelope.commit_seq)
-            {
-                Ok(accounts) => accounts,
-                Err(error) => {
-                    return Ok(Err(invalid(format!(
-                        "chart install {:032x} does not decode canonically: {error}",
-                        leaf.vid.0
-                    ))));
-                }
-            };
         let mut accounts = Vec::new();
         for account in declared {
             cx.checkpoint().map_err(BookError::Context)?;
@@ -3502,15 +3518,21 @@ fn statement_chart_additions<V: Vfs + Clone>(
                     leaf.vid.0, account.code
                 ))));
             }
-            // Both snapshots must retain the declared identity and metadata;
-            // a coincident SchemaChange cannot excuse an unrelated row edit.
-            for at in [leaf.envelope.commit_seq, journal.through_seq] {
+            // The control wrote the declared row, and the head still has it
+            // unless a later control rewrote this account; a coincident
+            // SchemaChange cannot excuse an unrelated row edit.
+            let unchanged_through = if rewritten.contains(&account.vid) {
+                added_at
+            } else {
+                journal.through_seq
+            };
+            for at in [added_at, unchanged_through] {
                 let row = db
                     .vertex_at(account.vid, at)
                     .map_err(fa_journal::KernelError::from)?;
                 let agrees = row.as_ref().is_some_and(|row| {
                     row.labels.contains(&label::ACCOUNT)
-                        && row.created_at == leaf.envelope.commit_seq
+                        && row.created_at == added_at
                         && bytes(row, property::BOOK_ID, "chart account book")
                             .is_ok_and(|id| id == book.book_id.0)
                         && AccountRow::decode(row).is_ok_and(|actual| actual == account)
@@ -3560,6 +3582,13 @@ fn statement_chart_additions<V: Vfs + Clone>(
     }
     if additions.is_empty() {
         return Ok(Ok((None, chart_entries)));
+    }
+    if additions
+        .iter()
+        .any(|mapping| rewritten.contains(&VId(mapping.account.id)))
+    {
+        // The chart replay checks the row an added account has at the head.
+        fa_journal::chart::read_at(db, book, journal.through_seq)?;
     }
     let mut augmented = statement.clone();
     augmented.mappings.extend(additions);

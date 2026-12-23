@@ -225,6 +225,93 @@ fn a_later_lot_policy_leaves_a_retained_statement_current() {
     assert_eq!(text(data(&status[0]), "status"), "SupersededBy");
 }
 
+/// Opening an account used to end this check with exit 8 ("current report
+/// changed outside later contributing entries"), and so did closing an
+/// account that a later import had added.
+#[test]
+fn a_statement_stays_checkable_after_accounts_are_opened_imported_and_closed() {
+    let fixture = Fixture::new();
+    let certify = |statement: &str| {
+        let events = ok(
+            &fixture.book,
+            &["statement", statement, "--for", "FY2026-P03", "--certify"],
+        );
+        let certificate = events
+            .iter()
+            .find(|event| text(event, "event") == "report_certificate")
+            .unwrap();
+        text(data(certificate), "oid").to_string()
+    };
+    // The status, and the later entries it names.
+    let status = |oid: &str| {
+        let events = ok(&fixture.book, &["certificate", "status", oid]);
+        let status = data(&events[0]);
+        let later: Vec<String> = array(status, "later_entries")
+            .iter()
+            .map(|entry| entry.as_str().unwrap().to_string())
+            .collect();
+        (text(status, "status").to_string(), later)
+    };
+    let current = ("Current".to_string(), Vec::new());
+    let superseded = |by: &[&String]| {
+        let by: Vec<String> = by.iter().map(|entry| (*entry).clone()).collect();
+        ("SupersededBy".to_string(), by)
+    };
+    let file = |name: &str, body: &str| {
+        let path = fixture.dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    // The control entry of an account opened, closed or promoted.
+    let chart = |args: &[&str]| {
+        let events = ok(&fixture.book, &[&["chart"], args].concat());
+        let recorded = events
+            .iter()
+            .find(|event| text(event, "event") == "account_lifecycle")
+            .unwrap();
+        text(data(recorded), "control_entry").to_string()
+    };
+    let (income, sheet) = (certify("income-statement"), certify("balance-sheet"));
+    assert_eq!(status(&income), current);
+    assert_eq!(status(&sheet), current);
+
+    let deposits = file(
+        "deposits.json",
+        r#"{"code":"1200","name":"Deposits","type":"Asset","unit":"USD"}"#,
+    );
+    let deposits = chart(&["open", &deposits, "--opened", "2026-03-01"]);
+    assert_eq!(status(&income), current, "no asset is on this statement");
+    assert_eq!(status(&sheet), superseded(&[&deposits]));
+
+    let postage = file(
+        "postage.json",
+        r#"{"code":"6200","name":"Postage","type":"Expense","unit":"USD"}"#,
+    );
+    let postage = chart(&["open", &postage, "--opened", "2026-03-01"]);
+    assert_eq!(status(&income), superseded(&[&postage]));
+    assert_eq!(status(&sheet), superseded(&[&deposits, &postage]));
+
+    let fees = file(
+        "fees.json",
+        r#"{"accounts":[{"code":"6300","name":"Fees","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&fixture.book, &["chart", "import", &fees]);
+    let (name, imported) = status(&income);
+    assert_eq!((name.as_str(), imported.len()), ("SupersededBy", 2));
+    assert_eq!(imported[0], postage);
+
+    // A statement prints no end date, so a closing adds nothing to the answer.
+    chart(&["close", "6300", "--on", "2026-03-21"]);
+    assert_eq!(status(&income), superseded(&[&postage, &imported[1]]));
+    // It does print whether an account takes postings.
+    let promoted = chart(&["promote", "6200", "--on", "2026-03-21"]);
+    assert_eq!(
+        status(&income),
+        superseded(&[&postage, &imported[1], &promoted])
+    );
+    assert_eq!(status(&certify("income-statement")), current);
+}
+
 #[test]
 fn equity_roll_forward_shows_prior_period_adjustments_and_ties() {
     let dir = temporary();
