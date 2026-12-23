@@ -25,6 +25,10 @@ use fgdb::MemVfs;
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, VId};
 
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKeyAsync;
+
 const BOOK: Id128 = Id128([0xBC; 16]);
 const PRINCIPAL: VId = VId(7);
 fn account(code: &str) -> VId {
@@ -120,6 +124,7 @@ impl Harness {
                 .unwrap()
                 .unwrap();
         }
+        runtime.block_on(book.hold_key_of(&cx, approve_cap().holder()));
         Self {
             runtime,
             root,
@@ -293,7 +298,7 @@ impl Harness {
         } = self;
         drop(book);
         let cx = PurposeContexts::narrow_runtime_root(&root);
-        let book = runtime
+        let mut book = runtime
             .block_on(AsyncBook::open_with_vfs(
                 &cx,
                 vfs.clone(),
@@ -302,6 +307,7 @@ impl Harness {
                 Entropy::deterministic(189),
             ))
             .unwrap();
+        book.sign_with_principal_key(signed_approval::signing_key(approve_cap().holder()));
         Self {
             runtime,
             root,
@@ -482,15 +488,15 @@ fn restored_handoff_keeps_scope_holder_expiry_operations_and_amount_ceilings() {
         approve_cap().expiring_at(at),
         approve_cap().with_ceiling(h.usd, 99).unwrap(),
     ] {
-        assert!(
-            h.runtime
-                .block_on(
-                    h.book
-                        .approve_balance_allocation(&cx, &review, digest, &denied)
-                )
-                .unwrap()
-                .is_err()
-        );
+        let refused = h
+            .runtime
+            .block_on(
+                h.book
+                    .approve_balance_allocation(&cx, &review, digest, &denied),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_ne!(refused.code, code::APPROVAL_SIGNATURE, "{refused}");
         assert_eq!(h.head(), at);
     }
     // The approver has no Post grant and still can approve the selected source.

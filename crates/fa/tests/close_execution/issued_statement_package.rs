@@ -33,7 +33,7 @@ fn activate(
         .into_iter()
         .map(|principal| {
             f.book
-                .approve(cap(principal, &["approve"]), digest)
+                .approve_with_key(cap(principal, &["approve"]), digest)
                 .unwrap()
                 .unwrap()
                 .approval()
@@ -92,7 +92,7 @@ fn issue_custom(
     let digest = plan.proposal_digest(f.book.context()).unwrap();
     let approval = f
         .book
-        .approve(cap(CLOSER, &["approve"]), digest)
+        .approve_with_key(cap(CLOSER, &["approve"]), digest)
         .unwrap()
         .unwrap()
         .approval();

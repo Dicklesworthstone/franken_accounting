@@ -27,6 +27,10 @@ use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb_crypto::Hasher;
 use fgdb_types::VId;
 
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKey;
+
 const PREPARER: VId = VId(10);
 const APPROVER_A: VId = VId(20);
 const APPROVER_B: VId = VId(30);
@@ -265,12 +269,12 @@ fn activate_policy(
         .expect("rule-change capability admitted");
     let digest = proposal.proposal_digest().unwrap();
     let app_a = book
-        .approve(full_human(APPROVER_A), digest)
+        .approve_with_key(full_human(APPROVER_A), digest)
         .unwrap()
         .expect("approver A")
         .approval();
     let app_b = book
-        .approve(full_human(APPROVER_B), digest)
+        .approve_with_key(full_human(APPROVER_B), digest)
         .unwrap()
         .expect("approver B")
         .approval();
@@ -726,7 +730,7 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
     );
     let digest_one = prop_one.proposal_digest().unwrap();
     let app_a = book
-        .approve(full_human(APPROVER_A), digest_one)
+        .approve_with_key(full_human(APPROVER_A), digest_one)
         .unwrap()
         .unwrap()
         .approval();
@@ -754,12 +758,12 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
     );
     let digest_out = prop_outsider.proposal_digest().unwrap();
     let a1 = book
-        .approve(full_human(APPROVER_A), digest_out)
+        .approve_with_key(full_human(APPROVER_A), digest_out)
         .unwrap()
         .unwrap()
         .approval();
     let a2 = book
-        .approve(full_human(APPROVER_B), digest_out)
+        .approve_with_key(full_human(APPROVER_B), digest_out)
         .unwrap()
         .unwrap()
         .approval();
@@ -787,12 +791,12 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
     );
     let digest_md = prop_missing_doc.proposal_digest().unwrap();
     let m1 = book
-        .approve(full_human(APPROVER_A), digest_md)
+        .approve_with_key(full_human(APPROVER_A), digest_md)
         .unwrap()
         .unwrap()
         .approval();
     let m2 = book
-        .approve(full_human(APPROVER_B), digest_md)
+        .approve_with_key(full_human(APPROVER_B), digest_md)
         .unwrap()
         .unwrap()
         .approval();
@@ -823,12 +827,12 @@ fn unattested_by_reference_intake_and_policy_weakening_are_refused() {
     );
     let digest_noop = prop_noop.proposal_digest().unwrap();
     let n1 = book
-        .approve(full_human(APPROVER_A), digest_noop)
+        .approve_with_key(full_human(APPROVER_A), digest_noop)
         .unwrap()
         .unwrap()
         .approval();
     let n2 = book
-        .approve(full_human(APPROVER_B), digest_noop)
+        .approve_with_key(full_human(APPROVER_B), digest_noop)
         .unwrap()
         .unwrap()
         .approval();

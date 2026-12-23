@@ -23,6 +23,12 @@ use fa_policy::{Capability, Op, Profile, possession_digest};
 use fa_time::{DateDay, FiscalCalendar, MonthEndPolicy, PeriodState, PeriodTransition};
 use fgdb_types::{CommitSeq, VId};
 
+// `consolidated_suite` loads this file beside another that uses the fixture.
+#[allow(clippy::duplicate_mod)]
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKey;
+
 const ADMIN: VId = VId(211);
 const PLANNER: VId = VId(212);
 const REVIEWER: VId = VId(213);
@@ -158,7 +164,7 @@ fn create_recurring_lease(
         .unwrap();
     let approved = fixture
         .book
-        .approve(cap(REVIEWER, &["approve"]), plan.proposal_digest().unwrap())
+        .approve_with_key(cap(REVIEWER, &["approve"]), plan.proposal_digest().unwrap())
         .unwrap()
         .unwrap()
         .approval();
@@ -193,9 +199,10 @@ fn close_run_checks_the_recurring_planners_earliest_execution_basis() {
     for can_execute in [false, true] {
         let mut f = Fixture::with_time_zone(None, Some(TimeZonePolicy::Utc));
         open_month(&mut f.book, FEBRUARY);
-        // Approval, schedule creation and the clock tick establish the source.
-        // Opening and review retention advance it by two more publications.
-        let latest_start = CommitSeq(book_head(&f.book).0 + 3);
+        // The reviewer's key, its approval, schedule creation and the clock
+        // tick establish the source. Opening and review retention advance it
+        // by two more publications.
+        let latest_start = CommitSeq(book_head(&f.book).0 + 4);
         let expiry = CommitSeq(latest_start.0 + 2 + u64::from(can_execute));
         let authority = cap(ADMIN, &["read", "post"]).expiring_at(expiry);
         create_recurring_lease(
@@ -289,8 +296,9 @@ fn close_preflight_counts_only_unretained_draft_reviews_before_open() {
             .unwrap();
         f.plan(FIRST, 25, b"fees-with-pending-close-review");
 
-        // Schedule approval, creation and TimeEvidence precede the preflight.
-        let source = CommitSeq(book_head(&f.book).0 + 3);
+        // The reviewer's key, the schedule approval, its creation and
+        // TimeEvidence precede the preflight.
+        let source = CommitSeq(book_head(&f.book).0 + 4);
         let expiry = CommitSeq(source.0 + 3 + u64::from(has_time_to_retain));
         let authority = cap(ADMIN, &["read", "post"]).expiring_at(expiry);
         create_recurring_lease(&mut f, "lease", &authority, day(), day());
@@ -779,7 +787,7 @@ fn terminal_close_rechecks_recurring_cutoff_without_a_recurring_task() {
             let digest = f.book.plan_digest(&plan).unwrap().unwrap();
             vec![
                 f.book
-                    .approve(cap(ADMIN, &["approve"]), digest)
+                    .approve_with_key(cap(ADMIN, &["approve"]), digest)
                     .unwrap()
                     .unwrap()
                     .approval(),
@@ -1804,7 +1812,7 @@ fn activate_close_layout(f: &mut Fixture, version: u32) -> CustomStatementSelect
         .into_iter()
         .map(|principal| {
             f.book
-                .approve(cap(principal, &["approve"]), digest)
+                .approve_with_key(cap(principal, &["approve"]), digest)
                 .unwrap()
                 .unwrap()
                 .approval()
@@ -3754,7 +3762,7 @@ fn reviewed_close_execution_preserves_native_approvals_and_receipt_only_freshnes
     assert_eq!(book_head(&f.book), before);
     let approval = f
         .book
-        .approve(cap(ADMIN, &["approve"]), digest)
+        .approve_with_key(cap(ADMIN, &["approve"]), digest)
         .unwrap()
         .unwrap()
         .approval();

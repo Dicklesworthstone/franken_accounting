@@ -12,6 +12,7 @@ use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb::MemVfs;
 
+use crate::signed_approval::ApproveWithKeyAsync;
 use crate::{BookKeys, Entropy, PostPlan};
 
 const BOOK: Id128 = Id128([0x65; 16]);
@@ -209,7 +210,7 @@ impl Harness {
     fn approve(&mut self, digest: [u8; 32]) -> ApprovalRef {
         let cx = self.cx();
         self.runtime
-            .block_on(self.book.approve(
+            .block_on(self.book.approve_with_key(
                 &cx,
                 Capability::embedded(VId(8), &["approve"]).unwrap(),
                 digest,

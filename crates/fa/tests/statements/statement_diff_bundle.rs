@@ -526,7 +526,7 @@ fn statement_diff_bundle_counts_migration_only_after_finalize_at_each_source_fro
     let digest = fixture.book.plan_digest(&lock).unwrap().unwrap();
     let approval = fixture
         .book
-        .approve(Capability::embedded(VId(8), &["approve"]).unwrap(), digest)
+        .approve_with_key(Capability::embedded(VId(8), &["approve"]).unwrap(), digest)
         .unwrap()
         .unwrap()
         .approval();
@@ -593,7 +593,7 @@ fn statement_diff_bundle_counts_migration_only_after_finalize_at_each_source_fro
         [VId(8), VId(9)]
             .into_iter()
             .map(|principal| {
-                book.approve(
+                book.approve_with_key(
                     Capability::embedded(principal, &["approve"]).unwrap(),
                     digest,
                 )

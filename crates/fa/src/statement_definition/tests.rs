@@ -13,6 +13,7 @@ use fa_statements::{
 use fa_time::FiscalCalendar;
 use fgdb::MemVfs;
 
+use crate::signed_approval::ApproveWithKeyAsync;
 use crate::{BookKeys, Entropy};
 
 #[path = "functional_tests.rs"]
@@ -148,15 +149,10 @@ impl Harness {
     fn approval(&mut self, plan: &StatementDefinitionPlan, principal: VId) -> ApprovalRef {
         let cx = self.cx();
         self.runtime
-            .block_on(fa_journal::policy::record_approval(
-                &mut self.book.db,
+            .block_on(self.book.approve_with_key(
                 &cx,
-                &self.book.context,
-                fa_journal::ApprovalRequest {
-                    capability: cap(principal, &["approve"]),
-                    approved_proposal_digest: plan.proposal_digest().unwrap(),
-                    role: 0,
-                },
+                cap(principal, &["approve"]),
+                plan.proposal_digest().unwrap(),
             ))
             .unwrap()
             .unwrap()
@@ -565,6 +561,41 @@ fn malformed_mappings_are_refused_before_review_and_authority_precedes_chart_obs
             .unwrap()
             .is_err()
     );
+    // The certificate does not record the roles accounts held, so a company
+    // layout by role could not be verified offline (fa-r8zg.36).
+    let mut by_role = definition(1);
+    by_role.lines[0].source = CustomLineSource::AccountSet {
+        expr: fa_statements::custom::AccountSetExpr::AccountRoles(vec!["cash".into()]),
+        sign: fa_statements::Sign::Credit,
+    };
+    let linted = harness
+        .book
+        .lint_statement_definition(
+            &harness.cx(),
+            &cap(PREPARER, &["read"]),
+            &by_role,
+            harness.head(),
+        )
+        .unwrap()
+        .unwrap_err();
+    let planned = harness
+        .book
+        .plan_statement_definition(
+            &harness.cx(),
+            &cap(PREPARER, &["rule_change"]),
+            by_role,
+            day(1),
+            b"by-role",
+        )
+        .unwrap()
+        .unwrap_err();
+    for refusal in [linted, planned] {
+        assert!(
+            refusal.message.contains("places accounts by role"),
+            "{}",
+            refusal.message
+        );
+    }
 
     let cx = harness.cx();
     let mut damage = WriteBatch::new(relation::IN_BOOK);

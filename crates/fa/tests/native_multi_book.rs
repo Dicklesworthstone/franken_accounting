@@ -18,6 +18,12 @@ use fa_statements::Statement;
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb_types::{CommitSeq, VId};
 
+// `consolidated_suite` loads this file beside another that uses the fixture.
+#[allow(clippy::duplicate_mod)]
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKey;
+
 const PRINCIPAL: VId = VId(0x7654);
 const PERIOD: &str = "FY2026-P01";
 
@@ -258,7 +264,7 @@ impl Ledger {
         let approvals = if approved {
             vec![
                 self.book
-                    .approve_entry(
+                    .approve_entry_with_key(
                         Capability::embedded(VId(PRINCIPAL.0 + 1), &["approve"]).unwrap(),
                         &proposal,
                     )
@@ -1112,7 +1118,7 @@ fn group_adjustment_approval_cannot_authorize_a_changed_proposal() {
     let approval = fixture
         .group
         .book
-        .approve_entry(
+        .approve_entry_with_key(
             Capability::embedded(VId(PRINCIPAL.0 + 1), &["approve"]).unwrap(),
             &proposal,
         )
@@ -1806,7 +1812,7 @@ fn statement_approval_binds_the_verified_workpaper_both_journals_and_review_comm
     assert!(plan.certificate.is_none());
     assert_eq!(book_head(group), review.recorded_at);
     let own = group
-        .approve(capability(&["approve"]), plan.proposal_digest.0)
+        .approve_with_key(capability(&["approve"]), plan.proposal_digest.0)
         .unwrap()
         .unwrap()
         .approval();
@@ -1824,7 +1830,7 @@ fn statement_approval_binds_the_verified_workpaper_both_journals_and_review_comm
             .is_err()
     );
     let authorized = group
-        .approve(controller.clone(), plan.proposal_digest.0)
+        .approve_with_key(controller.clone(), plan.proposal_digest.0)
         .unwrap()
         .unwrap();
     let approval = authorized.approval().approval_vid;
@@ -1866,7 +1872,10 @@ fn statement_approval_binds_the_verified_workpaper_both_journals_and_review_comm
     );
     assert_eq!(book_head(group), authorized.recorded_at());
     // Unrelated activity after approval cannot restamp the original selection.
-    let later = group.approve(controller, [99; 32]).unwrap().unwrap();
+    let later = group
+        .approve_with_key(controller, [99; 32])
+        .unwrap()
+        .unwrap();
     let replayed = group
         .certify_member_books(
             &producer,

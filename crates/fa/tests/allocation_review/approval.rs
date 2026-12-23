@@ -1,4 +1,5 @@
 use super::*;
+use crate::signed_approval::ApproveWithKey;
 
 #[test]
 fn approver_only_authority_records_the_proposal_digest_and_retries_idempotently() {
@@ -95,15 +96,15 @@ fn self_approval_wrong_digest_expiry_scope_profile_and_ceilings_refuse_without_w
         )
         .unwrap(),
     ] {
-        assert!(
-            h.runtime
-                .block_on(
-                    h.book
-                        .approve_allocation_review(&cx, &review, digest, &denied)
-                )
-                .unwrap()
-                .is_err()
-        );
+        let refused = h
+            .runtime
+            .block_on(
+                h.book
+                    .approve_allocation_review(&cx, &review, digest, &denied),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_ne!(refused.code, code::APPROVAL_SIGNATURE, "{refused}");
         assert_eq!(h.head(), at);
     }
 }
@@ -328,6 +329,7 @@ fn approval_after_restart_uses_original_ciphertext_and_current_authority() {
             Entropy::deterministic(182),
         ))
         .unwrap();
+    book.sign_with_principal_key(signed_approval::signing_key(approver().holder()));
     let restored = AllocationReview::decode(&bytes).unwrap();
     let approval = runtime
         .block_on(book.approve_allocation_review(&cx, &restored, digest, &approver()))
@@ -531,6 +533,7 @@ fn synchronous_book_completes_the_same_review_approval_and_native_plan_workflow(
     let review = AllocationReview::new(basis, template).unwrap();
     let digest = review.digest().unwrap();
     let read_cap = Capability::embedded(AUTHOR, &["read"]).unwrap();
+    book.hold_key_of(approver().holder());
     let at = book.head(&read_cap).unwrap().unwrap();
     assert!(
         book.approve_allocation_review(&review, [0; 32], &approver())

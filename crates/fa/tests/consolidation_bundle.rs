@@ -1607,14 +1607,14 @@ fn consolidation_certificates_replay_and_status_across_add_unit_and_version_unit
         .book
         .version_unit(
             &fa::VersionUnitRequest {
-                code: "USD".into(),
-                new_scale: 4,
+                code: "XAU".into(),
+                new_scale: 8,
                 effective_from: DateDay::from_ymd(2026, 4, 1).unwrap(),
                 rounding_default: None,
                 law: fa::ScaleConversionLaw::ExactPowerOfTen,
             },
             PRINCIPAL,
-            b"consol-version-usd",
+            b"consol-version-xau",
             None,
             &schema_cap,
         )

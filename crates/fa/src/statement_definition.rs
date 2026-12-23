@@ -305,10 +305,19 @@ pub(crate) fn accounts_and_basis<V: Vfs + Clone>(
     ))
 }
 
+/// A company layout's certificate records the chart but not the roles its
+/// accounts held, so a layout that places accounts by role could not be
+/// verified from the certificate and is refused.
 fn lint(
     definition: &CustomStatementDefinition,
     accounts: &[Account],
 ) -> Result<StatementLintReport, Refusal> {
+    if definition.places_by_role() {
+        return Err(invalid(format!(
+            "`{}` places accounts by role (AccountRoles), and a statement certificate does not record roles, so nobody could verify the statement offline; select accounts with AccountTypes, AccountCodes, AccountCodePrefixes or TypedAccountCodes",
+            definition.name
+        )));
+    }
     lint_custom_statement_definition(definition, accounts)
         .map_err(|error| invalid(error.to_string()))
 }
@@ -318,12 +327,17 @@ fn require_clean(report: &StatementLintReport) -> Result<(), Refusal> {
         return Ok(());
     }
     Err(invalid(format!(
-        "definition does not partition the chart: unmapped={:?}; multiply_mapped={:?}; unknown={:?}; summary={:?}; outside_coverage={:?}",
+        "definition does not partition the chart: unmapped={:?}; multiply_mapped={:?}; unknown={:?}; summary={:?}; outside_coverage={:?}; wrong_type={:?}",
         report.unmapped_leaves,
         report.multiply_mapped_leaves,
         report.unknown_referenced_codes,
         report.summary_referenced_codes,
-        report.outside_coverage_codes
+        report.outside_coverage_codes,
+        report
+            .mismatched_type_codes
+            .iter()
+            .map(|mismatch| mismatch.code.as_str())
+            .collect::<Vec<_>>()
     )))
 }
 

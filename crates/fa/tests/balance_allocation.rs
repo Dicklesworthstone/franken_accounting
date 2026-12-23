@@ -22,6 +22,10 @@ use fgdb::MemVfs;
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, VId};
 
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKeyAsync;
+
 const BOOK: Id128 = Id128([0xBA; 16]);
 const PRINCIPAL: VId = VId(7);
 fn account(code: &str) -> VId {
@@ -121,6 +125,7 @@ impl Harness {
                 .unwrap()
                 .unwrap();
         }
+        runtime.block_on(book.hold_key_of(&cx, approver().holder()));
         Self {
             runtime,
             root,
@@ -763,19 +768,19 @@ fn source_approval_enforces_read_approve_separation_expiry_scope_and_ceilings() 
         approver().with_ceiling(h.usd, 99).unwrap(),
     ];
     for authority in denied {
-        assert!(
-            h.runtime
-                .block_on(h.book.approve_balance_allocation_review(
-                    &cx,
-                    prepared.request(),
-                    prepared.source_digest(),
-                    &review,
-                    review.digest().unwrap(),
-                    &authority,
-                ))
-                .unwrap()
-                .is_err()
-        );
+        let refused = h
+            .runtime
+            .block_on(h.book.approve_balance_allocation_review(
+                &cx,
+                prepared.request(),
+                prepared.source_digest(),
+                &review,
+                review.digest().unwrap(),
+                &authority,
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_ne!(refused.code, code::APPROVAL_SIGNATURE, "{refused}");
         assert_eq!(h.head(), at);
     }
 }
@@ -937,6 +942,7 @@ fn source_approval_survives_reopen_and_retries_without_a_second_publication() {
             Entropy::deterministic(187),
         ))
         .unwrap();
+    book.sign_with_principal_key(signed_approval::signing_key(approver().holder()));
     let retry = runtime
         .block_on(book.approve_balance_allocation_review(
             &cx,

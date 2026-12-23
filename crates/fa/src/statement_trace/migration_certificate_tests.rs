@@ -2,6 +2,7 @@
 //! The signed prefix contains both finalized and abandoned runs; its later
 //! records cannot change either a staged historical trace or a saved report.
 use super::*;
+use crate::signed_approval::ApproveWithKeyAsync;
 use fa_journal::{
     Document, PostRequest, Posted, RunBody, RunControlRequest, RunControlled, RunMode,
     TrialBalanceLine,
@@ -59,7 +60,7 @@ fn approvals(h: &mut Harness, proposal: &EntryPayload) -> Vec<ApprovalRef> {
         .into_iter()
         .map(|principal| {
             h.runtime
-                .block_on(h.book.approve(
+                .block_on(h.book.approve_with_key(
                     &cx,
                     Capability::embedded(principal, &["approve"]).unwrap(),
                     digest,
@@ -459,4 +460,69 @@ fn migration_statement_trace_real_bundle_refuses_resealed_attribution_and_unpinn
         .is_err()
     );
     assert!(verify_report_expected(&produced.bundle.bytes, &[key], None, None, None).is_err());
+}
+
+/// A key control's entry lives at the slot of its generation, not at its
+/// idempotency key's identity. Every approver registers a key (fa-z46b), so
+/// ordinary traces cross these publications.
+#[test]
+fn a_trace_across_a_key_registration_and_retirement_verifies_offline() {
+    let mut h = Harness::in_book_with_opening_date(Id128([0x75; 16]), None);
+    let before = h.head();
+    let holder = VId(2);
+    let authority = Capability::embedded(holder, &["approve"]).unwrap();
+    let key = crate::signed_approval::signing_key(holder);
+    let cx = h.cx();
+    h.runtime
+        .block_on(h.book.register_principal_key(
+            &cx,
+            authority.clone(),
+            &key,
+            None,
+            day("2026-03-01"),
+            b"approver-key",
+            "Register the approver's key",
+        ))
+        .unwrap()
+        .unwrap();
+    let registered = h.head();
+    h.runtime
+        .block_on(h.book.retire_principal_key(
+            &cx,
+            authority,
+            &key,
+            day("2026-03-02"),
+            b"approver-key-retired",
+            "Retire the approver's key",
+        ))
+        .unwrap()
+        .unwrap();
+    let retired = h.head();
+    let mut request = h.request(before, "balance-sheet");
+    request.comparison.after = Some(retired);
+    let certified = certify(&h, &request);
+    let produced = produce(&mut h, &certified.certificate);
+    let trace = verify(&h, &produced, &certified.certificate)
+        .statement_trace
+        .unwrap();
+    let controls: Vec<_> = trace
+        .publications
+        .iter()
+        .flat_map(|step| &step.entries)
+        .map(|entry| (entry.recorded_at, entry.entry))
+        .collect();
+    let book = h.book.context().book_id;
+    assert_eq!(
+        controls,
+        [
+            (
+                registered.0,
+                fa_journal::principal_key::principal_key_vid(book, holder, 0).0
+            ),
+            (
+                retired.0,
+                fa_journal::principal_key::principal_key_retirement_vid(book, holder, 0).0
+            ),
+        ]
+    );
 }

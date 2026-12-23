@@ -97,6 +97,19 @@ fn issue_for(
     comparative: Vec<String>,
     key: &[u8],
 ) -> (IssuanceRecord, ReportCertificate, Statement) {
+    issue_approved(f, name, audience, comparative, key, |book, digest| {
+        book.approve_with_key(cap(CLOSER, &["approve"]), digest)
+    })
+}
+
+fn issue_approved(
+    f: &mut Fixture,
+    name: &str,
+    audience: IssuedTo,
+    comparative: Vec<String>,
+    key: &[u8],
+    approve: impl FnOnce(&mut Book, [u8; 32]) -> fa::Outcome<fa_journal::Approved>,
+) -> (IssuanceRecord, ReportCertificate, Statement) {
     let certified = f
         .book
         .certify_statement(
@@ -134,12 +147,7 @@ fn issue_for(
         .unwrap()
         .unwrap();
     let digest = plan.proposal_digest(f.book.context()).unwrap();
-    let approval = f
-        .book
-        .approve(cap(CLOSER, &["approve"]), digest)
-        .unwrap()
-        .unwrap()
-        .approval();
+    let approval = approve(&mut f.book, digest).unwrap().unwrap().approval();
     let record = f
         .book
         .issue_statements(&controller, plan, vec![approval])
@@ -1145,7 +1153,14 @@ fn issued_statement_close_stays_current_after_approver_key_rotation() {
         .unwrap();
     f.book
         .sign_with_principal_key(fa::SigningKey::from_seed(&first_seed));
-    let (issuance, _, _) = issue(&mut f);
+    let (issuance, _, _) = issue_approved(
+        &mut f,
+        "income-statement",
+        IssuedTo::Auditor,
+        Vec::new(),
+        b"issued-statement-auditor",
+        |book, digest| book.approve(cap(CLOSER, &["approve"]), digest),
+    );
     let original = f
         .book
         .verify_statement_issuance_checkpoint(PERIOD, 1, None, &closer())
@@ -1238,7 +1253,7 @@ fn unposted_recurring_lifecycle_keeps_an_issued_close_statement_current() {
         .unwrap();
     let approval = f
         .book
-        .approve(cap(CLOSER, &["approve"]), plan.proposal_digest().unwrap())
+        .approve_with_key(cap(CLOSER, &["approve"]), plan.proposal_digest().unwrap())
         .unwrap()
         .unwrap()
         .approval();

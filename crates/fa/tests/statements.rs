@@ -43,6 +43,10 @@ use fa_money::{Amount, Side, UnitId, UnitRegistry};
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKey;
+
 const PRINCIPAL: VId = VId(1);
 const DECEMBER: &str = "FY2025-P12";
 const JANUARY: &str = "FY2026-P01";
@@ -1081,7 +1085,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
     );
     let own = fixture
         .book
-        .approve(
+        .approve_with_key(
             Capability::embedded(PRINCIPAL, &["approve"]).unwrap(),
             digest,
         )
@@ -1137,7 +1141,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
 
     let approval = fixture
         .book
-        .approve(reviewer.clone(), digest)
+        .approve_with_key(reviewer.clone(), digest)
         .unwrap()
         .unwrap()
         .approval();
@@ -1238,7 +1242,7 @@ fn the_first_statement_issuance_pins_as_originally_reported_to_its_certificate()
         let digest = plan.proposal_digest(fixture.book.context()).unwrap();
         let approval = fixture
             .book
-            .approve(reviewer.clone(), digest)
+            .approve_with_key(reviewer.clone(), digest)
             .unwrap()
             .unwrap()
             .approval();
@@ -2260,4 +2264,277 @@ fn post_evolution_trial_balance_and_statement_bundles_verify_offline_with_fa_ver
         )
         .is_err()
     );
+}
+
+/// fa-r8zg.26 (#55488 / #55495): a book that records a dual-controlled
+/// `AccountLimitChange` control (SchemaChange kind 33) replays prior statement
+/// certificates (`crates/fa/src/certificate.rs`) and produces an offline
+/// statement bundle verified by `fa-verify` (`crates/fa-verify/src/report/metadata.rs`).
+#[test]
+fn account_limit_change_kind_33_replays_prior_statement_and_verifies_offline_bundle() {
+    use fa_journal::limit::{
+        AccountLimitChangeRequest, AccountLimitChangeSpec, BalanceLimit, LimitScope,
+        limit_change_digest, limit_change_proposal, record_account_limit_change,
+    };
+
+    let seed = 0x79;
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let directory = std::env::temp_dir().join(format!(
+        "fa-account-limit-kind33-{}-{suffix}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&directory).unwrap();
+
+    let units = UnitRegistry::embedded().unwrap();
+    let usd = units.lookup("USD").unwrap();
+    let book_id = Id128([seed; 16]);
+    let spec = BookSpec {
+        book_id,
+        name: "Account Limit Kind 33 E2E".into(),
+        base_unit: usd,
+        calendar: FiscalCalendar::monthly("statement-calendar", 1, 1).unwrap(),
+        time_zone_policy: None,
+        entities: Vec::new(),
+        opening_date: None,
+    };
+    let mut book = Book::create_dir(
+        &directory,
+        BookKeys::for_development(seed),
+        spec,
+        Entropy::deterministic(u64::from(seed)),
+    )
+    .unwrap();
+    let mut cash_spec = account("1000", "Cash", AccountType::ASSET);
+    cash_spec.unit_policy = UnitPolicy::Single(usd);
+    let chart = [
+        cash_spec,
+        account("2000", "Borrowings", AccountType::LIABILITY),
+        account("3000", "Capital", AccountType::EQUITY),
+        account("4000", "Revenue", AccountType::REVENUE),
+        account("6000", "Operating expense", AccountType::EXPENSE),
+    ];
+    let schema_cap = Capability::embedded(PRINCIPAL, &["schema_change"]).unwrap();
+    book.install_chart(
+        &chart,
+        PRINCIPAL,
+        day(2025, 12, 1),
+        b"limit-k33-chart",
+        &schema_cap,
+    )
+    .unwrap()
+    .unwrap();
+    book.create_periods(2025, PRINCIPAL, &schema_cap)
+        .unwrap()
+        .unwrap();
+    book.create_periods(2026, PRINCIPAL, &schema_cap)
+        .unwrap()
+        .unwrap();
+    let close_cap = Capability::embedded(PRINCIPAL, &["close"]).unwrap();
+    for period in [DECEMBER, JANUARY, FEBRUARY] {
+        book.transition_period(
+            period,
+            PeriodTransition::Open,
+            PRINCIPAL,
+            1,
+            period.as_bytes(),
+            &close_cap,
+        )
+        .unwrap()
+        .unwrap();
+    }
+    let source = Document {
+        book_id,
+        kind: 1,
+        mime: "text/plain".into(),
+        grade: 3,
+        retrieved_by: PRINCIPAL,
+        bytes: b"Invoice supporting cash balance before limit change".to_vec(),
+    };
+    book.add_document(&source).unwrap().unwrap();
+    let ev = source.evidence_ref(1);
+
+    let legs = vec![
+        LegPayload::simple(
+            Side::Debit,
+            account_vid(book_id, "1000"),
+            Amount::new(usd, 10_000),
+        ),
+        LegPayload::simple(
+            Side::Credit,
+            account_vid(book_id, "4000"),
+            Amount::new(usd, 10_000),
+        ),
+    ];
+    let prop = EntryPayload {
+        schema_minor: 0,
+        book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::ORIGINAL,
+        effective_date: day(2026, 1, 15),
+        document_date: None,
+        description: book.seal_text("Jan revenue").unwrap(),
+        effective_period: None,
+        unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+        legs,
+        control: None,
+        base_totals: None,
+        idempotency_key: b"k33-jan-rev".to_vec(),
+        origin: EntryOrigin::Intent {
+            intent_oid: Oid([0x79; 32]),
+            intent_kind: 1,
+        },
+        principal_ref: PRINCIPAL,
+        session_ref: None,
+        evidence: vec![ev],
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        extensions: Vec::new(),
+        tags: Vec::new(),
+    };
+    let post_cap = Capability::embedded(PRINCIPAL, &["post"]).unwrap();
+    book.post(PostRequest {
+        proposal: prop,
+        approvals: Vec::new(),
+        capability: post_cap,
+        plan_certificate: None,
+    })
+    .unwrap()
+    .unwrap();
+
+    // 1. Certify balance sheet BEFORE the AccountLimitChange (kind 33).
+    let read_cap = Capability::embedded(PRINCIPAL, &["read"]).unwrap();
+    let bs_before = book
+        .certify_statement(
+            &read_cap,
+            selection("balance-sheet", FEBRUARY, JANUARY),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    let book_ctx = book.context().clone();
+    let lim_spec = AccountLimitChangeSpec {
+        account: account_vid(book_id, "1000"),
+        old_limit: None,
+        new_limit: Some(BalanceLimit {
+            lower: Some(0),
+            upper: Some(50_000),
+            scope: LimitScope::Lifetime,
+        }),
+        effective_from_period: None,
+        allow_existing_breach: false,
+        reason: "Attach $500 cash cap under dual control".into(),
+    };
+    let desc = fa_model::Erasable::seal(
+        &"Attach $500 cash cap".to_string(),
+        None,
+        &book_ctx.seal_key,
+        [0x7a; 32],
+        [0x7a; 24],
+    );
+    let lim_prop = limit_change_proposal(
+        &book_ctx,
+        &lim_spec,
+        PRINCIPAL,
+        b"k33-limit-change",
+        vec![ev],
+        desc.clone(),
+    )
+    .unwrap();
+    let lim_digest = limit_change_digest(&lim_prop).unwrap();
+    let approver_cap = Capability::embedded(VId(2), &["approve"]).unwrap();
+    let appr = book
+        .approve_with_key(approver_cap, lim_digest)
+        .unwrap()
+        .unwrap()
+        .approval();
+    drop(book);
+
+    // 2. Commit a dual-controlled AccountLimitChange (SchemaChange kind 33) directly
+    //    into the same book store.
+    {
+        let runtime = asupersync::runtime::RuntimeBuilder::new().build().unwrap();
+        let root = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+        let ctx = fgdb_types::context::PurposeContexts::narrow_runtime_root(&root);
+        let db_keys = fgdb::DatabaseKeys::new(
+            [seed; 32],
+            fgdb_types::ids::DatabaseSecurityNamespaceId([seed.wrapping_add(1); 32]),
+            [seed.wrapping_add(2); 32],
+        );
+        let mut db = runtime
+            .block_on(fgdb::Database::open_with_vfs(
+                &ctx.commit(),
+                asupersync::fs::UnixVfs::new(),
+                directory.join("store"),
+                db_keys,
+            ))
+            .unwrap();
+        let author_cap =
+            Capability::embedded(PRINCIPAL, &["read", "post", "schema_change"]).unwrap();
+        runtime
+            .block_on(record_account_limit_change(
+                &mut db,
+                &ctx,
+                &book_ctx,
+                AccountLimitChangeRequest {
+                    spec: lim_spec,
+                    principal: PRINCIPAL,
+                    key: b"k33-limit-change",
+                    description: desc,
+                    evidence: vec![ev],
+                    approvals: vec![appr],
+                    capability: author_cap,
+                },
+            ))
+            .unwrap()
+            .unwrap();
+    }
+
+    // 3. Reopen Book: replay `bs_before` (proves `certificate.rs` recognizes kind 33),
+    //    certify `bs_after`, checkpoint, produce its `.fab` bundle, and verify offline
+    //    with `fa-verify` (proves `metadata.rs` recognizes kind 33)!
+    let mut reopened = Book::open_dir(
+        &directory,
+        BookKeys::for_development(seed),
+        Entropy::deterministic(u64::from(seed)),
+    )
+    .unwrap();
+    assert_eq!(
+        replay(&reopened, &bs_before.certificate),
+        bs_before.statement
+    );
+
+    let bs_after = reopened
+        .certify_statement(
+            &read_cap,
+            selection("balance-sheet", FEBRUARY, JANUARY),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay(&reopened, &bs_after.certificate), bs_after.statement);
+
+    let witness_cap = Capability::embedded(PRINCIPAL, &["read", "produce", "witness"]).unwrap();
+    reopened
+        .checkpoint(PRINCIPAL, &witness_cap)
+        .unwrap()
+        .unwrap();
+    let pk = [reopened.checkpoint_public_key()];
+    let bs_bundle = reopened
+        .produce_report_bundle(PRINCIPAL, &witness_cap, None, &bs_after.certificate)
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let verified = fa_verify::report::verify_report_expected(
+        &bs_bundle.bundle.bytes,
+        &pk,
+        None,
+        Some(&bs_bundle.receipt),
+        Some(&bs_after.certificate.digest),
+    )
+    .expect("offline fa-verify must verify statement bundle containing AccountLimitChange kind 33");
+    assert_eq!(verified.output, bs_after.certificate.output);
 }

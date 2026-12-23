@@ -12,6 +12,8 @@ fn reopened_workflows_refuse_current_authority_before_loading_source_history() {
     let revoked_post = cap().expiring_at(CommitSeq(u64::MAX));
     let revoked_approver = approver().expiring_at(CommitSeq(u64::MAX));
     let cx = h.cx();
+    h.runtime
+        .block_on(h.book.hold_key_of(&cx, approver().holder()));
     for (authority, key) in [
         (&revoked_post, b"revoke-source-poster".as_slice()),
         (&revoked_approver, b"revoke-source-approver".as_slice()),
@@ -72,14 +74,18 @@ fn reopened_workflows_refuse_current_authority_before_loading_source_history() {
         approver().for_periods(&["FY2026-P03"]).unwrap(),
         revoked_approver,
     ] {
-        assert!(
-            h.runtime
-                .block_on(
-                    h.book
-                        .approve_settlement_group_review(&cx, &review, digest, &denied)
-                )
-                .unwrap()
-                .is_err()
+        let refused = h
+            .runtime
+            .block_on(
+                h.book
+                    .approve_settlement_group_review(&cx, &review, digest, &denied),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_ne!(
+            refused.code,
+            fa_journal::refusal::code::APPROVAL_SIGNATURE,
+            "{refused}"
         );
         assert_cold(&h);
         assert_eq!(h.head(), head);
@@ -97,6 +103,8 @@ fn reopened_workflows_refuse_current_authority_before_loading_source_history() {
     // An independent approver must also hydrate a cold book using only Read
     // and Approve. The retained sealed proposal is neither refreshed nor resealed.
     let mut h = h.reopen();
+    h.book
+        .sign_with_principal_key(crate::signed_approval::signing_key(approver().holder()));
     assert_cold(&h);
     let cx = h.cx();
     let approved = h
@@ -129,6 +137,8 @@ fn independent_approver_without_post_authority_records_one_full_proposal_approva
     h.invoice("unrelated", 7);
     let mut h = h.reopen();
     let cx = h.cx();
+    h.runtime
+        .block_on(h.book.hold_key_of(&cx, approver().holder()));
     let head = h.head();
     let review = SettlementGroupReview::decode(&bytes).unwrap();
     let approved = h
@@ -221,14 +231,18 @@ fn authority_scope_amount_expiry_and_separation_fail_without_any_approval_public
         approver().with_ceiling(h.eur, 75).unwrap(),
     ];
     for capability in denied {
-        assert!(
-            h.runtime
-                .block_on(
-                    h.book
-                        .approve_settlement_group_review(&cx, &review, digest, &capability,)
-                )
-                .unwrap()
-                .is_err()
+        let refused = h
+            .runtime
+            .block_on(
+                h.book
+                    .approve_settlement_group_review(&cx, &review, digest, &capability),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_ne!(
+            refused.code,
+            fa_journal::refusal::code::APPROVAL_SIGNATURE,
+            "{refused}"
         );
         assert_eq!(h.head(), head);
     }
@@ -445,6 +459,8 @@ fn approval_never_skips_the_production_kernels_accounting_laws() {
     proposal.legs[0].amount.mantissa = 59;
     proposal.unit_totals = EntryPayload::fold_unit_totals(&proposal.legs).unwrap();
     review.intent = PostIntent::new(proposal, Vec::new()).unwrap();
+    h.runtime
+        .block_on(h.book.hold_key_of(&cx, approver().holder()));
     let approval = h
         .runtime
         .block_on(h.book.approve_settlement_group_review(

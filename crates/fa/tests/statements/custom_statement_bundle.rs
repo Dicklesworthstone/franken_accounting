@@ -47,7 +47,7 @@ fn activate(book: &mut Book, version: u32, effective: DateDay) -> CustomStatemen
     let approvals = [VId(2), VId(3)]
         .into_iter()
         .map(|principal| {
-            book.approve(
+            book.approve_with_key(
                 Capability::embedded(principal, &["approve"]).unwrap(),
                 proposal_digest,
             )

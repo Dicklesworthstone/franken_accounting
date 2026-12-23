@@ -26,6 +26,10 @@ use fa_policy::{Op, Profile};
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb_types::VId;
 
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKey;
+
 const PRINCIPAL: VId = VId(1);
 
 fn book_head(book: &Book) -> fgdb_types::CommitSeq {
@@ -132,7 +136,7 @@ fn issue_original_case_statement(book: &mut Book, period: &str) {
         .unwrap()
         .unwrap();
     let approval = book
-        .approve(
+        .approve_with_key(
             Capability::embedded(VId(9), &["approve"]).unwrap(),
             plan.proposal_digest(book.context()).unwrap(),
         )
@@ -635,7 +639,7 @@ fn a_rehearsed_case_is_approved_under_dual_control() {
     let manifest = book.case_manifest(&restate, 1).unwrap().unwrap();
     let digest = manifest.digest().unwrap();
     let approve = |book: &mut Book, who: u128| {
-        book.approve(
+        book.approve_with_key(
             Capability::embedded(VId(who), &["approve"]).unwrap(),
             digest,
         )
@@ -874,7 +878,7 @@ fn a_prior_period_adjustment_case_posts_its_approved_manifest_once() {
     let plan = manifest.entries[0].plan;
     let digest = manifest.digest().unwrap();
     let approve = |book: &mut Book, who: u128| {
-        book.approve(
+        book.approve_with_key(
             Capability::embedded(VId(who), &["approve"]).unwrap(),
             digest,
         )
@@ -2033,7 +2037,7 @@ fn a_revision_case_revises_a_closed_periods_posting_through_its_post() {
     let plan = manifest.entries[0].plan;
     let digest = manifest.digest().unwrap();
     let approve = |book: &mut Book, who: u128| {
-        book.approve(
+        book.approve_with_key(
             Capability::embedded(VId(who), &["approve"]).unwrap(),
             digest,
         )
@@ -2228,7 +2232,7 @@ fn a_restatement_case_restates_a_locked_periods_posting_under_independent_approv
         .unwrap();
     let lock_digest = book.plan_digest(&lock).unwrap().unwrap();
     let lock_approval = book
-        .approve(
+        .approve_with_key(
             Capability::embedded(VId(9), &["approve"]).unwrap(),
             lock_digest,
         )
@@ -2350,7 +2354,7 @@ fn a_restatement_case_restates_a_locked_periods_posting_under_independent_approv
     let plan = manifest.entries[0].plan;
     let digest = manifest.digest().unwrap();
     let approve = |book: &mut Book, cap: &Capability| {
-        book.approve(cap.clone(), digest)
+        book.approve_with_key(cap.clone(), digest)
             .unwrap()
             .unwrap()
             .approval()
@@ -2553,7 +2557,7 @@ fn a_policy_change_retrospective_case_restates_a_locked_periods_posting_under_in
         .unwrap();
     let lock_digest = book.plan_digest(&lock).unwrap().unwrap();
     let lock_approval = book
-        .approve(
+        .approve_with_key(
             Capability::embedded(VId(9), &["approve"]).unwrap(),
             lock_digest,
         )
@@ -2688,7 +2692,7 @@ fn a_policy_change_retrospective_case_restates_a_locked_periods_posting_under_in
     let plan = manifest.entries[0].plan;
     let digest = manifest.digest().unwrap();
     let approve = |book: &mut Book, cap: &Capability| {
-        book.approve(cap.clone(), digest)
+        book.approve_with_key(cap.clone(), digest)
             .unwrap()
             .unwrap()
             .approval()
@@ -2793,6 +2797,8 @@ fn a_policy_change_retrospective_case_restates_a_locked_periods_posting_under_in
         bytes: b"Note 2: retrospective adoption of ASC 606".to_vec(),
     };
     book.add_document(&note).unwrap().unwrap();
+    // This reviewer registered a key to approve, so its attestation is signed.
+    book.sign_with_principal_key(signed_approval::signing_key(VId(5)));
     book.record_review(
         &Capability::embedded(VId(5), &["approve"]).unwrap(),
         &note.oid(),

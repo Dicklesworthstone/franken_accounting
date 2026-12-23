@@ -1,5 +1,6 @@
 use super::*;
 
+use crate::signed_approval::ApproveWithKeyAsync;
 use crate::{
     CustomStatementDefinition, CustomStatementSelection, CustomStatementTraceRequest,
     PresentationRoundingSpec, StatementDefinition,
@@ -34,15 +35,10 @@ pub(super) fn activate(h: &mut Harness, version: u32) -> CustomStatementSelectio
     for principal in [VId(2), VId(3)] {
         approvals.push(
             h.runtime
-                .block_on(fa_journal::policy::record_approval(
-                    &mut h.book.db,
+                .block_on(h.book.approve_with_key(
                     &cx,
-                    &h.book.context,
-                    fa_journal::ApprovalRequest {
-                        capability: Capability::embedded(principal, &["approve"]).unwrap(),
-                        approved_proposal_digest: plan.proposal_digest().unwrap(),
-                        role: 0,
-                    },
+                    Capability::embedded(principal, &["approve"]).unwrap(),
+                    plan.proposal_digest().unwrap(),
                 ))
                 .unwrap()
                 .unwrap()

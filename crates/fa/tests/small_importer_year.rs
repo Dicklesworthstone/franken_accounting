@@ -71,6 +71,10 @@ use fa_policy::{Capability, Op, Profile};
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb_types::{CommitSeq, VId};
 
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKey;
+
 const ADMIN: VId = VId(301);
 const PREPARER: VId = VId(302);
 const CLOSER: VId = VId(303);
@@ -1755,10 +1759,13 @@ fn run_small_importer_workload(
 
             // Negative control 2: self-approval by CLOSER refuses (SoD requires distinct principal).
             let self_approval = book
-                .approve(cap(CLOSER, &["approve"]), lock_digest)
+                .approve_with_key(cap(CLOSER, &["approve"]), lock_digest)
                 .unwrap()
                 .unwrap()
                 .approval();
+            // CLOSER now holds a registered key, so its later bank
+            // reconciliations are signed as well.
+            book.sign_with_principal_key(signed_approval::signing_key(CLOSER));
             let head_after_self = book_head(&book);
             let self_refused = book
                 .execute_close_run(
@@ -1782,7 +1789,7 @@ fn run_small_importer_workload(
 
         // Independent SECOND_APPROVER approves Lock -> completes the monthly reviewed close!
         let second_approval = book
-            .approve(cap(SECOND_APPROVER, &["approve"]), lock_digest)
+            .approve_with_key(cap(SECOND_APPROVER, &["approve"]), lock_digest)
             .unwrap()
             .unwrap()
             .approval();

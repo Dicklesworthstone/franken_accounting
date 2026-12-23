@@ -47,7 +47,7 @@ fn activate(
     let approvals = [VId(2), VId(3)]
         .into_iter()
         .map(|principal| {
-            book.approve(
+            book.approve_with_key(
                 Capability::embedded(principal, &["approve"]).unwrap(),
                 digest,
             )
@@ -159,7 +159,7 @@ fn issue_source(book: &mut Book, source: ReportCertificate) -> ReportCertificate
         metadata.definition_version
     );
     let approval = book
-        .approve(
+        .approve_with_key(
             Capability::embedded(VId(9), &["approve"]).unwrap(),
             plan.proposal_digest(book.context()).unwrap(),
         )
@@ -376,7 +376,7 @@ fn posted_custom_case(
     let approvals = [VId(2), VId(3)]
         .into_iter()
         .map(|principal| {
-            book.approve(
+            book.approve_with_key(
                 Capability::embedded(principal, &["approve"]).unwrap(),
                 digest,
             )

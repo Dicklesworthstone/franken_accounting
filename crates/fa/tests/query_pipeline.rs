@@ -5,6 +5,9 @@
 
 pub use fa::{Book, BookKeys, Entropy, query};
 
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+
 #[path = "../src/query/pipeline/tests.rs"]
 mod tests;
 

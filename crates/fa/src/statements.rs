@@ -13,10 +13,14 @@ use fa_journal::refusal::{Refusal, exit};
 use fa_journal::rows::{AccountRow, PeriodRow, bytes};
 use fa_model::symbols::{label, property};
 use fa_model::{DecodeError, EncodeError, Id128, Reader, Writer, period_vid};
+use fa_statements::custom::{
+    AccountRoleMap, CustomStatementDefinition, StatementLintReport,
+    lint_custom_statement_definition_with_roles, lint_statement_definition,
+};
 use fa_statements::regulatory::RegulatoryScheduleDefinition;
 use fa_statements::{
-    Account, AccountBalance, Basis, ColumnInput, Statement, StatementDefinition, StatementInput,
-    StatementKind,
+    Account, AccountBalance, Basis, ColumnInput, ExcludedQuantityUnit, Statement,
+    StatementDefinition, StatementInput, StatementKind,
 };
 use fa_time::DateDay;
 use fgdb::Database;
@@ -190,9 +194,9 @@ pub(crate) fn invalid(why: impl Into<String>) -> Refusal {
 }
 
 /// The definitions `fa statement lint` names: the two registered built-ins,
-/// the code-range presets a book can adopt (plan §12.1) and the regulatory
-/// schedules, which map the us-bank-call-report template (plan §12.6,
-/// fa-doa9).
+/// the small-company presets, which place accounts by role (plan §12.1,
+/// fa-r8zg.36), and the regulatory schedules, which list the accounts of the
+/// us-bank-call-report template (plan §12.6, fa-doa9).
 pub const LINTABLE_DEFINITIONS: &[&str] = &[
     "balance-sheet",
     "income-statement",
@@ -203,38 +207,50 @@ pub const LINTABLE_DEFINITIONS: &[&str] = &[
     "fr_y9c_schedule_hc_2026q1",
 ];
 
-/// The named definitions that map accounts by code rather than by type:
-/// the presets and the regulatory schedules.
-fn named_custom(name: &str) -> Option<fa_statements::custom::CustomStatementDefinition> {
-    use fa_statements::custom::CustomStatementDefinition;
+/// The named definitions that map accounts by role or by listed code rather
+/// than by whole type, at their current version. A certificate embeds the
+/// version it was issued under, so an earlier one is never looked up here.
+fn named_custom(name: &str) -> Option<CustomStatementDefinition> {
     Some(match name {
         "us_gaap_small_company_balance_sheet" => {
-            CustomStatementDefinition::us_gaap_small_company_balance_sheet()
+            CustomStatementDefinition::us_gaap_small_company_balance_sheet_v2()
         }
         "us_gaap_small_company_income_statement" => {
-            CustomStatementDefinition::us_gaap_small_company_income_statement()
+            CustomStatementDefinition::us_gaap_small_company_income_statement_v2()
         }
         "ffiec_041_schedule_rc_2026q1" => {
-            RegulatoryScheduleDefinition::ffiec_041_schedule_rc_2026q1().statement_definition
+            RegulatoryScheduleDefinition::ffiec_041_schedule_rc_2026q1_v2().statement_definition
         }
         "ffiec_041_schedule_ri_2026q1" => {
-            RegulatoryScheduleDefinition::ffiec_041_schedule_ri_2026q1().statement_definition
+            RegulatoryScheduleDefinition::ffiec_041_schedule_ri_2026q1_v2().statement_definition
         }
         "fr_y9c_schedule_hc_2026q1" => {
-            RegulatoryScheduleDefinition::fr_y9c_schedule_hc_2026q1().statement_definition
+            RegulatoryScheduleDefinition::fr_y9c_schedule_hc_2026q1_v2().statement_definition
         }
         _ => return None,
     })
 }
 
-/// Lint the named definition against a chart (plan §12.1, FA-INV-04 mapping
-/// partition): covered leaves no line maps or several lines map, and codes a
-/// line names that are unknown, summary or outside the definition's types.
+/// The roles each account holds, as a by-role definition reads them.
+pub(crate) fn role_map(roles: &crate::account_role::AccountRoles) -> AccountRoleMap {
+    let mut held = AccountRoleMap::new();
+    for control in roles.assigned() {
+        held.entry(control.spec.account.0)
+            .or_default()
+            .insert(control.spec.role.clone());
+    }
+    held
+}
+
+/// Lint the named definition against a chart and the roles its accounts hold
+/// (plan §12.1, FA-INV-04 mapping partition): covered leaves no line maps or
+/// several lines map, listed accounts that are missing or of another type,
+/// and accounts a catch-all took although their role belongs on another line.
 pub(crate) fn lint(
     name: &str,
     chart: &[AccountRow],
-) -> Result<fa_statements::custom::StatementLintReport, Refusal> {
-    use fa_statements::custom::{lint_custom_statement_definition, lint_statement_definition};
+    roles: &AccountRoleMap,
+) -> Result<StatementLintReport, Refusal> {
     let accounts: Vec<Account> = chart
         .iter()
         .map(|row| Account {
@@ -246,7 +262,9 @@ pub(crate) fn lint(
         })
         .collect();
     let linted = match named_custom(name) {
-        Some(definition) => lint_custom_statement_definition(&definition, &accounts),
+        Some(definition) => {
+            lint_custom_statement_definition_with_roles(&definition, &accounts, roles)
+        }
         None => match StatementDefinition::embedded(name) {
             Ok(definition) => lint_statement_definition(&definition, &accounts),
             Err(_) => {
@@ -258,6 +276,87 @@ pub(crate) fn lint(
         },
     };
     linted.map_err(|error| invalid(error.to_string()))
+}
+
+/// Why a definition does not fit a chart, from its lint: the accounts and
+/// roles in the way, and the commands that show and repair them.
+fn does_not_fit(report: &StatementLintReport) -> Refusal {
+    const NAMED: usize = 8;
+    fn listed<T>(items: &[T], show: impl Fn(&T) -> String) -> String {
+        let mut text = items
+            .iter()
+            .take(NAMED)
+            .map(show)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some(more) = items.len().checked_sub(NAMED).filter(|more| *more > 0) {
+            text.push_str(&format!(" and {more} more"));
+        }
+        text
+    }
+    let code = |code: &String| format!("`{code}`");
+    let mut why = Vec::new();
+    if !report.missing_required_roles.is_empty() {
+        why.push(format!(
+            "it places accounts by role and no account of this chart has a role (it uses {})",
+            report.missing_required_roles.join(", ")
+        ));
+    }
+    if !report.misrouted_catch_all_absorptions.is_empty() {
+        why.push(format!(
+            "accounts whose role belongs on another line: {}",
+            listed(&report.misrouted_catch_all_absorptions, |a| format!(
+                "`{}` ({}) on {}",
+                a.account_code,
+                a.account_roles.join(", "),
+                a.line_code
+            ))
+        ));
+    }
+    for (what, codes) in [
+        ("accounts on no line", &report.unmapped_leaves),
+        (
+            "listed accounts the chart does not have",
+            &report.unknown_referenced_codes,
+        ),
+        (
+            "listed accounts that are summaries",
+            &report.summary_referenced_codes,
+        ),
+        (
+            "listed accounts the statement does not cover",
+            &report.outside_coverage_codes,
+        ),
+    ] {
+        if !codes.is_empty() {
+            why.push(format!("{what}: {}", listed(codes, code)));
+        }
+    }
+    if !report.multiply_mapped_leaves.is_empty() {
+        why.push(format!(
+            "accounts on several lines: {}",
+            listed(&report.multiply_mapped_leaves, |(account, lines)| format!(
+                "`{account}` on {}",
+                lines.join(" and ")
+            ))
+        ));
+    }
+    if !report.mismatched_type_codes.is_empty() {
+        why.push(format!(
+            "listed accounts of another type: {}",
+            listed(&report.mismatched_type_codes, |m| format!("`{}`", m.code))
+        ));
+    }
+    let name = &report.definition_name;
+    Refusal::new(
+        STATEMENT_INVALID,
+        exit::REFUSAL,
+        format!("`{name}` does not fit this chart: {}", why.join("; ")),
+        "plan §12.1 / FA-INV-04 mapping-partition (every account on exactly one line, its own)",
+        format!(
+            "fa statement lint --definition {name} lists every account and its line; fa chart role <account> <role> gives an account the role its line selects by, or name another definition"
+        ),
+    )
 }
 
 /// One line of a statement definition's share of an engagement's
@@ -282,6 +381,18 @@ pub struct UncorrectedStatement {
     pub title: String,
     pub kind: fa_statements::StatementKind,
     pub lines: Vec<UncorrectedLine>,
+    /// Accounts of the uncorrected items that a catch-all line took because
+    /// no other line claims them, so a reader can judge whether they belong
+    /// there.
+    pub absorbed: Vec<AbsorbedAccount>,
+}
+
+/// An account a statement presents on a catch-all line (fa-r8zg.36).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbsorbedAccount {
+    pub account: String,
+    pub name: String,
+    pub line: String,
 }
 
 /// The kind of the definition `name` names, when it is one `fa statement
@@ -294,10 +405,7 @@ pub fn statement_definition_kind(name: &str) -> Option<fa_statements::StatementK
 }
 
 /// A definition by a name `fa statement lint` takes, as its line mappings.
-pub(crate) fn mapping_definition(
-    name: &str,
-) -> Result<fa_statements::custom::CustomStatementDefinition, Refusal> {
-    use fa_statements::custom::CustomStatementDefinition;
+pub(crate) fn mapping_definition(name: &str) -> Result<CustomStatementDefinition, Refusal> {
     if let Some(definition) = named_custom(name) {
         return Ok(definition);
     }
@@ -313,11 +421,13 @@ pub(crate) fn mapping_definition(
 
 /// Attribute legs `(account, side, mantissa)` to `definition`'s lines. A leg
 /// whose account type the definition does not cover is not on it (an asset
-/// leg is not on an income statement); a covered account must map to
-/// exactly one line, which is what `fa statement lint` checks.
+/// leg is not on an income statement). The definition must fit the whole
+/// chart, under the roles its accounts hold, exactly as `fa statement lint`
+/// checks it: a line that is wrong for one account is not evidence for another.
 pub(crate) fn uncorrected_statement(
-    definition: &fa_statements::custom::CustomStatementDefinition,
+    definition: &CustomStatementDefinition,
     accounts: &std::collections::BTreeMap<u128, Account>,
+    roles: &AccountRoleMap,
     legs: &[(u128, fa_money::Side, i128)],
 ) -> Result<UncorrectedStatement, Refusal> {
     use fa_money::Side;
@@ -325,6 +435,26 @@ pub(crate) fn uncorrected_statement(
     use fa_statements::custom::CustomLineSource;
     let overflow = || invalid("the uncorrected misstatements overflow a statement line");
     let covered = definition.kind.covered_types();
+    let chart: Vec<Account> = accounts.values().cloned().collect();
+    let report = lint_custom_statement_definition_with_roles(definition, &chart, roles)
+        .map_err(|error| invalid(error.to_string()))?;
+    if !report.is_clean() {
+        return Err(does_not_fit(&report));
+    }
+    let line_of: BTreeMap<&str, &str> = report
+        .mappings
+        .iter()
+        .map(|(account, line)| (account.as_str(), line.as_str()))
+        .collect();
+    let signs: BTreeMap<&str, Sign> = definition
+        .lines
+        .iter()
+        .filter_map(|line| match &line.source {
+            CustomLineSource::AccountSet { sign, .. } => Some((line.code.as_str(), *sign)),
+            CustomLineSource::Formula { .. } => None,
+        })
+        .collect();
+    let mut touched = std::collections::BTreeSet::new();
     let mut mapped_totals: std::collections::BTreeMap<&str, i128> =
         std::collections::BTreeMap::new();
     for &(account_id, side, mantissa) in legs {
@@ -336,21 +466,16 @@ pub(crate) fn uncorrected_statement(
         if !covered.contains(&account.account_type) {
             continue;
         }
-        let mut mapping = definition
-            .lines
-            .iter()
-            .filter_map(|line| match &line.source {
-                CustomLineSource::AccountSet { expr, sign } if expr.matches(account) => {
-                    Some((line.code.as_str(), *sign))
-                }
-                _ => None,
-            });
-        let (Some((code, sign)), None) = (mapping.next(), mapping.next()) else {
+        let placed = line_of
+            .get(account.code.as_str())
+            .and_then(|line| signs.get(line).map(|sign| (*line, *sign)));
+        let Some((code, sign)) = placed else {
             return Err(invalid(format!(
-                "account `{}` does not map to exactly one line of `{}`; fa statement lint --definition {} names the gap",
+                "account `{}` is not a posting account on a line of `{}`; fa statement lint --definition {} lists every account and its line",
                 account.code, definition.name, definition.name
             )));
         };
+        touched.insert(account.code.as_str());
         let signed = match (side, sign) {
             (Side::Debit, Sign::Debit) | (Side::Credit, Sign::Credit) => mantissa,
             _ => mantissa.checked_neg().ok_or_else(overflow)?,
@@ -398,6 +523,16 @@ pub(crate) fn uncorrected_statement(
         title: definition.title.clone(),
         kind: definition.kind,
         lines,
+        absorbed: report
+            .catch_all_absorptions
+            .iter()
+            .filter(|absorbed| touched.contains(absorbed.account_code.as_str()))
+            .map(|absorbed| AbsorbedAccount {
+                account: absorbed.account_code.clone(),
+                name: absorbed.account_name.clone(),
+                line: absorbed.line_code.clone(),
+            })
+            .collect(),
     })
 }
 
@@ -498,9 +633,13 @@ pub fn regulatory_schedule(
     let schedule_code = schedule.to_ascii_uppercase();
     let quarter_code = quarter.to_ascii_uppercase();
     match (form_code, schedule_code.as_str(), quarter_code.as_str()) {
-        ("041", "RC", "2026Q1") => Ok(RegulatoryScheduleDefinition::ffiec_041_schedule_rc_2026q1()),
-        ("041", "RI", "2026Q1") => Ok(RegulatoryScheduleDefinition::ffiec_041_schedule_ri_2026q1()),
-        ("Y9C", "HC", "2026Q1") => Ok(RegulatoryScheduleDefinition::fr_y9c_schedule_hc_2026q1()),
+        ("041", "RC", "2026Q1") => {
+            Ok(RegulatoryScheduleDefinition::ffiec_041_schedule_rc_2026q1_v2())
+        }
+        ("041", "RI", "2026Q1") => {
+            Ok(RegulatoryScheduleDefinition::ffiec_041_schedule_ri_2026q1_v2())
+        }
+        ("Y9C", "HC", "2026Q1") => Ok(RegulatoryScheduleDefinition::fr_y9c_schedule_hc_2026q1_v2()),
         _ => Err(schedule_refusal(format!(
             "no {form_code} schedule {schedule_code} is registered for {quarter_code}"
         ))),
@@ -613,7 +752,8 @@ pub(crate) fn regulatory_at<V: Vfs + Clone>(
     selection: &RegulatorySelection,
     at: CommitSeq,
 ) -> Outcome<Statement> {
-    let input = match statement_input(
+    // Native units: every unit has its own lines, so nothing is left out.
+    let (input, _) = match statement_input(
         db,
         book,
         selection.schedule.statement_definition.kind,
@@ -637,7 +777,7 @@ fn report_at_basis<V: Vfs + Clone>(
     at: CommitSeq,
     functional: bool,
 ) -> Outcome<Statement> {
-    let input = match statement_input(
+    let (input, excluded_quantity_units) = match statement_input(
         db,
         book,
         selection.definition.kind(),
@@ -649,6 +789,10 @@ fn report_at_basis<V: Vfs + Clone>(
         Err(refusal) => return Ok(Err(refusal)),
     };
     Ok(fa_statements::evaluate(&selection.definition, &input)
+        .map(|statement| Statement {
+            excluded_quantity_units,
+            ..statement
+        })
         .map_err(|error| invalid(error.to_string())))
 }
 
@@ -656,7 +800,9 @@ fn report_at_basis<V: Vfs + Clone>(
 /// (`current`, then `comparative`), folded on `kind`'s basis: stock through
 /// the last selected period's end, or the selected periods' activity without
 /// the classes `kind` excludes. Every definition is evaluated over this one
-/// input, whether it maps accounts by type or by code.
+/// input, whether it maps accounts by type or by code. In the book's currency
+/// the second value names the hours, shares and other quantities that the
+/// columns leave out; in native units nothing is left out and it is `None`.
 pub(crate) fn statement_input<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
@@ -664,7 +810,7 @@ pub(crate) fn statement_input<V: Vfs + Clone>(
     [periods, comparative]: [&Vec<String>; 2],
     at: CommitSeq,
     functional: bool,
-) -> Outcome<StatementInput> {
+) -> Outcome<(StatementInput, Option<Vec<ExcludedQuantityUnit>>)> {
     let mut accounts = Vec::new();
     for row in fa_journal::op_witness::vertices_at(db, at).map_err(fa_journal::KernelError::from)? {
         if !row.labels.contains(&label::ACCOUNT) {
@@ -688,6 +834,7 @@ pub(crate) fn statement_input<V: Vfs + Clone>(
     accounts.sort_by(|a, b| a.code.cmp(&b.code).then(a.id.cmp(&b.id)));
     let mut columns = Vec::new();
     let mut functional_unit = None;
+    let mut excluded = Vec::new();
     for (name, periods) in [("current", periods), ("comparative", comparative)] {
         if periods.is_empty() {
             continue;
@@ -722,10 +869,12 @@ pub(crate) fn statement_input<V: Vfs + Clone>(
             return Ok(Err(invalid("a statement column has no period cutoff")));
         };
         let balances = if functional {
-            let (unit, balances) = match functional_balances(db, book, kind, periods, through, at) {
-                Ok(result) => result,
-                Err(error) => return register_refusal(error),
-            };
+            let (unit, balances, quantities) =
+                match functional_balances(db, book, kind, periods, through, at) {
+                    Ok(result) => result,
+                    Err(error) => return register_refusal(error),
+                };
+            excluded.extend(excluded_from(name, quantities));
             if functional_unit
                 .replace(unit)
                 .is_some_and(|previous| previous != unit)
@@ -781,17 +930,35 @@ pub(crate) fn statement_input<V: Vfs + Clone>(
             balances,
         });
     }
-    Ok(Ok(StatementInput {
-        book_id: book.book_id,
-        branch_id: Id128::TRUNK,
-        known_at: at.0,
-        accounts,
-        units: match functional_unit {
-            Some(unit) => vec![unit.0],
-            None => book.units.iter().map(|(id, _)| id.0).collect(),
+    Ok(Ok((
+        StatementInput {
+            book_id: book.book_id,
+            branch_id: Id128::TRUNK,
+            known_at: at.0,
+            accounts,
+            units: match functional_unit {
+                Some(unit) => vec![unit.0],
+                None => book.units.iter().map(|(id, _)| id.0).collect(),
+            },
+            columns,
         },
-        columns,
-    }))
+        functional.then_some(excluded),
+    )))
+}
+
+/// The quantity units one functional column leaves out, in unit-code order.
+pub(crate) fn excluded_from(
+    column: &str,
+    quantities: BTreeMap<String, u64>,
+) -> impl Iterator<Item = ExcludedQuantityUnit> {
+    let column = column.to_string();
+    quantities
+        .into_iter()
+        .map(move |(unit, legs)| ExcludedQuantityUnit {
+            column: column.clone(),
+            unit,
+            legs,
+        })
 }
 
 fn register_refusal<T>(error: fa_registers::RegisterError) -> Outcome<T> {
@@ -804,6 +971,10 @@ fn register_refusal<T>(error: fa_registers::RegisterError) -> Outcome<T> {
     }
 }
 
+/// One column's base unit, its balances in it, and the quantity units (with
+/// their number of legs) that have no value in it.
+type FunctionalColumn = (fa_money::UnitId, Vec<AccountBalance>, BTreeMap<String, u64>);
+
 fn functional_balances<V: Vfs + Clone>(
     db: &Database<V>,
     book: &BookContext,
@@ -811,7 +982,7 @@ fn functional_balances<V: Vfs + Clone>(
     periods: &[String],
     through: DateDay,
     at: CommitSeq,
-) -> Result<(fa_money::UnitId, Vec<AccountBalance>), fa_registers::RegisterError> {
+) -> Result<FunctionalColumn, fa_registers::RegisterError> {
     let result = functional_balances_inner(db, book, kind, periods, through, at, true);
     if result.is_err() && kind.basis() == Basis::Activity {
         // A later period's fold can fail before the shared caller adds an
@@ -831,9 +1002,10 @@ fn functional_balances_inner<V: Vfs + Clone>(
     through: DateDay,
     at: CommitSeq,
     shared: bool,
-) -> Result<(fa_money::UnitId, Vec<AccountBalance>), fa_registers::RegisterError> {
+) -> Result<FunctionalColumn, fa_registers::RegisterError> {
     use fa_registers::RegisterError;
     let mut balances: BTreeMap<(VId, u32), (i128, i128)> = BTreeMap::new();
+    let mut quantities: BTreeMap<String, u64> = BTreeMap::new();
     let mut add = |account, unit, debits, credits| -> Result<(), RegisterError> {
         let total = balances.entry((account, unit)).or_default();
         total.0 = total.0.checked_add(debits).ok_or(RegisterError::Overflow)?;
@@ -854,6 +1026,7 @@ fn functional_balances_inner<V: Vfs + Clone>(
                     cell.credits,
                 )?;
             }
+            quantities = fold.excluded_quantity_units;
             fold.base_unit
         }
         Basis::Activity => {
@@ -896,6 +1069,10 @@ fn functional_balances_inner<V: Vfs + Clone>(
                         "functional statement periods disagree on the historical base unit".into(),
                     ));
                 }
+                for (unit, legs) in fold.excluded_quantity_units {
+                    let total = quantities.entry(unit).or_default();
+                    *total = total.checked_add(legs).ok_or(RegisterError::Overflow)?;
+                }
                 for cell in fold.cells {
                     add(
                         cell.key.account,
@@ -929,6 +1106,7 @@ fn functional_balances_inner<V: Vfs + Clone>(
                 credits,
             })
             .collect(),
+        quantities,
     ))
 }
 

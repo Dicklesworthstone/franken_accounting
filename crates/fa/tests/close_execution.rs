@@ -24,6 +24,10 @@ mod closing_checkpoint;
 #[path = "close_execution/issued_statement.rs"]
 mod issued_statement;
 
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKey;
+
 const ADMIN: VId = VId(201);
 const PLANNER: VId = VId(202);
 const OTHER_PLANNER: VId = VId(203);
@@ -870,7 +874,7 @@ fn close_run_lock_requires_an_independent_approval_and_exact_retry_artifacts() {
     assert_eq!(book_head(&fixture.book), before);
     let approval = fixture
         .book
-        .approve(cap(ADMIN, &["approve"]), proposal_digest)
+        .approve_with_key(cap(ADMIN, &["approve"]), proposal_digest)
         .unwrap()
         .unwrap()
         .approval();

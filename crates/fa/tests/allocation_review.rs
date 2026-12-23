@@ -14,6 +14,10 @@ use fgdb::MemVfs;
 use fgdb_types::context::PurposeContexts;
 use fgdb_types::{CommitSeq, VId};
 
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKeyAsync;
+
 const BOOK: Id128 = Id128([0xB4; 16]);
 const AUTHOR: VId = VId(7);
 fn day(text: &str) -> DateDay {
@@ -107,6 +111,7 @@ impl Harness {
             ))
             .unwrap()
             .unwrap();
+        runtime.block_on(book.hold_key_of(&cx, approver().holder()));
         Self {
             runtime,
             root,

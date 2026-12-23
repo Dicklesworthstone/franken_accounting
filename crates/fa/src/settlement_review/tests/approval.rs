@@ -8,6 +8,8 @@ fn approver() -> Capability {
 fn distinct_read_and_approve_authority_can_complete_the_review_workflow_without_post() {
     let (mut h, review) = fixture();
     let cx = h.cx();
+    h.runtime
+        .block_on(h.book.hold_key_of(&cx, approver().holder()));
     let digest = review.digest().unwrap();
     let at = h.head();
     let approval = h
@@ -83,14 +85,18 @@ fn approving_a_saved_review_requires_its_independently_retained_digest_and_curre
         approver().with_ceiling(h.usd, 129).unwrap(),
     ];
     for authority in &denied {
-        assert!(
-            h.runtime
-                .block_on(
-                    h.book
-                        .approve_settlement_review(&cx, &review, digest, authority)
-                )
-                .unwrap()
-                .is_err()
+        let refused = h
+            .runtime
+            .block_on(
+                h.book
+                    .approve_settlement_review(&cx, &review, digest, authority),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_ne!(
+            refused.code,
+            fa_journal::refusal::code::APPROVAL_SIGNATURE,
+            "{refused}"
         );
         assert_eq!(h.head(), at, "no approval may be recorded on refusal");
     }
@@ -154,16 +160,20 @@ fn internally_valid_but_false_target_handles_and_dimensions_do_not_receive_appro
         let decoded = SettlementReview::decode(&changed.canonical_bytes().unwrap()).unwrap();
         // Even a caller who intentionally names the changed artifact must not
         // get an approval for false current target observations.
-        assert!(
-            h.runtime
-                .block_on(h.book.approve_settlement_review(
-                    &cx,
-                    &decoded,
-                    decoded.digest().unwrap(),
-                    &approver(),
-                ))
-                .unwrap()
-                .is_err()
+        let refused = h
+            .runtime
+            .block_on(h.book.approve_settlement_review(
+                &cx,
+                &decoded,
+                decoded.digest().unwrap(),
+                &approver(),
+            ))
+            .unwrap()
+            .unwrap_err();
+        assert_ne!(
+            refused.code,
+            fa_journal::refusal::code::APPROVAL_SIGNATURE,
+            "{refused}"
         );
         assert_eq!(h.head(), at);
     }

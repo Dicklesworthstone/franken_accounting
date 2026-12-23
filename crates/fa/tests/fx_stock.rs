@@ -17,6 +17,10 @@ use fa_registry::evidence_policy::EvidencePolicy;
 use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb_types::{CommitSeq, VId};
 
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKey;
+
 const PRINCIPAL: VId = VId(1);
 
 fn day(month: u8, day: u8) -> DateDay {
