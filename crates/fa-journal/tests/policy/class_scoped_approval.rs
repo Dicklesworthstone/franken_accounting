@@ -1,6 +1,7 @@
 //! An approval's admitted scope follows its actual proposal through native
 //! consumption, including signed records retained by an earlier writer.
 
+use super::signed_approval::{FixtureVerifier, fixture_signature};
 use super::*;
 use fa_journal::principal_key::{
     PrincipalKeyRequest, PrincipalKeyRetirementRequest, SCHEMA_CHANGE_PRINCIPAL_KEY_RETIREMENT,
@@ -12,7 +13,7 @@ use fa_journal::rows::{prop, scalar_props};
 use fa_policy::principal_key::{
     PrincipalKeyRetirement, SCHEME_ED25519, approval_message, key_id, retirement_message,
 };
-use fa_policy::{Approval, PrincipalKey, PrincipalSignature, SignatureVerifier};
+use fa_policy::{Approval, PrincipalKey, PrincipalSignature};
 
 fn scoped_approver(holder: VId, class: EntryClass, salt: u8) -> Capability {
     Capability::new(holder, Profile::Human, &[Op::Approve], PREPARER)
@@ -37,9 +38,18 @@ fn approve_payload(
     proposal: &EntryPayload,
 ) -> Result<Approved, Refusal> {
     let ctx = h.ctx();
+    let req = ApprovalRequest {
+        approved_proposal_digest: proposal.proposal_digest().unwrap(),
+        capability,
+        role: 0,
+    };
     h.runtime
-        .block_on(fa_journal::policy::record_approval_for(
-            &mut h.db, &ctx, &h.book, capability, proposal, 0,
+        .block_on(signed_approval::approve(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            req,
+            Some(proposal),
         ))
         .unwrap()
 }
@@ -296,7 +306,7 @@ fn issued_scoped_approval_requires_the_matching_payload_and_posts_with_it() {
 }
 
 #[test]
-fn unissued_scoped_approval_refuses_but_legacy_embedded_approval_remains_usable() {
+fn unissued_scoped_approval_refuses_but_an_embedded_approval_remains_usable() {
     let mut h = harness();
     let proposal = h.proposal(PREPARER, 500, b"embedded-approval", EntryClass::ORIGINAL);
     // No possession caveat: this is the otherwise-valid embedded authority
@@ -321,20 +331,21 @@ fn unissued_scoped_approval_refuses_but_legacy_embedded_approval_remains_usable(
             .unwrap()
             .is_none()
     );
-    // An existing unissued, unscoped record remains the exact retry through
-    // the new payload API, and the normal consumer still honors it.
-    let legacy = h
+    // A signed record of the digest alone, under unissued and unscoped
+    // authority, is the exact retry of the payload API's record, and the
+    // normal consumer honors it.
+    let by_digest = h
         .approve_with(embedded.clone(), proposal.proposal_digest().unwrap())
         .unwrap();
     let retry = approve_payload(&mut h, embedded, &proposal).unwrap();
     assert!(matches!(retry, Approved::AlreadyRecorded { .. }));
-    assert_eq!(retry.approval(), legacy.approval());
+    assert_eq!(retry.approval(), by_digest.approval());
     h.post(
         proposal,
         human(PREPARER, &["post"]),
-        vec![legacy.approval()],
+        vec![by_digest.approval()],
     )
-    .expect("historical embedded approval compatibility");
+    .expect("an embedded approval needs no retained issuance");
 }
 
 #[test]
@@ -353,37 +364,6 @@ fn payload_bound_approval_cannot_bypass_the_requires_dry_run_caveat() {
     assert!(refusal.message.contains("requires_dry_run"), "{refusal}");
     assert_eq!(h.db.frontier().unwrap(), before);
     assert_eq!(h.db.vertices().unwrap(), rows);
-}
-
-// The laws-layer test verifier binds both message and key, avoiding a new
-// cryptographic dependency. These fixtures model already-retained signed
-// approval records; the native consumer must still recheck their class.
-#[derive(Debug)]
-pub(super) struct FixtureVerifier;
-
-pub(super) fn fixture_signature(key: &[u8; 32], message: &[u8]) -> [u8; 64] {
-    let mut signature = [0; 64];
-    signature[..32].copy_from_slice(&fa_model::domain_digest(
-        b"class-approval-signature-a",
-        &[key, message],
-    ));
-    signature[32..].copy_from_slice(&fa_model::domain_digest(
-        b"class-approval-signature-b",
-        &[key, message],
-    ));
-    signature
-}
-
-impl SignatureVerifier for FixtureVerifier {
-    fn verify_ed25519(&self, public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
-        fixture_signature(public_key, message)
-            .iter()
-            .zip(signature)
-            .fold(0u8, |difference, (expected, observed)| {
-                difference | (expected ^ observed)
-            })
-            == 0
-    }
 }
 
 fn fixture_key_request(h: &Harness, principal: VId, public_key: [u8; 32]) -> PrincipalKeyRequest {
@@ -486,6 +466,83 @@ fn signed_approval(h: &mut Harness, principal: VId, proposal: &EntryPayload) -> 
         .approval()
 }
 
+/// Write the record an earlier version kept for a principal with no key: the
+/// approval body alone, no signature. No current path records one.
+pub(super) fn import_unsigned_approval(
+    h: &mut Harness,
+    principal: VId,
+    digest: [u8; 32],
+) -> ApprovalRef {
+    let epoch = security_policy_epoch(&h.db).unwrap();
+    let body = approval_body(h, principal, digest);
+    import_approval_record(h, &body, None, epoch)
+}
+
+/// Write an approval of `digest` signed with `public_key` as `generation` of
+/// `principal`'s chain, skipping the recording checks, so that consumption
+/// alone must judge which key the principal held.
+pub(super) fn import_approval_signed_as(
+    h: &mut Harness,
+    principal: VId,
+    digest: [u8; 32],
+    generation: u32,
+    public_key: [u8; 32],
+) -> ApprovalRef {
+    let epoch = security_policy_epoch(&h.db).unwrap();
+    let body = approval_body(h, principal, digest);
+    let signature = PrincipalSignature {
+        scheme: SCHEME_ED25519,
+        generation,
+        key_id: key_id(&public_key),
+        bytes: fixture_signature(&public_key, &approval_message(&body.digest().unwrap())),
+    };
+    import_approval_record(h, &body, Some(&signature), epoch)
+}
+
+fn approval_body(h: &Harness, principal: VId, digest: [u8; 32]) -> Approval {
+    Approval::by(
+        &human(principal, &["approve"]),
+        Op::Approve,
+        h.book.book_id,
+        digest,
+        security_policy_epoch(&h.db).unwrap(),
+        0,
+    )
+    .unwrap()
+    .unwrap()
+}
+
+fn import_approval_record(
+    h: &mut Harness,
+    approval: &Approval,
+    signature: Option<&PrincipalSignature>,
+    epoch: u64,
+) -> ApprovalRef {
+    let digest = approval.approved_proposal_digest;
+    let vid = approval_vid(h.book.book_id, approval.principal, &digest, epoch);
+    let mut props = vec![
+        (
+            property::FA_PAYLOAD,
+            CanonicalScalar::bytes(approval.record_bytes(signature).unwrap()).unwrap(),
+        ),
+        (
+            property::FA_DIGEST,
+            CanonicalScalar::bytes(approval.digest().unwrap().to_vec()).unwrap(),
+        ),
+    ];
+    props.sort_by_key(|(key, _)| key.0);
+    let mut batch = WriteBatch::new(relation::IN_BOOK);
+    batch.create_vertex(vid, vec![label::APPROVAL], props);
+    let ctx = h.ctx();
+    h.runtime
+        .block_on(h.db.write(&ctx.commit(), batch))
+        .unwrap();
+    ApprovalRef {
+        approval_vid: vid,
+        approved_digest: digest,
+    }
+}
+
 fn import_signed_approval(
     h: &mut Harness,
     capability: &Capability,
@@ -522,27 +579,9 @@ fn import_signed_approval_as(
     let bytes = approval.record_bytes(Some(&signature)).unwrap();
     assert_eq!(
         Approval::decode_record(&bytes).unwrap(),
-        (approval, Some(signature))
+        (approval.clone(), Some(signature))
     );
-    let vid = approval_vid(h.book.book_id, principal, &digest, epoch);
-    let mut props = vec![
-        (property::FA_PAYLOAD, CanonicalScalar::bytes(bytes).unwrap()),
-        (
-            property::FA_DIGEST,
-            CanonicalScalar::bytes(approval_digest.to_vec()).unwrap(),
-        ),
-    ];
-    props.sort_by_key(|(key, _)| key.0);
-    let mut batch = WriteBatch::new(relation::IN_BOOK);
-    batch.create_vertex(vid, vec![label::APPROVAL], props);
-    let ctx = h.ctx();
-    h.runtime
-        .block_on(h.db.write(&ctx.commit(), batch))
-        .unwrap();
-    ApprovalRef {
-        approval_vid: vid,
-        approved_digest: digest,
-    }
+    import_approval_record(h, &approval, Some(&signature), epoch)
 }
 
 #[test]
@@ -837,22 +876,32 @@ fn a_preparer_key_cannot_approve_under_an_alias_even_after_rotation() {
 }
 
 #[test]
-fn approval_consumption_uses_the_key_at_recording_and_preserves_legacy_unsigned() {
+fn approval_consumption_uses_the_key_at_recording_and_refuses_legacy_unsigned() {
     let mut h = harness();
     let proposal = h.proposal(PREPARER, 500, b"historical-signers", EntryClass::ORIGINAL);
-    // Legacy capability-only approval predates its principal's first key.
-    let legacy = h
-        .approve(ALICE, proposal.proposal_digest().unwrap())
-        .unwrap()
-        .approval();
+    // An earlier version recorded this before its principal had any key.
+    let legacy = import_unsigned_approval(&mut h, ALICE, proposal.proposal_digest().unwrap());
     register_fixture_key(&mut h, ALICE, [187; 32]);
     register_fixture_key(&mut h, BOB, [188; 32]);
     let signed = signed_approval(&mut h, BOB, &proposal);
     register_fixture_key(&mut h, BOB, [189; 32]);
     let before = h.db.frontier().unwrap();
-    // Neither a later first registration nor rotation rewrites authority
-    // already admitted at the approval's own recorded coordinate.
-    h.post(proposal, human(PREPARER, &["post"]), vec![legacy, signed])
+    let rows = h.db.vertices().unwrap();
+    // A key registered afterwards does not sign what came before it.
+    for cited in [vec![legacy], vec![legacy, signed], vec![signed, legacy]] {
+        let refused = h
+            .post(proposal.clone(), human(PREPARER, &["post"]), cited)
+            .unwrap_err();
+        assert_eq!(
+            (refused.code, refused.exit),
+            (code::APPROVAL_SIGNATURE, exit::SAFETY)
+        );
+        assert!(refused.message.contains("is unsigned"), "{refused}");
+        assert_eq!(h.db.frontier().unwrap(), before);
+        assert_eq!(h.db.vertices().unwrap(), rows);
+    }
+    // Rotation does not undo a signature by the key valid at recording.
+    h.post(proposal, human(PREPARER, &["post"]), vec![signed])
         .unwrap();
     assert_eq!(h.db.frontier().unwrap().0, before.0 + 1);
 }
@@ -1060,20 +1109,19 @@ fn retained_approval_signature_metadata_must_match_its_recorded_key() {
 fn restoring_approval_bytes_does_not_restore_admitted_authority_or_retry_identity() {
     for signed in [false, true] {
         let mut h = harness();
-        if signed {
-            register_fixture_key(&mut h, ALICE, [194; 32]);
-        }
         let proposal = h.proposal(PREPARER, 500, b"restored-approval", EntryClass::ORIGINAL);
         let capability = human(ALICE, &["approve"]);
-        let signature = signed.then(|| signature_for(&h, &capability, &proposal));
-        let approval = match signature {
-            Some(signature) => {
-                record_fixture_signature(&mut h, capability.clone(), &proposal, signature)
-            }
-            None => approve_payload(&mut h, capability.clone(), &proposal),
-        }
-        .unwrap()
-        .approval();
+        let approval = if signed {
+            register_fixture_key(&mut h, ALICE, [194; 32]);
+            signed_approval(&mut h, ALICE, &proposal)
+        } else {
+            // A record an earlier version kept, before ALICE had a key.
+            let digest = proposal.proposal_digest().unwrap();
+            let approval = import_unsigned_approval(&mut h, ALICE, digest);
+            register_fixture_key(&mut h, ALICE, [194; 32]);
+            approval
+        };
+        let signature = signature_for(&h, &capability, &proposal);
         let original = h.db.vertex(approval.approval_vid).unwrap().unwrap();
         let Some(CanonicalScalar::Bytes(bytes)) = prop(&original, property::FA_PAYLOAD) else {
             panic!("fixture approval payload");
@@ -1111,11 +1159,7 @@ fn restoring_approval_bytes_does_not_restore_admitted_authority_or_retry_identit
         let before = h.db.frontier().unwrap();
         let rows = h.db.vertices().unwrap();
 
-        let retry = match signature {
-            Some(signature) => record_fixture_signature(&mut h, capability, &proposal, signature),
-            None => approve_payload(&mut h, capability, &proposal),
-        }
-        .unwrap_err();
+        let retry = record_fixture_signature(&mut h, capability, &proposal, signature).unwrap_err();
         assert_eq!(
             (retry.code, retry.exit),
             (code::APPROVAL_SIGNATURE, exit::SAFETY)

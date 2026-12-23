@@ -2164,7 +2164,7 @@ fn legacy_replacement_pair_retry_preserves_the_recorded_identity_without_new_wri
     let mut altered = replacement;
     altered
         .approvals
-        .push(h.approve_transition(altered.proposal.proposal_digest().unwrap()));
+        .push(h.historical_approval(APPROVER, altered.proposal.proposal_digest().unwrap()));
     let head = h.db.frontier().unwrap();
     assert_eq!(
         h.post_pair(reversal, altered).unwrap_err().exit,

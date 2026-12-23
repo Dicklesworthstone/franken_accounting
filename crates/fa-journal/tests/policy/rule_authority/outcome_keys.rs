@@ -310,6 +310,72 @@ fn rule_activation_outcome_rejects_unrelated_lifecycle_controls() {
     }
 }
 
+/// An end-dated activation and a withdrawal bind more than the version in
+/// their body digest, so the gate reads the version they cite and admits
+/// nothing whose object is another vertex (bead fa-r8zg.37).
+#[test]
+fn end_dated_activations_and_withdrawals_are_admitted_for_their_cited_version_only() {
+    use fa_journal::outcome::{is_rule_activation, is_rule_withdrawal, stage_control};
+
+    let mut h = harness();
+    let open = planned(&mut h, "40.00", b"cited-version-shape", 3);
+    let end_dated = RuleActivationPlan {
+        effective_until: Some(DateDay::from_ymd(2026, 6, 30).unwrap()),
+        ..open.clone()
+    };
+    let withdrawal = fa_journal::rule::RuleWithdrawalPlan {
+        rule_name: open.rule_name.clone(),
+        ir_digest: open.ir_digest,
+        principal_ref: open.principal_ref,
+        effective_from: DateDay::from_ymd(2026, 7, 1).unwrap(),
+        reason: "rate retired".into(),
+        idempotency_key: b"cited-version-shape".to_vec(),
+        description: open.description.clone(),
+    };
+    let stage = |entry: &fa_model::Entry| {
+        let evid = fa_model::entry_vid(
+            h.book.book_id,
+            &PREPARER.0.to_le_bytes(),
+            &entry.proposal.idempotency_key,
+        );
+        stage_control(&mut WriteBatch::new(relation::IN_BOOK), entry, evid)
+    };
+    for (proposal, activates) in [
+        (end_dated.proposal(&h.book), true),
+        (withdrawal.proposal(&h.book), false),
+    ] {
+        let entry = proposal.seal(Vec::new(), None).unwrap();
+        assert_eq!(is_rule_activation(&entry), activates);
+        assert_eq!(is_rule_withdrawal(&entry), !activates);
+        stage(&entry).expect("the registered writer's own control is admitted");
+        for mutation in 0..6 {
+            let mut forged = entry.clone();
+            let Some(ControlPayload::LifecycleTransition {
+                object_ref,
+                from,
+                to,
+                proof_refs,
+                reason_code,
+            }) = &mut forged.proposal.control
+            else {
+                unreachable!("rule version lifecycle");
+            };
+            match mutation {
+                0 => *object_ref = fa_model::rule_name_vid(h.book.book_id, &open.rule_name),
+                1 => proof_refs.clear(),
+                2 => proof_refs[0] = fa_model::TypedRef::Object(Oid([5; 32])),
+                3 => proof_refs.push(fa_model::TypedRef::Object(Oid([5; 32]))),
+                4 => (*from, *to) = (0, 2),
+                5 => *reason_code = fa_journal::outcome::STATEMENT_ACTIVATION_REASON,
+                _ => unreachable!(),
+            }
+            assert!(!is_rule_activation(&forged), "mutation {mutation}");
+            assert!(!is_rule_withdrawal(&forged), "mutation {mutation}");
+            assert!(stage(&forged).is_err(), "mutation {mutation}");
+        }
+    }
+}
+
 fn propose_version(
     h: &mut Harness,
     ceiling: &str,

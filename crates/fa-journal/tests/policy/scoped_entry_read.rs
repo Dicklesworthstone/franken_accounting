@@ -867,9 +867,17 @@ fn entities_and_dimensions_caveats_enforce_post_approval_metadata_read_and_forge
         let db = &mut h.db;
         let book = &h.book;
         h.runtime
-            .block_on(async {
-                record_approval_for(db, &ctx, book, approver_cap, &prop_approve_ok, 0).await
-            })
+            .block_on(signed_approval::approve(
+                db,
+                &ctx,
+                book,
+                ApprovalRequest {
+                    approved_proposal_digest: prop_approve_ok.proposal_digest().unwrap(),
+                    capability: approver_cap,
+                    role: 0,
+                },
+                Some(&prop_approve_ok),
+            ))
             .unwrap()
             .expect("in-scope entity/dimension proposal approval must succeed")
     };

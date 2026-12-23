@@ -68,6 +68,9 @@ fn calendar_policy_recognizes_signed_custom_fiscal_year_labels() {
     }
 }
 
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+
 #[path = "policy/capability_retries.rs"]
 mod capability_retries;
 
@@ -311,21 +314,40 @@ impl Harness {
         self.approve_with(human(approver, &["approve"]), digest)
     }
 
+    /// Approve as the capability's holder, signing with its registered key
+    /// ([`signed_approval::approve`]).
     fn approve_with(
         &mut self,
         capability: Capability,
         digest: [u8; 32],
     ) -> Result<Approved, Refusal> {
         let ctx = self.ctx();
-        let db = &mut self.db;
-        let book = &self.book;
         let req = ApprovalRequest {
             capability,
             approved_proposal_digest: digest,
             role: 0,
         };
         self.runtime
-            .block_on(async move { record_approval(db, &ctx, book, req).await })
+            .block_on(signed_approval::approve(
+                &mut self.db,
+                &ctx,
+                &self.book,
+                req,
+                None,
+            ))
+            .expect("kernel")
+    }
+
+    /// Submit an approval with no signature at all.
+    fn approve_unsigned(&mut self, approver: VId, digest: [u8; 32]) -> Result<Approved, Refusal> {
+        let ctx = self.ctx();
+        let req = ApprovalRequest {
+            capability: human(approver, &["approve"]),
+            approved_proposal_digest: digest,
+            role: 0,
+        };
+        self.runtime
+            .block_on(record_approval(&mut self.db, &ctx, &self.book, req))
             .expect("kernel")
     }
 
@@ -4106,7 +4128,8 @@ fn an_agent_capability_beyond_its_template_ceiling_is_refused() {
 /// admission over v3 `effects_digest` + `target_coordinate`.
 #[test]
 fn scoped_v3_approval_binds_effects_and_coordinate_at_commit() {
-    use class_scoped_approval::{FixtureVerifier, fixture_signature, register_fixture_key};
+    use class_scoped_approval::register_fixture_key;
+    use signed_approval::{FixtureVerifier, fixture_signature};
 
     let mut h = harness();
     let proposal_digest = [0x41; 32];
@@ -4115,10 +4138,11 @@ fn scoped_v3_approval_binds_effects_and_coordinate_at_commit() {
     let branch = Id128([0x42; 16]);
     let other_branch = Id128([0x43; 16]);
 
-    // 1. Unsigned v3 scoped approval by Alice with both effects_digest and target_coordinate.
+    // 1. A v3 scoped approval by Alice with both effects_digest and
+    //    target_coordinate. Its wider scope does not excuse the signature.
     let alice_cap = human(ALICE, &["approve"]);
     let ctx = h.ctx();
-    let recorded = h
+    let unsigned = h
         .runtime
         .block_on(fa_journal::policy::record_scoped_approval(
             &mut h.db,
@@ -4134,7 +4158,58 @@ fn scoped_v3_approval_binds_effects_and_coordinate_at_commit() {
             None,
         ))
         .unwrap()
-        .expect("unsigned scoped v3 approval records");
+        .expect_err("an unsigned scoped v3 approval must refuse");
+    assert_eq!(
+        unsigned.code,
+        fa_journal::refusal::code::APPROVAL_SIGNATURE,
+        "{unsigned}"
+    );
+    let alice_pub = [0x76; 32];
+    assert_eq!(register_fixture_key(&mut h, ALICE, alice_pub), 0);
+    let alice_body = fa_policy::Approval::by(
+        &alice_cap,
+        Op::Approve,
+        h.book.book_id,
+        proposal_digest,
+        security_policy_epoch(&h.db).unwrap(),
+        0,
+    )
+    .unwrap()
+    .unwrap()
+    .with_target_coordinate(branch);
+    let alice_signs = |effects: [u8; 32]| {
+        let body = alice_body.clone().with_effects_digest(effects);
+        Some(SignedBy {
+            signature: fa_policy::PrincipalSignature {
+                scheme: fa_policy::principal_key::SCHEME_ED25519,
+                generation: 0,
+                key_id: fa_policy::principal_key::key_id(&alice_pub),
+                bytes: fixture_signature(
+                    &alice_pub,
+                    &fa_policy::principal_key::approval_message(&body.digest().unwrap()),
+                ),
+            },
+            verifier: &FixtureVerifier,
+        })
+    };
+    let ctx = h.ctx();
+    let recorded = h
+        .runtime
+        .block_on(fa_journal::policy::record_scoped_approval(
+            &mut h.db,
+            &ctx,
+            &h.book,
+            ApprovalRequest {
+                capability: alice_cap.clone(),
+                approved_proposal_digest: proposal_digest,
+                role: 0,
+            },
+            Some(effects),
+            Some(branch),
+            alice_signs(effects),
+        ))
+        .unwrap()
+        .expect("signed scoped v3 approval records");
     let alice_ref = recorded.approval();
 
     // Verify stored payload decodes as v3 carrying exact effects_digest + target_coordinate.
@@ -4148,7 +4223,7 @@ fn scoped_v3_approval_binds_effects_and_coordinate_at_commit() {
         panic!("expected bytes payload");
     };
     let (decoded, sig) = fa_policy::Approval::decode_record(raw.as_slice()).unwrap();
-    assert!(sig.is_none());
+    assert_eq!(sig.map(|signature| signature.generation), Some(0));
     assert_eq!(decoded.effects_digest, Some(effects));
     assert_eq!(decoded.target_coordinate, Some(branch));
 
@@ -4167,7 +4242,7 @@ fn scoped_v3_approval_binds_effects_and_coordinate_at_commit() {
             },
             Some(effects),
             Some(branch),
-            None,
+            alice_signs(effects),
         ))
         .unwrap()
         .expect("exact retry succeeds");
@@ -4188,7 +4263,7 @@ fn scoped_v3_approval_binds_effects_and_coordinate_at_commit() {
             },
             Some(wrong_effects),
             Some(branch),
-            None,
+            alice_signs(wrong_effects),
         ))
         .unwrap()
         .expect_err("different effects_digest must conflict");
@@ -4318,10 +4393,10 @@ fn scoped_v3_approval_binds_effects_and_coordinate_at_commit() {
         .expect("signed scoped v3 approval records");
     let bob_ref = bob_recorded.approval();
 
-    // 3. Record a legacy v1 approval by Carol on the same proposal digest.
+    // 3. Record a v1 approval by Carol on the same proposal digest.
     let carol_ref = h
         .approve(CAROL, proposal_digest)
-        .expect("carol legacy v1 approval")
+        .expect("carol v1 approval")
         .approval();
 
     // 4. Commit-time authorization inside WriteTxn.
@@ -4334,7 +4409,7 @@ fn scoped_v3_approval_binds_effects_and_coordinate_at_commit() {
     let txn_cx = ctx.txn();
     let txn = h.db.begin(&txn_cx).unwrap();
 
-    // Both Alice (unsigned v3) and Bob (signed v3 + branch-caveat) admit on exact match.
+    // Both Alice (v3) and Bob (v3 + branch-caveat) admit on exact match.
     fa_journal::policy::authorize_approvals_scoped_in(
         &txn,
         &h.db,
@@ -5054,11 +5129,13 @@ fn principal_vertices_journal_and_enforce_live_model_family_sod() {
     }
 }
 
-/// Cryptographic dual control (fa-z46b): dual-control period transitions require
-/// distinct verified signing keys — unsigned approvals, wrong-digest
-/// signatures, an alias sharing the preparer's key, two approver aliases
-/// sharing one key, and rotated-out generations are each refused without
-/// mutating the period state.
+/// Cryptographic dual control (fa-z46b): a dual-control period transition
+/// needs two approvals, each signed by the key its approver had registered
+/// when it was recorded, and no key counts twice. Typed names with no keys,
+/// a signature over another proposal, an alias sharing the preparer's key,
+/// two aliases sharing one key, and a rotated-out generation are each refused
+/// without moving the period or writing anything. The rule compares keys: it
+/// does not show that two people hold them.
 #[test]
 fn dual_control_requires_two_verified_signers() {
     use fa_journal::principal_key::read_principal_keys;
@@ -5066,8 +5143,58 @@ fn dual_control_requires_two_verified_signers() {
     use fa_policy::principal_key::{SCHEME_ED25519, approval_message};
     use fa_policy::{Approval, PrincipalSignature};
 
+    fn refused_unchanged(
+        h: &mut Harness,
+        expected: &str,
+        act: impl FnOnce(&mut Harness) -> Result<(), Refusal>,
+    ) -> Refusal {
+        let before = h.db.frontier().unwrap();
+        let rows = h.db.vertices().unwrap();
+        let refused = act(h).unwrap_err();
+        assert_eq!((refused.code, refused.exit), (expected, exit::SAFETY));
+        assert_eq!(h.db.frontier().unwrap(), before, "{refused}");
+        assert_eq!(h.db.vertices().unwrap(), rows, "{refused}");
+        refused
+    }
+
     let mut h = harness();
     h.close_march();
+    let lock_key = b"fa-z46b-lock-march";
+    let lock_proposal = h.period_proposal(PeriodState::Closed, PeriodState::Locked, lock_key);
+    let lock_digest = lock_proposal.proposal_digest().unwrap();
+    let lock = |h: &mut Harness, approvals: &[ApprovalRef]| {
+        h.transition_with(PeriodTransition::Lock, lock_key, &period_cap(), approvals)
+            .map(|done| assert_eq!(done.to, PeriodState::Locked))
+    };
+
+    // 1. Nobody has a key. Typing two names records no approval, and the
+    //    refusal names both commands without promising what keys cannot show.
+    for typed in [ALICE, BOB] {
+        let refused = refused_unchanged(&mut h, code::APPROVAL_SIGNATURE, |h| {
+            h.approve_unsigned(typed, lock_digest).map(|_| ())
+        });
+        assert!(
+            refused.message.contains("no registered signing key"),
+            "{refused}"
+        );
+        for needle in [
+            "fa principal key new --out",
+            "fa principal key add --sign-key",
+            "distinct keys do not prove distinct people",
+        ] {
+            assert!(refused.fix.contains(needle), "{needle}: {refused}");
+        }
+    }
+
+    // 2. Consumption is the boundary: two such approvals an earlier version
+    //    did record authorize nothing now, alone or together.
+    let typed = [VId(25), VId(26)]
+        .map(|typed| class_scoped_approval::import_unsigned_approval(&mut h, typed, lock_digest));
+    for cited in [&typed[..], &typed[..1]] {
+        let refused = refused_unchanged(&mut h, code::APPROVAL_SIGNATURE, |h| lock(h, cited));
+        assert!(refused.message.contains("is unsigned"), "{refused}");
+        assert!(refused.fix.contains("new idempotency key"), "{refused}");
+    }
 
     let preparer_key = [100u8; 32];
     let alice_key = [101u8; 32];
@@ -5080,9 +5207,6 @@ fn dual_control_requires_two_verified_signers() {
     // one signing key cannot satisfy dual control.
     class_scoped_approval::register_fixture_key(&mut h, CAROL, alice_key);
 
-    let lock_key = b"fa-z46b-lock-march";
-    let lock_proposal = h.period_proposal(PeriodState::Closed, PeriodState::Locked, lock_key);
-    let lock_digest = lock_proposal.proposal_digest().unwrap();
     let other_digest = h
         .period_proposal(PeriodState::Closed, PeriodState::Locked, b"other-lock-key")
         .proposal_digest()
@@ -5104,185 +5228,179 @@ fn dual_control_requires_two_verified_signers() {
                 scheme: SCHEME_ED25519,
                 generation,
                 key_id: key_record.key.key_id(),
-                bytes: class_scoped_approval::fixture_signature(
+                bytes: signed_approval::fixture_signature(
                     &key_bytes,
                     &approval_message(&body.digest().unwrap()),
                 ),
             };
             (cap, sig)
         };
+    let record = |h: &mut Harness, (capability, signature): (Capability, PrincipalSignature)| {
+        let ctx = h.ctx();
+        h.runtime
+            .block_on(fa_journal::policy::record_signed_approval_for(
+                &mut h.db,
+                &ctx,
+                &h.book,
+                capability,
+                &lock_proposal,
+                0,
+                Some(fa_journal::policy::SignedBy {
+                    signature,
+                    verifier: &signed_approval::FixtureVerifier,
+                }),
+            ))
+            .unwrap()
+            .map(|recorded| recorded.approval())
+    };
 
-    // 1. Unsigned approval for keyed ALICE is refused FA-REF-205.
-    let err = h.approve(ALICE, lock_digest).unwrap_err();
-    assert_eq!(
-        (err.code, err.exit),
-        (code::APPROVAL_SIGNATURE, exit::SAFETY)
-    );
+    // 3. A keyed principal cannot approve unsigned either.
+    refused_unchanged(&mut h, code::APPROVAL_SIGNATURE, |h| {
+        h.approve_unsigned(ALICE, lock_digest).map(|_| ())
+    });
 
-    // 2. Signature computed over a different proposal digest is refused FA-REF-205.
-    let (alice_cap, wrong_digest_sig) = sign_for(&h, ALICE, alice_key, 0, other_digest);
-    let ctx = h.ctx();
-    let err = h
-        .runtime
-        .block_on(fa_journal::policy::record_signed_approval_for(
-            &mut h.db,
-            &ctx,
-            &h.book,
-            alice_cap,
-            &lock_proposal,
-            0,
-            Some(fa_journal::policy::SignedBy {
-                signature: wrong_digest_sig,
-                verifier: &class_scoped_approval::FixtureVerifier,
-            }),
-        ))
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(
-        (err.code, err.exit),
-        (code::APPROVAL_SIGNATURE, exit::SAFETY)
-    );
+    // 4. A signature over a different proposal digest is refused.
+    let wrong_digest = sign_for(&h, ALICE, alice_key, 0, other_digest);
+    refused_unchanged(&mut h, code::APPROVAL_SIGNATURE, |h| {
+        record(h, wrong_digest).map(|_| ())
+    });
 
-    // 3. Valid signatures by ALICE and CAROL (two aliases sharing alice_key)
-    //    record individually, but Lock refuses duplicate signing keys under
-    //    independent_signing_keys!
-    let (alice_cap, alice_sig) = sign_for(&h, ALICE, alice_key, 0, lock_digest);
-    let app_alice = h
-        .runtime
-        .block_on(fa_journal::policy::record_signed_approval_for(
-            &mut h.db,
-            &ctx,
-            &h.book,
-            alice_cap,
-            &lock_proposal,
-            0,
-            Some(fa_journal::policy::SignedBy {
-                signature: alice_sig,
-                verifier: &class_scoped_approval::FixtureVerifier,
-            }),
-        ))
-        .unwrap()
-        .unwrap()
-        .approval();
+    // 5. ALICE and CAROL, two aliases sharing alice_key, record individually;
+    //    the Lock counts one signer, not two.
+    let by_alice = sign_for(&h, ALICE, alice_key, 0, lock_digest);
+    let app_alice = record(&mut h, by_alice).unwrap();
+    let by_carol = sign_for(&h, CAROL, alice_key, 0, lock_digest);
+    let app_carol = record(&mut h, by_carol).unwrap();
+    let refused = refused_unchanged(&mut h, "FA-REF-008", |h| lock(h, &[app_alice, app_carol]));
+    assert!(refused.message.contains("same signing key"), "{refused}");
 
-    let (carol_cap, carol_sig) = sign_for(&h, CAROL, alice_key, 0, lock_digest);
-    let app_carol = h
-        .runtime
-        .block_on(fa_journal::policy::record_signed_approval_for(
-            &mut h.db,
-            &ctx,
-            &h.book,
-            carol_cap,
-            &lock_proposal,
-            0,
-            Some(fa_journal::policy::SignedBy {
-                signature: carol_sig,
-                verifier: &class_scoped_approval::FixtureVerifier,
-            }),
-        ))
-        .unwrap()
-        .unwrap()
-        .approval();
-
-    let before_shared = h.db.frontier().unwrap();
-    let err = h
-        .transition_with(
-            PeriodTransition::Lock,
-            lock_key,
-            &period_cap(),
-            &[app_alice, app_carol],
-        )
-        .unwrap_err();
-    assert_eq!((err.code, err.exit), ("FA-REF-008", exit::SAFETY), "{err}");
-    assert_eq!(h.db.frontier().unwrap(), before_shared);
-
-    // 4. An alias keyed with PREPARER's key cannot approve PREPARER's Lock!
+    // 6. An alias keyed with PREPARER's key cannot approve PREPARER's Lock.
     let prep_alias = VId(24);
     class_scoped_approval::register_fixture_key(&mut h, prep_alias, preparer_key);
-    let (alias_cap, alias_sig) = sign_for(&h, prep_alias, preparer_key, 0, lock_digest);
-    let app_alias = h
-        .runtime
-        .block_on(fa_journal::policy::record_signed_approval_for(
-            &mut h.db,
-            &ctx,
-            &h.book,
-            alias_cap,
-            &lock_proposal,
-            0,
-            Some(fa_journal::policy::SignedBy {
-                signature: alias_sig,
-                verifier: &class_scoped_approval::FixtureVerifier,
-            }),
-        ))
-        .unwrap()
-        .unwrap()
-        .approval();
-    let before_alias = h.db.frontier().unwrap();
-    let err = h
-        .transition_with(
-            PeriodTransition::Lock,
-            lock_key,
-            &period_cap(),
-            &[app_alias],
-        )
-        .unwrap_err();
-    assert_eq!((err.code, err.exit), ("FA-REF-008", exit::SAFETY), "{err}");
-    assert_eq!(h.db.frontier().unwrap(), before_alias);
+    let by_alias = sign_for(&h, prep_alias, preparer_key, 0, lock_digest);
+    let app_alias = record(&mut h, by_alias).unwrap();
+    let refused = refused_unchanged(&mut h, "FA-REF-008", |h| lock(h, &[app_alice, app_alias]));
+    assert!(refused.message.contains("same signing key"), "{refused}");
+    refused_unchanged(&mut h, "FA-REF-008", |h| lock(h, &[app_alias]));
 
-    // 5. Rotate BOB to generation 1; approval signed with rotated-out gen 0 fails FA-REF-205.
+    // 7. One verified signer and one unsigned record are not two signers.
+    refused_unchanged(&mut h, code::APPROVAL_SIGNATURE, |h| {
+        lock(h, &[app_alice, typed[0]])
+    });
+
+    // 8. BOB rotates; a signature by the rotated-out generation is refused at
+    //    recording.
     assert_eq!(
         class_scoped_approval::register_fixture_key(&mut h, BOB, bob_key_v1),
         1
     );
-    let (bob_cap_old, bob_sig_old) = sign_for(&h, BOB, bob_key_v0, 0, lock_digest);
-    let err = h
-        .runtime
-        .block_on(fa_journal::policy::record_signed_approval_for(
-            &mut h.db,
-            &ctx,
-            &h.book,
-            bob_cap_old,
-            &lock_proposal,
-            0,
-            Some(fa_journal::policy::SignedBy {
-                signature: bob_sig_old,
-                verifier: &class_scoped_approval::FixtureVerifier,
-            }),
-        ))
-        .unwrap()
+    let by_old_bob = sign_for(&h, BOB, bob_key_v0, 0, lock_digest);
+    refused_unchanged(&mut h, code::APPROVAL_SIGNATURE, |h| {
+        record(h, by_old_bob).map(|_| ())
+    });
+
+    // 9. The same signature written past the recording checks is refused at
+    //    consumption: its key was rotated out before the approval's sequence.
+    let dave = VId(27);
+    class_scoped_approval::register_fixture_key(&mut h, dave, [104; 32]);
+    class_scoped_approval::register_fixture_key(&mut h, dave, [105; 32]);
+    let rotated_out =
+        class_scoped_approval::import_approval_signed_as(&mut h, dave, lock_digest, 0, [104; 32]);
+    let refused = refused_unchanged(&mut h, code::APPROVAL_SIGNATURE, |h| {
+        lock(h, &[app_alice, rotated_out])
+    });
+    assert!(
+        refused.message.contains("key generation 0")
+            && refused.message.contains("current generation is 1"),
+        "{refused}"
+    );
+    // So is a signature under a name that never registered a key.
+    let unregistered = class_scoped_approval::import_approval_signed_as(
+        &mut h,
+        VId(28),
+        lock_digest,
+        0,
+        [106; 32],
+    );
+    let refused = refused_unchanged(&mut h, code::APPROVAL_SIGNATURE, |h| {
+        lock(h, &[app_alice, unregistered])
+    });
+    assert!(
+        refused.message.contains("no registered signing key"),
+        "{refused}"
+    );
+    assert_eq!(h.march_state(), PeriodState::Closed);
+
+    // 10. ALICE (generation 0) and BOB (generation 1), two distinct verified
+    //     keys, satisfy dual control over the same proposal.
+    let by_bob = sign_for(&h, BOB, bob_key_v1, 1, lock_digest);
+    let app_bob = record(&mut h, by_bob).unwrap();
+    lock(&mut h, &[app_alice, app_bob])
+        .expect("two distinct verified key holders must admit dual-control Lock");
+    assert_eq!(h.march_state(), PeriodState::Locked);
+}
+
+/// An approval an earlier version recorded unsigned stays in history and
+/// readable (fa-z46b). Its slot is immutable, so signing the same proposal
+/// again cannot repair it; the refusal sends the approver to a fresh one.
+#[test]
+fn an_unsigned_record_stays_readable_and_cannot_be_signed_after_the_fact() {
+    use fa_journal::refusal::code;
+    let mut h = harness();
+    h.close_march();
+    let capability = human(PREPARER, &["post", "post_closed"]);
+    let first = h.proposal(PREPARER, 500, b"adjustment-v1", EntryClass::ADJUSTING);
+    let digest = first.proposal_digest().unwrap();
+    let unsigned = class_scoped_approval::import_unsigned_approval(&mut h, ALICE, digest);
+    class_scoped_approval::register_fixture_key(&mut h, ALICE, [107; 32]);
+    let before = h.db.frontier().unwrap();
+    let rows = h.db.vertices().unwrap();
+
+    let again = h.approve(ALICE, digest).unwrap_err();
+    let cited = h
+        .post(first, capability.clone(), vec![unsigned])
         .unwrap_err();
+    for refused in [again, cited] {
+        assert_eq!(
+            (refused.code, refused.exit),
+            (code::APPROVAL_SIGNATURE, exit::SAFETY)
+        );
+        assert!(refused.message.contains("is unsigned"), "{refused}");
+        assert!(refused.fix.contains("new idempotency key"), "{refused}");
+    }
+    assert_eq!(h.db.frontier().unwrap(), before);
+    assert_eq!(h.db.vertices().unwrap(), rows);
+    let kept = fa_journal::policy::approval_records(&h.db, &[unsigned.approval_vid]).unwrap();
     assert_eq!(
-        (err.code, err.exit),
-        (code::APPROVAL_SIGNATURE, exit::SAFETY)
+        fa_journal::principal_key::approval_signer(&kept[&unsigned.approval_vid]).unwrap(),
+        None,
+        "the record stays readable, and reads as unsigned"
     );
 
-    // 6. Positive: ALICE (gen 0, alice_key) + BOB (gen 1, bob_key_v1) satisfy dual control!
-    let (bob_cap_v1, bob_sig_v1) = sign_for(&h, BOB, bob_key_v1, 1, lock_digest);
-    let app_bob = h
-        .runtime
-        .block_on(fa_journal::policy::record_signed_approval_for(
-            &mut h.db,
-            &ctx,
-            &h.book,
-            bob_cap_v1,
-            &lock_proposal,
-            0,
-            Some(fa_journal::policy::SignedBy {
-                signature: bob_sig_v1,
-                verifier: &class_scoped_approval::FixtureVerifier,
-            }),
-        ))
-        .unwrap()
+    // The fix the refusal gives works.
+    let fresh = h.proposal(PREPARER, 500, b"adjustment-v2", EntryClass::ADJUSTING);
+    let signed = h
+        .approve(ALICE, fresh.proposal_digest().unwrap())
         .unwrap()
         .approval();
+    h.post(fresh, capability, vec![signed]).unwrap();
+}
 
-    let locked = h
-        .transition_with(
-            PeriodTransition::Lock,
-            lock_key,
-            &period_cap(),
-            &[app_alice, app_bob],
-        )
-        .expect("two distinct verified key holders must admit dual-control Lock");
-    assert_eq!(locked.to, PeriodState::Locked);
+/// Work that needs no approval needs no key: one person who never registered
+/// a key posts an entry and closes the period (fa-z46b).
+#[test]
+fn work_that_needs_no_approval_needs_no_signing_key() {
+    let mut h = harness();
+    let original = h.proposal(PREPARER, 500, b"keyless", EntryClass::ORIGINAL);
+    assert!(matches!(
+        h.post(original, human(PREPARER, &["post"]), Vec::new()),
+        Ok(Posted::Committed { .. })
+    ));
+    h.close_march();
+    assert_eq!(h.march_state(), PeriodState::Closed);
+    assert!(
+        fa_journal::principal_key::read_principal_keys(&h.db, &h.book, PREPARER)
+            .unwrap()
+            .is_empty()
+    );
 }
