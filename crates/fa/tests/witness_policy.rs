@@ -26,6 +26,10 @@ use fa_verify::checkpoint::witness::{
 };
 use fgdb_types::{CommitSeq, VId};
 
+#[path = "support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKey;
+
 const PREPARER: VId = VId(10);
 const APPROVER_A: VId = VId(20);
 const APPROVER_B: VId = VId(30);
@@ -225,12 +229,12 @@ fn post_revenue(
 
 fn dual_approve(book: &mut Book, digest: [u8; 32]) -> Vec<ApprovalRef> {
     let app_a = book
-        .approve(full_human(APPROVER_A), digest)
+        .approve_with_key(full_human(APPROVER_A), digest)
         .unwrap()
         .unwrap()
         .approval();
     let app_b = book
-        .approve(full_human(APPROVER_B), digest)
+        .approve_with_key(full_human(APPROVER_B), digest)
         .unwrap()
         .unwrap()
         .approval();
@@ -395,12 +399,12 @@ fn journaled_witness_policy_governs_checkpoints_enforces_sod_and_verifies_offlin
         .unwrap();
     let gen0_prop_digest = gen0_prop.proposal_digest().unwrap();
     let self_app = book
-        .approve(full_human(PREPARER), gen0_prop_digest)
+        .approve_with_key(full_human(PREPARER), gen0_prop_digest)
         .unwrap()
         .unwrap()
         .approval();
     let app_a = book
-        .approve(full_human(APPROVER_A), gen0_prop_digest)
+        .approve_with_key(full_human(APPROVER_A), gen0_prop_digest)
         .unwrap()
         .unwrap()
         .approval();
@@ -433,7 +437,7 @@ fn journaled_witness_policy_governs_checkpoints_enforces_sod_and_verifies_offlin
 
     // 3. Activate gen-0 with 2 independent Human approvers + verify exact idempotent retry.
     let app_b = book
-        .approve(full_human(APPROVER_B), gen0_prop_digest)
+        .approve_with_key(full_human(APPROVER_B), gen0_prop_digest)
         .unwrap()
         .unwrap()
         .approval();
