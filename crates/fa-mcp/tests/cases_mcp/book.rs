@@ -509,7 +509,46 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn key_file(&self, principal: &str) -> PathBuf {
+        self.work_dir.join(format!("{principal}.signing-key"))
+    }
+
+    /// The key file `principal` approves with (fa-z46b): made and registered
+    /// on first use, which publishes one control entry.
+    fn signing_key(&self, principal: &str) -> String {
+        let path = self.key_file(principal);
+        let key = path.display().to_string();
+        if !path.exists() {
+            let new = ["principal", "key", "new", "--out", &key, "--json"];
+            cli_ok(&self.book_dir, &new.map(s));
+            let add = [
+                "principal",
+                "key",
+                "add",
+                "--sign-key",
+                &key,
+                "--as",
+                principal,
+                "--json",
+            ];
+            cli_ok(&self.book_dir, &add.map(s));
+        }
+        key
+    }
+
+    /// `--sign-key <file>` once `principal` has a key: it must then sign its
+    /// attestations too (FA-REF-206).
+    fn attesting_key(&self, principal: &str) -> Vec<String> {
+        let path = self.key_file(principal);
+        if path.exists() {
+            vec![s("--sign-key"), path.display().to_string()]
+        } else {
+            Vec::new()
+        }
+    }
+
     fn approve_as(&mut self, label: &str, digest: &str) -> String {
+        let key = self.signing_key(label);
         let (_, obs) = cli_ok(
             &self.book_dir,
             &[
@@ -518,6 +557,8 @@ impl<'a> Builder<'a> {
                 digest.to_string(),
                 s("--as"),
                 label.to_string(),
+                s("--sign-key"),
+                key,
                 s("--json"),
             ],
         );
@@ -577,25 +618,24 @@ impl<'a> Builder<'a> {
             .and_then(|e| e.strip_prefix("manual_assertion:"))
         {
             let plan = self.work_dir.join(format!("{}.plan", it.id));
-            let (exit, _, _) = cli_book(
-                &self.book_dir,
-                &[
-                    s("document"),
-                    s("attest"),
-                    s("manual"),
-                    s("--intent"),
-                    file,
-                    s("--reason"),
-                    code.to_string(),
-                    s("--statement"),
-                    format!("Manual assertion for {}", it.fact),
-                    s("--plan-out"),
-                    plan.display().to_string(),
-                    s("--as"),
-                    it.principal.clone(),
-                    s("--json"),
-                ],
-            );
+            let mut args = vec![
+                s("document"),
+                s("attest"),
+                s("manual"),
+                s("--intent"),
+                file,
+                s("--reason"),
+                code.to_string(),
+                s("--statement"),
+                format!("Manual assertion for {}", it.fact),
+                s("--plan-out"),
+                plan.display().to_string(),
+                s("--as"),
+                it.principal.clone(),
+                s("--json"),
+            ];
+            args.extend(self.attesting_key(&it.principal));
+            let (exit, _, _) = cli_book(&self.book_dir, &args);
             if exit == 0 {
                 let (_, _, obs) = cli_book(
                     &self.book_dir,
@@ -1131,18 +1171,17 @@ impl<'a> Builder<'a> {
             .expect("disclosure document");
         let oid = self.disclosure_copy(step, doc);
         if let Some(reviewer) = doc.reviewed_by.as_deref().filter(|r| !r.is_empty()) {
-            cli_ok(
-                &self.book_dir,
-                &[
-                    s("document"),
-                    s("attest"),
-                    s("review"),
-                    oid.clone(),
-                    s("--as"),
-                    reviewer.to_string(),
-                    s("--json"),
-                ],
-            );
+            let mut args = vec![
+                s("document"),
+                s("attest"),
+                s("review"),
+                oid.clone(),
+                s("--as"),
+                reviewer.to_string(),
+                s("--json"),
+            ];
+            args.extend(self.attesting_key(reviewer));
+            cli_ok(&self.book_dir, &args);
         }
         let mut args = vec![s("case"), s("disclose"), n, s("--document"), oid];
         for digest in self.case_diffs.get(&c.id).into_iter().flatten() {

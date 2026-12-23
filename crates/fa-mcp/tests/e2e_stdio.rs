@@ -6810,8 +6810,20 @@ fn the_case_cluster_reads_a_posted_cases_statement_diffs_like_the_cli() {
     ok(&["case", "rehearse", "1", "--certificate", &rehearsal]);
     let digest = text_of(&last(&ok(&["case", "approve", "1", "--dry-run"])), "digest");
     let approve = |who: &str| {
+        let key = dir.join(format!("{who}.signing-key")).display().to_string();
+        let (kcode, kout) = cli(&["principal", "key", "new", "--out", &key]);
+        assert_eq!(kcode, 0, "principal key new failed: {kout}");
+        ok(&["principal", "key", "add", "--sign-key", &key, "--as", who]);
         text_of(
-            &last(&ok(&["approve", "--proposal", &digest, "--as", who])),
+            &last(&ok(&[
+                "approve",
+                "--proposal",
+                &digest,
+                "--as",
+                who,
+                "--sign-key",
+                &key,
+            ])),
             "approval_vid",
         )
     };
@@ -7701,12 +7713,32 @@ fn fa_notary_witness_policy_exposes_bitemporal_policy_and_enforces_token_pins() 
     ]))
     .unwrap();
     let p0_digest = plan0["proposal_digest"].as_str().unwrap().to_string();
+    let key_a = dir.join("approver-a.key").display().to_string();
+    let key_b = dir.join("approver-b.key").display().to_string();
+    for (who, key) in [("approver-a", &key_a), ("approver-b", &key_b)] {
+        let (kcode, kout) = cli(&["principal", "key", "new", "--out", key]);
+        assert_eq!(kcode, 0, "principal key new failed: {kout}");
+        cli_data(&[
+            "principal",
+            "key",
+            "add",
+            "--sign-key",
+            key,
+            "--as",
+            who,
+            "--book",
+            &b,
+            "--json",
+        ]);
+    }
     let app0_a: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
         "approve",
         "--proposal",
         &p0_digest,
         "--as",
         "approver-a",
+        "--sign-key",
+        &key_a,
         "--book",
         &b,
         "--json",
@@ -7718,6 +7750,8 @@ fn fa_notary_witness_policy_exposes_bitemporal_policy_and_enforces_token_pins() 
         &p0_digest,
         "--as",
         "approver-b",
+        "--sign-key",
+        &key_b,
         "--book",
         &b,
         "--json",
@@ -7785,6 +7819,8 @@ fn fa_notary_witness_policy_exposes_bitemporal_policy_and_enforces_token_pins() 
         &p1_digest,
         "--as",
         "approver-a",
+        "--sign-key",
+        &key_a,
         "--book",
         &b,
         "--json",
@@ -7796,6 +7832,8 @@ fn fa_notary_witness_policy_exposes_bitemporal_policy_and_enforces_token_pins() 
         &p1_digest,
         "--as",
         "approver-b",
+        "--sign-key",
+        &key_b,
         "--book",
         &b,
         "--json",
@@ -7977,12 +8015,32 @@ fn fa_evidence_external_policy_exposes_bitemporal_posture_and_enforces_token_pin
     ]))
     .unwrap();
     let p0_digest = plan0["proposal_digest"].as_str().unwrap().to_string();
+    let key_a = dir.join("approver-a.key").display().to_string();
+    let key_b = dir.join("approver-b.key").display().to_string();
+    for (who, key) in [("approver-a", &key_a), ("approver-b", &key_b)] {
+        let (kcode, kout) = cli(&["principal", "key", "new", "--out", key]);
+        assert_eq!(kcode, 0, "principal key new failed: {kout}");
+        cli_data(&[
+            "principal",
+            "key",
+            "add",
+            "--sign-key",
+            key,
+            "--as",
+            who,
+            "--book",
+            &b,
+            "--json",
+        ]);
+    }
     let app0_a: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
         "approve",
         "--proposal",
         &p0_digest,
         "--as",
         "approver-a",
+        "--sign-key",
+        &key_a,
         "--book",
         &b,
         "--json",
@@ -7994,6 +8052,8 @@ fn fa_evidence_external_policy_exposes_bitemporal_posture_and_enforces_token_pin
         &p0_digest,
         "--as",
         "approver-b",
+        "--sign-key",
+        &key_b,
         "--book",
         &b,
         "--json",
@@ -8059,6 +8119,8 @@ fn fa_evidence_external_policy_exposes_bitemporal_posture_and_enforces_token_pin
         &p1_digest,
         "--as",
         "approver-a",
+        "--sign-key",
+        &key_a,
         "--book",
         &b,
         "--json",
@@ -8070,6 +8132,8 @@ fn fa_evidence_external_policy_exposes_bitemporal_posture_and_enforces_token_pin
         &p1_digest,
         "--as",
         "approver-b",
+        "--sign-key",
+        &key_b,
         "--book",
         &b,
         "--json",
@@ -8440,7 +8504,7 @@ fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
     let chart = dir.join("chart.json");
     std::fs::write(
         &chart,
-        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"}]}"#,
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"EUR"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"EUR"}]}"#,
     )
     .unwrap();
     cli_data(&[
@@ -8552,8 +8616,8 @@ fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
         "{ceiling_refusal:?}"
     );
 
-    // 3. The host Controller records `unit add XAU` and `unit version USD`
-    //    (scale 2 -> 4 effective 2026-04-01).
+    // 3. The host Controller records `unit add XAU` and `unit version EUR`
+    //    (non-base currency on a USD book; scale 2 -> 4 effective 2026-04-01).
     let added: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
         "unit",
         "add",
@@ -8575,7 +8639,7 @@ fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
     let versioned: JsonValue = fastmcp_rust::serde_json::from_str(&cli_data(&[
         "unit",
         "version",
-        "USD",
+        "EUR",
         "--scale",
         "4",
         "--effective-from",
@@ -8583,13 +8647,13 @@ fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
         "--law",
         "ExactPowerOfTen",
         "--key",
-        "host-ver-usd-v1",
+        "host-ver-eur-v1",
         "--book",
         &b,
         "--json",
     ]))
     .unwrap();
-    assert_eq!(versioned["unit"]["code"], json!("USD"), "{versioned}");
+    assert_eq!(versioned["unit"]["code"], json!("EUR"), "{versioned}");
     assert_eq!(versioned["unit"]["version"], json!(1), "{versioned}");
     assert_eq!(versioned["unit"]["scale"], json!(4), "{versioned}");
     assert_eq!(
@@ -8600,7 +8664,7 @@ fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
 
     // 4. A Preparer MCP session with read + post inspects the journaled units
     //    and cutovers via `fa_registry_unit list`, posts pre/post-cutover bare
-    //    "USD" entries, hits FA-REF-214 on explicit superseded USD@v0, and
+    //    "EUR" entries, hits FA-REF-214 on explicit superseded EUR@v0, and
     //    reads the exact spanning trial balance over MCP stdio.
     let mut mcp = Mcp::start_with(
         &book,
@@ -8637,43 +8701,43 @@ fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|u| u["code"] == json!("USD")
+            .any(|u| u["code"] == json!("EUR")
                 && u["version"] == json!(1)
                 && u["scale"] == json!(4)),
         "{listed}"
     );
 
-    // Pre-cutover bare "USD" resolves to USD@v0.
+    // Pre-cutover bare "EUR" resolves to EUR@v0.
     let (is_error, mar_text, _) = call_tool(
         &mut mcp,
         "fa_post_post",
         json!({
             "intent": {
                 "effective_date": "2026-03-20",
-                "idempotency_key": "mcp-mar-usd",
-                "description": "March bare USD over MCP",
+                "idempotency_key": "mcp-mar-eur",
+                "description": "March bare EUR over MCP",
                 "legs": [
-                    {"side": "debit", "account": "1000", "amount": "100.00 USD"},
-                    {"side": "credit", "account": "4000", "amount": "100.00 USD"}
+                    {"side": "debit", "account": "1000", "amount": "100.00 EUR"},
+                    {"side": "credit", "account": "4000", "amount": "100.00 EUR"}
                 ]
             },
             "evidence": [ev_oid]
         }),
     );
-    assert!(!is_error, "March bare USD post over MCP failed: {mar_text}");
+    assert!(!is_error, "March bare EUR post over MCP failed: {mar_text}");
 
-    // Post-cutover bare "USD" resolves to USD@v1 (4 decimal places).
+    // Post-cutover bare "EUR" resolves to EUR@v1 (4 decimal places).
     let (is_error, apr_text, _) = call_tool(
         &mut mcp,
         "fa_post_post",
         json!({
             "intent": {
                 "effective_date": "2026-04-05",
-                "idempotency_key": "mcp-apr-usd",
-                "description": "April bare 4dp USD over MCP",
+                "idempotency_key": "mcp-apr-eur",
+                "description": "April bare 4dp EUR over MCP",
                 "legs": [
-                    {"side": "debit", "account": "1000", "amount": "50.1234 USD"},
-                    {"side": "credit", "account": "4000", "amount": "50.1234 USD"}
+                    {"side": "debit", "account": "1000", "amount": "50.1234 EUR"},
+                    {"side": "credit", "account": "4000", "amount": "50.1234 EUR"}
                 ]
             },
             "evidence": [ev_oid]
@@ -8681,10 +8745,10 @@ fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
     );
     assert!(
         !is_error,
-        "April bare 4dp USD post over MCP failed: {apr_text}"
+        "April bare 4dp EUR post over MCP failed: {apr_text}"
     );
 
-    // Explicit USD@v0 after cutover MUST be refused with FA-REF-214 (exit 3).
+    // Explicit EUR@v0 after cutover MUST be refused with FA-REF-214 (exit 3).
     let (is_error, ref_text, _) = call_tool(
         &mut mcp,
         "fa_post_post",
@@ -8692,10 +8756,10 @@ fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
             "intent": {
                 "effective_date": "2026-04-10",
                 "idempotency_key": "mcp-apr-v0-refused",
-                "description": "Superseded USD@v0 after cutover",
+                "description": "Superseded EUR@v0 after cutover",
                 "legs": [
-                    {"side": "debit", "account": "1000", "amount": "10.00 USD@v0"},
-                    {"side": "credit", "account": "4000", "amount": "10.00 USD@v0"}
+                    {"side": "debit", "account": "1000", "amount": "10.00 EUR@v0"},
+                    {"side": "credit", "account": "4000", "amount": "10.00 EUR@v0"}
                 ]
             },
             "evidence": [ev_oid]
@@ -8703,13 +8767,13 @@ fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
     );
     assert!(
         is_error,
-        "explicit USD@v0 post-cutover must refuse: {ref_text}"
+        "explicit EUR@v0 post-cutover must refuse: {ref_text}"
     );
     let refusal = structured_error(&ref_text);
     assert_eq!(refusal["exit"], json!(3), "{refusal}");
     assert_eq!(refusal["refusal_id"], json!("FA-REF-214"), "{refusal}");
 
-    // Spanning Trial Balance folds March USD@v0 + April USD@v1 into exact USD@v1.
+    // Spanning Trial Balance folds March EUR@v0 + April EUR@v1 into exact EUR@v1.
     let (is_error, tb_text, _) = call_tool(
         &mut mcp,
         "fa_read_trial_balance",
@@ -8723,8 +8787,8 @@ fn unit_evolution_add_version_date_resolved_post_and_spanning_tb_over_mcp() {
     let rows = tb["rows"].as_array().unwrap();
     let cash = rows.iter().find(|r| r["code"] == json!("1000")).unwrap();
     let rev = rows.iter().find(|r| r["code"] == json!("4000")).unwrap();
-    assert_eq!(cash["debits"], json!("150.1234 USD@v1"), "{tb}");
-    assert_eq!(rev["credits"], json!("150.1234 USD@v1"), "{tb}");
+    assert_eq!(cash["debits"], json!("150.1234 EUR@v1"), "{tb}");
+    assert_eq!(rev["credits"], json!("150.1234 EUR@v1"), "{tb}");
     let conversions = tb["unit_conversions"].as_array().unwrap();
     assert_eq!(conversions.len(), 1, "{tb}");
     assert_eq!(conversions[0]["law"], json!("ExactPowerOfTen"), "{tb}");
@@ -8882,4 +8946,156 @@ fn agent_cannot_self_certify_connector_evidence() {
         "reviewed AgentUpload must rehearse cleanly: {post_review_text}"
     );
     assert_eq!(mcp.finish(), 0);
+}
+
+/// fa-r8zg.38: an invoice someone already entered is not entered again by an
+/// Agent, whatever key it chooses and whatever reason it gives. To enter it
+/// beside the first is a person's decision: a bound Preparer, which an Agent
+/// operates, is refused without an approval, and what an Agent drafts reaches
+/// trunk only when a person promotes it.
+#[test]
+fn an_agent_cannot_post_a_known_duplicate_without_approval() {
+    let dir = tmp("known-duplicate");
+    let book = dir.join("book");
+    let b = book.display().to_string();
+    let owner = |args: &[&str]| -> JsonValue {
+        let mut full = args.to_vec();
+        full.extend(["--book", &b, "--json"]);
+        fastmcp_rust::serde_json::from_str(&cli_data(&full)).unwrap()
+    };
+    owner(&["book", "create", "--name", "Known Duplicate MCP"]);
+    let chart = dir.join("chart.json");
+    std::fs::write(
+        &chart,
+        r#"{"accounts":[{"code":"1200","name":"Receivables","type":"Asset","unit":"USD"},{"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"}]}"#,
+    )
+    .unwrap();
+    owner(&["chart", "import", chart.to_str().unwrap()]);
+    owner(&["period", "create", "--fiscal-year", "2026"]);
+    owner(&["period", "open", "FY2026-P03"]);
+    let oid = source_document(&dir, &b);
+    let intent = |key: &str, beside: Option<&str>| {
+        let mut document = json!({"kind": "invoice", "number": "INV-7"});
+        if let Some(first) = beside {
+            document["in_addition_to"] = json!(first);
+        }
+        json!({
+            "class": "Original", "effective_date": "2026-03-14",
+            "description": "Hosting for March", "idempotency_key": key,
+            "document": document,
+            "legs": [
+                {"side": "debit", "account": "1200", "amount": "100.00 USD"},
+                {"side": "credit", "account": "4000", "amount": "100.00 USD"},
+            ],
+        })
+    };
+    let file = dir.join("first.json");
+    std::fs::write(&file, intent("ann-inv-7", None).to_string()).unwrap();
+    let posted = owner(&[
+        "post",
+        "--intent",
+        file.to_str().unwrap(),
+        "--evidence",
+        &oid,
+        "--as",
+        "ann",
+    ]);
+    let first = posted["vid"].as_str().expect("the first entry").to_string();
+    let rows = || owner(&["tb", "--period", "FY2026-P03"])["rows"].clone();
+    let once = rows();
+
+    let reason = "A second shipment under the same number";
+    let mut preparer =
+        Mcp::start_with(&book, &["--profile", "preparer", "--principal", "preparer"]);
+    preparer.discover();
+    for (what, arguments, expected) in [
+        (
+            "a similar entry stands",
+            json!({"intent": intent("again-1", None), "evidence": [oid]}),
+            "FA-REF-213",
+        ),
+        (
+            "a reason never enters a number twice",
+            json!({"intent": intent("again-2", None), "evidence": [oid], "allow_duplicate": reason}),
+            "FA-REF-032",
+        ),
+        (
+            "beside the first only with an approval",
+            json!({"intent": intent("again-3", Some(&first)), "evidence": [oid], "allow_duplicate": reason}),
+            "FA-REF-012",
+        ),
+    ] {
+        let (error, text, _) = call_tool(&mut preparer, "fa_post_post", arguments);
+        assert!(error, "{what}: {text}");
+        let refusal = structured_error(&text);
+        assert_eq!(refusal["refusal_id"], expected, "{what}: {text}");
+        // An Agent runs what it is offered: only reads may be.
+        for call in refusal["suggested_tool_calls"].as_array().unwrap() {
+            let tool = call["tool"].as_str().unwrap();
+            assert!(tool.starts_with("fa_read_"), "{what}: {text}");
+        }
+        assert_eq!(rows(), once, "{what}: nothing is posted");
+    }
+    assert_eq!(preparer.finish(), 0);
+
+    let mut agent = Mcp::start_with(&book, &["--cluster", "fa.draft"]);
+    agent.discover();
+    let (error, text, _) = call_tool(
+        &mut agent,
+        "fa_draft_manage",
+        json!({"action": "new", "name": "second-shipment"}),
+    );
+    assert!(!error, "{text}");
+    let (error, text, _) = call_tool(
+        &mut agent,
+        "fa_post_post",
+        json!({
+            "intent": intent("agent-1", None), "evidence": [oid],
+            "draft": "second-shipment", "allow_duplicate": reason,
+        }),
+    );
+    assert!(error, "a known document is not drafted again: {text}");
+    assert_eq!(structured_error(&text)["refusal_id"], "FA-REF-032");
+    let (error, text, _) = call_tool(
+        &mut agent,
+        "fa_post_post",
+        json!({
+            "intent": intent("agent-2", Some(&first)), "evidence": [oid],
+            "draft": "second-shipment", "allow_duplicate": reason,
+        }),
+    );
+    assert!(!error, "the Agent drafts the second shipment: {text}");
+    let planned: JsonValue = fastmcp_rust::serde_json::from_str(&text).unwrap();
+    let second = planned["entry"]
+        .as_str()
+        .expect("the drafted entry")
+        .to_string();
+    let (error, text, _) = call_tool(
+        &mut agent,
+        "fa_draft_manage",
+        json!({"action": "promote", "name": "second-shipment"}),
+    );
+    assert!(error, "an Agent promotes nothing: {text}");
+    assert_eq!(rows(), once, "a draft is not in the books");
+    assert_eq!(agent.finish(), 0);
+
+    owner(&[
+        "draft",
+        "promote",
+        "second-shipment",
+        "--as",
+        "controller",
+        "--yes",
+    ]);
+    let shown = owner(&["entry", "show", &second]);
+    assert_eq!(shown["document"]["place"], "in_addition_to", "{shown}");
+    assert_eq!(shown["document"]["place_entry"], first, "{shown}");
+    let receivable = rows()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["code"] == "1200")
+        .cloned()
+        .unwrap();
+    assert_eq!(receivable["net"], "200.00 USD");
 }

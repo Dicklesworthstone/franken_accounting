@@ -671,18 +671,18 @@ pub fn looks_like_reversal(
                 prior.vid
             ),
             format!(
-                "do not reverse an entry by posting an unlinked `Original` mirror entry; use `fa_post_reverse` (`fa reverse --entry {} --reason DataEntryError --date {date}`) so the `SUPERSEDES (Reversal)` edge is recorded",
+                "do not reverse an entry by posting an unlinked `Original` mirror entry; use `fa_post_reverse` (`fa reverse {} --reason DataEntryError --effective {date}`) so the `SUPERSEDES (Reversal)` edge is recorded",
                 prior.vid
             ),
             vec![ToolCall {
                 tool: "fa_post_reverse".into(),
                 arguments: json!({
-                    "entry": prior.vid,
+                    "vid": prior.vid,
                     "reason": "DataEntryError",
-                    "date": date,
+                    "effective": date,
                 }),
                 command: format!(
-                    "fa reverse --entry {} --reason DataEntryError --date {date} --json",
+                    "fa reverse {} --reason DataEntryError --effective {date} --json",
                     prior.vid
                 ),
             }],
@@ -1776,11 +1776,21 @@ mod tests {
         assert_eq!(
             e.suggested_tool_calls[0].arguments,
             json!({
-                "entry": vid,
+                "vid": vid,
                 "reason": "DataEntryError",
-                "date": "2026-03-16",
+                "effective": "2026-03-16",
             })
         );
+        // The suggestion is a call the tool accepts, not merely JSON.
+        let call = tool("fa_post_reverse")
+            .invocation(
+                &McpRegistry::embedded().expect("[mcp]"),
+                fa_cli::verbs::registry().expect("verbs.toml"),
+                &e.suggested_tool_calls[0].arguments,
+            )
+            .expect("fa_post_reverse accepts the suggested arguments");
+        assert_eq!(call.argv[0], "reverse");
+        assert!(call.argv.contains(&vid), "{:?}", call.argv);
 
         // Same direction (a second rent payment) or a different amount is allowed.
         assert!(

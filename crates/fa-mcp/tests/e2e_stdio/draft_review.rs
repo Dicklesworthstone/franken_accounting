@@ -1697,6 +1697,19 @@ fn completed_close_statements_over_stdio_match_the_original_package() {
         &fixture.evidence,
     ]);
     let controller = "package-controller";
+    let approver = "package-approver";
+    let key = fixture.dir.join("package-approver.key");
+    let key = key.to_str().unwrap();
+    native(&["principal", "key", "new", "--out", key]);
+    native(&[
+        "principal",
+        "key",
+        "add",
+        "--sign-key",
+        key,
+        "--as",
+        approver,
+    ]);
     for definition in ["balance-sheet", "income-statement"] {
         let report = native(&["statement", definition, "--for", PERIOD, "--certify"]);
         let oid = certificate(&report);
@@ -1719,7 +1732,9 @@ fn completed_close_statements_over_stdio_match_the_original_package() {
             "--proposal",
             plan["proposal_digest"].as_str().unwrap(),
             "--as",
-            "package-approver",
+            approver,
+            "--sign-key",
+            key,
         ]);
         native(&[
             "statement",
