@@ -797,10 +797,10 @@ fn a_full_document_refuses_another_entry_and_still_lets_each_be_reversed() {
             Ok(posted) => live.push(posted.entry_ref()),
             Err(refused) => break refused,
         }
-        assert!(live.len() <= 60, "a document must fill up");
+        assert!(live.len() <= 56, "a document must fill up");
     };
     eprintln!("after {} entries: {refused}", live.len());
-    assert_eq!(live.len(), 60);
+    assert_eq!(live.len(), 56);
     assert_eq!(
         refused.code,
         fa_journal::refusal::code::IDEMPOTENCY_CONFLICT,
@@ -821,7 +821,8 @@ fn a_full_document_refuses_another_entry_and_still_lets_each_be_reversed() {
     assert!(state.live_entries().is_empty());
     let bytes = state.canonical_bytes().expect("an encodable claim").len();
     eprintln!("a full claim takes {bytes} bytes");
-    assert!(bytes < 16_384, "{bytes}");
+    // The engine writes nine bytes for every eight of a byte value.
+    assert!(bytes <= 14_487, "{bytes}");
     verify_document_claims(&h.db, &h.ctx(), &h.book, head).expect("claims match the journal");
 }
 
@@ -846,7 +847,7 @@ fn a_reason_that_is_blank_or_sealed_under_another_key_is_refused() {
         entry
             .set_document_claim(&DocumentClaimExtension {
                 identity: DocumentIdentity::Unnumbered {
-                    kind: DocumentKind::Bill,
+                    kind: DocumentKind::Invoice,
                     legal_entity: None,
                     party: None,
                     reason: no_number,
@@ -875,6 +876,10 @@ fn a_reason_that_is_blank_or_sealed_under_another_key_is_refused() {
         assert_eq!(
             (refused.code, refused.exit),
             (code::STRUCTURE, exit::USAGE),
+            "{name}: {refused}"
+        );
+        assert!(
+            refused.message.starts_with("the reason this entry gives"),
             "{name}: {refused}"
         );
         assert_eq!(h.db.frontier().expect("frontier"), head, "{name}");

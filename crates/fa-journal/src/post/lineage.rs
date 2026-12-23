@@ -644,21 +644,28 @@ pub(super) fn reclassification_admissible<V: asupersync::fs::Vfs + Clone>(
             Ok(remaining) => remaining,
             Err(e) => return Ok(Err(reclassification_shape(e.to_string()))),
         };
+    let carrying_transfer = proposal
+        .base_totals
+        .as_ref()
+        .is_some_and(|bt| bt.fx_law_oid == crate::fx::FxLawId::CarryingTransfer.oid());
     match fa_palimpsest::validate_reclassification(&remaining, target, prop_stripped.as_ref()) {
-        Ok(()) => {
-            if proposal
-                .base_totals
-                .as_ref()
-                .is_some_and(|bt| bt.fx_law_oid == crate::fx::FxLawId::CarryingTransfer.oid())
-            {
-                crate::fx::verify_carrying_transfer_in_txn(
-                    txn, db, ctx, book, base_unit, target, proposal,
-                )
-            } else {
-                Ok(Ok(()))
-            }
-        }
+        Ok(()) if carrying_transfer => crate::fx::verify_carrying_transfer_in_txn(
+            txn, db, ctx, book, base_unit, target, proposal,
+        ),
+        Ok(()) => Ok(Ok(())),
         Err(e) => {
+            // A transfer prepared before another one took part of the item asks
+            // for more than is left. Its amounts follow from what it was
+            // prepared on, so it is prepared again; another amount in it would
+            // be refused as well.
+            if carrying_transfer
+                && let Err(stale) = crate::fx::verify_carrying_transfer_in_txn(
+                    txn, db, ctx, book, base_unit, target, proposal,
+                )?
+                && stale.code == code::CONFLICT
+            {
+                return Ok(Err(stale));
+            }
             let mut r =
                 reclassification_shape(e.to_string()).at("entry", format!("{:032x}", target.vid.0));
             let mut caps = Vec::new();

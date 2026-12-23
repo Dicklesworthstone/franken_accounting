@@ -28,11 +28,11 @@ use crate::rows::{ScalarReads, scalar_bytes};
 pub const DOC_CLAIM_MAGIC: &[u8; 16] = b"FA-DOC-CLAIM-V1\0";
 const DOC_CLAIM_VERSION: u16 = 1;
 /// Entries one document records, corrections included. The claim is one stored
-/// row, and the engine stores no row above 16 KiB: a place and the reversal
-/// that empties it take 256 bytes. Each live entry keeps room for its
-/// reversal, so a full document can still be taken out of the books (see
-/// [`check_transition`]).
-const MAX_ENTRIES_PER_CLAIM: usize = 120;
+/// row of at most 16 KiB, and the engine writes nine bytes for every eight of a
+/// byte value, which leaves the claim 14,487. A place and the reversal that
+/// empties it take 256. Each live entry keeps room for its reversal, so a full
+/// document can still be taken out of the books (see [`check_transition`]).
+const MAX_ENTRIES_PER_CLAIM: usize = 112;
 
 /// One place under a claimed document number or `(event, rule_name)` pair.
 #[derive(Clone, Debug, PartialEq, Eq)]

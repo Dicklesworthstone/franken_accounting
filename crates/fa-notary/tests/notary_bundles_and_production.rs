@@ -824,7 +824,7 @@ fn the_902_11_template_lists_facts_and_leaves_the_statements_unsigned() {
         let req = ImportRequest {
             principal: alice_id,
             source: fa_model::IntakeSource::Connector {
-                name: "ap-feed".into(),
+                name: "fa-import".into(),
                 version: "1".into(),
             },
             idempotency_key: b"imp-90211".to_vec(),

@@ -3021,12 +3021,14 @@ fn prepare_limit_change<V: asupersync::fs::Vfs + Clone>(
         None
     };
     let partitioned = partition_limit_change_periods(&all_periods, effective_from_start);
+    // The periods are in date order, so this is the earliest one left without
+    // a bound. A period nobody has opened yet counts: it can still be opened.
     if let Some(ref pcode) = req.spec.effective_from_period
         && (req.spec.new_limit.is_none() || old_scope == Some(LimitScope::Lifetime))
-        && partitioned
+        && let Some(unbounded) = partitioned
             .earlier
             .iter()
-            .any(|p| !matches!(p.state, PeriodState::Closed | PeriodState::Locked))
+            .find(|p| !matches!(p.state, PeriodState::Closed | PeriodState::Locked))
     {
         txn.abort();
         let verb = if req.spec.new_limit.is_none() {
@@ -3038,12 +3040,18 @@ fn prepare_limit_change<V: asupersync::fs::Vfs + Clone>(
             code::STRUCTURE,
             exit::USAGE,
             format!(
-                "cannot {verb} on `{}` effective from `{pcode}` while earlier periods remain open (they would become unbounded)",
-                acct.code
+                "cannot {verb} on `{}` from `{pcode}`: the earlier period `{}` is {} and would have no bound",
+                acct.code,
+                unbounded.code,
+                unbounded.state.name()
             ),
             "plan §5.5 (switching from Lifetime or clearing a limit cannot leave earlier open periods unbounded; fa-r8zg.26)",
-            "close the earlier open periods first, or name the earliest open period with --from-period",
-        )));
+            format!(
+                "give --from-period {}, the earliest period that is not closed, or close every period before {pcode} first",
+                unbounded.code
+            ),
+        )
+        .at("period", unbounded.code.clone())));
     }
     let target_period_codes: Vec<String> = if new_scope == Some(LimitScope::Period) {
         partitioned
@@ -3860,6 +3868,126 @@ mod limit_change_test_harness {
             self.runtime
                 .block_on(post(&mut self.db, &self.ctx, &self.book, req))
                 .unwrap()
+        }
+
+        /// Reverse the entry `original` made as `target`, on its own date and
+        /// with the right to post into a closed period.
+        pub fn reverse_entry(
+            &mut self,
+            original: &PostRequest,
+            target: EntryRef,
+            key: &[u8],
+            nonce: u8,
+        ) -> Result<Posted, Refusal> {
+            let mut proposal = original.proposal.clone();
+            proposal.class = EntryClass::REVERSAL;
+            for leg in &mut proposal.legs {
+                leg.side = match leg.side {
+                    Side::Debit => Side::Credit,
+                    Side::Credit => Side::Debit,
+                };
+            }
+            proposal.description = self.seal("limit test reversal", nonce);
+            proposal.idempotency_key = key.to_vec();
+            proposal.origin = EntryOrigin::Intent {
+                intent_oid: Oid(domain_digest(b"fa:intent:v1", &[key])),
+                intent_kind: 1,
+            };
+            proposal.supersession = vec![fa_model::Supersession {
+                target,
+                kind: fa_model::SupersessionKind::Reverses,
+                reason_code: 1,
+            }];
+            self.post_entry(PostRequest {
+                proposal,
+                approvals: Vec::new(),
+                capability: Capability::embedded(AUTHOR, &["post", "post_closed"]).unwrap(),
+                plan_certificate: None,
+            })
+        }
+
+        pub fn move_period(&mut self, code: &str, to: PeriodTransition, nonce: u8) {
+            let description = self.seal("move a period", nonce);
+            self.runtime
+                .block_on(crate::period::transition_period(
+                    &mut self.db,
+                    &self.ctx,
+                    &self.book,
+                    code,
+                    to,
+                    AUTHOR,
+                    1,
+                    format!("move:{code}:{to:?}").as_bytes(),
+                    description,
+                    &self.cap_author,
+                    &[],
+                ))
+                .unwrap()
+                .unwrap();
+        }
+
+        /// Close the period of the opening balances, which a new book leaves
+        /// unopened.
+        pub fn close_opening_period(&mut self, nonce: u8) {
+            for to in [
+                PeriodTransition::Open,
+                PeriodTransition::SoftClose,
+                PeriodTransition::Close,
+            ] {
+                self.move_period("FY2026-OPEN", to, nonce);
+            }
+        }
+
+        /// Lock the closed period of the opening balances: only then does it
+        /// take migrated entries.
+        pub fn lock_opening_period(&mut self, nonce: u8) {
+            let key = b"move:FY2026-OPEN:Lock";
+            let description = self.seal("lock the opening period", nonce);
+            let period = crate::policy::calendar_period(&self.book, "FY2026-OPEN").unwrap();
+            let digest = crate::period::transition_proposal(
+                &self.book,
+                &period,
+                PeriodState::Closed,
+                PeriodState::Locked,
+                AUTHOR,
+                1,
+                key,
+                description.clone(),
+            )
+            .proposal_digest()
+            .unwrap();
+            let approval = self
+                .runtime
+                .block_on(crate::signed_approval::approve(
+                    &mut self.db,
+                    &self.ctx,
+                    &self.book,
+                    crate::policy::ApprovalRequest {
+                        capability: self.cap_approver.clone(),
+                        approved_proposal_digest: digest,
+                        role: 0,
+                    },
+                    None,
+                ))
+                .unwrap()
+                .unwrap()
+                .approval();
+            self.runtime
+                .block_on(crate::period::transition_period(
+                    &mut self.db,
+                    &self.ctx,
+                    &self.book,
+                    "FY2026-OPEN",
+                    PeriodTransition::Lock,
+                    AUTHOR,
+                    1,
+                    key,
+                    description,
+                    &self.cap_author,
+                    &[approval],
+                ))
+                .unwrap()
+                .unwrap();
         }
 
         pub fn prepare_post_entry(&mut self, req: PostRequest) -> Result<PostPreparation, Refusal> {
@@ -5260,6 +5388,7 @@ mod tests {
         use limit_change_test_harness::LimitHarness;
 
         let mut h = LimitHarness::new(141);
+        h.close_opening_period(140);
         let approver_cap = h.cap_approver.clone();
         let old_life = BalanceLimit {
             lower: Some(0),
@@ -5308,26 +5437,18 @@ mod tests {
             .unwrap()
             .expect_err("Lifetime -> Period with open earlier period must be refused");
         assert_eq!(err_open_p01.code, code::STRUCTURE, "{err_open_p01}");
+        assert!(
+            err_open_p01.message.contains("`FY2026-P01` is Open"),
+            "{err_open_p01}"
+        );
+        assert!(
+            err_open_p01.fix.contains("--from-period FY2026-P01"),
+            "{err_open_p01}"
+        );
 
         // Close P01 first, then Lifetime -> Period from P02 succeeds!
         for tr in [PeriodTransition::SoftClose, PeriodTransition::Close] {
-            let desc = h.seal("close P01", 143);
-            h.runtime
-                .block_on(crate::period::transition_period(
-                    &mut h.db,
-                    &h.ctx,
-                    &h.book,
-                    "FY2026-P01",
-                    tr,
-                    limit_change_test_harness::AUTHOR,
-                    1,
-                    format!("close-p01:{tr:?}").as_bytes(),
-                    desc,
-                    &h.cap_author,
-                    &[],
-                ))
-                .unwrap()
-                .unwrap();
+            h.move_period("FY2026-P01", tr, 143);
         }
 
         let to_period = h.make_limit_req(
@@ -5435,6 +5556,8 @@ mod tests {
         use limit_change_test_harness::{APPROVER, AUTHOR, LimitHarness};
 
         let mut h = LimitHarness::new(151);
+        h.close_opening_period(150);
+        h.lock_opening_period(149);
         let opening = DateDay::from_ymd(2026, 1, 1).unwrap();
         let cap_approver2 = Capability::embedded(VId(703), &["approve"]).unwrap();
 
@@ -5706,35 +5829,39 @@ mod tests {
     }
 
     #[test]
-    fn closed_later_period_keeps_prior_bound_and_cell_when_reopened() {
+    fn a_closed_later_period_keeps_its_prior_bound_when_an_entry_in_it_is_reversed() {
         use limit_change_test_harness::LimitHarness;
 
         let mut h = LimitHarness::new(161);
+        h.close_opening_period(160);
         let approver_cap = h.cap_approver.clone();
 
-        // Open P03, then SoftClose + Close P03 so P03 is Closed behind Open P02!
-        for (key, tr) in [
-            (b"p03:open".as_slice(), PeriodTransition::Open),
-            (b"p03:soft".as_slice(), PeriodTransition::SoftClose),
-            (b"p03:close".as_slice(), PeriodTransition::Close),
-        ] {
-            let d = h.seal("transition P03", 162);
-            h.runtime
-                .block_on(crate::period::transition_period(
-                    &mut h.db,
-                    &h.ctx,
-                    &h.book,
-                    "FY2026-P03",
-                    tr,
-                    limit_change_test_harness::AUTHOR,
-                    1,
-                    key,
-                    d,
-                    &h.cap_author,
-                    &[],
-                ))
-                .unwrap()
-                .unwrap();
+        // In P03, while the account has no limit: 250 USD spent, 200 USD of it
+        // taken back. Then P03 is Closed behind Open P02.
+        let day_p03 = DateDay::from_ymd(2026, 3, 15).unwrap();
+        h.move_period("FY2026-P03", PeriodTransition::Open, 162);
+        let spent = h.make_post_req(
+            EntryClass::ORIGINAL,
+            h.unlimited,
+            h.rev,
+            25_000,
+            day_p03,
+            b"closed-later:p03-spent",
+            168,
+        );
+        h.post_entry(spent).unwrap();
+        let refund = h.make_post_req(
+            EntryClass::ORIGINAL,
+            h.rev,
+            h.unlimited,
+            20_000,
+            day_p03,
+            b"closed-later:p03-refund",
+            169,
+        );
+        let refunded = h.post_entry(refund.clone()).unwrap();
+        for tr in [PeriodTransition::SoftClose, PeriodTransition::Close] {
+            h.move_period("FY2026-P03", tr, 162);
         }
 
         // Attach Period limit (upper = 100 USD) on `h.unlimited` effective from P02 while P03 is Closed.
@@ -5780,42 +5907,57 @@ mod tests {
             "closed P03 behind open P02 must remain unbounded"
         );
 
-        // Reopen P03 and post 200 USD (above P02's 100 USD cap): MUST succeed with cell intact!
-        let reopen_d = h.seal("reopen P03", 164);
-        let reopen_cap = Capability::embedded(
-            limit_change_test_harness::AUTHOR,
-            &["read", "post", "close", "reopen"],
+        // Taking the refund back leaves 250 USD in P03, above the 100 USD cap
+        // that starts in P02. P03 was closed when the cap came, so it has none.
+        h.reverse_entry(
+            &refund,
+            refunded.entry_ref(),
+            b"closed-later:p03-refund-back",
+            164,
         )
-        .unwrap();
-        h.runtime
-            .block_on(crate::period::transition_period(
-                &mut h.db,
-                &h.ctx,
-                &h.book,
-                "FY2026-P03",
-                PeriodTransition::Reopen {
-                    to: fa_time::PeriodState::Open,
-                },
-                limit_change_test_harness::AUTHOR,
-                1,
-                b"p03:reopen",
-                reopen_d,
-                &reopen_cap,
-                &[],
-            ))
-            .unwrap()
-            .unwrap();
-        let p03_post = h.make_post_req(
+        .expect("closed P03 has an unbounded cell and admits the reversal");
+
+        // P02 has the cap, and a reversal there is held to it like any other
+        // entry: 90 USD spent, 50 taken back, 60 more spent.
+        let p02_spent = h.make_post_req(
             EntryClass::ORIGINAL,
             h.unlimited,
             h.rev,
-            20_000,
-            DateDay::from_ymd(2026, 3, 15).unwrap(),
-            b"closed-later:p03-post",
+            9_000,
+            h.day_p02,
+            b"closed-later:p02-spent",
             165,
         );
-        h.post_entry(p03_post)
-            .expect("reopened P03 must have its unbounded cell and admit 200 USD");
+        h.post_entry(p02_spent).unwrap();
+        let p02_refund = h.make_post_req(
+            EntryClass::ORIGINAL,
+            h.rev,
+            h.unlimited,
+            5_000,
+            h.day_p02,
+            b"closed-later:p02-refund",
+            170,
+        );
+        let p02_refunded = h.post_entry(p02_refund.clone()).unwrap();
+        let p02_more = h.make_post_req(
+            EntryClass::ORIGINAL,
+            h.unlimited,
+            h.rev,
+            6_000,
+            h.day_p02,
+            b"closed-later:p02-more",
+            171,
+        );
+        h.post_entry(p02_more).unwrap();
+        let capped = h
+            .reverse_entry(
+                &p02_refund,
+                p02_refunded.entry_ref(),
+                b"closed-later:p02-refund-back",
+                172,
+            )
+            .expect_err("P02 stands at its cap of 100 USD");
+        assert_eq!(capped.code, code::AVAILABILITY_UPPER, "{capped}");
 
         // Now test modifying an EXISTING Period limit while P04 is Closed behind open P02:
         // P04 starts inheriting lim100, then is Closed, then limit is raised to 500 USD from P02 ->
@@ -5960,7 +6102,13 @@ mod tests {
             .expect_err(
                 "prepared first limit must conflict after concurrent post advances frontier",
             );
-        assert_eq!(race_err.code, code::CONFLICT, "{race_err}");
+        // The first limit is folded from the whole journal, so any commit in
+        // between makes it stale (plan §5.10).
+        assert_eq!(
+            (race_err.code, race_err.exit),
+            (code::PLAN_INVALIDATED, exit::CONFLICT),
+            "{race_err}"
+        );
 
         // 3. Item 14.6: Tightening with allow_existing_breach = true durably records the
         //    observed balance and ExistingBreachFinding, returned identically on retry

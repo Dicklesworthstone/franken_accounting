@@ -2585,13 +2585,14 @@ async fn promote_draft_in<V: asupersync::fs::Vfs + Clone>(
     if let Err(r) = admit(db, book, &req.capability, Kind::Promote, name)? {
         return Ok(Err(r));
     }
+    // An approver confined to the draft's accounts reads no whole book, and may
+    // promote what they reviewed by the digest of the draft's own entries. Any
+    // other digest gets the read refusal below.
     let whole_book_reader = if expected_source.is_some() {
-        let reads =
-            match crate::policy::admit_reads(db, book, req.capability.holder(), &req.capability)? {
-                Ok(reads) => reads,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-        reads.whole_book(db.frontier()?).is_ok()
+        match crate::policy::admit_reads(db, book, req.capability.holder(), &req.capability)? {
+            Ok(reads) => reads.whole_book(db.frontier()?).is_ok(),
+            Err(_) => false,
+        }
     } else {
         false
     };

@@ -6293,7 +6293,7 @@ mod tests {
   <xbrli:context id=\"c1\"><xbrli:entity><xbrli:identifier scheme=\"http://www.sec.gov/CIK\">0001</xbrli:identifier></xbrli:entity><xbrli:period><xbrli:instant>2025-12-31</xbrli:instant></xbrli:period></xbrli:context>\n\
   <xbrli:unit id=\"usd\"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>\n\
   <acme:GoodFact contextRef=\"c1\" unitRef=\"usd\" decimals=\"0\">500</acme:GoodFact>\n\
-  <acme:BadNumber contextRef=\"c1\" unitRef=\"usd\" decimals=\"0\">N/A</acme:BadNumber>\n\
+\x20 <acme:BadNumber contextRef=\"c1\" unitRef=\"usd\" decimals=\"0\">N/A</acme:BadNumber>\n\
   <acme:BadDecimals contextRef=\"c1\" unitRef=\"usd\" decimals=\"approx\">500</acme:BadDecimals>\n\
   <acme:MissingContext contextRef=\"c_missing\" unitRef=\"usd\" decimals=\"0\">500</acme:MissingContext>\n\
 </xbrli:xbrl>\n";

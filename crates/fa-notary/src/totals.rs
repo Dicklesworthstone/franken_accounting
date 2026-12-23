@@ -1569,6 +1569,38 @@ mod tests {
             seal_key: fa_model::SealKey([0x74; 32]),
             symbols,
         };
+        // One account: the index of a book without any holds nothing that
+        // depends on the key.
+        let installer = fgdb_types::VId(1);
+        runtime
+            .block_on(fa_journal::genesis::install_chart(
+                &mut db,
+                &ctx,
+                &book,
+                &[fa_journal::genesis::AccountSpec {
+                    code: "1000".into(),
+                    name: "Cash".into(),
+                    account_type: fa_model::AccountType::ASSET.0,
+                    normal_balance: 0,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::Single(usd_id),
+                    parent_code: None,
+                    limit: None,
+                }],
+                installer,
+                fa_time::DateDay::from_ymd(2026, 1, 1).expect("date"),
+                b"chart",
+                fa_model::Erasable::seal(
+                    &"chart".to_string(),
+                    None,
+                    &book.seal_key,
+                    [0x76; 32],
+                    [0x77; 24],
+                ),
+                &fa_journal::Capability::embedded(installer, &["schema_change"]).expect("cap"),
+            ))
+            .expect("kernel")
+            .expect("chart installed");
         let k_book = [0x75u8; 32];
 
         let legacy_cp = runtime
