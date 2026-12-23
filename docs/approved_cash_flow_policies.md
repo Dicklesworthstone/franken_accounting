@@ -118,17 +118,20 @@ divided one.
 
 ## Entries that the account rules do not settle
 
-Two kinds of entry are refused, because the amounts alone do not say which part
-of the cash belongs to which activity:
+Three kinds of entry are refused, because the amounts alone do not say which
+part of the cash belongs to which activity:
 
 - One of the other accounts has no rule.
 - The other accounts belong to several activities, and the entry has a second
   cash line, or one of those accounts stands on the same side as the cash.
+- The entry moves cash within one account and names no other. Between two of the
+  selected cash accounts it is an internal transfer, which needs no decision.
 
 The refusal names the entry by its digest, and `fa entry show <entry_digest>`
 shows it. For an account without a rule, activate a later policy version that
-has one. In an ad-hoc policy file, `overrides` classes a whole cash line under
-one activity, and `splits` gives the parts of each cash line by hand.
+has one. The other two kinds need a decision by hand, in an ad-hoc policy file:
+`overrides` classes a whole cash line under one activity, and `splits` gives the
+parts of each cash line.
 
 ## Historical selection and evidence
 

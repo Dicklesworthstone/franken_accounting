@@ -2168,8 +2168,17 @@ fn close_statement_package_binds_run_receipts_and_issued_reports() {
     );
     f.post("pkg-equity-issue", "1000", "3100", "500.00");
     f.post("pkg-sale", "1000", "4000", "200.00");
-    f.post("pkg-expense", "6000", "1000", "75.00");
-    f.post("pkg-dividend", "3200", "1000", "25.00");
+    // One transfer pays an expense and a dividend, so the cash flow statement of
+    // the package divides a cash line (bead fa-b8u5).
+    let transfer = write(
+        &f.dir,
+        "pkg-transfer.json",
+        r#"{"effective_date":"2026-12-30","description":"Expense and dividend","idempotency_key":"pkg-transfer","legs":[{"side":"debit","account":"6000","amount":"75.00 USD"},{"side":"debit","account":"3200","amount":"25.00 USD"},{"side":"credit","account":"1000","amount":"100.00 USD"}]}"#,
+    );
+    ok(
+        &f.book,
+        &["post", "--intent", &transfer, "--evidence", &f.evidence],
+    );
 
     let approve = |book: &Path, who: &str, digest: &str| {
         let approved = ok(
@@ -2578,6 +2587,17 @@ fn close_statement_package_binds_run_receipts_and_issued_reports() {
             "completed_close_statements",
         ],
         "expected balance sheet, cash flow, equity roll-forward, income statement, and package summary"
+    );
+    let divided: Vec<_> = get(&events[1], "decisions")
+        .as_arr()
+        .unwrap()
+        .iter()
+        .filter(|decision| text(decision, "basis") == "counter_legs")
+        .map(|decision| (text(decision, "activity"), text(decision, "amount")))
+        .collect();
+    assert_eq!(
+        divided,
+        [("operating", "75.00 USD"), ("financing", "25.00 USD")]
     );
     let package = events.last().unwrap();
     assert_eq!(integer(package, "completed_at"), terminal);

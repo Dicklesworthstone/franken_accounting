@@ -610,6 +610,42 @@ fn counterparts_that_do_not_settle_the_division_need_an_explicit_decision() {
         let error = check(&f, &bundle, &pin).unwrap_err();
         assert_eq!(error.predicate, "cash_flow_policy", "{error:?}");
     }
+
+    // The counterparts add up to the first cash leg, and overrides settle the
+    // two others. The first still has to be decided by hand.
+    let f = single_entry(
+        &[
+            leg("1000", false, 110),
+            leg("1100", false, 50),
+            leg("1000", true, 50),
+            leg("3000", true, 100),
+            leg("7000", true, 10),
+        ],
+        &["1000", "1100"],
+        &[(0, 0), (1, 1), (2, 1)],
+    );
+    let digest = f.definition.assignments[0].0;
+    let mut d = definition(&f);
+    d.splits[0].2 = COUNTER_LEGS.into();
+    d.splits[0].3 = vec![(0, 10), (2, 100)];
+    for split in &mut d.splits[1..] {
+        split.2 = "explicit override in the policy".into();
+    }
+    let mut units = paid(10, 100);
+    units[1].2[1] = [50, 50, 0];
+    let (split, split_pin, _, _) = split_bundle(&f, &d, &units);
+    check(&f, &split, &split_pin).expect("the portions add up by themselves");
+    let mut policy = loan_policy(&f);
+    policy.overrides = vec![(digest, 1, 1), (digest, 2, 1)];
+    let decisions = [
+        (digest, 0, 0, 3),
+        (digest, 0, 2, 3),
+        (digest, 1, 1, 1),
+        (digest, 2, 1, 1),
+    ];
+    let (bundle, pin, _, _) = divided_policy_bundle(&f, &d, &policy, &decisions, &units);
+    let error = check(&f, &bundle, &pin).unwrap_err();
+    assert_eq!(error.predicate, "cash_flow_policy", "{error:?}");
 }
 
 #[test]

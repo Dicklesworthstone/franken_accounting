@@ -684,6 +684,15 @@ mod tests {
         );
         // Two bank accounts paid one bill between them.
         refused(&[(8, leg(1, cr, 100)), (9, leg(2, cr, 18))], &loan);
+        // The counterparts add up to the first leg, but the entry has others.
+        refused(
+            &[
+                (7, leg(1, cr, 118)),
+                (8, leg(2, cr, 50)),
+                (9, leg(3, dr, 50)),
+            ],
+            &loan,
+        );
         // No rule for account 7; one activity; a total that is not the cash.
         refused(&[(9, leg(1, cr, 119))], &[loan[0], loan[1], leg(7, dr, 49)]);
         refused(&[(9, leg(1, cr, 18))], &[loan[1], loan[3]]);

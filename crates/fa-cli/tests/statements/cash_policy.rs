@@ -622,8 +622,22 @@ fn an_approved_cash_policy_divides_a_loan_payment_into_principal_and_interest() 
         r#"{{"kind":"policy-cash-flow","accounts":["1000","1100"],"units":["USD","JPY"],"label":"{LABEL}","from":"2026-03-01","through":"2026-03-31","known_at":{at},"policy":{}}}"#,
         rules("operating"),
     );
-    // A later payment does not change what the certificate states.
+    let status = || {
+        let events = ok(
+            &fixture.book,
+            &["certificate", "status", &locator, "--expect", &expected],
+        );
+        let status = event(&events, "certificate_status");
+        (
+            text(status, "status").to_string(),
+            array(status, "later_entries").len(),
+        )
+    };
+    assert_eq!(status(), ("Current".to_string(), 0));
+    // A later payment does not change what the certificate states, only
+    // whether it is current.
     fixture.post("later-cash-sale", "2026-03-20", "1000", "4000", "5.00 USD");
+    assert_eq!(status(), ("SupersededBy".to_string(), 1));
     let replayed = ok(&fixture.book, &["replay", &locator, "--expect", &expected]);
     let replayed = event(&replayed, "report_replayed");
     assert_eq!(text(replayed, "family"), "policy-cash-flow");
