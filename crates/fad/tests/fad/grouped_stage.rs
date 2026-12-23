@@ -167,6 +167,27 @@ fn grouped_staging_forwards_stdin_to_the_held_daemon_and_retries_without_duplica
     );
     let chunks = prepared.get("chunks").unwrap().as_arr().unwrap();
     assert_eq!(chunks.len(), 2);
+    let reviewers = [
+        "grouped-stage-fixture-reviewer-a",
+        "grouped-stage-fixture-reviewer-b",
+    ]
+    .map(|principal| {
+        let key = dir.join(format!("{principal}.key")).display().to_string();
+        ok(&["principal", "key", "new", "--out", &key, "--json"]);
+        ok(&[
+            "principal",
+            "key",
+            "add",
+            "--sign-key",
+            &key,
+            "--as",
+            principal,
+            "--book",
+            &b,
+            "--json",
+        ]);
+        (principal, key)
+    });
     let mut members = Vec::new();
     // Reverse the indices: native events must prove the requested order and
     // bind each member to its own saved proposal, not the array position.
@@ -176,33 +197,32 @@ fn grouped_staging_forwards_stdin_to_the_held_daemon_and_retries_without_duplica
             .unwrap()
             .as_str()
             .unwrap();
-        let approvals = [
-            "grouped-stage-fixture-reviewer-a",
-            "grouped-stage-fixture-reviewer-b",
-        ]
-        .iter()
-        .enumerate()
-        .map(|(ordinal, principal)| {
-            let approved = ok(&[
-                "approve",
-                "--proposal",
-                digest,
-                "--as",
-                principal,
-                "--book",
-                &b,
-                "--json",
-            ]);
-            let vid = field(&approved, "approval_vid").unwrap();
-            // Both declared typed references and bare VIDs use the same
-            // bounded parser and native approval law.
-            s(if ordinal == 0 {
-                format!("A:{vid}")
-            } else {
-                vid.to_string()
+        let approvals = reviewers
+            .iter()
+            .enumerate()
+            .map(|(ordinal, (principal, key))| {
+                let approved = ok(&[
+                    "approve",
+                    "--proposal",
+                    digest,
+                    "--as",
+                    principal,
+                    "--sign-key",
+                    key,
+                    "--book",
+                    &b,
+                    "--json",
+                ]);
+                let vid = field(&approved, "approval_vid").unwrap();
+                // Both declared typed references and bare VIDs use the same
+                // bounded parser and native approval law.
+                s(if ordinal == 0 {
+                    format!("A:{vid}")
+                } else {
+                    vid.to_string()
+                })
             })
-        })
-        .collect();
+            .collect();
         members.push(obj(vec![
             ("index", Json::Int(index as i128)),
             ("approvals", Json::Arr(approvals)),

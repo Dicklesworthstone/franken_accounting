@@ -875,6 +875,17 @@ impl Server<'_> {
                             .and_then(|cap| self.book.head(cap).ok().and_then(Result::ok))
                     });
                 let work_witness = request.work_witness || cli::env_work_witness();
+                // `handle` ran `before_command` for every command that needs
+                // fresh time, or did not reach here.
+                let clock = if self
+                    .timed
+                    .as_ref()
+                    .is_some_and(timed::TimedWork::timing_enabled)
+                {
+                    cli::DaemonClock::Recorded
+                } else {
+                    cli::DaemonClock::Off
+                };
                 let (exit, out) = match &bound {
                     None => cli::run_for_daemon_with_witness(
                         &request.argv,
@@ -883,6 +894,7 @@ impl Server<'_> {
                         files_root,
                         cwd,
                         stdin,
+                        clock,
                         work_witness,
                         true,
                     ),
@@ -894,6 +906,7 @@ impl Server<'_> {
                         cwd,
                         stdin,
                         authority,
+                        clock,
                         work_witness,
                         true,
                     ),

@@ -604,15 +604,21 @@ fn critical_requests_admit_before_observation_and_preserve_preview_frontiers() {
             "{argv:?}: {}{}",
             response.stdout, response.stderr
         );
-        assert!(
-            server
-                .book
-                .latest_tick(&reader)
-                .unwrap()
-                .unwrap()
-                .unwrap()
-                .observed_utc_ns
-                > previous.observed_utc_ns
+        let latest = server.book.latest_tick(&reader).unwrap().unwrap().unwrap();
+        assert!(latest.observed_utc_ns > previous.observed_utc_ns);
+        // The command adds no clock record of its own to the daemon's
+        // (fa-r8zg.33): the latest one is the daemon's.
+        let line = fa_cli::json::parse(response.stdout.lines().last().unwrap()).unwrap();
+        let swept = line.get("data").unwrap();
+        assert_eq!(
+            swept.get("tick_entry"),
+            Some(&Json::Str(format!("{:032x}", latest.entry.0))),
+            "{argv:?}"
+        );
+        assert_eq!(
+            swept.get("tick_source"),
+            Some(&Json::Str("daemon_clock".into())),
+            "{argv:?}"
         );
     }
 }

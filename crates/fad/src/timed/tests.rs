@@ -23,6 +23,10 @@ use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fgdb::MemVfs;
 use fgdb_types::VId;
 
+#[path = "../../../fa/tests/support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKeyAsync;
+
 const POLICY: Policy = Policy {
     tick_ns: 10,
     sweep_batch: 1,
@@ -567,6 +571,102 @@ fn daemon_cycle_records_real_ticks_and_bounds_both_kinds_of_effects() {
     .expect("lab completed");
 }
 
+/// fa-r8zg.33: reversals dated in a period that has closed stay blocked. They
+/// are reported on every tick, add nothing to the journal, and do not hold up
+/// a later reversal, although there are more of them than one batch takes.
+#[test]
+fn blocked_reversals_write_nothing_on_later_ticks_and_hold_up_no_later_one() {
+    lab(74, |root| async move {
+        let mut fixture = fixture(&root, 74).await;
+        let cx = PurposeContexts::narrow_runtime_root(&root);
+        let mut work =
+            TimedWork::bootstrap_for_book(&root, fixture.book.context().book_id, POLICY).unwrap();
+        let april = DateDay::from_ymd(2026, 4, 1).unwrap();
+        let may = DateDay::from_ymd(2026, 5, 1).unwrap();
+        let day_ns = 86_400_000_000_000_u64;
+        let midnight = u64::try_from(april.0).unwrap() * day_ns;
+        let mut now = midnight - 30;
+        work.run_observation(&root, &mut fixture.book, Ok(observation(&root, now)))
+            .await
+            .unwrap();
+        let controller = Capability::embedded(VId(1), &["close"]).unwrap();
+        fixture
+            .book
+            .transition_period(
+                &cx,
+                "FY2026-P05",
+                PeriodTransition::Open,
+                VId(1),
+                1,
+                b"open-may",
+                &controller,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        for (key, reverse_on) in [
+            (b"closed-a", april),
+            (b"closed-b", april),
+            (b"in-may-c", may),
+        ] {
+            let mut request = fixture.request.clone();
+            request.proposal.class = EntryClass::ADJUSTING;
+            request.proposal.idempotency_key = key.to_vec();
+            request.proposal = fa_journal::with_auto_reverse(request.proposal, reverse_on);
+            fixture.book.post(&cx, request).await.unwrap().unwrap();
+        }
+        for (transition, key) in [
+            (PeriodTransition::SoftClose, b"soft-april".as_slice()),
+            (PeriodTransition::Close, b"close-april".as_slice()),
+        ] {
+            fixture
+                .book
+                .transition_period(&cx, "FY2026-P04", transition, VId(1), 1, key, &controller)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        // The cycles before April reach no reversal; the second one shows
+        // what a tick writes by itself.
+        let mut written = Vec::new();
+        for (step, blocked) in [(10, 0), (10, 0), (10, 2), (10, 2), (10, 2)] {
+            advance(&root, step).await;
+            now += step;
+            let before = fixture.book.head(&cx).unwrap();
+            let cycle = work
+                .run_observation(&root, &mut fixture.book, Ok(observation(&root, now)))
+                .await
+                .unwrap();
+            assert!(cycle.corroborated, "{cycle:?}");
+            assert_eq!(
+                (cycle.reversed, cycle.blocked_reversals),
+                (0, blocked),
+                "at {now}: {cycle:?}"
+            );
+            written.push(fixture.book.head(&cx).unwrap().0 - before.0);
+        }
+        assert_eq!(
+            written[2..],
+            [written[1]; 3],
+            "a blocked reversal writes nothing: {written:?}"
+        );
+
+        advance(&root, 30 * day_ns).await;
+        now += 30 * day_ns;
+        let later = work
+            .run_observation(&root, &mut fixture.book, Ok(observation(&root, now)))
+            .await
+            .unwrap();
+        assert_eq!(
+            (later.reversed, later.blocked_reversals),
+            (1, 2),
+            "{later:?}"
+        );
+    })
+    .unwrap()
+    .expect("lab completed");
+}
+
 /// fa-0hs4.11: a corroborated timer cycle advances the disposable paged
 /// sweep index (fa-gpd4), so discovery reads the committed delta instead of
 /// scanning every vertex. The index refolds green against the journal after
@@ -1046,7 +1146,7 @@ fn daemon_cycles_mint_approved_recurring_occurrences_exactly_once() {
             .unwrap();
         let approval = fixture
             .book
-            .approve(
+            .approve_with_key(
                 &cx,
                 Capability::embedded(VId(70), &["approve"]).unwrap(),
                 plan.proposal_digest().unwrap(),
