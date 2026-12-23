@@ -155,6 +155,17 @@ Reports show posted and pending amounts separately. A hold reserves its original
 
 Migration runs can stage opening balances for limited accounts without making those balances spendable. Finalize activates only the chunks counted by the run's migration policy, checks their combined effect against the live posted and pending limits, and updates availability atomically with the run's state. A limit breach leaves the run open and every availability cell unchanged. Abandoning a run creates no funds, and retrying a successful Finalize cannot activate its balances twice. The independent `fa verify availability` fold reconstructs those movements at the finalization sequence, including limits scoped to the chunks' original periods.
 
+An account's limit can change after the account exists: a bank raises a credit line, or a board revises a budget. Someone other than the author has to approve the change, and an earlier recorded sequence still shows the limit in force then:
+
+```bash
+fa chart limit set 2100 --upper 250000.00 --reason "bank raised the line" --review-out raise.review --book acme.fabook
+fa approve --review raise.review --digest <review_digest> --sign-key controller.key --as controller --book acme.fabook
+fa chart limit set --review raise.review --digest <review_digest> --approval <vid> --book acme.fabook
+fa chart limit show 2100 --book acme.fabook
+```
+
+The first command judges the change against the current balance and holds. A limit the balance already breaks is refused there, before anyone signs, unless `--allow-existing-breach` records it; postings that make the breach worse stay refused. A limit per period applies from `--from-period` on and never changes a closed period.
+
 Register verification compares both amount columns, counts, identity, period membership, watermark and fold checksum against the journal payloads. Rebuilding repairs derived rows and retires phantom cells without changing journal entries. Existing register caches from before the pending-column format must be rebuilt; their missing columns are reported as drift rather than assumed to be zero.
 
 `fa verify book --require-materialized` also requires every period's native
@@ -264,15 +275,29 @@ accounts. A saved review binds the exact layout, its effective date and the
 accounting schema; activation requires two independent Human approvers, neither
 of whom is the preparer.
 
+Every approval is signed. An approver makes a key with `fa principal key new`,
+registers it with `fa principal key add`, and then approves with
+`--sign-key <key file>`. The kernel refuses an approval by a principal with no
+registered key, and an unsigned approval, with `FA-REF-205`, both when it is
+recorded and when a commit cites it. Two approvals under one key count as one
+person. The book can tell keys apart, not people: someone who registers a key
+under each of two names passes this check. Work that needs no approval needs no
+key.
+
 ```bash
 fa statement template --definition income-statement --out company-income.toml --json
 # Edit the template's name to company-income and configure its mappings.
 fa statement lint --file company-income.toml --book ./books/acme --json
 fa statement define --file company-income.toml --from 2026-01-01 --key company-income-v1 \
   --plan-out company-income.plan --book ./books/acme --json
-# Each reviewer approves the emitted proposal_digest with their own issued Human token.
-fa approve --proposal <proposal-digest> --token reviewer-a.token --book ./books/acme --json
-fa approve --proposal <proposal-digest> --token reviewer-b.token --book ./books/acme --json
+# Each reviewer registers a signing key once, then approves the emitted proposal_digest
+# with their own issued Human token and that key.
+fa principal key new --out reviewer-a.key
+fa principal key add --sign-key reviewer-a.key --token reviewer-a.token --book ./books/acme --json
+fa approve --proposal <proposal-digest> --token reviewer-a.token --sign-key reviewer-a.key \
+  --book ./books/acme --json
+fa approve --proposal <proposal-digest> --token reviewer-b.token --sign-key reviewer-b.key \
+  --book ./books/acme --json
 fa statement activate --plan company-income.plan --approval <approval-a-vid> \
   --approval <approval-b-vid> --book ./books/acme --json
 fa statement custom --definition company-income --for FY2026-P03 --compare FY2026-P02 \
@@ -283,7 +308,9 @@ Without `--functional`, amounts remain separated by native unit. With it, both
 columns use the book's historical functional currency and exact retained base
 amounts, verified against their original Rate documents and valuation laws.
 Unvalued foreign entries are refused; the report never chooses a current rate
-or posts a new valuation. Add `--scale-digits 2 --rounding HalfEven
+or posts a new valuation. Hours, shares and other quantities have no value in a
+currency, so they are left out of the amounts, and the report names each such
+unit with its number of posting lines per column. Add `--scale-digits 2 --rounding HalfEven
 --residual-line rounding --residual-label "Presentation rounding"` to divide the
 functional mantissas by 100 with explicit residual rows. The scale is a mantissa
 divisor, so choose it according to the registered currency scale.
@@ -564,10 +591,65 @@ exclude index maintenance, reversal and recurring discovery. In the bounded
 three-hold lab case, both zero and 10,000 unrelated admitted entries required
 one candidate page and 29 instrumented substrate reads. This establishes the
 expiry discovery/validation result for that case, not total cycle work or latency.
-The full timing simulation campaign remains unfinished. `fa sweep now` (also
-`fa schedule sweep`) requests an explicit sweep under the caller's authority.
+The full timing simulation campaign remains unfinished.
+
+A book that you use without the daemon needs `fa sweep now` (also `fa schedule
+sweep`) to reverse its accruals and post its recurring entries. Run it at the
+start of each month, and before you close one:
+
+```bash
+fa schedule list --book ./books/acme --json   # what is scheduled, and what it waits for
+fa schedule sweep --book ./books/acme --json  # record the clock, then post what is due
+```
+
+It reads this host's clock twice, a fifth of a second apart, records the time
+in the journal as a clock observation made by a command, and then sweeps. If
+the two readings disagree with the host's timer by more than 50 ms, it refuses
+(`FA-REF-144`) and records nothing. `--no-tick` sweeps under the latest
+recorded time and records none. When `fad` serves the book, the daemon records
+the time instead.
+
+`fa period open` and `fa triage` name every scheduled reversal that is still
+missing. `fa period soft-close` and `fa period close` refuse the month until it
+is in the journal (`FA-REF-216`); `--accept-waiting <reason>` closes without it
+and records why.
 MCP exposes the same intent fields as `timeout_ns` and `reverse_on`, subject
 to its fixed launch capability; it cannot grant itself System authority.
+
+### Fixed assets, from purchase to sale
+
+A schedule binds straight-line depreciation or amortization to the entry that
+bought the asset. The kernel derives every later amount from that entry and the
+charges already recorded, so nobody types a cost, a charge or a gain:
+
+```bash
+fa schedule asset create VAN --kind depreciation --acquisition <vid> --leg 0 \
+  --first-period FY2026-P01 --periods 12 --salvage '0.00 USD' --expense 6700 \
+  --accumulated 1590 --rounding-law HalfEven --date 2026-01-05 --key van \
+  --book ./books/acme --json
+fa depreciate --schedule VAN --period FY2026-P02 --key van-feb \
+  --evidence D:<oid> --book ./books/acme --json
+fa asset dispose --schedule VAN --date 2026-03-15 --final-period half \
+  --proceeds '1100.00 USD' --proceeds-account 1000 --gain-loss 4900 \
+  --key van-sale --evidence D:<oid> --dry-run --book ./books/acme --json
+fa verify assets --book ./books/acme --json
+```
+
+A van bought for 1,200.00 USD and depreciated over twelve months has a carrying
+amount of 950.00 USD after two and a half months, so this sale records a gain of
+150.00 USD. `--final-period` has no default, because the accounting policy
+decides how much depreciation the month of sale bears. Without `--dry-run` the
+command posts the disposal. `--fraction 1/2` retires part of an asset, and
+`--new-asset <account>` records a trade-in.
+
+`fa asset impair` writes an asset down to the amount that a memo document
+supports. `--reversal` restores value under `--framework ifrs`; under `us-gaap`
+it is refused. `fa reverse <vid>` undoes a disposal or an impairment, and
+depreciation then continues where it stopped.
+
+`fa verify assets` compares the register with the ledger, account by account,
+and exits 8 if they differ. It lists asset accounts without a schedule, such as
+land, separately.
 
 ### Stored unit identity
 
@@ -3326,7 +3408,8 @@ fa reverse <vid> --reason WrongAmount --replace-with corrected.json --book acme.
 # Restatement cases: open one over the periods a correction affects, journal its determination, then
 # rehearse, approve (dual control), post and disclose it with fa case rehearse|approve|post|disclose (available
 # today; a Restatement case's two approvers may share no session lineage: neither's capability was issued,
-# directly or further up the chain, by the other or by a preparer of the case).
+# directly or further up the chain, by the other or by a preparer of the case; each signs with their own
+# registered key, fa approve --sign-key).
 fa case open --kind Restatement --periods FY2024-P12 --narrative <memo-oid> --book acme.fabook --json
 fa case determine 1 --on 2025-03-03 --authority <minutes-oid> --book acme.fabook --json
 
@@ -3534,6 +3617,8 @@ fa dimension add cost_center CC10 --name Warehouse --parent CC --from 2026-01-01
 fa dimension require cost_center 6100 --book acme.fabook --json
 fa dimension close cost_center CC10 --on 2026-07-01 --book acme.fabook --json
 fa dimension list cost_center --book acme.fabook --json
+# invoice, bill, receipt, payment, accrue and defer take --dimension, once for each dimension, and put it on every leg they build; a line's own dimensions="cost_center=CC20" replaces it for that line and its tax. An open item is settled only with the values it was opened with (FA-REF-071 names the dimension that differs).
+fa bill --party V-17 --number B-88 --date 2026-03-14 --payable 2000 --line 'amount="300.00 USD" account=6100 item=racking' --dimension cost_center=CC10 --evidence <oid> --book acme.fabook --json
 fa tb --period FY2026-P03 --dimension cost_center=CC --book acme.fabook --json
 
 # A Canon posting rule (plan §10.3): a small, total, typed language from an REA event and declared inputs to legs. fa rule check compiles it against the book's units, resolves every rounding law and dimension, and refuses it unless its debits provably equal its credits in every unit; it reports the content address of its IR. fa rule propose journals it as a RuleVersion addressed by that digest under rule_change (the kernel compiles the source itself; the same IR again writes nothing), fa rule list|show read the versions, fa rule eval shows the legs a file or a journaled version derives from a recorded event, fa rule activate binds the rule's name to a version from a date under dual control (two independent Human approvers), and fa rule derive posts the entry the version in force derives from an event, which the kernel re-derives inside the commit and refuses unless it reproduces exactly (FA-INV-05 rule-reproduction); without --rule, the complete active matching set derives in rule-name order and publishes atomically. A rule names the class it produces: Original by default, or `produces Adjusting` for accruals, deferrals and depreciation, which a soft-closed period admits. fa rule backtest reports every recorded event whose entry a candidate version would change against the version in force (or --compare), and fa rule test runs a rule over its golden corpus of TOML cases, exiting 8 unless every case holds (available today; explicit derivations have portable single-entry plans, automatic event derivations have portable complete-batch plans, Accrue and Defer dispatch to the Adjusting rule family, and broader business-intent dispatch remains in fa-c34).
@@ -3554,7 +3639,7 @@ fa tb --period FY2026-P03 --dimension cost_center=CC --book acme.fabook --json
 fa rule check sale_with_tax.rule --book acme.fabook --json
 fa rule propose sale_with_tax.rule --book acme.fabook --json
 fa rule eval --rule <ir_digest> --event EV-1001 --input as_of=2026-03-31 --book acme.fabook --json
-fa rule activate <ir_digest> --from 2026-04-01 --dry-run --book acme.fabook --json   # then two approvers: fa approve --proposal <digest>
+fa rule activate <ir_digest> --from 2026-04-01 --dry-run --book acme.fabook --json   # then two approvers: fa approve --proposal <digest> --sign-key <key file>
 fa rule activate --plan <plan-bytes-file> --approval <vid> --approval <vid> --book acme.fabook --json
 fa rule derive --rule <ir_digest> --event EV-1001 --input as_of=2026-04-30 --book acme.fabook --json
 # Or rehearse one derivation, review its exact native plan, then commit it:
@@ -3796,6 +3881,7 @@ fa statement balance-sheet --for FY2026-P03 --compare FY2026-P02 \
   --book ./books/myco --json
 fa statement income-statement --for FY2026-P03 --compare FY2026-P02 \
   --known-at HEAD --certify --book ./books/myco --json
+fa statement income-statement --for FY2026 --compare FY2025 --certify --book ./books/myco --json
 fa replay C:<oid-from-report_certificate> --book ./books/myco --json
 fa statement diff --before-certificate C:<oid-as-reported> \
   --after-certificate C:<oid-as-restated> --for FY2026-P03 --book ./books/myco --json
@@ -3808,6 +3894,19 @@ same known-at snapshot as the current column; `--known-at` also accepts a
 commit sequence or a retained TimeEvidence instant, and `--as-known-at` is an
 alias. The statement event includes the definition version and digest, the
 column coordinates, exact amounts, and the account-to-line mapping.
+
+`--for` and `--compare` also take a fiscal year (`FY2026`), a quarter
+(`FY2026-Q1`) or an inclusive range (`FY2026-P01..FY2026-P06`), resolved by
+the book's calendar. An income statement then adds up the activity of every
+period and leaves Closing entries out, so closing the year does not change it.
+A balance sheet stands at the last day and includes them. A year includes its
+adjustment periods, and the statement names them. A calendar whose periods do
+not divide into quarters, such as thirteen four-week periods, refuses
+`FY2026-Q1` and names the range to use. One certificate pins every period.
+`units_shown` lists the units printed and `units_omitted` counts the registered
+units left out because they are zero everywhere. For a range,
+`incomplete_periods` names the periods that were not closed at the statement's
+coordinate.
 
 An ordinary statement read writes nothing. `--certify` retains its immutable
 certificate and returns the complete bytes inline; `--certificate-out <new-file>`
@@ -4226,11 +4325,12 @@ fa consolidate --period FY2026-P03 --input locations.json --book ./books/group \
 Set `REVIEW_DIGEST` from the export and `PROPOSAL_DIGEST` from
 `group_certificate.proposal_digest` in the dry run. After checking the
 statements and movements, a Human with approve authority other than the
-Workpaper uploader approves this proposal in the group book. Use the
-returned `approval_vid` as `APPROVAL`.
+Workpaper uploader approves this proposal in the group book, signing with
+the key they registered there. Use the returned `approval_vid` as `APPROVAL`.
 
 ```bash
-fa approve --proposal "$PROPOSAL_DIGEST" --as controller --book ./books/group --json
+fa approve --proposal "$PROPOSAL_DIGEST" --sign-key controller.key --as controller \
+  --book ./books/group --json
 
 fa consolidate --period FY2026-P03 --input locations.json --book ./books/group \
   --review group.review --digest "$REVIEW_DIGEST" --certify \
@@ -4258,14 +4358,15 @@ When certified statements leave the entity, `fa statement issue` journals a
 `StatementIssuance` (plan §12.5): the retained statement certificate, the
 period it reports, its known-at coordinate, the audience (`board`, `auditor`,
 `lender`, `regulator`, `sec`, `tax-authority` or `other`) and an optional
-transmittal document. It takes two people. The preparer, holding `close`,
+transmittal document. It takes two principals. The preparer, holding `close`,
 plans the issuance; an approver who is not the preparer approves the plan's
-digest; the preparer commits exactly that plan.
+digest, signing with their own registered key; the preparer commits exactly
+that plan.
 
 ```bash
 fa statement income-statement --for FY2026-P03 --certify --book ./books/myco --json
 fa statement issue --certificate C:<oid> --issued-to auditor --dry-run --book ./books/myco --json
-fa approve --proposal <proposal_digest> --as reviewer --book ./books/myco --json
+fa approve --proposal <proposal_digest> --sign-key reviewer.key --as reviewer --book ./books/myco --json
 fa statement issue --plan <plan-bytes-file> --approval <approval_vid> --book ./books/myco --json
 fa statement issuances --for FY2026-P03 --book ./books/myco --json
 ```
@@ -4275,6 +4376,13 @@ names its number. The first issuance is what `--as-originally-reported` reads
 from then on: the known-at of the certificate it issued, ahead of the period's
 Lock. A later issuance of restated statements is recorded beside it and never
 moves that coordinate. An issuance is never withdrawn.
+
+A statement of a quarter, a year or a range is issued under one of its periods,
+for example `--for FY2026-P12`. Reading that range with
+`--as-originally-reported` uses the first issuance that covers exactly those
+periods and, without one, the first Lock of the last period. Issuing December
+alone never stands for the year. `--as-issued-to` and `--as-reported-in` follow
+the same rule and refuse when no such issuance or certificate exists.
 
 Issuance accepts native and functional custom statements as well as the
 built-in layouts. For a custom historical view, the issued certificate fixes
