@@ -901,6 +901,48 @@ fn a_payroll_in_one_entry_is_judged_person_by_person() {
     ));
 }
 
+/// A salary can be paid from a bank overdraft, which is a Liability. Only the
+/// `cash` role tells such a payment from an accrual.
+#[test]
+fn a_salary_paid_from_an_overdraft_counts_once_the_account_holds_the_cash_role() {
+    use fa_model::PartyKind;
+    use fa_money::Side;
+    use fgdb_types::VId;
+    use payroll_ghost_fixture::*;
+
+    let mut f = PayrollFixture::new();
+    let overdraft = fa_model::account_vid(f.book.book_id, "2100");
+    let mut row = f.snapshot.accounts[&f.payroll_liab].clone();
+    row.vid = overdraft;
+    row.code = "2100".into();
+    row.name = "Bank overdraft".into();
+    f.snapshot.accounts.insert(overdraft, row);
+    let e1 = f.add_party(
+        "EMP-01",
+        "Alice Rivera",
+        PartyKind::Employee,
+        &[("bank_account", "B-01")],
+    );
+    f.post(
+        ymd(2026, 3, 31),
+        vec![
+            (Side::Debit, f.payroll_exp, 312_540, Some(e1)),
+            (Side::Credit, overdraft, 312_540, None),
+        ],
+        VId(7),
+        Vec::new(),
+    );
+
+    let (_, unmarked) = f.run_v3();
+    assert_eq!(unmarked.payments_extracted, 0);
+    assert_eq!(unmarked.accrual_entries_excluded, 1);
+
+    f.assign_role(overdraft, "cash");
+    let (_, marked) = f.run_v3();
+    assert_eq!(marked.payments_extracted, 1);
+    assert_eq!(marked.accrual_entries_excluded, 0);
+}
+
 #[test]
 fn an_accrual_and_its_payment_on_one_day_are_one_payment() {
     use fa_model::PartyKind;

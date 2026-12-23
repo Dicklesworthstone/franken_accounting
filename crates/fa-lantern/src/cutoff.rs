@@ -1472,7 +1472,10 @@ impl PayrollGhost {
         work: &mut Meter<'_>,
     ) -> Result<(Vec<Finding>, PayrollGhostDetail), LanternError> {
         let payroll_accounts = snapshot.role_population(Self::ID)?;
-        let cash_accounts = snapshot.role_accounts(Self::ID, "cash")?;
+        // Consulted, not a population: a bank overdraft is a Liability that
+        // holds the `cash` role, and money paid from it is a payment too. A
+        // book without that role still has its asset accounts.
+        let cash_accounts = snapshot.roles.accounts_with("cash");
 
         let mut pval_to_party: BTreeMap<VId, VId> = BTreeMap::new();
         let mut bank_or_tax_groups: BTreeMap<(String, String), BTreeSet<VId>> = BTreeMap::new();
