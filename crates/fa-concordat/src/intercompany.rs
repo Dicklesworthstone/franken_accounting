@@ -368,9 +368,24 @@ pub(crate) fn declared_pairs(
             })
         })
         .collect();
+    type DiffConsumedKey = ((Id128, Id128), u128, u32);
     let mut consumed: BTreeMap<(Id128, u128, u32), (i128, i128)> = BTreeMap::new();
+    let mut diff_consumed: BTreeMap<DiffConsumedKey, (i128, i128)> = BTreeMap::new();
     let mut keys = BTreeSet::new();
     for pair in pairs {
+        let Some(net_sum) = pair.entity_a_net.checked_add(pair.entity_b_net) else {
+            return Err(ConcordatError::Overflow("declared pair sum"));
+        };
+        let difference_valid = match pair.difference_leg {
+            None => net_sum == 0,
+            Some((diff_acct, diff_delta)) => {
+                diff_acct != pair.account_a
+                    && diff_acct != pair.account_b
+                    && diff_delta != 0
+                    && diff_delta != i128::MIN
+                    && net_sum == diff_delta
+            }
+        };
         if pair.pair_code.trim().is_empty()
             || pair.pair_code.len() > fa_model::limits::MAX_IDEMPOTENCY_KEY_BYTES
             || !keys.insert(pair.pair_code.as_str())
@@ -379,18 +394,44 @@ pub(crate) fn declared_pairs(
             || !entities.contains(&pair.entity_a)
             || !entities.contains(&pair.entity_b)
             || !units.contains(&pair.unit_id)
-            || pair.difference_leg.is_some()
-            || pair.entity_a_net.checked_add(pair.entity_b_net) != Some(0)
+            || !difference_valid
             || pair.entity_a_net == i128::MIN
             || pair.entity_b_net == i128::MIN
         {
             return Err(ConcordatError::Input(format!(
-                "declared pair `{}` requires a unique bounded key, distinct group entities and accounts, a declared unit and exact opposite signed amounts without an FX difference",
+                "declared pair `{}` requires a unique bounded key, distinct group entities and accounts, a declared unit and exact opposite signed amounts or a matching difference leg",
                 pair.pair_code
             )));
         }
         leaf_account(accounts, pair.account_a, "declared intercompany")?;
         leaf_account(accounts, pair.account_b, "declared intercompany")?;
+        if let Some((diff_acct, diff_delta)) = pair.difference_leg {
+            leaf_account(accounts, diff_acct, "declared intercompany difference")?;
+            let pair_entities = if pair.entity_a <= pair.entity_b {
+                (pair.entity_a, pair.entity_b)
+            } else {
+                (pair.entity_b, pair.entity_a)
+            };
+            // The journaled difference leg carries signed net `-diff_delta`:
+            // positive diff_delta was absorbed by a credit on diff_acct; negative
+            // diff_delta was absorbed by a debit on diff_acct.
+            let diff_net = diff_delta.checked_neg().ok_or(ConcordatError::Overflow(
+                "declared pair difference negation",
+            ))?;
+            let totals = diff_consumed
+                .entry((pair_entities, diff_acct, pair.unit_id))
+                .or_default();
+            let slot = if diff_net >= 0 {
+                &mut totals.0
+            } else {
+                &mut totals.1
+            };
+            *slot = slot
+                .checked_add(diff_net.checked_abs().ok_or(ConcordatError::Overflow(
+                    "declared pair difference magnitude",
+                ))?)
+                .ok_or(ConcordatError::Overflow("declared pair difference totals"))?;
+        }
         let kinds = (
             accounts[&pair.account_a].account_type,
             accounts[&pair.account_b].account_type,
@@ -439,9 +480,39 @@ pub(crate) fn declared_pairs(
             )));
         }
     }
+    for (((entity_a, entity_b), diff_acct, unit_id), (debits, credits)) in diff_consumed {
+        let avail_a = gross
+            .get(&(entity_a, diff_acct, unit_id))
+            .copied()
+            .unwrap_or_default();
+        let avail_b = gross
+            .get(&(entity_b, diff_acct, unit_id))
+            .copied()
+            .unwrap_or_default();
+        let combined_debits = avail_a
+            .0
+            .checked_add(avail_b.0)
+            .ok_or(ConcordatError::Overflow(
+                "declared pair difference available debits",
+            ))?;
+        let combined_credits = avail_a
+            .1
+            .checked_add(avail_b.1)
+            .ok_or(ConcordatError::Overflow(
+                "declared pair difference available credits",
+            ))?;
+        if debits > combined_debits || credits > combined_credits {
+            return Err(ConcordatError::Input(format!(
+                "declared pair difference leg exceeds the selected member population for account {:032x} unit {}",
+                diff_acct, unit_id
+            )));
+        }
+    }
     let mut sorted: Vec<_> = pairs
         .iter()
-        .filter(|pair| pair.entity_a_net != 0)
+        .filter(|pair| {
+            pair.entity_a_net != 0 || pair.entity_b_net != 0 || pair.difference_leg.is_some()
+        })
         .cloned()
         .collect();
     sorted.sort_by(|left, right| left.pair_code.cmp(&right.pair_code));
