@@ -26,9 +26,9 @@ use fa_time::DateDay;
 
 use crate::args::Args;
 use crate::cli::{
-    Ctx, Fail, Out, check_post_planning_options, document_claim, emit_batch_plan, emit_post_plan,
-    find_event, hex, known_at_read_flag, parse_vid, plan_batch_into_draft, plan_intent_into_draft,
-    read_plan_bytes, usage, write_new_output_file,
+    Ctx, Fail, Files, Out, check_post_planning_options, document_claim, emit_batch_plan,
+    emit_post_plan, find_event, hex, known_at_read_flag, parse_vid, plan_batch_into_draft,
+    plan_intent_into_draft, read_plan_bytes, usage, write_new_output_file,
 };
 use crate::json::{Json, obj, s};
 
@@ -465,10 +465,10 @@ fn force_dates(from: DateDay, until: Option<DateDay>) -> String {
 
 /// Write a planned rule change to the new file `--plan-out` names, where
 /// `--plan` reads it back.
-fn save_plan(ctx: &Ctx<'_>, args: &Args, bytes: &[u8], what: &str) -> Result<(), Fail> {
+fn save_plan(files: &Files, args: &Args, bytes: &[u8], what: &str) -> Result<(), Fail> {
     match args.flag("--plan-out") {
         None => Ok(()),
-        Some(path) => write_new_output_file(&ctx.files, path, bytes, what, "--plan-out"),
+        Some(path) => write_new_output_file(files, path, bytes, what, "--plan-out"),
     }
 }
 
@@ -556,7 +556,7 @@ fn plan_activation(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let bytes = plan
         .encode()
         .map_err(|e| Fail::Internal(format!("rule activation plan encoding: {e}")))?;
-    save_plan(ctx, args, &bytes, "rule activation plan")?;
+    save_plan(&ctx.files, args, &bytes, "rule activation plan")?;
     let encoded = hex(&bytes);
     if let Some(until) = plan.effective_until {
         ctx.out.warn(format!(
@@ -879,7 +879,7 @@ fn plan_withdrawal(ctx: &mut Ctx<'_>, args: &Args) -> Result<(), Fail> {
     let bytes = plan
         .encode()
         .map_err(|e| Fail::Internal(format!("rule withdrawal plan encoding: {e}")))?;
-    save_plan(ctx, args, &bytes, "rule withdrawal plan")?;
+    save_plan(&ctx.files, args, &bytes, "rule withdrawal plan")?;
     let encoded = hex(&bytes);
     let effect = withdrawal_effect(&plan.rule_name, &gap);
     ctx.out.at_book(&book)?;
