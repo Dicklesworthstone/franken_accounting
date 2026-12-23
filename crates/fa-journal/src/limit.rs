@@ -4419,6 +4419,26 @@ fn dual_controlled_limit_change_applies_from_its_sequence() {
     assert_eq!(history[0].spec.new_limit, Some(raised_cash));
     assert_eq!(history[1].spec.new_limit, Some(lowered_cash));
     assert_eq!(history[2].spec.new_limit, None);
+
+    // The chart every close, currency report and checkpoint starts from
+    // replays each change, and reads the bounds in force at each sequence.
+    for (at, cash, budget) in [
+        (seq_initial, Some(old_cash), None),
+        (seq_raised, Some(raised_cash), None),
+        (lowered.event.recorded_at, Some(lowered_cash), None),
+        (cleared.event.recorded_at, None, None),
+        (added.event.recorded_at, None, Some(added_budget)),
+        (h.db.frontier().unwrap(), None, Some(added_budget)),
+    ] {
+        let chart = crate::chart::read_at(&h.db, &h.book, at).unwrap();
+        assert_eq!(chart.accounts()[&h.cash].limit, cash, "cash at {}", at.0);
+        assert_eq!(
+            chart.accounts()[&h.unlimited].limit,
+            budget,
+            "budget at {}",
+            at.0
+        );
+    }
 }
 
 /// Acceptance test for `fa-r8zg.26`: a concurrent post and an AccountLimitChange

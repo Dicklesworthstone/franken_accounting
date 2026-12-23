@@ -4,7 +4,8 @@
 //!
 //! Supports chart installation (`kind = 1`) and journaled account lifecycle
 //! controls (`kind = 2` open_account, `kind = 3` close_account, `kind = 4`
-//! promote_to_summary), plus effective closing maps (`kind = 12`). Unknown
+//! promote_to_summary), effective closing maps (`kind = 12`) and balance-limit
+//! changes (`kind = 33`). Unknown
 //! schema controls fail closed until their chart
 //! effect is understood. The low-level reader follows the register-read
 //! contract: callers admit authority and enter their query context before
@@ -241,6 +242,7 @@ enum ChartOp {
         code: String,
         promotion_date: DateDay,
     },
+    AccountLimit(crate::limit::AccountLimitChangeSpec),
 }
 
 /// Rebuild the journaled chart at `known_at` and check every Account
@@ -461,6 +463,14 @@ pub fn read_at<V: asupersync::fs::Vfs + Clone>(
                 crate::acquisition_allocation::AcquisitionAllocationSpec::decode(canonical_bytes)?;
                 continue;
             }
+            // A limit change replaces the bounds its account carries.
+            Some(ControlPayload::SchemaChange {
+                kind: crate::limit::SCHEMA_CHANGE_ACCOUNT_LIMIT,
+                canonical_bytes,
+            }) => ChartOp::AccountLimit(
+                crate::limit::AccountLimitChangeSpec::decode(canonical_bytes)
+                    .map_err(|error| corrupt(format!("control {:032x}: {error}", row.vid.0)))?,
+            ),
             // A rule version is policy data; it changes no account.
             Some(ControlPayload::SchemaChange {
                 kind: crate::rule::SCHEMA_CHANGE_RULE_VERSION,
@@ -774,6 +784,32 @@ fn replay_controls(
                     )));
                 }
             }
+            ChartOp::AccountLimit(spec) => {
+                if created_at > known_at {
+                    return Err(corrupt("a limit change lies after the selected frontier"));
+                }
+                let account = accounts.get_mut(&spec.account).ok_or_else(|| {
+                    corrupt(format!(
+                        "a limit change references absent account {:032x}",
+                        spec.account.0
+                    ))
+                })?;
+                if !account.is_leaf || !matches!(account.unit_policy, UnitPolicy::Single(_)) {
+                    return Err(corrupt(format!(
+                        "a limit change on `{}`, which cannot carry a balance limit",
+                        account.code
+                    )));
+                }
+                if account.limit != spec.old_limit {
+                    return Err(corrupt(format!(
+                        "a limit change on `{}` replaces bounds the account did not carry",
+                        account.code
+                    )));
+                }
+                account.limit = spec.new_limit;
+                // The bounds are properties of the account row.
+                account.created_at = created_at;
+            }
         }
     }
     finalize_snapshot(
@@ -1063,6 +1099,40 @@ fn decode_promote_to_summary(payload: &[u8]) -> Result<(String, DateDay), Decode
     let promotion_date = DateDay(r.i32("account.promotion_date")?);
     r.finish()?;
     Ok((code, promotion_date))
+}
+
+/// The existing account a schema control gives a new row: by closing it (3),
+/// promoting it (4), making it a native subledger's control account (15) or
+/// changing its balance limit (33). `None` when it rewrites no account.
+pub fn rewritten_account(
+    book: Id128,
+    control: &ControlPayload,
+) -> Result<Option<VId>, KernelError> {
+    let ControlPayload::SchemaChange {
+        kind,
+        canonical_bytes,
+    } = control
+    else {
+        return Ok(None);
+    };
+    let decoded = |error: DecodeError| corrupt(format!("schema change {kind}: {error}"));
+    Ok(match *kind {
+        3 => {
+            let (code, _) = decode_close_account(canonical_bytes).map_err(decoded)?;
+            Some(account_vid(book, &code))
+        }
+        4 => {
+            let (code, _) = decode_promote_to_summary(canonical_bytes).map_err(decoded)?;
+            Some(account_vid(book, &code))
+        }
+        crate::subledger::SCHEMA_CHANGE_NATIVE_SUBLEDGER => {
+            Some(crate::subledger::NativeSubledgerSpec::decode(canonical_bytes)?.control_account)
+        }
+        crate::limit::SCHEMA_CHANGE_ACCOUNT_LIMIT => {
+            Some(crate::limit::AccountLimitChangeSpec::decode(canonical_bytes)?.account)
+        }
+        _ => None,
+    })
 }
 
 /// Recorded outcome of a journaled chart lifecycle mutation (`open_account`,

@@ -236,6 +236,134 @@ fn account_limit_change_admits_previously_refused_post_and_preserves_history() -
     Ok(())
 }
 
+/// Every currency report, checkpoint and close starts from the journaled
+/// chart, which a limit change is part of.
+#[test]
+fn a_book_whose_limit_changed_still_reports_and_proves_its_accounts_offline() -> std::io::Result<()>
+{
+    let (dir, book, evidence) = credit_line()?;
+    let sale = write(
+        &dir,
+        "sale.json",
+        r#"{"effective_date":"2026-03-11","idempotency_key":"sale","legs":[
+        {"side":"debit","account":"1000","amount":"40.00 USD"},
+        {"side":"credit","account":"4000","amount":"40.00 USD"}]}"#,
+    );
+    ok(
+        &book,
+        "sale",
+        &["post", "--intent", &sale, "--evidence", &evidence, "--json"],
+    );
+    let path = |name: &str| dir.join(name).display().to_string();
+    let certify = |report: &[&str], file: &str| {
+        let certify = ["--certify", "--certificate-out", file, "--json"];
+        ok(&book, file, &[report, &certify[..]].concat());
+    };
+    let trial_balance = ["tb", "--functional", "--period", "FY2026-P03"];
+    let balance_sheet = ["statement", "balance-sheet", "--for", "FY2026-P03"];
+    // The status, and how many later entries it names.
+    let status = |file: &str| {
+        let status = ok(&book, file, &["certificate", "status", file, "--json"]);
+        (
+            text(&status, "status").to_string(),
+            arr(&status, "later_entries").len(),
+        )
+    };
+    let current = ("Current".to_string(), 0);
+    let superseded = ("SupersededBy".to_string(), 1);
+    let (before, sheet) = (path("before.cert"), path("sheet.cert"));
+    certify(&trial_balance, &before);
+    certify(&balance_sheet, &sheet);
+    assert_eq!(status(&before), current);
+
+    let review_file = path("raise.review");
+    let review = ok(
+        &book,
+        "review the raise",
+        &[
+            "chart",
+            "limit",
+            "set",
+            "2100",
+            "--upper",
+            "250.00",
+            "--reason",
+            "the bank raised the line",
+            "--review-out",
+            &review_file,
+            "--json",
+        ],
+    );
+    let digest = text(&review, "review_digest");
+    let approval = approve(&book, &review_file, digest, "controller");
+    ok(
+        &book,
+        "record the raise",
+        &[
+            "chart",
+            "limit",
+            "set",
+            "--review",
+            &review_file,
+            "--digest",
+            digest,
+            "--approval",
+            &approval,
+            "--json",
+        ],
+    );
+
+    // A currency trial balance prints each account's limit; a balance sheet
+    // does not.
+    assert_eq!(status(&before), superseded);
+    assert_eq!(status(&sheet), current);
+    let (after, bundle, receipt) = (path("after.cert"), path("tb.fab"), path("tb.receipt"));
+    certify(&trial_balance, &after);
+    assert_eq!(status(&after), current);
+    ok(
+        &book,
+        "checkpoint",
+        &["checkpoint", "create", "--grant", "witness", "--json"],
+    );
+    let produced = ok(
+        &book,
+        "bundle",
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            &after,
+            "--out",
+            &bundle,
+            "--receipt-out",
+            &receipt,
+            "--json",
+        ],
+    );
+    let argv = [
+        "report",
+        &bundle,
+        "--key",
+        text(&produced, "checkpoint_public_key"),
+        "--receipt",
+        &receipt,
+        "--json",
+    ]
+    .map(str::to_string);
+    let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
+    assert_eq!(offline.exit, 0, "{}{}", offline.stdout, offline.stderr);
+
+    // Turning an account into a summary changes both reports.
+    ok(
+        &book,
+        "promote",
+        &["chart", "promote", "4000", "--on", "2026-04-01", "--json"],
+    );
+    assert_eq!(status(&after), superseded);
+    assert_eq!(status(&sheet), superseded);
+    Ok(())
+}
+
 #[test]
 fn a_limit_change_the_book_would_refuse_is_refused_before_anyone_signs_it() -> std::io::Result<()> {
     let (dir, book, _) = credit_line()?;

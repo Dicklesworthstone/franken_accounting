@@ -934,7 +934,7 @@ pub(super) struct Account {
     pub limit: Option<BalanceLimit>,
     pub created_at: u64,
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BalanceLimit {
     pub lower: Option<i128>,
     pub upper: Option<i128>,
@@ -1024,6 +1024,19 @@ fn account(r: &mut Reader<'_>, recorded_at: u64) -> Result<(Account, Option<Stri
         },
         parent,
     ))
+}
+/// The bounds one side of a limit change names; `None` is "no limit".
+fn changed_limit(r: &mut Reader<'_>) -> Result<Option<BalanceLimit>, ReportError> {
+    if !r.present("limit_change.limit")? {
+        return Ok(None);
+    }
+    let mut limit = optional_limit(r)?;
+    limit.period_scoped = match r.u8("limit.scope")? {
+        0 => false,
+        1 => true,
+        _ => return Err(failed("account_metadata", "unknown limit scope")),
+    };
+    Ok(Some(limit))
 }
 fn optional_limit(r: &mut Reader<'_>) -> Result<BalanceLimit, ReportError> {
     let lower = r
@@ -1529,12 +1542,41 @@ impl Schema {
                     },
                 );
             }
+            33 => {
+                const FORMAT: &[u8; 26] = b"fa:account-limit-change:v1";
+                if &r.fixed::<{ FORMAT.len() }>("limit_change.format")? != FORMAT {
+                    return Err(failed("account_metadata", "unknown limit change"));
+                }
+                let id = r.u128("limit_change.account")?;
+                let old = changed_limit(&mut r)?;
+                let new = changed_limit(&mut r)?;
+                if r.present("limit_change.period")? {
+                    text(&mut r, 64, "limit_change.period")?;
+                }
+                r.present("limit_change.allow_existing_breach")?;
+                if text(&mut r, 512, "limit_change.reason")?.trim().is_empty() {
+                    return Err(failed("account_metadata", "a limit change has no reason"));
+                }
+                let account = self.accounts.get_mut(&id).ok_or_else(|| {
+                    failed("account_metadata", "limit change precedes its account")
+                })?;
+                if !account.is_leaf || account.unit_policy < 0 || account.limit != old {
+                    return Err(failed(
+                        "account_metadata",
+                        "limit change replaces bounds the account did not carry",
+                    ));
+                }
+                account.limit = new;
+                // The bounds are properties of the native account row, so the
+                // change retires its prior version like a lifecycle control.
+                account.created_at = recorded_at;
+            }
             // Existing REA controls, role/closing/FX declarations,
             // dimension values (17), requirements (18) and closes (19),
-            // Canon rule versions (20), deposit profiles (23), account limits
-            // (33) and rule runs without an entry (34) change neither the
-            // immutable account labels nor period boundaries.
-            5..=12 | 14 | 16..=20 | 23 | 33 | 34 => return Ok(()),
+            // Canon rule versions (20), deposit profiles (23) and rule runs
+            // without an entry (34) change neither the immutable account
+            // labels nor period boundaries.
+            5..=12 | 14 | 16..=20 | 23 | 34 => return Ok(()),
             _ => {
                 return Err(failed(
                     "schema_history",
@@ -1939,6 +1981,106 @@ mod account_hierarchy_tests {
         let mut trailing = valid;
         trailing.push(0);
         assert!(schema.apply(21, &trailing, &book, 7).is_err());
+    }
+
+    /// `(lower, upper, scope)`, as one side of a limit change names it.
+    type Bounds = (Option<i128>, Option<i128>, u8);
+
+    fn limit_change(account: u128, old: Option<Bounds>, new: Option<Bounds>) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.fixed(b"fa:account-limit-change:v1").u128(account);
+        for side in [old, new] {
+            w.u8(u8::from(side.is_some()));
+            let Some((lower, upper, scope)) = side else {
+                continue;
+            };
+            for bound in [lower, upper] {
+                w.u8(u8::from(bound.is_some()));
+                if let Some(bound) = bound {
+                    w.i128(bound);
+                }
+            }
+            w.u8(scope);
+        }
+        w.u8(1)
+            .bytes(b"FY2026-P03")
+            .u8(0)
+            .bytes(b"the bank raised the line");
+        w.buf
+    }
+
+    #[test]
+    fn a_limit_change_replaces_the_bounds_and_the_account_row() {
+        let book = [23; 16];
+        let id = crate::ads::account_vid(&book, "2100");
+        let currencies = crate::ads::account_vid(&book, "2200");
+        let mut chart = Writer::default();
+        chart
+            .count(2)
+            .bytes(b"2100")
+            .bytes(b"Credit line")
+            .u8(2)
+            .u8(1)
+            .u8(1)
+            .fixed(&0_i64.to_le_bytes())
+            .u8(0)
+            .fixed(&declaration("2200", None, true).buf);
+        let mut schema = Schema::default();
+        schema.apply(1, &chart.buf, &book, 3).unwrap();
+        let first = (None, Some(10_000), 0);
+        let raised = (Some(-500), Some(25_000), 1);
+        for (old, new, sequence) in [
+            (None, Some(first), 4),
+            (Some(first), Some(raised), 5),
+            (Some(raised), None, 6),
+        ] {
+            schema
+                .apply(33, &limit_change(id, old, new), &book, sequence)
+                .unwrap();
+            let account = &schema.accounts[&id];
+            assert_eq!(
+                account.limit,
+                new.map(|(lower, upper, scope)| BalanceLimit {
+                    lower,
+                    upper,
+                    period_scoped: scope == 1,
+                })
+            );
+            assert_eq!(account.created_at, sequence, "the change is a new row");
+            assert_eq!(account.name, "Credit line");
+            assert_eq!(schema.accounts[&currencies].created_at, 3);
+        }
+
+        // The account carries no limit now, and only a single-unit posting
+        // account of this chart can carry one.
+        for (account, old, new) in [
+            (id, Some(raised), Some(first)),
+            (id, None, Some((Some(2), Some(1), 0))),
+            (id, None, Some((None, None, 0))),
+            (id, None, Some((None, Some(1), 2))),
+            (currencies, None, Some(first)),
+            (id + 1, None, Some(first)),
+        ] {
+            assert!(
+                schema
+                    .apply(33, &limit_change(account, old, new), &book, 7)
+                    .is_err(),
+                "{account:032x}: {old:?} -> {new:?}"
+            );
+        }
+        let valid = limit_change(id, None, Some(first));
+        for end in 0..valid.len() {
+            assert!(
+                schema.apply(33, &valid[..end], &book, 7).is_err(),
+                "truncation {end}"
+            );
+        }
+        let mut unknown = valid.clone();
+        unknown[0] ^= 1;
+        assert!(schema.apply(33, &unknown, &book, 7).is_err());
+        let mut trailing = valid;
+        trailing.push(0);
+        assert!(schema.apply(33, &trailing, &book, 7).is_err());
     }
 
     #[test]

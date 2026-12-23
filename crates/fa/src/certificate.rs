@@ -3201,8 +3201,25 @@ pub(crate) fn status<V: Vfs + Clone>(
         .as_ref()
         .or(dimension_report.as_ref())
         .unwrap_or(&report);
-    if let Err(refusal) = unchanged_account_metadata(db, &query, relevance_report, head)? {
-        return Ok(Err(refusal));
+    // A close, a promotion, a native subledger or a new balance limit gives an
+    // account another row. A report that prints what changed is superseded by
+    // that control, once the journaled chart accounts for the row at the head.
+    let mut rewriting = BTreeMap::new();
+    for leaf in &journal.leaves {
+        if leaf.envelope.commit_seq > certificate.known_at
+            && let Some(control) = &entries[&leaf.vid].proposal.control
+            && let Some(account) = fa_journal::chart::rewritten_account(book.book_id, control)?
+        {
+            rewriting.insert(leaf.vid, account);
+        }
+    }
+    let rewritten = rewriting.values().copied().collect();
+    let changed = match changed_account_metadata(db, &query, relevance_report, &rewritten, head)? {
+        Ok(changed) => changed,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    if !changed.is_empty() {
+        fa_journal::chart::read_at(db, head_book, head)?;
     }
     let mut later_entries = Vec::new();
     let mut migration_visibility = BTreeMap::new();
@@ -3213,6 +3230,9 @@ pub(crate) fn status<V: Vfs + Clone>(
         }
         let entry = &entries[&leaf.vid];
         let mut relevant = chart_entries.contains(&leaf.vid)
+            || rewriting
+                .get(&leaf.vid)
+                .is_some_and(|account| changed.contains(account))
             || (fa_journal::migration::visible_at(db, entry, head, &mut migration_visibility)?
                 && selected(
                     book,
@@ -3824,16 +3844,8 @@ mod statement_chart_body_tests {
     }
 }
 
-/// The current chart installer only creates fresh identities; it does not
-/// declare an update to an existing account. A different current value for
-/// metadata actually emitted by the report is therefore unsupported rebinding,
-/// even when an unrelated SchemaChange entry shares the write's sequence.
-fn unchanged_account_metadata<V: Vfs + Clone>(
-    db: &Database<V>,
-    cx: &QueryCx,
-    report: &ReportOutput,
-    at: CommitSeq,
-) -> Outcome<()> {
+/// What a report prints about each of its accounts.
+fn printed_account_metadata(report: &ReportOutput) -> BTreeMap<VId, AccountMetadata> {
     let trial_balance_metadata = |report: &TrialBalance| -> BTreeMap<VId, AccountMetadata> {
         report
             .rows
@@ -3850,7 +3862,7 @@ fn unchanged_account_metadata<V: Vfs + Clone>(
             })
             .collect()
     };
-    let accounts: BTreeMap<VId, AccountMetadata> = match report {
+    match report {
         ReportOutput::TrialBalance(report) => trial_balance_metadata(report),
         ReportOutput::FunctionalTrialBalance(report) => report
             .accounts
@@ -3886,8 +3898,21 @@ fn unchanged_account_metadata<V: Vfs + Clone>(
             &report.group.run.balance_sheet,
             &report.group.run.income_statement,
         ]),
-    };
-    for (vid, expected) in accounts {
+    }
+}
+
+/// The accounts whose printed metadata a journaled control has `rewritten`
+/// since. Any other difference is unsupported rebinding, even when an
+/// unrelated SchemaChange entry shares the write's sequence.
+fn changed_account_metadata<V: Vfs + Clone>(
+    db: &Database<V>,
+    cx: &QueryCx,
+    report: &ReportOutput,
+    rewritten: &BTreeSet<VId>,
+    at: CommitSeq,
+) -> Outcome<BTreeSet<VId>> {
+    let mut changed = BTreeSet::new();
+    for (vid, expected) in printed_account_metadata(report) {
         cx.checkpoint().map_err(BookError::Context)?;
         let Some(row) = db
             .vertex_at(vid, at)
@@ -3908,14 +3933,18 @@ fn unchanged_account_metadata<V: Vfs + Clone>(
                 ))));
             }
         };
-        if expected.project(row) != expected {
+        if expected.project(row) == expected {
+            continue;
+        }
+        if !rewritten.contains(&vid) {
             return Ok(Err(invalid(format!(
                 "displayed metadata for account {:032x} changed without a supported journaled chart update",
                 vid.0
             ))));
         }
+        changed.insert(vid);
     }
-    Ok(Ok(()))
+    Ok(Ok(changed))
 }
 
 /// The displayed metadata of every account the statements map.
