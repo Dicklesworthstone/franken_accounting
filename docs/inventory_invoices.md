@@ -39,6 +39,21 @@ never supplies COGS. Every arithmetic operation uses the native exact units and
 cost-flow laws. An optional `--entity` carries through to each disposal's complete
 dimensions, and the source history must match those dimensions.
 
+## Enter purchases and sales in any order
+
+A sale takes the goods that were on hand on its own date. A purchase dated later
+does not supply it, even when that purchase was entered first, and a shortage is
+reported for the date of the sale.
+
+One order needs a decision. Suppose a sale of 25 March is in the book, and the
+invoice of a sale of 18 March arrives. Posting it would change which goods the
+later sale took, and so a cost that is already recorded. The command is refused,
+and the refusal names the later entry and its date. Reverse every later relief of
+those lots, enter the earlier sale, then enter the others again by date. A later
+sale that took only goods bought after the 18th is not in the way. The same holds
+for a purchase that was reversed at a later date: until that date the goods were
+on hand.
+
 ## Review and publish one transaction
 
 The dry run emits `batch_plan`, including every exact reviewed member. Commit
