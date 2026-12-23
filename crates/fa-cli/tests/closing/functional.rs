@@ -720,6 +720,8 @@ fn foreign_close_preserves_functional_income_and_reviewed_delta_across_approval(
             text(&delta, "proposal_digest"),
             "--as",
             "reviewer",
+            "--sign-key",
+            &signing_key(&f.book, "reviewer"),
         ],
     );
     compact(&f);

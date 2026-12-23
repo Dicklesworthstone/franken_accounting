@@ -1374,3 +1374,267 @@ fn cash_flow_liquidity_envelope_producer_to_verify_roundtrip() {
     assert_eq!(cli_usage.status.code(), Some(2));
     let _ = std::fs::remove_file(&env_bin);
 }
+
+#[test]
+fn payroll_ghost_version_two_certificates_still_replay() {
+    let f = Fixture::new();
+    // Add a payroll expense account holding the `payroll` role plus two employees.
+    let payroll = f.file(
+        "payroll-account.json",
+        r#"{"code":"6100","name":"Salaries and wages","type":"Expense","unit":"USD"}"#,
+    );
+    ok(
+        &f.book,
+        &["chart", "open", &payroll, "--opened", "2026-01-01"],
+    );
+    ok(&f.book, &["chart", "role", "6100", "payroll"]);
+    for (code, acct) in [("EMP-01", "BANK-01"), ("EMP-02", "BANK-02")] {
+        let party = f.file(
+            &format!("{code}.json"),
+            &format!(
+                r#"{{"code":"{code}","kind":"Employee","name":"{code}","identifiers":{{"bank_account":"{acct}"}}}}"#
+            ),
+        );
+        ok(&f.book, &["party", "add", &party]);
+    }
+
+    // Two distinct employees paid the same salary 3,125.40 USD on Friday 2026-02-13.
+    f.post(
+        "pay-emp-01",
+        "2026-02-13",
+        &[
+            ("debit", "6100", "3125.40", Some("EMP-01")),
+            ("credit", "1000", "3125.40", None),
+        ],
+    );
+    f.post(
+        "pay-emp-02",
+        "2026-02-13",
+        &[
+            ("debit", "6100", "3125.40", Some("EMP-02")),
+            ("credit", "1000", "3125.40", None),
+        ],
+    );
+
+    // 1. Current v3 reports zero findings for two distinct employees on the same salary.
+    let v3_out = ok(&f.book, &["procedure", "run", "payroll.ghost"]);
+    assert_eq!(integer(data(&v3_out), "version"), 3);
+    assert_eq!(integer(data(&v3_out), "finding_count"), 0);
+
+    // 2. Superseded v2 can still be certified and replayed verbatim through `fa replay`.
+    let cert_path = f.dir.join("payroll-ghost-v2.cert");
+    let (code, events) = run_events(
+        &f.book,
+        &[
+            "procedure",
+            "run",
+            "payroll.ghost@2",
+            "--certificate-out",
+            cert_path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(code, 0, "{events:?}");
+    let v2_report = events
+        .iter()
+        .find(|e| e.get("event").and_then(Json::as_str) == Some("procedure_run"))
+        .expect("v2 procedure event");
+    assert_eq!(integer(data(v2_report), "version"), 2);
+    assert_eq!(integer(data(v2_report), "finding_count"), 1);
+
+    let replayed = ok(&f.book, &["replay", cert_path.to_str().unwrap()]);
+    assert_eq!(replayed.get("data"), v2_report.get("data"));
+    assert_eq!(replayed.get("coordinate"), v2_report.get("coordinate"));
+    assert_eq!(integer(data(&replayed), "version"), 2);
+    assert_eq!(integer(data(&replayed), "finding_count"), 1);
+}
+
+/// What `fa --book <book> <args>` prints for a person.
+fn human(book: &Path, args: &[&str]) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .arg("--book")
+        .arg(book)
+        .args(args)
+        .env_remove("FA_BOOK")
+        .env_remove("FA_TOKEN")
+        .output()
+        .expect("run fa");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{args:?}: {stdout}");
+    stdout
+}
+
+fn invested() -> Fixture {
+    let f = Fixture::new();
+    f.post(
+        "invested",
+        "2026-01-10",
+        &[
+            ("debit", "1000", "100.00", None),
+            ("credit", "3000", "100.00", Some("INV-A")),
+        ],
+    );
+    f
+}
+
+/// fa-r8zg.42: a procedure whose records are absent says that nothing was
+/// tested, which records are missing and how to add them, to a person and to
+/// a program alike. A family run counts such procedures apart.
+#[test]
+fn an_untested_procedure_is_never_printed_as_clean() {
+    let f = invested();
+    let args = ["procedure", "run", "graph.related_party_exposure"];
+    let out = ok(&f.book, &args);
+    assert_eq!(integer(data(&out), "finding_count"), 0);
+    let coverage = data(&out).get("coverage").expect("coverage");
+    assert_eq!(text(coverage, "outcome"), "not_tested");
+    let missing = rows(coverage, "missing");
+    assert_eq!(missing.len(), 1, "{}", out.render());
+    assert_eq!(text(&missing[0], "kind"), "relationships");
+    assert_eq!(integer(&missing[0], "observed"), 0);
+    assert!(text(&missing[0], "add_command").starts_with("fa party relate"));
+    let examined: Vec<(&str, i128)> = rows(coverage, "examined")
+        .iter()
+        .map(|row| (text(row, "kind"), integer(row, "count")))
+        .collect();
+    assert_eq!(examined, [("postings", 1), ("relationships", 0)]);
+
+    let shown = human(&f.book, &args);
+    assert!(shown.contains("Nothing was tested: "), "{shown}");
+    assert!(shown.contains("fa party relate"), "{shown}");
+    assert!(!shown.contains("finding(s)"), "{shown}");
+
+    // A script can insist: the report still comes first, then the refusal.
+    let (code, events) = run_events(&f.book, &[&args[..], &["--require-tested"]].concat());
+    assert_eq!(code, 3, "{events:?}");
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert_eq!(events[0].get("data"), out.get("data"));
+    assert_eq!(text(&events[1], "event"), "error");
+    assert!(
+        events[1].render().contains("fa party relate"),
+        "{}",
+        events[1].render()
+    );
+    let tested = ["procedure", "run", "jet.round_amounts", "--require-tested"];
+    let coverage = ok(&f.book, &tested);
+    let coverage = data(&coverage).get("coverage").expect("coverage");
+    assert_eq!(text(coverage, "outcome"), "tested");
+
+    let (code, events) = run_events(&f.book, &["jet", "--require-tested"]);
+    assert_eq!(code, 3, "{events:?}");
+    let (refusal, events) = events.split_last().expect("a refusal");
+    assert_eq!(text(refusal, "event"), "error");
+    let untested: Vec<&str> = events
+        .iter()
+        .filter(|event| text(event, "event") == "procedure_run")
+        .map(data)
+        .filter(|run| text(run.get("coverage").expect("coverage"), "outcome") == "not_tested")
+        .map(|run| text(run, "procedure"))
+        .collect();
+    assert!(
+        !untested.is_empty(),
+        "one entry cannot feed every journal test"
+    );
+    let summary = data(events.last().expect("a family summary"));
+    let counted: Vec<&str> = rows(summary, "not_tested")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert_eq!(counted, untested);
+}
+
+/// fa-r8zg.42: `--power` plants test schemes in memory and says how many the
+/// procedure finds. The seed fixes them, the run's own result and the journal
+/// stay as they were, and nothing implies a measurement that was not made.
+#[test]
+fn seeded_power_is_replayable_and_leaves_the_journal_unchanged() {
+    let f = invested();
+    let args = ["procedure", "run", "jet.round_amounts"];
+    let plain = ok(&f.book, &args);
+    assert_eq!(data(&plain).get("power"), Some(&Json::Null));
+
+    let seeded = [&args[..], &["--power", "4", "--power-seed", "7"]].concat();
+    let out = ok(&f.book, &seeded);
+    let power = data(&out).get("power").expect("power");
+    assert_eq!(power.get("measured"), Some(&Json::Bool(true)));
+    assert_eq!(text(power, "claim"), "statistical");
+    assert_eq!(text(power, "seed"), "7");
+    let sizes: Vec<(&str, i128, i128)> = rows(power, "sizes")
+        .iter()
+        .map(|row| {
+            (
+                text(row, "size"),
+                integer(row, "found"),
+                integer(row, "planted"),
+            )
+        })
+        .collect();
+    assert_eq!(sizes, [("5,000 or more", 2, 2), ("below 1,000", 0, 2)]);
+    let schemes = rows(power, "schemes");
+    assert_eq!(schemes.len(), 4, "{}", out.render());
+    assert!(schemes.iter().all(|scheme| {
+        text(scheme, "amount").ends_with(" USD") && rows(scheme, "entries").len() == 1
+    }));
+
+    // The planted entries never reach the run itself, or the book.
+    for key in ["findings", "population", "inputs_digest", "findings_digest"] {
+        assert_eq!(data(&out).get(key), data(&plain).get(key), "{key}");
+    }
+    assert_eq!(ok(&f.book, &seeded).get("data"), out.get("data"));
+    let after = ok(&f.book, &args);
+    assert_eq!(after.get("data"), plain.get("data"));
+    assert_eq!(after.get("coordinate"), plain.get("coordinate"));
+    let other = [&args[..], &["--power", "4", "--power-seed", "8"]].concat();
+    let other = ok(&f.book, &other);
+    let other = data(&other).get("power").expect("power");
+    assert_ne!(other.get("schemes"), power.get("schemes"));
+
+    let shown = human(&f.book, &seeded);
+    assert!(
+        shown.contains(
+            "found 2 of 2 planted schemes of 5,000 USD or more, and 0 of 2 below 1,000 USD"
+        ),
+        "{shown}"
+    );
+    assert!(shown.contains("real schemes may differ"), "{shown}");
+
+    // No kind of test scheme: says so, rather than "found 0".
+    let out = ok(
+        &f.book,
+        &["procedure", "run", "graph.ponzi_motif", "--power", "4"],
+    );
+    let power = data(&out).get("power").expect("power");
+    assert_eq!(power.get("measured"), Some(&Json::Bool(false)));
+    assert!(!text(power, "reason").is_empty());
+    assert!(rows(power, "sizes").is_empty());
+
+    for refused in [
+        &["--power", "4", "--certify"][..],
+        &["--power", "0"],
+        &["--power", "201"],
+        &["--power-seed", "7"],
+    ] {
+        let (code, out) = run(&f.book, &[&args[..], refused].concat());
+        assert_eq!(code, 2, "{refused:?}: {}", out.render());
+    }
+}
+
+/// A run over fixed windows tested only those windows, and says which.
+#[test]
+fn the_default_ponzi_window_is_reported_as_partly_tested() {
+    let f = invested();
+    let args = ["procedure", "run", "graph.ponzi_motif"];
+    let out = ok(&f.book, &args);
+    let coverage = data(&out).get("coverage").expect("coverage");
+    assert_eq!(text(coverage, "outcome"), "partly_tested");
+    let limits = rows(coverage, "limits");
+    assert!(
+        limits
+            .iter()
+            .filter_map(Json::as_str)
+            .any(|limit| limit.contains("90") && limit.contains("2026-01-10")),
+        "{}",
+        out.render()
+    );
+    assert!(rows(coverage, "missing").is_empty());
+    assert!(human(&f.book, &args).contains("(partly tested)"));
+}

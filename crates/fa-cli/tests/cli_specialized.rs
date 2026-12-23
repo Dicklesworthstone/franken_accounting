@@ -5,6 +5,8 @@
 mod cli_support;
 use cli_support::*;
 
+#[path = "cli/account_limit.rs"]
+mod account_limit;
 #[path = "cli/intercompany.rs"]
 mod intercompany;
 #[path = "cli/part370.rs"]

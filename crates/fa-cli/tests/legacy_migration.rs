@@ -18,6 +18,8 @@ mod limited_accounts;
 mod oklahoma;
 #[path = "legacy_migration/party_entity.rs"]
 mod party_entity;
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
 #[path = "legacy_migration/source_binding.rs"]
 mod source_binding;
 #[path = "legacy_migration/source_bound.rs"]
@@ -36,6 +38,7 @@ use fa_journal::DocumentRead;
 use fa_model::{Entry, EntryPayload, Erasable, Oid, Reader, Writer};
 use fa_policy::Capability;
 use fgdb_types::VId;
+use signing_key::signing_key;
 
 const OPENING: &str = "FY2026-OPEN";
 const LEGACY_CASH: &str = "Private legacy checking account";
@@ -623,7 +626,15 @@ impl Fixture {
     fn approve(&self, digest: &str, principal: &str) -> String {
         let approved = ok(
             &self.book,
-            &["approve", "--proposal", digest, "--as", principal],
+            &[
+                "approve",
+                "--proposal",
+                digest,
+                "--as",
+                principal,
+                "--sign-key",
+                &signing_key(&self.book, principal),
+            ],
         );
         text(data(&approved), "approval_vid").into()
     }
@@ -3888,17 +3899,25 @@ fn sage_export_trial_balance_ties_account_by_account() {
         let package = text(data(&prepared), "package_oid").to_string();
         let chunks = rows(data(&prepared), "chunks");
         assert!(!chunks.is_empty());
+        let approve = |digest: &str, who: &str| {
+            ok(
+                &book,
+                &[
+                    "approve",
+                    "--proposal",
+                    digest,
+                    "--as",
+                    who,
+                    "--sign-key",
+                    &signing_key(&book, who),
+                ],
+            )
+        };
 
         for (index, chunk) in chunks.iter().enumerate() {
             let digest = text(chunk, "proposal_digest");
-            let a1 = ok(
-                &book,
-                &["approve", "--proposal", digest, "--as", "sage-reviewer-one"],
-            );
-            let a2 = ok(
-                &book,
-                &["approve", "--proposal", digest, "--as", "sage-reviewer-two"],
-            );
+            let a1 = approve(digest, "sage-reviewer-one");
+            let a2 = approve(digest, "sage-reviewer-two");
             let idx_str = index.to_string();
             let staged = ok(
                 &book,
@@ -3926,26 +3945,8 @@ fn sage_export_trial_balance_ties_account_by_account() {
             &["migrate", "finalize", &run_vid, "--plan-out", &fin_plan],
         );
         let fin_digest = text(data(&planned_fin), "proposal_digest");
-        let fa1 = ok(
-            &book,
-            &[
-                "approve",
-                "--proposal",
-                fin_digest,
-                "--as",
-                "sage-finalizer-one",
-            ],
-        );
-        let fa2 = ok(
-            &book,
-            &[
-                "approve",
-                "--proposal",
-                fin_digest,
-                "--as",
-                "sage-finalizer-two",
-            ],
-        );
+        let fa1 = approve(fin_digest, "sage-finalizer-one");
+        let fa2 = approve(fin_digest, "sage-finalizer-two");
         let finalized = ok(
             &book,
             &[

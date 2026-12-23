@@ -9,6 +9,10 @@ use fa_cli::json::{self, Json};
 
 use super::{fa, tmp};
 
+#[path = "../cli_support/signing_key.rs"]
+mod signing_key;
+use signing_key::signing_key;
+
 fn parse(stdout: &str) -> Json {
     let line = stdout.lines().next().expect("robot JSON line");
     json::parse(line).unwrap_or_else(|e| panic!("invalid JSON ({e}): {line}"))
@@ -688,6 +692,8 @@ fn concurrent_release_cannot_erase_a_still_held_document() {
                 &proposal_digest,
                 "--as",
                 "general_counsel",
+                "--sign-key",
+                &signing_key(&book, "general_counsel"),
             ],
         )),
         "approval_vid",

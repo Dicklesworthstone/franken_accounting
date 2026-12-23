@@ -12,6 +12,11 @@ mod attachment_groups;
 #[path = "document/party_hold.rs"]
 mod party_hold;
 
+#[allow(clippy::duplicate_mod)]
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
+use signing_key::signing_key;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1737,6 +1742,8 @@ fn retention_policy_dual_control_cut_cadence_and_verify_end_to_end() -> std::io:
             &proposal_digest,
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
             "--json",
         ],
     );
@@ -1774,6 +1781,8 @@ fn retention_policy_dual_control_cut_cadence_and_verify_end_to_end() -> std::io:
             &proposal_digest,
             "--as",
             "auditor",
+            "--sign-key",
+            &signing_key(&book, "auditor"),
             "--json",
         ],
     );
@@ -3739,6 +3748,8 @@ fn external_evidence_policy_cli_lifecycle_by_reference_and_doctrine8_pins() -> s
             &p0_digest,
             "--as",
             "approver-a",
+            "--sign-key",
+            &signing_key(&book, "approver-a"),
             "--json",
         ],
     );
@@ -3750,6 +3761,8 @@ fn external_evidence_policy_cli_lifecycle_by_reference_and_doctrine8_pins() -> s
             &p0_digest,
             "--as",
             "approver-b",
+            "--sign-key",
+            &signing_key(&book, "approver-b"),
             "--json",
         ],
     );
@@ -3861,6 +3874,8 @@ fn external_evidence_policy_cli_lifecycle_by_reference_and_doctrine8_pins() -> s
             &p1_digest,
             "--as",
             "approver-a",
+            "--sign-key",
+            &signing_key(&book, "approver-a"),
             "--json",
         ],
     );
@@ -3872,6 +3887,8 @@ fn external_evidence_policy_cli_lifecycle_by_reference_and_doctrine8_pins() -> s
             &p1_digest,
             "--as",
             "approver-b",
+            "--sign-key",
+            &signing_key(&book, "approver-b"),
             "--json",
         ],
     );
@@ -4056,9 +4073,13 @@ fn signed_bank_statement_and_connector_provenance_round_trip() -> std::io::Resul
     let unknown_pk = unknown_sk.public_key();
     let unknown_pk_hex = to_hex(&unknown_pk);
 
-    // Activate TrustAnchorSet (WitnessPolicy) containing trusted_pk under dual Human control.
+    // Activate TrustAnchorSet (WitnessPolicy) containing trusted_pk enrolled
+    // strictly as a `document_signer` for BankStatement / first-national-bank
+    // under dual Human control (quorum = 0 checkpoint witnesses).
     let wp_plan = dir.join("wp.plan").display().to_string();
-    let witness_spec = format!("{trusted_pk_hex}:bank-signer");
+    let witness_spec = format!(
+        "{trusted_pk_hex}:bank-signer|purposes=document_signer|kinds=BankStatement|party=first-national-bank"
+    );
     let planned = ok(
         &book,
         &[
@@ -4067,7 +4088,7 @@ fn signed_bank_statement_and_connector_provenance_round_trip() -> std::io::Resul
             "--witness",
             &witness_spec,
             "--quorum",
-            "1",
+            "0",
             "--reason",
             "admit bank signing key",
             "--dry-run",
@@ -4089,6 +4110,8 @@ fn signed_bank_statement_and_connector_provenance_round_trip() -> std::io::Resul
             wp_digest,
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
             "--json",
         ],
     );
@@ -4100,6 +4123,8 @@ fn signed_bank_statement_and_connector_provenance_round_trip() -> std::io::Resul
             wp_digest,
             "--as",
             "auditor",
+            "--sign-key",
+            &signing_key(&book, "auditor"),
             "--json",
         ],
     );
@@ -4175,8 +4200,10 @@ fn signed_bank_statement_and_connector_provenance_round_trip() -> std::io::Resul
         3,
     );
 
-    // Positive: signature by active TrustAnchorSet key grades ThirdPartySigned.
+    // Positive: signature by active TrustAnchorSet document_signer key for
+    // matching kind + party grades ThirdPartySigned.
     let trusted_sig_hex = to_hex(&trusted_sk.sign(&msg));
+    let trusted_signer_arg = format!("{trusted_pk_hex}@first-national-bank");
     let signed_doc = ok(
         &book,
         &[
@@ -4188,7 +4215,7 @@ fn signed_bank_statement_and_connector_provenance_round_trip() -> std::io::Resul
             "--mime",
             "text/csv",
             "--signer-key",
-            &trusted_pk_hex,
+            &trusted_signer_arg,
             "--signature",
             &trusted_sig_hex,
             "--json",
@@ -4348,15 +4375,16 @@ fn agent_connector_upload_is_refused_and_still_needs_review() -> std::io::Result
     );
 
     // 1. Agent attempting to self-certify Connector grade refuses FA-REF-084.
-    let self_doc = write(&dir, "self.txt", b"INVOICE 999 self-created by agent");
-    let conn_refused = refused(
+    let _self_doc = write(&dir, "self.txt", b"INVOICE 999 self-created by agent");
+    let (conn_code, conn_refused, conn_err) = fa_in_dir(
         &book,
+        &dir,
         &[
             "--token",
             &agent_token,
             "document",
             "add",
-            &self_doc,
+            "self.txt",
             "--kind",
             "Invoice",
             "--mime",
@@ -4367,8 +4395,12 @@ fn agent_connector_upload_is_refused_and_still_needs_review() -> std::io::Result
             "x",
             "--json",
         ],
-        "FA-REF-084",
-        3,
+    );
+    assert_eq!(conn_code, 3, "out={conn_refused}\nerr={conn_err}");
+    assert_eq!(
+        field(&conn_refused, "code"),
+        Some("FA-REF-084"),
+        "{conn_refused}"
     );
     assert!(
         conn_refused.contains("HumanUpload") && conn_refused.contains("AgentUpload"),
@@ -4376,14 +4408,15 @@ fn agent_connector_upload_is_refused_and_still_needs_review() -> std::io::Result
     );
 
     // 2. Uploading the same bytes honestly grades AgentUpload (self_sourced = true).
-    let uploaded = ok(
+    let (up_code, uploaded, up_err) = fa_in_dir(
         &book,
+        &dir,
         &[
             "--token",
             &agent_token,
             "document",
             "add",
-            &self_doc,
+            "self.txt",
             "--kind",
             "Invoice",
             "--mime",
@@ -4391,6 +4424,7 @@ fn agent_connector_upload_is_refused_and_still_needs_review() -> std::io::Result
             "--json",
         ],
     );
+    assert_eq!(up_code, 0, "out={uploaded}\nerr={up_err}");
     assert_eq!(field(&uploaded, "grade"), Some("AgentUpload"), "{uploaded}");
     assert_eq!(field(&uploaded, "self_sourced"), Some("true"), "{uploaded}");
     let doc_oid = field(&uploaded, "oid").expect("oid").to_string();
@@ -4542,6 +4576,411 @@ fn agent_connector_upload_is_refused_and_still_needs_review() -> std::io::Result
         field(&receipt_out, "verified"),
         Some("true"),
         "import receipt must verify recorded document oid: {receipt_out}"
+    );
+    Ok(())
+}
+
+/// Real-binary acceptance test for `fa-r8zg.22`: enroll an external audit firm
+/// as `checkpoint_witness` and a bank as `document_signer` for
+/// `(BankStatement, acme-bank)`, confirm human-readable plan/activate/show text
+/// displays key purposes, import the bank's signed statement, prove the witness
+/// key cannot mint `ThirdPartySigned` and the bank key cannot sign another
+/// party/kind or count toward checkpoint quorum online or offline in `fa-verify`.
+#[test]
+fn bank_signer_key_does_not_count_toward_checkpoint_quorum() -> std::io::Result<()> {
+    let dir = tmp("key-purpose-separation")?;
+    let book = dir.join("book");
+    ok(
+        &book,
+        &[
+            "book",
+            "create",
+            "--name",
+            "Purpose Separation Co",
+            "--json",
+        ],
+    );
+    let chart = write(
+        &dir,
+        "chart.json",
+        br#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&book, &["chart", "import", &chart, "--json"]);
+    ok(
+        &book,
+        &["period", "create", "--fiscal-year", "2026", "--json"],
+    );
+    ok(&book, &["period", "open", "FY2026-P03", "--json"]);
+
+    let info = ok(&book, &["book", "info", "--json"]);
+    let book_id_hex = field(&info, "book_id").expect("book_id");
+    let book_id_bytes: [u8; 16] = (0..16)
+        .map(|i| u8::from_str_radix(&book_id_hex[2 * i..2 * i + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("16-byte book_id");
+    let book_id = fa_model::Id128(book_id_bytes);
+    let to_hex = |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect() };
+
+    let audit_key_file = dir.join("audit.key").display().to_string();
+    let bank_key_file = dir.join("bank.key").display().to_string();
+    let audit_created = ok(
+        &book,
+        &[
+            "checkpoint",
+            "witness-key",
+            "--out",
+            &audit_key_file,
+            "--json",
+        ],
+    );
+    let bank_created = ok(
+        &book,
+        &[
+            "checkpoint",
+            "witness-key",
+            "--out",
+            &bank_key_file,
+            "--json",
+        ],
+    );
+    let audit_pk_hex = field(&audit_created, "public_key")
+        .expect("audit public_key")
+        .to_string();
+    let bank_pk_hex = field(&bank_created, "public_key")
+        .expect("bank public_key")
+        .to_string();
+    let load_sk = |path: &str| -> fa_notary::sign::ed25519::SigningKey {
+        let text = std::fs::read_to_string(path).expect("read witness key file");
+        let hex_seed = text.trim();
+        let seed: [u8; 32] = (0..32)
+            .map(|i| u8::from_str_radix(&hex_seed[2 * i..2 * i + 2], 16).unwrap())
+            .collect::<Vec<_>>()
+            .try_into()
+            .expect("32-byte key seed");
+        fa_notary::sign::ed25519::SigningKey::from_seed(&seed)
+    };
+    let audit_sk = load_sk(&audit_key_file);
+    let bank_sk = load_sk(&bank_key_file);
+
+    let audit_spec = format!("{audit_pk_hex}:audit-firm|purposes=checkpoint_witness");
+    let bank_spec = format!(
+        "{bank_pk_hex}:acme-bank|purposes=document_signer|kinds=BankStatement|party=acme-bank"
+    );
+
+    // 1. Planted negative: setting --quorum 2 when only 1 anchor is a
+    //    checkpoint_witness MUST refuse (bank_signer does not expand quorum).
+    let (bad_q_code, bad_q_out, bad_q_err) = fa(
+        &book,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--witness",
+            &audit_spec,
+            "--witness",
+            &bank_spec,
+            "--quorum",
+            "2",
+            "--reason",
+            "attempt to count bank signer toward quorum",
+            "--dry-run",
+            "--grant",
+            "rule_change",
+            "--as",
+            "operator",
+            "--json",
+        ],
+    );
+    assert_eq!(bad_q_code, 2, "out={bad_q_out} err={bad_q_err}");
+
+    // 2. Plan in human mode first to prove approvers see explicit key purposes,
+    //    kinds, and party before approving.
+    let wp_plan = dir.join("purpose.plan").display().to_string();
+    let (plan_human_code, plan_human_out, plan_human_err) = fa(
+        &book,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--witness",
+            &audit_spec,
+            "--witness",
+            &bank_spec,
+            "--quorum",
+            "1",
+            "--reason",
+            "separate audit checkpoint witness from acme-bank signer",
+            "--dry-run",
+            "--plan-out",
+            &wp_plan,
+            "--grant",
+            "rule_change",
+            "--as",
+            "operator",
+        ],
+    );
+    assert_eq!(
+        plan_human_code, 0,
+        "out={plan_human_out} err={plan_human_err}"
+    );
+    assert!(
+        plan_human_out.contains("purposes=[checkpoint_witness]")
+            && plan_human_out.contains("purposes=[document_signer]")
+            && plan_human_out.contains("kinds=[BankStatement]")
+            && plan_human_out.contains("party=acme-bank"),
+        "human plan text must print key purposes, kinds, and party: {plan_human_out}"
+    );
+    let plan_digest = plan_human_out
+        .split("bind proposal ")
+        .nth(1)
+        .and_then(|rest| rest.split('.').next())
+        .expect("proposal digest in human plan output")
+        .to_string();
+
+    let app1 = ok(
+        &book,
+        &[
+            "approve",
+            "--proposal",
+            &plan_digest,
+            "--as",
+            "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
+            "--json",
+        ],
+    );
+    let app2 = ok(
+        &book,
+        &[
+            "approve",
+            "--proposal",
+            &plan_digest,
+            "--as",
+            "auditor",
+            "--sign-key",
+            &signing_key(&book, "auditor"),
+            "--json",
+        ],
+    );
+    let v1 = field(&app1, "approval_vid").expect("approval 1");
+    let v2 = field(&app2, "approval_vid").expect("approval 2");
+
+    let (act_code, act_human_out, act_human_err) = fa(
+        &book,
+        &[
+            "checkpoint",
+            "policy-set",
+            "--plan",
+            &wp_plan,
+            "--approval",
+            v1,
+            "--approval",
+            v2,
+            "--grant",
+            "rule_change",
+            "--as",
+            "operator",
+        ],
+    );
+    assert_eq!(act_code, 0, "out={act_human_out} err={act_human_err}");
+    assert!(
+        act_human_out.contains("purposes=[checkpoint_witness]")
+            && act_human_out.contains("purposes=[document_signer]")
+            && act_human_out.contains("party=acme-bank"),
+        "human activation text must print key purposes: {act_human_out}"
+    );
+
+    let policy_file = dir.join("policy.bin").display().to_string();
+    let (show_code, show_human_out, show_human_err) =
+        fa(&book, &["checkpoint", "policy-show", "--out", &policy_file]);
+    assert_eq!(show_code, 0, "out={show_human_out} err={show_human_err}");
+    assert!(
+        show_human_out.contains("purposes=[checkpoint_witness]")
+            && show_human_out.contains("purposes=[document_signer]")
+            && show_human_out.contains("kinds=[BankStatement]")
+            && show_human_out.contains("party=acme-bank"),
+        "human policy-show text must print key purposes: {show_human_out}"
+    );
+
+    // 3. Document signing checks:
+    let stmt_bytes = b"date,memo,amount\n2026-03-15,ACH Deposit,2500.00\n";
+    let stmt_path = write(&dir, "acme_stmt.csv", stmt_bytes);
+    let policy = fa_registry::evidence_policy::EvidencePolicy::embedded().unwrap();
+    let bank_kind = policy.kind_by_name("BankStatement").unwrap().tag;
+    let inv_kind = policy.kind_by_name("Invoice").unwrap().tag;
+    let stmt_commit = fa_journal::evidence::doc_commit(bank_kind, stmt_bytes);
+    let stmt_msg = fa::document_signature_message(book_id, &stmt_commit);
+
+    // Planted negative A: checkpoint_witness key signing BankStatement refuses FA-REF-084.
+    let audit_doc_sig = to_hex(&audit_sk.sign(&stmt_msg));
+    let audit_signer = format!("{audit_pk_hex}@acme-bank");
+    refused(
+        &book,
+        &[
+            "document",
+            "add",
+            &stmt_path,
+            "--kind",
+            "BankStatement",
+            "--mime",
+            "text/csv",
+            "--signer-key",
+            &audit_signer,
+            "--signature",
+            &audit_doc_sig,
+            "--json",
+        ],
+        "FA-REF-084",
+        3,
+    );
+
+    // Planted negative B: bank_signer signing for another bank refuses FA-REF-084.
+    let bank_doc_sig = to_hex(&bank_sk.sign(&stmt_msg));
+    let wrong_party = format!("{bank_pk_hex}@other-bank");
+    refused(
+        &book,
+        &[
+            "document",
+            "add",
+            &stmt_path,
+            "--kind",
+            "BankStatement",
+            "--mime",
+            "text/csv",
+            "--signer-key",
+            &wrong_party,
+            "--signature",
+            &bank_doc_sig,
+            "--json",
+        ],
+        "FA-REF-084",
+        3,
+    );
+
+    // Planted negative C: bank_signer signing an Invoice refuses FA-REF-084.
+    let inv_commit = fa_journal::evidence::doc_commit(inv_kind, stmt_bytes);
+    let inv_msg = fa::document_signature_message(book_id, &inv_commit);
+    let bank_inv_sig = to_hex(&bank_sk.sign(&inv_msg));
+    let right_party = format!("{bank_pk_hex}@acme-bank");
+    refused(
+        &book,
+        &[
+            "document",
+            "add",
+            &stmt_path,
+            "--kind",
+            "Invoice",
+            "--mime",
+            "text/csv",
+            "--signer-key",
+            &right_party,
+            "--signature",
+            &bank_inv_sig,
+            "--json",
+        ],
+        "FA-REF-084",
+        3,
+    );
+
+    // Positive: bank_signer signing BankStatement for acme-bank grades ThirdPartySigned.
+    let imported = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &stmt_path,
+            "--kind",
+            "BankStatement",
+            "--mime",
+            "text/csv",
+            "--signer-key",
+            &right_party,
+            "--signature",
+            &bank_doc_sig,
+            "--json",
+        ],
+    );
+    assert_eq!(
+        field(&imported, "grade"),
+        Some("ThirdPartySigned"),
+        "{imported}"
+    );
+    assert_eq!(
+        field(&imported, "self_sourced"),
+        Some("false"),
+        "{imported}"
+    );
+
+    // 4. Checkpoint cosigning checks: bank_signer MUST NOT cosign checkpoints,
+    //    while audit_witness cosigns cleanly and verifies offline via fa-verify.
+    let cp_created = ok(
+        &book,
+        &["checkpoint", "create", "--grant", "witness", "--json"],
+    );
+    let publisher_pk_hex = field(&cp_created, "public_key")
+        .expect("checkpoint publisher public_key")
+        .to_string();
+    let bank_cp_out = dir.join("bank.cp").display().to_string();
+    refused(
+        &book,
+        &[
+            "checkpoint",
+            "witness",
+            "--key",
+            &bank_key_file,
+            "--out",
+            &bank_cp_out,
+            "--grant",
+            "witness",
+            "--json",
+        ],
+        "FA-REF-011",
+        7,
+    );
+
+    let audit_cp_out = dir.join("audit.cp").display().to_string();
+    ok(
+        &book,
+        &[
+            "checkpoint",
+            "witness",
+            "--key",
+            &audit_key_file,
+            "--out",
+            &audit_cp_out,
+            "--grant",
+            "witness",
+            "--json",
+        ],
+    );
+
+    // 5. Offline verification in fa-verify enforces purpose separation too!
+    let policy_bytes = std::fs::read(&policy_file)?;
+    let cp_bytes = std::fs::read(&audit_cp_out)?;
+    let publisher_pk: [u8; 32] = (0..32)
+        .map(|i| u8::from_str_radix(&publisher_pk_hex[2 * i..2 * i + 2], 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("32-byte publisher pk");
+    let (recipient_policy, decoded) =
+        fa_verify::checkpoint::witness::RecipientWitnessPolicy::from_policy_record(
+            &policy_bytes,
+            book_id_bytes,
+            [0u8; 16],
+            publisher_pk,
+            None,
+        )
+        .expect("fa-verify decodes exported v2 policy");
+    assert_eq!(decoded.version, 2);
+    assert_eq!(decoded.anchors.len(), 2);
+    assert_eq!(decoded.checkpoint_witness_count(), 1);
+    assert_eq!(decoded.quorum, 1);
+    let verified =
+        fa_verify::checkpoint::witness::verify_witnessed_checkpoint(&cp_bytes, &recipient_policy)
+            .expect("audit-firm cosigned checkpoint satisfies 1-of-1 quorum");
+    assert_eq!(
+        verified.witnesses(),
+        &[fa_verify::checkpoint::signer_key_id(&audit_sk.public_key())]
     );
     Ok(())
 }

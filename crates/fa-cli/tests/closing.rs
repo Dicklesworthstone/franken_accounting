@@ -21,8 +21,12 @@ mod draft_review;
 mod equity_certificate;
 #[path = "closing/functional.rs"]
 mod functional;
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
 #[path = "closing/xbrl.rs"]
 mod xbrl;
+
+use signing_key::signing_key;
 
 fn run(book: &Path, args: &[&str]) -> (i32, Json) {
     let result = Command::new(env!("CARGO_BIN_EXE_fa"))
@@ -822,6 +826,8 @@ fn closing_binary_closed_reclose_preserves_review_across_independent_approval() 
             text(&reviewed, "proposal_digest"),
             "--as",
             "reviewer",
+            "--sign-key",
+            &signing_key(&f.book, "reviewer"),
         ],
     );
     assert!(head(&f.book) > integer(&reviewed, "known_at"));

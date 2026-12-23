@@ -6,6 +6,8 @@
 
 #[path = "fx_revaluation/settlement.rs"]
 mod settlement;
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -1173,6 +1175,8 @@ fn period_close_rehearses_discovered_assets_and_fx_at_one_prefix() {
             text(data(&recurring_plan), "proposal_digest"),
             "--as",
             "recurring-approver",
+            "--sign-key",
+            &signing_key::signing_key(&book, "recurring-approver"),
         ],
     );
     ok(

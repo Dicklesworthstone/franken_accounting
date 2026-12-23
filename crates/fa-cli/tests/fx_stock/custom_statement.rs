@@ -40,14 +40,22 @@ fn activate_layout(fixture: &Fixture, builtin: &str, name: &str, version: u32, f
         ],
     );
     let digest = text(data(&review), "proposal_digest");
-    let a = ok(
-        &fixture.book,
-        &["approve", "--proposal", digest, "--as", "layout-reviewer-a"],
-    );
-    let b = ok(
-        &fixture.book,
-        &["approve", "--proposal", digest, "--as", "layout-reviewer-b"],
-    );
+    let approve = |who: &str| {
+        ok(
+            &fixture.book,
+            &[
+                "approve",
+                "--proposal",
+                digest,
+                "--as",
+                who,
+                "--sign-key",
+                &signing_key(&fixture.book, who),
+            ],
+        )
+    };
+    let a = approve("layout-reviewer-a");
+    let b = approve("layout-reviewer-b");
     ok(
         &fixture.book,
         &[
@@ -640,6 +648,8 @@ fn functional_company_statements_keep_carrying_values_rounding_and_cold_replay()
             text(data(&issuance), "proposal_digest"),
             "--as",
             "issuance-controller",
+            "--sign-key",
+            &signing_key(&fixture.book, "issuance-controller"),
         ],
     );
     ok(

@@ -859,3 +859,240 @@ fn multi_book_consolidation_and_verify_e2e() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Real-binary E2E acceptance test for `fa-r8zg.19`: posting an FX-valued
+/// intercompany pair with a `difference_leg` keeps earlier periods
+/// consolidatable in both native and functional modes, refuses native-mode
+/// consolidation of the FX period cleanly (exit 3 naming the pair and
+/// `--functional`), certifies and replays `--functional` consolidation cleanly,
+/// and verifies offline with the standalone `fa-verify` binary.
+#[test]
+fn posting_an_fx_intercompany_pair_keeps_every_period_consolidatable() {
+    let dir = temporary_dir();
+    let book = dir.join("fx-ic-book");
+
+    ok_data(
+        &dir,
+        &book,
+        &[
+            "book",
+            "create",
+            "--name",
+            "FX IC Group",
+            "--entity",
+            "P:Parent",
+            "--entity",
+            "S:Sub",
+        ],
+    );
+    let chart = write_file(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
+{"code":"1200","name":"Receivables","type":"Asset","unit":"any-currency"},
+{"code":"3000","name":"Capital","type":"Equity","unit":"USD"},
+{"code":"4000","name":"Revenue","type":"Revenue","unit":"any-currency"},
+{"code":"6000","name":"Operating Expense","type":"Expense","unit":"USD"},
+{"code":"7100","name":"IC FX Difference","type":"Expense","unit":"USD","roles":["intercompany_difference"]}]}"#,
+    );
+    ok_data(&dir, &book, &["chart", "import", &chart]);
+    ok_data(&dir, &book, &["period", "create", "--fiscal-year", "2026"]);
+    ok_data(&dir, &book, &["period", "open", "FY2026-P03"]);
+    ok_data(&dir, &book, &["period", "open", "FY2026-P04"]);
+
+    let ev_file = write_file(&dir, "support.txt", "FX intercompany invoice support");
+    let ev = ok_data(
+        &dir,
+        &book,
+        &[
+            "document",
+            "add",
+            &ev_file,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let ev_oid = text(&ev, "oid").to_string();
+
+    let rate_file = write_file(
+        &dir,
+        "rate.json",
+        r#"{"base_unit":"USD","quote_unit":"EUR","rate_num":"11","rate_den":"10","rounding":"HalfEven","as_of":"2026-04-10","retrieved_at_ns":1775779200000000000,"purpose":"spot_close","source":"ecb-apr"}"#,
+    );
+    let rate = ok_data(
+        &dir,
+        &book,
+        &["fx", "rate", "add", "--from-json", &rate_file],
+    );
+    let rate_oid = text(&rate, "oid").to_string();
+
+    // 1. March USD capital entry (before the April FX intercompany pair).
+    let mar_intent = write_file(
+        &dir,
+        "mar.json",
+        r#"{"idempotency_key":"mar-cap","effective_date":"2026-03-10","description":"March capital","legs":[
+{"side":"debit","account":"1000","amount":"500.00 USD","entity":"P"},
+{"side":"credit","account":"3000","amount":"500.00 USD","entity":"P"},
+{"side":"debit","account":"1000","amount":"300.00 USD","entity":"S"},
+{"side":"credit","account":"3000","amount":"300.00 USD","entity":"S"}]}"#,
+    );
+    ok_data(
+        &dir,
+        &book,
+        &["post", "--intent", &mar_intent, "--evidence", &ev_oid],
+    );
+
+    // 2. April FX-valued intercompany pair with 2.00 USD gain difference_leg on 7100.
+    let apr_intent = write_file(
+        &dir,
+        "apr-fx-ic.json",
+        &format!(
+            r#"{{"idempotency_key":"apr-fx-ic","effective_date":"2026-04-10","description":"April EUR IC sale",
+"intercompany_pairs":[{{"pair_key":"fx-cli-pair","left_leg":1,"right_leg":2,"difference_leg":4}}],
+"fx":{{"law":"SpotClose","rates":["D:{rate_oid}"]}},
+"legs":[
+{{"side":"debit","account":"1200","amount":"100.00 EUR","entity":"P"}},
+{{"side":"credit","account":"4000","amount":"100.00 EUR","entity":"P"}},
+{{"side":"debit","account":"6000","amount":"112.00 USD","entity":"S"}},
+{{"side":"credit","account":"1000","amount":"110.00 USD","entity":"S"}},
+{{"side":"credit","account":"7100","amount":"2.00 USD","entity":"S"}}]}}"#
+        ),
+    );
+    ok_data(
+        &dir,
+        &book,
+        &["post", "--intent", &apr_intent, "--evidence", &ev_oid],
+    );
+
+    // 3. Earlier period FY2026-P03 stays consolidatable in BOTH native and functional modes.
+    ok_data(&dir, &book, &["consolidate", "--period", "FY2026-P03"]);
+    ok_data(
+        &dir,
+        &book,
+        &["consolidate", "--period", "FY2026-P03", "--functional"],
+    );
+
+    // 4. Native consolidation of FY2026-P04 refuses cleanly (exit 3, NOT Corrupt exit 5)
+    //    and names the pair key and --functional.
+    let (native_code, native_out, native_err) =
+        run_fa(&dir, &book, &["consolidate", "--period", "FY2026-P04"]);
+    assert!(native_err.is_empty(), "{native_err}");
+    assert_eq!(
+        native_code, 3,
+        "native FX consolidation must exit 3: {native_out}"
+    );
+    assert!(
+        native_out.contains("fx-cli-pair") && native_out.contains("--functional"),
+        "native refusal must name pair and --functional: {native_out}"
+    );
+
+    // 5. Functional consolidation of FY2026-P04 certifies cleanly, balances, and replays.
+    let (fc_code, fc_out, fc_err) = run_fa(
+        &dir,
+        &book,
+        &[
+            "consolidate",
+            "--period",
+            "FY2026-P04",
+            "--functional",
+            "--certify",
+        ],
+    );
+    assert!(fc_err.is_empty(), "{fc_err}");
+    assert_eq!(fc_code, 0, "functional consolidate failed: {fc_out}");
+    let events: Vec<Json> = fc_out
+        .lines()
+        .map(|l| json::parse(l).expect("valid json line"))
+        .collect();
+    let consol = events
+        .iter()
+        .find(|e| text(e, "event") == "consolidation_run")
+        .expect("consolidation_run event");
+    let cert_ev = events
+        .iter()
+        .find(|e| text(e, "event") == "report_certificate")
+        .expect("report_certificate event");
+    let consol_data = consol.get("data").expect("consol data");
+    assert_eq!(rows(consol_data, "eliminations").len(), 1);
+    assert_eq!(rows(consol_data, "income_eliminations").len(), 1);
+
+    let cert_data = cert_ev.get("data").expect("cert data");
+    let cert_oid = text(cert_data, "oid").to_string();
+    let cert_hex = text(cert_data, "bytes");
+    let cert_bytes: Vec<u8> = (0..cert_hex.len() / 2)
+        .map(|i| u8::from_str_radix(&cert_hex[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let decoded_cert = fa::ReportArtifact::decode(&cert_bytes).expect("decode cert");
+    let expect_digest = fa_verify::blake3::hex(decoded_cert.digest());
+
+    let locator = format!("C:{cert_oid}");
+    let replayed = ok_data(&dir, &book, &["replay", &locator]);
+    assert_eq!(&replayed, consol_data, "replay must match certified output");
+
+    // 6. Export bundle + signed checkpoint and verify offline with real `fa-verify`.
+    let cp = ok_data(&dir, &book, &["checkpoint", "create", "--grant", "witness"]);
+    let state_oid = text(&cp, "oid").to_string();
+    let signed = ok_data(
+        &dir,
+        &book,
+        &["proof", "signed-checkpoint", "--state", &state_oid],
+    );
+    let trusted_key = text(&signed, "checkpoint_public_key").to_string();
+    let cp_hex = text(&signed, "bytes");
+    let cp_bytes: Vec<u8> = (0..cp_hex.len() / 2)
+        .map(|i| u8::from_str_radix(&cp_hex[2 * i..2 * i + 2], 16).unwrap())
+        .collect();
+    let cp_path = dir.join("fx-ic.checkpoint");
+    std::fs::write(&cp_path, &cp_bytes).unwrap();
+    let fab = dir.join("fx-ic.fab").display().to_string();
+    let receipt = dir.join("fx-ic.receipt").display().to_string();
+    ok_data(
+        &dir,
+        &book,
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            &locator,
+            "--state",
+            &state_oid,
+            "--out",
+            &fab,
+            "--receipt-out",
+            &receipt,
+        ],
+    );
+    let verify = Command::new(env!("CARGO_BIN_FILE_FA_VERIFY"))
+        .current_dir(&dir)
+        .args([
+            "report",
+            &fab,
+            "--key",
+            &trusted_key,
+            "--checkpoint",
+            cp_path.to_str().unwrap(),
+            "--receipt",
+            &receipt,
+            "--expect",
+            &expect_digest,
+            "--json",
+        ])
+        .output()
+        .expect("spawn fa-verify report");
+    let v_out = String::from_utf8_lossy(&verify.stdout);
+    let v_err = String::from_utf8_lossy(&verify.stderr);
+    assert_eq!(
+        verify.status.code(),
+        Some(0),
+        "fa-verify report failed: stdout={v_out} stderr={v_err}"
+    );
+    assert!(
+        v_out.contains("\"verdict\":\"verified\""),
+        "expected verified verdict: {v_out}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

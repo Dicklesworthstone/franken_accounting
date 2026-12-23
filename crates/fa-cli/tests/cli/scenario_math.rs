@@ -44,7 +44,15 @@ fn scenario_question_and_signed_math_bundle_travel_without_the_source_book() -> 
         "--evidence",
         &evidence,
     ]);
-    let assumed = intent("assumed.json", "assumed", "2026-03-15", "500.00");
+    // The assumed entry names its document, as an ordinary invoice does. That
+    // changes no amount, so the additive mathematics still covers it.
+    let assumed = write(
+        &dir,
+        "assumed.json",
+        &format!(
+            r#"{{"effective_date":"2026-03-15","idempotency_key":"assumed","evidence":["{evidence}"],"document":{{"kind":"invoice","number":"INV-9"}},"legs":[{{"side":"debit","account":"1000","amount":"500.00 USD"}},{{"side":"credit","account":"4000","amount":"500.00 USD"}}]}}"#,
+        ),
+    );
     run(&["scenario", "run", "but-for", "--intent", &assumed]);
     let certificate_file = dir.join("scenario.cert").display().to_string();
     let question_file = dir.join("scenario.question").display().to_string();

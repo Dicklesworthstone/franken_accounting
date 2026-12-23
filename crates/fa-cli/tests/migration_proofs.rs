@@ -27,6 +27,10 @@ use fa_time::{DateDay, FiscalCalendar, PeriodTransition};
 use fa_verify::{Balance, Checkpoint};
 use fgdb_types::VId;
 
+#[path = "../../fa/tests/support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKey;
+
 const BOOK_ID: Id128 = Id128([0x62; 16]);
 const PREPARER: VId = VId(7);
 const OPENING: &str = "FY2026-OPEN";
@@ -155,7 +159,7 @@ impl Fixture {
             .unwrap();
         let digest = book.plan_digest(&lock).unwrap().unwrap();
         let approval = book
-            .approve(Capability::embedded(VId(8), &["approve"]).unwrap(), digest)
+            .approve_with_key(Capability::embedded(VId(8), &["approve"]).unwrap(), digest)
             .unwrap()
             .unwrap()
             .approval();
@@ -384,7 +388,7 @@ fn approve(book: &mut Book, proposal: &EntryPayload) -> Vec<ApprovalRef> {
     [VId(8), VId(9)]
         .into_iter()
         .map(|principal| {
-            book.approve(
+            book.approve_with_key(
                 Capability::embedded(principal, &["approve"]).unwrap(),
                 digest,
             )

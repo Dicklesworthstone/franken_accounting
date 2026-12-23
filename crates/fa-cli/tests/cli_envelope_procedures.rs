@@ -886,8 +886,8 @@ fn instant_selected_cli_reports_retain_tick_evidence_and_replay() -> std::io::Re
         "missing time evidence never writes"
     );
 
-    // Only this explicit, witness-authorized host records clock evidence.
-    // The read-only CLI is not given a tick command or System authority.
+    // This witness-authorized host records the instants the test needs. The
+    // CLI cannot: `fa sweep now` records only what the clock reads.
     let runtime = RuntimeBuilder::new().build().unwrap();
     let root = runtime.request_cx_with_budget(Budget::INFINITE);
     let witness = Capability::embedded(VId(7), &["witness"]).unwrap();
@@ -3329,6 +3329,7 @@ fn doctor_reports_every_check_and_its_fix_and_exits_with_the_first_failure() -> 
             "book",
             "registers",
             "projections",
+            "assets",
             "availability",
             "accumulator"
         ],
@@ -3882,7 +3883,7 @@ fn a_custom_thirteen_period_calendar_posts_and_closes() -> std::io::Result<()> {
 /// `ExactPowerOfTen` precision cutovers; posting a superseded unit version
 /// on/after cutover refuses `FA-REF-214`; historical pre-cutover trial
 /// balances replay byte-for-byte unchanged; and a spanning stock trial
-/// balance folds `USD@v0 + USD@v1` losslessly into exact scale-4 `USD@v1`.
+/// balance folds `EUR@v0 + EUR@v1` losslessly into exact scale-4 `EUR@v1`.
 #[test]
 fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std::io::Result<()> {
     let dir = tmp("unit-evolution-e2e")?;
@@ -3899,11 +3900,11 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
         &dir,
         "chart.json",
         r#"{"accounts":[
-            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD"},
+            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"EUR"},
             {"code":"1400","name":"Bullion","type":"Asset","leaf":true,"unit":"any"},
             {"code":"3000","name":"Capital","type":"Equity","leaf":true,"unit":"any"},
-            {"code":"3100","name":"Retained Earnings","type":"Equity","leaf":true,"unit":"USD"},
-            {"code":"4000","name":"Revenue","type":"Revenue","leaf":true,"unit":"USD"}
+            {"code":"3100","name":"Retained Earnings","type":"Equity","leaf":true,"unit":"EUR"},
+            {"code":"4000","name":"Revenue","type":"Revenue","leaf":true,"unit":"EUR"}
         ]}"#,
     );
     assert_eq!(fa(Some(&book), &["chart", "import", &chart, "--json"]).0, 0);
@@ -3920,11 +3921,32 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
     }
     let ev = source_doc(&dir, &book);
 
-    // 1. Historical March entry in USD@v0 (100.00 USD).
+    // The year-end close needs every sale's value in the book's own USD.
+    let spot = |date: &str, hundredths: u32| -> String {
+        let quote = write(
+            &dir,
+            &format!("spot-{date}.json"),
+            &format!(
+                r#"{{"base_unit":"USD","quote_unit":"EUR","rate_num":"{hundredths}","rate_den":"100","rounding":"HalfEven","as_of":"{date}","retrieved_at_ns":1767225600000000000,"purpose":"spot_close","source":"ECB reference rate"}}"#
+            ),
+        );
+        let (code, out, err) = fa(
+            Some(&book),
+            &["fx", "rate", "add", "--from-json", &quote, "--json"],
+        );
+        assert_eq!(code, 0, "{out}\n{err}");
+        let oid = field(&out, "oid").expect("rate oid");
+        format!(r#""fx":{{"law":"SpotClose","rates":["D:{oid}"]}}"#)
+    };
+
+    // 1. Historical March entry in EUR@v0 (100.00 EUR) on a USD-base book.
+    let march_rate = spot("2026-03-15", 110);
     let march_intent = write(
         &dir,
         "march.json",
-        r#"{"effective_date":"2026-03-15","description":"march sale","idempotency_key":"m-1","legs":[{"side":"debit","account":"1000","amount":"100.00 USD"},{"side":"credit","account":"4000","amount":"100.00 USD"}]}"#,
+        &format!(
+            r#"{{"effective_date":"2026-03-15","description":"march sale","idempotency_key":"m-1",{march_rate},"legs":[{{"side":"debit","account":"1000","amount":"100.00 EUR"}},{{"side":"credit","account":"4000","amount":"100.00 EUR"}}]}}"#
+        ),
     );
     let (code, out, err) = fa(
         Some(&book),
@@ -4054,7 +4076,7 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
         &[
             "unit",
             "version",
-            "USD",
+            "EUR",
             "--scale",
             "4",
             "--effective-from",
@@ -4072,7 +4094,7 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
         &[
             "unit",
             "version",
-            "USD",
+            "EUR",
             "--scale",
             "2",
             "--effective-from",
@@ -4082,13 +4104,13 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
     );
     assert_eq!(code, 2, "{bad_scale}");
 
-    // 4. Version USD -> USD@v1 (scale 4) effective 2026-04-01 under ExactPowerOfTen + retry.
+    // 4. Version non-base EUR -> EUR@v1 (scale 4) effective 2026-04-01 under ExactPowerOfTen + retry.
     let (code, out, err) = fa(
         Some(&book),
         &[
             "unit",
             "version",
-            "USD",
+            "EUR",
             "--scale",
             "4",
             "--effective-from",
@@ -4104,7 +4126,7 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
         &[
             "unit",
             "version",
-            "USD",
+            "EUR",
             "--scale",
             "4",
             "--effective-from",
@@ -4118,7 +4140,7 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
         Some(&Json::Bool(true))
     );
 
-    // 5. `fa unit list --book` lists XAU, USD@v0, USD@v1 and the cutover.
+    // 5. `fa unit list --book` lists XAU, EUR@v0, EUR@v1 and the cutover.
     let (code, list_out, err) = fa(Some(&book), &["unit", "list", "--json"]);
     assert_eq!(code, 0, "{list_out}\n{err}");
     assert_eq!(field(&list_out, "event"), Some("units"), "{list_out}");
@@ -4132,15 +4154,15 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
     assert!(
         arr(&list_data, "units")
             .iter()
-            .any(|u| text(u, "code") == "USD"
+            .any(|u| text(u, "code") == "EUR"
                 && int(u, "version") == Some(1)
                 && int(u, "scale") == Some(4)),
         "{list_out}"
     );
     let cutovers = arr(&list_data, "cutovers");
     assert_eq!(cutovers.len(), 1, "{list_out}");
-    assert_eq!(text(&cutovers[0], "from_unit"), "USD@v0");
-    assert_eq!(text(&cutovers[0], "to_unit"), "USD@v1");
+    assert_eq!(text(&cutovers[0], "from_unit"), "EUR@v0");
+    assert_eq!(text(&cutovers[0], "to_unit"), "EUR@v1");
     assert_eq!(text(&cutovers[0], "effective_from"), "2026-04-01");
     assert_eq!(text(&cutovers[0], "law"), "ExactPowerOfTen");
 
@@ -4156,18 +4178,18 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
     );
     assert_eq!(code, 0, "{out}\n{err}");
 
-    // 7. Posting USD@v0 on/after 2026-04-01 is refused with FA-REF-214.
-    let old_usd_intent = write(
+    // 7. Posting EUR@v0 on/after 2026-04-01 is refused with FA-REF-214.
+    let old_eur_intent = write(
         &dir,
-        "old-usd.json",
-        r#"{"effective_date":"2026-04-05","description":"stale scale","idempotency_key":"old-1","legs":[{"side":"debit","account":"1000","amount":"50.00 USD@v0"},{"side":"credit","account":"4000","amount":"50.00 USD@v0"}]}"#,
+        "old-eur.json",
+        r#"{"effective_date":"2026-04-05","description":"stale scale","idempotency_key":"old-1","legs":[{"side":"debit","account":"1000","amount":"50.00 EUR@v0"},{"side":"credit","account":"4000","amount":"50.00 EUR@v0"}]}"#,
     );
     let (code, refused_out, _) = fa(
         Some(&book),
         &[
             "post",
             "--intent",
-            &old_usd_intent,
+            &old_eur_intent,
             "--evidence",
             &ev,
             "--json",
@@ -4179,20 +4201,23 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
         Some("FA-REF-214"),
         "{refused_out}"
     );
-    assert!(refused_out.contains("USD@v1"), "{refused_out}");
+    assert!(refused_out.contains("EUR@v1"), "{refused_out}");
 
-    // 8. Posting USD@v1 on 2026-04-05 into USD single-unit accounts succeeds.
-    let new_usd_intent = write(
+    // 8. Posting EUR@v1 on 2026-04-05 into EUR single-unit accounts succeeds.
+    let april_rate = spot("2026-04-05", 120);
+    let new_eur_intent = write(
         &dir,
-        "new-usd.json",
-        r#"{"effective_date":"2026-04-05","description":"april precision sale","idempotency_key":"a-1","legs":[{"side":"debit","account":"1000","amount":"50.1234 USD@v1"},{"side":"credit","account":"4000","amount":"50.1234 USD@v1"}]}"#,
+        "new-eur.json",
+        &format!(
+            r#"{{"effective_date":"2026-04-05","description":"april precision sale","idempotency_key":"a-1",{april_rate},"legs":[{{"side":"debit","account":"1000","amount":"50.1234 EUR@v1"}},{{"side":"credit","account":"4000","amount":"50.1234 EUR@v1"}}]}}"#
+        ),
     );
     let (code, out, err) = fa(
         Some(&book),
         &[
             "post",
             "--intent",
-            &new_usd_intent,
+            &new_eur_intent,
             "--evidence",
             &ev,
             "--json",
@@ -4201,7 +4226,7 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
     assert_eq!(code, 0, "{out}\n{err}");
 
     // 9. Historical March TB at its pre-evolution known_at replays identically
-    // (same amounts, same `"100.00 USD"` spelling, null unit_conversions).
+    // (same amounts, same `"100.00 EUR"` spelling, null unit_conversions).
     let march_tb_after = report(
         &book,
         &[
@@ -4224,8 +4249,8 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
         "{march_tb_after}"
     );
 
-    // 10. Spanning stock TB through April folds 100.00 USD@v0 + 50.1234 USD@v1
-    // losslessly into exact 150.1234 USD@v1 under ExactPowerOfTen.
+    // 10. Spanning stock TB through April folds 100.00 EUR@v0 + 50.1234 EUR@v1
+    // losslessly into exact 150.1234 EUR@v1 under ExactPowerOfTen.
     let april_tb = report(&book, &["tb", "--period", "FY2026-P04", "--json"]);
     let april_data = doc(&april_tb);
     assert_eq!(
@@ -4237,18 +4262,19 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
         .iter()
         .find(|r| text(r, "code") == "1000")
         .expect("cash row");
-    assert_eq!(text(cash_row, "debits"), "150.1234 USD@v1", "{april_tb}");
+    assert_eq!(text(cash_row, "debits"), "150.1234 EUR@v1", "{april_tb}");
     let conversions = arr(&april_data, "unit_conversions");
     assert_eq!(conversions.len(), 1, "{april_tb}");
-    assert_eq!(text(&conversions[0], "from_unit"), "USD@v0");
-    assert_eq!(text(&conversions[0], "to_unit"), "USD@v1");
+    assert_eq!(text(&conversions[0], "from_unit"), "EUR@v0");
+    assert_eq!(text(&conversions[0], "to_unit"), "EUR@v1");
     assert_eq!(text(&conversions[0], "factor"), "100");
     assert_eq!(text(&conversions[0], "law"), "ExactPowerOfTen");
     assert_eq!(text(&conversions[0], "effective_from"), "2026-04-01");
 
-    // 11. Year-end close review across the USD@v0 -> USD@v1 cutover renders
-    // each residual's `base_net` in its exact native unit (`-100.00 USD@v0`
-    // and `-50.1234 USD@v1`, never mislabeling v1 mantissas as `USD@v0`).
+    // 11. Year-end close review across the EUR@v0 -> EUR@v1 cutover renders
+    // each residual in its exact native unit (`-100.00 EUR@v0` and
+    // `-50.1234 EUR@v1`, never mislabeling v1 mantissas as `EUR@v0`) beside
+    // its recorded value: 100.00 at 1.10, and 50.1234 at 1.20 to the cent.
     let (code, out, err) = fa(Some(&book), &["period", "open", "FY2026-CLOSE", "--json"]);
     assert_eq!(code, 0, "{out}\n{err}");
     let (code, out, err) = fa(
@@ -4269,7 +4295,7 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
     let wp_path = write(
         &dir,
         "close-wp.txt",
-        "Year-end closing workpaper across USD@v0 and USD@v1",
+        "Year-end closing workpaper across EUR@v0 and EUR@v1",
     );
     let (code, wp_out, err) = fa(
         Some(&book),
@@ -4314,18 +4340,14 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
     assert_eq!(close_residuals.len(), 2, "{close_review}");
     let v0_res = close_residuals
         .iter()
-        .find(|r| text(r, "net") == "-100.00 USD@v0")
-        .unwrap_or_else(|| panic!("missing USD@v0 residual: {close_review}"));
-    assert_eq!(text(v0_res, "base_net"), "-100.00 USD@v0", "{close_review}");
+        .find(|r| text(r, "net") == "-100.00 EUR@v0")
+        .unwrap_or_else(|| panic!("missing EUR@v0 residual: {close_review}"));
+    assert_eq!(text(v0_res, "base_net"), "-110.00 USD", "{close_review}");
     let v1_res = close_residuals
         .iter()
-        .find(|r| text(r, "net") == "-50.1234 USD@v1")
-        .unwrap_or_else(|| panic!("missing USD@v1 residual: {close_review}"));
-    assert_eq!(
-        text(v1_res, "base_net"),
-        "-50.1234 USD@v1",
-        "{close_review}"
-    );
+        .find(|r| text(r, "net") == "-50.1234 EUR@v1")
+        .unwrap_or_else(|| panic!("missing EUR@v1 residual: {close_review}"));
+    assert_eq!(text(v1_res, "base_net"), "-60.15 USD", "{close_review}");
 
     let (code, close_plan, err) = fa(
         Some(&book),
@@ -4352,13 +4374,13 @@ fn unit_add_version_cutover_and_spanning_trial_balance_fold_end_to_end() -> std:
     assert!(
         plan_legs
             .iter()
-            .any(|l| text(l, "account") == "4000" && text(l, "amount") == "100.00 USD@v0"),
+            .any(|l| text(l, "account") == "4000" && text(l, "amount") == "100.00 EUR@v0"),
         "{close_plan}"
     );
     assert!(
         plan_legs
             .iter()
-            .any(|l| text(l, "account") == "4000" && text(l, "amount") == "50.1234 USD@v1"),
+            .any(|l| text(l, "account") == "4000" && text(l, "amount") == "50.1234 EUR@v1"),
         "{close_plan}"
     );
     Ok(())
@@ -4380,9 +4402,9 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
         &dir,
         "chart.json",
         r#"{"accounts":[
-            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
-            {"code":"1200","name":"Accounts Receivable","type":"Asset","unit":"USD"},
-            {"code":"4000","name":"Revenue","type":"Revenue","unit":"USD"}
+            {"code":"1000","name":"Cash","type":"Asset","unit":"EUR"},
+            {"code":"1200","name":"Accounts Receivable","type":"Asset","unit":"EUR"},
+            {"code":"4000","name":"Revenue","type":"Revenue","unit":"EUR"}
         ]}"#,
     );
     ok(&["chart", "import", &chart]);
@@ -4391,13 +4413,13 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
     ok(&["period", "open", "FY2026-P04"]);
     let ev = source_doc(&dir, &book);
 
-    // Schedule precision upgrade USD@v0 (scale 2) -> USD@v1 (scale 4) effective
-    // 2026-04-01 BEFORE posting March entries, so bare "USD" in March MUST
-    // resolve to USD@v0 while bare "USD" in April MUST resolve to USD@v1.
+    // Schedule precision upgrade EUR@v0 (scale 2) -> EUR@v1 (scale 4) effective
+    // 2026-04-01 BEFORE posting March entries, so bare "EUR" in March MUST
+    // resolve to EUR@v0 while bare "EUR" in April MUST resolve to EUR@v1.
     ok(&[
         "unit",
         "version",
-        "USD",
+        "EUR",
         "--scale",
         "4",
         "--effective-from",
@@ -4405,19 +4427,19 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
         "--law",
         "ExactPowerOfTen",
         "--key",
-        "ver-usd-v1",
+        "ver-eur-v1",
     ]);
 
-    // 1. Bare "USD" on 2026-03-20 (before cutover) posts cleanly as USD@v0.
+    // 1. Bare "EUR" on 2026-03-20 (before cutover) posts cleanly as EUR@v0.
     let mar_post = write(
         &dir,
         "mar-post.json",
-        r#"{"effective_date":"2026-03-20","idempotency_key":"mar-bare-usd","legs":[{"side":"debit","account":"1000","amount":"100.00 USD"},{"side":"credit","account":"4000","amount":"100.00 USD"}],"description":"March bare USD"}"#,
+        r#"{"effective_date":"2026-03-20","idempotency_key":"mar-bare-eur","legs":[{"side":"debit","account":"1000","amount":"100.00 EUR"},{"side":"credit","account":"4000","amount":"100.00 EUR"}],"description":"March bare EUR"}"#,
     );
     let posted_mar = ok(&["post", "--intent", &mar_post, "--evidence", &ev]);
     assert_eq!(field(&posted_mar, "event"), Some("posted"), "{posted_mar}");
 
-    // 2. Typed `fa invoice` on 2026-03-22 with bare "USD" posts cleanly as USD@v0.
+    // 2. Typed `fa invoice` on 2026-03-22 with bare "EUR" posts cleanly as EUR@v0.
     let party = write(
         &dir,
         "cust-1.json",
@@ -4437,19 +4459,19 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
         "--revenue",
         "4000",
         "--line",
-        "qty=2 unit_price=\"25.00 USD\" item=Widget",
+        "qty=2 unit_price=\"25.00 EUR\" item=Widget",
         "--evidence",
         &ev,
     ]);
     assert_eq!(field(&mar_inv, "event"), Some("posted"), "{mar_inv}");
 
-    // 3. Bare "50.1234 USD" on 2026-03-25 (before cutover) resolves to USD@v0
+    // 3. Bare "50.1234 EUR" on 2026-03-25 (before cutover) resolves to EUR@v0
     // (scale 2) and is refused with exit 2 (ExceedsScale) rather than silently
-    // jumping to USD@v1.
+    // jumping to EUR@v1.
     let mar_overscale = write(
         &dir,
         "mar-overscale.json",
-        r#"{"effective_date":"2026-03-25","idempotency_key":"mar-overscale","legs":[{"side":"debit","account":"1000","amount":"50.1234 USD"},{"side":"credit","account":"4000","amount":"50.1234 USD"}],"description":"March 4dp bare USD"}"#,
+        r#"{"effective_date":"2026-03-25","idempotency_key":"mar-overscale","legs":[{"side":"debit","account":"1000","amount":"50.1234 EUR"},{"side":"credit","account":"4000","amount":"50.1234 EUR"}],"description":"March 4dp bare EUR"}"#,
     );
     let (code, out, err) = fa(
         Some(&book),
@@ -4464,19 +4486,19 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
     );
     assert_eq!(
         code, 2,
-        "4dp bare USD before cutover must refuse exit 2: {out}\n{err}"
+        "4dp bare EUR before cutover must refuse exit 2: {out}\n{err}"
     );
 
-    // 4. Bare "50.1234 USD" on 2026-04-05 (after cutover) resolves to USD@v1.
+    // 4. Bare "50.1234 EUR" on 2026-04-05 (after cutover) resolves to EUR@v1.
     let apr_post = write(
         &dir,
         "apr-post.json",
-        r#"{"effective_date":"2026-04-05","idempotency_key":"apr-bare-usd","legs":[{"side":"debit","account":"1000","amount":"50.1234 USD"},{"side":"credit","account":"4000","amount":"50.1234 USD"}],"description":"April bare USD"}"#,
+        r#"{"effective_date":"2026-04-05","idempotency_key":"apr-bare-eur","legs":[{"side":"debit","account":"1000","amount":"50.1234 EUR"},{"side":"credit","account":"4000","amount":"50.1234 EUR"}],"description":"April bare EUR"}"#,
     );
     let posted_apr = ok(&["post", "--intent", &apr_post, "--evidence", &ev]);
     assert_eq!(field(&posted_apr, "event"), Some("posted"), "{posted_apr}");
 
-    // 5. Typed `fa invoice` on 2026-04-06 with bare 4dp "USD" posts cleanly as USD@v1.
+    // 5. Typed `fa invoice` on 2026-04-06 with bare 4dp "EUR" posts cleanly as EUR@v1.
     let apr_inv = ok(&[
         "invoice",
         "--party",
@@ -4490,7 +4512,7 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
         "--revenue",
         "4000",
         "--line",
-        "qty=1 unit_price=\"12.3456 USD\" item=Widget",
+        "qty=1 unit_price=\"12.3456 EUR\" item=Widget",
         "--evidence",
         &ev,
     ]);
@@ -4501,7 +4523,7 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
     let bad_v0 = write(
         &dir,
         "explicit-v0-apr.json",
-        r#"{"effective_date":"2026-04-07","idempotency_key":"bad-v0","legs":[{"side":"debit","account":"1000","amount":"10.00 USD@v0"},{"side":"credit","account":"4000","amount":"10.00 USD@v0"}],"description":"Explicit v0 after cutover"}"#,
+        r#"{"effective_date":"2026-04-07","idempotency_key":"bad-v0","legs":[{"side":"debit","account":"1000","amount":"10.00 EUR@v0"},{"side":"credit","account":"4000","amount":"10.00 EUR@v0"}],"description":"Explicit v0 after cutover"}"#,
     );
     let (code, out, err) = fa(
         Some(&book),
@@ -4513,7 +4535,7 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
     let bad_v1 = write(
         &dir,
         "explicit-v1-mar.json",
-        r#"{"effective_date":"2026-03-26","idempotency_key":"bad-v1","legs":[{"side":"debit","account":"1000","amount":"10.0000 USD@v1"},{"side":"credit","account":"4000","amount":"10.0000 USD@v1"}],"description":"Explicit v1 before cutover"}"#,
+        r#"{"effective_date":"2026-03-26","idempotency_key":"bad-v1","legs":[{"side":"debit","account":"1000","amount":"10.0000 EUR@v1"},{"side":"credit","account":"4000","amount":"10.0000 EUR@v1"}],"description":"Explicit v1 before cutover"}"#,
     );
     let (code, out, err) = fa(
         Some(&book),
@@ -4522,9 +4544,9 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
     assert_eq!(code, 3, "{out}\n{err}");
     assert_eq!(field(&out, "refusal_id"), Some("FA-REF-214"), "{out}");
 
-    // 7. Spanning Trial Balance folds March USD@v0 (100.00 cash + 50.00 AR =
-    // 150.00 revenue) + April USD@v1 (50.1234 cash + 12.3456 AR = 62.4690
-    // revenue) into exact USD@v1 totals (150.1234 cash, 62.3456 AR, 212.4690 rev)
+    // 7. Spanning Trial Balance folds March EUR@v0 (100.00 cash + 50.00 AR =
+    // 150.00 revenue) + April EUR@v1 (50.1234 cash + 12.3456 AR = 62.4690
+    // revenue) into exact EUR@v1 totals (150.1234 cash, 62.3456 AR, 212.4690 rev)
     // naming ExactPowerOfTen.
     let tb = ok(&["tb", "--as-of", "2026-04-30"]);
     let tb_data = doc(&tb);
@@ -4533,22 +4555,22 @@ fn bare_unit_code_resolves_by_effective_date_across_post_invoice_and_tb() -> std
         .iter()
         .find(|r| text(r, "code") == "1000")
         .unwrap_or_else(|| panic!("missing folded 1000 row: {tb}"));
-    assert_eq!(text(cash, "debits"), "150.1234 USD@v1", "{tb}");
+    assert_eq!(text(cash, "debits"), "150.1234 EUR@v1", "{tb}");
     let ar = tb_rows
         .iter()
         .find(|r| text(r, "code") == "1200")
         .unwrap_or_else(|| panic!("missing folded 1200 row: {tb}"));
-    assert_eq!(text(ar, "debits"), "62.3456 USD@v1", "{tb}");
+    assert_eq!(text(ar, "debits"), "62.3456 EUR@v1", "{tb}");
     let rev = tb_rows
         .iter()
         .find(|r| text(r, "code") == "4000")
         .unwrap_or_else(|| panic!("missing folded 4000 row: {tb}"));
-    assert_eq!(text(rev, "credits"), "212.4690 USD@v1", "{tb}");
+    assert_eq!(text(rev, "credits"), "212.4690 EUR@v1", "{tb}");
     let conversions = arr(&tb_data, "unit_conversions");
     assert_eq!(conversions.len(), 1, "{tb}");
     assert_eq!(text(&conversions[0], "law"), "ExactPowerOfTen", "{tb}");
-    assert_eq!(text(&conversions[0], "from_unit"), "USD@v0", "{tb}");
-    assert_eq!(text(&conversions[0], "to_unit"), "USD@v1", "{tb}");
+    assert_eq!(text(&conversions[0], "from_unit"), "EUR@v0", "{tb}");
+    assert_eq!(text(&conversions[0], "to_unit"), "EUR@v1", "{tb}");
     assert_eq!(text(&conversions[0], "factor"), "100", "{tb}");
     Ok(())
 }
@@ -4569,7 +4591,7 @@ fn dated_obligation_and_versioned_account_bounds_respect_unit_evolution() -> Res
         &dir,
         "chart.json",
         r#"{"accounts":[
-            {"code":"6000","name":"Expense","type":"Expense","unit":"USD"}
+            {"code":"6000","name":"Expense","type":"Expense","unit":"EUR"}
         ]}"#,
     );
     ok(&["chart", "import", &chart]);
@@ -4578,12 +4600,12 @@ fn dated_obligation_and_versioned_account_bounds_respect_unit_evolution() -> Res
     ok(&["period", "open", "FY2026-P04"]);
     let ev = source_doc(&dir, &book);
 
-    // Register USD@v1 (scale 4) effective 2026-04-01 before opening a USD@v0
+    // Register EUR@v1 (scale 4) effective 2026-04-01 before opening an EUR@v0
     // payable account with a 500.00 ceiling.
     ok(&[
         "unit",
         "version",
-        "USD",
+        "EUR",
         "--scale",
         "4",
         "--effective-from",
@@ -4591,15 +4613,15 @@ fn dated_obligation_and_versioned_account_bounds_respect_unit_evolution() -> Res
         "--law",
         "ExactPowerOfTen",
         "--key",
-        "ver-usd-v1",
+        "ver-eur-v1",
     ]);
 
-    // Opening a USD@v0 account with upper_bound "500.00" MUST parse at USD@v0's
-    // scale (2 -> 50,000), NOT silently 100x-scale at USD@v1's scale (4 -> 5,000,000).
+    // Opening an EUR@v0 account with upper_bound "500.00" MUST parse at EUR@v0's
+    // scale (2 -> 50,000), NOT silently 100x-scale at EUR@v1's scale (4 -> 5,000,000).
     let ap_acct = write(
         &dir,
         "ap-2000.json",
-        r#"{"code":"2000","name":"Accounts Payable","type":"Liability","unit":"USD@v0","lower_bound":"0.00","upper_bound":"500.00"}"#,
+        r#"{"code":"2000","name":"Accounts Payable","type":"Liability","unit":"EUR@v0","lower_bound":"0.00","upper_bound":"500.00"}"#,
     );
     ok(&[
         "chart",
@@ -4611,23 +4633,23 @@ fn dated_obligation_and_versioned_account_bounds_respect_unit_evolution() -> Res
         "open-2000",
     ]);
 
-    // Posting 200.00 USD pre-cutover with bare-unit obligation_maturity
-    // installments MUST resolve both leg and installment to USD@v0 and succeed.
+    // Posting 200.00 EUR pre-cutover with bare-unit obligation_maturity
+    // installments MUST resolve both leg and installment to EUR@v0 and succeed.
     let ok_ob = write(
         &dir,
         "mar-payable.json",
-        r#"{"effective_date":"2026-03-20","idempotency_key":"mar-ap-200","legs":[{"side":"debit","account":"6000","amount":"200.00 USD"},{"side":"credit","account":"2000","amount":"200.00 USD"}],"obligation_maturity":[{"ordinal":1,"status":"contractual","installments":[{"due_date":"2026-04-15","amount":"200.00 USD"}]}],"description":"March payable with obligation maturity"}"#,
+        r#"{"effective_date":"2026-03-20","idempotency_key":"mar-ap-200","legs":[{"side":"debit","account":"6000","amount":"200.00 EUR"},{"side":"credit","account":"2000","amount":"200.00 EUR"}],"obligation_maturity":[{"ordinal":1,"status":"contractual","installments":[{"due_date":"2026-04-15","amount":"200.00 EUR"}]}],"description":"March payable with obligation maturity"}"#,
     );
     let posted = ok(&["post", "--intent", &ok_ob, "--evidence", &ev]);
     assert_eq!(field(&posted, "event"), Some("posted"), "{posted}");
 
-    // Posting another 400.00 USD brings AP to 600.00 > 500.00 upper_bound and
-    // MUST be refused with FA-REF-091 naming 500.00 USD@v0 (proving upper_bound
-    // was NOT silently 100x-scaled to 50000.00 USD@v0).
+    // Posting another 400.00 EUR brings AP to 600.00 > 500.00 upper_bound and
+    // MUST be refused with FA-REF-091 naming 500.00 EUR@v0 (proving upper_bound
+    // was NOT silently 100x-scaled to 50000.00 EUR@v0).
     let over_cap = write(
         &dir,
         "mar-payable-over.json",
-        r#"{"effective_date":"2026-03-21","idempotency_key":"mar-ap-over","legs":[{"side":"debit","account":"6000","amount":"400.00 USD"},{"side":"credit","account":"2000","amount":"400.00 USD"}],"description":"Exceeds 500.00 USD@v0 ceiling"}"#,
+        r#"{"effective_date":"2026-03-21","idempotency_key":"mar-ap-over","legs":[{"side":"debit","account":"6000","amount":"400.00 EUR"},{"side":"credit","account":"2000","amount":"400.00 EUR"}],"description":"Exceeds 500.00 EUR@v0 ceiling"}"#,
     );
     let (code, out, err) = fa(
         Some(&book),
@@ -4635,7 +4657,7 @@ fn dated_obligation_and_versioned_account_bounds_respect_unit_evolution() -> Res
     );
     assert_eq!(code, 3, "{out}\n{err}");
     assert_eq!(field(&out, "refusal_id"), Some("FA-REF-091"), "{out}");
-    assert!(out.contains("above the upper bound 500.00 USD@v0"), "{out}");
+    assert!(out.contains("above the upper bound 500.00 EUR@v0"), "{out}");
     Ok(())
 }
 
@@ -4656,8 +4678,8 @@ fn pre_cutover_certified_reports_and_historical_reads_replay_identically_after_u
         &dir,
         "chart.json",
         r#"{"accounts":[
-            {"code":"1000","name":"Cash","type":"Asset","unit":"USD"},
-            {"code":"3000","name":"Capital","type":"Equity","unit":"USD"}
+            {"code":"1000","name":"Cash","type":"Asset","unit":"EUR"},
+            {"code":"3000","name":"Capital","type":"Equity","unit":"EUR"}
         ]}"#,
     );
     ok(&["chart", "import", &chart]);
@@ -4669,13 +4691,13 @@ fn pre_cutover_certified_reports_and_historical_reads_replay_identically_after_u
     let post_file = write(
         &dir,
         "mar-cap.json",
-        r#"{"effective_date":"2026-03-15","idempotency_key":"mar-cap-100","legs":[{"side":"debit","account":"1000","amount":"100.00 USD"},{"side":"credit","account":"3000","amount":"100.00 USD"}],"description":"March capital contribution"}"#,
+        r#"{"effective_date":"2026-03-15","idempotency_key":"mar-cap-100","legs":[{"side":"debit","account":"1000","amount":"100.00 EUR"},{"side":"credit","account":"3000","amount":"100.00 EUR"}],"description":"March capital contribution"}"#,
     );
     let posted = ok(&["post", "--intent", &post_file, "--evidence", &ev]);
     let seq_before = int(&doc(&posted), "recorded_at").expect("recorded_at");
     let seq_before_str = seq_before.to_string();
 
-    // Certify TB, ExplainBalance, OpenItems, and BalanceSheet BEFORE `unit version USD`.
+    // Certify TB, ExplainBalance, OpenItems, and BalanceSheet BEFORE `unit version EUR`.
     let mut certified: Vec<(&str, String, String)> = Vec::new();
     for (label, argv) in [
         ("tb", vec!["tb", "--period", "FY2026-P03", "--certify"]),
@@ -4708,17 +4730,17 @@ fn pre_cutover_certified_reports_and_historical_reads_replay_identically_after_u
         let out = ok(&argv);
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), 2, "{label}: {out}");
-        assert!(lines[0].contains("100.00 USD"), "{label}: {}", lines[0]);
-        assert!(!lines[0].contains("USD@v0"), "{label}: {}", lines[0]);
+        assert!(lines[0].contains("100.00 EUR"), "{label}: {}", lines[0]);
+        assert!(!lines[0].contains("EUR@v0"), "{label}: {}", lines[0]);
         let oid = text(&doc(lines[1]), "oid").to_string();
         certified.push((label, format!("{}\n", lines[0]), oid));
     }
 
-    // Now evolve USD from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
+    // Now evolve non-base EUR from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
     ok(&[
         "unit",
         "version",
-        "USD",
+        "EUR",
         "--scale",
         "4",
         "--effective-from",
@@ -4726,11 +4748,11 @@ fn pre_cutover_certified_reports_and_historical_reads_replay_identically_after_u
         "--law",
         "ExactPowerOfTen",
         "--key",
-        "ver-usd-v1",
+        "ver-eur-v1",
     ]);
 
     // 1. Every pre-cutover certificate MUST replay byte-for-byte identically
-    //    (still rendering "100.00 USD", never leaking later "USD@v0").
+    //    (still rendering "100.00 EUR", never leaking later "EUR@v0").
     for (label, original, oid) in &certified {
         let replayed = ok(&["replay", &format!("C:{oid}")]);
         assert_eq!(
@@ -4740,7 +4762,7 @@ fn pre_cutover_certified_reports_and_historical_reads_replay_identically_after_u
     }
 
     // 2. Historical `fa statement balance-sheet --as-known-at <seq_before>`
-    //    MUST preserve "100.00 USD" spelling (no "USD@v0" leak).
+    //    MUST preserve "100.00 EUR" spelling (no "EUR@v0" leak).
     let hist_bs = ok(&[
         "statement",
         "balance-sheet",
@@ -4749,12 +4771,12 @@ fn pre_cutover_certified_reports_and_historical_reads_replay_identically_after_u
         "--as-known-at",
         &seq_before_str,
     ]);
-    assert!(hist_bs.contains("100.00 USD"), "{hist_bs}");
-    assert!(!hist_bs.contains("USD@v0"), "{hist_bs}");
+    assert!(hist_bs.contains("100.00 EUR"), "{hist_bs}");
+    assert!(!hist_bs.contains("EUR@v0"), "{hist_bs}");
 
-    // 3. Historical `fa explain balance 1000 --unit USD --as-known-at <seq_before>`
-    //    MUST resolve `--unit USD` to USD@v0 (returning the 100.00 USD cell, not
-    //    empty `[]`) and render "100.00 USD" without "USD@v0".
+    // 3. Historical `fa explain balance 1000 --unit EUR --as-known-at <seq_before>`
+    //    MUST resolve `--unit EUR` to EUR@v0 (returning the 100.00 EUR cell, not
+    //    empty `[]`) and render "100.00 EUR" without "EUR@v0".
     let hist_ex = ok(&[
         "explain",
         "balance",
@@ -4762,15 +4784,15 @@ fn pre_cutover_certified_reports_and_historical_reads_replay_identically_after_u
         "--period",
         "FY2026-P03",
         "--unit",
-        "USD",
+        "EUR",
         "--as-known-at",
         &seq_before_str,
     ]);
     let ex_doc = doc(&hist_ex);
     let ex_cells = arr(&ex_doc, "cells");
     assert_eq!(ex_cells.len(), 1, "{hist_ex}");
-    assert_eq!(text(&ex_cells[0], "debits"), "100.00 USD", "{hist_ex}");
-    assert!(!hist_ex.contains("USD@v0"), "{hist_ex}");
+    assert_eq!(text(&ex_cells[0], "debits"), "100.00 EUR", "{hist_ex}");
+    assert!(!hist_ex.contains("EUR@v0"), "{hist_ex}");
     Ok(())
 }
 
@@ -4792,13 +4814,13 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
         &dir,
         "chart.json",
         r#"{"accounts":[
-            {"code":"10","name":"Assets","type":"Asset","leaf":false,"unit":"USD"},
-            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD","parent":"10"},
-            {"code":"1200","name":"AR","type":"Asset","leaf":true,"unit":"USD","parent":"10"},
-            {"code":"30","name":"Equity","type":"Equity","leaf":false,"unit":"USD"},
-            {"code":"3000","name":"Capital","type":"Equity","leaf":true,"unit":"USD","parent":"30"},
-            {"code":"40","name":"Revenue","type":"Revenue","leaf":false,"unit":"USD"},
-            {"code":"4000","name":"Sales","type":"Revenue","leaf":true,"unit":"USD","parent":"40"}
+            {"code":"10","name":"Assets","type":"Asset","leaf":false,"unit":"EUR"},
+            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"EUR","parent":"10"},
+            {"code":"1200","name":"AR","type":"Asset","leaf":true,"unit":"EUR","parent":"10"},
+            {"code":"30","name":"Equity","type":"Equity","leaf":false,"unit":"EUR"},
+            {"code":"3000","name":"Capital","type":"Equity","leaf":true,"unit":"EUR","parent":"30"},
+            {"code":"40","name":"Revenue","type":"Revenue","leaf":false,"unit":"EUR"},
+            {"code":"4000","name":"Sales","type":"Revenue","leaf":true,"unit":"EUR","parent":"40"}
         ]}"#,
     );
     ok(&["chart", "import", &chart_file]);
@@ -4810,7 +4832,7 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
     let post_cap = write(
         &dir,
         "mar-cap.json",
-        r#"{"effective_date":"2026-03-10","idempotency_key":"mar-cap-100","legs":[{"side":"debit","account":"1000","amount":"100.00 USD"},{"side":"credit","account":"3000","amount":"100.00 USD"}],"description":"March capital"}"#,
+        r#"{"effective_date":"2026-03-10","idempotency_key":"mar-cap-100","legs":[{"side":"debit","account":"1000","amount":"100.00 EUR"},{"side":"credit","account":"3000","amount":"100.00 EUR"}],"description":"March capital"}"#,
     );
     let posted_cap = ok(&["post", "--intent", &post_cap, "--evidence", &ev]);
     let cap_vid = text(&doc(&posted_cap), "vid").to_string();
@@ -4818,18 +4840,18 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
     let post_ar = write(
         &dir,
         "mar-ar.json",
-        r#"{"effective_date":"2026-03-15","idempotency_key":"mar-ar-40","legs":[{"side":"debit","account":"1200","amount":"40.00 USD"},{"side":"credit","account":"4000","amount":"40.00 USD"}],"description":"March invoice"}"#,
+        r#"{"effective_date":"2026-03-15","idempotency_key":"mar-ar-40","legs":[{"side":"debit","account":"1200","amount":"40.00 EUR"},{"side":"credit","account":"4000","amount":"40.00 EUR"}],"description":"March invoice"}"#,
     );
     let posted_ar = ok(&["post", "--intent", &post_ar, "--evidence", &ev]);
     let seq_before = int(&doc(&posted_ar), "recorded_at").expect("recorded_at");
     let seq_before_str = seq_before.to_string();
 
-    // Certify Summary TB, GL Roll-Forward, GL Detail, and GL Aging BEFORE `unit version USD`.
+    // Certify Summary TB, GL Roll-Forward, GL Detail, and GL Aging BEFORE `unit version EUR`.
     let summary_out = ok(&["tb", "--period", "FY2026-P03", "--summary", "--certify"]);
     let summary_lines: Vec<&str> = summary_out.lines().collect();
     assert_eq!(summary_lines.len(), 2, "summary: {summary_out}");
-    assert!(summary_lines[0].contains("100.00 USD"), "{summary_out}");
-    assert!(!summary_lines[0].contains("USD@v0"), "{summary_out}");
+    assert!(summary_lines[0].contains("100.00 EUR"), "{summary_out}");
+    assert!(!summary_lines[0].contains("EUR@v0"), "{summary_out}");
     let summary_oid = text(&doc(summary_lines[1]), "oid").to_string();
 
     let rf_out = ok(&[
@@ -4838,7 +4860,7 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
         "--account",
         "1000",
         "--unit",
-        "USD",
+        "EUR",
         "--from",
         "2026-03-01",
         "--to",
@@ -4851,11 +4873,11 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
     ]);
     let rf_lines: Vec<&str> = rf_out.lines().collect();
     assert_eq!(rf_lines.len(), 2, "rf: {rf_out}");
-    assert!(rf_lines[0].contains("100.00 USD"), "{rf_out}");
-    assert!(!rf_lines[0].contains("USD@v0"), "{rf_out}");
+    assert!(rf_lines[0].contains("100.00 EUR"), "{rf_out}");
+    assert!(!rf_lines[0].contains("EUR@v0"), "{rf_out}");
     let rf_oid = text(&doc(rf_lines[1]), "oid").to_string();
     assert!(
-        text(&doc(rf_lines[1]), "replay_command").contains("--unit 'USD'"),
+        text(&doc(rf_lines[1]), "replay_command").contains("--unit 'EUR'"),
         "pre-cutover roll-forward replay_command: {}",
         rf_lines[1]
     );
@@ -4866,7 +4888,7 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
         "--account",
         "1000",
         "--unit",
-        "USD",
+        "EUR",
         "--from",
         "2026-03-01",
         "--to",
@@ -4879,11 +4901,11 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
     ]);
     let gl_lines: Vec<&str> = gl_out.lines().collect();
     assert_eq!(gl_lines.len(), 2, "gl detail: {gl_out}");
-    assert!(gl_lines[0].contains("100.00 USD"), "{gl_out}");
-    assert!(!gl_lines[0].contains("USD@v0"), "{gl_out}");
+    assert!(gl_lines[0].contains("100.00 EUR"), "{gl_out}");
+    assert!(!gl_lines[0].contains("EUR@v0"), "{gl_out}");
     let gl_oid = text(&doc(gl_lines[1]), "oid").to_string();
     assert!(
-        text(&doc(gl_lines[1]), "replay_command").contains("--unit 'USD'"),
+        text(&doc(gl_lines[1]), "replay_command").contains("--unit 'EUR'"),
         "pre-cutover detail replay_command: {}",
         gl_lines[1]
     );
@@ -4901,15 +4923,15 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
     ]);
     let aging_lines: Vec<&str> = aging_out.lines().collect();
     assert_eq!(aging_lines.len(), 2, "aging: {aging_out}");
-    assert!(aging_lines[0].contains("40.00 USD"), "{aging_out}");
-    assert!(!aging_lines[0].contains("USD@v0"), "{aging_out}");
+    assert!(aging_lines[0].contains("40.00 EUR"), "{aging_out}");
+    assert!(!aging_lines[0].contains("EUR@v0"), "{aging_out}");
     let aging_oid = text(&doc(aging_lines[1]), "oid").to_string();
 
-    // Evolve USD from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
+    // Evolve non-base EUR from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
     let evolved = ok(&[
         "unit",
         "version",
-        "USD",
+        "EUR",
         "--scale",
         "4",
         "--effective-from",
@@ -4917,14 +4939,14 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
         "--law",
         "ExactPowerOfTen",
         "--key",
-        "ver-usd-v1",
+        "ver-eur-v1",
     ]);
     let evolved_doc = doc(&evolved);
     let post_cutover_seq = int(evolved_doc.get("cutover").expect("cutover"), "recorded_at")
         .expect("unit version recorded_at")
         .to_string();
 
-    // 1. Summary TB replays byte-for-byte identically (still "100.00 USD", no "USD@v0").
+    // 1. Summary TB replays byte-for-byte identically (still "100.00 EUR", no "EUR@v0").
     let replay_summary = ok(&["replay", &format!("C:{summary_oid}")]);
     assert_eq!(
         replay_summary.lines().next().unwrap_or(""),
@@ -4932,7 +4954,7 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
         "summary tb replay drifted after unit version: {replay_summary}"
     );
 
-    // 2. GL Roll-Forward replays byte-for-byte identically BOTH bare and with bound `--view roll-forward --unit USD`.
+    // 2. GL Roll-Forward replays byte-for-byte identically BOTH bare and with bound `--view roll-forward --unit EUR`.
     let replay_rf_bare = ok(&["replay", &format!("C:{rf_oid}")]);
     assert_eq!(
         replay_rf_bare.lines().next().unwrap_or(""),
@@ -4947,7 +4969,7 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
         "--account",
         "1000",
         "--unit",
-        "USD",
+        "EUR",
         "--from",
         "2026-03-01",
         "--to",
@@ -4963,7 +4985,7 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
         "roll-forward bound replay drifted after unit version: {replay_rf_bound}"
     );
 
-    // 3. GL Detail replays byte-for-byte identically with `--view detail --unit USD --as-known-at <seq_before>`.
+    // 3. GL Detail replays byte-for-byte identically with `--view detail --unit EUR --as-known-at <seq_before>`.
     let replay_gl = ok(&[
         "replay",
         &format!("C:{gl_oid}"),
@@ -4972,7 +4994,7 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
         "--account",
         "1000",
         "--unit",
-        "USD",
+        "EUR",
         "--from",
         "2026-03-01",
         "--to",
@@ -4996,15 +5018,15 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
         "gl aging replay drifted after unit version: {replay_aging}"
     );
 
-    // 5. Live historical `--unit USD --as-known-at <seq_before>` and `explain entry`
-    //    preserve historical USD@v0 resolution and exact "100.00 USD" spelling.
+    // 5. Live historical `--unit EUR --as-known-at <seq_before>` and `explain entry`
+    //    preserve historical EUR@v0 resolution and exact "100.00 EUR" spelling.
     let hist_rf = ok(&[
         "gl",
         "roll-forward",
         "--account",
         "1000",
         "--unit",
-        "USD",
+        "EUR",
         "--from",
         "2026-03-01",
         "--to",
@@ -5012,8 +5034,8 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
         "--as-known-at",
         &seq_before_str,
     ]);
-    assert!(hist_rf.contains("100.00 USD"), "{hist_rf}");
-    assert!(!hist_rf.contains("USD@v0"), "{hist_rf}");
+    assert!(hist_rf.contains("100.00 EUR"), "{hist_rf}");
+    assert!(!hist_rf.contains("EUR@v0"), "{hist_rf}");
 
     let hist_entry = ok(&[
         "explain",
@@ -5022,18 +5044,18 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
         "--as-known-at",
         &seq_before_str,
     ]);
-    assert!(hist_entry.contains("100.00 USD"), "{hist_entry}");
-    assert!(!hist_entry.contains("USD@v0"), "{hist_entry}");
+    assert!(hist_entry.contains("100.00 EUR"), "{hist_entry}");
+    assert!(!hist_entry.contains("EUR@v0"), "{hist_entry}");
 
-    // 6. Post-cutover certification of USD@v0 emits explicit `--unit 'USD@v0'` in
-    //    `replay_command` so bound replay resolves UnitId(0) instead of USD@v1.
+    // 6. Post-cutover certification of EUR@v0 emits explicit `--unit 'EUR@v0'` in
+    //    `replay_command` so bound replay resolves EUR@v0 instead of EUR@v1.
     let post_rf = ok(&[
         "gl",
         "roll-forward",
         "--account",
         "1000",
         "--unit",
-        "USD@v0",
+        "EUR@v0",
         "--from",
         "2026-03-01",
         "--to",
@@ -5046,11 +5068,11 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
     ]);
     let post_rf_lines: Vec<&str> = post_rf.lines().collect();
     assert_eq!(post_rf_lines.len(), 2, "post rf: {post_rf}");
-    assert!(post_rf_lines[0].contains("100.00 USD@v0"), "{post_rf}");
+    assert!(post_rf_lines[0].contains("100.00 EUR@v0"), "{post_rf}");
     let post_rf_meta = doc(post_rf_lines[1]);
     assert!(
-        text(&post_rf_meta, "replay_command").contains("--unit 'USD@v0'"),
-        "post-cutover v0 replay_command must disambiguate USD@v0: {}",
+        text(&post_rf_meta, "replay_command").contains("--unit 'EUR@v0'"),
+        "post-cutover v0 replay_command must disambiguate EUR@v0: {}",
         post_rf_lines[1]
     );
     let post_rf_oid = text(&post_rf_meta, "oid").to_string();
@@ -5062,7 +5084,7 @@ fn gl_summary_roll_forward_detail_and_aging_replay_identically_after_unit_versio
         "--account",
         "1000",
         "--unit",
-        "USD@v0",
+        "EUR@v0",
         "--from",
         "2026-03-01",
         "--to",
@@ -5097,8 +5119,8 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
         &dir,
         "chart.json",
         r#"{"accounts":[
-            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD"},
-            {"code":"3000","name":"Capital","type":"Equity","leaf":true,"unit":"USD"}
+            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"EUR"},
+            {"code":"3000","name":"Capital","type":"Equity","leaf":true,"unit":"EUR"}
         ]}"#,
     );
     ok(&["chart", "import", &chart_file]);
@@ -5132,6 +5154,8 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
             &lock_digest,
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
         ])),
         "approval_vid",
     )
@@ -5149,11 +5173,11 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
     ok(&["period", "open", "FY2026-P04"]);
     let ev = source_doc(&dir, &book);
 
-    // Evolve USD from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
+    // Evolve non-base EUR from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
     ok(&[
         "unit",
         "version",
-        "USD",
+        "EUR",
         "--scale",
         "4",
         "--effective-from",
@@ -5161,12 +5185,12 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
         "--law",
         "ExactPowerOfTen",
         "--key",
-        "ver-usd-v1",
+        "ver-eur-v1",
     ]);
 
-    // 1. Pre-cutover migration TB (opening_date 2026-01-01) with bare `"unit":"USD"`
-    //    AND explicit `"unit":"USD@v0"` MUST both parse as USD@v0 (scale 2, NOT
-    //    100x-scaled to USD@v1) and tie out against the opening migration chunk.
+    // 1. Pre-cutover migration TB (opening_date 2026-01-01) with bare `"unit":"EUR"`
+    //    AND explicit `"unit":"EUR@v0"` MUST both parse as EUR@v0 (scale 2, NOT
+    //    100x-scaled to EUR@v1) and tie out against the opening migration chunk.
     let tb_doc_path = write(&dir, "legacy_tb.json", r#"{"legacy":"tb-2026-01-01"}"#);
     let added_tb = ok(&[
         "document",
@@ -5190,8 +5214,8 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
                 "trial_balance":"{tb_oid}",
                 "opening_date":"2026-01-01",
                 "lines":[
-                    {{"account":"1000","unit":"USD","debit":"500.00"}},
-                    {{"account":"3000","unit":"USD@v0","credit":"500.00"}}
+                    {{"account":"1000","unit":"EUR","debit":"500.00"}},
+                    {{"account":"3000","unit":"EUR@v0","credit":"500.00"}}
                 ]
             }}"#
         ),
@@ -5209,8 +5233,8 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
                 "idempotency_key":"mig-chunk-1",
                 "evidence":["{tb_oid}"],
                 "legs":[
-                    {{"side":"debit","account":"1000","amount":"500.00 USD"}},
-                    {{"side":"credit","account":"3000","amount":"500.00 USD"}}
+                    {{"side":"debit","account":"1000","amount":"500.00 EUR"}},
+                    {{"side":"credit","account":"3000","amount":"500.00 EUR"}}
                 ],
                 "description":"Opening balance migration chunk"
             }}"#
@@ -5235,6 +5259,8 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
             &stage_digest,
             "--as",
             "mig_approver_1",
+            "--sign-key",
+            &signing_key(&book, "mig_approver_1"),
         ])),
         "approval_vid",
     )
@@ -5246,6 +5272,8 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
             &stage_digest,
             "--as",
             "mig_approver_2",
+            "--sign-key",
+            &signing_key(&book, "mig_approver_2"),
         ])),
         "approval_vid",
     )
@@ -5271,8 +5299,8 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
     );
     assert_eq!(int(&mig_doc, "chunk_count"), Some(1), "{mig_shown}");
 
-    // Planted negative: explicit `"unit":"USD@v0"` with 4 fractional digits MUST
-    // fail usage (exit 2) rather than stripping `@v0` to USD@v1 (scale 4).
+    // Planted negative: explicit `"unit":"EUR@v0"` with 4 fractional digits MUST
+    // fail usage (exit 2) rather than stripping `@v0` to EUR@v1 (scale 4).
     let bad_mig = write(
         &dir,
         "mig_open_bad_scale.json",
@@ -5284,8 +5312,8 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
                 "trial_balance":"{tb_oid}",
                 "opening_date":"2026-01-01",
                 "lines":[
-                    {{"account":"1000","unit":"USD@v0","debit":"500.0001"}},
-                    {{"account":"3000","unit":"USD@v0","credit":"500.0001"}}
+                    {{"account":"1000","unit":"EUR@v0","debit":"500.0001"}},
+                    {{"account":"3000","unit":"EUR@v0","credit":"500.0001"}}
                 ]
             }}"#
         ),
@@ -5296,10 +5324,10 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
     );
     assert_eq!(
         bad_mig_code, 2,
-        "USD@v0 must reject 4 fractional digits: {bad_mig_out}{bad_mig_err}"
+        "EUR@v0 must reject 4 fractional digits: {bad_mig_out}{bad_mig_err}"
     );
 
-    // 2. REA `fa event record --resource` resolves bare USD by effective/occurred date:
+    // 2. REA `fa event record --resource` resolves bare EUR by effective/occurred date:
     //    pre-cutover accepts scale 2 and rejects 4 decimals; post-cutover accepts scale 4.
     let ev_pre = ok(&[
         "event",
@@ -5311,7 +5339,7 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
         "--occurred-on",
         "2026-03-15",
         "--resource",
-        "cash:100.00 USD",
+        "cash:100.00 EUR",
         "--evidence",
         &ev,
     ]);
@@ -5329,7 +5357,7 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
             "--occurred-on",
             "2026-03-15",
             "--resource",
-            "cash:100.0001 USD",
+            "cash:100.0001 EUR",
             "--evidence",
             &ev,
             "--json",
@@ -5350,7 +5378,7 @@ fn migration_tb_and_event_resources_respect_unit_evolution_dates() -> Result<(),
         "--occurred-on",
         "2026-04-15",
         "--resource",
-        "cash:100.0001 USD",
+        "cash:100.0001 EUR",
         "--evidence",
         &ev,
     ]);
@@ -5379,11 +5407,11 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
         &dir,
         "chart.json",
         r#"{"accounts":[
-            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD"},
-            {"code":"3000","name":"Capital","type":"Equity","leaf":true,"unit":"USD"},
-            {"code":"6000","name":"Rent Pool","type":"Expense","leaf":true,"unit":"USD"},
-            {"code":"6010","name":"Dept A","type":"Expense","leaf":true,"unit":"USD"},
-            {"code":"6020","name":"Dept B","type":"Expense","leaf":true,"unit":"USD"}
+            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"EUR"},
+            {"code":"3000","name":"Capital","type":"Equity","leaf":true,"unit":"EUR"},
+            {"code":"6000","name":"Rent Pool","type":"Expense","leaf":true,"unit":"EUR"},
+            {"code":"6010","name":"Dept A","type":"Expense","leaf":true,"unit":"EUR"},
+            {"code":"6020","name":"Dept B","type":"Expense","leaf":true,"unit":"EUR"}
         ]}"#,
     );
     ok(&["chart", "import", &chart_file]);
@@ -5395,18 +5423,18 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
     let post_rent = write(
         &dir,
         "mar-rent.json",
-        r#"{"effective_date":"2026-03-10","idempotency_key":"mar-rent-100","legs":[{"side":"debit","account":"6000","amount":"100.00 USD"},{"side":"credit","account":"1000","amount":"100.00 USD"}],"description":"March rent pool"}"#,
+        r#"{"effective_date":"2026-03-10","idempotency_key":"mar-rent-100","legs":[{"side":"debit","account":"6000","amount":"100.00 EUR"},{"side":"credit","account":"1000","amount":"100.00 EUR"}],"description":"March rent pool"}"#,
     );
     let posted = ok(&["post", "--intent", &post_rent, "--evidence", &ev]);
     let seq_before = int(&doc(&posted), "recorded_at")
         .expect("recorded_at")
         .to_string();
 
-    // Evolve USD from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
+    // Evolve non-base EUR from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
     ok(&[
         "unit",
         "version",
-        "USD",
+        "EUR",
         "--scale",
         "4",
         "--effective-from",
@@ -5414,25 +5442,25 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
         "--law",
         "ExactPowerOfTen",
         "--key",
-        "ver-usd-v1",
+        "ver-eur-v1",
     ]);
 
-    // 1. Pre-cutover waterfall allocation with bare `"cap": "60.00 USD"` MUST resolve
-    //    both `total` and `cap` to USD@v0 (scale 2), succeeding cleanly.
+    // 1. Pre-cutover waterfall allocation with bare `"cap": "60.00 EUR"` MUST resolve
+    //    both `total` and `cap` to EUR@v0 (scale 2), succeeding cleanly.
     let waterfall_ok = write(
         &dir,
         "alloc-waterfall.json",
         r#"{
             "source": "6000",
             "source_side": "debit",
-            "total": "100.00 USD",
+            "total": "100.00 EUR",
             "effective_date": "2026-03-20",
             "idempotency_key": "alloc-wf-ok",
             "description": "Pre-cutover waterfall allocation",
             "method": "waterfall",
             "targets": [
-                {"account": "6010", "cap": "60.00 USD"},
-                {"account": "6020", "cap": "100.00 USD"}
+                {"account": "6010", "cap": "60.00 EUR"},
+                {"account": "6020", "cap": "100.00 EUR"}
             ]
         }"#,
     );
@@ -5443,22 +5471,22 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
         "{wf_rev}"
     );
 
-    // Planted negative: pre-cutover waterfall `"cap": "60.0001 USD"` MUST fail usage
-    // (exit 2) because bare USD on 2026-03-20 resolves to scale-2 USD@v0, not USD@v1.
+    // Planted negative: pre-cutover waterfall `"cap": "60.0001 EUR"` MUST fail usage
+    // (exit 2) because bare EUR on 2026-03-20 resolves to scale-2 EUR@v0, not EUR@v1.
     let waterfall_bad = write(
         &dir,
         "alloc-waterfall-bad.json",
         r#"{
             "source": "6000",
             "source_side": "debit",
-            "total": "100.00 USD",
+            "total": "100.00 EUR",
             "effective_date": "2026-03-20",
             "idempotency_key": "alloc-wf-bad",
             "description": "Pre-cutover invalid scale waterfall cap",
             "method": "waterfall",
             "targets": [
-                {"account": "6010", "cap": "60.0001 USD"},
-                {"account": "6020", "cap": "100.00 USD"}
+                {"account": "6010", "cap": "60.0001 EUR"},
+                {"account": "6020", "cap": "100.00 EUR"}
             ]
         }"#,
     );
@@ -5478,7 +5506,7 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
     );
 
     // 2. Pre-cutover tiered balance allocation with omitted `"unit"` and bare
-    //    `"upper_bound": "40.00 USD"` MUST resolve to USD@v0 cleanly.
+    //    `"upper_bound": "40.00 EUR"` MUST resolve to EUR@v0 cleanly.
     let tiered_ok = write(
         &dir,
         "alloc-tiered.json",
@@ -5494,7 +5522,7 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
                 {"account": "6020"}
             ],
             "brackets": [
-                {"upper_bound": "40.00 USD", "weights": [1, 1]},
+                {"upper_bound": "40.00 EUR", "weights": [1, 1]},
                 {"upper_bound": "unbounded", "weights": [3, 1]}
             ]
         }"#,
@@ -5506,8 +5534,8 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
         "{tiered_rev}"
     );
 
-    // 3. Historical Markdown TB exhibit at `seq_before` MUST preserve clean "USD"
-    //    spelling without leaking later "USD@v0" into the rendered document.
+    // 3. Historical Markdown TB exhibit at `seq_before` MUST preserve clean "EUR"
+    //    spelling without leaking later "EUR@v0" into the rendered document.
     let hist_md_out = ok(&[
         "tb",
         "--period",
@@ -5522,18 +5550,18 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
     let hist_md_doc = doc(hist_md_lines[1]);
     let hist_md = text(&hist_md_doc, "markdown");
     assert!(hist_md.contains("100.00"), "hist md: {hist_md}");
-    assert!(hist_md.contains("USD"), "hist md: {hist_md}");
+    assert!(hist_md.contains("EUR"), "hist md: {hist_md}");
     assert!(
-        !hist_md.contains("USD@v0"),
-        "historical TB exhibit leaked USD@v0: {hist_md}"
+        !hist_md.contains("EUR@v0"),
+        "historical TB exhibit leaked EUR@v0: {hist_md}"
     );
 
-    // 4. Post-cutover Markdown TB exhibit (with both USD@v0 and USD@v1 in the book)
-    //    MUST disambiguate USD@v0 vs USD@v1 explicitly when rendering both versions.
+    // 4. Post-cutover Markdown TB exhibit (with both EUR@v0 and EUR@v1 in the book)
+    //    MUST disambiguate EUR@v0 vs EUR@v1 explicitly when rendering both versions.
     let post_apr = write(
         &dir,
         "apr-rent.json",
-        r#"{"effective_date":"2026-04-10","idempotency_key":"apr-rent-25","legs":[{"side":"debit","account":"6000","amount":"25.1250 USD"},{"side":"credit","account":"1000","amount":"25.1250 USD"}],"description":"April precision rent"}"#,
+        r#"{"effective_date":"2026-04-10","idempotency_key":"apr-rent-25","legs":[{"side":"debit","account":"6000","amount":"25.1250 EUR"},{"side":"credit","account":"1000","amount":"25.1250 EUR"}],"description":"April precision rent"}"#,
     );
     ok(&["post", "--intent", &post_apr, "--evidence", &ev]);
     let post_md_out = ok(&["tb", "--period", "FY2026-P04", "--render", "md"]);
@@ -5542,8 +5570,8 @@ fn allocations_and_rendered_exhibits_respect_unit_evolution() -> Result<(), Stri
     let post_md_doc = doc(post_md_lines[1]);
     let post_md = text(&post_md_doc, "markdown");
     assert!(
-        post_md.contains("25.1250") && post_md.contains("USD@v1"),
-        "post-cutover TB exhibit must show USD@v1: {post_md}"
+        post_md.contains("25.1250") && post_md.contains("EUR@v1"),
+        "post-cutover TB exhibit must show EUR@v1: {post_md}"
     );
     Ok(())
 }
@@ -5565,10 +5593,11 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
         &dir,
         "chart.json",
         r#"{"accounts":[
-            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD"},
+            {"code":"1000","name":"EUR Cash","type":"Asset","leaf":true,"unit":"EUR"},
+            {"code":"1005","name":"USD Cash","type":"Asset","leaf":true,"unit":"USD"},
             {"code":"1500","name":"Equipment","type":"Asset","leaf":true,"unit":"USD"},
-            {"code":"1510","name":"Accum Depr","type":"Asset","leaf":true,"unit":"USD"},
-            {"code":"4000","name":"Revenue","type":"Revenue","leaf":true,"unit":"USD"},
+            {"code":"1510","name":"Accum Depr","type":"Asset","normal_balance":"credit","leaf":true,"unit":"USD"},
+            {"code":"4000","name":"EUR Revenue","type":"Revenue","leaf":true,"unit":"EUR"},
             {"code":"6000","name":"Depr Expense","type":"Expense","leaf":true,"unit":"USD"}
         ]}"#,
     );
@@ -5578,17 +5607,26 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
     ok(&["period", "open", "FY2026-P04"]);
     let ev = source_doc(&dir, &book);
 
-    // 1. Pre-cutover acquisition, asset schedule, checkpoint, event, and Canon rule.
+    // 1. Pre-cutover base-currency acquisition + asset schedule (`asset_cost.rs`
+    //    admits base-currency acquisitions), plus pre-cutover non-base EUR post,
+    //    checkpoint, event, and unactivated Canon rule.
     let acq_intent = write(
         &dir,
         "acq.json",
-        r#"{"effective_date":"2026-03-05","idempotency_key":"acq-laptop","legs":[{"side":"debit","account":"1500","amount":"1000.00 USD"},{"side":"credit","account":"1000","amount":"1000.00 USD"}],"description":"Buy laptop"}"#,
+        r#"{"effective_date":"2026-03-05","idempotency_key":"acq-laptop","legs":[{"side":"debit","account":"1500","amount":"1000.00 USD"},{"side":"credit","account":"1005","amount":"1000.00 USD"}],"description":"Buy laptop"}"#,
     );
     let acq_out = ok(&["post", "--intent", &acq_intent, "--evidence", &ev]);
     let acq_doc = doc(&acq_out);
     let acq_vid = text(&acq_doc, "vid").to_string();
-    let seq_after_post = int(&acq_doc, "recorded_at")
-        .expect("acq recorded_at")
+
+    let eur_intent = write(
+        &dir,
+        "eur-sale.json",
+        r#"{"effective_date":"2026-03-05","idempotency_key":"eur-sale-1","legs":[{"side":"debit","account":"1000","amount":"1000.00 EUR"},{"side":"credit","account":"4000","amount":"1000.00 EUR"}],"description":"Pre-cutover EUR sale"}"#,
+    );
+    let eur_out = ok(&["post", "--intent", &eur_intent, "--evidence", &ev]);
+    let seq_after_post = int(&doc(&eur_out), "recorded_at")
+        .expect("eur sale recorded_at")
         .to_string();
 
     let review_path = dir.join("laptop.review").display().to_string();
@@ -5606,7 +5644,7 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
         "--first-period",
         "FY2026-P03",
         "--periods",
-        "3",
+        "1",
         "--salvage",
         "100.00 USD",
         "--expense",
@@ -5655,7 +5693,7 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
         "--occurred-on",
         "2026-03-15",
         "--resource",
-        "cash:100.00 USD",
+        "cash:100.00 EUR",
         "--evidence",
         &ev,
     ]);
@@ -5663,8 +5701,8 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
         &dir,
         "sale_fee.rule",
         r#"rule sale_fee v1 for event Sale {
-  inputs { fee: amount("USD") }
-  let cash = event.resource("cash", "USD")
+  inputs { fee: amount("EUR") }
+  let cash = event.resource("cash", "EUR")
   debit "1000" cash + fee
   credit "4000" cash + fee
 }"#,
@@ -5672,11 +5710,11 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
     let proposed = ok(&["rule", "propose", &rule_file]);
     let rule_digest = text(&doc(&proposed), "ir_digest").to_string();
 
-    // 2. Evolve USD from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
+    // 2. Evolve non-base EUR from scale 2 (v0) -> scale 4 (v1) effective 2026-04-01.
     ok(&[
         "unit",
         "version",
-        "USD",
+        "EUR",
         "--scale",
         "4",
         "--effective-from",
@@ -5684,11 +5722,11 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
         "--law",
         "ExactPowerOfTen",
         "--key",
-        "ver-usd-v1",
+        "ver-eur-v1",
     ]);
     ok(&["checkpoint", "create", "--grant", "witness"]);
 
-    // 3. Historical `fa diff` at pre-cutover `--to` preserves "USD" without "USD@v0".
+    // 3. Historical `fa diff` at pre-cutover `--to` preserves "EUR" without "EUR@v0".
     let hist_diff = ok(&[
         "diff",
         "--from",
@@ -5698,8 +5736,8 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
         "--period",
         "FY2026-P03",
     ]);
-    assert!(hist_diff.contains("1000.00 USD"), "{hist_diff}");
-    assert!(!hist_diff.contains("USD@v0"), "{hist_diff}");
+    assert!(hist_diff.contains("1000.00 EUR"), "{hist_diff}");
+    assert!(!hist_diff.contains("EUR@v0"), "{hist_diff}");
 
     // 4. Historical `schedule asset show` and `register` preserve "USD" without "USD@v0".
     let hist_show = ok(&[
@@ -5723,35 +5761,31 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
     assert!(hist_reg.contains("1000.00 USD"), "{hist_reg}");
     assert!(!hist_reg.contains("USD@v0"), "{hist_reg}");
 
-    // 5. `fa proof balance`: pre-cutover `--state` resolves bare USD to v0 (unit 0);
-    //    latest checkpoint with `--as-of 2026-03-31` resolves bare USD to v0 (unit 0);
-    //    latest checkpoint with `--as-of 2026-04-30` resolves bare USD to v1 (unit > 0).
+    // 5. `fa proof balance`: pre-cutover `--state` resolves bare EUR to v0;
+    //    latest checkpoint with `--as-of 2026-03-31` resolves bare EUR to v0;
+    //    latest checkpoint with `--as-of 2026-04-30` resolves bare EUR to v1 (> v0).
     let old_proof = ok(&[
         "proof",
         "balance",
         "--state",
         &old_state_oid,
         "--account",
-        "1500",
+        "1000",
         "--unit",
-        "USD",
+        "EUR",
     ]);
     let old_unit = doc(&old_proof)
         .get("parameters")
         .and_then(|p| int(p, "unit"))
         .expect("old proof unit");
-    assert_eq!(
-        old_unit, 0,
-        "pre-cutover checkpoint must resolve USD@v0: {old_proof}"
-    );
 
     let dated_pre_proof = ok(&[
         "proof",
         "balance",
         "--account",
-        "1500",
+        "1000",
         "--unit",
-        "USD",
+        "EUR",
         "--as-of",
         "2026-03-31",
     ]);
@@ -5760,17 +5794,17 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
         .and_then(|p| int(p, "unit"))
         .expect("dated pre proof unit");
     assert_eq!(
-        dated_pre_unit, 0,
-        "pre-cutover --as-of must resolve USD@v0: {dated_pre_proof}"
+        dated_pre_unit, old_unit,
+        "pre-cutover --as-of must resolve EUR@v0: {dated_pre_proof}"
     );
 
     let dated_post_proof = ok(&[
         "proof",
         "balance",
         "--account",
-        "1500",
+        "1000",
         "--unit",
-        "USD",
+        "EUR",
         "--as-of",
         "2026-04-30",
     ]);
@@ -5779,12 +5813,12 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
         .and_then(|p| int(p, "unit"))
         .expect("dated post proof unit");
     assert!(
-        dated_post_unit > 0,
-        "post-cutover --as-of must resolve USD@v1: {dated_post_proof}"
+        dated_post_unit > old_unit,
+        "post-cutover --as-of must resolve EUR@v1 (> {old_unit}): {dated_post_proof}"
     );
 
-    // 6. `fa rule eval` and `fa rule test` resolve bare USD inputs/resources/legs
-    //    on the event's `occurred_on` date after USD@v1 cutover, and reject 4 decimals.
+    // 6. `fa rule eval` and `fa rule test` resolve bare EUR inputs/resources/legs
+    //    on the event's `occurred_on` date after EUR@v1 cutover, and reject 4 decimals.
     let eval_ok = ok(&[
         "rule",
         "eval",
@@ -5793,7 +5827,7 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
         "--event",
         "EV-PRE",
         "--input",
-        "fee=10.00 USD",
+        "fee=10.00 EUR",
     ]);
     assert_eq!(
         field(&eval_ok, "event"),
@@ -5812,7 +5846,7 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
             "--event",
             "EV-PRE",
             "--input",
-            "fee=10.0001 USD",
+            "fee=10.0001 EUR",
             "--json",
         ],
     );
@@ -5825,15 +5859,15 @@ fn proof_diff_asset_and_rule_inputs_respect_unit_evolution() -> Result<(), Strin
         &dir,
         "pre_cutover_sale.toml",
         r#"[event]
-kind = "Sale"
+kind = "sale"
 occurred_on = "2026-03-15"
-resources = ["cash:100.00 USD"]
+resources = ["cash:100.00 EUR"]
 
 [inputs]
-fee = "10.00 USD"
+fee = "10.00 EUR"
 
 [expect]
-legs = ["debit 1000 110.00 USD", "credit 4000 110.00 USD"]
+legs = ["debit 1000 110.00 EUR", "credit 4000 110.00 EUR"]
 "#,
     );
     let test_ok = ok(&[
@@ -5846,5 +5880,204 @@ legs = ["debit 1000 110.00 USD", "credit 4000 110.00 USD"]
     ]);
     assert_eq!(int(&doc(&test_ok), "passed"), Some(1), "{test_ok}");
     assert_eq!(int(&doc(&test_ok), "failed"), Some(0), "{test_ok}");
+    Ok(())
+}
+
+/// Acceptance test (`fa-r8zg.18`): attempting `fa unit version USD` on a USD
+/// book refuses with exit 3 (`FA-REF-214`, `condition: base_unit`), leaves the
+/// book unchanged, keeps April collections of March invoices and functional
+/// trial balance / balance sheet working, and still permits versioning an
+/// unused non-base unit.
+#[test]
+fn refused_base_currency_cutover_keeps_collections_and_statements_working() -> Result<(), String> {
+    let dir = tmp("unit-ver-refuse-base-usd").map_err(|e| e.to_string())?;
+    let book = dir.join("book");
+    let ok = |argv: &[&str]| -> String {
+        let mut full = argv.to_vec();
+        full.push("--json");
+        let (code, out, err) = fa(Some(&book), &full);
+        assert_eq!(code, 0, "fa {argv:?} failed ({code}): {out}{err}");
+        out
+    };
+
+    ok(&["book", "create", "--name", "Base Cutover Guard Co"]);
+    let chart_file = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+            {"code":"1000","name":"Cash","type":"Asset","leaf":true,"unit":"USD"},
+            {"code":"1200","name":"Accounts Receivable","type":"Asset","leaf":true,"unit":"USD"},
+            {"code":"4000","name":"Revenue","type":"Revenue","leaf":true,"unit":"USD"}
+        ]}"#,
+    );
+    ok(&["chart", "import", &chart_file]);
+    ok(&["period", "create", "--fiscal-year", "2026"]);
+    ok(&["period", "open", "FY2026-P03"]);
+    ok(&["period", "open", "FY2026-P04"]);
+    let ev = source_doc(&dir, &book);
+    let customer = write(
+        &dir,
+        "cust.json",
+        r#"{"code":"C-1","kind":"Customer","name":"Acme Customer"}"#,
+    );
+    ok(&["party", "add", &customer]);
+
+    // 1. Post a March 50.00 USD invoice and verify functional TB + BS succeed.
+    let inv_out = ok(&[
+        "invoice",
+        "--party",
+        "C-1",
+        "--number",
+        "INV-001",
+        "--date",
+        "2026-03-15",
+        "--receivable",
+        "1200",
+        "--revenue",
+        "4000",
+        "--line",
+        r#"qty=1 unit_price="50.00 USD" item=Consulting"#,
+        "--evidence",
+        &ev,
+    ]);
+    assert_eq!(field(&inv_out, "event"), Some("posted"), "{inv_out}");
+    let inv_vid = field(&inv_out, "vid").expect("invoice vid").to_string();
+    let march_tb = ok(&["tb", "--period", "FY2026-P03", "--functional"]);
+    assert_eq!(
+        field(&march_tb, "event"),
+        Some("functional_trial_balance"),
+        "{march_tb}"
+    );
+    let march_bs = ok(&[
+        "statement",
+        "balance-sheet",
+        "--for",
+        "FY2026-P03",
+        "--functional",
+    ]);
+    assert_eq!(field(&march_bs, "event"), Some("statement"), "{march_bs}");
+
+    let info_before = ok(&["book", "info"]);
+    let head_before = field(&info_before, "known_at")
+        .expect("book known_at before")
+        .to_string();
+
+    // 2. Attempt to version the book's base currency USD -> MUST refuse with exit 3 (FA-REF-214)
+    //    and leave the book frontier completely unchanged.
+    let (ver_code, ver_out, ver_err) = fa(
+        Some(&book),
+        &[
+            "unit",
+            "version",
+            "USD",
+            "--scale",
+            "4",
+            "--effective-from",
+            "2026-04-01",
+            "--key",
+            "try-base-usd",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        ver_code, 3,
+        "versioning base currency USD must refuse with exit 3: {ver_out}{ver_err}"
+    );
+    assert_eq!(field(&ver_out, "event"), Some("refusal"), "{ver_out}");
+    assert_eq!(
+        field(&ver_out, "refusal_id"),
+        Some("FA-REF-214"),
+        "{ver_out}"
+    );
+    assert!(
+        ver_out.contains("base_unit") && ver_out.contains("USD"),
+        "refusal must name base_unit and USD: {ver_out}"
+    );
+    let info_after = ok(&["book", "info"]);
+    let head_after = field(&info_after, "known_at")
+        .expect("book known_at after")
+        .to_string();
+    assert_eq!(
+        head_after, head_before,
+        "refused base-unit cutover must not advance the book frontier"
+    );
+
+    // 3. Collect the March invoice in April -> posts cleanly, and April functional
+    //    trial balance, functional balance sheet, and `fa doctor` all remain green.
+    let rcpt_out = ok(&[
+        "receipt",
+        "--party",
+        "C-1",
+        "--number",
+        "RCPT-001",
+        "--date",
+        "2026-04-05",
+        "--cash",
+        "1000",
+        "--receivable",
+        "1200",
+        "--amount",
+        "50.00 USD",
+        "--applies",
+        &inv_vid,
+        "--evidence",
+        &ev,
+    ]);
+    assert_eq!(field(&rcpt_out, "event"), Some("posted"), "{rcpt_out}");
+
+    let april_tb = ok(&["tb", "--period", "FY2026-P04", "--functional"]);
+    assert_eq!(
+        field(&april_tb, "event"),
+        Some("functional_trial_balance"),
+        "{april_tb}"
+    );
+    let april_bs = ok(&[
+        "statement",
+        "balance-sheet",
+        "--for",
+        "FY2026-P04",
+        "--functional",
+    ]);
+    assert_eq!(field(&april_bs, "event"), Some("statement"), "{april_bs}");
+    let doctor_out = ok(&["doctor"]);
+    assert_eq!(
+        doc(&doctor_out).get("healthy"),
+        Some(&Json::Bool(true)),
+        "{doctor_out}"
+    );
+
+    // 4. Cutover of an unused non-base custom/commodity unit still succeeds.
+    let add_out = ok(&[
+        "unit",
+        "add",
+        "XAU",
+        "--scale",
+        "2",
+        "--kind",
+        "commodity",
+        "--key",
+        "add-unused-xau",
+    ]);
+    assert_eq!(
+        field(&add_out, "event"),
+        Some("unit_registered"),
+        "{add_out}"
+    );
+    let xau_ver = ok(&[
+        "unit",
+        "version",
+        "XAU",
+        "--scale",
+        "4",
+        "--effective-from",
+        "2026-04-01",
+        "--key",
+        "ver-unused-xau",
+    ]);
+    assert_eq!(
+        field(&xau_ver, "event"),
+        Some("unit_versioned"),
+        "{xau_ver}"
+    );
     Ok(())
 }

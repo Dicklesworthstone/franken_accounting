@@ -130,6 +130,8 @@ fn closing_checkpoint_cli_rehearses_then_locks_with_original_native_approval() {
             text(&plan, "proposal_digest"),
             "--as",
             "checkpoint-auditor",
+            "--sign-key",
+            &signing_key(&f.book, "checkpoint-auditor"),
         ],
     );
     let mut approved = lock.to_vec();

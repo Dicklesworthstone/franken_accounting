@@ -513,6 +513,8 @@ fn docket_steward_and_migration_controls_round_trip() -> std::io::Result<()> {
         &lock_digest,
         "--as",
         "controller",
+        "--sign-key",
+        &signing_key(&book, "controller"),
         "--json",
     ]);
     let lock_app_vid = field(&lock_app, "approval_vid")
@@ -763,6 +765,8 @@ fn docket_steward_and_migration_controls_round_trip() -> std::io::Result<()> {
         &rel_digest,
         "--as",
         "general_counsel",
+        "--sign-key",
+        &signing_key(&book, "general_counsel"),
         "--json",
     ]);
     let rel_app_vid = field(&rel_app, "approval_vid")
@@ -868,6 +872,8 @@ fn docket_steward_and_migration_controls_round_trip() -> std::io::Result<()> {
             &stage_digest,
             "--as",
             "mig_approver_1",
+            "--sign-key",
+            &signing_key(&book, "mig_approver_1"),
             "--json",
         ]),
         "approval_vid",
@@ -881,6 +887,8 @@ fn docket_steward_and_migration_controls_round_trip() -> std::io::Result<()> {
             &stage_digest,
             "--as",
             "mig_approver_2",
+            "--sign-key",
+            &signing_key(&book, "mig_approver_2"),
             "--json",
         ]),
         "approval_vid",
@@ -929,6 +937,8 @@ fn docket_steward_and_migration_controls_round_trip() -> std::io::Result<()> {
             &fin_digest,
             "--as",
             "fin_approver_1",
+            "--sign-key",
+            &signing_key(&book, "fin_approver_1"),
             "--json",
         ]),
         "approval_vid",
@@ -942,6 +952,8 @@ fn docket_steward_and_migration_controls_round_trip() -> std::io::Result<()> {
             &fin_digest,
             "--as",
             "fin_approver_2",
+            "--sign-key",
+            &signing_key(&book, "fin_approver_2"),
             "--json",
         ]),
         "approval_vid",
@@ -1199,6 +1211,8 @@ fn allocate_and_settle_review_approve_plan_and_commit_workflows() -> std::io::Re
         &alloc_rev_digest,
         "--as",
         "controller",
+        "--sign-key",
+        &signing_key(&book, "controller"),
         "--json",
     ]);
     assert_eq!(field(&alloc_approved, "event"), Some("approved"));
@@ -1264,6 +1278,8 @@ fn allocate_and_settle_review_approve_plan_and_commit_workflows() -> std::io::Re
         &bal_rev_digest,
         "--as",
         "controller",
+        "--sign-key",
+        &signing_key(&book, "controller"),
         "--json",
     ]);
     assert_eq!(field(&bal_approved, "event"), Some("approved"));
@@ -1332,6 +1348,8 @@ fn allocate_and_settle_review_approve_plan_and_commit_workflows() -> std::io::Re
         &settle_rev_digest,
         "--as",
         "controller",
+        "--sign-key",
+        &signing_key(&book, "controller"),
         "--json",
     ]);
     assert_eq!(field(&settle_approved, "event"), Some("approved"));
@@ -5548,3 +5566,6 @@ fn a_scenario_runs_counterfactual_intents_and_diffs_them_without_touching_trunk(
     assert_eq!(doc(&out), certified);
     Ok(())
 }
+
+include!("cli/document_claim.rs");
+include!("cli/typed_dimensions.rs");

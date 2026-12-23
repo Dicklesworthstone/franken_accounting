@@ -141,6 +141,8 @@ fn revision_case_statement_comparison(
                 digest,
                 "--as",
                 "controller",
+                "--sign-key",
+                &signing_key(&book, "controller"),
                 "--json",
             ]),
             "approval_vid",
@@ -252,6 +254,8 @@ fn revision_case_statement_comparison(
             digest,
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
             "--json",
         ]);
         let approval = field(&approved, "approval_vid").unwrap();
@@ -383,6 +387,8 @@ fn revision_case_statement_comparison(
                 &digest,
                 "--as",
                 who,
+                "--sign-key",
+                &signing_key(&book, who),
                 "--json",
             ])),
             "approval_vid",
@@ -772,9 +778,11 @@ fn a_restatement_case_restates_a_closed_period_from_the_cli() -> std::io::Result
         "digest",
     )
     .to_string();
-    let approval = |argv: &[&str]| {
+    let approval = |who: &str, argv: &[&str]| {
+        let key = signing_key(&book, who);
         let mut args = argv.to_vec();
-        args.extend(["approve", "--proposal", digest.as_str(), "--json"]);
+        args.extend(["approve", "--proposal", digest.as_str()]);
+        args.extend(["--sign-key", key.as_str(), "--json"]);
         text(&doc(&ok(&args)), "approval_vid").to_string()
     };
     // An issued Human token holding `approve` approves on the CLI under its
@@ -801,9 +809,9 @@ fn a_restatement_case_restates_a_closed_period_from_the_cli() -> std::io::Result
         "approve",
         "--json",
     ]);
-    let delegate = approval(&["--token", &token]);
-    let controller = approval(&["--as", "controller"]);
-    let auditor = approval(&["--as", "auditor"]);
+    let delegate = approval("delegate", &["--token", &token]);
+    let controller = approval("controller", &["--as", "controller"]);
+    let auditor = approval("auditor", &["--as", "auditor"]);
     let (code, out) = run(&[
         "case",
         "approve",
@@ -950,6 +958,8 @@ fn a_policy_change_retrospective_case_restates_a_closed_period_from_the_cli() ->
         text(&planned, "proposal_digest"),
         "--as",
         "controller",
+        "--sign-key",
+        &signing_key(&book, "controller"),
         "--json",
     ]);
     ok(&[
@@ -1036,6 +1046,8 @@ fn a_policy_change_retrospective_case_restates_a_closed_period_from_the_cli() ->
                 &digest,
                 "--as",
                 who,
+                "--sign-key",
+                &signing_key(&book, who),
                 "--json",
             ])),
             "approval_vid",
@@ -1306,6 +1318,8 @@ fn pcr_case_with_one_approval_is_refused_fa_ref_012() -> std::io::Result<()> {
             &digest,
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
             "--json",
         ])),
         "approval_vid",
@@ -1707,7 +1721,14 @@ fn an_approved_adjustment_posts_into_a_closed_period_from_a_sealed_review() -> s
     let review_digest = text(&reviewed, "review_digest").to_string();
     let proposal_digest = text(&reviewed, "proposal_digest").to_string();
     // The preparer approving its own proposal is refused at posting.
-    let own = doc(&ok(&["approve", "--proposal", &proposal_digest, "--json"]));
+    let own = doc(&ok(&[
+        "approve",
+        "--proposal",
+        &proposal_digest,
+        "--sign-key",
+        &signing_key(&book, "operator"),
+        "--json",
+    ]));
     let own = text(&own, "approval_vid").to_string();
     let (code, out) = run(&[
         "post",
@@ -1744,6 +1765,8 @@ fn an_approved_adjustment_posts_into_a_closed_period_from_a_sealed_review() -> s
         &proposal_digest,
         "--as",
         "independent-reviewer",
+        "--sign-key",
+        &signing_key(&book, "independent-reviewer"),
         "--json",
     ]));
     let approval = text(&approval, "approval_vid").to_string();
@@ -1852,6 +1875,8 @@ fn a_manual_assertion_over_a_sealed_review_meets_the_evidence_minimum_of_the_app
         &proposal_digest,
         "--as",
         "independent-reviewer",
+        "--sign-key",
+        &signing_key(&book, "independent-reviewer"),
         "--json",
     ]));
     let approval = text(&approval, "approval_vid").to_string();
@@ -4153,7 +4178,7 @@ fn sweep_now_expires_due_holds() -> std::io::Result<()> {
         index.through
     };
     let without_tick = book_head(&open());
-    let unswept = doc(&ok(&["sweep", "now", "--json"]));
+    let unswept = doc(&ok(&["sweep", "now", "--no-tick", "--json"]));
     assert_eq!(int(&unswept, "index_through"), Some(0));
     assert_eq!(index_source(), None);
     assert_eq!(book_head(&open()), without_tick);
@@ -4220,7 +4245,7 @@ fn sweep_now_expires_due_holds() -> std::io::Result<()> {
     assert_eq!(book_head(&open()), head_before);
 
     // The index publication follows the source frontier it folded.
-    let swept = doc(&ok(&["sweep", "now", "--json"]));
+    let swept = doc(&ok(&["sweep", "now", "--no-tick", "--json"]));
     assert_eq!(int(&swept, "expired"), Some(2));
     assert_eq!(int(&swept, "expiry_batches"), Some(1));
     assert_eq!(int(&swept, "reversals_minted"), Some(0));
@@ -4229,7 +4254,7 @@ fn sweep_now_expires_due_holds() -> std::io::Result<()> {
     let published = book_head(&open());
     assert!(indexed < published);
     assert_eq!(int(&swept, "index_through"), Some(i128::from(indexed.0)));
-    let idle = doc(&ok(&["sweep", "now", "--json"]));
+    let idle = doc(&ok(&["sweep", "now", "--no-tick", "--json"]));
     assert_eq!(int(&idle, "expiry_batches"), Some(0));
     assert_eq!(int(&idle, "index_through"), Some(i128::from(indexed.0)));
     assert_eq!(book_head(&open()), published);
@@ -4242,7 +4267,7 @@ fn sweep_now_expires_due_holds() -> std::io::Result<()> {
     // Advance time to April 1 UTC and sweep the due scheduled reversal via
     // `fa schedule sweep`.
     tick(APRIL_NS);
-    let swept_rev = doc(&ok(&["schedule", "sweep", "--json"]));
+    let swept_rev = doc(&ok(&["schedule", "sweep", "--no-tick", "--json"]));
     assert_eq!(int(&swept_rev, "expired"), Some(0));
     assert_eq!(int(&swept_rev, "reversals_minted"), Some(1));
     assert_eq!(int(&swept_rev, "reversal_batches"), Some(1));

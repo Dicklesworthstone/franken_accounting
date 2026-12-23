@@ -36,6 +36,43 @@ fn forwarded(fixture: &Fixture, bytes: Vec<u8>) -> (u8, Vec<Json>) {
     (status, events(&captured.stdout))
 }
 
+/// The group on a real process's stdin, signed with `who`'s registered key.
+fn piped(fixture: &Fixture, who: &str, bytes: &[u8]) -> (i32, Vec<Json>) {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .arg("--book")
+        .arg(&fixture.book)
+        .args([
+            "approve",
+            "--proposals",
+            "-",
+            "--as",
+            who,
+            "--sign-key",
+            &signing_key(&fixture.book, who),
+            "--json",
+        ])
+        .env_remove("FA_BOOK")
+        .env_remove("FA_TOKEN")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(bytes).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        !output.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (
+        output.status.code().unwrap(),
+        events(std::str::from_utf8(&output.stdout).unwrap()),
+    )
+}
+
 #[test]
 fn approval_groups_preserve_order_retry_identity_and_independent_reviewers() {
     let fixture = Fixture::quickbooks();
@@ -45,6 +82,7 @@ fn approval_groups_preserve_order_retry_identity_and_independent_reviewers() {
     assert_eq!(requested.len(), 2);
     requested.reverse();
     let input = group(&requested);
+    let first_key = signing_key(&fixture.book, "group-reviewer-one");
     let before = head(&fixture.book);
     let (status, first) = run_events(
         &fixture.book,
@@ -54,6 +92,8 @@ fn approval_groups_preserve_order_retry_identity_and_independent_reviewers() {
             &input,
             "--as",
             "group-reviewer-one",
+            "--sign-key",
+            &first_key,
         ],
     );
     assert_eq!(status, 0, "{first:?}");
@@ -76,6 +116,8 @@ fn approval_groups_preserve_order_retry_identity_and_independent_reviewers() {
             &input,
             "--as",
             "group-reviewer-one",
+            "--sign-key",
+            &first_key,
         ],
     );
     assert_eq!(status, 0);
@@ -121,6 +163,8 @@ fn approval_groups_preserve_order_retry_identity_and_independent_reviewers() {
             &input,
             "--as",
             "group-reviewer-two",
+            "--sign-key",
+            &signing_key(&fixture.book, "group-reviewer-two"),
         ],
     );
     assert_eq!(status, 0);
@@ -176,7 +220,16 @@ fn approval_groups_prevalidate_every_member_and_bound_forwarded_input() {
         assert_eq!(output.len(), 1);
         assert_eq!(head(&fixture.book), before);
     }
-    let (status, output) = forwarded(&fixture, input.into_bytes());
+    // A daemon holds no approver's key, so even a valid forwarded group
+    // records nothing; the approver signs it in its own process.
+    let (status, output) = forwarded(&fixture, input.clone().into_bytes());
+    assert_eq!(status, 7, "{output:?}");
+    assert_eq!(output.len(), 1);
+    assert_eq!(text(data(&output[0]), "refusal_id"), "FA-REF-205");
+    assert_eq!(head(&fixture.book), before);
+    let _ = signing_key(&fixture.book, "operator");
+    let before = head(&fixture.book);
+    let (status, output) = piped(&fixture, "operator", input.as_bytes());
     assert_eq!(status, 0, "{output:?}");
     assert_eq!(output.len(), 1);
     assert_eq!(text(&output[0], "event"), "approved");
@@ -185,39 +238,14 @@ fn approval_groups_prevalidate_every_member_and_bound_forwarded_input() {
 
 #[test]
 fn approval_groups_read_real_process_stdin_at_the_exact_byte_limit() {
-    use std::io::Write;
-    use std::process::Stdio;
     let fixture = Fixture::quickbooks();
     let prepared = fixture.prepare();
     let mut input = group(&digests(&prepared)).into_bytes();
     input.resize(1024 * 1024, b' ');
+    let _ = signing_key(&fixture.book, "process-stdin-reviewer");
     let before = head(&fixture.book);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_fa"))
-        .arg("--book")
-        .arg(&fixture.book)
-        .args([
-            "approve",
-            "--proposals",
-            "-",
-            "--as",
-            "process-stdin-reviewer",
-            "--json",
-        ])
-        .env_remove("FA_BOOK")
-        .env_remove("FA_TOKEN")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child.stdin.take().unwrap().write_all(&input).unwrap();
-    let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let output = events(std::str::from_utf8(&output.stdout).unwrap());
+    let (status, output) = piped(&fixture, "process-stdin-reviewer", &input);
+    assert_eq!(status, 0, "{output:?}");
     assert_eq!(output.len(), 2);
     assert!(
         output
@@ -236,8 +264,9 @@ fn approval_groups_record_and_retry_more_than_a_thousand_native_members() {
         .map(|index| format!("{index:064x}"))
         .collect::<Vec<_>>();
     let input = group(&requested).into_bytes();
+    let _ = signing_key(&fixture.book, "operator");
     let before = head(&fixture.book);
-    let (status, first) = forwarded(&fixture, input.clone());
+    let (status, first) = piped(&fixture, "operator", &input);
     assert_eq!(status, 0, "{first:?}");
     assert_eq!(first.len(), 1105);
     assert_eq!(head(&fixture.book), before + 1105);
@@ -249,7 +278,7 @@ fn approval_groups_record_and_retry_more_than_a_thousand_native_members() {
             before + index as i128 + 1
         );
     }
-    let (status, retry) = forwarded(&fixture, input);
+    let (status, retry) = piped(&fixture, "operator", &input);
     assert_eq!(status, 0, "{retry:?}");
     assert_eq!(retry.len(), 1105);
     assert_eq!(head(&fixture.book), before + 1105);
@@ -278,6 +307,7 @@ fn approval_groups_recheck_current_authority_between_members_and_before_retry() 
     let prepared = fixture.prepare();
     let requested = digests(&prepared);
     let input = group(&requested);
+    let reviewer_key = signing_key(&fixture.book, "expiry-reviewer");
     let mut book = fixture.open();
     let issuer = Capability::embedded(
         fa_model::principal_vid("approval-group-issuer"),
@@ -326,7 +356,10 @@ fn approval_groups_recheck_current_authority_between_members_and_before_retry() 
         );
         (status, events(&captured.stdout))
     };
-    let (status, output) = execute(Stdin::Forwarded(input.as_bytes().to_vec()), None);
+    let (status, output) = execute(
+        Stdin::Forwarded(input.as_bytes().to_vec()),
+        Some(&reviewer_key),
+    );
     assert_eq!(status, 7, "{output:?}");
     assert_eq!(
         output.len(),
@@ -349,6 +382,7 @@ fn approval_groups_recheck_current_authority_between_members_and_before_retry() 
     }
     for sign_key in [
         None,
+        Some(reviewer_key.as_str()),
         Some(missing_key.to_str().unwrap()),
         Some(malformed_key.as_str()),
     ] {
@@ -387,6 +421,8 @@ fn approval_groups_preserve_legacy_last_value_and_native_signing_requirements() 
             &requested[1],
             "--as",
             "legacy-reviewer",
+            "--sign-key",
+            &signing_key(&fixture.book, "legacy-reviewer"),
         ],
     );
     assert_eq!(status, 0);
@@ -521,6 +557,8 @@ fn approval_groups_bind_each_signed_proposal_and_check_current_keys_on_retry() {
             &input,
             "--as",
             "signed-group-second-reviewer",
+            "--sign-key",
+            &signing_key(&fixture.book, "signed-group-second-reviewer"),
         ],
     );
     assert_eq!(status, 0, "{independent:?}");
@@ -628,8 +666,11 @@ fn approval_groups_bind_each_signed_proposal_and_check_current_keys_on_retry() {
     assert!(report.verified(), "{:?}", report.checks);
     assert!(report.receipt.is_some());
     let summary = report.summary.approvals.expect("signed approval section");
-    assert_eq!(summary.signed, 2);
-    assert_eq!(summary.key_records, 2);
+    // Two reviewers each signed both entries, and two more signed the
+    // finalization. The first reviewer's chain has two generations, each of
+    // the others' one.
+    assert_eq!(summary.signed, 6);
+    assert_eq!(summary.key_records, 5);
     for approval in &approvals {
         let identity = text(data(approval), "approval_vid");
         let checked = report

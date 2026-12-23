@@ -1,5 +1,9 @@
 #![allow(dead_code, unused_imports)]
 
+mod signing_key;
+
+pub use signing_key::signing_key;
+
 pub use std::collections::BTreeSet;
 pub use std::path::{Path, PathBuf};
 pub use std::process::Command;

@@ -69,7 +69,16 @@ fn activate_source(book: &Path, dir: &Path, version: u32, from: &str, source: &s
         text(
             &doc(&ok(
                 book,
-                &["approve", "--proposal", proposal, "--as", who, "--json"],
+                &[
+                    "approve",
+                    "--proposal",
+                    proposal,
+                    "--as",
+                    who,
+                    "--sign-key",
+                    &signing_key(book, who),
+                    "--json",
+                ],
             )),
             "approval_vid",
         )

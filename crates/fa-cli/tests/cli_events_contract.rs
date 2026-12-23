@@ -438,6 +438,50 @@ fn verbs_toml_is_the_single_verb_registry_and_the_binary_agrees() -> std::io::Re
     let (code, _, err) = fa(None, &["explain", "balance", "1000", "--perod", "P"]);
     assert_eq!(code, 2);
     assert!(err.contains("--period"), "{err}");
+    // The parser refuses a flag no verb registers, so a handler that reads one
+    // is finished code nobody can reach (`fa asset dispose --fraction` was).
+    let unregistered = |source: &str| -> (usize, Vec<String>) {
+        let source: String = source.split_whitespace().collect();
+        let read: Vec<&str> = [".flag(\"", ".flag_all(\"", ".switch(\"", ".require(\""]
+            .iter()
+            .flat_map(|reader| source.split(reader).skip(1))
+            .filter_map(|rest| rest.split('"').next())
+            .filter(|flag| flag.starts_with("--"))
+            .collect();
+        let missing = read
+            .iter()
+            .filter(|&&flag| {
+                !(reg.global.flags.iter().any(|f| f == flag)
+                    || reg.global.switches.iter().any(|f| f == flag)
+                    || reg.verbs.iter().any(|v| v.accepts(flag)))
+            })
+            .map(|flag| (*flag).to_string())
+            .collect();
+        (read.len(), missing)
+    };
+    assert_eq!(
+        unregistered("args\n    .require(\"--no-such-flag\", \"N\")?; args.flag(\"--period\")"),
+        (2, vec!["--no-such-flag".to_string()])
+    );
+    let mut reads = 0;
+    let mut dirs = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+    while let Some(dir) = dirs.pop() {
+        for item in std::fs::read_dir(dir)? {
+            let path = item?.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let (read, missing) = unregistered(&std::fs::read_to_string(&path)?);
+                assert!(
+                    missing.is_empty(),
+                    "{} reads flags verbs.toml does not register: {missing:?}",
+                    path.display()
+                );
+                reads += read;
+            }
+        }
+    }
+    assert!(reads >= 1_000, "the scan is not vacuous: {reads}");
     // Unknown verbs are corrected against verbs and aliases.
     let (code, out, _) = fa(None, &["trial-balanse", "--json"]);
     assert_eq!(code, 2, "{out}");
@@ -1169,7 +1213,12 @@ fn three_way_matching_records_bound_access_before_delivery_and_preserves_replay(
     Ok(())
 }
 
-fn exercise_retention_events(dir: &Path, invoice: &str, run: &mut impl FnMut(&[&str]) -> String) {
+fn exercise_retention_events(
+    dir: &Path,
+    book: &Path,
+    invoice: &str,
+    run: &mut impl FnMut(&[&str]) -> String,
+) {
     let authority_file = write(
         dir,
         "retention-authority.txt",
@@ -1213,6 +1262,8 @@ fn exercise_retention_events(dir: &Path, invoice: &str, run: &mut impl FnMut(&[&
         proposal,
         "--as",
         "controller",
+        "--sign-key",
+        &signing_key(book, "controller"),
     ]));
     let second = doc(&run(&[
         "approve",
@@ -1220,6 +1271,8 @@ fn exercise_retention_events(dir: &Path, invoice: &str, run: &mut impl FnMut(&[&
         proposal,
         "--as",
         "auditor",
+        "--sign-key",
+        &signing_key(book, "auditor"),
     ]));
     run(&[
         "document",
@@ -1302,6 +1355,8 @@ fn exercise_retention_events(dir: &Path, invoice: &str, run: &mut impl FnMut(&[&
         ext_prop,
         "--as",
         "controller",
+        "--sign-key",
+        &signing_key(book, "controller"),
     ]));
     let ext_a2 = doc(&run(&[
         "approve",
@@ -1309,6 +1364,8 @@ fn exercise_retention_events(dir: &Path, invoice: &str, run: &mut impl FnMut(&[&
         ext_prop,
         "--as",
         "auditor",
+        "--sign-key",
+        &signing_key(book, "auditor"),
     ]));
     run(&[
         "document",
@@ -1344,7 +1401,7 @@ fn exercise_retention_events(dir: &Path, invoice: &str, run: &mut impl FnMut(&[&
 
 // Only a reviewed close whose terminal task depends on both issued statements
 // can replay a package. Keep the standalone year-end close as a separate run.
-fn check_statement_package(dir: &std::path::Path, run: &mut impl FnMut(&[&str]) -> String) {
+fn check_statement_package(dir: &Path, book: &Path, run: &mut impl FnMut(&[&str]) -> String) {
     let period = "FY2026-P11";
     let certificate = |out: String| {
         let line = out
@@ -1375,6 +1432,8 @@ fn check_statement_package(dir: &std::path::Path, run: &mut impl FnMut(&[&str]) 
             text(&plan, "proposal_digest"),
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(book, "controller"),
         ]));
         run(&[
             "statement",
@@ -1581,12 +1640,28 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     let wp_digest = text(&doc(&wp_plan_out), "proposal_digest").to_string();
     let (code, wp_app1) = run(
         true,
-        &["approve", "--proposal", &wp_digest, "--as", "controller"],
+        &[
+            "approve",
+            "--proposal",
+            &wp_digest,
+            "--as",
+            "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
+        ],
     );
     assert_eq!(code, 0, "{wp_app1}");
     let (code, wp_app2) = run(
         true,
-        &["approve", "--proposal", &wp_digest, "--as", "auditor"],
+        &[
+            "approve",
+            "--proposal",
+            &wp_digest,
+            "--as",
+            "auditor",
+            "--sign-key",
+            &signing_key(&book, "auditor"),
+        ],
     );
     assert_eq!(code, 0, "{wp_app2}");
     let wp_v1 = text(&doc(&wp_app1), "approval_vid").to_string();
@@ -2398,7 +2473,9 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
             "projections",
             "periods",
             "schedules",
+            "assets",
             "accumulator",
+            "documents",
             "open-items",
             "availability",
             "usage",
@@ -2419,6 +2496,8 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     );
     for event in [
         "projections_verified",
+        "assets_verified",
+        "documents_verified",
         "registers_verified",
         "functional_registers_verified",
         "retention_verified",
@@ -2906,7 +2985,15 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     assert_eq!(code, 0, "{out}");
     let (code, out) = run(
         true,
-        &["approve", "--proposal", &issue_digest, "--as", "controller"],
+        &[
+            "approve",
+            "--proposal",
+            &issue_digest,
+            "--as",
+            "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
+        ],
     );
     assert_eq!(code, 0, "{out}");
     let issue_approval = field(&out, "approval_vid").unwrap_or_default().to_string();
@@ -3059,7 +3146,18 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     assert_eq!(arr(&manifest, "entries").len(), 1, "{out}");
     let digest = text(&manifest, "digest").to_string();
     let mut approval = |who: &str| {
-        let (code, out) = run(true, &["approve", "--proposal", &digest, "--as", who]);
+        let (code, out) = run(
+            true,
+            &[
+                "approve",
+                "--proposal",
+                &digest,
+                "--as",
+                who,
+                "--sign-key",
+                &signing_key(&book, who),
+            ],
+        );
         assert_eq!(code, 0, "{out}");
         text(&doc(&out), "approval_vid").to_string()
     };
@@ -3172,7 +3270,15 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     let mut approve_adjustment = |who: &str| {
         let (code, out) = run(
             true,
-            &["approve", "--proposal", &adjustment_digest, "--as", who],
+            &[
+                "approve",
+                "--proposal",
+                &adjustment_digest,
+                "--as",
+                who,
+                "--sign-key",
+                &signing_key(&book, who),
+            ],
         );
         assert_eq!(code, 0, "{out}");
         text(&doc(&out), "approval_vid").to_string()
@@ -3831,7 +3937,15 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         .to_string();
     let (code, out) = run(
         true,
-        &["approve", "--proposal", &digest, "--as", "controller"],
+        &[
+            "approve",
+            "--proposal",
+            &digest,
+            "--as",
+            "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
+        ],
     );
     assert_eq!(code, 0, "{out}");
     let approval = field(&out, "approval_vid").unwrap_or_default().to_string();
@@ -3898,7 +4012,15 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     let cp_digest = field(&cp_out, "proposal_digest")
         .unwrap_or_default()
         .to_string();
-    let (_, cp_app_out) = run2(&["approve", "--proposal", &cp_digest, "--as", "controller"]);
+    let (_, cp_app_out) = run2(&[
+        "approve",
+        "--proposal",
+        &cp_digest,
+        "--as",
+        "controller",
+        "--sign-key",
+        &signing_key(&book2, "controller"),
+    ]);
     let cp_app = field(&cp_app_out, "approval_vid")
         .unwrap_or_default()
         .to_string();
@@ -3924,7 +4046,15 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     let lp_digest = field(&lp_out, "proposal_digest")
         .unwrap_or_default()
         .to_string();
-    let (_, lp_app_out) = run2(&["approve", "--proposal", &lp_digest, "--as", "controller"]);
+    let (_, lp_app_out) = run2(&[
+        "approve",
+        "--proposal",
+        &lp_digest,
+        "--as",
+        "controller",
+        "--sign-key",
+        &signing_key(&book2, "controller"),
+    ]);
     let lp_app = field(&lp_app_out, "approval_vid")
         .unwrap_or_default()
         .to_string();
@@ -4056,6 +4186,8 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         &cash_digest,
         "--as",
         "cash-approver-a",
+        "--sign-key",
+        &signing_key(&book2, "cash-approver-a"),
     ]);
     let (_, cash_second) = run2(&[
         "approve",
@@ -4063,6 +4195,8 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         &cash_digest,
         "--as",
         "cash-approver-b",
+        "--sign-key",
+        &signing_key(&book2, "cash-approver-b"),
     ]);
     run2(&[
         "cash-policy",
@@ -4309,6 +4443,8 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         &rel_digest,
         "--as",
         "general_counsel",
+        "--sign-key",
+        &signing_key(&book2, "general_counsel"),
     ]);
     let rel_app = field(&rel_app_out, "approval_vid")
         .unwrap_or_default()
@@ -4483,6 +4619,8 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         &rule_proposal,
         "--as",
         "rule-approver-a",
+        "--sign-key",
+        &signing_key(&book2, "rule-approver-a"),
     ]);
     let (_, second) = run2(&[
         "approve",
@@ -4490,6 +4628,8 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         &rule_proposal,
         "--as",
         "rule-approver-b",
+        "--sign-key",
+        &signing_key(&book2, "rule-approver-b"),
     ]);
     let event_keys = fa::BookKeys::load(&book2.join("book.keys")).unwrap();
     let event_head = || {
@@ -4645,6 +4785,8 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         &restate_digest,
         "--as",
         "ev-restate-approver-1",
+        "--sign-key",
+        &signing_key(&book2, "ev-restate-approver-1"),
         "--grant",
         "approve",
     ]);
@@ -4654,6 +4796,8 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
         &restate_digest,
         "--as",
         "ev-restate-approver-2",
+        "--sign-key",
+        &signing_key(&book2, "ev-restate-approver-2"),
         "--grant",
         "approve",
     ]);
@@ -4803,7 +4947,7 @@ fn every_declared_event_is_emitted_by_the_binary() -> std::io::Result<()> {
     run3(&["chart", "import", &chart3]);
     run3(&["period", "create", "--fiscal-year", "2026"]);
     run3(&["period", "open", "FY2026-P11"]);
-    check_statement_package(&dir, &mut run3);
+    check_statement_package(&dir, &book3, &mut run3);
     run3(&["period", "open", "FY2026-P12"]);
     run3(&["period", "open", "FY2026-CLOSE"]);
     let workpaper = write(
@@ -5099,6 +5243,8 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
             &chunk_digest,
             "--as",
             "legacy-event-reviewer-one",
+            "--sign-key",
+            &signing_key(&book4, "legacy-event-reviewer-one"),
         ],
         0,
     ));
@@ -5109,6 +5255,8 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
             &chunk_digest,
             "--as",
             "legacy-event-reviewer-two",
+            "--sign-key",
+            &signing_key(&book4, "legacy-event-reviewer-two"),
         ],
         0,
     ));
@@ -5683,6 +5831,8 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
         text(&planned, "proposal_digest"),
         "--as",
         "controller",
+        "--sign-key",
+        &signing_key(&feed_book, "controller"),
     ]);
     run_feed(&[
         "schedule",
@@ -5993,6 +6143,8 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
         &proposal,
         "--as",
         "layout-reviewer-a",
+        "--sign-key",
+        &signing_key(&layout, "layout-reviewer-a"),
     ]);
     let second = run_layout(&[
         "approve",
@@ -6000,6 +6152,8 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
         &proposal,
         "--as",
         "layout-reviewer-b",
+        "--sign-key",
+        &signing_key(&layout, "layout-reviewer-b"),
     ]);
     let first = field(&first, "approval_vid").unwrap().to_string();
     let second = field(&second, "approval_vid").unwrap().to_string();
@@ -6074,7 +6228,7 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
     assert_eq!(int(&complete, "matched_count"), Some(1));
     assert_eq!(int(&complete, "exception_count"), Some(0));
 
-    exercise_retention_events(&dir, &invoice, &mut run_matching);
+    exercise_retention_events(&dir, &matching_book, &invoice, &mut run_matching);
 
     // The layout book has posted activity. Compare it to its adjustment layer
     // at the same reporting period using the retained parent anchor.
@@ -6193,6 +6347,41 @@ robot-opening,2025-12-20,Legacy Equity,,125.50,USD,Equity source,2025-12-20T12:3
             key,
         ]
     };
+    // An account limit changes only with someone else's approval.
+    let limit = doc(&run_assets(&[
+        "chart",
+        "limit",
+        "set",
+        "1500",
+        "--lower",
+        "0.00",
+        "--reason",
+        "equipment never carries a credit balance",
+        "--review-only",
+    ]));
+    let limit_approval = doc(&run_assets(&[
+        "approve",
+        "--review",
+        text(&limit, "bytes"),
+        "--digest",
+        text(&limit, "review_digest"),
+        "--as",
+        "controller",
+        "--sign-key",
+        &signing_key(&assets_book, "controller"),
+    ]));
+    run_assets(&[
+        "chart",
+        "limit",
+        "set",
+        "--review",
+        text(&limit, "bytes"),
+        "--digest",
+        text(&limit, "review_digest"),
+        "--approval",
+        text(&limit_approval, "approval_vid"),
+    ]);
+    run_assets(&["chart", "limit", "show", "1500"]);
     let shares = lot_policy("1400", "events-lot-policy");
     run_assets(&[&shares[..], &["--review-only"][..]].concat());
     run_assets(&shares);
@@ -6978,7 +7167,11 @@ fn refusal_catalog_fixes_name_only_registered_commands() {
             let after = tokens.get(i + 2).map_or("", String::as_str);
             // An alias that expands to a verb and its subcommand (`fa hold`
             // is `fa document hold`) leaves no subcommand to check.
-            let (name, sub) = match reg.alias(next).map(|a| a.expands.as_slice()) {
+            // An alias may take two words itself (`fa sweep now`).
+            let alias = reg
+                .alias(&format!("{next} {after}"))
+                .or_else(|| reg.alias(next));
+            let (name, sub) = match alias.map(|a| a.expands.as_slice()) {
                 Some([verb]) => (verb.as_str(), after),
                 Some([verb, ..]) => (verb.as_str(), ""),
                 Some([]) | None => (next, after),

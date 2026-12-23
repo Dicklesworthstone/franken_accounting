@@ -5950,3 +5950,293 @@ fn rule_landed_cost_and_excise_evaluate_backtest_and_capitalize_into_drafts() {
         err.render()
     );
 }
+
+/// One EUR invoice, posted to `coded` and followed to its settlement. Both
+/// receivables carry an item-revaluation route.
+struct ForeignInvoice {
+    f: Fixture,
+    invoice: String,
+}
+
+impl ForeignInvoice {
+    fn post(coded: &str) -> Self {
+        let f = Fixture::new();
+        let chart = f.file(
+            "reclass-chart.json",
+            r#"{"accounts":[{"code":"1210","name":"EUR Receivable, export","type":"Asset","unit":"EUR"},{"code":"1290","name":"Receivable valuation","type":"Asset","unit":"USD"},{"code":"1291","name":"Export receivable valuation","type":"Asset","unit":"USD"},{"code":"3900","name":"FX conversion","type":"Equity","unit":"any-currency"},{"code":"4700","name":"Unrealized FX","type":"Revenue","unit":"USD"},{"code":"4900","name":"Realized FX","type":"Revenue","unit":"USD"}]}"#,
+        );
+        ok(&f.book, &["chart", "import", &chart]);
+        ok(&f.book, &["period", "open", "FY2026-P04"]);
+        ok(&f.book, &["period", "open", "FY2026-P05"]);
+        let party = f.file(
+            "customer.json",
+            r#"{"code":"CUST","kind":"Customer","name":"Foreign customer"}"#,
+        );
+        ok(&f.book, &["party", "add", &party]);
+        ok(
+            &f.book,
+            &[
+                "fx",
+                "routes",
+                "set",
+                "--route",
+                "1200:1290:4700",
+                "--route",
+                "1210:1291:4700",
+                "--effective-from",
+                "2026-01-01",
+                "--key",
+                "receivable-routes",
+                "--yes",
+            ],
+        );
+        let spot = f.rate("spot", "spot_close", "2026-03-05", "11", "10", "HalfEven");
+        let path = f.file(
+            "invoice.json",
+            &format!(
+                r#"{{"effective_date":"2026-03-05","idempotency_key":"invoice","legs":[{{"side":"debit","account":"{coded}","party":"CUST","amount":"100.00 EUR"}},{{"side":"credit","account":"4000","amount":"100.00 EUR"}}],"fx":{{"law":"SpotClose","rates":["D:{}"]}}}}"#,
+                text(data(&spot), "oid"),
+            ),
+        );
+        let invoice = text(data(&f.post(&path)), "vid").to_string();
+        Self { f, invoice }
+    }
+
+    /// Revalue `account`'s open items at `num`/10 USD per EUR.
+    fn revalue(&self, account: &str, period: &str, closing: &str, num: &str) -> Json {
+        let name = format!("closing-{account}-{closing}");
+        let rate = self
+            .f
+            .rate(&name, "period_close", closing, num, "10", "HalfEven");
+        let review = ok(
+            &self.f.book,
+            &[
+                "fx",
+                "revalue",
+                "--period",
+                period,
+                "--account",
+                account,
+                "--rate",
+                &format!("D:{}", text(data(&rate), "oid")),
+                "--key",
+                &name,
+                "--allocate-open-items",
+                "--review-only",
+            ],
+        );
+        if text(&review, "event") == "fx_revaluation_reviewed" {
+            ok(
+                &self.f.book,
+                &[
+                    "fx",
+                    "revalue",
+                    "--review",
+                    text(data(&review), "bytes"),
+                    "--digest",
+                    text(data(&review), "review_digest"),
+                    "--yes",
+                ],
+            );
+        }
+        review
+    }
+
+    /// Collect the whole invoice at 1.40 USD per EUR on 5 May.
+    fn settle(&self, account: &str, item: &str) {
+        let rate = self
+            .f
+            .rate("cash", "settlement", "2026-05-05", "14", "10", "HalfEven");
+        ok(
+            &self.f.book,
+            &[
+                "receipt",
+                "--party",
+                "CUST",
+                "--number",
+                "collected",
+                "--date",
+                "2026-05-05",
+                "--cash",
+                "1100",
+                "--receivable",
+                account,
+                "--amount",
+                "140.00 USD",
+                "--applies",
+                &format!("{item}=100.00 EUR"),
+                "--fx-rate",
+                &format!("D:{}", text(data(&rate), "oid")),
+                "--fx-law",
+                "SettlementAllocatedCarrying",
+                "--conversion",
+                "3900",
+                "--realized-fx",
+                "4900",
+                "--evidence",
+                &self.f.evidence,
+                "--yes",
+            ],
+        );
+    }
+
+    /// Functional net per account, leaving out accounts at zero.
+    fn balances(&self, day: &str) -> BTreeMap<String, String> {
+        let report = ok(&self.f.book, &["tb", "--functional", "--as-of", day]);
+        functional_nets(&report)
+            .into_iter()
+            .filter(|(_, net)| *net != "0.00 USD")
+            .map(|(account, net)| (account.to_string(), net.to_string()))
+            .collect()
+    }
+}
+
+/// An invoice coded to the wrong receivable, revalued at month end and then
+/// moved, ends where an invoice coded correctly from the start ends: in every
+/// account, at every later revaluation and in the realized result
+/// (`fa-r8zg.27`).
+#[test]
+fn foreign_reclass_then_settlement_matches_correct_original_coding() {
+    let right = ForeignInvoice::post("1210");
+    let moved = ForeignInvoice::post("1200");
+    right.revalue("1210", "FY2026-P03", "2026-03-31", "12");
+    moved.revalue("1200", "FY2026-P03", "2026-03-31", "12");
+    assert_eq!(
+        moved.balances("2026-03-31"),
+        BTreeMap::from([
+            ("1200".into(), "110.00 USD".into()),
+            ("1290".into(), "10.00 USD".into()),
+            ("4000".into(), "-110.00 USD".into()),
+            ("4700".into(), "-10.00 USD".into()),
+        ]),
+    );
+
+    let book = &moved.f.book;
+    let reclass = |extra: &[&str]| {
+        let mut args = vec![
+            "reclass",
+            &moved.invoice,
+            "--from",
+            "1200",
+            "--to",
+            "1210",
+            "--amount",
+            "100.00 EUR",
+            "--reason",
+            "WrongAccount",
+            "--effective",
+            "2026-04-02",
+        ];
+        args.extend(extra);
+        run(book, &args, None)
+    };
+    // The invoice's own Rate document stays with the invoice; a rate the
+    // caller adds has no place in a transfer.
+    let rate = moved
+        .f
+        .rate("typed", "spot_close", "2026-04-02", "15", "10", "HalfEven");
+    let before = head(book);
+    let typed = format!("{}:Rate", text(data(&rate), "oid"));
+    let (status, refused) = reclass(&["--evidence", &moved.f.evidence, "--evidence", &typed]);
+    assert_eq!(status, 3, "{}", refused.render());
+    assert!(
+        refused.render().contains("reads no exchange rate"),
+        "{}",
+        refused.render()
+    );
+    assert_eq!(head(book), before, "a refused transfer writes nothing");
+
+    let plan = moved.f.dir.join("reclass.plan").display().to_string();
+    let (status, planned) = reclass(&["--dry-run", "--plan-out", &plan]);
+    assert_eq!(status, 0, "{}", planned.render());
+    assert_eq!(head(book), before, "planning a transfer writes nothing");
+    let committed = ok(
+        book,
+        &["commit", "--plan", &plan, "--grant", "read", "--yes"],
+    );
+    let transfer = text(data(&committed), "vid").to_string();
+
+    // Every account now stands where correct coding would have put it: the
+    // wrong receivable and its valuation account are both back at zero.
+    assert_eq!(moved.balances("2026-04-02"), right.balances("2026-04-02"));
+    ok(book, &["verify", "open-items"]);
+    ok(book, &["verify", "fx-conversion"]);
+
+    // The next month end revalues the moved item at its new account, and finds
+    // nothing left to revalue at the old one.
+    right.revalue("1210", "FY2026-P04", "2026-04-30", "13");
+    let review = moved.revalue("1210", "FY2026-P04", "2026-04-30", "13");
+    assert_eq!(text(data(&review), "current_carrying_net"), "120.00 USD");
+    assert_eq!(text(data(&review), "target_base_net"), "130.00 USD");
+    let old = moved.revalue("1200", "FY2026-P04", "2026-04-30", "13");
+    assert_eq!(text(&old, "event"), "fx_revaluation_noop");
+    assert_eq!(moved.balances("2026-04-30"), right.balances("2026-04-30"));
+
+    // The transfer opened the item on the leg that posts to 1210.
+    let opened = moved
+        .f
+        .entry(&transfer)
+        .proposal
+        .legs
+        .iter()
+        .position(|leg| leg.account_ref == fa_model::account_vid(parse_book_id(book), "1210"))
+        .expect("the transfer opens the item on 1210");
+    right.settle("1210", &format!("{}:0", right.invoice));
+    moved.settle("1210", &format!("{transfer}:{opened}"));
+    let ended = moved.balances("2026-05-05");
+    assert_eq!(ended, right.balances("2026-05-05"));
+    assert_eq!(ended.get("1100").map(String::as_str), Some("140.00 USD"));
+    for account in ["1200", "1210", "1290", "1291", "3900"] {
+        assert_eq!(ended.get(account), None, "{account} is not zero: {ended:?}");
+    }
+    let (status, verified) = run_many(book, &["verify", "book"], None);
+    assert_eq!(status, 0, "{verified:?}");
+}
+
+/// Undoing a transfer restores the item, its valuation and its settlement
+/// capacity at the account it came from (`fa-r8zg.27`).
+#[test]
+fn reversing_a_foreign_reclass_restores_the_source_item() {
+    let invoice = ForeignInvoice::post("1200");
+    invoice.revalue("1200", "FY2026-P03", "2026-03-31", "12");
+    let before = invoice.balances("2026-03-31");
+    let book = &invoice.f.book;
+    let (status, posted) = run(
+        book,
+        &[
+            "reclass",
+            &invoice.invoice,
+            "--from",
+            "1200",
+            "--to",
+            "1210",
+            "--amount",
+            "33.33 EUR",
+            "--reason",
+            "WrongAccount",
+            "--effective",
+            "2026-04-02",
+        ],
+        None,
+    );
+    assert_eq!(status, 0, "{}", posted.render());
+    let transfer = text(data(&posted), "vid").to_string();
+    ok(
+        book,
+        &[
+            "reverse",
+            &transfer,
+            "--reason",
+            "WrongAccount",
+            "--effective",
+            "2026-04-03",
+        ],
+    );
+    assert_eq!(invoice.balances("2026-04-03"), before);
+    invoice.revalue("1200", "FY2026-P04", "2026-04-30", "13");
+    invoice.settle("1200", &format!("{}:0", invoice.invoice));
+    let ended = invoice.balances("2026-05-05");
+    for account in ["1200", "1210", "1290", "1291", "3900"] {
+        assert_eq!(ended.get(account), None, "{account} is not zero: {ended:?}");
+    }
+}

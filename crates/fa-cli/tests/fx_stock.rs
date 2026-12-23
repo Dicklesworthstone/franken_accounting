@@ -25,6 +25,10 @@ mod functional_health;
 mod functional_registers;
 #[path = "fx_stock/issuance.rs"]
 mod issuance;
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
+
+use signing_key::signing_key;
 
 fn data(value: &Json) -> &Json {
     value.get("data").expect("robot data")

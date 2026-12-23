@@ -130,6 +130,8 @@ fn locked_fixture() -> Fixture {
             text(&lock, "proposal_digest"),
             "--as",
             "lock-controller",
+            "--sign-key",
+            &signing_key(&f.book, "lock-controller"),
         ],
     );
     ok(
@@ -261,15 +263,23 @@ fn approve(f: &Fixture, path: &str, reviewed: &Json) {
     let manifest = ok(&f.book, &["case", "approve", "1", "--dry-run"]);
     assert_eq!(get(&manifest, "entries").as_arr().unwrap().len(), 1);
     let digest = text(&manifest, "digest");
-    let first = ok(
-        &f.book,
-        &["approve", "--proposal", digest, "--as", "case-controller"],
-    );
-    let second = ok(
-        &f.book,
-        &["approve", "--proposal", digest, "--as", "case-auditor"],
-    );
-    let own = ok(&f.book, &["approve", "--proposal", digest, "--as", OWNER]);
+    let approve = |who: &str| {
+        ok(
+            &f.book,
+            &[
+                "approve",
+                "--proposal",
+                digest,
+                "--as",
+                who,
+                "--sign-key",
+                &signing_key(&f.book, who),
+            ],
+        )
+    };
+    let first = approve("case-controller");
+    let second = approve("case-auditor");
+    let own = approve(OWNER);
     let before = head(&f.book);
     for approvals in [
         vec![text(&first, "approval_vid")],

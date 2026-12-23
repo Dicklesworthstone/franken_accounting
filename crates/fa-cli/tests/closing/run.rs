@@ -251,7 +251,18 @@ fn close_statement_package_includes_approved_company_layouts_through_the_binary(
         ],
     );
     let approve = |who: &str, digest: &str| {
-        let approved = ok(&f.book, &["approve", "--proposal", digest, "--as", who]);
+        let approved = ok(
+            &f.book,
+            &[
+                "approve",
+                "--proposal",
+                digest,
+                "--as",
+                who,
+                "--sign-key",
+                &signing_key(&f.book, who),
+            ],
+        );
         text(&approved, "approval_vid").to_string()
     };
     let digest = text(&plan, "proposal_digest");
@@ -670,6 +681,8 @@ fn close_run_resumes_real_draft_tasks_then_closes_and_independently_locks_the_pe
             text(&plan, "proposal_digest"),
             "--as",
             "close-task-auditor",
+            "--sign-key",
+            &signing_key(&f.book, "close-task-auditor"),
         ],
     );
     let mut approved = lock.to_vec();
@@ -1064,6 +1077,8 @@ fn issue_close_statement(f: &Fixture) -> String {
             text(&plan, "proposal_digest"),
             "--as",
             "issued-statement-auditor",
+            "--sign-key",
+            &signing_key(&f.book, "issued-statement-auditor"),
         ],
     );
     ok(
@@ -1746,11 +1761,27 @@ fn approved_company_and_functional_close_previews_certify_replay_and_execute_thr
     let digest = text(&plan, "proposal_digest");
     let first = ok(
         &f.book,
-        &["approve", "--proposal", digest, "--as", "close-layout-a"],
+        &[
+            "approve",
+            "--proposal",
+            digest,
+            "--as",
+            "close-layout-a",
+            "--sign-key",
+            &signing_key(&f.book, "close-layout-a"),
+        ],
     );
     let second = ok(
         &f.book,
-        &["approve", "--proposal", digest, "--as", "close-layout-b"],
+        &[
+            "approve",
+            "--proposal",
+            digest,
+            "--as",
+            "close-layout-b",
+            "--sign-key",
+            &signing_key(&f.book, "close-layout-b"),
+        ],
     );
     let active = ok(
         &f.book,
@@ -2141,7 +2172,18 @@ fn close_statement_package_binds_run_receipts_and_issued_reports() {
     f.post("pkg-dividend", "3200", "1000", "25.00");
 
     let approve = |book: &Path, who: &str, digest: &str| {
-        let approved = ok(book, &["approve", "--proposal", digest, "--as", who]);
+        let approved = ok(
+            book,
+            &[
+                "approve",
+                "--proposal",
+                digest,
+                "--as",
+                who,
+                "--sign-key",
+                &signing_key(book, who),
+            ],
+        );
         text(&approved, "approval_vid").to_string()
     };
     let issue_cert =

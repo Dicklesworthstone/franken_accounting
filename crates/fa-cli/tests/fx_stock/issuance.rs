@@ -34,6 +34,8 @@ fn issue(fixture: &Fixture, reference: &str) {
             text(data(&issuance), "proposal_digest"),
             "--as",
             "issuance-controller",
+            "--sign-key",
+            &signing_key(&fixture.book, "issuance-controller"),
         ],
     );
     ok(
@@ -690,6 +692,8 @@ fn functional_original_statement_without_issuance_uses_first_lock() {
             text(data(&planned), "proposal_digest"),
             "--as",
             "lock-controller",
+            "--sign-key",
+            &signing_key(&fixture.book, "lock-controller"),
         ],
     );
     ok(

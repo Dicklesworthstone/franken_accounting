@@ -586,8 +586,10 @@ fn an_engagement_proposes_books_and_passes_adjustments_and_posts_nothing_itself(
         ]),
         "a balanced correction leaves the balance check at zero"
     );
-    // The classified presets name finer lines: 2100 is an accrued liability.
-    let classified = f.ok(&[
+    // The classified presets name finer lines and place accounts by role: a
+    // chart that assigns none is refused, naming the command that does. Once
+    // 2100 is an accrued expense, it is on accrued liabilities.
+    let classified_args = [
         "engagement",
         "sud",
         "FY26-audit",
@@ -595,7 +597,24 @@ fn an_engagement_proposes_books_and_passes_adjustments_and_posts_nothing_itself(
         "us_gaap_small_company_balance_sheet",
         "--definition",
         "us_gaap_small_company_income_statement",
-    ]);
+    ];
+    let (status, refusal) = f.run(&classified_args);
+    assert_eq!(status, 3, "{}", refusal.render());
+    assert_eq!(text(data(&refusal), "refusal_id"), "FA-REF-152");
+    assert!(
+        refusal
+            .render()
+            .contains("no account of this chart has a role"),
+        "{}",
+        refusal.render()
+    );
+    assert!(
+        refusal.render().contains("fa chart role <account> <role>"),
+        "{}",
+        refusal.render()
+    );
+    f.ok(&["chart", "role", "2100", "accrued_expense"]);
+    let classified = f.ok(&classified_args);
     let classified = data(&classified);
     let by_code = |statement: &Json, code: &str| -> String {
         rows(statement, "lines")
@@ -659,6 +678,100 @@ fn an_engagement_proposes_books_and_passes_adjustments_and_posts_nothing_itself(
     assert_eq!(text(shown_leg, "account_vid"), first_account_vid);
     let listed = f.ok(&["engagement", "list"]);
     assert_eq!(rows(data(&listed), "engagements").len(), 1);
+}
+
+/// The classified balance sheet places accounts by the roles they hold, not
+/// by their numbers (fa-r8zg.36). A passed 20.00 increase of the allowance on
+/// receivables, `1250` in the shipped US chart, takes net receivables down by
+/// 20.00. The earlier layout read every 12xx account as inventory.
+///
+/// Planted: without its role, the same account is on other assets, and the
+/// summary names it there instead of passing it off as placed.
+#[test]
+fn a_passed_receivable_adjustment_lands_on_receivables() {
+    let f = Fixture::new();
+    for (code, name) in [
+        ("1200", "Accounts receivable"),
+        ("1250", "Allowance for credit losses"),
+    ] {
+        let file = format!("{code}.json");
+        f.write(
+            &file,
+            &format!(r#"{{"code":"{code}","name":"{name}","type":"Asset","unit":"USD"}}"#),
+        );
+        f.ok(&["chart", "open", &file, "--opened", "2026-01-01"]);
+    }
+    f.ok(&["chart", "role", "1000", "cash"]);
+    f.ok(&["chart", "role", "1200", "receivable"]);
+    f.ok(&["chart", "role", "1250", "receivable_allowance"]);
+    f.ok(OPEN);
+    f.intent(
+        "allowance.json",
+        "2026-03-31",
+        &[("debit", "6000", "20.00"), ("credit", "1250", "20.00")],
+    );
+    f.ok(&[
+        "adjustment",
+        "propose",
+        "--engagement",
+        "FY26-audit",
+        "--intent",
+        "allowance.json",
+    ]);
+    f.ok(&[
+        "adjustment",
+        "pass",
+        "--engagement",
+        "FY26-audit",
+        "--proposal",
+        "1",
+        "--reason",
+        "ClearlyTrivial",
+    ]);
+    let balance = || {
+        let sud = f.ok(&[
+            "engagement",
+            "sud",
+            "FY26-audit",
+            "--definition",
+            "us_gaap_small_company_balance_sheet",
+        ]);
+        data(&sud).get("iron_curtain_lines").unwrap().clone()
+    };
+    let amount = |statement: &Json, code: &str| -> String {
+        rows(statement, "lines")
+            .iter()
+            .find(|line| text(line, "code") == code)
+            .map(|line| text(line, "amount").to_string())
+            .unwrap_or_else(|| panic!("no line {code} in {}", statement.render()))
+    };
+    let absorbed = |statement: &Json| -> Vec<(String, String)> {
+        rows(statement, "absorbed")
+            .iter()
+            .map(|row| {
+                (
+                    text(row, "account").to_string(),
+                    text(row, "line").to_string(),
+                )
+            })
+            .collect()
+    };
+
+    let placed = balance();
+    assert_eq!(amount(&placed, "accounts_receivable"), "-20.00 USD");
+    assert_eq!(amount(&placed, "inventory"), "0.00 USD");
+    assert_eq!(amount(&placed, "current_assets"), "-20.00 USD");
+    assert_eq!(amount(&placed, "retained_earnings"), "-20.00 USD");
+    assert_eq!(absorbed(&placed), []);
+
+    f.ok(&["chart", "role", "1250", "receivable_allowance", "--remove"]);
+    let unplaced = balance();
+    assert_eq!(amount(&unplaced, "accounts_receivable"), "0.00 USD");
+    assert_eq!(amount(&unplaced, "other_assets"), "-20.00 USD");
+    assert_eq!(
+        absorbed(&unplaced),
+        [("1250".to_string(), "other_assets".to_string())]
+    );
 }
 
 /// Booking names the correction that stands: recorded after its proposal,

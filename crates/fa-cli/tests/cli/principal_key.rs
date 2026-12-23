@@ -1,8 +1,8 @@
-//! Signed approvals (plan §14.5 non-repudiation, bead fa-kae): a principal
-//! registers its own Ed25519 key, after which its approvals carry the key's
-//! signature, its unsigned ones are refused, a rotation needs the current
-//! key's endorsement, and a signed approval admits the period transition it
-//! approves exactly as an unsigned one did.
+//! Signed approvals (plan §14.5 non-repudiation, beads fa-kae and fa-z46b):
+//! a principal with no registered Ed25519 key cannot approve, a registered
+//! one approves only with its current key's signature, a rotation needs the
+//! current key's endorsement, and a signed approval admits the period
+//! transition it approves.
 
 use super::*;
 
@@ -171,9 +171,18 @@ fn a_keyed_principal_signs_its_approvals_and_rotates_only_with_endorsement() -> 
     let ((first, first_public_key, _), (second, _, second_key_id), (stranger, _, _)) =
         (key("c1.key"), key("c2.key"), key("x.key"));
 
-    // No key yet: a signed approval has nothing to verify against, and an
-    // unsigned one is admitted as it always was.
+    // No key yet: neither a signed approval, which has nothing to verify
+    // against, nor an unsigned one is recorded, and the refusal names the
+    // two commands that register a key.
     let digest = |n: u8| format!("{n:02x}").repeat(32);
+    let known_at = || {
+        let (code, out) = run(&book, "head", &["book", "info"]);
+        assert_eq!(code, 0, "{out}");
+        field(&out, "known_at")
+            .expect("book info names its head")
+            .to_owned()
+    };
+    let before = known_at();
     refused(
         &book,
         "signed before registration",
@@ -189,11 +198,21 @@ fn a_keyed_principal_signs_its_approvals_and_rotates_only_with_endorsement() -> 
         7,
         "FA-REF-205",
     );
-    ok(
+    let (code, out) = run(
         &book,
         "unsigned before registration",
         &["approve", "--proposal", &digest(1), "--as", "controller"],
     );
+    assert_eq!(code, 7, "{out}");
+    for named in [
+        "FA-REF-205",
+        "fa principal key new --out",
+        "fa principal key add --sign-key",
+        "distinct keys do not prove distinct people",
+    ] {
+        assert!(out.contains(named), "expected {named}: {out}");
+    }
+    assert_eq!(known_at(), before, "a refused approval publishes nothing");
 
     // Generation 0, proved by the key itself; a retry writes nothing.
     let added = ok(
@@ -885,6 +904,8 @@ fn cli_registers_rotates_and_enforces_principal_model_family_sod() -> std::io::R
             "svc-a",
             "--grant",
             "approve",
+            "--sign-key",
+            &signing_key(&book, "svc-a"),
         ],
     );
     let app_b = ok(
@@ -898,6 +919,8 @@ fn cli_registers_rotates_and_enforces_principal_model_family_sod() -> std::io::R
             "svc-b",
             "--grant",
             "approve",
+            "--sign-key",
+            &signing_key(&book, "svc-b"),
         ],
     );
     let app_a_vid = text(&app_a, "approval_vid");
