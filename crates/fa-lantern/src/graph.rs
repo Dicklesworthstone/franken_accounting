@@ -2334,3 +2334,242 @@ impl Procedure for IdentityResolution {
         Ok(out)
     }
 }
+
+#[cfg(test)]
+#[test]
+fn layering_finds_planted_party_chain() {
+    use fa_journal::genesis::BookContext;
+    use fa_model::{
+        EntryClass, EntryOrigin, EntryPayload, Erasable, Id128, LegPayload, Oid, PARTY_DIMENSION,
+        SealKey, SymbolTable,
+    };
+    use fa_money::{Amount, Side, UnitRegistry};
+    use fa_time::{DateDay, FiscalCalendar};
+    use fgdb_types::CommitSeq;
+
+    let book_id = Id128([0x88; 16]);
+    let seal_key = SealKey([0x99; 32]);
+    let units = UnitRegistry::with_defaults();
+    let usd = units.lookup("USD").expect("USD unit");
+    let book = BookContext {
+        book_id,
+        calendar: FiscalCalendar::monthly("cal", 1, 1).expect("calendar"),
+        units,
+        seal_key: seal_key.clone(),
+        symbols: SymbolTable::compiled(),
+    };
+
+    let clearing = fa_model::account_vid(book_id, "1010");
+    let mut accounts = BTreeMap::new();
+    accounts.insert(
+        clearing,
+        fa_journal::AccountRow {
+            vid: clearing,
+            code: "1010".into(),
+            name: "Intermediary Clearing".into(),
+            account_type: fa_model::AccountType::ASSET.0,
+            normal_balance: 0,
+            is_leaf: true,
+            unit_policy: fa_journal::genesis::UnitPolicy::Single(usd),
+            limit: None,
+            created_at: CommitSeq(1),
+        },
+    );
+
+    let mut parties = BTreeMap::new();
+    let mut vals = Vec::new();
+    for code in ["SHELL-A", "SHELL-B", "SHELL-C", "SHELL-D"] {
+        let pvid = fa_model::party_vid(book_id, code);
+        let dvid = fa_model::party_value_vid(book_id, code);
+        parties.insert(
+            pvid,
+            fa_journal::rea::PartyRow {
+                vid: pvid,
+                dimension_value_vid: dvid,
+                code: code.into(),
+                kind: fa_model::PartyKind::Counterparty,
+                name: Erasable::seal(&code.to_string(), None, &seal_key, [5; 32], [6; 24]),
+                identifiers: Vec::new(),
+                external_ids: Vec::new(),
+                created_at: CommitSeq(1),
+            },
+        );
+        vals.push(dvid);
+    }
+
+    let make_hop = |vid: u128,
+                    seq: u64,
+                    day: DateDay,
+                    from_val: Option<VId>,
+                    to_val: Option<VId>,
+                    cents: i128,
+                    key: &[u8]|
+     -> crate::SnapshotEntry {
+        let mut debit = LegPayload::simple(Side::Debit, clearing, Amount::new(usd, cents));
+        let mut credit = LegPayload::simple(Side::Credit, clearing, Amount::new(usd, cents));
+        if let Some(v) = to_val {
+            debit.dimension_set.push((PARTY_DIMENSION, v));
+        }
+        if let Some(v) = from_val {
+            credit.dimension_set.push((PARTY_DIMENSION, v));
+        }
+        let legs = vec![debit, credit];
+        let unit_totals = EntryPayload::fold_unit_totals(&legs).unwrap();
+        let payload = EntryPayload {
+            schema_minor: 0,
+            book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::ORIGINAL,
+            effective_date: day,
+            document_date: Some(day),
+            description: Erasable::seal(
+                &"layering hop".to_string(),
+                None,
+                &seal_key,
+                [7; 32],
+                [8; 24],
+            ),
+            effective_period: None,
+            unit_totals,
+            legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: key.to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([0x22; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: VId(1),
+            session_ref: None,
+            evidence: Vec::new(),
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        crate::SnapshotEntry {
+            vid: VId(vid),
+            entry: payload.seal(Vec::new(), None).expect("seal hop"),
+            recorded_at: CommitSeq(seq),
+            period: "FY2026-P01".into(),
+            approvals: Vec::new(),
+        }
+    };
+
+    // Planted 3-hop shell chain: SHELL-A -> SHELL-B -> SHELL-C -> SHELL-D through one
+    // clearing account (1010 -> 1010), plus an unrelated un-partied entry.
+    let hop1 = make_hop(
+        901,
+        10,
+        DateDay::from_ymd(2026, 1, 5).unwrap(),
+        Some(vals[0]),
+        Some(vals[1]),
+        100_000,
+        b"hop-ab",
+    );
+    let hop2 = make_hop(
+        902,
+        11,
+        DateDay::from_ymd(2026, 1, 6).unwrap(),
+        Some(vals[1]),
+        Some(vals[2]),
+        96_000,
+        b"hop-bc",
+    );
+    let hop3 = make_hop(
+        903,
+        12,
+        DateDay::from_ymd(2026, 1, 7).unwrap(),
+        Some(vals[2]),
+        Some(vals[3]),
+        92_000,
+        b"hop-cd",
+    );
+    let unpartied = make_hop(
+        904,
+        13,
+        DateDay::from_ymd(2026, 1, 8).unwrap(),
+        None,
+        None,
+        45_000,
+        b"unpartied",
+    );
+
+    let snapshot = Snapshot {
+        coordinate: crate::Coordinate {
+            book_id,
+            known_at: CommitSeq(20),
+            effective_through: None,
+        },
+        entries: vec![hop1.clone(), hop2, hop3.clone(), unpartied.clone()],
+        accounts,
+        roles: fa_journal::AccountRoles::default(),
+        periods: BTreeMap::new(),
+        transitions: BTreeMap::new(),
+        open_items_as_of: None,
+        rea: fa_journal::rea::ReaSnapshot {
+            known_at: CommitSeq(20),
+            parties,
+            instruments: BTreeMap::new(),
+            legal_entities: BTreeMap::new(),
+            external_ids: BTreeMap::new(),
+            relationships: Vec::new(),
+            events: BTreeMap::new(),
+            deposit_profiles: Vec::new(),
+        },
+        declared_entities: BTreeMap::new(),
+        attestations: BTreeMap::new(),
+        documents: BTreeMap::new(),
+        supplements: BTreeMap::new(),
+        bank_reconciliations: None,
+        bank_transfers: None,
+        time_zone_policy: None,
+        inputs_digest: [0u8; 32],
+    };
+
+    // Account-level Layering cannot see the chain because every hop is 1010 -> 1010.
+    let acct_run = crate::run_over(&snapshot, &book, &Layering::new().expect("Layering"))
+        .expect("run Layering");
+    assert!(
+        acct_run.findings.is_empty(),
+        "account-level layering must miss same-clearing-account shell chains"
+    );
+
+    // Party-level PAID PartyLayering finds the exact planted 3-hop chain.
+    let party_proc = PartyLayering::new().expect("PartyLayering");
+    let party_run = crate::run_over(&snapshot, &book, &party_proc).expect("run PartyLayering");
+    assert_eq!(party_run.findings.len(), 1);
+    let finding = &party_run.findings[0];
+    assert_eq!(finding.severity, Severity::High);
+    assert!(
+        finding
+            .narrative
+            .contains("SHELL-A -> SHELL-B -> SHELL-C -> SHELL-D"),
+        "narrative must name the planted party chain: {}",
+        finding.narrative
+    );
+    let cited_entries: Vec<VId> = finding
+        .cites
+        .iter()
+        .filter_map(|c| match c {
+            Cite::Entry(vid) => Some(*vid),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(cited_entries, vec![VId(901), VId(902), VId(903)]);
+    assert!(
+        crate::witness::determinism(&snapshot, &book, &party_proc)
+            .expect("determinism witness")
+            .deterministic()
+    );
+
+    // Planted negative: breaking the middle hop removes the chain.
+    let mut broken = snapshot;
+    broken.entries = vec![hop1, hop3, unpartied];
+    let broken_run = crate::run_over(&broken, &book, &party_proc).expect("run broken");
+    assert!(
+        broken_run.findings.is_empty(),
+        "broken shell chain must not be flagged as layering"
+    );
+}

@@ -224,6 +224,8 @@ pub fn build_version(
         (LookbackFraudulentTransfer::ID, 1) => Ok(Box::new(
             LookbackFraudulentTransfer::with_version(params, 1),
         )),
+        (PayrollGhost::ID, 2) => Ok(Box::new(PayrollGhost::with_version(params, 2))),
+        (PonziMotif::ID, 1) => Ok(Box::new(PonziMotif::with_version(params, 1))),
         _ => build(id, params, inputs),
     }
 }

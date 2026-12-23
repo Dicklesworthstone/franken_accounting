@@ -335,9 +335,11 @@ fn clean_corpus_fpr_within_conformal_bound() {
         bound.marginal_fpr_bound_bps
     );
 
-    // Planted negative control: candidate strictly below conformal quantile is marked inadmissible.
-    let mut labeled: Vec<(i128, bool)> = held_out_clean.iter().map(|&s| (s, false)).collect();
-    for fraud in [120, 140, 180, 220] {
+    // Planted negative control: candidate strictly below conformal quantile is marked inadmissible,
+    // and sufficient labeled anomalies allow the calibrated threshold to beat the pinned fallback
+    // under the exact Wilson benefit interval.
+    let mut labeled: Vec<(i128, bool)> = (1..=100).chain(1..=100).map(|s| (s, false)).collect();
+    for fraud in 120..320 {
         labeled.push((fraud, true));
     }
     let epoch = [0x5A; 32];
@@ -360,6 +362,26 @@ fn clean_corpus_fpr_within_conformal_bound() {
         "uncalibrated threshold 50 must violate the conformal bound"
     );
     assert!(card.selected_threshold >= bound.calibrated_threshold);
+
+    // With only 4 labeled anomalies, the Wilson benefit interval is too wide and must keep fallback.
+    let mut tiny_labeled: Vec<(i128, bool)> = held_out_clean.iter().map(|&s| (s, false)).collect();
+    for fraud in [120, 140, 180, 220] {
+        tiny_labeled.push((fraud, true));
+    }
+    let wide_card = calibrate_detector_threshold(
+        "jet.round_amounts",
+        "round_power",
+        &clean_cal,
+        &tiny_labeled,
+        &[50, 95, 110],
+        500,
+        500,
+        Some(epoch),
+        epoch,
+        VId(11),
+    )
+    .expect("tiny labeled card");
+    assert!(wide_card.decision_card.used_fallback());
 
     // 3. Multi-procedure e-BH FDR control over split-conformal Vovk-Wang e-values:
     //    all-clean run admits zero false discoveries, while planted extreme outliers
@@ -551,4 +573,387 @@ fn planted_label_requires_artifact() {
         LanternCalibration::from_text(&wrong_evid, &procedures).is_err(),
         "mismatched FA-EVID id must fail"
     );
+}
+
+#[test]
+fn every_registered_procedure_is_measured_exempt_with_a_reason_or_shown_as_uncalibrated() {
+    use fa_lantern::CalibrationStatus;
+    use fa_registry::lantern_calibration::{CalibrationDisposition, ExemptionCategory};
+
+    let procedures = Procedures::embedded().expect("procedures.toml");
+    let calibration = LanternCalibration::embedded().expect("lantern_calibration.toml");
+    calibration
+        .verify_all_procedures_accounted_for(&procedures)
+        .expect("every registered procedure must be accounted for");
+
+    // Walk EVERY registered procedure (never pre-filtering to `calibration == "corpus"`).
+    let mut measured_count = 0usize;
+    let mut exempt_count = 0usize;
+    let mut uncalibrated_count = 0usize;
+    for proc_row in &procedures.rows {
+        let disp = calibration.disposition(&proc_row.id).unwrap_or_else(|| {
+            panic!(
+                "procedure `{}` missing from lantern_calibration.toml",
+                proc_row.id
+            )
+        });
+        let runtime_status = CalibrationStatus::for_procedure(&proc_row.id, None);
+        match disp {
+            CalibrationDisposition::Measured(row) => {
+                measured_count += 1;
+                assert_eq!(proc_row.calibration, Calibration::Corpus, "{}", proc_row.id);
+                assert!(
+                    row.true_positives + row.false_negatives > 0,
+                    "{}",
+                    proc_row.id
+                );
+                assert!(row.clean_entries > 0, "{}", proc_row.id);
+                assert!(
+                    matches!(runtime_status, CalibrationStatus::MeasuredSynthetic { .. }),
+                    "{}: expected MeasuredSynthetic runtime status, got {runtime_status:?}",
+                    proc_row.id
+                );
+            }
+            CalibrationDisposition::Exempt(ex) => {
+                exempt_count += 1;
+                assert!(
+                    !ex.reason.trim().is_empty(),
+                    "{}: empty exempt reason",
+                    proc_row.id
+                );
+                assert!(
+                    matches!(
+                        ex.category,
+                        ExemptionCategory::InvariantReconciliation
+                            | ExemptionCategory::CertifiedComputation
+                            | ExemptionCategory::DeterministicListing
+                    ),
+                    "{}",
+                    proc_row.id
+                );
+                assert!(
+                    matches!(runtime_status, CalibrationStatus::Exempt { .. }),
+                    "{}: expected Exempt runtime status, got {runtime_status:?}",
+                    proc_row.id
+                );
+                assert!(
+                    runtime_status.human_line().contains("exempt"),
+                    "{}: exempt human line must disclose exemption",
+                    proc_row.id
+                );
+            }
+            CalibrationDisposition::Uncalibrated(u) => {
+                uncalibrated_count += 1;
+                assert_eq!(
+                    proc_row.calibration,
+                    Calibration::Uncalibrated,
+                    "{}",
+                    proc_row.id
+                );
+                assert!(
+                    u.owner_bead.starts_with("fa-") && u.owner_bead.len() > 3,
+                    "{}: invalid owner_bead `{}`",
+                    proc_row.id,
+                    u.owner_bead
+                );
+                assert!(
+                    !u.reason.trim().is_empty(),
+                    "{}: empty uncalibrated reason",
+                    proc_row.id
+                );
+                assert_eq!(
+                    runtime_status,
+                    CalibrationStatus::Uncalibrated,
+                    "{}: uncalibrated detector must surface CalibrationStatus::Uncalibrated",
+                    proc_row.id
+                );
+                assert!(
+                    runtime_status
+                        .human_line()
+                        .to_ascii_lowercase()
+                        .contains("uncalibrated"),
+                    "{}: uncalibrated human line must say uncalibrated",
+                    proc_row.id
+                );
+            }
+        }
+    }
+    assert_eq!(
+        measured_count + exempt_count + uncalibrated_count,
+        procedures.rows.len(),
+        "total partition must equal all registered procedures"
+    );
+    assert!(measured_count >= 12);
+    assert!(exempt_count > 0);
+    assert!(uncalibrated_count > 0);
+
+    // Live execution proof: running real uncalibrated procedures (e.g. benford.first_digit and
+    // payroll.ghost) over a book snapshot surfaces CalibrationStatus::Uncalibrated on the run.
+    let corpus = generate(GenConfig::new(ScenarioKind::CleanRetailer, 1));
+    let (book, snapshot, _vids) = corpus_snapshot(&corpus);
+    for uncal_id in ["benford.first_digit", "payroll.ghost"] {
+        let proc_impl = fa_lantern::catalog::build(
+            uncal_id,
+            Params::defaults(uncal_id).expect("registered defaults"),
+            fa_lantern::catalog::Inputs::default(),
+        )
+        .unwrap_or_else(|e| panic!("build {uncal_id}: {e}"));
+        let run = run_over(&snapshot, &book, proc_impl.as_ref())
+            .unwrap_or_else(|e| panic!("run {uncal_id}: {e}"));
+        assert_eq!(
+            run.calibration,
+            CalibrationStatus::Uncalibrated,
+            "{uncal_id} run result must show uncalibrated"
+        );
+        assert!(
+            run.calibration
+                .human_line()
+                .to_ascii_lowercase()
+                .contains("uncalibrated"),
+            "{uncal_id} human disclosure must say uncalibrated"
+        );
+    }
+
+    // Planted negatives: dropping an entry, omitting a reason, omitting an owner bead, or
+    // assigning a procedure to two dispositions must ALL be refused.
+    let raw = include_str!("../../../../registries/lantern_calibration.toml");
+
+    // Negative 1: dropping an [[uncalibrated]] row breaks totality.
+    let drop_start = raw
+        .find("[[uncalibrated]]\nid = \"payroll.ghost\"")
+        .expect("payroll.ghost row");
+    let drop_end = raw[drop_start + 16..]
+        .find("\n[[uncalibrated]]")
+        .map(|o| drop_start + 16 + o)
+        .unwrap_or(raw.len());
+    let missing_uncal = format!("{}{}", &raw[..drop_start], &raw[drop_end..]);
+    let err = LanternCalibration::from_text(&missing_uncal, &procedures)
+        .expect_err("dropping an uncalibrated procedure must fail totality");
+    assert!(
+        err.to_string().contains("not accounted for"),
+        "unexpected error: {err}"
+    );
+
+    // Negative 2: an [[exempt]] row with an empty reason is refused.
+    let empty_reason = raw.replacen(
+        "reason = \"Deterministic as-of inventory aging bucket schedule; exact date bucketing with no binary anomaly score.\"",
+        "reason = \"\"",
+        1,
+    );
+    let err = LanternCalibration::from_text(&empty_reason, &procedures)
+        .expect_err("exempt row with empty reason must fail");
+    assert!(err.to_string().contains("non-empty reason"), "{err}");
+
+    // Negative 3: an [[uncalibrated]] row without a valid owner_bead is refused.
+    let empty_owner = raw.replacen("owner_bead = \"fa-r8zg.41\"", "owner_bead = \"\"", 1);
+    let err = LanternCalibration::from_text(&empty_owner, &procedures)
+        .expect_err("uncalibrated row without owner_bead must fail");
+    assert!(err.to_string().contains("owner_bead"), "{err}");
+
+    // Negative 4: a procedure appearing in both [[exempt]] and [[uncalibrated]] is refused.
+    let duplicate_disp = format!(
+        "{raw}\n[[uncalibrated]]\nid = \"trace.fifo\"\nowner_bead = \"fa-4psc\"\nreason = \"duplicate test\"\n"
+    );
+    let err = LanternCalibration::from_text(&duplicate_disp, &procedures)
+        .expect_err("duplicate disposition across exempt and uncalibrated must fail");
+    assert!(
+        err.to_string()
+            .contains("multiple calibration dispositions")
+            || err.to_string().contains("strictly ascending"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn near_miss_corpus_precision_is_published_beside_the_easy_corpus() {
+    use fa_gen::{NearMissKind, generate_near_miss_ordinary_book};
+    use fa_lantern::NearMissVsEasyRow;
+
+    const COMPARISON_SEEDS: u64 = 5;
+    let registry = LanternCalibration::embedded().expect("lantern_calibration.toml");
+    let scale = usize::try_from(registry.scale).expect("scale fits usize");
+
+    // 1. Verify the near-miss ordinary book contains all six required realistic
+    //    ordinary-business near misses with zero fraud labels.
+    let probe_nm = generate_near_miss_ordinary_book(1, scale);
+    assert!(probe_nm.corpus.labels.is_empty());
+    let observed_kinds: BTreeSet<NearMissKind> =
+        probe_nm.near_misses.iter().map(|m| m.kind).collect();
+    let expected_kinds: BTreeSet<NearMissKind> = NearMissKind::ALL.into_iter().collect();
+    assert_eq!(
+        observed_kinds, expected_kinds,
+        "near-miss ordinary book must cover all six required near-miss families"
+    );
+
+    // 2. Build every corpus-measured procedure at its registered defaults.
+    let built: Vec<(String, Box<dyn Procedure>)> = registry
+        .rows
+        .iter()
+        .map(|r| {
+            let p = fa_lantern::catalog::build(
+                &r.id,
+                Params::defaults(&r.id).expect("registered defaults"),
+                fa_lantern::catalog::Inputs::default(),
+            )
+            .unwrap_or_else(|e| panic!("build {}: {e}", r.id));
+            (r.id.clone(), p)
+        })
+        .collect();
+
+    #[derive(Default)]
+    struct PairTally {
+        tp: u64,
+        fp_fraud: u64,
+        easy_clean_flagged: u64,
+        easy_clean_entries: u64,
+        nm_clean_flagged: u64,
+        nm_clean_entries: u64,
+    }
+    let mut tallies: BTreeMap<String, PairTally> = BTreeMap::new();
+
+    for seed in 1..=COMPARISON_SEEDS {
+        // Measure fraud scenarios + sterile CleanRetailer (easy corpus).
+        for scenario in ScenarioKind::ALL {
+            let corpus = generate(GenConfig::new(scenario, seed).with_scale(scale));
+            let (book, snapshot, posted_vids) = corpus_snapshot(&corpus);
+            for (id, procedure) in &built {
+                let run = run_over(&snapshot, &book, procedure.as_ref())
+                    .unwrap_or_else(|e| panic!("{scenario}/{seed}/{id}: {e}"));
+                let flagged: BTreeSet<usize> = run
+                    .findings
+                    .iter()
+                    .flat_map(|f| f.cites.iter())
+                    .filter_map(|c| match c {
+                        Cite::Entry(vid) => posted_vids.iter().position(|v| v == vid),
+                        _ => None,
+                    })
+                    .collect();
+                let t = tallies.entry(id.clone()).or_default();
+                if scenario == ScenarioKind::CleanRetailer {
+                    t.easy_clean_entries += count(corpus.entries.len());
+                    t.easy_clean_flagged += count(flagged.len());
+                } else {
+                    let planted = corpus.expected_entries_for_procedure(id);
+                    t.tp += count(planted.intersection(&flagged).count());
+                    t.fp_fraud += count(flagged.difference(&planted).count());
+                }
+            }
+        }
+
+        // Measure the ordinary near-miss book (every flag is a false positive because
+        // there is zero planted fraud).
+        let nm = generate_near_miss_ordinary_book(seed, scale);
+        let (nm_book, nm_snapshot, nm_vids) = corpus_snapshot(&nm.corpus);
+        for (id, procedure) in &built {
+            let run = run_over(&nm_snapshot, &nm_book, procedure.as_ref())
+                .unwrap_or_else(|e| panic!("near-miss/{seed}/{id}: {e}"));
+            let flagged: BTreeSet<usize> = run
+                .findings
+                .iter()
+                .flat_map(|f| f.cites.iter())
+                .filter_map(|c| match c {
+                    Cite::Entry(vid) => nm_vids.iter().position(|v| v == vid),
+                    _ => None,
+                })
+                .collect();
+            let t = tallies.entry(id.clone()).or_default();
+            t.nm_clean_entries += count(nm.corpus.entries.len());
+            t.nm_clean_flagged += count(flagged.len());
+        }
+
+        // Also confirm payroll.ghost (fa-r8zg.41) does not emit High-severity fraud
+        // findings on the ordinary equal-salaries near miss.
+        let ghost = fa_lantern::catalog::build(
+            "payroll.ghost",
+            Params::defaults("payroll.ghost").expect("defaults"),
+            fa_lantern::catalog::Inputs::default(),
+        )
+        .expect("build payroll.ghost");
+        let ghost_run =
+            run_over(&nm_snapshot, &nm_book, ghost.as_ref()).expect("run payroll.ghost");
+        let high_equal_salary_flags: Vec<_> = ghost_run
+            .findings
+            .iter()
+            .filter(|f| {
+                f.severity == Severity::High
+                    && (f.narrative.contains("EMP-SAL-01") || f.narrative.contains("EMP-SAL-02"))
+            })
+            .collect();
+        assert!(
+            high_equal_salary_flags.is_empty(),
+            "payroll.ghost must not flag distinct equal-salary employees as High severity: {high_equal_salary_flags:?}"
+        );
+    }
+
+    let comparison_rows: Vec<NearMissVsEasyRow> = tallies
+        .into_iter()
+        .map(|(id, t)| {
+            NearMissVsEasyRow::from_counts(
+                id,
+                t.tp,
+                t.fp_fraud,
+                t.easy_clean_flagged,
+                t.easy_clean_entries,
+                t.nm_clean_flagged,
+                t.nm_clean_entries,
+            )
+        })
+        .collect();
+    assert_eq!(comparison_rows.len(), registry.rows.len());
+
+    let table = NearMissVsEasyRow::render_table(&comparison_rows);
+    println!("----- easy vs near-miss precision ({COMPARISON_SEEDS} seeds) -----\n{table}");
+
+    // Every corpus-measured procedure must appear in the published side-by-side table.
+    for row in &comparison_rows {
+        assert!(
+            table.contains(&row.procedure_id),
+            "missing {}",
+            row.procedure_id
+        );
+        assert_eq!(
+            row.easy_clean_flagged, 0,
+            "{}: sterile easy clean retailer must stay at 0 flags",
+            row.procedure_id
+        );
+        assert_eq!(
+            row.easy_precision.point_estimate_bps, 10_000,
+            "{}",
+            row.procedure_id
+        );
+        assert!(
+            row.near_miss_clean_entries > row.easy_clean_entries,
+            "{}",
+            row.procedure_id
+        );
+    }
+
+    // The near-miss corpus must genuinely challenge the detectors where real books
+    // have ordinary near misses: monthly round rents (`jet.round_amounts`), equal
+    // salaries (`duplicates.same_same_same`, `duplicates.same_same_different`),
+    // seasonal quarter-end/weekend peaks (`jet.period_end_timing`, `jet.weekend`),
+    // and cancellation refunds (`graph.round_trips`).
+    for expected_challenged in [
+        "jet.round_amounts",
+        "jet.period_end_timing",
+        "jet.weekend",
+        "duplicates.same_same_same",
+        "duplicates.same_same_different",
+        "graph.round_trips",
+    ] {
+        let row = comparison_rows
+            .iter()
+            .find(|r| r.procedure_id == expected_challenged)
+            .unwrap_or_else(|| panic!("missing row for {expected_challenged}"));
+        assert!(
+            row.near_miss_clean_flagged > 0,
+            "{expected_challenged} must record ordinary-book near-miss false positives"
+        );
+        assert!(
+            row.near_miss_precision.point_estimate_bps < row.easy_precision.point_estimate_bps,
+            "{expected_challenged}: near-miss precision ({}bps) must drop below sterile easy precision ({}bps)",
+            row.near_miss_precision.point_estimate_bps,
+            row.easy_precision.point_estimate_bps
+        );
+    }
 }

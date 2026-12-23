@@ -22,6 +22,9 @@ mod kiting_tests;
 #[path = "lantern/calibration.rs"]
 mod calibration_tests;
 
+#[path = "lantern/naive_differential.rs"]
+mod naive_differential;
+
 #[test]
 fn procedures_find_the_planted_anomalies_and_cite_only_resolving_handles() {
     let (h, c) = posted_corpus();
@@ -8815,4 +8818,459 @@ fn jet_weekend_holiday_respects_holiday_table_recorded_ticks_timezone_and_princi
         run_over(&snapshot, &h.book, &bad_kind),
         Err(LanternError::Parameter { ref name, .. }) if name == "principal_kind"
     ));
+}
+
+/// Acceptance test for `fa-r8zg.42`:
+/// Every procedure in `registries/procedures.toml` reports `NotTested` (or the
+/// existing `RoleUnassigned` refusal for role-backed procedures when no account
+/// holds the role) when its required records are absent, names what is missing
+/// and the `fa` command that adds it (never "no findings" or "clean"), and
+/// `graph.ponzi_motif` reports `PartlyTested` naming its fixed window and start
+/// date.
+#[test]
+fn every_registered_procedure_reports_not_tested_when_its_records_are_absent() {
+    use fa_journal::AccountRoles;
+    use fa_journal::genesis::UnitPolicy;
+    use fa_journal::rea::PartyRow;
+    use fa_journal::rows::AccountRow;
+    use fa_lantern::{
+        CoverageOutcome, LanternError, Params, ProcedureCoverageReport, ROLE_POPULATIONS, Snapshot,
+        catalog, run_over,
+    };
+    use fa_model::{
+        EntryClass, EntryOrigin, EntryPayload, Erasable, Id128, LegPayload, Oid, PARTY_DIMENSION,
+        PartyKind, account_vid,
+    };
+    use fa_money::{Amount, Side};
+    use fa_registers::open_items::history::OpenItemSnapshot;
+    use fa_time::DateDay;
+    use fgdb_types::{CommitSeq, VId};
+    use std::collections::BTreeSet;
+
+    let h = harness();
+    let day = DateDay::from_ymd(2026, 6, 30).unwrap();
+    let base_empty =
+        |roles: AccountRoles, accounts: std::collections::BTreeMap<VId, AccountRow>| Snapshot {
+            coordinate: fa_lantern::Coordinate {
+                book_id: h.book.book_id,
+                known_at: CommitSeq(1),
+                effective_through: Some(day),
+            },
+            entries: Vec::new(),
+            accounts,
+            roles,
+            periods: std::collections::BTreeMap::new(),
+            transitions: std::collections::BTreeMap::new(),
+            open_items_as_of: Some(OpenItemSnapshot {
+                book_id: h.book.book_id,
+                known_at: CommitSeq(1),
+                effective_through: day,
+                account: None,
+                items: Vec::new(),
+            }),
+            rea: fa_journal::rea::ReaSnapshot {
+                known_at: CommitSeq(1),
+                parties: std::collections::BTreeMap::new(),
+                instruments: std::collections::BTreeMap::new(),
+                legal_entities: std::collections::BTreeMap::new(),
+                external_ids: std::collections::BTreeMap::new(),
+                relationships: Vec::new(),
+                events: std::collections::BTreeMap::new(),
+                deposit_profiles: Vec::new(),
+            },
+            declared_entities: std::collections::BTreeMap::new(),
+            attestations: std::collections::BTreeMap::new(),
+            documents: std::collections::BTreeMap::new(),
+            supplements: std::collections::BTreeMap::new(),
+            bank_reconciliations: Some(Vec::new()),
+            bank_transfers: Some(Vec::new()),
+            time_zone_policy: None,
+            inputs_digest: [0u8; 32],
+        };
+
+    let registered = catalog::registered().expect("read registered procedures");
+    assert_eq!(
+        registered.len(),
+        72,
+        "expected all 72 registered procedures"
+    );
+    let role_backed: BTreeSet<&str> = ROLE_POPULATIONS.iter().map(|(id, _)| *id).collect();
+
+    // Pass 1: completely empty book (no roles, no records).
+    let empty_no_roles = base_empty(AccountRoles::default(), std::collections::BTreeMap::new());
+    let mut role_unassigned_count = 0usize;
+    let mut not_tested_pass1_count = 0usize;
+    for row in &registered {
+        let params = Params::defaults(&row.id).expect("default params");
+        let inputs = catalog::Inputs {
+            account: row
+                .inputs
+                .iter()
+                .any(|i| i.name == "account")
+                .then_some(VId(1)),
+            source: row
+                .inputs
+                .iter()
+                .any(|i| i.name == "source")
+                .then_some(VId(2)),
+        };
+        let proc_box = catalog::build(&row.id, params, inputs).expect("build procedure");
+        match run_over(&empty_no_roles, &h.book, proc_box.as_ref()) {
+            Err(LanternError::RoleUnassigned { .. }) => {
+                assert!(
+                    role_backed.contains(row.id.as_str()),
+                    "unexpected RoleUnassigned for non-role procedure {}",
+                    row.id
+                );
+                role_unassigned_count += 1;
+            }
+            Ok(run) => {
+                assert!(
+                    run.findings.is_empty(),
+                    "{} emitted findings on an empty book",
+                    row.id
+                );
+                let cov = run
+                    .coverage
+                    .as_ref()
+                    .unwrap_or_else(|| panic!("{} missing coverage report", row.id));
+                assert!(
+                    cov.is_not_tested(),
+                    "{} should report NotTested on an empty book, got {:?}",
+                    row.id,
+                    cov
+                );
+                let summary = cov.human_summary().expect("NotTested summary");
+                assert!(
+                    summary.starts_with("Nothing was tested:"),
+                    "{} summary must start with 'Nothing was tested:': {summary}",
+                    row.id
+                );
+                assert!(
+                    summary.contains("fa "),
+                    "{} summary must name an `fa` command: {summary}",
+                    row.id
+                );
+                let lower = summary.to_ascii_lowercase();
+                assert!(
+                    !lower.contains("no findings") && !lower.contains("clean"),
+                    "{} NotTested summary must never say 'no findings' or 'clean': {summary}",
+                    row.id
+                );
+                not_tested_pass1_count += 1;
+            }
+            Err(other) => panic!(
+                "{} returned unexpected error on empty book: {other:?}",
+                row.id
+            ),
+        }
+    }
+    assert_eq!(
+        role_unassigned_count + not_tested_pass1_count,
+        registered.len()
+    );
+    assert!(role_unassigned_count >= 15);
+
+    // Pass 2: all account roles assigned, still zero postings/parties/relationships/bank lines/attestations.
+    let usd = h.book.units.lookup("USD").unwrap();
+    let mut accounts = std::collections::BTreeMap::new();
+    let mut role_entries: Vec<(VId, fa_model::Entry, CommitSeq)> = Vec::new();
+    let role_defs = [
+        ("1000", "Cash", 1u8, 0u8, "cash"),
+        ("1100", "Suspense", 1u8, 0u8, "suspense"),
+        ("1200", "Receivable", 1u8, 0u8, "receivable"),
+        ("1300", "Inventory", 1u8, 0u8, "inventory"),
+        ("1500", "Fixed Asset", 1u8, 0u8, "fixed_asset"),
+        ("1600", "Intercompany", 1u8, 0u8, "intercompany"),
+        ("2000", "Payable", 2u8, 1u8, "payable"),
+        ("2100", "Accrued Expense", 2u8, 1u8, "accrued_expense"),
+        ("2200", "Investor Capital", 2u8, 1u8, "investor_capital"),
+        ("2300", "Investor Transfer", 2u8, 1u8, "investor_transfer"),
+        ("5100", "Payroll", 5u8, 0u8, "payroll"),
+        ("4100", "IC Activity", 4u8, 1u8, "intercompany_activity"),
+    ];
+    for (idx, (code, name, acct_type, normal, role)) in role_defs.iter().enumerate() {
+        let vid = account_vid(h.book.book_id, code);
+        accounts.insert(
+            vid,
+            AccountRow {
+                vid,
+                code: (*code).into(),
+                name: (*name).into(),
+                account_type: *acct_type,
+                normal_balance: *normal,
+                is_leaf: true,
+                unit_policy: UnitPolicy::Single(usd),
+                created_at: CommitSeq(1),
+                limit: None,
+            },
+        );
+        let ctrl_entry = EntryPayload {
+            schema_minor: 0,
+            book_id: h.book.book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::SCHEMA_CONTROL,
+            effective_date: DateDay::from_ymd(2026, 1, 1).unwrap(),
+            document_date: None,
+            description: Erasable::seal(
+                &(*role).to_string(),
+                None,
+                &h.book.seal_key,
+                [1; 32],
+                [1; 24],
+            ),
+            effective_period: None,
+            unit_totals: Vec::new(),
+            legs: Vec::new(),
+            control: Some(fa_model::ControlPayload::SchemaChange {
+                kind: fa_journal::account_role::SCHEMA_CHANGE_ACCOUNT_ROLE,
+                canonical_bytes: fa_journal::AccountRoleSpec {
+                    account: vid,
+                    role: (*role).into(),
+                    assigned: true,
+                }
+                .encode()
+                .unwrap(),
+            }),
+            base_totals: None,
+            idempotency_key: format!("role-{role}").into_bytes(),
+            origin: EntryOrigin::Control {
+                control_kind: fa_model::ControlKind::CHART_INSTALL,
+                spec_body_digest: [1; 32],
+            },
+            principal_ref: VId(7),
+            session_ref: None,
+            evidence: Vec::new(),
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        }
+        .seal(Vec::new(), None)
+        .unwrap();
+        role_entries.push((VId(7000 + idx as u128), ctrl_entry, CommitSeq(1)));
+    }
+    let roles = AccountRoles::fold(
+        role_entries
+            .iter()
+            .map(|(vid, entry, seq)| (*vid, entry, *seq)),
+    )
+    .expect("fold account roles");
+    let empty_with_roles = base_empty(roles.clone(), accounts.clone());
+    for row in &registered {
+        let params = Params::defaults(&row.id).expect("default params");
+        let inputs = catalog::Inputs {
+            account: row
+                .inputs
+                .iter()
+                .any(|i| i.name == "account")
+                .then_some(VId(1)),
+            source: row
+                .inputs
+                .iter()
+                .any(|i| i.name == "source")
+                .then_some(VId(2)),
+        };
+        let proc_box = catalog::build(&row.id, params, inputs).expect("build procedure");
+        let run = run_over(&empty_with_roles, &h.book, proc_box.as_ref())
+            .unwrap_or_else(|e| panic!("{} failed with roles assigned: {e:?}", row.id));
+        assert!(run.findings.is_empty());
+        let cov = run
+            .coverage
+            .as_ref()
+            .unwrap_or_else(|| panic!("{} missing coverage report", row.id));
+        assert!(
+            cov.is_not_tested(),
+            "{} must report NotTested when all roles exist but required records are absent, got {:?}",
+            row.id,
+            cov
+        );
+        let summary = cov.human_summary().expect("NotTested summary");
+        assert!(summary.starts_with("Nothing was tested:"));
+    }
+
+    // Pass 3: specific checks matching the three reality-check defects:
+    // (a) graph.related_party_exposure with postings present but 0 relationships -> NotTested
+    // (b) graph.kiting with cash role + postings present but 0 bank transfers -> NotTested
+    // (c) graph.ponzi_motif with cash + investor_capital + investor party + subscription on 2026-01-04
+    //     -> PartlyTested naming "windows of 90 days counted from 2026-01-04 only"
+    let mut populated = empty_with_roles;
+    let cash_vid = account_vid(h.book.book_id, "1000");
+    let cap_vid = account_vid(h.book.book_id, "2200");
+    let party_vid = VId(9001);
+    let party_dim_vid = VId(9002);
+    populated.rea.parties.insert(
+        party_vid,
+        PartyRow {
+            vid: party_vid,
+            dimension_value_vid: party_dim_vid,
+            code: "INV-1".into(),
+            kind: PartyKind::Counterparty,
+            name: Erasable::seal(
+                &"Investor One".to_string(),
+                None,
+                &h.book.seal_key,
+                [3; 32],
+                [3; 24],
+            ),
+            identifiers: Vec::new(),
+            external_ids: Vec::new(),
+            created_at: CommitSeq(1),
+        },
+    );
+    let mut dr = LegPayload::simple(Side::Debit, cash_vid, Amount::new(usd, 100_000));
+    dr.dimension_set.push((PARTY_DIMENSION, party_dim_vid));
+    let mut cr = LegPayload::simple(Side::Credit, cap_vid, Amount::new(usd, 100_000));
+    cr.dimension_set.push((PARTY_DIMENSION, party_dim_vid));
+    let legs = vec![dr, cr];
+    let unit_totals = EntryPayload::fold_unit_totals(&legs).unwrap();
+    let entry = EntryPayload {
+        schema_minor: 0,
+        book_id: h.book.book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::ORIGINAL,
+        effective_date: DateDay::from_ymd(2026, 1, 4).unwrap(),
+        document_date: None,
+        description: Erasable::seal(
+            &"Initial subscription".to_string(),
+            None,
+            &h.book.seal_key,
+            [4; 32],
+            [4; 24],
+        ),
+        effective_period: None,
+        unit_totals,
+        legs,
+        control: None,
+        base_totals: None,
+        idempotency_key: b"ponzi-sub-1".to_vec(),
+        origin: EntryOrigin::Intent {
+            intent_oid: Oid([4; 32]),
+            intent_kind: 1,
+        },
+        principal_ref: VId(7),
+        session_ref: None,
+        evidence: Vec::new(),
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        extensions: Vec::new(),
+        tags: Vec::new(),
+    }
+    .seal(Vec::new(), None)
+    .unwrap();
+    populated.entries.push(fa_lantern::SnapshotEntry {
+        vid: VId(500),
+        entry,
+        recorded_at: CommitSeq(2),
+        period: "FY2026-P01".into(),
+        approvals: Vec::new(),
+    });
+
+    let rp_proc = catalog::build(
+        "graph.related_party_exposure",
+        Params::defaults("graph.related_party_exposure").unwrap(),
+        catalog::Inputs::default(),
+    )
+    .unwrap();
+    let rp_run = run_over(&populated, &h.book, rp_proc.as_ref()).unwrap();
+    let rp_cov = rp_run.coverage.as_ref().unwrap();
+    assert!(rp_cov.is_not_tested(), "expected NotTested: {rp_cov:?}");
+    let rp_text = rp_cov.human_summary().unwrap();
+    assert!(
+        rp_text.contains("no OWNS, CONTROLS or RELATED_TO relationship is recorded")
+            && rp_text.contains("fa party relate"),
+        "unexpected related_party_exposure summary: {rp_text}"
+    );
+
+    let kit_proc = catalog::build(
+        "graph.kiting",
+        Params::defaults("graph.kiting").unwrap(),
+        catalog::Inputs::default(),
+    )
+    .unwrap();
+    let kit_run = run_over(&populated, &h.book, kit_proc.as_ref()).unwrap();
+    let kit_cov = kit_run.coverage.as_ref().unwrap();
+    assert!(kit_cov.is_not_tested(), "expected NotTested: {kit_cov:?}");
+    let kit_text = kit_cov.human_summary().unwrap();
+    assert!(
+        kit_text.contains("bank statement transfer") && kit_text.contains("fa bank import"),
+        "unexpected kiting summary: {kit_text}"
+    );
+
+    let ponzi_v1_proc = catalog::build_version(
+        "graph.ponzi_motif",
+        1,
+        Params::for_version("graph.ponzi_motif", Some(1)).unwrap(),
+        catalog::Inputs::default(),
+    )
+    .unwrap();
+    let ponzi_v1_run = run_over(&populated, &h.book, ponzi_v1_proc.as_ref()).unwrap();
+    let ponzi_v1_cov = ponzi_v1_run.coverage.as_ref().unwrap();
+    assert!(
+        matches!(ponzi_v1_cov.outcome, CoverageOutcome::PartlyTested { .. }),
+        "expected PartlyTested for retained PonziMotif v1, got {ponzi_v1_cov:?}"
+    );
+    let ponzi_v1_text = ponzi_v1_cov.human_summary().unwrap();
+    assert!(
+        ponzi_v1_text.contains("windows of 90 days counted from 2026-01-04 only"),
+        "expected 90-day window and start date in PonziMotif v1 coverage, got: {ponzi_v1_text}"
+    );
+
+    let ponzi_proc = catalog::build(
+        "graph.ponzi_motif",
+        Params::defaults("graph.ponzi_motif").unwrap(),
+        catalog::Inputs::default(),
+    )
+    .unwrap();
+    let ponzi_run = run_over(&populated, &h.book, ponzi_proc.as_ref()).unwrap();
+    let ponzi_cov = ponzi_run.coverage.as_ref().unwrap();
+    assert!(
+        matches!(ponzi_cov.outcome, CoverageOutcome::PartlyTested { .. }),
+        "expected PartlyTested for default PonziMotif v2, got {ponzi_cov:?}"
+    );
+    let ponzi_text = ponzi_cov.human_summary().unwrap();
+    assert!(
+        ponzi_text.contains("sliding scan windows") && ponzi_text.contains("2026-01-04"),
+        "expected sliding scan window disclosure in PonziMotif v2 coverage, got: {ponzi_text}"
+    );
+
+    // Verify canonical encode/decode round-trip of ProcedureCoverageReport.
+    for report in [rp_cov, kit_cov, ponzi_cov] {
+        let mut w = fa_model::Writer::new();
+        report.encode(&mut w);
+        let bytes = w.finish().unwrap();
+        let mut r = fa_model::Reader::new(&bytes);
+        let decoded = ProcedureCoverageReport::decode(&mut r).unwrap();
+        r.finish().unwrap();
+        assert_eq!(&decoded, report);
+    }
+}
+
+/// Acceptance test for `fa-r8zg.45`: accusing detectors (`payroll.ghost`,
+/// `graph.shell_signature`, `graph.ponzi_motif`, `graph.layering`,
+/// `graph.related_party_exposure`, `graph.structuring`) agree exactly with
+/// their independent naive reference forms across 200 seeded books.
+#[test]
+fn accusing_detectors_agree_with_their_naive_forms() {
+    naive_differential::run_accusing_detectors_differential();
+}
+
+/// Acceptance test for `fa-r8zg.45`: court-used solvency, preference, Ponzi,
+/// and distribution procedures (`solvency.balance_sheet_test`,
+/// `solvency.cash_flow_test`, `ponzi.net_investment`, `distribution.pro_rata`,
+/// `distribution.rising_tide`, `lookback.preferences`) agree exactly with
+/// their independent naive reference forms across 200 seeded books.
+#[test]
+fn solvency_and_preference_procedures_agree_with_their_naive_forms() {
+    naive_differential::run_solvency_and_preference_differential();
+}
+
+/// Acceptance test for `fa-r8zg.45`: reintroducing `payroll.ghost` v2's
+/// payee-blind grouping is caught against `naive_payroll_ghost` and shrunk to
+/// a <= 4-entry minimal book.
+#[test]
+fn a_planted_grouping_error_is_caught_and_shrunk() {
+    naive_differential::run_planted_grouping_error_discrimination();
 }

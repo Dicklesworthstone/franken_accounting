@@ -279,6 +279,29 @@ pub fn paid(snapshot: &Snapshot) -> Result<MoneyFlow, LanternError> {
     fold(entries, legs, "paid:party-capacity-entity-v1")
 }
 
+/// Verify a derived PAID [`MoneyFlow`] projection against a full journal
+/// refold of `snapshot` (`FA-INV-04`, `fa-b6xs`). Any altered edge amount,
+/// missing/extra edge, entry-count discrepancy, or digest mismatch returns
+/// [`fa_registers::RegisterError::ProjectionDrift`].
+#[cfg(test)]
+pub(crate) fn verify_paid_projection(
+    observed: &MoneyFlow,
+    snapshot: &Snapshot,
+) -> Result<MoneyFlow, LanternError> {
+    let reference = paid(snapshot)?;
+    if observed.digest != reference.digest
+        || observed.entries != reference.entries
+        || observed.edges != reference.edges
+    {
+        return Err(fa_registers::RegisterError::ProjectionDrift(format!(
+            "PAID money-flow projection disagrees with full Snapshot refold at seq {}",
+            snapshot.coordinate.known_at.0
+        ))
+        .into());
+    }
+    Ok(reference)
+}
+
 /// Flow legs folded per `(from, to, unit, period)` under digest `domain`.
 fn fold(entries: u64, legs: Vec<FlowLeg>, domain: &str) -> Result<MoneyFlow, LanternError> {
     let mut edges: BTreeMap<(u128, u128, u32, String), (i128, u64)> = BTreeMap::new();
@@ -1055,4 +1078,212 @@ fn query_procedure_sublinear_op_witness_scaling() {
     assert_eq!(mid_slice.work.entries_decoded, 0);
     assert!(mid_slice.work.fenwick_blocks_read <= 8);
     assert!(mid_slice.work.tail_deltas_read == 7);
+}
+
+#[cfg(test)]
+#[test]
+fn paid_projection_drift_detected() {
+    use fa_model::{EntryOrigin, EntryPayload, Erasable, Id128, Oid, SealKey};
+    use fa_money::{Amount, UnitId};
+
+    let book_id = Id128([0x66; 16]);
+    let seal_key = SealKey([0x77; 32]);
+    let day_1 = DateDay::from_ymd(2026, 2, 10).unwrap();
+    let party_a = fa_model::party_vid(book_id, "PARTY-A");
+    let party_a_val = fa_model::party_value_vid(book_id, "PARTY-A");
+    let party_b = fa_model::party_vid(book_id, "PARTY-B");
+    let party_b_val = fa_model::party_value_vid(book_id, "PARTY-B");
+
+    let make_entry = |vid: u128,
+                      seq: u64,
+                      cents: i128,
+                      from_party: Option<VId>,
+                      to_party: Option<VId>,
+                      key: &[u8]|
+     -> crate::SnapshotEntry {
+        let mut debit = LegPayload::simple(Side::Debit, VId(1010), Amount::new(UnitId(0), cents));
+        let mut credit = LegPayload::simple(Side::Credit, VId(1010), Amount::new(UnitId(0), cents));
+        if let Some(val) = to_party {
+            debit.dimension_set.push((PARTY_DIMENSION, val));
+        }
+        if let Some(val) = from_party {
+            credit.dimension_set.push((PARTY_DIMENSION, val));
+        }
+        let legs = vec![debit, credit];
+        let unit_totals = EntryPayload::fold_unit_totals(&legs).unwrap();
+        let payload = EntryPayload {
+            schema_minor: 0,
+            book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::ORIGINAL,
+            effective_date: day_1,
+            document_date: Some(day_1),
+            description: Erasable::seal(
+                &"paid transfer".to_string(),
+                None,
+                &seal_key,
+                [1; 32],
+                [2; 24],
+            ),
+            effective_period: None,
+            unit_totals,
+            legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: key.to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([0x11; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: VId(1),
+            session_ref: None,
+            evidence: Vec::new(),
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        crate::SnapshotEntry {
+            vid: VId(vid),
+            entry: payload.seal(Vec::new(), None).expect("seal transfer"),
+            recorded_at: CommitSeq(seq),
+            period: "FY2026-P02".into(),
+            approvals: Vec::new(),
+        }
+    };
+
+    let mut parties = BTreeMap::new();
+    for (pvid, dvid, code) in [
+        (party_a, party_a_val, "PARTY-A"),
+        (party_b, party_b_val, "PARTY-B"),
+    ] {
+        parties.insert(
+            pvid,
+            fa_journal::rea::PartyRow {
+                vid: pvid,
+                dimension_value_vid: dvid,
+                code: code.into(),
+                kind: fa_model::PartyKind::Counterparty,
+                name: Erasable::seal(&code.to_string(), None, &seal_key, [3; 32], [4; 24]),
+                identifiers: Vec::new(),
+                external_ids: Vec::new(),
+                created_at: CommitSeq(1),
+            },
+        );
+    }
+
+    // Entry 1: PARTY-A -> PARTY-B ($1,000.00). Entry 2: no party dimensions -> contributes 0 PAID edges.
+    let snapshot = Snapshot {
+        coordinate: crate::Coordinate {
+            book_id,
+            known_at: CommitSeq(20),
+            effective_through: Some(day_1),
+        },
+        entries: vec![
+            make_entry(
+                101,
+                10,
+                100_000,
+                Some(party_a_val),
+                Some(party_b_val),
+                b"p1",
+            ),
+            make_entry(102, 11, 55_000, None, None, b"p2-unpartied"),
+        ],
+        accounts: BTreeMap::new(),
+        roles: fa_journal::AccountRoles::default(),
+        periods: BTreeMap::new(),
+        transitions: BTreeMap::new(),
+        open_items_as_of: None,
+        rea: fa_journal::rea::ReaSnapshot {
+            known_at: CommitSeq(20),
+            parties,
+            instruments: BTreeMap::new(),
+            legal_entities: BTreeMap::new(),
+            external_ids: BTreeMap::new(),
+            relationships: Vec::new(),
+            events: BTreeMap::new(),
+            deposit_profiles: Vec::new(),
+        },
+        declared_entities: BTreeMap::new(),
+        attestations: BTreeMap::new(),
+        documents: BTreeMap::new(),
+        supplements: BTreeMap::new(),
+        bank_reconciliations: None,
+        bank_transfers: None,
+        time_zone_policy: None,
+        inputs_digest: [0u8; 32],
+    };
+
+    // Positive: fresh PAID fold verifies cleanly and excludes the un-partied entry.
+    let observed = paid(&snapshot).expect("paid fold");
+    assert_eq!(
+        observed.edges.len(),
+        1,
+        "un-partied entry must contribute zero PAID edges"
+    );
+    assert_eq!(observed.edges[0].from, party_a);
+    assert_eq!(observed.edges[0].to, party_b);
+    assert_eq!(observed.edges[0].mantissa, 100_000);
+    let verified = verify_paid_projection(&observed, &snapshot).expect("valid PAID projection");
+    assert_eq!(verified, observed);
+
+    // Planted negative 1: 1-cent corruption on a PAID edge triggers ProjectionDrift.
+    let mut corrupted_amount = observed.clone();
+    corrupted_amount.edges[0].mantissa = 100_001;
+    assert!(
+        matches!(
+            verify_paid_projection(&corrupted_amount, &snapshot),
+            Err(LanternError::Register(
+                fa_registers::RegisterError::ProjectionDrift(_)
+            ))
+        ),
+        "1-cent tampered PAID edge must fail verification with ProjectionDrift"
+    );
+
+    // Planted negative 2: digest-only 1-bit tamper triggers ProjectionDrift.
+    let mut corrupted_digest = observed.clone();
+    corrupted_digest.digest[0] ^= 0x01;
+    assert!(
+        matches!(
+            verify_paid_projection(&corrupted_digest, &snapshot),
+            Err(LanternError::Register(
+                fa_registers::RegisterError::ProjectionDrift(_)
+            ))
+        ),
+        "tampered PAID digest must fail verification with ProjectionDrift"
+    );
+
+    // Planted negative 3: dropping the edge or forging an extra PAID edge triggers ProjectionDrift.
+    let mut dropped = observed.clone();
+    dropped.edges.clear();
+    assert!(
+        matches!(
+            verify_paid_projection(&dropped, &snapshot),
+            Err(LanternError::Register(
+                fa_registers::RegisterError::ProjectionDrift(_)
+            ))
+        ),
+        "dropped PAID edge must fail verification with ProjectionDrift"
+    );
+
+    let mut forged_extra = observed;
+    forged_extra.edges.push(FlowEdge {
+        from: BOOK_NODE,
+        to: party_b,
+        unit_id: 0,
+        period: "FY2026-P02".into(),
+        mantissa: 55_000,
+        contributions: 1,
+    });
+    assert!(
+        matches!(
+            verify_paid_projection(&forged_extra, &snapshot),
+            Err(LanternError::Register(
+                fa_registers::RegisterError::ProjectionDrift(_)
+            ))
+        ),
+        "forged PAID edge from un-partied entry must fail verification with ProjectionDrift"
+    );
 }

@@ -7,7 +7,7 @@ pub(crate) use std::collections::{BTreeMap, BTreeSet};
 pub(crate) use asupersync::runtime::{Runtime, RuntimeBuilder};
 pub(crate) use asupersync::{Budget, Cx};
 pub(crate) use fa_journal::evidence::{Document, add_document};
-pub(crate) use fa_journal::policy::{ApprovalRequest, Approved, record_approval};
+pub(crate) use fa_journal::policy::{ApprovalRequest, Approved};
 pub(crate) use fa_journal::post::read_entry;
 pub(crate) use fa_journal::*;
 pub(crate) use fa_lantern::aging::OpenItemsAging;
@@ -40,6 +40,9 @@ pub(crate) use fgdb::{Database, DatabaseKeys, MemVfs};
 pub(crate) use fgdb_types::context::PurposeContexts;
 pub(crate) use fgdb_types::ids::DatabaseSecurityNamespaceId;
 pub(crate) use fgdb_types::{CommitSeq, VId};
+
+#[path = "../../../fa-journal/tests/support/signed_approval.rs"]
+pub(crate) mod signed_approval;
 
 pub(crate) const PREPARER: VId = VId(7);
 pub(crate) const REVIEWER: VId = VId(8);
@@ -199,7 +202,7 @@ impl Harness {
         let book = &self.book;
         match self
             .runtime
-            .block_on(async move { record_approval(db, &ctx, book, req).await })
+            .block_on(signed_approval::approve(db, &ctx, book, req, None))
             .expect("kernel")
             .expect("approval recorded")
         {
@@ -1013,7 +1016,7 @@ pub(crate) fn corpus_snapshot(
             };
             let (Approved::Recorded { approval, .. } | Approved::AlreadyRecorded { approval, .. }) =
                 runtime
-                    .block_on(async { record_approval(db, &ctx, &book, req).await })
+                    .block_on(signed_approval::approve(db, &ctx, &book, req, None))
                     .unwrap()
                     .unwrap();
             let refused_req = PostRequest {
@@ -1037,7 +1040,7 @@ pub(crate) fn corpus_snapshot(
             };
             let (Approved::Recorded { approval, .. } | Approved::AlreadyRecorded { approval, .. }) =
                 runtime
-                    .block_on(async { record_approval(db, &ctx, &book, req).await })
+                    .block_on(signed_approval::approve(db, &ctx, &book, req, None))
                     .unwrap()
                     .unwrap();
             approvals.push(approval);

@@ -15,6 +15,25 @@ fn with(name: &str, value: i128) -> PonziMotif {
     )
 }
 
+fn build_v1(params: Params) -> Box<dyn Procedure> {
+    fa_lantern::catalog::build_version(
+        PonziMotif::ID,
+        1,
+        params,
+        fa_lantern::catalog::Inputs::default(),
+    )
+    .unwrap()
+}
+
+fn with_v1(name: &str, value: i128) -> Box<dyn Procedure> {
+    build_v1(
+        Params::for_version(PonziMotif::ID, Some(1))
+            .unwrap()
+            .set(name, value)
+            .unwrap(),
+    )
+}
+
 /// Registers an investor party in the snapshot; its dimension value.
 fn investor(h: &Harness, snapshot: &mut Snapshot, code: &str) -> VId {
     let party = fa_model::party_vid(h.book.book_id, code);
@@ -116,7 +135,7 @@ fn ponzi_motif_flags_new_money_funding_earlier_investors() {
 
     // Without the cash role the procedure is refused, never run over
     // nothing.
-    let refused = run_over(&snapshot, &h.book, &with("window_days", 30));
+    let refused = run_over(&snapshot, &h.book, with_v1("window_days", 30).as_ref());
     assert!(
         matches!(&refused, Err(LanternError::RoleUnassigned { role, .. }) if role == "cash"),
         "{refused:?}"
@@ -127,8 +146,8 @@ fn ponzi_motif_flags_new_money_funding_earlier_investors() {
     ]);
     snapshot.fold_roles().unwrap();
 
-    let procedure = with("window_days", 30);
-    let r = run_over(&snapshot, &h.book, &procedure).unwrap();
+    let procedure = with_v1("window_days", 30);
+    let r = run_over(&snapshot, &h.book, procedure.as_ref()).unwrap();
     // The entries are built into the snapshot, not journaled, so a cited
     // entry is one the snapshot holds.
     for f in &r.findings {
@@ -161,14 +180,14 @@ fn ponzi_motif_flags_new_money_funding_earlier_investors() {
         "{}",
         f.narrative
     );
-    let row = fa_lantern::bind(PonziMotif::ID).unwrap();
+    let row = fa_lantern::bind_version(PonziMotif::ID, 1).unwrap();
     assert!(
         r.work.within_registered_bound(&row.complexity, &snapshot),
         "{:?}",
         r.work
     );
     assert!(
-        determinism(&snapshot, &h.book, &procedure)
+        determinism(&snapshot, &h.book, procedure.as_ref())
             .unwrap()
             .deterministic()
     );
@@ -176,15 +195,15 @@ fn ponzi_motif_flags_new_money_funding_earlier_investors() {
     // At 6_000 bps W2 is flagged too, Medium: its 40_000 of sales could
     // have paid B's 30_000. Had the shared 7_000 been counted, W2 would be
     // 20_000 of 37_000 (5_405 bps) and stay unflagged.
-    let low = PonziMotif::with(
-        Params::defaults(PonziMotif::ID)
+    let low = build_v1(
+        Params::for_version(PonziMotif::ID, Some(1))
             .unwrap()
             .set("window_days", 30)
             .unwrap()
             .set("min_coverage_bps", 6_000)
             .unwrap(),
     );
-    let r = run_over(&snapshot, &h.book, &low).unwrap();
+    let r = run_over(&snapshot, &h.book, low.as_ref()).unwrap();
     assert_eq!(r.findings.len(), 2, "{:?}", r.findings);
     let w2 = r
         .findings
@@ -197,9 +216,10 @@ fn ponzi_motif_flags_new_money_funding_earlier_investors() {
         vec![Cite::Entry(b_out_vid), Cite::Entry(c_in_vid)]
     );
 
-    // One 90-day window (the default) holds every subscription: nobody is
-    // an earlier investor, so nothing is flagged.
-    let r = run_over(&snapshot, &h.book, &PonziMotif::new().unwrap()).unwrap();
+    // One 90-day window (v1 default) holds every subscription: nobody is
+    // an earlier investor, so v1 flags nothing.
+    let v1_default = build_v1(Params::for_version(PonziMotif::ID, Some(1)).unwrap());
+    let r = run_over(&snapshot, &h.book, v1_default.as_ref()).unwrap();
     assert!(r.findings.is_empty(), "{:?}", r.findings);
 
     // Wider windows also hold every subscription in the first cohort. The
@@ -209,7 +229,7 @@ fn ponzi_motif_flags_new_money_funding_earlier_investors() {
         i128::from(i32::MAX) + 1,
         i128::from(u32::MAX),
     ] {
-        let wide = run_over(&snapshot, &h.book, &with("window_days", window)).unwrap();
+        let wide = run_over(&snapshot, &h.book, with_v1("window_days", window).as_ref()).unwrap();
         assert!(
             wide.findings.is_empty(),
             "window {window}: {:?}",
@@ -227,6 +247,13 @@ fn ponzi_motif_flags_new_money_funding_earlier_investors() {
                 "{name}={invalid}: {refused:?}"
             );
         }
+    }
+    for invalid in [-1, 0, 10_000] {
+        let refused = run_over(&snapshot, &h.book, &with("scan_shuffles", invalid));
+        assert!(
+            matches!(&refused, Err(LanternError::Parameter { name, .. }) if name == "scan_shuffles"),
+            "scan_shuffles={invalid}: {refused:?}"
+        );
     }
 }
 
@@ -259,8 +286,8 @@ fn constructed_ponzi_motif_windows_widen_spans_and_clip_only_the_final_day() {
         (2_147_483_648, 1, 0),
         (4_294_967_295, 1, i32::MAX),
     ] {
-        let procedure = with("window_days", i128::from(window));
-        let result = run_over(&snapshot, &h.book, &procedure).unwrap();
+        let procedure = with_v1("window_days", i128::from(window));
+        let result = run_over(&snapshot, &h.book, procedure.as_ref()).unwrap();
         assert_eq!(result.findings.len(), 1, "window {window}");
         let finding = &result.findings[0];
         assert_eq!(finding.version, 1);
@@ -288,7 +315,7 @@ fn constructed_ponzi_motif_windows_widen_spans_and_clip_only_the_final_day() {
             finding.narrative
         );
         assert!(
-            determinism(&snapshot, &h.book, &procedure)
+            determinism(&snapshot, &h.book, procedure.as_ref())
                 .unwrap()
                 .deterministic()
         );
@@ -364,8 +391,26 @@ fn detects_planted_cohorts() {
     ];
     ponzi.fold_roles().unwrap();
 
-    let proc = with("window_days", 30);
-    let result = run_over(&ponzi, &h.book, &proc).unwrap();
+    // v2 default scan finds the strongest cohort-funded window at default settings.
+    let v2_proc = PonziMotif::new().unwrap();
+    let v2_result = run_over(&ponzi, &h.book, &v2_proc).unwrap();
+    assert_eq!(v2_result.findings.len(), 1, "{:?}", v2_result.findings);
+    assert_eq!(v2_result.findings[0].severity, Severity::High);
+    assert!(
+        v2_result.findings[0]
+            .cites
+            .contains(&Cite::Entry(m_payout_vid))
+            && v2_result.findings[0].cites.contains(&Cite::Entry(l_in_vid))
+    );
+    assert!(
+        determinism(&ponzi, &h.book, &v2_proc)
+            .unwrap()
+            .deterministic()
+    );
+
+    // Retained v1 with 30-day grid also still flags both windows.
+    let v1_proc = with_v1("window_days", 30);
+    let result = run_over(&ponzi, &h.book, v1_proc.as_ref()).unwrap();
     assert_eq!(
         result.findings.len(),
         2,
@@ -379,7 +424,6 @@ fn detects_planted_cohorts() {
     assert!(result.findings.iter().any(|f| {
         f.cites.contains(&Cite::Entry(m_payout_vid)) && f.cites.contains(&Cite::Entry(l_in_vid))
     }));
-    assert!(determinism(&ponzi, &h.book, &proc).unwrap().deterministic());
 
     // Planted negative control: clean operating retailer (operating revenue funds
     // expenses; no investor cohort redemptions funded by later investor inflows).
@@ -398,10 +442,438 @@ fn detects_planted_cohorts() {
         role_entry(&h, h.account("2000"), "investor_capital", CommitSeq(961)),
     ];
     retailer.fold_roles().unwrap();
-    let clean = run_over(&retailer, &h.book, &proc).unwrap();
+    let clean = run_over(&retailer, &h.book, &v2_proc).unwrap();
     assert!(
         clean.findings.is_empty(),
         "clean retailer must produce zero ponzi_motif findings: {:?}",
         clean.findings
+    );
+}
+
+/// `fa-m35p` acceptance test: the default v2 scan run finds the demo Ponzi
+/// scheme (INV-A +100k at day D, INV-B +60k at D+18, INV-A -50k at D+22)
+/// regardless of which calendar day D the scheme starts, reporting window
+/// start, length, new money, payouts, and ratio within the registered work bound.
+#[test]
+fn the_default_run_finds_the_planted_scheme_whatever_day_it_starts() {
+    let default_v2 = PonziMotif::new().expect("default v2 PonziMotif");
+    let default_v1 = build_v1(Params::for_version(PonziMotif::ID, Some(1)).unwrap());
+    let row_v2 = fa_lantern::bind(PonziMotif::ID).expect("registered v2 row");
+    assert_eq!(row_v2.version, 2);
+
+    for start_day in [
+        day(2026, 1, 2),
+        day(2026, 1, 19),
+        day(2026, 2, 7),
+        day(2026, 2, 25),
+        day(2026, 3, 2), // exact demo Ponzi book start date
+    ] {
+        let mut h = harness();
+        let mut snap = h.snapshot();
+        snap.coordinate.effective_through = None;
+        let inv_a = investor(&h, &mut snap, "INV-A");
+        let inv_b = investor(&h, &mut snap, "INV-B");
+        let d_b = DateDay(start_day.0 + 18);
+        let d_pay = DateDay(start_day.0 + 22);
+        let sub_a = movement(
+            &mut h,
+            1001,
+            start_day,
+            "1000",
+            "2000",
+            10_000_000,
+            &[inv_a],
+        );
+        let sub_b = movement(&mut h, 1002, d_b, "1000", "2000", 6_000_000, &[inv_b]);
+        let ret_a = movement(&mut h, 1003, d_pay, "6000", "1000", 5_000_000, &[inv_a]);
+        let (sub_b_vid, ret_a_vid) = (sub_b.vid, ret_a.vid);
+        snap.entries = vec![
+            sub_a,
+            sub_b,
+            ret_a,
+            role_entry(&h, h.account("1000"), "cash", CommitSeq(980)),
+            role_entry(&h, h.account("2000"), "investor_capital", CommitSeq(981)),
+        ];
+        snap.fold_roles().unwrap();
+
+        // Confirm the historical v1 bug: v1 at default 90-day grid misses every one of them.
+        let v1_run = run_over(&snap, &h.book, default_v1.as_ref()).expect("v1 run");
+        assert!(
+            v1_run.findings.is_empty(),
+            "start={start_day}: v1 default 90d grid misses the 22-day scheme"
+        );
+
+        // v2 at default settings finds the scheme on EVERY start date.
+        let v2_run = run_over(&snap, &h.book, &default_v2).expect("v2 default run");
+        assert_eq!(v2_run.version, 2);
+        assert_eq!(v2_run.claim, fa_registry::procedures::Claim::Statistical);
+        assert_eq!(
+            v2_run.findings.len(),
+            1,
+            "start={start_day}: default v2 scan must find the planted Ponzi scheme"
+        );
+        let f = &v2_run.findings[0];
+        assert_eq!(f.version, 2);
+        assert_eq!(f.severity, Severity::High);
+        assert_eq!(f.statistic.name, "new_money_to_redemptions_bps");
+        assert_eq!(f.statistic.value, 12_000);
+        assert_eq!(
+            f.cites,
+            vec![Cite::Entry(ret_a_vid), Cite::Entry(sub_b_vid)]
+        );
+        assert!(
+            f.narrative.contains(&format!("scan window ({d_b}..="))
+                && f.narrative.contains("length 7d")
+                && f.narrative.contains("paid in 6000000")
+                && f.narrative.contains("received 5000000")
+                && f.narrative.contains("ratio 12000 bps"),
+            "start={start_day}: narrative must report start, length, new money, payouts, ratio: {}",
+            f.narrative
+        );
+        assert!(
+            v2_run
+                .work
+                .within_registered_bound(&row_v2.complexity, &snap),
+            "start={start_day}: work {:?} exceeded registered bound",
+            v2_run.work
+        );
+    }
+}
+
+/// `fa-m35p` acceptance test: multiple-window permutation scan correction is
+/// deterministic and replayable from its recorded seed (including under permuted
+/// entry streams), and clean books (operating retailer and single-cohort fund)
+/// produce zero findings.
+#[test]
+fn scan_correction_is_replayable_and_a_clean_book_is_not_flagged() {
+    let mut h = harness();
+    let mut snap = h.snapshot();
+    snap.coordinate.effective_through = None;
+    let inv_a = investor(&h, &mut snap, "INV-A");
+    let inv_b = investor(&h, &mut snap, "INV-B");
+    let inv_c = investor(&h, &mut snap, "INV-C");
+    // 90-day calendar with two tight cohort-funded payouts.
+    snap.entries = vec![
+        movement(
+            &mut h,
+            1101,
+            day(2026, 1, 2),
+            "1000",
+            "2000",
+            100_000,
+            &[inv_a],
+        ),
+        movement(&mut h, 1102, day(2026, 1, 20), "1000", "4000", 5_000, &[]),
+        movement(
+            &mut h,
+            1103,
+            day(2026, 2, 10),
+            "1000",
+            "2000",
+            90_000,
+            &[inv_b],
+        ),
+        movement(
+            &mut h,
+            1104,
+            day(2026, 2, 11),
+            "6000",
+            "1000",
+            40_000,
+            &[inv_a],
+        ),
+        movement(
+            &mut h,
+            1105,
+            day(2026, 2, 12),
+            "6000",
+            "1000",
+            40_000,
+            &[inv_a],
+        ),
+        movement(
+            &mut h,
+            1106,
+            day(2026, 3, 28),
+            "1000",
+            "2000",
+            10_000,
+            &[inv_c],
+        ),
+        movement(&mut h, 1107, day(2026, 3, 30), "1000", "4000", 5_000, &[]),
+        role_entry(&h, h.account("1000"), "cash", CommitSeq(1200)),
+        role_entry(&h, h.account("2000"), "investor_capital", CommitSeq(1201)),
+    ];
+    snap.fold_roles().unwrap();
+
+    let p_seed7 = PonziMotif::with(
+        Params::defaults(PonziMotif::ID)
+            .unwrap()
+            .set("scan_seed", 7)
+            .unwrap(),
+    );
+    let run1 = run_over(&snap, &h.book, &p_seed7).expect("run 1");
+    let run2 = run_over(&snap, &h.book, &p_seed7).expect("run 2");
+    assert_eq!(run1.findings, run2.findings);
+    assert_eq!(run1.findings_digest, run2.findings_digest);
+    assert_eq!(run1.claim, fa_registry::procedures::Claim::Statistical);
+    assert_eq!(run1.findings.len(), 1);
+    let nar = &run1.findings[0].narrative;
+    assert!(
+        nar.contains("scan correction ")
+            && nar.contains("/199 shuffles >= observed (p=")
+            && nar.contains("seed=7)"),
+        "narrative must disclose scan correction and seed: {nar}"
+    );
+    assert!(
+        determinism(&snap, &h.book, &p_seed7)
+            .expect("determinism witness")
+            .deterministic(),
+        "scan correction must replay bit-for-bit across permuted entry streams"
+    );
+
+    // Clean book 1: ordinary operating retailer with zero investor capital movements.
+    let mut clean_retail = h.snapshot();
+    clean_retail.coordinate.effective_through = None;
+    clean_retail.entries = vec![
+        movement(&mut h, 1201, day(2026, 1, 5), "1000", "4000", 50_000, &[]),
+        movement(&mut h, 1202, day(2026, 1, 15), "6000", "1000", 20_000, &[]),
+        movement(&mut h, 1203, day(2026, 2, 10), "1000", "4000", 60_000, &[]),
+        movement(&mut h, 1204, day(2026, 3, 15), "6000", "1000", 25_000, &[]),
+        role_entry(&h, h.account("1000"), "cash", CommitSeq(1250)),
+        role_entry(&h, h.account("2000"), "investor_capital", CommitSeq(1251)),
+    ];
+    clean_retail.fold_roles().unwrap();
+    assert!(
+        run_over(&clean_retail, &h.book, &p_seed7)
+            .expect("clean retail")
+            .findings
+            .is_empty()
+    );
+
+    // Clean book 2: legitimate single-cohort fund where founders subscribe together on
+    // day 1 and later take distributions from operating revenue (no later investor cohort).
+    let mut clean_fund = h.snapshot();
+    clean_fund.coordinate.effective_through = None;
+    let f1 = investor(&h, &mut clean_fund, "FOUNDER-1");
+    let f2 = investor(&h, &mut clean_fund, "FOUNDER-2");
+    clean_fund.entries = vec![
+        movement(
+            &mut h,
+            1301,
+            day(2026, 1, 2),
+            "1000",
+            "2000",
+            100_000,
+            &[f1],
+        ),
+        movement(
+            &mut h,
+            1302,
+            day(2026, 1, 2),
+            "1000",
+            "2000",
+            100_000,
+            &[f2],
+        ),
+        movement(&mut h, 1303, day(2026, 2, 15), "1000", "4000", 80_000, &[]),
+        movement(&mut h, 1304, day(2026, 3, 1), "6000", "1000", 20_000, &[f1]),
+        role_entry(&h, h.account("1000"), "cash", CommitSeq(1350)),
+        role_entry(&h, h.account("2000"), "investor_capital", CommitSeq(1351)),
+    ];
+    clean_fund.fold_roles().unwrap();
+    assert!(
+        run_over(&clean_fund, &h.book, &p_seed7)
+            .expect("clean fund")
+            .findings
+            .is_empty()
+    );
+}
+
+/// `fa-m35p` acceptance test: retained version-1 (`graph.ponzi_motif@1`)
+/// certificates replay byte-identically under v1's fixed-grid semantics and v1's
+/// two-parameter registry contract without being reinterpreted by v2.
+#[test]
+fn certificates_of_the_previous_version_still_replay() {
+    let mut h = harness();
+    let mut snap = h.snapshot();
+    snap.coordinate.effective_through = None;
+    let inv_a = investor(&h, &mut snap, "INV-A");
+    let inv_b = investor(&h, &mut snap, "INV-B");
+    snap.entries = vec![
+        movement(
+            &mut h,
+            1401,
+            day(2026, 1, 5),
+            "1000",
+            "2000",
+            100_000,
+            &[inv_a],
+        ),
+        movement(
+            &mut h,
+            1402,
+            day(2026, 2, 10),
+            "1000",
+            "2000",
+            60_000,
+            &[inv_b],
+        ),
+        movement(
+            &mut h,
+            1403,
+            day(2026, 2, 15),
+            "6000",
+            "1000",
+            50_000,
+            &[inv_a],
+        ),
+        role_entry(&h, h.account("1000"), "cash", CommitSeq(1450)),
+        role_entry(&h, h.account("2000"), "investor_capital", CommitSeq(1451)),
+    ];
+    snap.fold_roles().unwrap();
+
+    // 1. v1 parameter set has ONLY window_days and min_coverage_bps (no v2 scan params).
+    let v1_params = Params::for_version(PonziMotif::ID, Some(1)).expect("v1 params");
+    assert_eq!(v1_params.get("window_days").unwrap(), 90);
+    assert_eq!(v1_params.get("min_coverage_bps").unwrap(), 10_000);
+    assert!(v1_params.get("scan_shuffles").is_err());
+    assert!(v1_params.get("scan_seed").is_err());
+
+    // 2. Historical v1 run at window_days=30 replays its exact fixed-grid narrative and digest.
+    let v1_30 = build_v1(v1_params.clone().set("window_days", 30).unwrap());
+    let run_v1_a = run_over(&snap, &h.book, v1_30.as_ref()).expect("v1 replay A");
+    let run_v1_b = run_over(&snap, &h.book, v1_30.as_ref()).expect("v1 replay B");
+    assert_eq!(run_v1_a.version, 1);
+    assert_eq!(run_v1_a.findings_digest, run_v1_b.findings_digest);
+    assert_eq!(run_v1_a.findings.len(), 1);
+    assert_eq!(run_v1_a.findings[0].version, 1);
+    assert!(
+        run_v1_a.findings[0]
+            .narrative
+            .starts_with("window 1 (2026-02-04..=2026-03-05, unit "),
+        "{}",
+        run_v1_a.findings[0].narrative
+    );
+
+    // 3. Historical v1 default (90d) stays 0 findings while v2 default (90d) finds the scheme.
+    let v1_90 = build_v1(v1_params);
+    assert!(
+        run_over(&snap, &h.book, v1_90.as_ref())
+            .expect("v1 90d")
+            .findings
+            .is_empty()
+    );
+    let v2_90 = run_over(&snap, &h.book, &PonziMotif::new().unwrap()).expect("v2 90d");
+    assert_eq!(v2_90.version, 2);
+    assert_eq!(v2_90.findings.len(), 1);
+    assert_ne!(v2_90.findings_digest, run_v1_a.findings_digest);
+
+    // 4. Unsupported future version is refused cleanly.
+    assert!(matches!(
+        fa_lantern::catalog::build_version(
+            PonziMotif::ID,
+            3,
+            Params::defaults(PonziMotif::ID).unwrap(),
+            fa_lantern::catalog::Inputs::default(),
+        ),
+        Err(LanternError::Version { .. })
+    ));
+}
+
+#[test]
+fn ponzi_scan_shuffle_draws_only_post_subscription_dates_and_avoids_downward_p_bias() {
+    let mut h = harness();
+    let mut snap = h.snapshot();
+    snap.coordinate.effective_through = None;
+    let early = investor(&h, &mut snap, "INV-EARLY");
+    let late = investor(&h, &mut snap, "INV-LATE");
+
+    // Calendar spans 2026-01-01 .. 2026-06-30 (181 days).
+    // `early` subscribes on 2026-06-01 (day 152 of the 181-day span) and gets a
+    // payout on 2026-06-20 while `late` subscribes on 2026-06-15.
+    // An unrelated early subscription on 2026-01-01 stretches `cal_min` far before
+    // `early`'s first subscription: if shuffles drew from [cal_min, cal_max],
+    // ~84% of shuffled payouts for `early` would land BEFORE `early` subscribed
+    // (impossible!), crashing the null p-value. Conditioning on [first_sub + 1, cal_max]
+    // keeps every shuffled payout feasible and produces a realistic (non-tiny) p-value.
+    let anchor = investor(&h, &mut snap, "INV-ANCHOR");
+    snap.entries = vec![
+        movement(
+            &mut h,
+            1501,
+            day(2026, 1, 1),
+            "1000",
+            "2000",
+            10_000,
+            &[anchor],
+        ),
+        movement(
+            &mut h,
+            1502,
+            day(2026, 6, 1),
+            "1000",
+            "2000",
+            50_000,
+            &[early],
+        ),
+        movement(
+            &mut h,
+            1503,
+            day(2026, 6, 15),
+            "1000",
+            "2000",
+            50_000,
+            &[late],
+        ),
+        movement(
+            &mut h,
+            1504,
+            day(2026, 6, 20),
+            "6000",
+            "1000",
+            50_000,
+            &[early],
+        ),
+        movement(
+            &mut h,
+            1505,
+            day(2026, 6, 30),
+            "1000",
+            "2000",
+            10_000,
+            &[anchor],
+        ),
+        role_entry(&h, h.account("1000"), "cash", CommitSeq(1550)),
+        role_entry(&h, h.account("2000"), "investor_capital", CommitSeq(1551)),
+    ];
+    snap.fold_roles().unwrap();
+
+    let proc = PonziMotif::with(
+        Params::defaults(PonziMotif::ID)
+            .unwrap()
+            .set("scan_shuffles", 100)
+            .unwrap()
+            .set("scan_seed", 42)
+            .unwrap(),
+    );
+    let run = run_over(&snap, &h.book, &proc).expect("ponzi v2 scan");
+    assert_eq!(run.findings.len(), 1);
+    let narrative = &run.findings[0].narrative;
+    // Extract `p=X.XX%` from the narrative; with only 29 feasible days in June
+    // (Jun 2..Jun 30) and a 30-day/60-day/90-day scan covering Jun 15..Jun 30,
+    // nearly every feasible post-subscription draw hits the window, so p must be
+    // high (>= 20%), never biased down to ~3-10% by impossible Jan..May draws.
+    let p_str = narrative
+        .split("p=")
+        .nth(1)
+        .and_then(|s| s.split('%').next())
+        .expect("p=...% in ponzi scan narrative");
+    let parts: Vec<&str> = p_str.split('.').collect();
+    assert_eq!(parts.len(), 2, "expected X.XX% in {narrative}");
+    let p_bps: u64 = parts[0].parse::<u64>().unwrap() * 100 + parts[1].parse::<u64>().unwrap();
+    assert!(
+        p_bps >= 2_000,
+        "conditional post-subscription shuffle p must be >= 20.00% here, got {p_str}% in: {narrative}"
     );
 }

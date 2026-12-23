@@ -36,6 +36,7 @@ pub mod assertion_drift;
 pub mod bank_reconciliation;
 pub mod catalog;
 pub mod conformal;
+pub mod coverage;
 pub mod cutoff;
 pub mod digits;
 pub mod duplicates;
@@ -43,6 +44,7 @@ pub mod graph;
 pub mod jet;
 pub mod kiting;
 pub mod numbers;
+pub mod power;
 pub mod projection;
 pub mod sample;
 pub mod snapshot;
@@ -69,10 +71,17 @@ use fgdb_types::context::QueryCx;
 use fgdb_types::{CommitSeq, VId};
 
 pub use conformal::{
-    DetectorThresholdCard, E_VALUE_SCALE, EValueCalibrator, EbhFindingInput, EbhFindingOutcome,
-    EbhFindingsCard, LabeledDetectorMetrics, SplitConformalBound, ThresholdCandidateEvaluation,
-    WilsonIntervalBps, calibrate_detector_threshold, calibrate_findings_ebh,
-    calibrate_split_conformal, conformal_e_value_scaled, wilson_interval_95_bps,
+    CalibrationStatus, DetectorThresholdCard, E_VALUE_SCALE, EValueCalibrator,
+    EXCHANGEABILITY_STATEMENT, EbhFindingInput, EbhFindingOutcome, EbhFindingsCard,
+    LabeledDetectorMetrics, MEASURED_SYNTHETIC_NO_CLAIM, NearMissVsEasyRow, RetainedThresholdCard,
+    SplitConformalBound, THRESHOLD_CARD_FORMAT, ThresholdCandidateEvaluation, WilsonIntervalBps,
+    calibrate_detector_threshold, calibrate_findings_ebh, calibrate_split_conformal,
+    conformal_e_value_scaled, wilson_interval_95_bps,
+};
+pub use coverage::{CoverageOutcome, MissingRequirement, ProcedureCoverageReport};
+pub use power::{
+    MAX_POWER_TRIALS, POWER_DISCLAIMER, PlantedTrialRecord, PowerBucketSummary, PowerRequest,
+    PowerSizeBucket, SeededPowerReport, has_planter, measure_seeded_power,
 };
 pub use snapshot::{Snapshot, SnapshotEntry, Transition};
 
@@ -183,6 +192,13 @@ pub enum LanternError {
         procedure: String,
         role: String,
     },
+    /// The caller required a test, and these procedures had no record to
+    /// test: `missing` says which kinds, `add` which commands record them.
+    NotTested {
+        procedures: Vec<String>,
+        missing: Vec<String>,
+        add: Vec<String>,
+    },
 }
 
 /// The account role each role-selected procedure draws its population from
@@ -242,6 +258,7 @@ impl LanternError {
                     .into(),
             ),
             Self::BudgetExhausted { fix, .. } => Some(fix.clone()),
+            Self::NotTested { add, .. } => Some(add.join(" ; ")),
             Self::RoleUnassigned { procedure, role }
                 if procedure == cutoff::ReconIntercompany::ID
                     && role == "intercompany or intercompany_activity" =>
@@ -301,6 +318,16 @@ impl fmt::Display for LanternError {
             Self::Cancelled { procedure, used } => write!(
                 f,
                 "procedure `{procedure}` was cancelled after {used} work units; nothing was reported"
+            ),
+            Self::NotTested {
+                procedures,
+                missing,
+                ..
+            } => write!(
+                f,
+                "nothing was tested by {}: {}",
+                procedures.join(", "),
+                missing.join("; ")
             ),
             Self::RoleUnassigned { procedure, role } => write!(
                 f,
@@ -997,6 +1024,20 @@ impl Work {
                 comparisons: n_log_n
                     .saturating_add(entries.saturating_mul(crate::duplicates::MAX_NEAR_CANDIDATES)),
             }),
+            // graph.ponzi_motif v2: initial leg pass + two-pointer scan across
+            // at most 6 registered lengths for the observed book and up to
+            // MAX_SCAN_SHUFFLES (9999) permutation shuffles.
+            "O(legs log legs + scan_lengths × (1 + scan_shuffles) × movements)" => Some(Self {
+                entries,
+                legs,
+                comparisons: n_log_n.saturating_add(
+                    entries
+                        .max(1)
+                        .saturating_mul(6)
+                        .saturating_mul(10_000)
+                        .saturating_mul(8),
+                ),
+            }),
             // jet.unusual_accounts: each entry expands its debit/credit
             // account pairs once to count them and once to select a finding.
             // Raw side counts bound the deduplicated candidates without
@@ -1164,6 +1205,7 @@ pub enum ProcedureDetail {
     #[default]
     None,
     ScheduledCashFlow(BTreeMap<(u32, Option<VId>), solvency::UnitCashFlowSolvency>),
+    PayrollGhost(cutoff::PayrollGhostDetail),
 }
 
 /// A registered procedure (plan §11.1).
@@ -1197,6 +1239,12 @@ pub trait Procedure {
     ) -> Result<(Vec<Finding>, ProcedureDetail), LanternError> {
         Ok((self.run(snapshot, book, work)?, ProcedureDetail::None))
     }
+
+    /// Structural limits observed when running over `snapshot` (e.g. fixed-stride
+    /// window alignment), surfaced as `CoverageOutcome::PartlyTested` when non-empty.
+    fn coverage_limits(&self, _snapshot: &Snapshot, _book: &BookContext) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// The certified result of one run: what was computed, over what, with what,
@@ -1221,9 +1269,31 @@ pub struct ProcedureRun {
     pub findings_digest: [u8; 32],
     pub decision_card: fa_policy::DecisionCard,
     pub decision_card_digest: [u8; 32],
+    /// Declared record coverage and tested/not-tested/partly-tested outcome
+    /// (`fa-r8zg.42`). `None` only when decoded from a pre-coverage certificate.
+    pub coverage: Option<ProcedureCoverageReport>,
+    /// Honest calibration status (`fa-r8zg.20`): `Uncalibrated`,
+    /// `MeasuredSynthetic`, or `SplitConformal`.
+    pub calibration: CalibrationStatus,
 }
 
 impl ProcedureRun {
+    /// Refuse a run that found nothing because it had nothing to test. A
+    /// certificate issued before coverage was recorded says nothing on this
+    /// and passes.
+    pub fn require_tested(&self) -> Result<(), LanternError> {
+        let Some(CoverageOutcome::NotTested { missing }) =
+            self.coverage.as_ref().map(|coverage| &coverage.outcome)
+        else {
+            return Ok(());
+        };
+        Err(LanternError::NotTested {
+            procedures: vec![self.procedure.clone()],
+            missing: missing.iter().map(|gap| gap.message.clone()).collect(),
+            add: missing.iter().map(|gap| gap.add_command.clone()).collect(),
+        })
+    }
+
     /// Structured summary line logging population size, parameters digest,
     /// and findings count for audit and test transcripts.
     #[must_use]
@@ -1294,6 +1364,17 @@ pub fn bind_version(id: &str, version: u16) -> Result<Row, LanternError> {
     if id == cutoff::SolvencyCashFlowTest::ID && matches!(version, 5 | 6) && row.version == 7 {
         row.parameters.retain(|p| p.name != "same_day_order");
         row.version = version;
+        return Ok(row);
+    }
+    if id == cutoff::PayrollGhost::ID && version == 2 && row.version == 3 {
+        row.version = 2;
+        return Ok(row);
+    }
+    if id == cutoff::PonziMotif::ID && version == 1 && row.version == 2 {
+        row.version = 1;
+        row.complexity = "O(legs log legs)".into();
+        row.parameters
+            .retain(|p| p.name != "scan_shuffles" && p.name != "scan_seed");
         return Ok(row);
     }
     Err(LanternError::Version {
@@ -1372,6 +1453,20 @@ pub fn run_over_detailed(
     budget: Option<u64>,
     cancellation: Option<&dyn Cancellation>,
 ) -> Result<(ProcedureRun, ProcedureDetail), LanternError> {
+    run_over_with_threshold_card(snapshot, book, procedure, budget, cancellation, None)
+}
+
+/// Evaluate once, optionally citing a retained split-conformal
+/// [`RetainedThresholdCard`] (`fa-r8zg.20`). Refuses cards whose calibration
+/// entries overlap `snapshot` or whose procedure/version/parameter differs.
+pub fn run_over_with_threshold_card(
+    snapshot: &Snapshot,
+    book: &BookContext,
+    procedure: &dyn Procedure,
+    budget: Option<u64>,
+    cancellation: Option<&dyn Cancellation>,
+    threshold_card: Option<&RetainedThresholdCard>,
+) -> Result<(ProcedureRun, ProcedureDetail), LanternError> {
     let mut meter = Meter::new(procedure.id(), budget, cancellation);
     meter.checkpoint()?;
     let row = bind_version(procedure.id(), procedure.version())?;
@@ -1405,7 +1500,43 @@ pub fn run_over_detailed(
         });
         digest(PARAMETERS_DIGEST_DOMAIN, &w.finish()?)
     };
-    let (mut findings, detail) = procedure.run_detailed(snapshot, book, &mut meter)?;
+    coverage::check_preconditions_before_coverage(&row.id, row.version, snapshot)?;
+    let mut coverage_report = coverage::evaluate_coverage(&row, snapshot, book)?;
+    let (mut findings, detail) = if coverage_report.is_not_tested() {
+        // Still run the metered pass so work counts stay consistent with
+        // offline `fa-verify` recomputation (e.g. `jet.post_closing` before
+        // any period close), while keeping `NotTested` findings empty and
+        // preserving the `NotTested` outcome.
+        match procedure.run_detailed(snapshot, book, &mut meter) {
+            Ok(_) => {}
+            Err(err @ LanternError::BudgetExhausted { .. }) => return Err(err),
+            Err(_) => {}
+        }
+        (Vec::new(), ProcedureDetail::None)
+    } else {
+        let (findings, detail) = procedure.run_detailed(snapshot, book, &mut meter)?;
+        let mut limits = procedure.coverage_limits(snapshot, book);
+        if let ProcedureDetail::PayrollGhost(ref ghost) = detail {
+            limits.extend(
+                ghost
+                    .untested_signals
+                    .iter()
+                    .map(|(signal, reason)| format!("{signal}: {reason}")),
+            );
+        }
+        if !limits.is_empty() {
+            match &mut coverage_report.outcome {
+                CoverageOutcome::Tested => {
+                    coverage_report.outcome = CoverageOutcome::PartlyTested { limits };
+                }
+                CoverageOutcome::PartlyTested { limits: existing } => {
+                    existing.extend(limits);
+                }
+                CoverageOutcome::NotTested { .. } => {}
+            }
+        }
+        (findings, detail)
+    };
     meter.checkpoint()?;
     let inputs_digest = if procedure.id() == kiting::Kiting::ID {
         kiting::inputs_digest(snapshot, &mut meter)?
@@ -1447,14 +1578,64 @@ pub fn run_over_detailed(
     };
     let population = snapshot.entries.len() as u64;
     let policy_oid = fa_policy::Steward::embedded()?.policy_oid;
-    let decision_card = fa_policy::decide_lantern_threshold(
-        Some(policy_oid),
-        policy_oid,
-        &row.id,
-        row.version,
-        &parameters,
-        population,
-    );
+    let (decision_card, calibration) = match threshold_card {
+        Some(card) => {
+            card.check_disjoint_from_snapshot(snapshot)
+                .map_err(|e| LanternError::Parameter {
+                    procedure: row.id.clone(),
+                    name: "threshold_card".into(),
+                    message: e.to_string(),
+                })?;
+            let cited = card.to_cited()?;
+            let dc = fa_policy::decide_lantern_threshold_with_card(
+                Some(policy_oid),
+                policy_oid,
+                &row.id,
+                row.version,
+                &parameters,
+                population,
+                Some(&cited),
+            )
+            .map_err(|e| LanternError::Parameter {
+                procedure: row.id.clone(),
+                name: "threshold_card".into(),
+                message: e.to_string(),
+            })?;
+            let status = if dc.chosen.action == fa_policy::CALIBRATED_ACTION_NAME {
+                CalibrationStatus::for_procedure_with_params(
+                    &row.id,
+                    row.version,
+                    &parameters,
+                    Some(&cited),
+                )
+            } else {
+                CalibrationStatus::for_procedure_with_params(
+                    &row.id,
+                    row.version,
+                    &parameters,
+                    None,
+                )
+            };
+            (dc, status)
+        }
+        None => {
+            let dc = fa_policy::decide_lantern_threshold(
+                Some(policy_oid),
+                policy_oid,
+                &row.id,
+                row.version,
+                &parameters,
+                population,
+            );
+            let status = CalibrationStatus::for_procedure_with_params(
+                &row.id,
+                row.version,
+                &parameters,
+                None,
+            );
+            (dc, status)
+        }
+    };
     let decision_card_digest = decision_card.digest()?;
     meter.checkpoint()?;
     let run = ProcedureRun {
@@ -1473,6 +1654,8 @@ pub fn run_over_detailed(
         findings_digest,
         decision_card,
         decision_card_digest,
+        coverage: Some(coverage_report),
+        calibration,
     };
     Ok((run, detail))
 }
@@ -1583,6 +1766,8 @@ mod tests {
             include_str!("catalog/network.rs"),
             include_str!("catalog/network/engine.rs"),
             include_str!("conformal.rs"),
+            include_str!("coverage.rs"),
+            include_str!("power.rs"),
             include_str!("sample.rs"),
             include_str!("solvency.rs"),
         ];
@@ -1754,11 +1939,99 @@ mod tests {
         let run = run_over_metered(&snapshot, &book, &weekend, Some(budget), None).unwrap();
         assert!(run.findings.is_empty());
         assert_eq!(run.work, Work::default());
+        assert!(
+            run.coverage
+                .as_ref()
+                .is_some_and(ProcedureCoverageReport::is_not_tested)
+        );
+    }
+
+    pub(crate) fn one_posting_snapshot_and_book_for_power() -> (Snapshot, BookContext) {
+        one_posting_snapshot_and_book()
+    }
+
+    fn one_posting_snapshot_and_book() -> (Snapshot, BookContext) {
+        use fa_journal::genesis::UnitPolicy;
+        use fa_journal::rows::AccountRow;
+        use fa_model::{EntryClass, EntryOrigin, EntryPayload, Erasable, LegPayload, account_vid};
+        use fa_money::{Amount, Side};
+
+        let (mut snapshot, book) = empty_snapshot_and_book();
+        let usd = book.units.lookup("USD").unwrap();
+        let cash = account_vid(book.book_id, "1000");
+        let rev = account_vid(book.book_id, "4000");
+        for (vid, code, name, account_type, normal_balance) in [
+            (cash, "1000", "Cash", 1u8, 0u8),
+            (rev, "4000", "Revenue", 4u8, 1u8),
+        ] {
+            snapshot.accounts.insert(
+                vid,
+                AccountRow {
+                    vid,
+                    code: code.into(),
+                    name: name.into(),
+                    account_type,
+                    normal_balance,
+                    is_leaf: true,
+                    unit_policy: UnitPolicy::Single(usd),
+                    created_at: CommitSeq(1),
+                    limit: None,
+                },
+            );
+        }
+        let legs = vec![
+            LegPayload::simple(Side::Debit, cash, Amount::new(usd, 100)),
+            LegPayload::simple(Side::Credit, rev, Amount::new(usd, 100)),
+        ];
+        let unit_totals = EntryPayload::fold_unit_totals(&legs).unwrap();
+        let entry = EntryPayload {
+            schema_minor: 0,
+            book_id: book.book_id,
+            branch_id: Id128::TRUNK,
+            class: EntryClass::ORIGINAL,
+            effective_date: DateDay::from_ymd(2026, 1, 15).unwrap(),
+            document_date: None,
+            description: Erasable::seal(
+                &"seed".to_string(),
+                None,
+                &book.seal_key,
+                [1; 32],
+                [1; 24],
+            ),
+            effective_period: None,
+            unit_totals,
+            legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: b"seed-posting".to_vec(),
+            origin: EntryOrigin::Intent {
+                intent_oid: Oid([1; 32]),
+                intent_kind: 1,
+            },
+            principal_ref: VId(7),
+            session_ref: None,
+            evidence: Vec::new(),
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        }
+        .seal(Vec::new(), None)
+        .unwrap();
+        snapshot.entries.push(SnapshotEntry {
+            vid: VId(100),
+            entry,
+            recorded_at: CommitSeq(2),
+            period: "FY2026-P01".into(),
+            approvals: Vec::new(),
+        });
+        (snapshot, book)
     }
 
     #[test]
     fn budget_exhaustion_refuses_mid_run() {
-        let (snapshot, book) = empty_snapshot_and_book();
+        let (snapshot, book) = one_posting_snapshot_and_book();
         let taken = std::cell::Cell::new(0);
         let err = run_over_metered(
             &snapshot,
@@ -1812,7 +2085,7 @@ mod tests {
 
     #[test]
     fn cancellation_is_observed_inside_run() {
-        let (snapshot, book) = empty_snapshot_and_book();
+        let (snapshot, book) = one_posting_snapshot_and_book();
 
         let cancel = std::cell::Cell::new(true);
         let taken = std::cell::Cell::new(0);
@@ -2022,7 +2295,8 @@ mod tests {
             Err(LanternError::Overflow(_))
         ));
 
-        // 2. PayrollGhost deduplicates alternating non-adjacent principals (A, B, A).
+        // 2. Retained PayrollGhost v2 deduplicates alternating non-adjacent principals (A, B, A);
+        //    v3 groups by payee so EMP-B (single payment) is never accused alongside EMP-A's duplicate.
         let party_a = VId(101);
         let party_b = VId(102);
         for (vid, code) in [(party_a, "EMP-A"), (party_b, "EMP-B")] {
@@ -2050,9 +2324,15 @@ mod tests {
             .entries
             .push(make_posting(VId(22), pay_vid, 50_000, Some(party_a), b"p3"));
 
-        let run = run_over(&snapshot, &book, &cutoff::PayrollGhost::new().unwrap()).unwrap();
-        assert_eq!(run.findings.len(), 1);
-        let principal_cites: Vec<VId> = run.findings[0]
+        let v2_params = Params::for_version(cutoff::PayrollGhost::ID, Some(2)).unwrap();
+        let run_v2 = run_over(
+            &snapshot,
+            &book,
+            &cutoff::PayrollGhost::with_version(v2_params, 2),
+        )
+        .unwrap();
+        assert_eq!(run_v2.findings.len(), 1);
+        let principal_cites_v2: Vec<VId> = run_v2.findings[0]
             .cites
             .iter()
             .filter_map(|c| match c {
@@ -2060,7 +2340,23 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(principal_cites, vec![party_a, party_b]);
+        assert_eq!(principal_cites_v2, vec![party_a, party_b]);
+
+        let run_v3 = run_over(&snapshot, &book, &cutoff::PayrollGhost::new().unwrap()).unwrap();
+        assert_eq!(run_v3.findings.len(), 1);
+        assert_eq!(
+            run_v3.findings[0].statistic.name,
+            "duplicate_same_day_payroll_payment"
+        );
+        let principal_cites_v3: Vec<VId> = run_v3.findings[0]
+            .cites
+            .iter()
+            .filter_map(|c| match c {
+                Cite::Principal(v) => Some(*v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(principal_cites_v3, vec![party_a]);
     }
 
     #[test]
@@ -2579,5 +2875,258 @@ mod tests {
         let ts_rev = run_over(&ts_party_snap.with_legs_reversed(), &book, &ts_proc).unwrap();
         assert_eq!(ts_fwd.findings.len(), 1);
         assert_eq!(ts_fwd.findings_digest, ts_rev.findings_digest);
+    }
+
+    #[test]
+    fn threshold_card_binding_enforces_honest_calibration_and_refuses_overlap_or_mismatch() {
+        let (snapshot, book) = one_posting_snapshot_and_book();
+        let round = jet::RoundAmounts::new().unwrap();
+        let benford = digits::FirstDigit::new().unwrap();
+
+        // 1. Uncited measured procedure reports MeasuredSynthetic and FADC v2 Uncalibrated.
+        let round_run = run_over(&snapshot, &book, &round).unwrap();
+        assert_eq!(round_run.calibration.kind_name(), "measured_synthetic");
+        assert_eq!(
+            round_run.decision_card.version,
+            fa_policy::DECISION_CARD_VERSION_V2
+        );
+        assert_eq!(round_run.decision_card.chosen.action, "registry_default");
+        assert_eq!(
+            round_run.decision_card.reason,
+            fa_policy::DecisionReason::Uncalibrated
+        );
+        assert_eq!(round_run.decision_card.cited_threshold_card, None);
+
+        // 2. Uncited uncalibrated procedure reports Uncalibrated.
+        let benford_run = run_over(&snapshot, &book, &benford).unwrap();
+        assert_eq!(benford_run.calibration, CalibrationStatus::Uncalibrated);
+        assert_eq!(benford_run.decision_card.chosen.action, "registry_default");
+
+        // 3. Real calibrated card round-trips canonically and binds SplitConformal
+        //    when the run's parameter value matches the card's conformal threshold
+        //    AND the labeled Wilson benefit interval meets policy bounds.
+        let policy_oid = fa_policy::Steward::embedded().unwrap().policy_oid;
+        let clean_scores = vec![4i128; 200];
+        let labeled: Vec<(i128, bool)> = clean_scores
+            .iter()
+            .map(|&s| (s, false))
+            .chain((0..200).map(|_| (5i128, true)))
+            .collect();
+        let calibrated = calibrate_detector_threshold(
+            jet::RoundAmounts::ID,
+            "round_power",
+            &clean_scores,
+            &labeled,
+            &[2, 3, 4],
+            500,
+            500,
+            Some(policy_oid),
+            policy_oid,
+            VId(1),
+        )
+        .unwrap();
+        let calibration_entries: Vec<[u8; 32]> = (0u16..200)
+            .map(|i| {
+                let mut d = [0xFE; 32];
+                d[0..2].copy_from_slice(&i.to_be_bytes());
+                d
+            })
+            .collect();
+        let retained = RetainedThresholdCard::from_card(
+            &calibrated,
+            round.version(),
+            clean_scores.clone(),
+            calibration_entries.clone(),
+        );
+        assert_eq!(retained.selected_threshold, 4);
+        let encoded = retained.canonical_bytes().unwrap();
+        assert_eq!(RetainedThresholdCard::decode(&encoded).unwrap(), retained);
+        let card_digest = retained.digest().unwrap();
+
+        let round_cal = jet::RoundAmounts::with(
+            Params::defaults(jet::RoundAmounts::ID)
+                .unwrap()
+                .set("round_power", 4)
+                .unwrap(),
+        );
+        let (bound_run, _) =
+            run_over_with_threshold_card(&snapshot, &book, &round_cal, None, None, Some(&retained))
+                .unwrap();
+        assert_eq!(bound_run.calibration.kind_name(), "split_conformal");
+        assert_eq!(
+            bound_run.decision_card.cited_threshold_card,
+            Some(card_digest)
+        );
+        assert_eq!(
+            bound_run.decision_card.chosen.action,
+            fa_policy::CALIBRATED_ACTION_NAME
+        );
+
+        // 3a. Planted negative: a card calibrated on only 4 labeled anomalies produces
+        //     a Wilson interval wider than the policy bound, keeps registry_default,
+        //     and NEVER claims split_conformal!
+        let tiny_labeled: Vec<(i128, bool)> = clean_scores
+            .iter()
+            .map(|&s| (s, false))
+            .chain([5, 5, 5, 5].into_iter().map(|s| (s, true)))
+            .collect();
+        let wide_cal = calibrate_detector_threshold(
+            jet::RoundAmounts::ID,
+            "round_power",
+            &clean_scores,
+            &tiny_labeled,
+            &[2, 3, 4],
+            500,
+            500,
+            Some(policy_oid),
+            policy_oid,
+            VId(1),
+        )
+        .unwrap();
+        let wide_retained = RetainedThresholdCard::from_card(
+            &wide_cal,
+            round.version(),
+            clean_scores.clone(),
+            calibration_entries.clone(),
+        );
+        let (wide_run, _) = run_over_with_threshold_card(
+            &snapshot,
+            &book,
+            &round_cal,
+            None,
+            None,
+            Some(&wide_retained),
+        )
+        .unwrap();
+        assert_eq!(wide_run.decision_card.chosen.action, "registry_default");
+        assert!(matches!(
+            wide_run.decision_card.reason,
+            fa_policy::DecisionReason::IntervalTooWide { .. }
+        ));
+        assert_ne!(wide_run.calibration.kind_name(), "split_conformal");
+        assert_eq!(wide_run.calibration, CalibrationStatus::Uncalibrated);
+
+        // 3a-ii. Planted negative: zero-recall card keeps registry_default and never
+        //        claims split_conformal (fallback round_power=3 catches all 200 fraud
+        //        items at score 4 while threshold=4 catches 0).
+        let zero_recall_labeled: Vec<(i128, bool)> = clean_scores
+            .iter()
+            .map(|&s| (s, false))
+            .chain((0..200).map(|_| (4i128, true)))
+            .collect();
+        let zero_cal = calibrate_detector_threshold(
+            jet::RoundAmounts::ID,
+            "round_power",
+            &clean_scores,
+            &zero_recall_labeled,
+            &[2, 3, 4],
+            500,
+            500,
+            Some(policy_oid),
+            policy_oid,
+            VId(1),
+        )
+        .unwrap();
+        let zero_retained = RetainedThresholdCard::from_card(
+            &zero_cal,
+            round.version(),
+            clean_scores,
+            calibration_entries,
+        );
+        let (zero_run, _) = run_over_with_threshold_card(
+            &snapshot,
+            &book,
+            &round_cal,
+            None,
+            None,
+            Some(&zero_retained),
+        )
+        .unwrap();
+        assert_eq!(zero_run.decision_card.chosen.action, "registry_default");
+        assert_ne!(zero_run.calibration.kind_name(), "split_conformal");
+
+        // 3b. Running with a parameter value that disagrees with the card's threshold is refused!
+        let mismatch_val_err =
+            run_over_with_threshold_card(&snapshot, &book, &round, None, None, Some(&retained))
+                .expect_err("default round_power=3 must not bind a card calibrated at 4");
+        assert!(
+            mismatch_val_err
+                .to_string()
+                .contains("calibrates `round_power` at 4"),
+            "{mismatch_val_err}"
+        );
+
+        // 4. Overlapping calibration/tested entry digest is refused!
+        let mut overlapping = retained.clone();
+        overlapping.calibration_entries[0] = snapshot.entries[0].entry.entry_digest;
+        overlapping.calibration_entries.sort_unstable();
+        let overlap_err = run_over_with_threshold_card(
+            &snapshot,
+            &book,
+            &round_cal,
+            None,
+            None,
+            Some(&overlapping),
+        )
+        .expect_err("overlapping calibration entry must be refused");
+        assert!(
+            overlap_err.to_string().contains("overlapping"),
+            "{overlap_err}"
+        );
+
+        // 4b. Empty calibration entries and tampered threshold are refused!
+        let mut empty_cal = retained.clone();
+        empty_cal.calibration_entries.clear();
+        assert!(RetainedThresholdCard::decode(&empty_cal.canonical_bytes().unwrap()).is_err());
+        let empty_err = run_over_with_threshold_card(
+            &snapshot,
+            &book,
+            &round_cal,
+            None,
+            None,
+            Some(&empty_cal),
+        )
+        .expect_err("empty calibration entries must be refused");
+        assert!(
+            empty_err.to_string().contains("unique calibration entries"),
+            "{empty_err}"
+        );
+
+        let mut bad_thresh = retained.clone();
+        bad_thresh.selected_threshold = 3;
+        assert!(RetainedThresholdCard::decode(&bad_thresh.canonical_bytes().unwrap()).is_err());
+        let bad_thresh_err =
+            run_over_with_threshold_card(&snapshot, &book, &round, None, None, Some(&bad_thresh))
+                .expect_err("forged threshold inconsistent with clean_scores must be refused");
+        assert!(
+            bad_thresh_err
+                .to_string()
+                .contains("split-conformal recomputation"),
+            "{bad_thresh_err}"
+        );
+
+        // 5. Card for wrong procedure or wrong version is refused!
+        let wrong_proc_err =
+            run_over_with_threshold_card(&snapshot, &book, &benford, None, None, Some(&retained))
+                .expect_err("mismatched procedure must be refused");
+        assert!(
+            wrong_proc_err.to_string().contains("belongs to procedure"),
+            "{wrong_proc_err}"
+        );
+        let mut wrong_ver = retained;
+        wrong_ver.procedure_version = 99;
+        let wrong_ver_err = run_over_with_threshold_card(
+            &snapshot,
+            &book,
+            &round_cal,
+            None,
+            None,
+            Some(&wrong_ver),
+        )
+        .expect_err("mismatched version must be refused");
+        assert!(
+            wrong_ver_err.to_string().contains("version 99"),
+            "{wrong_ver_err}"
+        );
     }
 }

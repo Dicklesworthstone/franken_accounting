@@ -12,17 +12,490 @@
 //!   (`DecisionKind::LanternThreshold`) with claim class [`Claim::Statistical`]
 //!   and a conservative deterministic pinned fallback.
 
+use fa_model::{DecodeError, EncodeError, Reader, Writer};
 use fa_policy::{
-    BenefitInterval, DecisionCandidate, DecisionCard, DecisionFeature, DecisionKind,
-    evaluate_decision,
+    BenefitInterval, CitedThresholdCard, DecisionCandidate, DecisionCard, DecisionFeature,
+    DecisionKind, ThresholdCitationError, evaluate_decision,
 };
-use fa_registry::procedures::Claim;
+use fa_registry::lantern_calibration::LanternCalibration;
+use fa_registry::procedures::{Claim, Procedures};
 use fgdb_crypto::Hasher;
 use fgdb_types::VId;
 
 use fa_money::wide::U256;
 
-use crate::{LanternError, Params};
+use crate::{LanternError, Params, Snapshot};
+
+pub const THRESHOLD_CARD_FORMAT: &[u8] = b"fa:threshold-card:v1";
+const THRESHOLD_CARD_DIGEST_DOMAIN: &[u8] = b"fa:threshold-card-digest:v1";
+
+pub const MEASURED_SYNTHETIC_NO_CLAIM: &str = "Measured on synthetic fa-gen corpora only; these precision and recall rates estimate no false-positive rate on live books and hold by the generator's construction.";
+pub const EXCHANGEABILITY_STATEMENT: &str = "Split-conformal guarantee assumes exchangeability: calibration entries must resemble the tested entries and must not overlap the tested population.";
+
+/// Honest calibration status reported on every procedure run (`fa-r8zg.20` item 4, `fa-4psc`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CalibrationStatus {
+    /// No calibration measurement or split-conformal card backs this run; findings are leads only.
+    Uncalibrated,
+    /// Precision/recall over fraud labels do not apply (exact invariant reconciliation,
+    /// certified computation, or deterministic listing) with a registered reason.
+    Exempt { category: String, reason: String },
+    /// Precision/recall were measured on synthetic `fa-gen` corpora (`registries/lantern_calibration.toml`),
+    /// which is NOT a live-book split-conformal false-positive guarantee.
+    MeasuredSynthetic {
+        precision_bps: u32,
+        precision_lower_bps: u32,
+        precision_upper_bps: u32,
+        recall_bps: u32,
+        recall_lower_bps: u32,
+        recall_upper_bps: u32,
+        no_claim: String,
+    },
+    /// Threshold was selected from a retained, disjoint split-conformal [`RetainedThresholdCard`].
+    SplitConformal {
+        alpha_bps: u32,
+        sample_size: u64,
+        card_digest: [u8; 32],
+        exchangeability: String,
+    },
+}
+
+impl CalibrationStatus {
+    /// Derive the honest calibration status for `procedure_id` at its default
+    /// parameters, given an optional cited split-conformal threshold card.
+    /// Synthetic error-seeding power (`fa-r8zg.42`) never changes this status.
+    #[must_use]
+    pub fn for_procedure(procedure_id: &str, cited: Option<&CitedThresholdCard>) -> Self {
+        let Ok(procs) = Procedures::embedded() else {
+            return Self::Uncalibrated;
+        };
+        let Some(row) = procs.get(procedure_id) else {
+            return Self::Uncalibrated;
+        };
+        let defaults = Params::for_version(procedure_id, Some(row.version))
+            .map(|p| p.values())
+            .unwrap_or_default();
+        Self::for_procedure_with_params(procedure_id, row.version, &defaults, cited)
+    }
+
+    /// Derive the honest calibration status for one specific procedure run
+    /// `(procedure_id, version, parameters)`. Synthetic precision/recall from
+    /// `registries/lantern_calibration.toml` applies ONLY when both `version`
+    /// and every parameter value match the calibrated default run; overridden
+    /// parameters or older uncalibrated versions are honestly reported as
+    /// [`Self::Uncalibrated`].
+    #[must_use]
+    pub fn for_procedure_with_params(
+        procedure_id: &str,
+        version: u16,
+        parameters: &[(String, i128)],
+        cited: Option<&CitedThresholdCard>,
+    ) -> Self {
+        if let Some(card) = cited {
+            return Self::SplitConformal {
+                alpha_bps: card.alpha_bps,
+                sample_size: card.sample_size,
+                card_digest: card.card_digest,
+                exchangeability: EXCHANGEABILITY_STATEMENT.to_string(),
+            };
+        }
+        if let Ok(cal) = LanternCalibration::embedded() {
+            if let Some(row) = cal.row(procedure_id) {
+                let matches_calibrated = Procedures::embedded()
+                    .ok()
+                    .and_then(|p| p.get(procedure_id).map(|r| r.version))
+                    .is_some_and(|latest| latest == version)
+                    && Params::for_version(procedure_id, Some(version))
+                        .ok()
+                        .is_some_and(|defaults| defaults.values() == parameters);
+                if matches_calibrated {
+                    return Self::MeasuredSynthetic {
+                        precision_bps: row.precision_bps,
+                        precision_lower_bps: row.precision_lower_bps,
+                        precision_upper_bps: row.precision_upper_bps,
+                        recall_bps: row.recall_bps,
+                        recall_lower_bps: row.recall_lower_bps,
+                        recall_upper_bps: row.recall_upper_bps,
+                        no_claim: MEASURED_SYNTHETIC_NO_CLAIM.to_string(),
+                    };
+                }
+                return Self::Uncalibrated;
+            }
+            if let Some(ex) = cal.exemption(procedure_id) {
+                return Self::Exempt {
+                    category: ex.category.as_str().to_string(),
+                    reason: ex.reason.clone(),
+                };
+            }
+        }
+        Self::Uncalibrated
+    }
+
+    #[must_use]
+    pub const fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Uncalibrated => "uncalibrated",
+            Self::Exempt { .. } => "exempt",
+            Self::MeasuredSynthetic { .. } => "measured_synthetic",
+            Self::SplitConformal { .. } => "split_conformal",
+        }
+    }
+
+    /// Plain one-line human disclosure printed on CLI runs and working papers.
+    #[must_use]
+    pub fn human_line(&self) -> String {
+        match self {
+            Self::Uncalibrated => {
+                "Calibration: uncalibrated (investigative lead only; no false-positive bound)"
+                    .to_string()
+            }
+            Self::Exempt { category, reason } => {
+                format!("Calibration: exempt ({category}) — {reason}")
+            }
+            Self::MeasuredSynthetic {
+                precision_bps,
+                precision_lower_bps,
+                precision_upper_bps,
+                recall_bps,
+                recall_lower_bps,
+                recall_upper_bps,
+                no_claim,
+            } => format!(
+                "Calibration: measured_synthetic (precision {}.{:02}% [{}.{:02}%..{}.{:02}%], recall {}.{:02}% [{}.{:02}%..{}.{:02}%]) — {no_claim}",
+                precision_bps / 100,
+                precision_bps % 100,
+                precision_lower_bps / 100,
+                precision_lower_bps % 100,
+                precision_upper_bps / 100,
+                precision_upper_bps % 100,
+                recall_bps / 100,
+                recall_bps % 100,
+                recall_lower_bps / 100,
+                recall_lower_bps % 100,
+                recall_upper_bps / 100,
+                recall_upper_bps % 100,
+            ),
+            Self::SplitConformal {
+                alpha_bps,
+                sample_size,
+                card_digest,
+                exchangeability,
+            } => {
+                let mut hex = String::with_capacity(16);
+                for b in &card_digest[..8] {
+                    use std::fmt::Write;
+                    let _ = write!(hex, "{b:02x}");
+                }
+                format!(
+                    "Calibration: split_conformal (alpha = {}.{:02}%, n = {sample_size}, card = {hex}...) — {exchangeability}",
+                    alpha_bps / 100,
+                    alpha_bps % 100,
+                )
+            }
+        }
+    }
+}
+
+/// Retained, canonical split-conformal calibration artifact bound by a procedure
+/// run via `--threshold-card` (`fa-r8zg.20` items 1, 2, 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RetainedThresholdCard {
+    pub procedure_id: String,
+    pub procedure_version: u16,
+    pub parameter_name: String,
+    pub selected_threshold: i128,
+    pub alpha_bps: u32,
+    pub delta_bps: u32,
+    pub sample_size: u64,
+    /// Sorted clean nonconformity scores so `fa-verify` can independently recompute
+    /// the split-conformal quantile without shared constants.
+    pub clean_scores: Vec<i128>,
+    /// Sorted entry digests of the calibration corpus so overlap against the
+    /// tested snapshot is refused before execution.
+    pub calibration_entries: Vec<[u8; 32]>,
+    /// Labeled evaluation confusion counts `[tp, fp, tn, fn]` at `selected_threshold`
+    /// so `decode` and `fa-verify` can independently recompute the Wilson benefit
+    /// interval and analytic score without trusting constants.
+    pub selected_counts: [u64; 4],
+    /// Labeled evaluation confusion counts `[tp, fp, tn, fn]` at the procedure's
+    /// pinned fallback threshold.
+    pub fallback_counts: [u64; 4],
+    pub analytic_score: i128,
+    pub expected_benefit_interval: BenefitInterval,
+    pub exchangeability: String,
+}
+
+impl RetainedThresholdCard {
+    /// Build a canonical retained card from a computed [`DetectorThresholdCard`].
+    pub fn from_card(
+        card: &DetectorThresholdCard,
+        procedure_version: u16,
+        mut clean_scores: Vec<i128>,
+        mut calibration_entries: Vec<[u8; 32]>,
+    ) -> Self {
+        clean_scores.sort_unstable();
+        calibration_entries.sort_unstable();
+        calibration_entries.dedup();
+        let selected_threshold = card.conformal_bound.calibrated_threshold;
+        let selected_metrics = card
+            .candidates
+            .iter()
+            .find(|c| c.threshold == selected_threshold)
+            .map(|c| c.metrics)
+            .unwrap_or(card.selected_metrics);
+        let (analytic_score, expected_benefit_interval) =
+            benefit_interval_vs_fallback(&selected_metrics, &card.fallback_metrics);
+        Self {
+            procedure_id: card.procedure_id.clone(),
+            procedure_version,
+            parameter_name: card.parameter_name.clone(),
+            selected_threshold,
+            alpha_bps: card.conformal_bound.target_alpha_bps,
+            delta_bps: card.conformal_bound.delta_bps,
+            sample_size: card.conformal_bound.calibration_n as u64,
+            clean_scores,
+            calibration_entries,
+            selected_counts: [
+                selected_metrics.true_positives,
+                selected_metrics.false_positives,
+                selected_metrics.true_negatives,
+                selected_metrics.false_negatives,
+            ],
+            fallback_counts: [
+                card.fallback_metrics.true_positives,
+                card.fallback_metrics.false_positives,
+                card.fallback_metrics.true_negatives,
+                card.fallback_metrics.false_negatives,
+            ],
+            analytic_score,
+            expected_benefit_interval,
+            exchangeability: EXCHANGEABILITY_STATEMENT.to_string(),
+        }
+    }
+
+    pub fn canonical_bytes(&self) -> Result<Vec<u8>, EncodeError> {
+        let mut w = Writer::new();
+        w.bytes(THRESHOLD_CARD_FORMAT)
+            .str(&self.procedure_id)
+            .u16(self.procedure_version)
+            .str(&self.parameter_name)
+            .i128(self.selected_threshold)
+            .u32(self.alpha_bps)
+            .u32(self.delta_bps)
+            .u64(self.sample_size)
+            .list(&self.clean_scores, |w, &s| {
+                w.i128(s);
+            })
+            .list(&self.calibration_entries, |w, d| {
+                w.fixed(d);
+            });
+        for c in self.selected_counts {
+            w.u64(c);
+        }
+        for c in self.fallback_counts {
+            w.u64(c);
+        }
+        w.i128(self.analytic_score)
+            .i64(self.expected_benefit_interval.lower_bps)
+            .i64(self.expected_benefit_interval.upper_bps)
+            .str(&self.exchangeability);
+        w.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(bytes);
+        if r.bytes(64, "threshold_card.format")? != THRESHOLD_CARD_FORMAT {
+            return Err(r.invalid("threshold_card.format"));
+        }
+        let procedure_id = r.str(128, "threshold_card.procedure")?.to_string();
+        let procedure_version = r.u16("threshold_card.version")?;
+        let parameter_name = r.str(128, "threshold_card.parameter")?.to_string();
+        let selected_threshold = r.i128("threshold_card.threshold")?;
+        let alpha_bps = r.u32("threshold_card.alpha_bps")?;
+        let delta_bps = r.u32("threshold_card.delta_bps")?;
+        let sample_size = r.u64("threshold_card.sample_size")?;
+        let clean_scores = r.list(1_000_000, "threshold_card.clean_scores", |r| {
+            r.i128("threshold_card.score")
+        })?;
+        let calibration_entries = r.list(1_000_000, "threshold_card.entries", |r| {
+            r.fixed::<32>("threshold_card.entry")
+        })?;
+        let selected_counts = [
+            r.u64("threshold_card.selected_tp")?,
+            r.u64("threshold_card.selected_fp")?,
+            r.u64("threshold_card.selected_tn")?,
+            r.u64("threshold_card.selected_fn")?,
+        ];
+        let fallback_counts = [
+            r.u64("threshold_card.fallback_tp")?,
+            r.u64("threshold_card.fallback_fp")?,
+            r.u64("threshold_card.fallback_tn")?,
+            r.u64("threshold_card.fallback_fn")?,
+        ];
+        let analytic_score = r.i128("threshold_card.analytic_score")?;
+        let lower_bps = r.i64("threshold_card.benefit_lower_bps")?;
+        let upper_bps = r.i64("threshold_card.benefit_upper_bps")?;
+        let exchangeability = r.str(1024, "threshold_card.exchangeability")?.to_string();
+        if sample_size == 0 || clean_scores.len() as u64 != sample_size {
+            return Err(r.invalid("threshold_card.sample_size"));
+        }
+        if !clean_scores.windows(2).all(|w| w[0] <= w[1]) {
+            return Err(r.invalid("threshold_card.clean_scores"));
+        }
+        if calibration_entries.len() as u64 != sample_size
+            || !calibration_entries.windows(2).all(|w| w[0] < w[1])
+        {
+            return Err(r.invalid("threshold_card.entries"));
+        }
+        if alpha_bps == 0 || alpha_bps >= 10_000 || delta_bps == 0 || delta_bps >= 10_000 {
+            return Err(r.invalid("threshold_card.alpha_bps"));
+        }
+        let recomputed = calibrate_split_conformal(&clean_scores, alpha_bps, delta_bps)
+            .map_err(|_| r.invalid("threshold_card.conformal"))?;
+        if selected_threshold != recomputed.calibrated_threshold {
+            return Err(r.invalid("threshold_card.threshold"));
+        }
+        let selected_metrics = LabeledDetectorMetrics::from_counts(
+            selected_counts[0],
+            selected_counts[1],
+            selected_counts[2],
+            selected_counts[3],
+        );
+        let fallback_metrics = LabeledDetectorMetrics::from_counts(
+            fallback_counts[0],
+            fallback_counts[1],
+            fallback_counts[2],
+            fallback_counts[3],
+        );
+        let (recomputed_score, recomputed_interval) =
+            benefit_interval_vs_fallback(&selected_metrics, &fallback_metrics);
+        if analytic_score != recomputed_score
+            || lower_bps != recomputed_interval.lower_bps
+            || upper_bps != recomputed_interval.upper_bps
+        {
+            return Err(r.invalid("threshold_card.benefit"));
+        }
+        r.finish()?;
+        Ok(Self {
+            procedure_id,
+            procedure_version,
+            parameter_name,
+            selected_threshold,
+            alpha_bps,
+            delta_bps,
+            sample_size,
+            clean_scores,
+            calibration_entries,
+            selected_counts,
+            fallback_counts,
+            analytic_score,
+            expected_benefit_interval: BenefitInterval {
+                lower_bps,
+                upper_bps,
+            },
+            exchangeability,
+        })
+    }
+
+    pub fn digest(&self) -> Result<[u8; 32], EncodeError> {
+        let bytes = self.canonical_bytes()?;
+        let mut h = Hasher::new();
+        h.update(THRESHOLD_CARD_DIGEST_DOMAIN);
+        h.update(&bytes);
+        Ok(h.finalize().0)
+    }
+
+    /// Validate that the card's calibration corpus size, unique sorted entry
+    /// list, split-conformal quantile, analytic score, and Wilson benefit
+    /// interval all agree with its retained scores and counts (`fa-r8zg.20`).
+    pub fn validate_conformal_integrity(&self) -> Result<(), ThresholdCitationError> {
+        if self.sample_size == 0 || self.clean_scores.len() as u64 != self.sample_size {
+            return Err(ThresholdCitationError::NonPositiveSampleSize);
+        }
+        if self.alpha_bps == 0
+            || self.alpha_bps >= 10_000
+            || self.delta_bps == 0
+            || self.delta_bps >= 10_000
+        {
+            return Err(ThresholdCitationError::InvalidAlphaBps(self.alpha_bps));
+        }
+        if self.calibration_entries.len() as u64 != self.sample_size
+            || !self.calibration_entries.windows(2).all(|w| w[0] < w[1])
+        {
+            return Err(ThresholdCitationError::IncompleteCalibrationEntries {
+                expected: self.sample_size,
+                actual: self.calibration_entries.len(),
+            });
+        }
+        let recomputed =
+            calibrate_split_conformal(&self.clean_scores, self.alpha_bps, self.delta_bps)
+                .map_err(|_| ThresholdCitationError::InvalidAlphaBps(self.alpha_bps))?;
+        if self.selected_threshold != recomputed.calibrated_threshold {
+            return Err(ThresholdCitationError::ConformalThresholdMismatch {
+                declared: self.selected_threshold,
+                recomputed: recomputed.calibrated_threshold,
+            });
+        }
+        let selected_metrics = LabeledDetectorMetrics::from_counts(
+            self.selected_counts[0],
+            self.selected_counts[1],
+            self.selected_counts[2],
+            self.selected_counts[3],
+        );
+        let fallback_metrics = LabeledDetectorMetrics::from_counts(
+            self.fallback_counts[0],
+            self.fallback_counts[1],
+            self.fallback_counts[2],
+            self.fallback_counts[3],
+        );
+        let (recomputed_score, recomputed_interval) =
+            benefit_interval_vs_fallback(&selected_metrics, &fallback_metrics);
+        if self.analytic_score != recomputed_score
+            || self.expected_benefit_interval != recomputed_interval
+        {
+            return Err(ThresholdCitationError::ConformalThresholdMismatch {
+                declared: self.analytic_score,
+                recomputed: recomputed_score,
+            });
+        }
+        Ok(())
+    }
+
+    /// Refuse if the card fails integrity checks or if any calibration entry
+    /// also appears in the tested `snapshot` (`fa-r8zg.20` items 2 & 5).
+    pub fn check_disjoint_from_snapshot(
+        &self,
+        snapshot: &Snapshot,
+    ) -> Result<(), ThresholdCitationError> {
+        self.validate_conformal_integrity()?;
+        for entry in &snapshot.entries {
+            if self
+                .calibration_entries
+                .binary_search(&entry.entry.entry_digest)
+                .is_ok()
+            {
+                return Err(ThresholdCitationError::OverlappingPopulation);
+            }
+        }
+        Ok(())
+    }
+
+    /// Convert to the policy layer's [`CitedThresholdCard`] binding its digest.
+    pub fn to_cited(&self) -> Result<CitedThresholdCard, LanternError> {
+        let card_digest = self.digest()?;
+        Ok(CitedThresholdCard {
+            procedure: self.procedure_id.clone(),
+            version: self.procedure_version,
+            parameter: self.parameter_name.clone(),
+            threshold: self.selected_threshold,
+            alpha_bps: self.alpha_bps,
+            sample_size: self.sample_size,
+            analytic_score: self.analytic_score,
+            expected_benefit_interval: self.expected_benefit_interval,
+            card_digest,
+        })
+    }
+}
 
 /// Scale for basis-point probabilities and intervals (`10_000 == 100.00%`).
 pub const BPS_SCALE: i128 = 10_000;
@@ -584,6 +1057,50 @@ pub struct ThresholdCandidateEvaluation {
     pub satisfies_conformal_bound: bool,
 }
 
+/// Compute the analytic score and conservative 95% Wilson benefit interval for
+/// a candidate threshold relative to the pinned fallback (`fa-r8zg.20`):
+///
+/// - Point benefit (Youden's J difference, bps):
+///   `benefit = (recall_t - fpr_t) - (recall_f - fpr_f)`.
+/// - Conservative interval from the 95% Wilson bounds already computed on each rate:
+///   `lower = (recall_t.lower - fpr_t.upper) - (recall_f.upper - fpr_f.lower)`
+///   `upper = (recall_t.upper - fpr_t.lower) - (recall_f.lower - fpr_f.upper)`.
+/// - Analytic score against `registry_default`'s baseline of `100`: `0` when the
+///   candidate catches zero anomalies (`recall_t == 0`) or has `benefit <= 0`,
+///   and `100 + benefit` otherwise (no artificial floor).
+#[must_use]
+pub fn benefit_interval_vs_fallback(
+    candidate: &LabeledDetectorMetrics,
+    fallback: &LabeledDetectorMetrics,
+) -> (i128, BenefitInterval) {
+    let cand_j = i64::from(candidate.recall.point_estimate_bps)
+        - i64::from(candidate.clean_fpr.point_estimate_bps);
+    let fb_j = i64::from(fallback.recall.point_estimate_bps)
+        - i64::from(fallback.clean_fpr.point_estimate_bps);
+    let benefit_bps = cand_j - fb_j;
+
+    let lower_bps = (i64::from(candidate.recall.lower_bps)
+        - i64::from(candidate.clean_fpr.upper_bps))
+        - (i64::from(fallback.recall.upper_bps) - i64::from(fallback.clean_fpr.lower_bps));
+    let upper_bps = (i64::from(candidate.recall.upper_bps)
+        - i64::from(candidate.clean_fpr.lower_bps))
+        - (i64::from(fallback.recall.lower_bps) - i64::from(fallback.clean_fpr.upper_bps));
+
+    let analytic_score = if candidate.recall.point_estimate_bps == 0 || benefit_bps <= 0 {
+        0
+    } else {
+        i128::from(100i64 + benefit_bps)
+    };
+
+    (
+        analytic_score,
+        BenefitInterval {
+            lower_bps,
+            upper_bps,
+        },
+    )
+}
+
 /// Calibrated detector threshold decision card with conformal guarantee and
 /// Wilson precision/recall intervals (bead `fa-dh9g`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -595,6 +1112,7 @@ pub struct DetectorThresholdCard {
     pub selected_threshold: i128,
     pub conformal_bound: SplitConformalBound,
     pub selected_metrics: LabeledDetectorMetrics,
+    pub fallback_metrics: LabeledDetectorMetrics,
     pub candidates: Vec<ThresholdCandidateEvaluation>,
     pub decision_card: DecisionCard,
     pub decision_card_digest: [u8; 32],
@@ -647,6 +1165,7 @@ pub fn calibrate_detector_threshold(
         LabeledDetectorMetrics::from_counts(tp, fp, tn, fn_count)
     };
 
+    let fallback_metrics = evaluate_at(pinned_fallback_threshold);
     let mut evaluations = Vec::with_capacity(all_thresholds.len());
     let mut card_candidates = Vec::with_capacity(all_thresholds.len() + 1);
 
@@ -657,19 +1176,21 @@ pub fn calibrate_detector_threshold(
         analytic_score: 100,
     });
 
+    let mut best_admissible: Option<(i128, i128, BenefitInterval)> = None;
     for &t in &all_thresholds {
         let metrics = evaluate_at(t);
         let satisfies = t >= conformal_bound.calibrated_threshold
             && metrics.clean_fpr.point_estimate_bps <= target_alpha_bps;
-        let utility = if satisfies {
-            i128::from(
-                i64::from(metrics.recall.point_estimate_bps)
-                    - i64::from(metrics.clean_fpr.point_estimate_bps),
-            )
-            .max(101)
-        } else {
-            0
-        };
+        let (raw_score, interval) = benefit_interval_vs_fallback(&metrics, &fallback_metrics);
+        let utility = if satisfies { raw_score } else { 0 };
+
+        if satisfies
+            && best_admissible.is_none_or(|(best_u, best_t, _)| {
+                utility > best_u || (utility == best_u && t < best_t)
+            })
+        {
+            best_admissible = Some((utility, t, interval));
+        }
 
         card_candidates.push(DecisionCandidate {
             action: format!("conformal.{parameter_name}"),
@@ -682,6 +1203,14 @@ pub fn calibrate_detector_threshold(
             satisfies_conformal_bound: satisfies,
         });
     }
+
+    let measured_interval = best_admissible.map_or_else(
+        || {
+            let m = evaluate_at(conformal_bound.calibrated_threshold);
+            benefit_interval_vs_fallback(&m, &fallback_metrics).1
+        },
+        |(_, _, interval)| interval,
+    );
 
     let mut state_hasher = Hasher::new();
     state_hasher.update(b"fa:lantern:conformal-state:v1");
@@ -707,10 +1236,7 @@ pub fn calibrate_detector_threshold(
             value: clean_calibration_scores.len() as i128,
             advisory: false,
         }],
-        BenefitInterval {
-            lower_bps: 200,
-            upper_bps: 800,
-        },
+        measured_interval,
     );
 
     let selected_threshold = if preliminary_card.used_fallback() {
@@ -785,10 +1311,7 @@ pub fn calibrate_detector_threshold(
         state_space_digest.to_vec(),
         card_candidates,
         features,
-        BenefitInterval {
-            lower_bps: 200,
-            upper_bps: 800,
-        },
+        measured_interval,
     );
     let decision_card_digest = decision_card.digest()?;
 
@@ -800,10 +1323,112 @@ pub fn calibrate_detector_threshold(
         selected_threshold,
         conformal_bound,
         selected_metrics,
+        fallback_metrics,
         candidates: evaluations,
         decision_card,
         decision_card_digest,
     })
+}
+
+/// Side-by-side precision and clean-corpus flag-rate comparison between the
+/// sterile easy corpus (`CleanRetailer`) and the ordinary-business near-miss
+/// corpus (`fa-4psc`), computed in exact 95% Wilson basis points.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NearMissVsEasyRow {
+    pub procedure_id: String,
+    pub true_positives: u64,
+    pub easy_false_positives: u64,
+    pub easy_precision: WilsonIntervalBps,
+    pub near_miss_false_positives: u64,
+    pub near_miss_precision: WilsonIntervalBps,
+    pub easy_clean_flagged: u64,
+    pub easy_clean_entries: u64,
+    pub easy_clean_rate: WilsonIntervalBps,
+    pub near_miss_clean_flagged: u64,
+    pub near_miss_clean_entries: u64,
+    pub near_miss_clean_rate: WilsonIntervalBps,
+}
+
+impl NearMissVsEasyRow {
+    #[must_use]
+    pub fn from_counts(
+        procedure_id: impl Into<String>,
+        true_positives: u64,
+        fraud_scenario_false_positives: u64,
+        easy_clean_flagged: u64,
+        easy_clean_entries: u64,
+        near_miss_clean_flagged: u64,
+        near_miss_clean_entries: u64,
+    ) -> Self {
+        let easy_false_positives =
+            fraud_scenario_false_positives.saturating_add(easy_clean_flagged);
+        let near_miss_false_positives =
+            fraud_scenario_false_positives.saturating_add(near_miss_clean_flagged);
+        let easy_precision = wilson_interval_95_bps(
+            true_positives,
+            true_positives.saturating_add(easy_false_positives),
+        );
+        let near_miss_precision = wilson_interval_95_bps(
+            true_positives,
+            true_positives.saturating_add(near_miss_false_positives),
+        );
+        let easy_clean_rate = wilson_interval_95_bps(easy_clean_flagged, easy_clean_entries);
+        let near_miss_clean_rate =
+            wilson_interval_95_bps(near_miss_clean_flagged, near_miss_clean_entries);
+        Self {
+            procedure_id: procedure_id.into(),
+            true_positives,
+            easy_false_positives,
+            easy_precision,
+            near_miss_false_positives,
+            near_miss_precision,
+            easy_clean_flagged,
+            easy_clean_entries,
+            easy_clean_rate,
+            near_miss_clean_flagged,
+            near_miss_clean_entries,
+            near_miss_clean_rate,
+        }
+    }
+
+    /// Render a deterministic plain-text comparison table publishing near-miss
+    /// precision directly beside easy-corpus precision.
+    #[must_use]
+    pub fn render_table(rows: &[Self]) -> String {
+        use core::fmt::Write;
+        let mut out = String::new();
+        out.push_str(
+            "procedure | easy_precision | near_miss_precision | easy_clean_fp | near_miss_clean_fp\n",
+        );
+        for r in rows {
+            let _ = writeln!(
+                out,
+                "{} | {}.{:02}% [{}.{:02}%..{}.{:02}%] | {}.{:02}% [{}.{:02}%..{}.{:02}%] | {}/{} ({}.{:02}%) | {}/{} ({}.{:02}%)",
+                r.procedure_id,
+                r.easy_precision.point_estimate_bps / 100,
+                r.easy_precision.point_estimate_bps % 100,
+                r.easy_precision.lower_bps / 100,
+                r.easy_precision.lower_bps % 100,
+                r.easy_precision.upper_bps / 100,
+                r.easy_precision.upper_bps % 100,
+                r.near_miss_precision.point_estimate_bps / 100,
+                r.near_miss_precision.point_estimate_bps % 100,
+                r.near_miss_precision.lower_bps / 100,
+                r.near_miss_precision.lower_bps % 100,
+                r.near_miss_precision.upper_bps / 100,
+                r.near_miss_precision.upper_bps % 100,
+                r.easy_clean_flagged,
+                r.easy_clean_entries,
+                r.easy_clean_rate.point_estimate_bps / 100,
+                r.easy_clean_rate.point_estimate_bps % 100,
+                r.near_miss_clean_flagged,
+                r.near_miss_clean_entries,
+                r.near_miss_clean_rate.point_estimate_bps / 100,
+                r.near_miss_clean_rate.point_estimate_bps % 100,
+            );
+        }
+        out
+    }
 }
 
 #[cfg(test)]
@@ -893,14 +1518,14 @@ mod tests {
 
     #[test]
     fn detector_threshold_card_replays_bit_for_bit_and_pins_fallback_when_epoch_absent() {
-        let clean: Vec<i128> = (10..=109).collect();
+        let clean: Vec<i128> = (20..=119).chain(20..=119).collect();
         let mut labeled: Vec<(i128, bool)> = clean.iter().map(|&s| (s, false)).collect();
-        for fraud_score in [150, 180, 210, 250, 300] {
+        for fraud_score in 150..350 {
             labeled.push((fraud_score, true));
         }
 
         let epoch = [0x42; 32];
-        let candidates = [80, 100, 105, 120, 200];
+        let candidates = [80, 100, 115, 120, 200];
         let card = calibrate_detector_threshold(
             "benford.first_digit",
             "mad_marginal",
@@ -920,6 +1545,9 @@ mod tests {
         assert_eq!(card.selected_threshold, 120);
         assert_eq!(card.selected_metrics.recall.point_estimate_bps, 10_000);
         assert_eq!(card.selected_metrics.clean_fpr.point_estimate_bps, 0);
+        assert!(!card.decision_card.used_fallback());
+        assert!(card.decision_card.expected_benefit_interval.width_bps() <= 1_500);
+        assert!(card.decision_card.expected_benefit_interval.lower_bps >= 100);
 
         let replayed = card
             .decision_card
@@ -944,6 +1572,56 @@ mod tests {
             fallback_card.selected_threshold,
             fallback_card.pinned_fallback_threshold
         );
+
+        // Zero-recall threshold must never beat registry_default.
+        let zero_recall_labeled: Vec<(i128, bool)> = clean
+            .iter()
+            .map(|&s| (s, false))
+            .chain((0..200).map(|_| (50i128, true)))
+            .collect();
+        let zero_recall = calibrate_detector_threshold(
+            "benford.first_digit",
+            "mad_marginal",
+            &clean,
+            &zero_recall_labeled,
+            &[120],
+            500,
+            500,
+            Some(epoch),
+            epoch,
+            VId(77),
+        )
+        .unwrap();
+        assert!(zero_recall.decision_card.used_fallback());
+        assert_eq!(
+            zero_recall.selected_threshold,
+            zero_recall.pinned_fallback_threshold
+        );
+
+        // Too few labeled anomalies (4) yields an interval wider than the policy bound (1500 bps).
+        let tiny_labeled: Vec<(i128, bool)> = clean
+            .iter()
+            .map(|&s| (s, false))
+            .chain([150, 180, 210, 250].into_iter().map(|s| (s, true)))
+            .collect();
+        let too_wide = calibrate_detector_threshold(
+            "benford.first_digit",
+            "mad_marginal",
+            &clean,
+            &tiny_labeled,
+            &[120],
+            500,
+            500,
+            Some(epoch),
+            epoch,
+            VId(77),
+        )
+        .unwrap();
+        assert!(too_wide.decision_card.used_fallback());
+        assert!(matches!(
+            too_wide.decision_card.reason,
+            fa_policy::DecisionReason::IntervalTooWide { .. }
+        ));
 
         let extreme = LabeledDetectorMetrics::from_counts(u64::MAX, 1, u64::MAX, 1);
         assert_eq!(extreme.precision.lower_bps, 0);
@@ -1070,5 +1748,128 @@ mod tests {
         let rev_card =
             calibrate_findings_ebh(&reversed, 1_000, Some(epoch), epoch, VId(99)).unwrap();
         assert_eq!(rev_card.decision_card_digest, card.decision_card_digest);
+    }
+
+    #[test]
+    fn measured_synthetic_is_not_claimed_for_non_default_parameters() {
+        let defaults = Params::defaults("jet.round_amounts").unwrap();
+        let latest_ver = Procedures::embedded()
+            .unwrap()
+            .get("jet.round_amounts")
+            .unwrap()
+            .version;
+        let at_defaults = CalibrationStatus::for_procedure_with_params(
+            "jet.round_amounts",
+            latest_ver,
+            &defaults.values(),
+            None,
+        );
+        assert!(
+            matches!(at_defaults, CalibrationStatus::MeasuredSynthetic { .. }),
+            "default parameters should report MeasuredSynthetic: {at_defaults:?}"
+        );
+
+        let altered = defaults.set("round_power", 4).unwrap();
+        let at_altered = CalibrationStatus::for_procedure_with_params(
+            "jet.round_amounts",
+            latest_ver,
+            &altered.values(),
+            None,
+        );
+        assert_eq!(
+            at_altered,
+            CalibrationStatus::Uncalibrated,
+            "non-default parameters were never measured and must report Uncalibrated"
+        );
+    }
+
+    #[test]
+    fn retained_threshold_card_decode_enforces_entry_count_and_recomputes_conformal_quantile() {
+        let epoch = [0x42; 32];
+        let clean_scores = vec![4i128; 200];
+        let labeled: Vec<(i128, bool)> = clean_scores
+            .iter()
+            .map(|&s| (s, false))
+            .chain((0..200).map(|_| (5i128, true)))
+            .collect();
+        let card = calibrate_detector_threshold(
+            "jet.round_amounts",
+            "round_power",
+            &clean_scores,
+            &labeled,
+            &[2, 3, 4],
+            500,
+            500,
+            Some(epoch),
+            epoch,
+            VId(7),
+        )
+        .unwrap();
+        let entries: Vec<[u8; 32]> = (0u16..200)
+            .map(|i| {
+                let mut d = [0xEE; 32];
+                d[0..2].copy_from_slice(&i.to_be_bytes());
+                d
+            })
+            .collect();
+        let valid = RetainedThresholdCard::from_card(&card, 2, clean_scores, entries);
+        assert_eq!(valid.selected_threshold, 4);
+        assert!(valid.analytic_score > 100);
+        assert!(valid.expected_benefit_interval.width_bps() <= 1_500);
+        assert!(valid.expected_benefit_interval.lower_bps >= 100);
+        let bytes = valid.canonical_bytes().unwrap();
+        assert_eq!(RetainedThresholdCard::decode(&bytes).unwrap(), valid);
+        valid.validate_conformal_integrity().unwrap();
+
+        // Planted negative 1: empty calibration entries refused by decode and integrity check.
+        let mut empty_entries = valid.clone();
+        empty_entries.calibration_entries.clear();
+        assert!(RetainedThresholdCard::decode(&empty_entries.canonical_bytes().unwrap()).is_err());
+        assert!(matches!(
+            empty_entries.validate_conformal_integrity(),
+            Err(ThresholdCitationError::IncompleteCalibrationEntries {
+                expected: 200,
+                actual: 0,
+            })
+        ));
+
+        // Planted negative 2: short/duplicate calibration entries refused.
+        let mut dup_entries = valid.clone();
+        dup_entries.calibration_entries[1] = dup_entries.calibration_entries[0];
+        assert!(RetainedThresholdCard::decode(&dup_entries.canonical_bytes().unwrap()).is_err());
+        assert!(matches!(
+            dup_entries.validate_conformal_integrity(),
+            Err(ThresholdCitationError::IncompleteCalibrationEntries { .. })
+        ));
+
+        // Planted negative 3: tampered selected_threshold disagrees with clean_scores quantile.
+        for bad_thresh in [3i128, 5i128] {
+            let mut tampered = valid.clone();
+            tampered.selected_threshold = bad_thresh;
+            assert!(
+                RetainedThresholdCard::decode(&tampered.canonical_bytes().unwrap()).is_err(),
+                "tampered threshold {bad_thresh} must fail decode"
+            );
+            assert!(matches!(
+                tampered.validate_conformal_integrity(),
+                Err(ThresholdCitationError::ConformalThresholdMismatch {
+                    declared,
+                    recomputed: 4,
+                }) if declared == bad_thresh
+            ));
+        }
+
+        // Planted negative 4: forged analytic_score or benefit interval disagrees with counts.
+        let mut forged_score = valid.clone();
+        forged_score.analytic_score = forged_score.analytic_score.checked_add(1).unwrap();
+        assert!(RetainedThresholdCard::decode(&forged_score.canonical_bytes().unwrap()).is_err());
+        assert!(forged_score.validate_conformal_integrity().is_err());
+
+        let mut forged_interval = valid;
+        forged_interval.expected_benefit_interval.lower_bps += 10;
+        assert!(
+            RetainedThresholdCard::decode(&forged_interval.canonical_bytes().unwrap()).is_err()
+        );
+        assert!(forged_interval.validate_conformal_integrity().is_err());
     }
 }

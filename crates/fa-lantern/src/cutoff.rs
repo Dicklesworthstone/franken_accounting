@@ -9,10 +9,14 @@ mod register_claim;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use fa_journal::KernelError;
 use fa_journal::attestation::{AttestationClaim, review_vid};
 use fa_journal::genesis::BookContext;
 use fa_model::rea::SCHEMA_CHANGE_UPDATE_PARTY_IDENTIFIERS;
-use fa_model::{AccountType, ControlPayload, EntryClass, LegPayload, PartyIdentifierUpdate};
+use fa_model::{
+    AccountType, ControlPayload, EntryClass, LegPayload, PARTY_DIMENSION, PartyIdentifierUpdate,
+    PartyKind,
+};
 
 use attribution::{Leg, Named, attribute, named, owners};
 use fa_money::Side;
@@ -25,7 +29,8 @@ use crate::amount::{
 };
 use crate::jet::{finding, procedure_boilerplate};
 use crate::{
-    Cite, Finding, LanternError, MAX_CITES, Meter, Params, Procedure, Severity, Snapshot, Statistic,
+    Cite, Finding, LanternError, MAX_CITES, Meter, Params, Procedure, ProcedureDetail, Severity,
+    Snapshot, Statistic,
 };
 
 /// `cutoff.period_boundary`.
@@ -1140,31 +1145,152 @@ impl Procedure for PartyMasterChanges {
     }
 }
 
-/// `payroll.ghost` (plan §11.7, `FA-EVID-L47`, `calibration = "planted"`):
-/// ghost-employee and anomalous payroll detector. A payroll posting is one
-/// with a leg on an account holding the `payroll` role. Flags those that:
-/// (1) share an identical disbursement amount with another payroll posting in
-///     the same period,
-/// (2) pay a party whose bank or tax identifier is shared with another party, or
-/// (3) occur off-cycle on a weekend or under self-approval.
-/// Version 2 selects by role; version 1 guessed from account codes and names
-/// and from "payroll" in an external id's system name (fa-kxc4).
+/// Structured diagnostic summary for a `payroll.ghost` v3 run (bead fa-r8zg.41):
+/// groups formed, payment vs accrual separation, tested vs untested signals,
+/// findings by signal name, and suppressed near misses with reasons.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PayrollGhostDetail {
+    pub payments_extracted: u64,
+    pub accrual_entries_excluded: u64,
+    pub same_day_groups_formed: u64,
+    pub period_groups_formed: u64,
+    pub findings_by_signal: BTreeMap<String, u64>,
+    pub tested_signals: Vec<String>,
+    pub untested_signals: Vec<(String, String)>,
+    pub suppressed_near_misses: BTreeMap<String, u64>,
+}
+
+/// `payroll.ghost` (plan §11.7, `FA-EVID-L47`, `calibration = "uncalibrated"`):
+/// ghost-employee and anomalous payroll detector.
+///
+/// Version 3 (fa-r8zg.41) inspects each employee payment leg on disbursement
+/// entries (entries crediting cash or settling a payroll liability on accounts
+/// holding the `payroll` role; pure accrual entries do not add a payment),
+/// groups by payee, unit and amount, emits separate statistics for each ghost
+/// and hygiene signal with human-readable grouped amounts, and records signals
+/// without backing book facts as not tested rather than clean.
+///
+/// Version 2 is superseded (it grouped entries by period/unit/amount without
+/// party, read only the largest leg and lowest party per entry, counted
+/// accruals beside payments, and scored weekends and self-approval as High)
+/// and remains explicitly retained for certificate replay.
+/// Version 1 guessed payroll from account codes and names and from "payroll"
+/// in an external id's system name (fa-kxc4).
 pub struct PayrollGhost {
     params: Params,
+    version: u16,
 }
-procedure_boilerplate!(PayrollGhost, "payroll.ghost");
+procedure_boilerplate!(PayrollGhost, "payroll.ghost", 3);
 
-impl Procedure for PayrollGhost {
-    fn id(&self) -> &'static str {
-        Self::ID
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PayrollPayee {
+    Party(VId),
+    Unregistered(VId),
+}
+
+fn is_bank_or_tax_identifier_key(key_lower: &str) -> bool {
+    key_lower.contains("bank")
+        || key_lower.contains("iban")
+        || key_lower.contains("deposit")
+        || key_lower.contains("routing")
+        || key_lower.contains("tax")
+        || key_lower.contains("ssn")
+        || key_lower.contains("tin")
+        || key_lower == "ein"
+}
+
+fn is_end_date_key(key_lower: &str) -> bool {
+    matches!(
+        key_lower,
+        "end_date"
+            | "termination_date"
+            | "terminated_on"
+            | "employment_end_date"
+            | "separation_date"
+    )
+}
+
+fn is_rehire_date_key(key_lower: &str) -> bool {
+    matches!(
+        key_lower,
+        "rehire_date" | "rehired_on" | "rehire_start_date" | "employment_rehire_date"
+    )
+}
+
+fn format_grouped_unit_amount(
+    book: &BookContext,
+    unit_id: u32,
+    mantissa: i128,
+) -> Result<(String, u8), LanternError> {
+    let unit = book
+        .units
+        .get(fa_money::UnitId(unit_id))
+        .ok_or_else(|| KernelError::Corrupt("a leg names an unregistered unit".into()))?;
+    let abs = mantissa.unsigned_abs().to_string();
+    let scale = usize::from(unit.scale);
+    let (whole_str, frac_str) = if scale == 0 {
+        (abs, String::new())
+    } else if scale >= abs.len() {
+        let mut frac = String::with_capacity(scale);
+        for _ in 0..scale.saturating_sub(abs.len()) {
+            frac.push('0');
+        }
+        frac.push_str(&abs);
+        ("0".to_string(), frac)
+    } else {
+        let split = abs.len().saturating_sub(scale);
+        (abs[..split].to_string(), abs[split..].to_string())
+    };
+    let len = whole_str.len();
+    let mut grouped = String::with_capacity(len.saturating_add(len / 3));
+    for (idx, ch) in whole_str.chars().enumerate() {
+        let rem = len.saturating_sub(idx);
+        if idx > 0 && rem.is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(ch);
     }
-    fn version(&self) -> u16 {
-        2
+    let sign = if mantissa < 0 { "-" } else { "" };
+    let rendered = if frac_str.is_empty() {
+        format!("{sign}{grouped} {}", unit.code)
+    } else {
+        format!("{sign}{grouped}.{frac_str} {}", unit.code)
+    };
+    Ok((rendered, unit.scale))
+}
+
+fn short_vid_link(vid: VId) -> String {
+    format!("{:016x}", vid.0)
+}
+
+fn payee_label(snapshot: &Snapshot, payee: PayrollPayee) -> String {
+    match payee {
+        PayrollPayee::Party(pvid) => snapshot
+            .rea
+            .parties
+            .get(&pvid)
+            .map_or_else(|| format!("party:{:016x}", pvid.0), |p| p.code.clone()),
+        PayrollPayee::Unregistered(dvid) => format!("unregistered-party:{:016x}", dvid.0),
     }
-    fn params(&self) -> &Params {
-        &self.params
+}
+
+fn push_payroll_cites(
+    entries: &BTreeSet<VId>,
+    principals: &BTreeSet<VId>,
+    snapshot: &Snapshot,
+) -> Vec<Cite> {
+    let mut cites: Vec<Cite> = entries.iter().copied().map(Cite::Entry).collect();
+    for &pvid in principals {
+        if snapshot.rea.parties.contains_key(&pvid) {
+            cites.push(Cite::Principal(pvid));
+        }
     }
-    fn run(
+    cites.truncate(MAX_CITES);
+    cites
+}
+
+impl PayrollGhost {
+    fn run_v2(
         &self,
         snapshot: &Snapshot,
         book: &BookContext,
@@ -1253,7 +1379,7 @@ impl Procedure for PayrollGhost {
             });
         }
 
-        let population = payroll_entries.len() as u64;
+        let population = u64::try_from(payroll_entries.len()).unwrap_or(u64::MAX);
         if payroll_entries.is_empty() {
             return Ok(Vec::new());
         }
@@ -1333,7 +1459,715 @@ impl Procedure for PayrollGhost {
             }
         }
 
+        for f in &mut out {
+            f.version = 2;
+        }
         Ok(out)
+    }
+
+    fn run_v3(
+        &self,
+        snapshot: &Snapshot,
+        book: &BookContext,
+        work: &mut Meter<'_>,
+    ) -> Result<(Vec<Finding>, PayrollGhostDetail), LanternError> {
+        let payroll_accounts = snapshot.role_population(Self::ID)?;
+        let cash_accounts = snapshot.role_accounts(Self::ID, "cash")?;
+
+        let mut pval_to_party: BTreeMap<VId, VId> = BTreeMap::new();
+        let mut bank_or_tax_groups: BTreeMap<(String, String), BTreeSet<VId>> = BTreeMap::new();
+        let mut employee_end_dates: BTreeMap<VId, DateDay> = BTreeMap::new();
+        let mut employee_rehire_dates: BTreeMap<VId, DateDay> = BTreeMap::new();
+
+        for p in snapshot.rea.parties.values() {
+            pval_to_party.insert(p.dimension_value_vid, p.vid);
+            pval_to_party.insert(p.vid, p.vid);
+            for (k, v) in &p.identifiers {
+                let key_lower = k.trim().to_ascii_lowercase();
+                let Ok(opened) = v.open(&book.seal_key, 256) else {
+                    continue;
+                };
+                let trimmed = opened.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if is_bank_or_tax_identifier_key(&key_lower) {
+                    bank_or_tax_groups
+                        .entry((key_lower.clone(), trimmed.to_ascii_uppercase()))
+                        .or_default()
+                        .insert(p.vid);
+                }
+                if is_end_date_key(&key_lower)
+                    && let Ok(day) = DateDay::parse(trimmed)
+                {
+                    employee_end_dates
+                        .entry(p.vid)
+                        .and_modify(|existing| {
+                            if day > *existing {
+                                *existing = day;
+                            }
+                        })
+                        .or_insert(day);
+                }
+                if is_rehire_date_key(&key_lower)
+                    && let Ok(day) = DateDay::parse(trimmed)
+                {
+                    employee_rehire_dates
+                        .entry(p.vid)
+                        .and_modify(|existing| {
+                            if day > *existing {
+                                *existing = day;
+                            }
+                        })
+                        .or_insert(day);
+                }
+            }
+        }
+
+        let has_bank_or_tax_facts = !bank_or_tax_groups.is_empty();
+        let has_end_date_facts = !employee_end_dates.is_empty();
+
+        // Map each party to the shared bank/tax keys and peers sharing them.
+        let mut shared_id_peers: BTreeMap<VId, (BTreeSet<String>, BTreeSet<VId>)> = BTreeMap::new();
+        for ((key, _val), parties) in &bank_or_tax_groups {
+            if parties.len() >= 2 {
+                for &pvid in parties {
+                    let entry = shared_id_peers.entry(pvid).or_default();
+                    entry.0.insert(key.clone());
+                    for &other in parties {
+                        if other != pvid {
+                            entry.1.insert(other);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut live = snapshot.live_postings()?;
+        live.sort_by_key(|e| e.vid);
+
+        #[derive(Clone, Debug)]
+        struct PayrollPayment {
+            entry_vid: VId,
+            period: String,
+            date: DateDay,
+            payee: Option<PayrollPayee>,
+            unit_id: u32,
+            mag: i128,
+        }
+
+        let mut detail = PayrollGhostDetail::default();
+        let mut payments: Vec<PayrollPayment> = Vec::new();
+        let mut weekend_entries: BTreeMap<VId, (DateDay, BTreeSet<VId>)> = BTreeMap::new();
+        let mut self_approved_entries: BTreeMap<VId, (VId, BTreeSet<VId>)> = BTreeMap::new();
+        let mut payment_entry_count = 0u64;
+
+        for e in &live {
+            work.entry()?;
+            let mut touches_payroll = false;
+            let mut cash_credits: Vec<(Option<PayrollPayee>, u32, i128)> = Vec::new();
+            let mut liab_settlements: Vec<(Option<PayrollPayee>, u32, i128)> = Vec::new();
+            let mut payroll_exp_debits: Vec<(Option<PayrollPayee>, u32, i128)> = Vec::new();
+            let mut other_payroll_debits: Vec<(Option<PayrollPayee>, u32, i128)> = Vec::new();
+
+            for leg in &e.entry.proposal.legs {
+                work.leg()?;
+                let is_payroll_acct = payroll_accounts.contains(&leg.account_ref);
+                if is_payroll_acct {
+                    touches_payroll = true;
+                }
+                let acct_type = snapshot
+                    .accounts
+                    .get(&leg.account_ref)
+                    .map(|a| AccountType(a.account_type));
+                let mag = amount_magnitude(leg.amount.mantissa, "payroll leg magnitude")?;
+                let mut leg_payee: Option<PayrollPayee> = None;
+                for &(dim_kind, dim_val) in &leg.dimension_set {
+                    if dim_kind == PARTY_DIMENSION {
+                        let cand = pval_to_party
+                            .get(&dim_val)
+                            .copied()
+                            .map_or(PayrollPayee::Unregistered(dim_val), PayrollPayee::Party);
+                        leg_payee = Some(leg_payee.map_or(cand, |prev| prev.min(cand)));
+                    } else if let Some(&found) = pval_to_party.get(&dim_val) {
+                        let cand = PayrollPayee::Party(found);
+                        leg_payee = Some(leg_payee.map_or(cand, |prev| prev.min(cand)));
+                    }
+                }
+                let is_cash_credit = leg.side == Side::Credit
+                    && (cash_accounts.contains(&leg.account_ref)
+                        || acct_type == Some(AccountType::ASSET));
+                let is_liab_settlement =
+                    leg.side == Side::Debit && acct_type == Some(AccountType::LIABILITY);
+                let is_payroll_exp_debit = leg.side == Side::Debit
+                    && is_payroll_acct
+                    && acct_type == Some(AccountType::EXPENSE);
+                let is_other_payroll_debit = leg.side == Side::Debit && is_payroll_acct;
+
+                if is_cash_credit {
+                    cash_credits.push((leg_payee, leg.amount.unit.0, mag));
+                }
+                if is_liab_settlement {
+                    liab_settlements.push((leg_payee, leg.amount.unit.0, mag));
+                }
+                if is_payroll_exp_debit {
+                    payroll_exp_debits.push((leg_payee, leg.amount.unit.0, mag));
+                } else if is_other_payroll_debit {
+                    other_payroll_debits.push((leg_payee, leg.amount.unit.0, mag));
+                }
+            }
+
+            if !touches_payroll {
+                continue;
+            }
+            let is_payment_entry = !cash_credits.is_empty() || !liab_settlements.is_empty();
+            if !is_payment_entry {
+                detail.accrual_entries_excluded = detail.accrual_entries_excluded.saturating_add(1);
+                *detail
+                    .suppressed_near_misses
+                    .entry("accrual_entry_not_payment".into())
+                    .or_insert(0) += 1;
+                continue;
+            }
+
+            payment_entry_count = payment_entry_count.saturating_add(1);
+
+            let pick_named = |legs: &[(Option<PayrollPayee>, u32, i128)]| {
+                legs.iter()
+                    .copied()
+                    .filter(|(p, _, _)| p.is_some())
+                    .collect::<Vec<_>>()
+            };
+            let mut selected = pick_named(&cash_credits);
+            if selected.is_empty() {
+                selected = pick_named(&liab_settlements);
+            }
+            if selected.is_empty() {
+                selected = pick_named(&payroll_exp_debits);
+            }
+            if selected.is_empty() {
+                selected = pick_named(&other_payroll_debits);
+            }
+            if selected.is_empty() {
+                selected = if !cash_credits.is_empty() {
+                    cash_credits
+                } else {
+                    liab_settlements
+                };
+            }
+            // Canonical order independent of the entry's leg ordering.
+            selected.sort_unstable();
+
+            let eff = e.entry.proposal.effective_date;
+            let mut entry_parties: BTreeSet<VId> = BTreeSet::new();
+            for (payee, unit_id, mag) in selected {
+                if let Some(PayrollPayee::Party(pvid)) = payee {
+                    entry_parties.insert(pvid);
+                }
+                payments.push(PayrollPayment {
+                    entry_vid: e.vid,
+                    period: e.period.clone(),
+                    date: eff,
+                    payee,
+                    unit_id,
+                    mag,
+                });
+            }
+
+            if matches!(eff.weekday(), Weekday::Saturday | Weekday::Sunday) {
+                weekend_entries.insert(e.vid, (eff, entry_parties.clone()));
+            }
+            if e.approvals
+                .iter()
+                .any(|(_, approver)| *approver == e.entry.proposal.principal_ref)
+            {
+                self_approved_entries
+                    .insert(e.vid, (e.entry.proposal.principal_ref, entry_parties));
+            }
+        }
+
+        detail.payments_extracted = u64::try_from(payments.len()).unwrap_or(u64::MAX);
+        let has_named_payments = payments.iter().any(|p| p.payee.is_some());
+
+        if has_named_payments {
+            detail
+                .tested_signals
+                .push("duplicate_same_day_payroll_payment".into());
+            detail
+                .tested_signals
+                .push("repeat_period_payroll_payment".into());
+            detail
+                .tested_signals
+                .push("payee_without_employee_record".into());
+        } else {
+            for sig in [
+                "duplicate_same_day_payroll_payment",
+                "repeat_period_payroll_payment",
+                "payee_without_employee_record",
+            ] {
+                detail
+                    .untested_signals
+                    .push((sig.into(), "no payroll payment leg named a party".into()));
+            }
+        }
+        if has_bank_or_tax_facts && has_named_payments {
+            detail
+                .tested_signals
+                .push("shared_payroll_identifier".into());
+        } else if !has_bank_or_tax_facts {
+            detail.untested_signals.push((
+                "shared_payroll_identifier".into(),
+                "no party carries a bank_account or tax_id identifier".into(),
+            ));
+        } else {
+            detail.untested_signals.push((
+                "shared_payroll_identifier".into(),
+                "no payroll payment leg named a party".into(),
+            ));
+        }
+        if has_end_date_facts && has_named_payments {
+            detail.tested_signals.push("payment_after_end_date".into());
+        } else if !has_end_date_facts {
+            detail.untested_signals.push((
+                "payment_after_end_date".into(),
+                "no party carries an end_date or termination_date identifier".into(),
+            ));
+        } else {
+            detail.untested_signals.push((
+                "payment_after_end_date".into(),
+                "no payroll payment leg named a party".into(),
+            ));
+        }
+        if payment_entry_count > 0 {
+            detail.tested_signals.push("weekend_payroll_count".into());
+            detail
+                .tested_signals
+                .push("self_approved_payroll_count".into());
+        } else {
+            detail.untested_signals.push((
+                "weekend_payroll_count".into(),
+                "no payroll disbursement entries in snapshot".into(),
+            ));
+            detail.untested_signals.push((
+                "self_approved_payroll_count".into(),
+                "no payroll disbursement entries in snapshot".into(),
+            ));
+        }
+
+        let population = detail.payments_extracted;
+        if payments.is_empty() {
+            return Ok((Vec::new(), detail));
+        }
+
+        let mut out: Vec<Finding> = Vec::new();
+        let mut record_finding = |f: Finding, detail: &mut PayrollGhostDetail| {
+            *detail
+                .findings_by_signal
+                .entry(f.statistic.name.clone())
+                .or_insert(0) += 1;
+            out.push(f);
+        };
+
+        // 1. Same-day duplicate payments to the same payee (High) + track
+        //    distinct-employee equal-salary near misses.
+        let mut by_payee_day: BTreeMap<(PayrollPayee, DateDay, u32, i128), Vec<&PayrollPayment>> =
+            BTreeMap::new();
+        let mut equal_salary_day: BTreeMap<(DateDay, u32, i128), BTreeSet<PayrollPayee>> =
+            BTreeMap::new();
+        let mut by_payee_period: BTreeMap<(String, PayrollPayee, u32, i128), Vec<&PayrollPayment>> =
+            BTreeMap::new();
+        let mut payments_by_party_unit: BTreeMap<(VId, u32), Vec<&PayrollPayment>> =
+            BTreeMap::new();
+        let mut non_employee_by_payee_unit: BTreeMap<(PayrollPayee, u32), Vec<&PayrollPayment>> =
+            BTreeMap::new();
+        let mut after_end_by_party_unit: BTreeMap<(VId, u32), (DateDay, Vec<&PayrollPayment>)> =
+            BTreeMap::new();
+
+        for payment in &payments {
+            let Some(payee) = payment.payee else {
+                continue;
+            };
+            by_payee_day
+                .entry((payee, payment.date, payment.unit_id, payment.mag))
+                .or_default()
+                .push(payment);
+            equal_salary_day
+                .entry((payment.date, payment.unit_id, payment.mag))
+                .or_default()
+                .insert(payee);
+            by_payee_period
+                .entry((payment.period.clone(), payee, payment.unit_id, payment.mag))
+                .or_default()
+                .push(payment);
+            match payee {
+                PayrollPayee::Party(pvid) => {
+                    payments_by_party_unit
+                        .entry((pvid, payment.unit_id))
+                        .or_default()
+                        .push(payment);
+                    let is_employee = snapshot
+                        .rea
+                        .parties
+                        .get(&pvid)
+                        .is_some_and(|p| p.kind == PartyKind::Employee);
+                    if !is_employee {
+                        non_employee_by_payee_unit
+                            .entry((payee, payment.unit_id))
+                            .or_default()
+                            .push(payment);
+                    }
+                    if let Some(&end_date) = employee_end_dates.get(&pvid)
+                        && payment.date > end_date
+                    {
+                        let rehired = employee_rehire_dates
+                            .get(&pvid)
+                            .is_some_and(|&r| r >= end_date && payment.date >= r);
+                        if rehired {
+                            *detail
+                                .suppressed_near_misses
+                                .entry("rehired_employee_payment".into())
+                                .or_insert(0) += 1;
+                        } else {
+                            after_end_by_party_unit
+                                .entry((pvid, payment.unit_id))
+                                .or_insert_with(|| (end_date, Vec::new()))
+                                .1
+                                .push(payment);
+                        }
+                    }
+                }
+                PayrollPayee::Unregistered(_) => {
+                    non_employee_by_payee_unit
+                        .entry((payee, payment.unit_id))
+                        .or_default()
+                        .push(payment);
+                }
+            }
+        }
+
+        detail.same_day_groups_formed = u64::try_from(by_payee_day.len()).unwrap_or(u64::MAX);
+        detail.period_groups_formed = u64::try_from(by_payee_period.len()).unwrap_or(u64::MAX);
+
+        for payees in equal_salary_day.values() {
+            if payees.len() >= 2 {
+                *detail
+                    .suppressed_near_misses
+                    .entry("equal_salary_distinct_employees".into())
+                    .or_insert(0) += 1;
+            }
+        }
+
+        for ((payee, date, unit_id, mag), group) in &by_payee_day {
+            work.compare(1)?;
+            if group.len() < 2 {
+                continue;
+            }
+            let entries: BTreeSet<VId> = group.iter().map(|p| p.entry_vid).collect();
+            let mut principals = BTreeSet::new();
+            if let PayrollPayee::Party(pvid) = *payee {
+                principals.insert(pvid);
+            }
+            let cites = push_payroll_cites(&entries, &principals, snapshot);
+            let (amount_str, scale) = format_grouped_unit_amount(book, *unit_id, *mag)?;
+            let entry_links: Vec<String> = entries.iter().copied().map(short_vid_link).collect();
+            let entry_list = crate::bounded_list(&entry_links, ", ", 320);
+            let label = payee_label(snapshot, *payee);
+            record_finding(
+                finding(
+                    Self::ID,
+                    Severity::High,
+                    Statistic {
+                        name: "duplicate_same_day_payroll_payment".into(),
+                        value: *mag,
+                        scale,
+                        population,
+                    },
+                    cites,
+                    format!(
+                        "{} payroll payments of {amount_str} to {label} on {} (entries {entry_list}); verify whether a duplicate payment or separate pay run occurred",
+                        group.len(),
+                        date.render()
+                    ),
+                ),
+                &mut detail,
+            );
+        }
+
+        // 2. Same-period repeat payments on different dates (Low: normal for semi-monthly/biweekly pay).
+        for ((period, payee, unit_id, mag), group) in &by_payee_period {
+            work.compare(1)?;
+            let distinct_dates: BTreeSet<DateDay> = group.iter().map(|p| p.date).collect();
+            if distinct_dates.len() < 2 {
+                continue;
+            }
+            let entries: BTreeSet<VId> = group.iter().map(|p| p.entry_vid).collect();
+            let mut principals = BTreeSet::new();
+            if let PayrollPayee::Party(pvid) = *payee {
+                principals.insert(pvid);
+            }
+            let cites = push_payroll_cites(&entries, &principals, snapshot);
+            let (amount_str, scale) = format_grouped_unit_amount(book, *unit_id, *mag)?;
+            let entry_links: Vec<String> = entries.iter().copied().map(short_vid_link).collect();
+            let entry_list = crate::bounded_list(&entry_links, ", ", 320);
+            let label = payee_label(snapshot, *payee);
+            record_finding(
+                finding(
+                    Self::ID,
+                    Severity::Low,
+                    Statistic {
+                        name: "repeat_period_payroll_payment".into(),
+                        value: *mag,
+                        scale,
+                        population,
+                    },
+                    cites,
+                    format!(
+                        "{} payroll payments of {amount_str} to {label} across {} dates in period {period} (consistent with semi-monthly or biweekly pay; entries {entry_list})",
+                        group.len(),
+                        distinct_dates.len()
+                    ),
+                ),
+                &mut detail,
+            );
+        }
+
+        // 3. Shared bank account or tax identifier across distinct parties (High).
+        for ((pvid, unit_id), group) in &payments_by_party_unit {
+            work.compare(1)?;
+            let Some((keys, peers)) = shared_id_peers.get(pvid) else {
+                continue;
+            };
+            let mut total = 0i128;
+            let mut entries = BTreeSet::new();
+            for p in group {
+                total = amount_sum(total, p.mag, "shared payroll identifier total")?;
+                entries.insert(p.entry_vid);
+            }
+            let mut principals = BTreeSet::new();
+            principals.insert(*pvid);
+            principals.extend(peers.iter().copied());
+            let cites = push_payroll_cites(&entries, &principals, snapshot);
+            let (amount_str, scale) = format_grouped_unit_amount(book, *unit_id, total)?;
+            let key_items: Vec<String> = keys.iter().cloned().collect();
+            let keys_str = crate::bounded_list(&key_items, ", ", 128);
+            let peer_codes: Vec<String> = peers
+                .iter()
+                .map(|&peer| payee_label(snapshot, PayrollPayee::Party(peer)))
+                .collect();
+            let peers_str = crate::bounded_list(&peer_codes, ", ", 200);
+            let entry_links: Vec<String> = entries.iter().copied().map(short_vid_link).collect();
+            let entry_list = crate::bounded_list(&entry_links, ", ", 240);
+            let code = payee_label(snapshot, PayrollPayee::Party(*pvid));
+            record_finding(
+                finding(
+                    Self::ID,
+                    Severity::High,
+                    Statistic {
+                        name: "shared_payroll_identifier".into(),
+                        value: total,
+                        scale,
+                        population,
+                    },
+                    cites,
+                    format!(
+                        "payee {code} shares {keys_str} with {peers_str}; payroll payments total {amount_str} (entries {entry_list})"
+                    ),
+                ),
+                &mut detail,
+            );
+        }
+
+        // 4. Payee without an Employee master record (High).
+        for ((payee, unit_id), group) in &non_employee_by_payee_unit {
+            work.compare(1)?;
+            let mut total = 0i128;
+            let mut entries = BTreeSet::new();
+            for p in group {
+                total = amount_sum(total, p.mag, "non-employee payroll total")?;
+                entries.insert(p.entry_vid);
+            }
+            let mut principals = BTreeSet::new();
+            if let PayrollPayee::Party(pvid) = *payee {
+                principals.insert(pvid);
+            }
+            let cites = push_payroll_cites(&entries, &principals, snapshot);
+            let (amount_str, scale) = format_grouped_unit_amount(book, *unit_id, total)?;
+            let entry_links: Vec<String> = entries.iter().copied().map(short_vid_link).collect();
+            let entry_list = crate::bounded_list(&entry_links, ", ", 280);
+            let label = payee_label(snapshot, *payee);
+            let narrative = match payee {
+                PayrollPayee::Party(pvid) => {
+                    if let Some(row) = snapshot.rea.parties.get(pvid) {
+                        format!(
+                            "payroll payee {label} is registered as {}, not Employee; payments total {amount_str} (entries {entry_list})",
+                            row.kind.name()
+                        )
+                    } else {
+                        format!(
+                            "payroll payee {label} has no Employee master record; payments total {amount_str} (entries {entry_list})"
+                        )
+                    }
+                }
+                PayrollPayee::Unregistered(_) => format!(
+                    "payroll payee {label} has no Employee master record; payments total {amount_str} (entries {entry_list})"
+                ),
+            };
+            record_finding(
+                finding(
+                    Self::ID,
+                    Severity::High,
+                    Statistic {
+                        name: "payee_without_employee_record".into(),
+                        value: total,
+                        scale,
+                        population,
+                    },
+                    cites,
+                    narrative,
+                ),
+                &mut detail,
+            );
+        }
+
+        // 5. Payee paid after their recorded end date without an active rehire (High).
+        for ((pvid, unit_id), (end_date, group)) in &after_end_by_party_unit {
+            work.compare(1)?;
+            let mut total = 0i128;
+            let mut entries = BTreeSet::new();
+            let mut dates = BTreeSet::new();
+            for p in group {
+                total = amount_sum(total, p.mag, "post-termination payroll total")?;
+                entries.insert(p.entry_vid);
+                dates.insert(p.date.render());
+            }
+            let mut principals = BTreeSet::new();
+            principals.insert(*pvid);
+            let cites = push_payroll_cites(&entries, &principals, snapshot);
+            let (amount_str, scale) = format_grouped_unit_amount(book, *unit_id, total)?;
+            let date_items: Vec<String> = dates.into_iter().collect();
+            let dates_str = crate::bounded_list(&date_items, ", ", 160);
+            let entry_links: Vec<String> = entries.iter().copied().map(short_vid_link).collect();
+            let entry_list = crate::bounded_list(&entry_links, ", ", 240);
+            let code = payee_label(snapshot, PayrollPayee::Party(*pvid));
+            record_finding(
+                finding(
+                    Self::ID,
+                    Severity::High,
+                    Statistic {
+                        name: "payment_after_end_date".into(),
+                        value: total,
+                        scale,
+                        population,
+                    },
+                    cites,
+                    format!(
+                        "employee {code} paid {amount_str} on {dates_str} after recorded end_date {} (entries {entry_list})",
+                        end_date.render()
+                    ),
+                ),
+                &mut detail,
+            );
+        }
+
+        // 6. Weekend pay dates — separate Low hygiene count (never ghost-employee evidence).
+        if !weekend_entries.is_empty() {
+            work.compare(1)?;
+            let count = u64::try_from(weekend_entries.len()).unwrap_or(u64::MAX);
+            let entries: BTreeSet<VId> = weekend_entries.keys().copied().collect();
+            let mut principals = BTreeSet::new();
+            let mut dates = BTreeSet::new();
+            for (d, ps) in weekend_entries.values() {
+                dates.insert(d.render());
+                principals.extend(ps.iter().copied());
+            }
+            let cites = push_payroll_cites(&entries, &principals, snapshot);
+            let date_items: Vec<String> = dates.into_iter().collect();
+            let dates_str = crate::bounded_list(&date_items, ", ", 180);
+            let entry_links: Vec<String> = entries.iter().copied().map(short_vid_link).collect();
+            let entry_list = crate::bounded_list(&entry_links, ", ", 240);
+            record_finding(
+                finding(
+                    Self::ID,
+                    Severity::Low,
+                    Statistic::count("weekend_payroll_count", count, population),
+                    cites,
+                    format!(
+                        "{count} payroll payment entry(ies) dated on a weekend ({dates_str}; entries {entry_list}); weekend pay dates alone are not evidence of a ghost employee (see jet.weekend / jet.weekend_holiday)"
+                    ),
+                ),
+                &mut detail,
+            );
+        }
+
+        // 7. Self-approved payroll entries — separate Low SoD hygiene count.
+        if !self_approved_entries.is_empty() {
+            work.compare(1)?;
+            let count = u64::try_from(self_approved_entries.len()).unwrap_or(u64::MAX);
+            let entries: BTreeSet<VId> = self_approved_entries.keys().copied().collect();
+            let mut principals = BTreeSet::new();
+            for (approver, ps) in self_approved_entries.values() {
+                principals.insert(*approver);
+                principals.extend(ps.iter().copied());
+            }
+            let cites = push_payroll_cites(&entries, &principals, snapshot);
+            let entry_links: Vec<String> = entries.iter().copied().map(short_vid_link).collect();
+            let entry_list = crate::bounded_list(&entry_links, ", ", 280);
+            record_finding(
+                finding(
+                    Self::ID,
+                    Severity::Low,
+                    Statistic::count("self_approved_payroll_count", count, population),
+                    cites,
+                    format!(
+                        "{count} payroll payment entry(ies) approved by their own preparer (entries {entry_list}); self-approval is a segregation-of-duties control signal, not ghost-employee evidence (see jet.self_approved)"
+                    ),
+                ),
+                &mut detail,
+            );
+        }
+
+        for f in &mut out {
+            f.version = self.version;
+        }
+        Ok((out, detail))
+    }
+}
+
+impl Procedure for PayrollGhost {
+    fn id(&self) -> &'static str {
+        Self::ID
+    }
+    fn version(&self) -> u16 {
+        self.version
+    }
+    fn params(&self) -> &Params {
+        &self.params
+    }
+    fn run(
+        &self,
+        snapshot: &Snapshot,
+        book: &BookContext,
+        work: &mut Meter<'_>,
+    ) -> Result<Vec<Finding>, LanternError> {
+        if self.version == 2 {
+            self.run_v2(snapshot, book, work)
+        } else {
+            self.run_v3(snapshot, book, work)
+                .map(|(findings, _)| findings)
+        }
+    }
+    fn run_detailed(
+        &self,
+        snapshot: &Snapshot,
+        book: &BookContext,
+        work: &mut Meter<'_>,
+    ) -> Result<(Vec<Finding>, ProcedureDetail), LanternError> {
+        if self.version == 2 {
+            Ok((self.run_v2(snapshot, book, work)?, ProcedureDetail::None))
+        } else {
+            let (findings, detail) = self.run_v3(snapshot, book, work)?;
+            Ok((findings, ProcedureDetail::PayrollGhost(detail)))
+        }
     }
 }
 
@@ -3325,21 +4159,302 @@ struct MotifWindow {
     redemption_entries: BTreeSet<VId>,
 }
 
-/// `graph.ponzi_motif` (plan §11.4, `FA-EVID-L65`): inflows from new
-/// investors in a window funding outflows to earlier investors, with the
-/// new-money-to-redemptions ratio by window, and investor cohorts by
-/// first-subscription date.
+/// Registered window lengths (civil days) scanned by `graph.ponzi_motif` v2
+/// (Naus 1965 / Kulldorff 1997; bead `fa-m35p`).
+pub const PONZI_SCAN_LENGTHS: [u32; 5] = [7, 14, 30, 60, 90];
+/// Maximum registered permutation shuffle count for `graph.ponzi_motif` v2.
+pub const MAX_PONZI_SCAN_SHUFFLES: u32 = 9_999;
+
+/// `graph.ponzi_motif` (plan §11.4, `FA-EVID-L65`, bead `fa-m35p`):
+/// - Version 2: sliding two-pointer temporal scan statistic across registered
+///   window lengths (up to `window_days`) over every event start date, with
+///   deterministic SplitMix64 permutation correction over the book's calendar.
+/// - Version 1 (retained for certificate replay): fixed end-to-end `window_days`
+///   grid counted from each unit's first investor subscription.
 pub struct PonziMotif {
     params: Params,
+    version: u16,
 }
-procedure_boilerplate!(PonziMotif, "graph.ponzi_motif");
+procedure_boilerplate!(PonziMotif, "graph.ponzi_motif", 2);
+
+#[derive(Clone, Copy)]
+struct ScanSub {
+    day: i64,
+    first_sub: i64,
+    amount: i128,
+}
+
+#[derive(Clone, Copy)]
+struct ScanPayout {
+    day: i64,
+    first_sub: i64,
+    amount: i128,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScanCandidate {
+    score: fa_money::wide::U256,
+    coverage_bps: i128,
+    length: u32,
+    start: i64,
+    new_money: i128,
+    redemptions: i128,
+    operating_in: i128,
+}
+
+impl ScanCandidate {
+    fn beats(&self, other: &Self) -> bool {
+        (
+            self.score,
+            self.coverage_bps,
+            core::cmp::Reverse(self.length),
+            self.new_money,
+            core::cmp::Reverse(self.start),
+        ) > (
+            other.score,
+            other.coverage_bps,
+            core::cmp::Reverse(other.length),
+            other.new_money,
+            core::cmp::Reverse(other.start),
+        )
+    }
+}
+
+fn scan_window_lengths(window_days: u32) -> Vec<u32> {
+    let mut lengths: Vec<u32> = PONZI_SCAN_LENGTHS
+        .into_iter()
+        .filter(|&len| len <= window_days)
+        .collect();
+    if !lengths.contains(&window_days) {
+        lengths.push(window_days);
+    }
+    lengths.sort_unstable();
+    lengths
+}
+
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+fn scan_shuffle_rng(scan_seed: u32, unit: u32, shuffle_idx: u32) -> u64 {
+    let mut h = fgdb_crypto::Hasher::new();
+    h.update(b"fa:ponzi-scan-shuffle:v2");
+    h.update(&scan_seed.to_le_bytes());
+    h.update(&unit.to_le_bytes());
+    h.update(&shuffle_idx.to_le_bytes());
+    let digest = h.finalize().0;
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    u64::from_le_bytes(bytes)
+}
+
+fn scan_score(
+    new_money: i128,
+    redemptions: i128,
+    calendar_span: u128,
+    len: u32,
+) -> Result<fa_money::wide::U256, LanternError> {
+    let funded = u128::try_from(new_money.min(redemptions)).unwrap_or(0);
+    let span_scaled = calendar_span
+        .checked_mul(10_000)
+        .ok_or(LanternError::Overflow("ponzi scan calendar span"))?;
+    Ok(fa_money::wide::U256::from_product(funded, span_scaled)
+        .checked_div_rem(fa_money::wide::U256::from_u128(u128::from(len)))
+        .map_or(fa_money::wide::U256::ZERO, |(q, _)| q))
+}
+
+/// Exact two-pointer sliding scan over all event start dates and registered
+/// window lengths (`O(lengths * (|subs| + |payouts| + |ops|))`), charging every
+/// step to `work`.
+#[allow(clippy::too_many_arguments)]
+fn scan_best_window(
+    subs: &[ScanSub],
+    subs_by_first: &[usize],
+    payouts: &[ScanPayout],
+    payouts_by_first: &[usize],
+    ops: &[(i64, i128)],
+    lengths: &[u32],
+    calendar_span: u128,
+    min_coverage_bps: i128,
+    work: &mut Meter<'_>,
+) -> Result<Option<ScanCandidate>, LanternError> {
+    if subs.is_empty() || payouts.is_empty() {
+        return Ok(None);
+    }
+
+    // Distinct event start days in ascending order (merge of two sorted day lists).
+    let mut starts: Vec<i64> = Vec::with_capacity(subs.len().saturating_add(payouts.len()));
+    let mut si = 0usize;
+    let mut pi = 0usize;
+    while si < subs.len() || pi < payouts.len() {
+        let next_day = match (subs.get(si), payouts.get(pi)) {
+            (Some(s), Some(p)) if s.day <= p.day => {
+                si += 1;
+                s.day
+            }
+            (_, Some(p)) => {
+                pi += 1;
+                p.day
+            }
+            (Some(s), None) => {
+                si += 1;
+                s.day
+            }
+            (None, None) => break,
+        };
+        if starts.last().copied() != Some(next_day) {
+            starts.push(next_day);
+        }
+    }
+
+    let mut best: Option<ScanCandidate> = None;
+    let mut sub_active = vec![false; subs.len()];
+    let mut pay_earlier = vec![false; payouts.len()];
+    let mut pay_in_win = vec![false; payouts.len()];
+
+    for &len in lengths {
+        sub_active.fill(false);
+        pay_earlier.fill(false);
+        pay_in_win.fill(false);
+
+        let span = i64::from(len) - 1;
+        let mut sub_r = 0usize;
+        let mut sub_evict = 0usize;
+        let mut running_new = 0i128;
+
+        let mut pay_l = 0usize;
+        let mut pay_r = 0usize;
+        let mut pay_early_ptr = 0usize;
+        let mut running_red = 0i128;
+
+        let mut op_l = 0usize;
+        let mut op_r = 0usize;
+        let mut running_op = 0i128;
+
+        for &start in &starts {
+            work.compare(1)?;
+            let end = start.saturating_add(span);
+
+            // 1. Subscriptions: active iff `first_sub >= start && day <= end`.
+            // Evict any subscription whose cohort start fell strictly before `start`.
+            while sub_evict < subs_by_first.len() {
+                let idx = subs_by_first[sub_evict];
+                if subs[idx].first_sub < start {
+                    work.compare(1)?;
+                    if sub_active[idx] {
+                        sub_active[idx] = false;
+                        running_new = running_new
+                            .checked_sub(subs[idx].amount)
+                            .ok_or(LanternError::Overflow("scan new money sub"))?;
+                    }
+                    sub_evict += 1;
+                } else {
+                    break;
+                }
+            }
+            // Admit subscriptions whose day is now <= end (provided first_sub >= start).
+            while sub_r < subs.len() && subs[sub_r].day <= end {
+                work.compare(1)?;
+                if subs[sub_r].first_sub >= start {
+                    sub_active[sub_r] = true;
+                    running_new = amount_sum(running_new, subs[sub_r].amount, "scan new money")?;
+                }
+                sub_r += 1;
+            }
+
+            // 2. Payouts: counted iff `start <= day <= end && first_sub < start`.
+            // Evict payouts whose day fell strictly before `start`.
+            while pay_l < payouts.len() && payouts[pay_l].day < start {
+                work.compare(1)?;
+                if pay_in_win[pay_l] {
+                    pay_in_win[pay_l] = false;
+                    if pay_earlier[pay_l] {
+                        running_red = running_red
+                            .checked_sub(payouts[pay_l].amount)
+                            .ok_or(LanternError::Overflow("scan redemptions sub"))?;
+                    }
+                }
+                pay_l += 1;
+            }
+            // Mark payouts whose investor first subscribed strictly before `start`.
+            while pay_early_ptr < payouts_by_first.len() {
+                let idx = payouts_by_first[pay_early_ptr];
+                if payouts[idx].first_sub < start {
+                    work.compare(1)?;
+                    if !pay_earlier[idx] {
+                        pay_earlier[idx] = true;
+                        if pay_in_win[idx] {
+                            running_red =
+                                amount_sum(running_red, payouts[idx].amount, "scan redemptions")?;
+                        }
+                    }
+                    pay_early_ptr += 1;
+                } else {
+                    break;
+                }
+            }
+            // Admit payouts entering `[start, end]`.
+            while pay_r < payouts.len() && payouts[pay_r].day <= end {
+                work.compare(1)?;
+                if payouts[pay_r].day >= start {
+                    pay_in_win[pay_r] = true;
+                    if pay_earlier[pay_r] {
+                        running_red =
+                            amount_sum(running_red, payouts[pay_r].amount, "scan redemptions")?;
+                    }
+                }
+                pay_r += 1;
+            }
+
+            // 3. Operating cash inflows inside `[start, end]`.
+            while op_l < op_r && ops[op_l].0 < start {
+                running_op = running_op
+                    .checked_sub(ops[op_l].1)
+                    .ok_or(LanternError::Overflow("scan operating sub"))?;
+                op_l += 1;
+            }
+            while op_r < ops.len() && ops[op_r].0 <= end {
+                if ops[op_r].0 >= start {
+                    running_op = amount_sum(running_op, ops[op_r].1, "scan operating in")?;
+                } else {
+                    op_l = op_r + 1;
+                }
+                op_r += 1;
+            }
+
+            if running_new > 0 && running_red > 0 {
+                let coverage_bps = amount_share_bps(running_new, running_red, "scan coverage")?;
+                if coverage_bps >= min_coverage_bps {
+                    let cand = ScanCandidate {
+                        score: scan_score(running_new, running_red, calendar_span, len)?,
+                        coverage_bps,
+                        length: len,
+                        start,
+                        new_money: running_new,
+                        redemptions: running_red,
+                        operating_in: running_op,
+                    };
+                    if best.as_ref().is_none_or(|cur| cand.beats(cur)) {
+                        best = Some(cand);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(best)
+}
 
 impl Procedure for PonziMotif {
     fn id(&self) -> &'static str {
         Self::ID
     }
     fn version(&self) -> u16 {
-        1
+        self.version
     }
     fn params(&self) -> &Params {
         &self.params
@@ -3358,7 +4473,6 @@ impl Procedure for PonziMotif {
                 message: "must be >= 1".into(),
             });
         }
-        let window = i64::from(window_days);
         let min_coverage_bps = i128::from(self.params.get_u32("min_coverage_bps")?);
         if min_coverage_bps == 0 {
             return Err(LanternError::Parameter {
@@ -3367,6 +4481,21 @@ impl Procedure for PonziMotif {
                 message: "must be >= 1".into(),
             });
         }
+        let (scan_shuffles, scan_seed) = if self.version >= 2 {
+            let shuffles = self.params.get_u32("scan_shuffles")?;
+            if shuffles == 0 || shuffles > MAX_PONZI_SCAN_SHUFFLES {
+                return Err(LanternError::Parameter {
+                    procedure: Self::ID.into(),
+                    name: "scan_shuffles".into(),
+                    message: format!("must be in 1..={MAX_PONZI_SCAN_SHUFFLES}"),
+                });
+            }
+            let seed = self.params.get_u32("scan_seed")?;
+            (shuffles, seed)
+        } else {
+            (0, 0)
+        };
+
         let cash = snapshot.required_role(Self::ID, "cash")?;
         let investor_capital = snapshot.role_accounts(Self::ID, "investor_capital")?;
         let (pval_to_party, party_codes) = party_lookup_tables(snapshot);
@@ -3378,8 +4507,13 @@ impl Procedure for PonziMotif {
         // not a capital movement is the book's operating inflow.
         let mut movements: Vec<InvestorMovement> = Vec::new();
         let mut operating: Vec<(DateDay, u32, i128)> = Vec::new();
+        let mut book_min_day: Option<i64> = None;
+        let mut book_max_day: Option<i64> = None;
         for e in &live {
             work.entry()?;
+            let eday = i64::from(e.entry.proposal.effective_date.0);
+            book_min_day = Some(book_min_day.map_or(eday, |cur| cur.min(eday)));
+            book_max_day = Some(book_max_day.map_or(eday, |cur| cur.max(eday)));
             let mut parties: BTreeSet<VId> = BTreeSet::new();
             let mut by_unit: BTreeMap<u32, (i128, i128, bool)> = BTreeMap::new();
             for leg in &e.entry.proposal.legs {
@@ -3433,8 +4567,7 @@ impl Procedure for PonziMotif {
             }
         }
 
-        // An investor subscribed capital; its cohort starts at its first
-        // subscription. Windows are counted from the unit's first one.
+        // An investor subscribed capital; its cohort starts at its first subscription.
         let mut first: BTreeMap<(VId, u32), DateDay> = BTreeMap::new();
         for m in movements.iter().filter(|m| m.capital && m.cash_in > 0) {
             first
@@ -3442,106 +4575,321 @@ impl Procedure for PonziMotif {
                 .and_modify(|day| *day = (*day).min(m.day))
                 .or_insert(m.day);
         }
-        let mut start: BTreeMap<u32, DateDay> = BTreeMap::new();
-        for (&(_, unit), &day) in &first {
-            start
-                .entry(unit)
-                .and_modify(|d| *d = (*d).min(day))
-                .or_insert(day);
-        }
-        let window_of = |unit: u32, day: DateDay| -> Option<i64> {
-            let origin = *start.get(&unit)?;
-            (day >= origin).then(|| (i64::from(day.0) - i64::from(origin.0)) / window)
+        let population = movements.len() as u64;
+
+        let code = |party: &VId| {
+            party_codes
+                .get(party)
+                .cloned()
+                .unwrap_or_else(|| format!("{:032x}", party.0))
         };
 
-        let population = movements.len() as u64;
-        let mut windows: BTreeMap<(u32, i64), MotifWindow> = BTreeMap::new();
-        for m in &movements {
-            work.compare(1)?;
-            let Some(&joined) = first.get(&(m.party, m.unit)) else {
-                continue;
-            };
-            let (Some(k), Some(cohort)) = (window_of(m.unit, m.day), window_of(m.unit, joined))
-            else {
-                continue;
-            };
-            let w = windows.entry((m.unit, k)).or_default();
-            if m.capital && m.cash_in > 0 && cohort == k {
-                w.new_money = amount_sum(w.new_money, m.cash_in, "motif new money")?;
-                w.new_investors.insert(m.party);
-                w.new_entries.insert(m.vid);
+        // ---- Retained Version 1: fixed window_days grid from each unit's first subscription ----
+        if self.version == 1 {
+            let window = i64::from(window_days);
+            let mut start: BTreeMap<u32, DateDay> = BTreeMap::new();
+            for (&(_, unit), &day) in &first {
+                start
+                    .entry(unit)
+                    .and_modify(|d| *d = (*d).min(day))
+                    .or_insert(day);
             }
-            if m.cash_out > 0 && cohort < k {
-                w.redemptions = amount_sum(w.redemptions, m.cash_out, "motif redemptions")?;
-                w.paid_investors.insert(m.party);
-                w.redemption_entries.insert(m.vid);
+            let window_of = |unit: u32, day: DateDay| -> Option<i64> {
+                let origin = *start.get(&unit)?;
+                (day >= origin).then(|| (i64::from(day.0) - i64::from(origin.0)) / window)
+            };
+
+            let mut windows: BTreeMap<(u32, i64), MotifWindow> = BTreeMap::new();
+            for m in &movements {
+                work.compare(1)?;
+                let Some(&joined) = first.get(&(m.party, m.unit)) else {
+                    continue;
+                };
+                let (Some(k), Some(cohort)) = (window_of(m.unit, m.day), window_of(m.unit, joined))
+                else {
+                    continue;
+                };
+                let w = windows.entry((m.unit, k)).or_default();
+                if m.capital && m.cash_in > 0 && cohort == k {
+                    w.new_money = amount_sum(w.new_money, m.cash_in, "motif new money")?;
+                    w.new_investors.insert(m.party);
+                    w.new_entries.insert(m.vid);
+                }
+                if m.cash_out > 0 && cohort < k {
+                    w.redemptions = amount_sum(w.redemptions, m.cash_out, "motif redemptions")?;
+                    w.paid_investors.insert(m.party);
+                    w.redemption_entries.insert(m.vid);
+                }
             }
+            for &(day, unit, cash_in) in &operating {
+                work.compare(1)?;
+                if let Some(k) = window_of(unit, day)
+                    && let Some(w) = windows.get_mut(&(unit, k))
+                {
+                    w.operating_in = amount_sum(w.operating_in, cash_in, "motif operating in")?;
+                }
+            }
+
+            let mut out = Vec::new();
+            for ((unit, k), w) in windows {
+                work.compare(1)?;
+                if w.redemptions == 0 || w.new_money == 0 {
+                    continue;
+                }
+                let coverage = amount_share_bps(w.new_money, w.redemptions, "motif coverage")?;
+                if coverage < min_coverage_bps {
+                    continue;
+                }
+                let severity = if w.operating_in < w.redemptions {
+                    Severity::High
+                } else {
+                    Severity::Medium
+                };
+                let origin = start.get(&unit).copied().unwrap_or(DateDay(0));
+                let from_wide = i64::from(origin.0) + k * window;
+                let from = DateDay(
+                    i32::try_from(from_wide)
+                        .map_err(|_| LanternError::Overflow("motif window start"))?,
+                );
+                let through = DateDay(i32::try_from(from_wide + window - 1).unwrap_or(i32::MAX));
+                let mut cites: Vec<Cite> = w
+                    .redemption_entries
+                    .iter()
+                    .copied()
+                    .map(Cite::Entry)
+                    .collect();
+                for vid in &w.new_entries {
+                    if cites.len() < MAX_CITES && !w.redemption_entries.contains(vid) {
+                        cites.push(Cite::Entry(*vid));
+                    }
+                }
+                cites.truncate(MAX_CITES);
+                let joined: Vec<String> = w.new_investors.iter().map(code).collect();
+                let paid: Vec<String> = w.paid_investors.iter().map(code).collect();
+                let tail = if severity == Severity::High {
+                    ", less than the redemptions"
+                } else {
+                    ""
+                };
+                let p1 = format!("window {k} ({from}..={through}, unit {unit}): new investors [");
+                let p2 = format!("] paid in {}; earlier investors [", w.new_money);
+                let p3 = format!(
+                    "] received {}; new money is {coverage} bps of those redemptions (min {min_coverage_bps}); operating cash in {}{tail}",
+                    w.redemptions, w.operating_in
+                );
+                let rem = crate::MAX_NARRATIVE_BYTES.saturating_sub(p1.len() + p2.len() + p3.len());
+                let paid_full = paid
+                    .iter()
+                    .map(String::len)
+                    .fold(0usize, usize::saturating_add)
+                    .saturating_add(2usize.saturating_mul(paid.len().saturating_sub(1)));
+                let joined_budget = rem.saturating_sub(paid_full.min(rem / 2));
+                let joined_text = crate::bounded_list(&joined, ", ", joined_budget);
+                let paid_budget = rem.saturating_sub(joined_text.len());
+                let paid_text = crate::bounded_list(&paid, ", ", paid_budget);
+                let mut f = finding(
+                    Self::ID,
+                    severity,
+                    Statistic {
+                        name: "new_money_to_redemptions_bps".into(),
+                        value: coverage,
+                        scale: 0,
+                        population,
+                    },
+                    cites,
+                    format!("{p1}{joined_text}{p2}{paid_text}{p3}"),
+                );
+                f.version = 1;
+                out.push(f);
+            }
+            return Ok(out);
         }
-        for &(day, unit, cash_in) in &operating {
-            work.compare(1)?;
-            if let Some(k) = window_of(unit, day)
-                && let Some(w) = windows.get_mut(&(unit, k))
-            {
-                w.operating_in = amount_sum(w.operating_in, cash_in, "motif operating in")?;
-            }
+
+        // ---- Version 2: Naus (1965) / Kulldorff (1997) sliding scan statistic ----
+        let (Some(cal_min), Some(cal_max)) = (book_min_day, book_max_day) else {
+            return Ok(Vec::new());
+        };
+        let calendar_span_i64 = cal_max.saturating_sub(cal_min).saturating_add(1).max(1);
+        let calendar_span = u128::try_from(calendar_span_i64).unwrap_or(1);
+        let lengths = scan_window_lengths(window_days);
+
+        let mut units: BTreeSet<u32> = BTreeSet::new();
+        for &(_, u) in first.keys() {
+            units.insert(u);
         }
 
         let mut out = Vec::new();
-        for ((unit, k), w) in windows {
-            work.compare(1)?;
-            if w.redemptions == 0 || w.new_money == 0 {
+        for unit in units {
+            let mut subs: Vec<ScanSub> = Vec::new();
+            let mut payouts: Vec<ScanPayout> = Vec::new();
+            for m in movements.iter().filter(|m| m.unit == unit) {
+                let Some(&joined) = first.get(&(m.party, unit)) else {
+                    continue;
+                };
+                let mday = i64::from(m.day.0);
+                let jday = i64::from(joined.0);
+                if m.capital && m.cash_in > 0 {
+                    subs.push(ScanSub {
+                        day: mday,
+                        first_sub: jday,
+                        amount: m.cash_in,
+                    });
+                }
+                if m.cash_out > 0 {
+                    payouts.push(ScanPayout {
+                        day: mday,
+                        first_sub: jday,
+                        amount: m.cash_out,
+                    });
+                }
+            }
+            if subs.is_empty() || payouts.is_empty() {
                 continue;
             }
-            let coverage = amount_share_bps(w.new_money, w.redemptions, "motif coverage")?;
-            if coverage < min_coverage_bps {
+            subs.sort_by_key(|s| s.day);
+            payouts.sort_by_key(|p| p.day);
+
+            let mut subs_by_first: Vec<usize> = (0..subs.len()).collect();
+            subs_by_first.sort_by_key(|&i| subs[i].first_sub);
+
+            let mut payouts_by_first: Vec<usize> = (0..payouts.len()).collect();
+            payouts_by_first.sort_by_key(|&i| payouts[i].first_sub);
+
+            let mut ops: Vec<(i64, i128)> = operating
+                .iter()
+                .filter(|&&(_, u, _)| u == unit)
+                .map(|&(d, _, amt)| (i64::from(d.0), amt))
+                .collect();
+            ops.sort_by_key(|&(d, _)| d);
+
+            let Some(best) = scan_best_window(
+                &subs,
+                &subs_by_first,
+                &payouts,
+                &payouts_by_first,
+                &ops,
+                &lengths,
+                calendar_span,
+                min_coverage_bps,
+                work,
+            )?
+            else {
                 continue;
+            };
+
+            // Multiple-window correction: shuffle each payout date uniformly
+            // over its feasible post-subscription calendar [first_sub + 1, cal_max]
+            // with recorded scan_seed. Drawing dates at or before `first_sub`
+            // would create impossible pre-subscription redemptions that no
+            // window can count and would bias the permutation p-value downward.
+            let mut exceedances: u32 = 0;
+            let mut shuffled_payouts: Vec<ScanPayout> = Vec::with_capacity(payouts.len());
+            let mut shuffled_by_first: Vec<usize> = Vec::with_capacity(payouts.len());
+            for s_idx in 0..scan_shuffles {
+                let mut rng = scan_shuffle_rng(scan_seed, unit, s_idx);
+                shuffled_payouts.clear();
+                for p in &payouts {
+                    let eligible_lo = p.first_sub.saturating_add(1).clamp(cal_min, cal_max);
+                    let eligible_span = u64::try_from(cal_max.saturating_sub(eligible_lo))
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    let offset = splitmix64_next(&mut rng)
+                        .checked_rem(eligible_span)
+                        .unwrap_or(0);
+                    let new_day = eligible_lo.saturating_add(i64::try_from(offset).unwrap_or(0));
+                    shuffled_payouts.push(ScanPayout {
+                        day: new_day,
+                        first_sub: p.first_sub,
+                        amount: p.amount,
+                    });
+                }
+                shuffled_payouts.sort_by_key(|p| p.day);
+                shuffled_by_first.clear();
+                shuffled_by_first.extend(0..shuffled_payouts.len());
+                shuffled_by_first.sort_by_key(|&i| shuffled_payouts[i].first_sub);
+
+                if let Some(shuf_best) = scan_best_window(
+                    &subs,
+                    &subs_by_first,
+                    &shuffled_payouts,
+                    &shuffled_by_first,
+                    &ops,
+                    &lengths,
+                    calendar_span,
+                    min_coverage_bps,
+                    work,
+                )? && shuf_best.score >= best.score
+                {
+                    exceedances = exceedances.saturating_add(1);
+                }
             }
-            // Returns the book's own operating cash could not have paid.
-            let severity = if w.operating_in < w.redemptions {
+            let p_bps = u64::from(exceedances)
+                .saturating_add(1)
+                .saturating_mul(10_000)
+                .checked_div(u64::from(scan_shuffles).saturating_add(1))
+                .unwrap_or(10_000);
+
+            // Reconstruct exact citations and investor sets for the winning window.
+            let win_end = best.start.saturating_add(i64::from(best.length) - 1);
+            let mut new_investors: BTreeSet<VId> = BTreeSet::new();
+            let mut paid_investors: BTreeSet<VId> = BTreeSet::new();
+            let mut new_entries: BTreeSet<VId> = BTreeSet::new();
+            let mut redemption_entries: BTreeSet<VId> = BTreeSet::new();
+            for m in movements.iter().filter(|m| m.unit == unit) {
+                let Some(&joined) = first.get(&(m.party, unit)) else {
+                    continue;
+                };
+                let mday = i64::from(m.day.0);
+                let jday = i64::from(joined.0);
+                if mday >= best.start && mday <= win_end {
+                    if m.capital && m.cash_in > 0 && jday >= best.start {
+                        new_investors.insert(m.party);
+                        new_entries.insert(m.vid);
+                    }
+                    if m.cash_out > 0 && jday < best.start {
+                        paid_investors.insert(m.party);
+                        redemption_entries.insert(m.vid);
+                    }
+                }
+            }
+
+            let severity = if best.operating_in < best.redemptions {
                 Severity::High
             } else {
                 Severity::Medium
             };
-            let origin = start.get(&unit).copied().unwrap_or(DateDay(0));
-            // k comes from a nonnegative span between two i32 days, so
-            // k * window fits u32 and this start cannot exceed its entry's day.
-            // Only the end of the last representable window may exceed DateDay.
-            let from_wide = i64::from(origin.0) + k * window;
             let from = DateDay(
-                i32::try_from(from_wide)
-                    .map_err(|_| LanternError::Overflow("motif window start"))?,
+                i32::try_from(best.start)
+                    .map_err(|_| LanternError::Overflow("scan window start"))?,
             );
-            let through = DateDay(i32::try_from(from_wide + window - 1).unwrap_or(i32::MAX));
-            let mut cites: Vec<Cite> = w
-                .redemption_entries
+            let through = DateDay(i32::try_from(win_end).unwrap_or(i32::MAX));
+            let mut cites: Vec<Cite> = redemption_entries
                 .iter()
                 .copied()
                 .map(Cite::Entry)
                 .collect();
-            for vid in &w.new_entries {
-                if cites.len() < MAX_CITES && !w.redemption_entries.contains(vid) {
+            for vid in &new_entries {
+                if cites.len() < MAX_CITES && !redemption_entries.contains(vid) {
                     cites.push(Cite::Entry(*vid));
                 }
             }
             cites.truncate(MAX_CITES);
-            let code = |party: &VId| {
-                party_codes
-                    .get(party)
-                    .cloned()
-                    .unwrap_or_else(|| format!("{:032x}", party.0))
-            };
-            let joined: Vec<String> = w.new_investors.iter().map(code).collect();
-            let paid: Vec<String> = w.paid_investors.iter().map(code).collect();
+
+            let joined: Vec<String> = new_investors.iter().map(code).collect();
+            let paid: Vec<String> = paid_investors.iter().map(code).collect();
             let tail = if severity == Severity::High {
-                ", less than the redemptions"
+                ", less than payouts"
             } else {
                 ""
             };
-            let p1 = format!("window {k} ({from}..={through}, unit {unit}): new investors [");
-            let p2 = format!("] paid in {}; earlier investors [", w.new_money);
+            let p1 = format!(
+                "scan window ({from}..={through}, length {}d, unit {unit}): new investors [",
+                best.length
+            );
+            let p2 = format!("] paid in {}; earlier investors [", best.new_money);
             let p3 = format!(
-                "] received {}; new money is {coverage} bps of those redemptions (min {min_coverage_bps}); operating cash in {}{tail}",
-                w.redemptions, w.operating_in
+                "] received {}; ratio {} bps (min {min_coverage_bps}); operating cash in {}{tail}; scan correction {exceedances}/{scan_shuffles} shuffles >= observed (p={p_bps} bps, seed={scan_seed})",
+                best.redemptions, best.coverage_bps, best.operating_in
             );
             let rem = crate::MAX_NARRATIVE_BYTES.saturating_sub(p1.len() + p2.len() + p3.len());
             let paid_full = paid
@@ -3553,20 +4901,99 @@ impl Procedure for PonziMotif {
             let joined_text = crate::bounded_list(&joined, ", ", joined_budget);
             let paid_budget = rem.saturating_sub(joined_text.len());
             let paid_text = crate::bounded_list(&paid, ", ", paid_budget);
-            out.push(finding(
+
+            let mut f = finding(
                 Self::ID,
                 severity,
                 Statistic {
                     name: "new_money_to_redemptions_bps".into(),
-                    value: coverage,
+                    value: best.coverage_bps,
                     scale: 0,
                     population,
                 },
                 cites,
                 format!("{p1}{joined_text}{p2}{paid_text}{p3}"),
-            ));
+            );
+            f.version = self.version;
+            out.push(f);
         }
         Ok(out)
+    }
+
+    fn coverage_limits(&self, snapshot: &Snapshot, _book: &BookContext) -> Vec<String> {
+        let Ok(window_days) = self.params.get_u32("window_days") else {
+            return Vec::new();
+        };
+        if window_days == 0 {
+            return Vec::new();
+        }
+        let Ok(cash) = snapshot.required_role(Self::ID, "cash") else {
+            return Vec::new();
+        };
+        let Ok(investor_capital) = snapshot.role_accounts(Self::ID, "investor_capital") else {
+            return Vec::new();
+        };
+        let (pval_to_party, _) = party_lookup_tables(snapshot);
+        let Ok(live) = snapshot.live_postings_through(snapshot.coordinate.effective_through) else {
+            return Vec::new();
+        };
+        let mut earliest: Option<DateDay> = None;
+        for e in &live {
+            let mut parties: BTreeSet<VId> = BTreeSet::new();
+            let mut has_cash_in = false;
+            let mut has_capital = false;
+            for leg in &e.entry.proposal.legs {
+                for &(dimension, value) in &leg.dimension_set {
+                    if dimension == fa_model::PARTY_DIMENSION
+                        && let Some(&party) = pval_to_party.get(&value)
+                    {
+                        parties.insert(party);
+                    }
+                }
+                if cash.contains(&leg.account_ref)
+                    && leg.side == Side::Debit
+                    && leg.amount.mantissa > 0
+                {
+                    has_cash_in = true;
+                } else if investor_capital.contains(&leg.account_ref)
+                    || snapshot
+                        .accounts
+                        .get(&leg.account_ref)
+                        .is_some_and(|account| {
+                            AccountType(account.account_type) == AccountType::EQUITY
+                        })
+                {
+                    has_capital = true;
+                }
+            }
+            if parties.len() == 1 && has_cash_in && has_capital {
+                let d = e.entry.proposal.effective_date;
+                earliest = Some(earliest.map_or(d, |cur| cur.min(d)));
+            }
+        }
+        if self.version == 1 {
+            match earliest {
+                Some(origin) => vec![format!(
+                    "windows of {window_days} days counted from {origin} only"
+                )],
+                None => vec![format!(
+                    "fixed {window_days}-day windows; no investor capital subscription was recorded"
+                )],
+            }
+        } else {
+            let lengths = scan_window_lengths(window_days);
+            let shuffles = self.params.get_u32("scan_shuffles").unwrap_or(199);
+            match earliest {
+                Some(origin) => vec![format!(
+                    "sliding scan windows {:?} days (max {window_days} days) from {origin} with {shuffles} permutation shuffles",
+                    lengths
+                )],
+                None => vec![format!(
+                    "sliding scan windows {:?} days; no investor capital subscription was recorded",
+                    lengths
+                )],
+            }
+        }
     }
 }
 

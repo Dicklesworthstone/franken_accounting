@@ -31,6 +31,76 @@ use crate::amount::{amount_sum, ratio_cmp};
 
 const POPULATION_DIGEST_DOMAIN: &[u8] = b"fa:lantern:sample-population:v1";
 const SAMPLE_CERT_DOMAIN: &[u8] = b"fa:lantern:sample-certificate:v1";
+const SAMPLE_SEED_COMMIT_DOMAIN: &[u8] = b"fa:sample-seed-commit:v1";
+const SAMPLE_SEED_DERIVE_DOMAIN: &[u8] = b"fa:sample-seed:v1";
+
+/// Fixed scale for sequential betting-martingale capitals ($10^{18}$, `fa-r8zg.54`).
+pub const BETTING_CAPITAL_SCALE: u128 = 1_000_000_000_000_000_000;
+/// Hard ceiling on factors and capitals ($2^{127} - 1$) so products stay inside `U256` and never wrap.
+pub const BETTING_CAPITAL_CAP: u128 = (1u128 << 127) - 1;
+/// Ten pinned betting fractions $b \in \{0.1, 0.2, \dots, 0.9, 0.99\}$ over denominator 100.
+pub const BETTING_NUMERATORS: [u128; 10] = [10, 20, 30, 40, 50, 60, 70, 80, 90, 99];
+pub const BETTING_DENOMINATOR: u128 = 100;
+/// Ten pinned mixture weights summing to 20 (`fa-r8zg.54` item 4).
+pub const BETTING_WEIGHTS: [u128; 10] = [1, 1, 1, 1, 1, 1, 2, 2, 4, 6];
+pub const BETTING_WEIGHT_DENOMINATOR: u128 = 20;
+
+/// Compute the draw-time seed commitment `H("fa:sample-seed-commit:v1", stated_seed, secret)` (`fa-r8zg.54`).
+#[must_use]
+pub fn compute_seed_commitment(stated_seed: u64, secret: &[u8; 32]) -> [u8; 32] {
+    let mut h = Hasher::new();
+    h.update(SAMPLE_SEED_COMMIT_DOMAIN);
+    h.update(&stated_seed.to_le_bytes());
+    h.update(secret);
+    h.finalize().0
+}
+
+fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&lhs, &rhs) in a.iter().zip(b.iter()) {
+        diff |= lhs ^ rhs;
+    }
+    core::hint::black_box(diff) == 0
+}
+
+/// Verify that `(stated_seed, secret)` opens `commitment`.
+pub fn verify_seed_commitment(
+    commitment: &[u8; 32],
+    stated_seed: u64,
+    secret: &[u8; 32],
+) -> Result<(), LanternError> {
+    let expected = compute_seed_commitment(stated_seed, secret);
+    if !ct_eq_bytes(&expected, commitment) {
+        return Err(LanternError::Parameter {
+            procedure: "sample.seed".into(),
+            name: "secret".into(),
+            message: "seed secret does not match the recorded draw commitment".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Derive the un-foreseeable effective 64-bit seed as the first 8 bytes (little-endian)
+/// of `H("fa:sample-seed:v1", stated_seed, secret, chain_commitment)` (`fa-r8zg.54`).
+#[must_use]
+pub fn derive_effective_seed(
+    stated_seed: u64,
+    secret: &[u8; 32],
+    chain_commitment: &[u8; 32],
+) -> u64 {
+    let mut h = Hasher::new();
+    h.update(SAMPLE_SEED_DERIVE_DOMAIN);
+    h.update(&stated_seed.to_le_bytes());
+    h.update(secret);
+    h.update(chain_commitment);
+    let digest = h.finalize().0;
+    u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ])
+}
 
 const XSHIFT: u32 = 16;
 const INIT_A: u32 = 0x43b0_d7e5;
@@ -564,11 +634,30 @@ pub fn mus_interval(
     expected: Amount,
     confidence_level_bps: u32,
 ) -> Result<Amount, LanternError> {
+    mus_interval_with_max_tainting(tolerable, expected, confidence_level_bps, 1)
+}
+
+/// Plan the MUS sampling interval for a declared maximum overstatement tainting
+/// `max_tainting >= 1` (`fa-r8zg.54` item 3). Dividing the interval by
+/// `max_tainting` scales the planned sample size by roughly `max_tainting` so a
+/// clean sample can still pass under the higher basic precision `n * I * R(0)`.
+pub fn mus_interval_with_max_tainting(
+    tolerable: Amount,
+    expected: Amount,
+    confidence_level_bps: u32,
+    max_tainting: u32,
+) -> Result<Amount, LanternError> {
     let parameter = |name: &str, message: String| LanternError::Parameter {
         procedure: "sample.mus".into(),
         name: name.into(),
         message,
     };
+    if max_tainting == 0 {
+        return Err(parameter(
+            "max_tainting",
+            "max_tainting must be at least 1".into(),
+        ));
+    }
     if expected.unit != tolerable.unit {
         return Err(parameter(
             "expected",
@@ -584,13 +673,16 @@ pub fn mus_interval(
     let expansion = expansion_factor_bps(confidence_level_bps)?;
     let reliability = i128::try_from(poisson_upper_factor_bps(confidence_level_bps, 0)?)
         .map_err(|_| LanternError::Overflow("mus reliability factor"))?;
+    let scaled_reliability = reliability
+        .checked_mul(i128::from(max_tainting))
+        .ok_or(LanternError::Overflow("mus scaled reliability factor"))?;
     let room = tolerable
         .mantissa
         .checked_mul(10_000)
         .zip(expected.mantissa.checked_mul(expansion))
         .and_then(|(tolerable, expected)| tolerable.checked_sub(expected))
         .ok_or(LanternError::Overflow("mus planned interval"))?;
-    let interval = room.div_euclid(reliability);
+    let interval = room.div_euclid(scaled_reliability);
     if interval <= 0 {
         return Err(parameter(
             "expected",
@@ -803,14 +895,47 @@ fn ceil_rate_to_i128(
     i128::try_from(ceil_u).map_err(|_| LanternError::Overflow("stringer i128 conversion"))
 }
 
-/// Evaluate the Stringer upper misstatement limit (UML) in exact rationals
-/// ([`Rate`]) and round conservatively upward (ceiling) to [`Amount`].
+/// Evaluate the Stringer upper misstatement limit (UML) with default maximum
+/// sampled tainting `1` (100% of book value; `fa-r8zg.54` item 3).
 pub fn evaluate_stringer_bound(
     sampling_interval: Amount,
     confidence_level_bps: u32,
     audited_items: &[AuditedSampleItem],
 ) -> Result<StringerEvaluation, LanternError> {
+    evaluate_stringer_bound_with_max_tainting(
+        sampling_interval,
+        confidence_level_bps,
+        1,
+        audited_items,
+    )
+}
+
+/// Evaluate the Stringer upper misstatement limit (UML) in exact rationals
+/// ([`Rate`]) under a declared maximum sampled tainting `max_tainting >= 1`
+/// (`fa-r8zg.54` item 3).
+///
+/// - Sampled items (`book_value < sampling_interval`) whose overstatement
+///   tainting exceeds `max_tainting` are refused: the assumption is disproved
+///   and the fix is a new recorded draw with a larger maximum tainting bound.
+/// - Top-stratum items (`book_value >= sampling_interval`) are examined in full
+///   and need no tainting limit.
+/// - Basic precision is multiplied by `max_tainting` (`n * I * R(0)`), while
+///   observed errors keep their real tainting (`n` cancels between the scaled
+///   interval and the scaled tainting).
+pub fn evaluate_stringer_bound_with_max_tainting(
+    sampling_interval: Amount,
+    confidence_level_bps: u32,
+    max_tainting: u32,
+    audited_items: &[AuditedSampleItem],
+) -> Result<StringerEvaluation, LanternError> {
     let unit = sampling_interval.unit;
+    if max_tainting == 0 {
+        return Err(LanternError::Parameter {
+            procedure: "sample.stringer".into(),
+            name: "max_tainting".into(),
+            message: "max_tainting must be at least 1".into(),
+        });
+    }
     if sampling_interval.mantissa <= 0 {
         return Err(LanternError::Parameter {
             procedure: "sample.stringer".into(),
@@ -823,10 +948,14 @@ pub fn evaluate_stringer_bound(
 
     let interval_u = sampling_interval.mantissa as u128;
     let interval_rate = Rate::new(&mut budget, interval_u, 1).map_err(rate_err)?;
+    let max_taint_rate = Rate::new(&mut budget, u128::from(max_tainting), 1).map_err(rate_err)?;
     let r0_bps = poisson_upper_factor_bps(confidence_level_bps, 0)?;
     let r0_rate = Rate::new(&mut budget, r0_bps, 10_000).map_err(rate_err)?;
-    let bp_exact = interval_rate
+    let bp_unscaled = interval_rate
         .checked_mul(&mut budget, &r0_rate)
+        .map_err(rate_err)?;
+    let bp_exact = bp_unscaled
+        .checked_mul(&mut budget, &max_taint_rate)
         .map_err(rate_err)?;
 
     let mut top_stratum_overstatement: i128 = 0;
@@ -864,6 +993,17 @@ pub fn evaluate_stringer_bound(
         } else {
             let over_u = overstatement as u128;
             let bv_u = item.book_value.mantissa as u128;
+            let max_allowed = U256::from_product(bv_u, u128::from(max_tainting));
+            if U256::from_u128(over_u) > max_allowed {
+                return Err(LanternError::Parameter {
+                    procedure: "sample.stringer".into(),
+                    name: "max_tainting".into(),
+                    message: format!(
+                        "sampled item `{}` has overstatement tainting {over_u}/{bv_u}, which exceeds the stated maximum {max_tainting}; record a new draw with a larger maximum tainting bound (`max_tainting`)",
+                        item.item_id
+                    ),
+                });
+            }
             let taint = Rate::new(&mut budget, over_u, bv_u).map_err(rate_err)?;
             raw_taintings.push((item.item_id.clone(), over_u, bv_u, taint));
         }
@@ -940,6 +1080,726 @@ pub fn evaluate_stringer_bound(
         incremental_allowance,
         upper_misstatement_limit_exact: uml_exact,
         upper_misstatement_limit,
+    })
+}
+
+/// Collect understatements (`audited_value > book_value`) separately so they
+/// are reported honestly without reducing the overstatement upper limit.
+#[must_use]
+pub fn collect_understatements(audited_items: &[AuditedSampleItem]) -> Vec<(String, Amount)> {
+    audited_items
+        .iter()
+        .filter_map(|item| {
+            let diff = item
+                .audited_value
+                .mantissa
+                .checked_sub(item.book_value.mantissa)?;
+            (diff > 0).then(|| {
+                (
+                    item.item_id.clone(),
+                    Amount::new(item.book_value.unit, diff),
+                )
+            })
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Sequential betting-martingale sampling (`fa-r8zg.54` item 4)
+// ---------------------------------------------------------------------------
+
+/// One dollar-proportional draw with replacement for sequential auditing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequentialDrawItem {
+    pub draw_number: usize,
+    pub population_index: usize,
+    pub item_id: String,
+    pub reference_vid: VId,
+    pub book_value: Amount,
+    pub hit_dollar_mantissa: i128,
+    /// Earlier draw number if this item was already selected earlier (counts
+    /// again without needing to be re-audited).
+    pub repeat_of_draw: Option<usize>,
+}
+
+/// Draw `draw_count` dollar-proportional items with replacement using
+/// `Pcg64Dxsm::new(effective_seed)` (`fa-r8zg.54` item 4).
+pub fn sample_sequential_draws(
+    population: &SamplePopulation,
+    effective_seed: u64,
+    draw_count: usize,
+) -> Result<Vec<SequentialDrawItem>, LanternError> {
+    if draw_count == 0 {
+        return Err(LanternError::Parameter {
+            procedure: "sample.sequential".into(),
+            name: "draw_count".into(),
+            message: "draw_count must be positive".into(),
+        });
+    }
+    let total_u = u128::try_from(population.total_book_value.mantissa)
+        .map_err(|_| LanternError::Overflow("sequential population total"))?;
+    let mut cumulative: Vec<i128> = Vec::with_capacity(population.items.len());
+    let mut acc: i128 = 0;
+    for item in &population.items {
+        acc = acc
+            .checked_add(item.book_value.mantissa)
+            .ok_or(LanternError::Overflow("sequential cumulative book value"))?;
+        cumulative.push(acc);
+    }
+
+    let mut prng = Pcg64Dxsm::new(effective_seed);
+    let mut first_seen: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut out = Vec::with_capacity(draw_count);
+    for draw_number in 1..=draw_count {
+        let pick = i128::try_from(prng.next_bounded_u128(total_u))
+            .map_err(|_| LanternError::Overflow("sequential dollar hit"))?;
+        let hit_dollar_mantissa = amount_sum(pick, 1, "sequential dollar hit")?;
+        let idx = cumulative.partition_point(|&c| c < hit_dollar_mantissa);
+        let item = &population.items[idx];
+        let repeat_of_draw = first_seen.get(&idx).copied();
+        first_seen.entry(idx).or_insert(draw_number);
+        out.push(SequentialDrawItem {
+            draw_number,
+            population_index: idx,
+            item_id: item.item_id.clone(),
+            reference_vid: item.reference_vid,
+            book_value: item.book_value,
+            hit_dollar_mantissa,
+            repeat_of_draw,
+        });
+    }
+    Ok(out)
+}
+
+/// One observation supplied for a sequential draw (`fa-r8zg.54` item 4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SequentialObservation {
+    Audited {
+        draw_number: usize,
+        item_id: String,
+        book_value: Amount,
+        audited_value: Amount,
+    },
+    /// Item could not be audited (e.g. missing supporting records); conservatively
+    /// counts as misstated by the stated `max_tainting`.
+    Unauditable {
+        draw_number: usize,
+        item_id: String,
+        book_value: Amount,
+        reason: String,
+    },
+}
+
+impl SequentialObservation {
+    #[must_use]
+    pub const fn draw_number(&self) -> usize {
+        match self {
+            Self::Audited { draw_number, .. } | Self::Unauditable { draw_number, .. } => {
+                *draw_number
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn item_id(&self) -> &str {
+        match self {
+            Self::Audited { item_id, .. } | Self::Unauditable { item_id, .. } => item_id,
+        }
+    }
+
+    #[must_use]
+    pub const fn book_value(&self) -> Amount {
+        match self {
+            Self::Audited { book_value, .. } | Self::Unauditable { book_value, .. } => *book_value,
+        }
+    }
+}
+
+/// Per-item audit trail emitted by sequential evaluation (`fa-r8zg.54` Tests and logging).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequentialStepLog {
+    pub draw_number: usize,
+    pub item_id: String,
+    /// Scaled tainting `t' = t / max_tainting` in `[0, 1]` as exact `(num, den)`.
+    pub scaled_tainting_num: u128,
+    pub scaled_tainting_den: u128,
+    pub unauditable: bool,
+    pub capitals: [u128; 10],
+    pub average_capital: u128,
+    pub current_upper_limit: Amount,
+    pub rejected: bool,
+}
+
+/// Full result of evaluating a sequential betting-martingale sample (`fa-r8zg.54`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SequentialEvaluation {
+    pub confidence_level_bps: u32,
+    pub rejection_threshold: u128,
+    pub max_tainting: u32,
+    pub tolerable_misstatement: Amount,
+    pub draws_evaluated: usize,
+    pub capitals: [u128; 10],
+    pub average_capital: u128,
+    pub rejected_at_draw: Option<usize>,
+    pub upper_misstatement_limit: Amount,
+    pub lowest_upper_limit_so_far: Amount,
+    pub all_population_audited: bool,
+    pub exact_misstatement_if_complete: Option<Amount>,
+    pub has_unauditable_items: bool,
+    pub understatements: Vec<(String, Amount)>,
+    pub step_logs: Vec<SequentialStepLog>,
+    pub decision_card: DecisionCard,
+}
+
+const fn gcd_u128(mut a: u128, mut b: u128) -> u128 {
+    while b != 0 {
+        let Some(r) = a.checked_rem(b) else {
+            break;
+        };
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Exact floor of `n * SCALE / d` in 256-bit unsigned integer arithmetic,
+/// capped at [`BETTING_CAPITAL_CAP`]. Uses quotient-remainder decomposition
+/// `q * SCALE + (r * SCALE) / d` so large denominators never overflow `U256`.
+fn floor_scaled_ratio_u256(n: U256, d: U256) -> Result<u128, LanternError> {
+    if d.is_zero() {
+        return Err(LanternError::Overflow("betting zero denominator"));
+    }
+    let (q, r) = n
+        .checked_div_rem(d)
+        .ok_or(LanternError::Overflow("betting division"))?;
+    let cap_u256 = U256::from_u128(BETTING_CAPITAL_CAP);
+    let scale_u256 = U256::from_u128(BETTING_CAPITAL_SCALE);
+    let q_scaled = match q.checked_mul_u128(BETTING_CAPITAL_SCALE) {
+        Some(v) => v,
+        None => return Ok(BETTING_CAPITAL_CAP),
+    };
+    if q_scaled >= cap_u256 {
+        return Ok(BETTING_CAPITAL_CAP);
+    }
+    let frac = if let Some(r_scaled) = r.checked_mul_u128(BETTING_CAPITAL_SCALE) {
+        r_scaled
+            .checked_div_rem(d)
+            .ok_or(LanternError::Overflow("betting fractional division"))?
+            .0
+    } else {
+        // Fallback when `r * 10^18` exceeds 256 bits (only possible if `d > 2^196`):
+        // split `SCALE = 10^9 * 10^9` and floor conservatively.
+        let half_scale: u128 = 1_000_000_000;
+        let (q1, r1) = r
+            .checked_mul_u128(half_scale)
+            .ok_or(LanternError::Overflow("betting fallback step 1"))?
+            .checked_div_rem(d)
+            .ok_or(LanternError::Overflow("betting fallback div 1"))?;
+        let part1 = q1
+            .checked_mul_u128(half_scale)
+            .ok_or(LanternError::Overflow("betting fallback scale"))?;
+        let part2 = r1
+            .checked_mul_u128(half_scale)
+            .ok_or(LanternError::Overflow("betting fallback step 2"))?
+            .checked_div_rem(d)
+            .ok_or(LanternError::Overflow("betting fallback div 2"))?
+            .0;
+        part1
+            .checked_add(part2)
+            .ok_or(LanternError::Overflow("betting fallback sum"))?
+    };
+    let total = match q_scaled.checked_add(frac) {
+        Some(v) if v < cap_u256 => v,
+        _ => cap_u256,
+    };
+    let _ = scale_u256;
+    Ok(total.to_u128().unwrap_or(BETTING_CAPITAL_CAP))
+}
+
+/// Advance the ten betting capitals by one observation with scaled tolerable
+/// share `m = m_num / m_den` (`0 < m < 1`) and scaled tainting `t' = t_num / t_den`
+/// (`0 <= t' <= 1`), rounding every factor and every capital DOWN with floor in
+/// 256 bits and capping at [`BETTING_CAPITAL_CAP`] (`fa-r8zg.54` item 4).
+pub fn betting_step_capitals(
+    capitals: &[u128; 10],
+    m_num: u128,
+    m_den: u128,
+    t_num: u128,
+    t_den: u128,
+) -> Result<[u128; 10], LanternError> {
+    if m_den == 0 || m_num == 0 || m_num >= m_den {
+        return Err(LanternError::Parameter {
+            procedure: "sample.sequential".into(),
+            name: "tolerable".into(),
+            message: "scaled tolerable share must lie strictly in (0, 1)".into(),
+        });
+    }
+    if t_den == 0 || t_num > t_den {
+        return Err(LanternError::Parameter {
+            procedure: "sample.sequential".into(),
+            name: "tainting".into(),
+            message: "scaled tainting must lie in [0, 1]".into(),
+        });
+    }
+    let gm = gcd_u128(m_num, m_den);
+    let mn = m_num
+        .checked_div(gm)
+        .ok_or(LanternError::Overflow("betting m_num gcd"))?;
+    let md = m_den
+        .checked_div(gm)
+        .ok_or(LanternError::Overflow("betting m_den gcd"))?;
+    let gt = gcd_u128(t_num, t_den);
+    let tn = t_num
+        .checked_div(gt)
+        .ok_or(LanternError::Overflow("betting t_num gcd"))?;
+    let td = t_den
+        .checked_div(gt)
+        .ok_or(LanternError::Overflow("betting t_den gcd"))?;
+
+    let one_minus_m_num = md
+        .checked_sub(mn)
+        .ok_or(LanternError::Overflow("betting 1 - m"))?;
+    let base_prod = U256::from_product(one_minus_m_num, td);
+    let denom = base_prod
+        .checked_mul_u128(BETTING_DENOMINATOR)
+        .ok_or(LanternError::Overflow("betting factor denominator"))?;
+    let m_times_td = U256::from_product(mn, td);
+    let t_times_md = U256::from_product(tn, md);
+    let scale_u256 = U256::from_u128(BETTING_CAPITAL_SCALE);
+
+    let mut next = [0u128; 10];
+    for (idx, (&b_num, &cap)) in BETTING_NUMERATORS.iter().zip(capitals.iter()).enumerate() {
+        let pos_term = m_times_td
+            .checked_mul_u128(b_num)
+            .and_then(|v| denom.checked_add(v))
+            .ok_or(LanternError::Overflow("betting factor positive term"))?;
+        let neg_term = t_times_md
+            .checked_mul_u128(b_num)
+            .ok_or(LanternError::Overflow("betting factor negative term"))?;
+        let numer = pos_term
+            .checked_sub(neg_term)
+            .ok_or(LanternError::Overflow("betting factor numerator"))?;
+        let factor = floor_scaled_ratio_u256(numer, denom)?;
+        // Both `cap <= 2^127 - 1` and `factor <= 2^127 - 1`, so `cap * factor < 2^254`.
+        let prod = U256::from_product(cap.min(BETTING_CAPITAL_CAP), factor);
+        let (q, _) = prod
+            .checked_div_rem(scale_u256)
+            .ok_or(LanternError::Overflow("betting capital floor"))?;
+        next[idx] = q
+            .to_u128()
+            .unwrap_or(BETTING_CAPITAL_CAP)
+            .min(BETTING_CAPITAL_CAP);
+    }
+    Ok(next)
+}
+
+/// Floor-rounded weighted average of the ten betting capitals (`fa-r8zg.54`).
+#[must_use]
+pub fn betting_weighted_average(capitals: &[u128; 10]) -> u128 {
+    let mut sum = U256::ZERO;
+    for (&w, &c) in BETTING_WEIGHTS.iter().zip(capitals.iter()) {
+        sum = sum
+            .checked_add(U256::from_product(w, c.min(BETTING_CAPITAL_CAP)))
+            .unwrap_or(U256 {
+                hi: u128::MAX,
+                lo: u128::MAX,
+            });
+    }
+    let (avg, _) = sum
+        .checked_div_rem(U256::from_u128(BETTING_WEIGHT_DENOMINATOR))
+        .unwrap_or((U256::from_u128(BETTING_CAPITAL_CAP), U256::ZERO));
+    avg.to_u128()
+        .unwrap_or(BETTING_CAPITAL_CAP)
+        .min(BETTING_CAPITAL_CAP)
+}
+
+/// Rejection threshold `1 / risk` in units of [`BETTING_CAPITAL_SCALE`], rounded
+/// conservatively upward if `10_000` is not divisible by `risk_bps`.
+pub fn betting_rejection_threshold(confidence_level_bps: u32) -> Result<u128, LanternError> {
+    if confidence_level_bps == 0 || confidence_level_bps >= 10_000 {
+        return Err(LanternError::Parameter {
+            procedure: "sample.sequential".into(),
+            name: "confidence_level_bps".into(),
+            message: "confidence_level_bps must lie strictly between 0 and 10000".into(),
+        });
+    }
+    let risk_bps = u128::from(10_000u32 - confidence_level_bps);
+    let num = U256::from_product(10_000, BETTING_CAPITAL_SCALE);
+    let (q, r) = num
+        .checked_div_rem(U256::from_u128(risk_bps))
+        .ok_or(LanternError::Overflow("betting threshold"))?;
+    let ceil_q = if r.is_zero() {
+        q
+    } else {
+        q.checked_add(U256::from_u128(1))
+            .ok_or(LanternError::Overflow("betting threshold ceil"))?
+    };
+    ceil_q
+        .to_u128()
+        .ok_or(LanternError::Overflow("betting threshold u128"))
+}
+
+/// Replayable [`DecisionCard`] pinning the ten fixed bets and weights of the
+/// sequential betting martingale (`fa-r8zg.54` item 4, no learning).
+#[must_use]
+pub fn betting_decision_card(
+    population_digest: [u8; 32],
+    max_tainting: u32,
+    policy_epoch: Option<[u8; 32]>,
+    enforced_policy_epoch: [u8; 32],
+) -> DecisionCard {
+    let candidates = vec![DecisionCandidate {
+        action: "pinned_betting_mixture_10".into(),
+        parameter: i128::from(max_tainting),
+        analytic_score: 100,
+    }];
+    let mut features = Vec::with_capacity(20);
+    for (i, (&b, &w)) in BETTING_NUMERATORS
+        .iter()
+        .zip(BETTING_WEIGHTS.iter())
+        .enumerate()
+    {
+        features.push(DecisionFeature {
+            name: format!("bet_{i}_pct"),
+            value: b as i128,
+            advisory: false,
+        });
+        features.push(DecisionFeature {
+            name: format!("weight_{i}_of_20"),
+            value: w as i128,
+            advisory: false,
+        });
+    }
+    evaluate_decision(
+        policy_epoch,
+        enforced_policy_epoch,
+        DecisionKind::SamplingStratification,
+        population_digest.to_vec(),
+        candidates,
+        features,
+        BenefitInterval {
+            lower_bps: 0,
+            upper_bps: 0,
+        },
+    )
+}
+
+/// Binary search (halving) over whole minor units `1..=(n * P - 1)` for the
+/// smallest tolerable misstatement `M` rejected by the betting martingale on
+/// `scaled_taintings`; returns the rejected end (or `n * P` when nothing is rejected).
+fn sequential_upper_limit_mantissa(
+    scaled_taintings: &[(u128, u128)],
+    max_population_misstatement: u128,
+    threshold: u128,
+) -> Result<u128, LanternError> {
+    if max_population_misstatement <= 1 {
+        return Ok(max_population_misstatement);
+    }
+    let test_rejects = |m_num: u128| -> Result<bool, LanternError> {
+        let mut caps = [BETTING_CAPITAL_SCALE; 10];
+        for &(tn, td) in scaled_taintings {
+            caps = betting_step_capitals(&caps, m_num, max_population_misstatement, tn, td)?;
+        }
+        Ok(betting_weighted_average(&caps) >= threshold)
+    };
+    let max_m = max_population_misstatement
+        .checked_sub(1)
+        .ok_or(LanternError::Overflow("sequential upper limit bound"))?;
+    if !test_rejects(max_m)? {
+        return Ok(max_population_misstatement);
+    }
+    let mut lo: u128 = 1;
+    let mut hi: u128 = max_m;
+    while lo < hi {
+        let mid = hi
+            .checked_sub(lo)
+            .and_then(|span| span.checked_div(2))
+            .and_then(|half| lo.checked_add(half))
+            .ok_or(LanternError::Overflow("sequential binary search midpoint"))?;
+        if test_rejects(mid)? {
+            hi = mid;
+        } else {
+            lo = mid
+                .checked_add(1)
+                .ok_or(LanternError::Overflow("sequential binary search advance"))?;
+        }
+    }
+    Ok(hi)
+}
+
+/// Evaluate sequential audit observations `1..=k` under Ville's inequality
+/// betting martingale (`fa-r8zg.54` item 4).
+///
+/// Independently redraws `1..=k` from `(population, effective_seed)` and
+/// verifies every observation's `item_id` and `book_value` against the exact
+/// seeded draw so substituted items or altered book values are always refused.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_sequential_sample(
+    population: &SamplePopulation,
+    effective_seed: u64,
+    confidence_level_bps: u32,
+    tolerable_misstatement: Amount,
+    max_tainting: u32,
+    observations: &[SequentialObservation],
+    policy_epoch: Option<[u8; 32]>,
+    enforced_policy_epoch: [u8; 32],
+) -> Result<SequentialEvaluation, LanternError> {
+    let unit = population.unit;
+    if max_tainting == 0 {
+        return Err(LanternError::Parameter {
+            procedure: "sample.sequential".into(),
+            name: "max_tainting".into(),
+            message: "max_tainting must be at least 1".into(),
+        });
+    }
+    if tolerable_misstatement.unit != unit || tolerable_misstatement.mantissa <= 0 {
+        return Err(LanternError::Parameter {
+            procedure: "sample.sequential".into(),
+            name: "tolerable".into(),
+            message: "tolerable misstatement must be positive and match population unit".into(),
+        });
+    }
+    let pop_total = u128::try_from(population.total_book_value.mantissa)
+        .map_err(|_| LanternError::Overflow("sequential population total"))?;
+    let max_pop_misstatement = pop_total
+        .checked_mul(u128::from(max_tainting))
+        .ok_or(LanternError::Overflow("sequential n * population"))?;
+    let tol_u = u128::try_from(tolerable_misstatement.mantissa)
+        .map_err(|_| LanternError::Overflow("sequential tolerable"))?;
+    if tol_u >= max_pop_misstatement {
+        return Err(LanternError::Parameter {
+            procedure: "sample.sequential".into(),
+            name: "tolerable".into(),
+            message: format!(
+                "tolerable misstatement {} must be strictly below max_tainting * population ({})",
+                tolerable_misstatement.mantissa, max_pop_misstatement
+            ),
+        });
+    }
+    if observations.is_empty() {
+        return Err(LanternError::Parameter {
+            procedure: "sample.sequential".into(),
+            name: "observations".into(),
+            message: "at least one sequential draw observation is required".into(),
+        });
+    }
+
+    // Enforce contiguous draws 1..=k with ZERO gaps or duplicates (`fa-r8zg.54` item 4).
+    let mut by_draw: BTreeMap<usize, &SequentialObservation> = BTreeMap::new();
+    for obs in observations {
+        let d = obs.draw_number();
+        if d == 0 {
+            return Err(LanternError::Parameter {
+                procedure: "sample.sequential".into(),
+                name: "draw_number".into(),
+                message: "draw numbers are 1-based; draw 0 is invalid".into(),
+            });
+        }
+        if by_draw.insert(d, obs).is_some() {
+            return Err(LanternError::Parameter {
+                procedure: "sample.sequential".into(),
+                name: "draw_number".into(),
+                message: format!("duplicate observation for sequential draw #{d}"),
+            });
+        }
+    }
+    let max_draw = *by_draw.keys().next_back().unwrap_or(&0);
+    for expected_draw in 1..=max_draw {
+        if !by_draw.contains_key(&expected_draw) {
+            return Err(LanternError::Parameter {
+                procedure: "sample.sequential".into(),
+                name: "draw_number".into(),
+                message: format!(
+                    "gap in sequential observations: draw #{expected_draw} is missing (must cover draws 1..={max_draw} without gaps)"
+                ),
+            });
+        }
+    }
+
+    let expected_draws = sample_sequential_draws(population, effective_seed, max_draw)?;
+    let threshold = betting_rejection_threshold(confidence_level_bps)?;
+    let mut capitals = [BETTING_CAPITAL_SCALE; 10];
+    let mut scaled_taintings: Vec<(u128, u128)> = Vec::with_capacity(max_draw);
+    let mut understatements: Vec<(String, Amount)> = Vec::new();
+    let mut step_logs: Vec<SequentialStepLog> = Vec::with_capacity(max_draw);
+    let mut rejected_at_draw: Option<usize> = None;
+    let mut lowest_limit_u = max_pop_misstatement;
+    let mut has_unauditable_items = false;
+    let mut audited_by_item: BTreeMap<&str, i128> = BTreeMap::new();
+
+    for draw_number in 1..=max_draw {
+        let obs = by_draw[&draw_number];
+        let expected = &expected_draws[draw_number - 1];
+        if obs.item_id() != expected.item_id {
+            return Err(LanternError::Parameter {
+                procedure: "sample.sequential".into(),
+                name: "item_id".into(),
+                message: format!(
+                    "draw #{draw_number} supplied item `{}` but seeded draw selected `{}`",
+                    obs.item_id(),
+                    expected.item_id
+                ),
+            });
+        }
+        let bv = obs.book_value();
+        if bv != expected.book_value {
+            return Err(LanternError::Parameter {
+                procedure: "sample.sequential".into(),
+                name: "book_value".into(),
+                message: format!(
+                    "draw #{draw_number} (`{}`) supplied book_value {:?} but population holds {:?}",
+                    obs.item_id(),
+                    bv,
+                    expected.book_value
+                ),
+            });
+        }
+        if bv.unit != unit || bv.mantissa <= 0 {
+            return Err(LanternError::Parameter {
+                procedure: "sample.sequential".into(),
+                name: "book_value".into(),
+                message: format!(
+                    "draw #{draw_number} (`{}`) has invalid book_value",
+                    obs.item_id()
+                ),
+            });
+        }
+        let bv_u = bv.mantissa as u128;
+        let (t_num, t_den, unauditable) = match obs {
+            SequentialObservation::Unauditable { .. } => {
+                has_unauditable_items = true;
+                (1u128, 1u128, true)
+            }
+            SequentialObservation::Audited {
+                item_id,
+                audited_value,
+                ..
+            } => {
+                if audited_value.unit != unit {
+                    return Err(LanternError::Parameter {
+                        procedure: "sample.sequential".into(),
+                        name: "unit".into(),
+                        message: format!("draw #{draw_number} (`{item_id}`) unit mismatch"),
+                    });
+                }
+                let diff = bv
+                    .mantissa
+                    .checked_sub(audited_value.mantissa)
+                    .ok_or(LanternError::Overflow("sequential overstatement"))?;
+                if diff < 0 {
+                    // Understatement is listed separately and NEVER raises capital (`t = 0`).
+                    understatements.push((
+                        item_id.clone(),
+                        Amount::new(unit, diff.checked_neg().unwrap_or(i128::MAX)),
+                    ));
+                    audited_by_item.entry(item_id.as_str()).or_insert(0);
+                    (0u128, 1u128, false)
+                } else if diff == 0 {
+                    audited_by_item.entry(item_id.as_str()).or_insert(0);
+                    (0u128, 1u128, false)
+                } else {
+                    let over_u = diff as u128;
+                    let max_allowed = U256::from_product(bv_u, u128::from(max_tainting));
+                    if U256::from_u128(over_u) > max_allowed {
+                        return Err(LanternError::Parameter {
+                            procedure: "sample.sequential".into(),
+                            name: "max_tainting".into(),
+                            message: format!(
+                                "draw #{draw_number} (`{item_id}`) overstatement tainting {over_u}/{bv_u} exceeds stated max_tainting {max_tainting}"
+                            ),
+                        });
+                    }
+                    let scaled_den = bv_u
+                        .checked_mul(u128::from(max_tainting))
+                        .ok_or(LanternError::Overflow("sequential tainting denominator"))?;
+                    audited_by_item.entry(item_id.as_str()).or_insert(diff);
+                    (over_u, scaled_den, false)
+                }
+            }
+        };
+
+        scaled_taintings.push((t_num, t_den));
+        capitals = betting_step_capitals(&capitals, tol_u, max_pop_misstatement, t_num, t_den)?;
+        let avg = betting_weighted_average(&capitals);
+        let rejected = avg >= threshold;
+        if rejected && rejected_at_draw.is_none() {
+            rejected_at_draw = Some(draw_number);
+        }
+        let step_limit_u =
+            sequential_upper_limit_mantissa(&scaled_taintings, max_pop_misstatement, threshold)?;
+        if step_limit_u < lowest_limit_u {
+            lowest_limit_u = step_limit_u;
+        }
+        let step_limit_i = i128::try_from(step_limit_u)
+            .map_err(|_| LanternError::Overflow("sequential upper limit i128"))?;
+        step_logs.push(SequentialStepLog {
+            draw_number,
+            item_id: obs.item_id().to_string(),
+            scaled_tainting_num: t_num,
+            scaled_tainting_den: t_den,
+            unauditable,
+            capitals,
+            average_capital: avg,
+            current_upper_limit: Amount::new(unit, step_limit_i),
+            rejected,
+        });
+    }
+
+    let final_avg = betting_weighted_average(&capitals);
+    let final_limit_u = step_logs.last().map_or(max_pop_misstatement, |l| {
+        l.current_upper_limit.mantissa as u128
+    });
+    let all_population_audited = !has_unauditable_items
+        && population
+            .items
+            .iter()
+            .all(|item| audited_by_item.contains_key(item.item_id.as_str()));
+    let exact_misstatement_if_complete = if all_population_audited {
+        let mut exact_sum: i128 = 0;
+        for item in &population.items {
+            exact_sum = amount_sum(
+                exact_sum,
+                audited_by_item[item.item_id.as_str()],
+                "complete population misstatement",
+            )?;
+        }
+        Some(Amount::new(unit, exact_sum))
+    } else {
+        None
+    };
+
+    let decision_card = betting_decision_card(
+        population.population_digest,
+        max_tainting,
+        policy_epoch,
+        enforced_policy_epoch,
+    );
+
+    Ok(SequentialEvaluation {
+        confidence_level_bps,
+        rejection_threshold: threshold,
+        max_tainting,
+        tolerable_misstatement,
+        draws_evaluated: max_draw,
+        capitals,
+        average_capital: final_avg,
+        rejected_at_draw,
+        upper_misstatement_limit: Amount::new(
+            unit,
+            i128::try_from(final_limit_u)
+                .map_err(|_| LanternError::Overflow("final upper limit i128"))?,
+        ),
+        lowest_upper_limit_so_far: Amount::new(
+            unit,
+            i128::try_from(lowest_limit_u)
+                .map_err(|_| LanternError::Overflow("lowest upper limit i128"))?,
+        ),
+        all_population_audited,
+        exact_misstatement_if_complete,
+        has_unauditable_items,
+        understatements,
+        step_logs,
+        decision_card,
     })
 }
 
@@ -1756,5 +2616,573 @@ mod tests {
         assert_eq!(plan.top_stratum_count, 0);
         assert_eq!(plan.systematic_sample_count, 1);
         assert_eq!(plan.selected.len(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // `fa-r8zg.54` acceptance tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn a_tainting_above_the_stated_maximum_is_refused_and_the_maximum_scales_the_limit() {
+        let usd = UnitId(1);
+        // 1. Reproduces the 2026-12-22 reality check: book=991.00, audited=-2000.00 -> tainting 302% (> 100%)
+        //    MUST be refused under default max_tainting=1!
+        let over_302 = vec![AuditedSampleItem {
+            item_id: "INV-302".into(),
+            book_value: Amount::new(usd, 99_100),
+            audited_value: Amount::new(usd, -200_000),
+        }];
+        let err = evaluate_stringer_bound(Amount::new(usd, 350_000), 9_500, &over_302)
+            .expect_err("302% tainting on sampled item must be refused at default max_tainting=1");
+        assert!(
+            matches!(&err, LanternError::Parameter { name, .. } if name == "max_tainting"),
+            "unexpected error: {err:?}"
+        );
+
+        // 2. Top-stratum item (book_value >= interval) is examined in full and needs NO tainting limit!
+        let top_302 = vec![AuditedSampleItem {
+            item_id: "TOP-302".into(),
+            book_value: Amount::new(usd, 400_000),
+            audited_value: Amount::new(usd, -800_000),
+        }];
+        let top_eval = evaluate_stringer_bound(Amount::new(usd, 350_000), 9_500, &top_302)
+            .expect("top-stratum item >= interval needs no tainting cap");
+        assert_eq!(top_eval.top_stratum_misstatement.mantissa, 1_200_000);
+
+        // 3. Exact worked example from `fa-r8zg.54` item 3:
+        //    interval = 3,500, max_tainting n = 3, one error with tainting = 2 (book=1,000, audited=-1,000), 95%:
+        //    3 * 3,500 * 3.00 + 3,500 * 1.75 * 2 = 31,500 + 12,250 = 43,750!
+        let worked = vec![AuditedSampleItem {
+            item_id: "INV-2X".into(),
+            book_value: Amount::new(usd, 1_000),
+            audited_value: Amount::new(usd, -1_000),
+        }];
+        let eval_n3 =
+            evaluate_stringer_bound_with_max_tainting(Amount::new(usd, 3_500), 9_500, 3, &worked)
+                .expect("tainting=2 must succeed under max_tainting=3");
+        assert_eq!(eval_n3.basic_precision.mantissa, 31_500);
+        assert_eq!(eval_n3.most_likely_error.mantissa, 7_000);
+        assert_eq!(eval_n3.incremental_allowance.mantissa, 5_250);
+        assert_eq!(eval_n3.upper_misstatement_limit.mantissa, 43_750);
+
+        // Same tainting=2 is still refused under max_tainting=1 and accepted at max_tainting=2.
+        assert!(
+            evaluate_stringer_bound_with_max_tainting(Amount::new(usd, 3_500), 9_500, 1, &worked)
+                .is_err()
+        );
+        let eval_n2 =
+            evaluate_stringer_bound_with_max_tainting(Amount::new(usd, 3_500), 9_500, 2, &worked)
+                .unwrap();
+        assert_eq!(eval_n2.basic_precision.mantissa, 21_000);
+        assert_eq!(eval_n2.upper_misstatement_limit.mantissa, 33_250);
+
+        // 4. Planning interval scales down by `max_tainting` so clean samples can still pass!
+        let tm = Amount::new(usd, 5_000_000);
+        let em = Amount::new(usd, 500_000);
+        let i1 = mus_interval_with_max_tainting(tm, em, 9_500, 1).unwrap();
+        let i3 = mus_interval_with_max_tainting(tm, em, 9_500, 3).unwrap();
+        assert_eq!(i1.mantissa, 1_400_000);
+        assert_eq!(i3.mantissa, 466_666);
+        let clean_n3 = evaluate_stringer_bound_with_max_tainting(i3, 9_500, 3, &[]).unwrap();
+        assert!(clean_n3.upper_misstatement_limit.mantissa <= tm.mantissa);
+    }
+
+    #[test]
+    fn the_chance_of_ever_stopping_wrongly_is_at_most_the_risk_by_exact_enumeration() {
+        // Exact DP enumeration over all paths up to 12 draws with zero simulation and zero tolerance
+        // (`fa-r8zg.54` Tests and logging). Uses exact rational probabilities `(num, den)` with `BigInt`.
+        #[allow(clippy::arithmetic_side_effects)]
+        fn exact_stop_probability(
+            m_num: u128,
+            m_den: u128,
+            taint_num: u128,
+            taint_den: u128,
+            confidence_bps: u32,
+            max_draws: usize,
+            use_max_capital: bool,
+        ) -> (BigInt, BigInt) {
+            // p_err = (m_num / m_den) / (taint_num / taint_den) = (m_num * taint_den) / (m_den * taint_num)
+            let p_num = m_num * taint_den;
+            let p_den = m_den * taint_num;
+            let q_num = p_den - p_num;
+            let threshold = betting_rejection_threshold(confidence_bps).unwrap();
+
+            // Represent active probability mass at draw `d` scaled by `p_den^d` as exact integers!
+            let mut active: BTreeMap<[u128; 10], BigInt> = BTreeMap::new();
+            active.insert([BETTING_CAPITAL_SCALE; 10], big(1));
+            let mut stopped_scaled = big(0);
+            let p_den_big = big(p_den);
+            let p_num_big = big(p_num);
+            let q_num_big = big(q_num);
+
+            for _ in 0..max_draws {
+                stopped_scaled = &stopped_scaled * &p_den_big;
+                let mut next: BTreeMap<[u128; 10], BigInt> = BTreeMap::new();
+                for (caps, weight) in active {
+                    for (tn, td, branch_w) in [
+                        (0u128, 1u128, &q_num_big),
+                        (taint_num, taint_den, &p_num_big),
+                    ] {
+                        if branch_w == &big(0) {
+                            continue;
+                        }
+                        let nc = betting_step_capitals(&caps, m_num, m_den, tn, td).unwrap();
+                        let score = if use_max_capital {
+                            nc.into_iter().max().unwrap_or(0)
+                        } else {
+                            betting_weighted_average(&nc)
+                        };
+                        let w = &weight * branch_w;
+                        if score >= threshold {
+                            stopped_scaled += &w;
+                        } else {
+                            next.entry(nc).and_modify(|e| *e += &w).or_insert(w);
+                        }
+                    }
+                }
+                active = next;
+            }
+            let total_den = p_den_big.pow(u32::try_from(max_draws).unwrap());
+            (stopped_scaled, total_den)
+        }
+
+        // Exact check across every required combination: shares 3/10, 2/5, 1/2;
+        // taintings 1/2 and 1 (with 0 as the clean outcome); risks 5% (9500) and 10% (9000).
+        for (m_num, m_den) in [(3u128, 10u128), (2, 5), (1, 2)] {
+            for (t_num, t_den) in [(1u128, 2u128), (1, 1)] {
+                for (conf, risk_den) in [(9_500u32, 20u128), (9_000u32, 10u128)] {
+                    let (num, den) =
+                        exact_stop_probability(m_num, m_den, t_num, t_den, conf, 12, false);
+                    // Ville's inequality: P(ever stop wrongly) <= 1 / risk_den (exact cross-multiplication!).
+                    assert!(
+                        &num * &big(risk_den) <= den,
+                        "Ville bound violated for m={m_num}/{m_den} taint={t_num}/{t_den} conf={conf}"
+                    );
+                    if t_num == 1 && t_den == 1 {
+                        assert!(
+                            num > big(0),
+                            "whole-error probability must be > 0 for m={m_num}/{m_den} conf={conf}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Pin exact 5% whole-error probabilities from `fa-r8zg.54`: 2.82%, 2.80%, 1.86%!
+        for ((m_num, m_den), expected_bp_low, expected_bp_high) in [
+            ((3u128, 10u128), 282u128, 283u128), // 2.8248%
+            ((2u128, 5u128), 279u128, 280u128),  // 2.7994%
+            ((1u128, 2u128), 185u128, 186u128),  // 1.8555%
+        ] {
+            let (num, den) = exact_stop_probability(m_num, m_den, 1, 1, 9_500, 12, false);
+            let scaled_10k = &num * &big(10_000);
+            assert!(
+                scaled_10k >= &den * &big(expected_bp_low)
+                    && scaled_10k < &den * &big(expected_bp_high),
+                "m={m_num}/{m_den} out of exact expected band [{expected_bp_low}, {expected_bp_high}) bps"
+            );
+        }
+
+        // Counter-test (`fa-r8zg.54`): using max of the ten capitals instead of their weighted average
+        // gives 5.5363% (> 5% risk!) at m=2/5, risk=5%, whole errors — MUST VIOLATE Ville's bound!
+        let (max_num, max_den) = exact_stop_probability(2, 5, 1, 1, 9_500, 12, true);
+        assert!(
+            &max_num * &big(20) > max_den,
+            "max-of-ten counter-test MUST exceed 5% risk"
+        );
+        let max_bps = &max_num * &big(10_000);
+        assert!(
+            max_bps >= &max_den * &big(553) && max_bps < &max_den * &big(554),
+            "max-of-ten counter-test expected ~5.5363% (553..554 bps)"
+        );
+    }
+
+    #[test]
+    fn betting_capital_matches_the_independent_script_and_rounds_down() {
+        // Pinned to the last 10^-18 unit against independent Python script `verify_betting.py`
+        // for m = 1/5 and fixed tainting sequence [0, 0, 1/4, 0, 1/2, 0, 1, 0].
+        let sequence: &[(u128, u128, u128, [u128; 10])] = &[
+            (
+                0,
+                1,
+                1_183_000_000_000_000_000,
+                [
+                    1_025_000_000_000_000_000,
+                    1_050_000_000_000_000_000,
+                    1_075_000_000_000_000_000,
+                    1_100_000_000_000_000_000,
+                    1_125_000_000_000_000_000,
+                    1_150_000_000_000_000_000,
+                    1_175_000_000_000_000_000,
+                    1_200_000_000_000_000_000,
+                    1_225_000_000_000_000_000,
+                    1_247_500_000_000_000_000,
+                ],
+            ),
+            (
+                0,
+                1,
+                1_404_408_125_000_000_000,
+                [
+                    1_050_625_000_000_000_000,
+                    1_102_500_000_000_000_000,
+                    1_155_625_000_000_000_000,
+                    1_210_000_000_000_000_000,
+                    1_265_625_000_000_000_000,
+                    1_322_500_000_000_000_000,
+                    1_380_625_000_000_000_000,
+                    1_440_000_000_000_000_000,
+                    1_500_625_000_000_000_000,
+                    1_556_256_250_000_000_000,
+                ],
+            ),
+            (
+                1,
+                4,
+                1_337_327_344_921_875_000,
+                [
+                    1_044_058_593_750_000_000,
+                    1_088_718_750_000_000_000,
+                    1_133_957_031_250_000_000,
+                    1_179_750_000_000_000_000,
+                    1_226_074_218_750_000_000,
+                    1_272_906_250_000_000_000,
+                    1_320_222_656_250_000_000,
+                    1_368_000_000_000_000_000,
+                    1_416_214_843_750_000_000,
+                    1_459_962_894_531_250_000,
+                ],
+            ),
+            (
+                0,
+                1,
+                1_591_310_874_020_507_812,
+                [
+                    1_070_160_058_593_750_000,
+                    1_143_154_687_500_000_000,
+                    1_219_003_808_593_750_000,
+                    1_297_725_000_000_000_000,
+                    1_379_333_496_093_750_000,
+                    1_463_842_187_500_000_000,
+                    1_551_261_621_093_750_000,
+                    1_641_600_000_000_000_000,
+                    1_734_863_183_593_750_000,
+                    1_821_303_710_927_734_375,
+                ],
+            ),
+            (
+                1,
+                2,
+                1_129_108_600_523_060_302,
+                [
+                    1_030_029_056_396_484_375,
+                    1_057_418_085_937_500_000,
+                    1_081_865_880_126_953_125,
+                    1_103_066_250_000_000_000,
+                    1_120_708_465_576_171_875,
+                    1_134_477_695_312_500_000,
+                    1_144_055_445_556_640_625,
+                    1_149_120_000_000_000_000,
+                    1_149_346_859_130_859_375,
+                    1_145_144_708_245_812_988,
+                ],
+            ),
+            (
+                0,
+                1,
+                1_337_875_994_528_952_053,
+                [
+                    1_055_779_782_806_396_484,
+                    1_110_288_990_234_375_000,
+                    1_163_005_821_136_474_609,
+                    1_213_372_875_000_000_000,
+                    1_260_797_023_773_193_359,
+                    1_304_649_349_609_375_000,
+                    1_344_265_148_529_052_734,
+                    1_378_944_000_000_000_000,
+                    1_407_949_902_435_302_734,
+                    1_428_568_023_536_651_702,
+                ],
+            ),
+            (
+                1,
+                1,
+                326_992_488_987_144_378,
+                [
+                    950_201_804_525_756_835,
+                    888_231_192_187_500_000,
+                    814_104_074_795_532_226,
+                    728_023_725_000_000_000,
+                    630_398_511_886_596_679,
+                    521_859_739_843_750_000,
+                    403_279_544_558_715_820,
+                    275_788_800_000_000_000,
+                    140_794_990_243_530_273,
+                    14_285_680_235_366_517,
+                ],
+            ),
+            (
+                0,
+                1,
+                364_917_421_225_085_277,
+                [
+                    973_956_849_638_900_755,
+                    932_642_751_796_875_000,
+                    875_161_880_405_197_142,
+                    800_826_097_500_000_000,
+                    709_198_325_872_421_263,
+                    600_138_700_820_312_500,
+                    473_853_464_856_491_088,
+                    330_946_560_000_000_000,
+                    172_473_863_048_324_584,
+                    17_821_386_093_619_729,
+                ],
+            ),
+        ];
+
+        let mut caps = [BETTING_CAPITAL_SCALE; 10];
+        for (step, &(tn, td, want_avg, want_caps)) in sequence.iter().enumerate() {
+            caps = betting_step_capitals(&caps, 1, 5, tn, td).unwrap();
+            assert_eq!(caps, want_caps, "step {} capitals mismatch", step + 1);
+            assert_eq!(
+                betting_weighted_average(&caps),
+                want_avg,
+                "step {} weighted average mismatch",
+                step + 1
+            );
+        }
+
+        // Floor rounding check: for repeating decimal `m = 1/3`, `1 + 0.1 * (1/3)/(2/3) = 1.05`,
+        // while `1 + 0.3 * (1/3 - 1/7)/(2/3) = 1 + 0.3 * (4/21) * (3/2) = 1 + 6/70 = 76/70 = 38/35`,
+        // exact value = 1.085714285714285714285..., floor at 10^-18 MUST be 1_085_714_285_714_285_714!
+        let floor_caps = betting_step_capitals(&[BETTING_CAPITAL_SCALE; 10], 1, 3, 1, 7).unwrap();
+        assert_eq!(floor_caps[2], 1_085_714_285_714_285_714);
+
+        // Cap saturation check: 120 clean items at m = 999/1000 saturate cleanly at 2^127 - 1 without wrapping!
+        let mut big_caps = [BETTING_CAPITAL_SCALE; 10];
+        for _ in 0..120 {
+            big_caps = betting_step_capitals(&big_caps, 999, 1_000, 0, 1).unwrap();
+        }
+        assert_eq!(big_caps[9], BETTING_CAPITAL_CAP);
+        assert!(betting_weighted_average(&big_caps) <= BETTING_CAPITAL_CAP);
+    }
+
+    #[test]
+    fn a_skipped_item_or_an_understatement_never_helps_the_auditor() {
+        let pop = fixture_population();
+        let usd = UnitId(1);
+        let epoch = [0x44; 32];
+        let tolerable = Amount::new(usd, 19_000); // 10% of 190_000
+
+        // 1. Seed commitment verifies right secret and refuses wrong secret.
+        let secret = [0xA5; 32];
+        let commit = compute_seed_commitment(2026, &secret);
+        verify_seed_commitment(&commit, 2026, &secret).unwrap();
+        let mut wrong_secret = secret;
+        wrong_secret[0] ^= 1;
+        assert!(verify_seed_commitment(&commit, 2026, &wrong_secret).is_err());
+        let eff_seed = derive_effective_seed(2026, &secret, &[0x11; 32]);
+        let draws = sample_sequential_draws(&pop, eff_seed, 3).unwrap();
+        assert_eq!(draws.len(), 3);
+
+        // 2. A gap in sequential observations (missing draw #2) is refused by name!
+        let gapped = vec![
+            SequentialObservation::Audited {
+                draw_number: 1,
+                item_id: draws[0].item_id.clone(),
+                book_value: draws[0].book_value,
+                audited_value: draws[0].book_value,
+            },
+            SequentialObservation::Audited {
+                draw_number: 3,
+                item_id: draws[2].item_id.clone(),
+                book_value: draws[2].book_value,
+                audited_value: draws[2].book_value,
+            },
+        ];
+        let gap_err = evaluate_sequential_sample(
+            &pop,
+            eff_seed,
+            9_500,
+            tolerable,
+            1,
+            &gapped,
+            Some(epoch),
+            epoch,
+        )
+        .expect_err("missing draw #2 must be refused");
+        assert!(
+            gap_err.to_string().contains("#2"),
+            "gap error must name missing draw #2: {gap_err}"
+        );
+
+        // 3. An understatement (30x book value!) NEVER raises capital — produces the exact same
+        //    capitals as a clean (0-tainting) item and lists the understatement separately!
+        let clean_obs = vec![SequentialObservation::Audited {
+            draw_number: 1,
+            item_id: draws[0].item_id.clone(),
+            book_value: draws[0].book_value,
+            audited_value: draws[0].book_value,
+        }];
+        let huge_under_obs = vec![SequentialObservation::Audited {
+            draw_number: 1,
+            item_id: draws[0].item_id.clone(),
+            book_value: draws[0].book_value,
+            audited_value: Amount::new(usd, draws[0].book_value.mantissa * 31),
+        }];
+        let eval_clean = evaluate_sequential_sample(
+            &pop,
+            eff_seed,
+            9_500,
+            tolerable,
+            1,
+            &clean_obs,
+            Some(epoch),
+            epoch,
+        )
+        .unwrap();
+        let eval_under = evaluate_sequential_sample(
+            &pop,
+            eff_seed,
+            9_500,
+            tolerable,
+            1,
+            &huge_under_obs,
+            Some(epoch),
+            epoch,
+        )
+        .unwrap();
+        assert_eq!(eval_under.capitals, eval_clean.capitals);
+        assert_eq!(eval_under.average_capital, eval_clean.average_capital);
+        assert_eq!(eval_under.understatements.len(), 1);
+        assert_eq!(
+            eval_under.understatements[0].1.mantissa,
+            draws[0].book_value.mantissa * 30
+        );
+
+        // 4. An unauditable item counts as wrong by `max_tainting` (reduces capital strictly below clean)
+        //    and NEVER yields an exact population misstatement total!
+        let unauditable_obs = vec![SequentialObservation::Unauditable {
+            draw_number: 1,
+            item_id: draws[0].item_id.clone(),
+            book_value: draws[0].book_value,
+            reason: "supporting invoice missing".into(),
+        }];
+        let eval_missing = evaluate_sequential_sample(
+            &pop,
+            eff_seed,
+            9_500,
+            tolerable,
+            1,
+            &unauditable_obs,
+            Some(epoch),
+            epoch,
+        )
+        .unwrap();
+        assert!(eval_missing.has_unauditable_items);
+        assert_eq!(eval_missing.exact_misstatement_if_complete, None);
+        assert!(eval_missing.average_capital < eval_clean.average_capital);
+        assert!(eval_missing.average_capital < BETTING_CAPITAL_SCALE);
+
+        // 5. Tolerable >= max_tainting * population is refused!
+        let bad_tol = evaluate_sequential_sample(
+            &pop,
+            eff_seed,
+            9_500,
+            pop.total_book_value,
+            1,
+            &clean_obs,
+            Some(epoch),
+            epoch,
+        );
+        assert!(bad_tol.is_err());
+
+        // 6. Planted negative (#55643 item 6): substituting a cherry-picked 1-cent item or altered
+        //    book value instead of the seeded draw is refused!
+        let wrong_item_obs = vec![SequentialObservation::Audited {
+            draw_number: 1,
+            item_id: "fabricated-1-cent-item".into(),
+            book_value: Amount::new(usd, 1),
+            audited_value: Amount::new(usd, 1),
+        }];
+        let wrong_item_err = evaluate_sequential_sample(
+            &pop,
+            eff_seed,
+            9_500,
+            tolerable,
+            1,
+            &wrong_item_obs,
+            Some(epoch),
+            epoch,
+        )
+        .expect_err("substituted item_id must be refused");
+        assert!(
+            wrong_item_err.to_string().contains("seeded draw"),
+            "{wrong_item_err}"
+        );
+
+        let wrong_bv_obs = vec![SequentialObservation::Audited {
+            draw_number: 1,
+            item_id: draws[0].item_id.clone(),
+            book_value: Amount::new(usd, 1),
+            audited_value: Amount::new(usd, 1),
+        }];
+        let wrong_bv_err = evaluate_sequential_sample(
+            &pop,
+            eff_seed,
+            9_500,
+            tolerable,
+            1,
+            &wrong_bv_obs,
+            Some(epoch),
+            epoch,
+        )
+        .expect_err("altered book_value must be refused");
+        assert!(
+            wrong_bv_err.to_string().contains("book_value"),
+            "{wrong_bv_err}"
+        );
+
+        // 7. Planted negative (#55643 item 6): even if every population item is hit across draws,
+        //    having ANY unauditable observation MUST keep `exact_misstatement_if_complete == None`!
+        let many_draws = sample_sequential_draws(&pop, eff_seed, 40).unwrap();
+        let all_with_one_unauditable: Vec<SequentialObservation> = many_draws
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                if i == 0 {
+                    SequentialObservation::Unauditable {
+                        draw_number: d.draw_number,
+                        item_id: d.item_id.clone(),
+                        book_value: d.book_value,
+                        reason: "invoice destroyed".into(),
+                    }
+                } else {
+                    SequentialObservation::Audited {
+                        draw_number: d.draw_number,
+                        item_id: d.item_id.clone(),
+                        book_value: d.book_value,
+                        audited_value: d.book_value,
+                    }
+                }
+            })
+            .collect();
+        let eval_partial_unauditable = evaluate_sequential_sample(
+            &pop,
+            eff_seed,
+            9_500,
+            tolerable,
+            1,
+            &all_with_one_unauditable,
+            Some(epoch),
+            epoch,
+        )
+        .unwrap();
+        assert!(eval_partial_unauditable.has_unauditable_items);
+        assert!(!eval_partial_unauditable.all_population_audited);
+        assert_eq!(
+            eval_partial_unauditable.exact_misstatement_if_complete,
+            None
+        );
     }
 }
