@@ -1755,6 +1755,27 @@ fn a_sale_entered_after_a_later_purchase_takes_the_goods_of_its_own_date() -> st
     let words: Vec<_> = shown.split(' ').skip(1).chain(["--json"]).collect();
     ok(&book, "the entry it names", &words);
 
+    // The invoice of the 8th once more. Its goods are gone and the later sale
+    // is in its way too, but reversing that sale would be wrong advice: the
+    // invoice is already entered, and a second person is told so.
+    let repeated = invoice::dated_sale(&evidence, "INV-8", "2026-03-08", line);
+    let mut second: Vec<_> = repeated.iter().map(String::as_str).collect();
+    second.extend(["--as", "second-clerk"]);
+    let before = frontier(&book);
+    let (code, out, err) = run(&book, "the same invoice by a second person", &second);
+    assert_eq!(code, 6, "{out}\n{err}");
+    assert_eq!(frontier(&book), before, "a refusal wrote");
+    let entered = doc(&out);
+    assert_eq!(text(&entered, "refusal_id"), "FA-REF-032", "{entered:?}");
+    assert!(
+        text(&entered, "message").contains("is already entered") && !out.contains(&later),
+        "{entered:?}"
+    );
+    // The first person's own repeat finds its entry and posts nothing.
+    let same: Vec<_> = repeated.iter().map(String::as_str).collect();
+    ok(&book, "the same invoice by the same person", &same);
+    assert_eq!(frontier(&book), before, "a repeated command wrote");
+
     // Its way out: reverse the later sale and enter both in date order.
     ok(
         &book,

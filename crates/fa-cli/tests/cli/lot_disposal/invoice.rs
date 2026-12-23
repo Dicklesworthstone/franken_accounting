@@ -194,8 +194,16 @@ fn assert_sale_and_cost(
     }
 }
 
-/// Enter an invoice with one stock line dated `date`, and return the date and
-/// the cost of the relief posted with it.
+/// The command that enters an invoice with one stock line dated `date`.
+pub(super) fn dated_sale(evidence: &str, number: &str, date: &str, line: &str) -> Vec<String> {
+    let mut args = invoice_args(evidence, number, &[line]);
+    let at = args.iter().position(|word| word == "2026-03-15").unwrap();
+    args[at] = date.to_string();
+    args
+}
+
+/// Enter such an invoice, and return the date and the cost of the relief
+/// posted with it.
 pub(super) fn dated_sale_and_its_cost(
     book: &Path,
     evidence: &str,
@@ -203,9 +211,7 @@ pub(super) fn dated_sale_and_its_cost(
     date: &str,
     line: &str,
 ) -> (String, String) {
-    let mut args = invoice_args(evidence, number, &[line]);
-    let at = args.iter().position(|word| word == "2026-03-15").unwrap();
-    args[at] = date.to_string();
+    let args = dated_sale(evidence, number, date, line);
     let posted = doc(&invoke(book, "invoice with stock", &args));
     let entries = members(book, &posted);
     let book = open(book);

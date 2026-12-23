@@ -402,6 +402,24 @@ fn check_earlier_costs(
     )))
 }
 
+/// An invoice that is already entered often finds its goods gone, or later
+/// sales in its way. Then the stock is beside the point, and the advice to
+/// reverse those sales would do harm: the invoice's own refusal comes first
+/// (bead fa-r8zg.38).
+fn invoice_before_stock(
+    book: &mut Book,
+    capability: &Capability,
+    invoice: &PostIntent,
+    stock: fa_journal::Refusal,
+) -> Result<Fail, Fail> {
+    Ok(Fail::Refusal(
+        match book.plan(invoice.clone(), capability)? {
+            Err(own) if own.code == fa_journal::refusal::code::IDEMPOTENCY_CONFLICT => own,
+            _ => stock,
+        },
+    ))
+}
+
 fn retry_conflict() -> Fail {
     fa_journal::Refusal::new(
         fa_journal::refusal::code::IDEMPOTENCY_CONFLICT,
@@ -542,7 +560,12 @@ pub(super) fn prepare(
                         ordinal,
                     ));
                 }
-                book.prepare_lot_disposal(capability, &request, template)??
+                match book.prepare_lot_disposal(capability, &request, template)? {
+                    Ok(prepared) => prepared,
+                    Err(stock) => {
+                        return Err(invoice_before_stock(book, capability, invoice, stock)?);
+                    }
+                }
             }
         };
         if prepared.basis().law != group.law {
