@@ -51,12 +51,21 @@ pub(super) struct Remaining {
     pub(super) latest_effective: i32,
 }
 
+#[derive(Clone, Copy)]
+struct CarryingTransferValuationCoverage {
+    src_account: u128,
+    src_valuation: u128,
+    dst_account: u128,
+    dst_valuation: u128,
+}
+
 #[derive(Default)]
 pub(super) struct CheckedCarrying {
     pub(super) changes: BTreeMap<Target, Vec<(u64, Remaining)>>,
     pub(super) reversals: BTreeMap<usize, usize>,
     allocations: BTreeSet<usize>,
     releases: BTreeMap<usize, Vec<ReleaseCoverage>>,
+    carrying_transfers: BTreeMap<usize, CarryingTransferValuationCoverage>,
 }
 
 impl CheckedCarrying {
@@ -68,6 +77,35 @@ impl CheckedCarrying {
         unrealized: u128,
         legs: &[Vec<Leg>],
     ) -> Result<(), ReportError> {
+        if let Some(ct) = self.carrying_transfers.get(&index) {
+            let entry_legs = &legs[index];
+            if entry_legs.len() != 4 {
+                return Err(invalid(
+                    "carrying-transfer valuation coverage requires 4-leg entry",
+                ));
+            }
+            let mut matched = false;
+            for (ord, leg) in entry_legs.iter().enumerate() {
+                if leg.account != valuation {
+                    continue;
+                }
+                if (ord == 2 && ct.src_valuation == valuation && ct.src_account == source)
+                    || (ord == 3 && ct.dst_valuation == valuation && ct.dst_account == source)
+                {
+                    matched = true;
+                } else {
+                    return Err(invalid(
+                        "carrying-transfer leg on valuation account disagrees with source route",
+                    ));
+                }
+            }
+            if !matched {
+                return Err(invalid(
+                    "carrying-transfer valuation coverage does not cover this valuation account",
+                ));
+            }
+            return Ok(());
+        }
         let releases = self.releases.get(&index).ok_or_else(|| {
             invalid("dedicated valuation history contains an unrelated or unchecked adjustment")
         })?;
@@ -165,6 +203,7 @@ struct Effect {
 struct Carrying {
     original_native: i128,
     original_base: i128,
+    original_valuation: i128,
     native: i128,
     base: i128,
     valuation: i128,
@@ -258,19 +297,29 @@ fn unsupported_application_error() -> ReportError {
     )
 }
 
+struct RouteEpoch {
+    effective: i32,
+    entry: u128,
+    digest: [u8; 32],
+    rows: BTreeMap<u128, (u128, u128)>,
+}
+
 /// Decode all declared route epochs, including future-effective maps. The
 /// native carrying law refuses aggregate adjustments without an item-level
 /// allocation even when the route was declared after the original invoice.
 fn add_routes(
     raw: &[u8],
+    book_id: &[u8; 16],
+    entry: u128,
     base: u32,
     routes: &mut BTreeMap<u128, (u128, u128)>,
+    epochs: &mut Vec<RouteEpoch>,
 ) -> Result<(), ReportError> {
     let mut r = Reader::new(raw);
     if r.fixed::<13>("fx_routes.magic")? != *b"FA-FX-ROUTES\0" || r.u16("fx_routes.version")? != 1 {
         return Err(invalid("unsupported FX revaluation route declaration"));
     }
-    r.i32("fx_routes.effective_from")?;
+    let effective_from = r.i32("fx_routes.effective_from")?;
     if r.u32("fx_routes.base")? != base {
         return Err(invalid("FX route base differs from the functional unit"));
     }
@@ -305,8 +354,33 @@ fn add_routes(
             "an established FX source/valuation route cannot be removed or reassigned",
         ));
     }
+    let digest = super::framed_hash(b"fa:fx-revaluation-routes:v1", &[book_id, raw]);
+    epochs.push(RouteEpoch {
+        effective: effective_from,
+        entry,
+        digest,
+        rows: epoch.clone(),
+    });
     *routes = epoch;
     Ok(())
+}
+
+fn active_route_for(
+    epochs: &[RouteEpoch],
+    day: i32,
+    source_account: u128,
+) -> Option<AllocationRoute> {
+    let selected = epochs
+        .iter()
+        .filter(|ep| ep.effective <= day)
+        .max_by_key(|ep| ep.effective)?;
+    let &(valuation, unrealized) = selected.rows.get(&source_account)?;
+    Some(AllocationRoute {
+        entry: selected.entry,
+        digest: selected.digest,
+        valuation,
+        unrealized,
+    })
 }
 
 impl History<'_> {
@@ -317,10 +391,11 @@ impl History<'_> {
     ) -> Result<Carrying, ReportError> {
         let (source, ordinal) = target;
         let native = self.legs[source][usize::from(ordinal)].mantissa;
-        let base = self.parsed[&source].amounts[usize::from(ordinal)];
+        let base = self.parsed[&source].value(usize::from(ordinal))?;
         Ok(Carrying {
             original_native: native,
             original_base: base,
+            original_valuation: 0,
             native,
             base,
             valuation: 0,
@@ -358,7 +433,7 @@ impl History<'_> {
                 && source_envelope.branch_id == [0; 16]
                 && infos[&target].origin == 0
                 && shape.lifecycle_free
-                && shape.extension_free
+                && shape.descriptive_only
                 && self.parsed[&target]
                     .details
                     .iter()
@@ -407,13 +482,16 @@ impl History<'_> {
             || details.base_amount.is_none()
             || !details.settlements.is_empty()
             || details.dimensions != self.parsed[&entry].details[ordinal].dimensions
-            || original
-                .base
-                .as_ref()
-                .is_none_or(|claim| claim.law != law_oid(1) && claim.law != law_oid(3))
+            || original.base.as_ref().is_none_or(|claim| {
+                !(claim.law == law_oid(1)
+                    || claim.law == law_oid(3)
+                    || (claim.law == law_oid(12)
+                        && source_envelope.class == 6
+                        && reference.ordinal == 1))
+            })
         {
             return Err(invalid(
-                "carrying relief requires the opposite side of one original SpotClose/PeriodAverage foreign item with identical dimensions and no outgoing applications",
+                "carrying relief requires the opposite side of one original SpotClose/PeriodAverage/CarryingTransfer foreign item with identical dimensions and no outgoing applications",
             ));
         }
         Ok((target, reference.ordinal))
@@ -580,7 +658,7 @@ impl History<'_> {
         }
         let legs = &self.legs[index][range.clone()];
         let details = &entry.details[range.clone()];
-        let amounts = &entry.amounts[range.clone()];
+        let amounts = entry.values(range.clone())?;
         let entities = &entry.entities[range.clone()];
         let settled = &legs[0];
         if settled.unit != rate.quote
@@ -806,6 +884,7 @@ pub(super) fn verify(
     parents: &BTreeMap<usize, usize>,
     migration_activations: &BTreeMap<u64, u64>,
     revaluations: &super::revaluation::Prepared<'_>,
+    carrying_transfers: &BTreeMap<usize, &[u8]>,
 ) -> Result<(), ReportError> {
     let mut checked = CheckedCarrying::default();
     let history = History {
@@ -820,13 +899,15 @@ pub(super) fn verify(
         releases: allocated::read_history(spec, registry, envelopes, infos, parsed, parents)?,
         terms: terms::read_history(infos)?,
     };
-    if !parsed.values().any(|entry| {
-        carries(entry)
-            || entry
-                .base
-                .as_ref()
-                .is_some_and(|claim| claim.law == law_oid(9))
-    }) {
+    if carrying_transfers.is_empty()
+        && !parsed.values().any(|entry| {
+            carries(entry)
+                || entry
+                    .base
+                    .as_ref()
+                    .is_some_and(|claim| claim.law == law_oid(9) || claim.law == law_oid(12))
+        })
+    {
         if parsed.iter().any(|(&index, entry)| {
             unsupported_application(spec, &envelopes[index], entry, &legs[index])
         }) {
@@ -883,7 +964,51 @@ pub(super) fn verify(
     }
     let mut targets: BTreeMap<Target, Carrying> = BTreeMap::new();
     let mut components = Components::new();
+    let mut decoded_transfers: BTreeMap<
+        usize,
+        (Target, crate::report::OfflineCarryingTransferBasis, &[u8]),
+    > = BTreeMap::new();
     for &index in &order {
+        if envelopes[index].class != 4
+            && let Some(&raw) = carrying_transfers.get(&index)
+        {
+            if envelopes[index].class != 6 {
+                return Err(invalid(
+                    "CarryingTransfer belongs only to Reclassification or its exact Reversal",
+                ));
+            }
+            let basis = crate::report::OfflineCarryingTransferBasis::decode(raw)?;
+            let source_idx = *identities.get(&basis.source_vid).ok_or_else(|| {
+                invalid("CarryingTransfer source entry identity is absent from the prefix")
+            })?;
+            if envelopes[source_idx].record_digest != basis.source_digest {
+                return Err(invalid(
+                    "CarryingTransfer source_digest disagrees with the retained source entry",
+                ));
+            }
+            let source_ord = usize::from(basis.source_ordinal);
+            let src_leg = legs[source_idx]
+                .get(source_ord)
+                .ok_or_else(|| invalid("CarryingTransfer source_ordinal out of bounds"))?;
+            if src_leg.unit == spec.base {
+                return Err(invalid(
+                    "CarryingTransfer applies only to foreign-currency source legs",
+                ));
+            }
+            if !infos[&index]
+                .supersession
+                .contains(&(basis.source_vid, basis.source_digest, 3))
+            {
+                return Err(invalid(
+                    "CarryingTransfer requires a Reclassifies supersession edge to its source entry",
+                ));
+            }
+            let target = (source_idx, basis.source_ordinal);
+            if let std::collections::btree_map::Entry::Vacant(slot) = targets.entry(target) {
+                slot.insert(history.initial(target, infos)?);
+            }
+            decoded_transfers.insert(index, (target, basis, raw));
+        }
         if envelopes[index].class == 4 || !carries(&parsed[&index]) {
             continue;
         }
@@ -928,6 +1053,7 @@ pub(super) fn verify(
     let mut live = BTreeSet::new();
     let mut postings = BTreeMap::<u128, BTreeSet<(u64, usize)>>::new();
     let mut routes = BTreeMap::<u128, (u128, u128)>::new();
+    let mut route_epochs = Vec::<RouteEpoch>::new();
     let mut cursor = 0;
     while cursor < order.len() {
         let seq = envelopes[order[cursor]].commit_seq;
@@ -938,6 +1064,8 @@ pub(super) fn verify(
         let mut impacts: BTreeMap<Target, Vec<(usize, Effect)>> = BTreeMap::new();
         let mut allocations = Vec::new();
         let mut release_coverage = BTreeMap::new();
+        let mut ct_coverage = BTreeMap::new();
+        let mut ct_dest_inits: Vec<(Target, Carrying)> = Vec::new();
         // Existing sources observe the complete pre-publication prefix.
         // A proved fresh dependency starts from its independently checked
         // Original native/base amounts. Revaluation still forbids siblings.
@@ -950,7 +1078,7 @@ pub(super) fn verify(
                 // this is the final record and no later report reprices it.
                 for (_, state) in targets.range((parent, 0)..=(parent, u16::MAX)) {
                     if state.allocated.is_some()
-                        && (state.valuation != 0
+                        && (state.valuation != state.original_valuation
                             || effective(&envelopes[index])? < state.latest_effective)
                     {
                         return Err(invalid(
@@ -994,6 +1122,9 @@ pub(super) fn verify(
                     // not the original historical or valuation components.
                     release_coverage.insert(index, coverage.clone());
                 }
+                if let Some(&cov) = checked.carrying_transfers.get(&parent) {
+                    ct_coverage.insert(index, cov);
+                }
                 effects
                     .get(&parent)
                     .into_iter()
@@ -1007,6 +1138,203 @@ pub(super) fn verify(
                         })
                     })
                     .collect::<Result<Vec<_>, ReportError>>()?
+            } else if let Some((target, basis, _raw)) = decoded_transfers.get(&index) {
+                if !live.contains(&target.0) {
+                    return Err(invalid(
+                        "CarryingTransfer target is not live at its precommit prefix",
+                    ));
+                }
+                if envelopes[target.0].commit_seq > basis.known_at || basis.known_at >= seq {
+                    return Err(invalid(
+                        "CarryingTransfer basis known_at must lie between source commit and transfer commit",
+                    ));
+                }
+                let entry_parsed = &parsed[&index];
+                let claim = entry_parsed
+                    .base
+                    .as_ref()
+                    .ok_or_else(|| invalid("CarryingTransfer lacks BaseTotals"))?;
+                if claim.unit != spec.base || !claim.rates.is_empty() || claim.residual.is_some() {
+                    return Err(invalid(
+                        "CarryingTransfer must use book base unit without Rate documents or residuals",
+                    ));
+                }
+                let state = &targets[target];
+                let entry_day = effective(&envelopes[index])?;
+                if entry_day < state.latest_effective {
+                    return Err(invalid(
+                        "CarryingTransfer effective date precedes source carrying history",
+                    ));
+                }
+                let src_leg = &legs[target.0][usize::from(target.1)];
+                let src_account = src_leg.account;
+                let source_seq = envelopes[target.0].commit_seq;
+                if routes.get(&src_account).is_some_and(|(valuation, _)| {
+                    postings.get(valuation).is_some_and(|entries| {
+                        entries
+                            .range((source_seq, 0)..(seq, 0))
+                            .any(|(_, adjustment)| {
+                                !checked.allocations.contains(adjustment)
+                                    && !checked.releases.contains_key(adjustment)
+                                    && !checked.carrying_transfers.contains_key(adjustment)
+                            })
+                    })
+                }) {
+                    return Err(failed(
+                        "supported_report",
+                        "aggregate valuation adjustments have no registered per-item carrying allocation",
+                    ));
+                }
+                let rem_base = state
+                    .base
+                    .checked_add(state.valuation)
+                    .ok_or_else(|| invalid("CarryingTransfer remaining carrying base overflow"))?;
+                if basis.source_remaining_native != state.native
+                    || basis.source_remaining_base != rem_base
+                {
+                    return Err(invalid(
+                        "CarryingTransfer basis remaining native/base diverges from recomputed source state",
+                    ));
+                }
+                if basis.basis_digest != state.source_hash.finalize() {
+                    return Err(invalid("CarryingTransfer basis_digest mismatch"));
+                }
+                let expected_hist = crate::report::half_even_carrying_relief(
+                    state.base,
+                    basis.moved_native,
+                    state.native,
+                )
+                .ok_or_else(|| invalid("CarryingTransfer historical split overflow"))?;
+                let expected_total = if state.valuation == 0 {
+                    expected_hist
+                } else {
+                    crate::report::half_even_carrying_relief(
+                        rem_base,
+                        basis.moved_native,
+                        state.native,
+                    )
+                    .ok_or_else(|| invalid("CarryingTransfer total relief overflow"))?
+                };
+                let expected_val = sub(expected_total, expected_hist)?;
+                if basis.moved_historical_base != expected_hist
+                    || basis.moved_valuation_base != expected_val
+                    || basis.moved_base != expected_total
+                {
+                    return Err(invalid(
+                        "CarryingTransfer historical/valuation split does not match RemainingCarryingValue (HalfEven)",
+                    ));
+                }
+                let entry_legs = &legs[index];
+                let expected_leg_count = if expected_val == 0 { 2 } else { 4 };
+                if entry_legs.len() != expected_leg_count {
+                    return Err(invalid(
+                        "CarryingTransfer leg count disagrees with moved_valuation_base",
+                    ));
+                }
+                let rel_leg = &entry_legs[0];
+                let dst_leg = &entry_legs[1];
+                let src_dims = &parsed[&target.0].details[usize::from(target.1)].dimensions;
+                if rel_leg.unit != src_leg.unit
+                    || dst_leg.unit != src_leg.unit
+                    || rel_leg.mantissa != basis.moved_native
+                    || dst_leg.mantissa != basis.moved_native
+                    || rel_leg.account != src_leg.account
+                    || rel_leg.debit != !src_leg.debit
+                    || dst_leg.debit != src_leg.debit
+                    || &entry_parsed.details[0].dimensions != src_dims
+                    || (dst_leg.account == src_leg.account
+                        && &entry_parsed.details[1].dimensions == src_dims)
+                    || entry_parsed.details[0].base_amount != Some((spec.base, expected_hist))
+                    || entry_parsed.details[1].base_amount != Some((spec.base, expected_hist))
+                    || entry_parsed.values(0..2)? != [expected_hist; 2]
+                {
+                    return Err(invalid(
+                        "CarryingTransfer foreign legs[0..2] disagree with source relief, destination, or historical base",
+                    ));
+                }
+                let mut expected_gross = expected_hist;
+                let mut dst_alloc_route = None;
+                if expected_val != 0 {
+                    let src_route = active_route_for(&route_epochs, entry_day, src_leg.account)
+                        .ok_or_else(|| {
+                            invalid("CarryingTransfer source lacks active FX revaluation route")
+                        })?;
+                    let dst_route = active_route_for(&route_epochs, entry_day, dst_leg.account)
+                        .ok_or_else(|| {
+                            invalid(
+                                "CarryingTransfer destination lacks active FX revaluation route",
+                            )
+                        })?;
+                    let val_mag = expected_val
+                        .checked_abs()
+                        .ok_or_else(|| invalid("CarryingTransfer valuation magnitude overflow"))?;
+                    let est_debit = if expected_val > 0 {
+                        src_leg.debit
+                    } else {
+                        !src_leg.debit
+                    };
+                    let val_rel = &entry_legs[2];
+                    let val_dst = &entry_legs[3];
+                    if basis.source_valuation_account != Some(src_route.valuation)
+                        || basis.destination_valuation_account != Some(dst_route.valuation)
+                        || val_rel.account != src_route.valuation
+                        || val_rel.debit != !est_debit
+                        || val_rel.unit != spec.base
+                        || val_rel.mantissa != val_mag
+                        || entry_parsed.details[2].base_amount != Some((spec.base, val_mag))
+                        || &entry_parsed.details[2].dimensions != src_dims
+                        || val_dst.account != dst_route.valuation
+                        || val_dst.debit != est_debit
+                        || val_dst.unit != spec.base
+                        || val_dst.mantissa != val_mag
+                        || entry_parsed.details[3].base_amount != Some((spec.base, val_mag))
+                        || entry_parsed.details[3].dimensions != entry_parsed.details[1].dimensions
+                    {
+                        return Err(invalid(
+                            "CarryingTransfer valuation legs[2..4] disagree with active routes or moved_valuation_base",
+                        ));
+                    }
+                    expected_gross = expected_gross
+                        .checked_add(val_mag)
+                        .ok_or_else(|| invalid("CarryingTransfer BaseTotals overflow"))?;
+                    ct_coverage.insert(
+                        index,
+                        CarryingTransferValuationCoverage {
+                            src_account: src_leg.account,
+                            src_valuation: src_route.valuation,
+                            dst_account: dst_leg.account,
+                            dst_valuation: dst_route.valuation,
+                        },
+                    );
+                    dst_alloc_route = Some(dst_route);
+                }
+                if claim.debits != expected_gross || claim.credits != expected_gross {
+                    return Err(invalid(
+                        "CarryingTransfer BaseTotals do not match historical + |valuation|",
+                    ));
+                }
+                let dest_state = Carrying {
+                    original_native: basis.moved_native,
+                    original_base: expected_hist,
+                    original_valuation: expected_val,
+                    native: basis.moved_native,
+                    base: expected_hist,
+                    valuation: expected_val,
+                    allocated: dst_alloc_route,
+                    source_hash: source_hasher(
+                        infos[&index].identity,
+                        envelopes[index].record_digest,
+                        1,
+                    ),
+                    latest_effective: entry_day,
+                };
+                ct_dest_inits.push(((index, 1), dest_state));
+                vec![Effect {
+                    target: *target,
+                    native: basis.moved_native,
+                    base: expected_hist,
+                    valuation: expected_val,
+                }]
             } else {
                 let mut current = Vec::new();
                 for (range, target) in components.get(&index).into_iter().flatten() {
@@ -1025,6 +1353,7 @@ pub(super) fn verify(
                                 .any(|(_, adjustment)| {
                                     !checked.allocations.contains(adjustment)
                                         && !checked.releases.contains_key(adjustment)
+                                        && !checked.carrying_transfers.contains_key(adjustment)
                                 })
                         })
                     }) {
@@ -1128,7 +1457,12 @@ pub(super) fn verify(
             checked.allocations.insert(index);
             affected_sources.insert(update.target.0);
         }
+        for (dest_target, dest_state) in ct_dest_inits {
+            checked.record(dest_target, seq, &dest_state);
+            targets.insert(dest_target, dest_state);
+        }
         checked.releases.extend(release_coverage);
+        checked.carrying_transfers.extend(ct_coverage);
         for &index in group {
             let root = roots[&index];
             affected_sources.insert(root);
@@ -1139,7 +1473,14 @@ pub(super) fn verify(
             };
             set_live(root, is_live, &mut live, &mut postings, envelopes, legs);
             if let Some((14, raw)) = infos[&index].schema {
-                add_routes(raw, spec.base, &mut routes)?;
+                add_routes(
+                    raw,
+                    &spec.book,
+                    infos[&index].identity,
+                    spec.base,
+                    &mut routes,
+                    &mut route_epochs,
+                )?;
             }
         }
         for source in affected_sources {
@@ -1149,7 +1490,7 @@ pub(super) fn verify(
                     .any(|(_, state)| {
                         state.native != state.original_native
                             || state.base != state.original_base
-                            || state.valuation != 0
+                            || state.valuation != state.original_valuation
                     })
             {
                 return Err(invalid(

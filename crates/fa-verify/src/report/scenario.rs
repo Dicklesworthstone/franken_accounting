@@ -9,6 +9,7 @@
 mod dimensions;
 mod history;
 mod planner;
+pub(crate) use dimensions::registered_dimension_closing_rules;
 pub use dimensions::{VerifiedScenarioDimensionTag, VerifiedScenarioPlanLegDimensions};
 pub use planner::ScenarioPlannerDeclaration;
 

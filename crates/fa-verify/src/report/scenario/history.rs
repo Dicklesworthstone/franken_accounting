@@ -469,6 +469,31 @@ pub(super) fn plans<'a>(
     Ok(assumed)
 }
 
+/// An assumed invoice may name its document and its due date. Nothing that
+/// computes or moves an amount is additive native mathematics.
+fn descriptive_extensions(r: &mut Reader<'_>) -> Result<(), ReportError> {
+    let n = r.count(
+        metadata::DESCRIPTIVE_EXTENSIONS.len(),
+        6,
+        "assumption.extensions",
+    )?;
+    let mut previous = None;
+    for _ in 0..n {
+        let tag = r.u16("assumption.extension.tag")?;
+        if !metadata::DESCRIPTIVE_EXTENSIONS.contains(&tag)
+            || previous.is_some_and(|last| last >= tag)
+        {
+            return Err(failed(
+                "scenario_profile",
+                "assumed Original carries an extension that does more than describe it",
+            ));
+        }
+        previous = Some(tag);
+        r.bytes(MAX_RECORD_BYTES, "assumption.extension.body")?;
+    }
+    Ok(())
+}
+
 fn assumed_entry<'a>(
     plan_record: u128,
     bytes: &'a [u8],
@@ -609,7 +634,7 @@ fn assumed_entry<'a>(
         skip_erasable(&mut r, "assumption.tag.value")?;
     }
     if minor == 1 {
-        r.count(0, 6, "assumption.extensions")?;
+        descriptive_extensions(&mut r)?;
     }
     let proposal_len = payload.len() - r.remaining();
     if r.present("assumption.plan_certificate")? {
@@ -816,6 +841,27 @@ mod tests {
             w.bytes(member);
         }
         w.buf
+    }
+
+    /// The producer never exports such a proof, so the bytes are built here.
+    #[test]
+    fn an_assumed_entry_carries_only_extensions_that_describe_it() {
+        let read = |tags: &[u16]| {
+            let mut w = Writer::default();
+            w.count(tags.len());
+            for tag in tags {
+                w.u16(*tag).bytes(b"body");
+            }
+            let mut r = Reader::new(&w.buf);
+            descriptive_extensions(&mut r).map(|()| r.remaining())
+        };
+        for plain in [&[][..], &[48], &[33, 48], &[6, 32, 33, 48]] {
+            assert_eq!(read(plain).unwrap(), 0, "{plain:?}");
+        }
+        // Valued, asset-charging, unknown, repeated and disordered.
+        for refused in [&[34][..], &[39, 48], &[33, 47], &[49], &[48, 48], &[48, 33]] {
+            assert!(read(refused).is_err(), "{refused:?}");
+        }
     }
 
     #[test]

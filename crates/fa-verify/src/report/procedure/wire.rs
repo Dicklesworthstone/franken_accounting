@@ -58,7 +58,8 @@ pub(in crate::report) fn decode(bytes: &[u8]) -> Result<Certificate<'_>, ReportE
         ));
     }
     let mut question = Reader::new(output);
-    if question.bytes(64, "procedure.output_format")? != OUTPUT_FORMAT {
+    let output_format = question.bytes(64, "procedure.output_format")?;
+    if output_format != OUTPUT_FORMAT && output_format != OUTPUT_FORMAT_V2 {
         return Err(failed("procedure_profile", "unsupported procedure output"));
     }
     let id = text(&mut question, 128, "procedure.id")?;

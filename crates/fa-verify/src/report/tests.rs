@@ -96,7 +96,18 @@ fn record(
 
 #[test]
 fn source_shape_detects_inline_valuation_in_original_canonical_extensions() {
-    for tags in [vec![], vec![1], vec![34], vec![1, 34, 50]] {
+    for (tags, descriptive) in [
+        (vec![], true),
+        // A source event, rule inputs, a due date and a document describe
+        // an entry; a bill that has them is still an ordinary source.
+        (vec![6, 32, 33, 48], true),
+        (vec![48], true),
+        (vec![1], false),
+        (vec![34], false),
+        (vec![2, 48], false),
+        (vec![33, 35], false),
+        (vec![1, 34, 50], false),
+    ] {
         let original = record(1, 7, i32::MAX, b"valuation-source", 100, None, None, None);
         let mut proposal = Writer {
             buf: original.bytes[..original.len].to_vec(),
@@ -115,7 +126,7 @@ fn source_shape_detects_inline_valuation_in_original_canonical_extensions() {
         let envelope = envelope_of_entry(&proposal.buf, len, 7, 0).unwrap();
         let shape = metadata::entry_source_shape(&proposal.buf[..len], &envelope).unwrap();
         assert_eq!(shape.valuation_adjustment, tags.contains(&34));
-        assert_eq!(shape.extension_free, tags.is_empty());
+        assert_eq!(shape.descriptive_only, descriptive, "{tags:?}");
         // A future effective date must not hide a source at this known-at.
         assert_eq!(envelope.effective_day, Some(i32::MAX));
     }
@@ -172,6 +183,7 @@ fn signed(checkpoint: Checkpoint) -> SignedCheckpoint {
         substrate_chain_commitment: [0; 32],
         witness_policy_oid: None,
         time_evidence_oid: None,
+        totals_index_root: None,
         body_digest: [0; 32],
         oid: [0; 32],
         signed_by: vec![],

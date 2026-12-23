@@ -1194,6 +1194,9 @@ pub(super) fn lot_units(inputs: &[(&str, &[u8])]) -> Result<LotUnits, ReportErro
 pub(super) struct FunctionalUnit {
     pub scale: u8,
     pub currency: bool,
+    /// Hours, counts and custom units may stand on one side of an entry when
+    /// they are posted to a Statistical account.
+    pub single_sided: bool,
 }
 pub(super) struct FunctionalRegistry {
     pub units: BTreeMap<u32, FunctionalUnit>,
@@ -1202,6 +1205,7 @@ pub(super) struct FunctionalRegistry {
     pub spot_carrying: bool,
     pub item_revaluation: bool,
     pub allocated_carrying: bool,
+    pub carrying_transfer: bool,
     /// The exact retained extension-42 profile, independently interpreted.
     /// Its absence preserves legacy carrying-settlement closures.
     pub settlement_terms: bool,
@@ -1522,10 +1526,18 @@ fn functional_laws(doc: &Document) -> Result<(), ReportError> {
             "entry_effective_date",
             ["Original", "Adjusting", "Reversal"].as_slice(),
         ),
+        (
+            12,
+            "carrying_transfer",
+            "CarryingTransfer",
+            "None",
+            "source_leg_prefix",
+            ["Reclassification", "Reversal"].as_slice(),
+        ),
     ] {
         // Older retained closures remain readable, but cannot authorize a
         // claim under an additive law absent from that exact closure.
-        if matches!(id, 9..=11)
+        if matches!(id, 9..=12)
             && !laws
                 .iter()
                 .any(|row| matches!(row.get("id"), Some(Value::Int(value)) if *value == id))
@@ -1545,7 +1557,7 @@ fn functional_laws(doc: &Document) -> Result<(), ReportError> {
             || string(row, "date_selector")? != date
             || string(row, "rounding_law")? != if id == 8 { "None" } else { "HalfEven" }
             || string(row, "residual_mode")?
-                != if matches!(id, 2 | 8..=11) {
+                != if matches!(id, 2 | 8..=12) {
                     "none"
                 } else {
                     "designated_leg"
@@ -1668,6 +1680,9 @@ pub(super) fn verify_functional(
     definitions.allocated_carrying = rows(&docs[4], "law")?
         .iter()
         .any(|row| matches!(row.get("id"), Some(Value::Int(10))));
+    definitions.carrying_transfer = rows(&docs[4], "law")?
+        .iter()
+        .any(|row| matches!(row.get("id"), Some(Value::Int(12))));
     definitions.settlement_terms = settlement_terms_profile(&docs[4])?;
     Ok(definitions)
 }
@@ -1678,11 +1693,26 @@ fn functional_definitions(doc: &Document) -> Result<FunctionalRegistry, ReportEr
         let id = u32::try_from(integer(row, "id")?).map_err(|_| invalid("invalid unit id"))?;
         let scale =
             u8::try_from(integer(row, "scale")?).map_err(|_| invalid("invalid decimal scale"))?;
+        let kind = string(row, "kind")?;
+        let single_sided = matches!(kind, "time" | "count" | "custom");
+        // Older closures leave the policy to the kind; a stated one must agree.
+        match row.get("balance_policy") {
+            None => {}
+            Some(Value::Text(policy))
+                if policy.as_str()
+                    == if single_sided {
+                        "single_sided"
+                    } else {
+                        "balanced"
+                    } => {}
+            Some(_) => return Err(invalid("unit kind and balance policy disagree")),
+        }
         definitions.insert(
             id,
             FunctionalUnit {
                 scale,
-                currency: string(row, "kind")? == "currency",
+                currency: kind == "currency",
+                single_sided,
             },
         );
     }
@@ -1692,6 +1722,7 @@ fn functional_definitions(doc: &Document) -> Result<FunctionalRegistry, ReportEr
         spot_carrying: false,
         item_revaluation: false,
         allocated_carrying: false,
+        carrying_transfer: false,
         settlement_terms: false,
     })
 }

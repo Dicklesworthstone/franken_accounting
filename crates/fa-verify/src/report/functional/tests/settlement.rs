@@ -1646,3 +1646,389 @@ fn migrated_receivables_supply_carrying_value_only_after_finalization() {
         );
     }
 }
+
+#[test]
+fn carrying_transfer_refuses_forged_base_and_native_amounts_and_accepts_exact_transfer() {
+    use crate::report::{CARRYING_TRANSFER_FORMAT, half_even_carrying_relief};
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_ct_basis(
+        source: &Record,
+        source_ordinal: u16,
+        known_at: u64,
+        basis_digest: [u8; 32],
+        rem_native: i128,
+        rem_base: i128,
+        moved_native: i128,
+        moved_hist: i128,
+        moved_val: i128,
+        src_val_acct: Option<u128>,
+        dst_val_acct: Option<u128>,
+    ) -> Vec<u8> {
+        let (src_id, src_digest) = handle(source);
+        let moved_base = moved_hist + moved_val;
+        let mut w = Writer::default();
+        w.fixed(CARRYING_TRANSFER_FORMAT)
+            .u128(src_id)
+            .fixed(&src_digest)
+            .u16(source_ordinal)
+            .u64(known_at)
+            .fixed(&basis_digest)
+            .i128(rem_native)
+            .i128(rem_base)
+            .i128(moved_native)
+            .i128(moved_hist)
+            .i128(moved_val)
+            .i128(moved_base)
+            .i128(rem_native - moved_native)
+            .i128(rem_base - moved_base);
+        match src_val_acct {
+            Some(v) => {
+                w.u8(1).u128(v);
+            }
+            None => {
+                w.u8(0);
+            }
+        }
+        match dst_val_acct {
+            Some(v) => {
+                w.u8(1).u128(v);
+            }
+            None => {
+                w.u8(0);
+            }
+        }
+        w.buf
+    }
+
+    fn source_carrying_digest(source: &Record, ordinal: u16, effects: &[&Record]) -> [u8; 32] {
+        let (src_id, src_digest) = handle(source);
+        let mut h = crate::blake3::Hasher::new();
+        h.update(b"fa:allocated-carrying-source:v1");
+        h.update(&src_id.to_le_bytes());
+        h.update(&src_digest);
+        h.update(&ordinal.to_le_bytes());
+        for eff in effects {
+            let (eid, edigest) = handle(eff);
+            h.update(&eff.envelope.commit_seq.to_le_bytes());
+            h.update(&eid.to_le_bytes());
+            h.update(&edigest);
+        }
+        h.finalize()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn carrying_transfer_entry(
+        seq: u64,
+        day: i32,
+        key: &[u8],
+        source: &Record,
+        src_code: &'static str,
+        dst_code: &'static str,
+        leg_native: i128,
+        leg_hist_base: i128,
+        val_pair: Option<(&'static str, &'static str, i128)>,
+        ext45: Option<&[u8]>,
+    ) -> Record {
+        let (src_id, src_digest) = handle(source);
+        let mut legs = vec![
+            TestLeg {
+                code: src_code,
+                debit: false,
+                unit: 1,
+                native: leg_native,
+                base: Some(leg_hist_base),
+                entity: None,
+            },
+            TestLeg {
+                code: dst_code,
+                debit: true,
+                unit: 1,
+                native: leg_native,
+                base: Some(leg_hist_base),
+                entity: None,
+            },
+        ];
+        let mut base_gross = leg_hist_base;
+        let mut unit_totals = vec![(1u32, leg_native)];
+        if let Some((src_val, dst_val, moved_val)) = val_pair {
+            let val_mag = moved_val.abs();
+            let est_debit = moved_val > 0;
+            legs.push(TestLeg {
+                code: src_val,
+                debit: !est_debit,
+                unit: 0,
+                native: val_mag,
+                base: Some(val_mag),
+                entity: None,
+            });
+            legs.push(TestLeg {
+                code: dst_val,
+                debit: est_debit,
+                unit: 0,
+                native: val_mag,
+                base: Some(val_mag),
+                entity: None,
+            });
+            base_gross += val_mag;
+            unit_totals.insert(0, (0u32, val_mag));
+        }
+        let mut w = prefix_minor(1, 6, day); // schema_minor 1, class 6 Reclassification
+        w.count(legs.len());
+        for leg in &legs {
+            w.u8(u8::from(!leg.debit))
+                .u128(id(leg.code))
+                .u32(leg.unit)
+                .i128(leg.native)
+                .u8(1)
+                .u32(0)
+                .i128(leg.base.unwrap())
+                .count(0)
+                .u8(0)
+                .count(0);
+        }
+        w.u8(0).count(unit_totals.len());
+        for (unit, tot) in unit_totals {
+            w.u32(unit).i128(tot).i128(tot);
+        }
+        w.u8(1)
+            .u32(0)
+            .i128(base_gross)
+            .i128(base_gross)
+            .fixed(&valuation::law_oid(12))
+            .count(0)
+            .u8(0)
+            .bytes(key)
+            .u8(0)
+            .fixed(&[0; 32])
+            .u16(1)
+            .u128(PRINCIPAL)
+            .u8(0)
+            .count(0)
+            .count(1)
+            .u128(src_id)
+            .fixed(&src_digest)
+            .u8(3) // Reclassifies
+            .u16(0)
+            .u8(0)
+            .count(0)
+            .count(0);
+        match ext45 {
+            Some(bytes) => {
+                w.count(1).u16(45).bytes(bytes);
+            }
+            None => {
+                w.count(0);
+            }
+        }
+        finish(w, seq)
+    }
+
+    // EUR 100.00 (10_000) invoice carried at 110.00 USD (11_000) via SpotClose 11/10.
+    let (mut base_records, rates, source) = history(10_000, 11_000, (11, 10), (6, 5));
+    let mut ct_chart = Writer::default();
+    ct_chart.count(8);
+    for (code, name, typ, normal) in [
+        ("1000", "Cash", 1, 0),
+        ("1100", "Receivables", 1, 0),
+        ("1110", "Receivables B", 1, 0),
+        ("1900", "FX conversion", 1, 0),
+        ("2000", "Payables", 2, 1),
+        ("4000", "Revenue", 4, 1),
+        ("5000", "Expense", 5, 0),
+        ("7000", "Realized FX", 4, 1),
+    ] {
+        ct_chart
+            .bytes(code.as_bytes())
+            .bytes(name.as_bytes())
+            .u8(typ)
+            .u8(normal)
+            .u8(1)
+            .fixed(&(-1i64).to_le_bytes())
+            .u8(0);
+    }
+    base_records[0] = schema_record(1, 1, &ct_chart.buf);
+    let d0 = source_carrying_digest(&source, 0, &[]);
+
+    let replay_ct = |records: &[Record], rates: &[RateFixture]| {
+        let mut reg = spot_definitions();
+        reg.carrying_transfer = true;
+        replay_registry_fixture(
+            records,
+            Selection::AsOf(58),
+            records.iter().map(|r| r.envelope.commit_seq).max().unwrap(),
+            &book(&[]),
+            rates,
+            &[],
+            &reg,
+        )
+        .map(|(report, _)| report)
+    };
+
+    // 1. ProudPond's exact exploit: EUR 100 carried at 110.00 USD moved with 1.00 USD on both legs
+    //    (both with forged moved_base=100 AND with honest moved_base=11_000 but leg_base=100).
+    let forged_basis = encode_ct_basis(
+        &source, 0, 5, d0, 10_000, 11_000, 10_000, 100, 0, None, None,
+    );
+    let mut rec_forged_basis = base_records.clone();
+    rec_forged_basis.push(carrying_transfer_entry(
+        6,
+        20,
+        b"ct-forged-basis",
+        &source,
+        "1100",
+        "1110",
+        10_000,
+        100,
+        None,
+        Some(&forged_basis),
+    ));
+    let err1 = replay_ct(&rec_forged_basis, &rates[..1]).unwrap_err();
+    assert_eq!(err1.predicate, "functional_carrying", "{err1}");
+
+    let honest_full_basis = encode_ct_basis(
+        &source, 0, 5, d0, 10_000, 11_000, 10_000, 11_000, 0, None, None,
+    );
+    let mut rec_forged_legs = base_records.clone();
+    rec_forged_legs.push(carrying_transfer_entry(
+        6,
+        20,
+        b"ct-forged-legs",
+        &source,
+        "1100",
+        "1110",
+        10_000,
+        100,
+        None,
+        Some(&honest_full_basis),
+    ));
+    let err2 = replay_ct(&rec_forged_legs, &rates[..1]).unwrap_err();
+    assert_eq!(err2.predicate, "functional_carrying", "{err2}");
+
+    // 2. Native mismatch: basis says moved_native=5_000 (5_500 USD), legs move 10_000 EUR.
+    let half_basis = encode_ct_basis(
+        &source, 0, 5, d0, 10_000, 11_000, 5_000, 5_500, 0, None, None,
+    );
+    let mut rec_bad_native = base_records.clone();
+    rec_bad_native.push(carrying_transfer_entry(
+        6,
+        20,
+        b"ct-bad-native",
+        &source,
+        "1100",
+        "1110",
+        10_000,
+        5_500,
+        None,
+        Some(&half_basis),
+    ));
+    let err3 = replay_ct(&rec_bad_native, &rates[..1]).unwrap_err();
+    assert_eq!(err3.predicate, "functional_carrying", "{err3}");
+
+    // 3. Missing extension 45 on Law 12 entry is refused.
+    let mut rec_no_ext = base_records.clone();
+    rec_no_ext.push(carrying_transfer_entry(
+        6,
+        20,
+        b"ct-no-ext",
+        &source,
+        "1100",
+        "1110",
+        10_000,
+        11_000,
+        None,
+        None,
+    ));
+    let err4 = replay_ct(&rec_no_ext, &rates[..1]).unwrap_err();
+    assert_eq!(err4.predicate, "functional_carrying", "{err4}");
+
+    // 4. Honest partial (33.33 EUR -> 36.66 USD) + final (66.67 EUR -> 73.34 USD) transfer passes,
+    //    and a subsequent settlement on the exhausted source fails!
+    let moved1_base = half_even_carrying_relief(11_000, 3_333, 10_000).unwrap();
+    assert_eq!(moved1_base, 3_666);
+    let b1 = encode_ct_basis(
+        &source,
+        0,
+        5,
+        d0,
+        10_000,
+        11_000,
+        3_333,
+        moved1_base,
+        0,
+        None,
+        None,
+    );
+    let ct1 = carrying_transfer_entry(
+        6,
+        20,
+        b"ct-1",
+        &source,
+        "1100",
+        "1110",
+        3_333,
+        moved1_base,
+        None,
+        Some(&b1),
+    );
+    let d1 = source_carrying_digest(&source, 0, &[&ct1]);
+    let moved2_base = 11_000 - moved1_base;
+    assert_eq!(moved2_base, 7_334);
+    let b2 = encode_ct_basis(
+        &source,
+        0,
+        6,
+        d1,
+        6_667,
+        moved2_base,
+        6_667,
+        moved2_base,
+        0,
+        None,
+        None,
+    );
+    let ct2 = carrying_transfer_entry(
+        7,
+        21,
+        b"ct-2",
+        &source,
+        "1100",
+        "1110",
+        6_667,
+        moved2_base,
+        None,
+        Some(&b2),
+    );
+
+    let mut honest = base_records;
+    honest.push(ct1);
+    honest.push(ct2);
+    let report = replay_ct(&honest, &rates[..1]).unwrap();
+    assert_eq!(totals(&report, "1100"), (11_000, 11_000));
+    assert_eq!(totals(&report, "1110"), (11_000, 0));
+
+    // Trying to settle 1 EUR on the exhausted source after full CarryingTransfer MUST fail.
+    let mut double_spend = honest.clone();
+    double_spend.push(payment(
+        8,
+        22,
+        b"over-settle",
+        &component(&source, 0, "1100", true, 100, 0, 120),
+        &rates[1],
+    ));
+    let err5 = replay_ct(&double_spend, &rates).unwrap_err();
+    assert_eq!(err5.predicate, "functional_carrying", "{err5}");
+
+    // 5. Settling the destination item `(ct2, 1)` (66.67 EUR -> 73.34 USD) on "1110" succeeds!
+    let ct2_ref = honest.last().unwrap().clone();
+    let mut settle_dest = honest;
+    settle_dest.push(payment(
+        8,
+        22,
+        b"settle-dest-ct2",
+        &component(&ct2_ref, 1, "1110", true, 6_667, 7_334, 8_000),
+        &rates[1],
+    ));
+    let report_after = replay_ct(&settle_dest, &rates).unwrap();
+    assert_eq!(totals(&report_after, "1110"), (11_000, 7_334));
+}

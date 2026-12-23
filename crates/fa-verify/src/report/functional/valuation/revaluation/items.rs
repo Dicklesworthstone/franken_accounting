@@ -87,7 +87,7 @@ fn remaining(
     let (source, ordinal) = target;
     Ok(settlement::Remaining {
         native: history.legs[source][usize::from(ordinal)].mantissa,
-        historical: history.parsed[&source].amounts[usize::from(ordinal)],
+        historical: history.parsed[&source].value(usize::from(ordinal))?,
         valuation: 0,
         allocated: None,
         source_digest: settlement::source_hasher(
@@ -231,7 +231,22 @@ pub(super) fn reproduce(
                 }
                 continue;
             }
-            if !matches!(envelope.class, 1 | 3 | 5..=15)
+            if envelope.class == 6 && law == Some(law_oid(12)) {
+                if ordinal == 0 {
+                    // Authenticated source-relief leg of a Law 12 CarryingTransfer.
+                    continue;
+                }
+                if ordinal != 1
+                    || detail.base_amount.is_none()
+                    || leg.unit != native_unit
+                    || leg.mantissa <= 0
+                {
+                    return Err(failed(
+                        "supported_report",
+                        "CarryingTransfer only establishes a valued foreign open item on leg ordinal 1",
+                    ));
+                }
+            } else if !matches!(envelope.class, 1 | 3 | 5..=15)
                 || !law.is_some_and(|law| [law_oid(1), law_oid(3)].contains(&law))
                 || detail.base_amount.is_none()
                 || leg.unit != native_unit

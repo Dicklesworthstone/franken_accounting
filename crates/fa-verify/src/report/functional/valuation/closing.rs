@@ -1,4 +1,5 @@
-//! Independent native v1, retained-carrying v2 and fund-preserving v3 replay.
+//! Independent native v1, retained-carrying v2, fund-preserving v3, and
+//! party-closing v4 replay (`fa-r8zg.31`).
 //!
 //! Every claimed close is rebuilt at its original observation and immediately
 //! before publication. Older native closes are checked too: they cannot
@@ -213,10 +214,12 @@ impl Basis {
             return Err(invalid("unknown intrinsic Closing basis"));
         }
         let version = r.u16("closing.version")?;
-        if !matches!(version, 1..=3) {
+        if !matches!(version, 1..=4) {
             return Err(failed(
                 "supported_report",
-                "unsupported YearEndClose computation version",
+                format!(
+                    "unsupported YearEndClose computation version {version} (supported versions: 1..=4)"
+                ),
             ));
         }
         let basis = Self {
@@ -371,14 +374,25 @@ fn entity(
     spec: &BookParameters,
     dimensions: &[(u32, u128)],
     preserves_fund: bool,
+    closes_party: bool,
 ) -> Result<Option<u128>, ReportError> {
-    if dimensions
-        .iter()
-        .any(|(id, _)| !matches!(id, 1..=6 | 8 | 9) && !(preserves_fund && *id == 7))
+    use crate::report::dimension::{DimensionClosingTreatment, dimension_closing_treatment};
+    if let Some((dim_id, _)) =
+        dimensions
+            .iter()
+            .find(|(id, _)| match dimension_closing_treatment(*id) {
+                Some(DimensionClosingTreatment::BalancingScope) => false,
+                Some(DimensionClosingTreatment::ClosesWithAccount) => false,
+                Some(DimensionClosingTreatment::PreservedFromVersion3) => !preserves_fund,
+                Some(DimensionClosingTreatment::ClosesWithAccountFromVersion4) => !closes_party,
+                None => true,
+            })
     {
         return Err(failed(
             "supported_report",
-            "fund/party and unknown dimensions have no implemented closing treatment",
+            format!(
+                "dimension id {dim_id} has no implemented closing treatment in this YearEndClose version"
+            ),
         ));
     }
     match dimensions
@@ -623,8 +637,9 @@ impl History<'_> {
     }
 
     fn reproduce(&self, index: usize, basis: &Basis, at: u64) -> Result<(), ReportError> {
-        let valued = matches!(basis.version, 2 | 3);
-        let preserves_fund = basis.version == 3;
+        let valued = matches!(basis.version, 2..=4);
+        let preserves_fund = matches!(basis.version, 3 | 4);
+        let closes_party = basis.version == 4;
         let (start, end) = self.spec.fiscal_calendar.year_bounds(basis.year)?;
         let (schema, maps) = self.snapshot(at)?;
         let (period_start, period_end, kind, state) = schema
@@ -729,8 +744,8 @@ impl History<'_> {
                         "nominal source is outside this native/carrying closing version",
                     ));
                 }
-                let base = self.parsed[&previous].amounts[ordinal];
-                let entity = entity(self.spec, &details.dimensions, preserves_fund)?;
+                let base = self.parsed[&previous].value(ordinal)?;
+                let entity = entity(self.spec, &details.dimensions, preserves_fund, closes_party)?;
                 let fund = details
                     .dimensions
                     .iter()
@@ -829,12 +844,11 @@ impl History<'_> {
                 )?;
             }
         }
-        let domain: &[u8] = if preserves_fund {
-            b"fa:year-end-close-source:v3"
-        } else if valued {
-            b"fa:year-end-close-source:v2"
-        } else {
-            b"fa:year-end-close-source:v1"
+        let domain: &[u8] = match basis.version {
+            4 => b"fa:year-end-close-source:v4",
+            3 => b"fa:year-end-close-source:v3",
+            2 => b"fa:year-end-close-source:v2",
+            _ => b"fa:year-end-close-source:v1",
         };
         if hash_parts(domain, &[&source.buf]) != basis.source_digest {
             return Err(invalid(

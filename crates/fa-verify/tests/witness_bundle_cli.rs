@@ -56,6 +56,7 @@ fn bundle(checkpoint: &[u8]) -> Vec<u8> {
         balances: vec![],
         approvals: None,
         closures: None,
+        connector_proofs: None,
     };
     let mut out = Vec::new();
     bytes(&mut out, BUNDLE_FORMAT);

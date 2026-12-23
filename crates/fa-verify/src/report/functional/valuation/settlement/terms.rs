@@ -111,7 +111,7 @@ pub(super) fn component(
     let claim = entry.base.as_ref().expect("settlement claim checked");
     let rate = &history.rates[&claim.rates[0]];
     let legs = &history.legs[index][range.clone()];
-    let amounts = &entry.amounts[range.clone()];
+    let amounts = entry.values(range.clone())?;
     let details = &entry.details[range.clone()];
     let settled = &legs[0];
     let quote = super::super::super::arithmetic::convert(

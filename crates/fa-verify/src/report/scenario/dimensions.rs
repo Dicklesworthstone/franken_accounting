@@ -50,6 +50,13 @@ pub struct VerifiedScenarioPlanLegDimensions {
     pub dimensions: Vec<VerifiedScenarioDimensionTag>,
 }
 
+pub(crate) fn registered_dimension_closing_rules() -> Vec<(u32, &'static str, &'static str)> {
+    dimension::REGISTERED_DIMENSIONS
+        .iter()
+        .map(|row| (row.id, row.code, row.closing_treatment.as_str()))
+        .collect()
+}
+
 pub(super) struct VerifiedDimensionHistory {
     pub digest: [u8; 32],
     pub checked_values: usize,
@@ -155,13 +162,18 @@ pub(super) fn verify(
                 let account = r.u128("dimension_requirement.account")?;
                 let required = r.present("dimension_requirement.required")?;
                 r.finish("dimension requirement")?;
-                let Some(dim_id) = dimension::dimension_id(dim) else {
+                let Some(dim_id) = dimension::selector_dimension_id(dim) else {
                     return Err(failed(
                         "dimension_history",
                         "dimension requirement names an unregistered dimension",
                     ));
                 };
-                if !history.has_dimension(dim) || !schema.accounts.contains_key(&account) {
+                let dim_declared = if dim == "party" {
+                    !parties.is_empty()
+                } else {
+                    history.has_dimension(dim)
+                };
+                if !dim_declared || !schema.accounts.contains_key(&account) {
                     return Err(failed(
                         "dimension_history",
                         "dimension requirement names an undeclared dimension or absent account",

@@ -621,3 +621,779 @@ fn help_and_human_output_explain_the_trust_boundary_and_json_is_deterministic() 
     }
     assert_eq!(outputs[0], outputs[1]);
 }
+
+#[test]
+fn filing_tieout_certificate_verifies_offline() {
+    use fa_verify::blake3::{hash_parts, hex};
+    use fa_verify::codec::Writer;
+    use fa_verify::document::doc_commit;
+    use fa_verify::report::FILING_TIEOUT_CERTIFICATE_FORMAT;
+
+    fn domain_digest(domain: &[u8], part: &[u8]) -> [u8; 32] {
+        let len = u32::try_from(part.len()).unwrap_or(u32::MAX).to_le_bytes();
+        hash_parts(domain, &[&len, part])
+    }
+
+    struct FactBuild<'a> {
+        concept: &'a str,
+        ctx: &'a str,
+        period_kind: u8,
+        p1: &'a str,
+        p2: &'a str,
+        unit: &'a str,
+        filed_m: i128,
+        filed_s: u8,
+        dec_kind: u8,
+        dec_val: i32,
+        book: Option<(i128, u8)>,
+        outcome_tag: u8,
+        delta: Option<(i128, u8)>,
+        missing_keys: &'a [&'a str],
+    }
+
+    struct RowBuild<'a> {
+        key: &'a str,
+        label: &'a str,
+        period_kind: u8,
+        p1: &'a str,
+        p2: &'a str,
+        unit: &'a str,
+        m: i128,
+        s: u8,
+        known_at: u64,
+    }
+
+    struct RuleBuild<'a> {
+        concept: &'a str,
+        unit: Option<&'a str>,
+        target_kind: u8,
+        terms: &'a [(u8, &'a str)],
+    }
+
+    struct CertBuild<'a> {
+        format_tag: u8,
+        format_str: &'a str,
+        filing_bytes: &'a [u8],
+        embed_filing: bool,
+        include_csv_layout: bool,
+        known_ats: &'a [u64],
+        facts: &'a [FactBuild<'a>],
+        rows: &'a [RowBuild<'a>],
+        missing_rows_indices: &'a [usize],
+        rules: &'a [RuleBuild<'a>],
+        counts: [u64; 7],
+    }
+
+    fn build_cert(b: &CertBuild<'_>) -> (Vec<u8>, [u8; 32]) {
+        let doc_kind: u8 = 9;
+        let commit = doc_commit(doc_kind, b.filing_bytes);
+        let oid = domain_digest(b"fa:doc-oid:v1", b.filing_bytes);
+
+        // Compute canonical tieout digest matching `fa:filing-tieout:v1`.
+        let mut tw = Writer::default();
+        tw.bytes(b.format_str.as_bytes());
+        tw.count(b.known_ats.len());
+        for &seq in b.known_ats {
+            tw.u64(seq);
+        }
+        for c in b.counts {
+            tw.u64(c);
+        }
+        tw.count(b.facts.len());
+        for f in b.facts {
+            let outcome_label = match f.outcome_tag {
+                1 => "agrees",
+                2 => "agrees_after_stated_rounding",
+                3 => "differs",
+                4 => "not_mapped",
+                5 => "no_certified_row",
+                6 => "nil_fact",
+                _ => "non_numeric",
+            };
+            tw.bytes(f.concept.as_bytes())
+                .bytes(f.ctx.as_bytes())
+                .bytes(f.unit.as_bytes())
+                .bytes(outcome_label.as_bytes())
+                .u64(1)
+                .u64(1);
+            tw.u8(1).i128(f.filed_m).u8(f.filed_s);
+            match f.book {
+                Some((bm, bs)) => {
+                    tw.u8(1).i128(bm).u8(bs);
+                }
+                None => {
+                    tw.u8(0);
+                }
+            }
+        }
+        tw.count(b.missing_rows_indices.len());
+        for &idx in b.missing_rows_indices {
+            let r = &b.rows[idx];
+            let p_str = if r.period_kind == 1 {
+                r.p1.to_owned()
+            } else {
+                format!("{}..{}", r.p1, r.p2)
+            };
+            tw.bytes(r.key.as_bytes())
+                .bytes(p_str.as_bytes())
+                .bytes(r.unit.as_bytes())
+                .i128(r.m)
+                .u8(r.s)
+                .u64(r.known_at)
+                .fixed(&[0x47; 32]);
+        }
+        tw.count(0); // unreadable
+        tw.count(0); // conflicts
+        let tieout_digest = domain_digest(b"fa:filing-tieout:v1", &tw.buf);
+
+        let mut w = Writer::default();
+        w.fixed(FILING_TIEOUT_CERTIFICATE_FORMAT)
+            .fixed(&[0x11; 16])
+            .fixed(&[0x00; 16]);
+        w.count(b.known_ats.len());
+        for &seq in b.known_ats {
+            w.u64(seq);
+        }
+        w.fixed(&oid)
+            .u8(doc_kind)
+            .fixed(&commit)
+            .u8(b.format_tag)
+            .u8(if b.embed_filing { 1 } else { 2 });
+        if b.embed_filing {
+            w.u8(1).bytes(b.filing_bytes);
+        } else {
+            w.u8(0);
+        }
+        if b.include_csv_layout {
+            w.u8(1)
+                .u8(b',')
+                .u8(1)
+                .u32(0)
+                .u32(1)
+                .u8(1)
+                .u32(2)
+                .u32(3)
+                .u8(1)
+                .u32(4)
+                .u8(0)
+                .u8(0)
+                .count(0);
+        } else {
+            w.u8(0);
+        }
+        w.count(b.rows.len());
+        for r in b.rows {
+            w.bytes(r.key.as_bytes())
+                .bytes(r.label.as_bytes())
+                .u8(r.period_kind);
+            if r.period_kind == 1 {
+                w.bytes(r.p1.as_bytes());
+            } else {
+                w.bytes(r.p1.as_bytes()).bytes(r.p2.as_bytes());
+            }
+            w.bytes(r.unit.as_bytes())
+                .i128(r.m)
+                .u8(r.s)
+                .u64(r.known_at)
+                .fixed(&[0x47; 32]);
+        }
+        w.count(b.rules.len());
+        for rule in b.rules {
+            w.bytes(rule.concept.as_bytes()).u8(0);
+            match rule.unit {
+                Some(u) => {
+                    w.u8(1).bytes(u.as_bytes());
+                }
+                None => {
+                    w.u8(0);
+                }
+            }
+            w.count(0);
+            w.u8(rule.target_kind);
+            if rule.target_kind == 1 {
+                w.u8(rule.terms[0].0).bytes(rule.terms[0].1.as_bytes());
+            } else {
+                w.count(rule.terms.len());
+                for &(sign, key) in rule.terms {
+                    w.u8(sign).bytes(key.as_bytes());
+                }
+            }
+        }
+        w.count(b.facts.len());
+        for f in b.facts {
+            w.bytes(f.concept.as_bytes())
+                .bytes(f.ctx.as_bytes())
+                .u8(1)
+                .u8(f.period_kind);
+            if f.period_kind == 1 {
+                w.bytes(f.p1.as_bytes());
+            } else {
+                w.bytes(f.p1.as_bytes()).bytes(f.p2.as_bytes());
+            }
+            w.u8(1)
+                .bytes(f.unit.as_bytes())
+                .count(0)
+                .u8(0)
+                .u8(1)
+                .i128(f.filed_m)
+                .u8(f.filed_s)
+                .u8(1)
+                .u8(f.dec_kind);
+            if f.dec_kind == 1 {
+                w.i32(f.dec_val);
+            }
+            match f.book {
+                Some((bm, bs)) => {
+                    w.u8(1).i128(bm).u8(bs);
+                }
+                None => {
+                    w.u8(0);
+                }
+            }
+            w.u8(f.outcome_tag);
+            match f.outcome_tag {
+                2 => {
+                    let (dm, ds) = f.delta.expect("delta");
+                    w.i32(f.dec_val).i128(dm).u8(ds);
+                }
+                3 => {
+                    let (dm, ds) = f.delta.expect("delta");
+                    w.i128(dm).u8(ds);
+                }
+                5 => {
+                    w.count(f.missing_keys.len());
+                    for k in f.missing_keys {
+                        w.bytes(k.as_bytes());
+                    }
+                }
+                _ => {}
+            }
+            w.u64(1).u64(1);
+        }
+        w.count(b.missing_rows_indices.len());
+        for &idx in b.missing_rows_indices {
+            let r = &b.rows[idx];
+            w.bytes(r.key.as_bytes())
+                .bytes(r.label.as_bytes())
+                .u8(r.period_kind);
+            if r.period_kind == 1 {
+                w.bytes(r.p1.as_bytes());
+            } else {
+                w.bytes(r.p1.as_bytes()).bytes(r.p2.as_bytes());
+            }
+            w.bytes(r.unit.as_bytes())
+                .i128(r.m)
+                .u8(r.s)
+                .u64(r.known_at)
+                .fixed(&[0x47; 32]);
+        }
+        w.count(0);
+        w.count(0);
+        for c in b.counts {
+            w.u64(c);
+        }
+        w.fixed(&tieout_digest);
+        let cert_digest = domain_digest(b"fa:filing-tieout-certificate-digest:v1", &w.buf);
+        (w.buf, cert_digest)
+    }
+
+    let dir = directory("filing-tieout");
+
+    // 1. XBRL 2.1 filing with exact agreement, decimals=-3 rounding agreement,
+    //    real difference, unmapped extension, missing certified row, and omitted book row.
+    let xbrl_bytes = br#"<?xml version="1.0" encoding="UTF-8"?>
+<xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:iso4217="http://www.xbrl.org/2003/iso4217" xmlns:us-gaap="http://fasb.org/us-gaap/2026" xmlns:acme="http://acme.example.com/2026">
+  <xbrli:context id="c_inst"><xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0001</xbrli:identifier></xbrli:entity><xbrli:period><xbrli:instant>2026-12-31</xbrli:instant></xbrli:period></xbrli:context>
+  <xbrli:context id="c_dur"><xbrli:entity><xbrli:identifier scheme="http://www.sec.gov/CIK">0001</xbrli:identifier></xbrli:entity><xbrli:period><xbrli:startDate>2026-01-01</xbrli:startDate><xbrli:endDate>2026-12-31</xbrli:endDate></xbrli:period></xbrli:context>
+  <xbrli:unit id="usd"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>
+  <us-gaap:Cash contextRef="c_inst" unitRef="usd" decimals="INF">1000.00</us-gaap:Cash>
+  <us-gaap:Revenues contextRef="c_dur" unitRef="usd" decimals="-3">5000</us-gaap:Revenues>
+  <us-gaap:Assets contextRef="c_inst" unitRef="usd" decimals="-3">9000</us-gaap:Assets>
+  <acme:CustomMetric contextRef="c_dur" unitRef="usd" decimals="0">77</acme:CustomMetric>
+  <us-gaap:Goodwill contextRef="c_inst" unitRef="usd" decimals="0">100</us-gaap:Goodwill>
+</xbrli:xbrl>"#;
+
+    let rows = [
+        RowBuild {
+            key: "bs.cash",
+            label: "Cash",
+            period_kind: 1,
+            p1: "2026-12-31",
+            p2: "",
+            unit: "USD",
+            m: 100_000,
+            s: 2,
+            known_at: 42,
+        },
+        RowBuild {
+            key: "is.rev",
+            label: "Revenue",
+            period_kind: 2,
+            p1: "2026-01-01",
+            p2: "2026-12-31",
+            unit: "USD",
+            m: 500_400,
+            s: 2,
+            known_at: 42,
+        },
+        RowBuild {
+            key: "bs.assets",
+            label: "Assets",
+            period_kind: 1,
+            p1: "2026-12-31",
+            p2: "",
+            unit: "USD",
+            m: 960_000,
+            s: 2,
+            known_at: 42,
+        },
+        RowBuild {
+            key: "bs.debt",
+            label: "Long-term debt",
+            period_kind: 1,
+            p1: "2026-12-31",
+            p2: "",
+            unit: "USD",
+            m: 250_000,
+            s: 2,
+            known_at: 42,
+        },
+    ];
+    let rules = [
+        RuleBuild {
+            concept: "us-gaap:Cash",
+            unit: Some("USD"),
+            target_kind: 1,
+            terms: &[(1, "bs.cash")],
+        },
+        RuleBuild {
+            concept: "us-gaap:Revenues",
+            unit: Some("USD"),
+            target_kind: 1,
+            terms: &[(1, "is.rev")],
+        },
+        RuleBuild {
+            concept: "us-gaap:Assets",
+            unit: Some("USD"),
+            target_kind: 1,
+            terms: &[(1, "bs.assets")],
+        },
+        RuleBuild {
+            concept: "us-gaap:Goodwill",
+            unit: Some("USD"),
+            target_kind: 1,
+            terms: &[(1, "bs.goodwill")],
+        },
+    ];
+    let mk_facts = || {
+        vec![
+            FactBuild {
+                concept: "us-gaap:Cash",
+                ctx: "c_inst",
+                period_kind: 1,
+                p1: "2026-12-31",
+                p2: "",
+                unit: "USD",
+                filed_m: 100_000,
+                filed_s: 2,
+                dec_kind: 0,
+                dec_val: 0,
+                book: Some((100_000, 2)),
+                outcome_tag: 1,
+                delta: None,
+                missing_keys: &[],
+            },
+            FactBuild {
+                concept: "us-gaap:Revenues",
+                ctx: "c_dur",
+                period_kind: 2,
+                p1: "2026-01-01",
+                p2: "2026-12-31",
+                unit: "USD",
+                filed_m: 5_000,
+                filed_s: 0,
+                dec_kind: 1,
+                dec_val: -3,
+                book: Some((500_400, 2)),
+                outcome_tag: 2,
+                delta: Some((-400, 2)),
+                missing_keys: &[],
+            },
+            FactBuild {
+                concept: "us-gaap:Assets",
+                ctx: "c_inst",
+                period_kind: 1,
+                p1: "2026-12-31",
+                p2: "",
+                unit: "USD",
+                filed_m: 9_000,
+                filed_s: 0,
+                dec_kind: 1,
+                dec_val: -3,
+                book: Some((960_000, 2)),
+                outcome_tag: 3,
+                delta: Some((-60_000, 2)),
+                missing_keys: &[],
+            },
+            FactBuild {
+                concept: "acme:CustomMetric",
+                ctx: "c_dur",
+                period_kind: 2,
+                p1: "2026-01-01",
+                p2: "2026-12-31",
+                unit: "USD",
+                filed_m: 77,
+                filed_s: 0,
+                dec_kind: 1,
+                dec_val: 0,
+                book: None,
+                outcome_tag: 4,
+                delta: None,
+                missing_keys: &[],
+            },
+            FactBuild {
+                concept: "us-gaap:Goodwill",
+                ctx: "c_inst",
+                period_kind: 1,
+                p1: "2026-12-31",
+                p2: "",
+                unit: "USD",
+                filed_m: 100,
+                filed_s: 0,
+                dec_kind: 1,
+                dec_val: 0,
+                book: None,
+                outcome_tag: 5,
+                delta: None,
+                missing_keys: &["bs.goodwill"],
+            },
+        ]
+    };
+    let facts = mk_facts();
+    let (cert_bytes, cert_digest) = build_cert(&CertBuild {
+        format_tag: 1,
+        format_str: "xbrl_21_instance",
+        filing_bytes: xbrl_bytes,
+        embed_filing: true,
+        include_csv_layout: false,
+        known_ats: &[42],
+        facts: &facts,
+        rows: &rows,
+        missing_rows_indices: &[3],
+        rules: &rules,
+        counts: [5, 4, 1, 1, 1, 1, 1],
+    });
+    let cert_path = write(&dir, "xbrl.cert", &cert_bytes);
+    let out = run(&[
+        "filing-tieout",
+        cert_path.to_str().unwrap(),
+        "--expect",
+        &hex(&cert_digest),
+        "--json",
+    ]);
+    let json = success(&out);
+    assert!(
+        json.contains("\"verification_scope\":\"filing_bytes_and_arithmetic\""),
+        "{json}"
+    );
+    assert!(json.contains("\"filing_bytes_checked\":true"), "{json}");
+    assert!(json.contains("\"book_known_ats\":[42]"), "{json}");
+    assert!(json.contains("\"agrees\":1"), "{json}");
+    assert!(json.contains("\"agrees_after_rounding\":1"), "{json}");
+    assert!(json.contains("\"differs\":1"), "{json}");
+    assert!(json.contains("\"not_mapped\":1"), "{json}");
+    assert!(json.contains("\"no_certified_row\":1"), "{json}");
+    assert!(json.contains("\"missing_filed_rows\":1"), "{json}");
+
+    // 2. Arithmetic-only certificate discloses its scope honestly; `--require-filing-bytes`
+    //    refuses it (exit 8), while supplying `--filing <bytes>` upgrades verification to
+    //    `filing_bytes_and_arithmetic`.
+    let (arith_bytes, arith_digest) = build_cert(&CertBuild {
+        format_tag: 1,
+        format_str: "xbrl_21_instance",
+        filing_bytes: xbrl_bytes,
+        embed_filing: false,
+        include_csv_layout: false,
+        known_ats: &[42],
+        facts: &facts,
+        rows: &rows,
+        missing_rows_indices: &[3],
+        rules: &rules,
+        counts: [5, 4, 1, 1, 1, 1, 1],
+    });
+    let arith_path = write(&dir, "arith.cert", &arith_bytes);
+    let filing_path = write(&dir, "filing.xml", xbrl_bytes);
+    let arith_json = success(&run(&[
+        "filing-tieout",
+        arith_path.to_str().unwrap(),
+        "--expect",
+        &hex(&arith_digest),
+        "--json",
+    ]));
+    assert!(
+        arith_json.contains("\"verification_scope\":\"arithmetic_only\""),
+        "{arith_json}"
+    );
+    assert!(
+        arith_json.contains("\"filing_bytes_checked\":false"),
+        "{arith_json}"
+    );
+
+    let req_fail = run(&[
+        "filing-tieout",
+        arith_path.to_str().unwrap(),
+        "--require-filing-bytes",
+        "--json",
+    ]);
+    assert_eq!(req_fail.status.code(), Some(8));
+
+    let upgraded = success(&run(&[
+        "filing-tieout",
+        arith_path.to_str().unwrap(),
+        "--filing",
+        filing_path.to_str().unwrap(),
+        "--require-filing-bytes",
+        "--json",
+    ]));
+    assert!(
+        upgraded.contains("\"verification_scope\":\"filing_bytes_and_arithmetic\""),
+        "{upgraded}"
+    );
+    assert!(
+        upgraded.contains("\"filing_bytes_checked\":true"),
+        "{upgraded}"
+    );
+
+    // 3. Inline XBRL (`scale="3"`, `sign="-"`, `<ix:exclude>`) and declared CSV verify offline.
+    let ixbrl_bytes = br#"<html xmlns:ix="http://www.xbrl.org/2013/inlineXBRL" xmlns:xbrli="http://www.xbrl.org/2003/instance" xmlns:iso4217="http://www.xbrl.org/2003/iso4217"><ix:header><ix:resources><xbrli:context id="c1"><xbrli:entity><xbrli:identifier scheme="CIK">1</xbrli:identifier></xbrli:entity><xbrli:period><xbrli:startDate>2026-01-01</xbrli:startDate><xbrli:endDate>2026-12-31</xbrli:endDate></xbrli:period></xbrli:context><xbrli:unit id="u"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit></ix:resources></ix:header><body>(<ix:nonFraction name="acme:Loss" contextRef="c1" unitRef="u" decimals="-3" scale="3" sign="-"><span>1,250.5</span><ix:exclude> note 2</ix:exclude></ix:nonFraction>)</body></html>"#;
+    let ix_rows = [RowBuild {
+        key: "is.loss",
+        label: "Operating loss",
+        period_kind: 2,
+        p1: "2026-01-01",
+        p2: "2026-12-31",
+        unit: "USD",
+        m: -125_050_000,
+        s: 2,
+        known_at: 77,
+    }];
+    let ix_rules = [RuleBuild {
+        concept: "acme:Loss",
+        unit: Some("USD"),
+        target_kind: 1,
+        terms: &[(1, "is.loss")],
+    }];
+    let ix_facts = [FactBuild {
+        concept: "acme:Loss",
+        ctx: "c1",
+        period_kind: 2,
+        p1: "2026-01-01",
+        p2: "2026-12-31",
+        unit: "USD",
+        filed_m: -1_250_500,
+        filed_s: 0,
+        dec_kind: 1,
+        dec_val: -3,
+        book: Some((-125_050_000, 2)),
+        outcome_tag: 1,
+        delta: None,
+        missing_keys: &[],
+    }];
+    let (ix_cert, _) = build_cert(&CertBuild {
+        format_tag: 2,
+        format_str: "inline_xbrl",
+        filing_bytes: ixbrl_bytes,
+        embed_filing: true,
+        include_csv_layout: false,
+        known_ats: &[77],
+        facts: &ix_facts,
+        rows: &ix_rows,
+        missing_rows_indices: &[],
+        rules: &ix_rules,
+        counts: [1, 1, 1, 0, 0, 0, 0],
+    });
+    let ix_path = write(&dir, "ixbrl.cert", &ix_cert);
+    let ix_json = success(&run(&[
+        "filing-tieout",
+        ix_path.to_str().unwrap(),
+        "--json",
+    ]));
+    assert!(ix_json.contains("\"format\":\"inline_xbrl\""), "{ix_json}");
+    assert!(ix_json.contains("\"agrees\":1"), "{ix_json}");
+
+    let csv_bytes =
+        b"concept,period,unit,value,decimals\nus-gaap:Cash,2026-12-31,USD,1000.00,INF\n";
+    let csv_rows = [RowBuild {
+        key: "bs.cash",
+        label: "Cash",
+        period_kind: 1,
+        p1: "2026-12-31",
+        p2: "",
+        unit: "USD",
+        m: 100_000,
+        s: 2,
+        known_at: 88,
+    }];
+    let csv_rules = [RuleBuild {
+        concept: "us-gaap:Cash",
+        unit: Some("USD"),
+        target_kind: 1,
+        terms: &[(1, "bs.cash")],
+    }];
+    let csv_facts = [FactBuild {
+        concept: "us-gaap:Cash",
+        ctx: "csv_row_2",
+        period_kind: 1,
+        p1: "2026-12-31",
+        p2: "",
+        unit: "USD",
+        filed_m: 100_000,
+        filed_s: 2,
+        dec_kind: 0,
+        dec_val: 0,
+        book: Some((100_000, 2)),
+        outcome_tag: 1,
+        delta: None,
+        missing_keys: &[],
+    }];
+    let (csv_cert, _) = build_cert(&CertBuild {
+        format_tag: 3,
+        format_str: "csv_declared",
+        filing_bytes: csv_bytes,
+        embed_filing: true,
+        include_csv_layout: true,
+        known_ats: &[88],
+        facts: &csv_facts,
+        rows: &csv_rows,
+        missing_rows_indices: &[],
+        rules: &csv_rules,
+        counts: [1, 1, 1, 0, 0, 0, 0],
+    });
+    let csv_path = write(&dir, "csv.cert", &csv_cert);
+    let csv_json = success(&run(&[
+        "filing-tieout",
+        csv_path.to_str().unwrap(),
+        "--json",
+    ]));
+    assert!(
+        csv_json.contains("\"format\":\"csv_declared\""),
+        "{csv_json}"
+    );
+
+    // 4. Planted negatives: every tamper MUST fail with exit 8!
+    // 4a. One-digit tamper in the filing bytes supplied via `--filing`.
+    let tampered_xml = String::from_utf8(xbrl_bytes.to_vec())
+        .unwrap()
+        .replace(">1000.00<", ">1001.00<");
+    let tampered_xml_path = write(&dir, "tampered.xml", tampered_xml.as_bytes());
+    let fail_bytes = run(&[
+        "filing-tieout",
+        arith_path.to_str().unwrap(),
+        "--filing",
+        tampered_xml_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(fail_bytes.status.code(), Some(8));
+    assert!(
+        String::from_utf8_lossy(&fail_bytes.stdout).contains("filing_doc_commit"),
+        "{}",
+        String::from_utf8_lossy(&fail_bytes.stdout)
+    );
+
+    // 4b. Forged `Agrees` where Assets (9000 vs 9600 at decimals=-3) actually differs.
+    let mut forged_facts = mk_facts();
+    forged_facts[2].outcome_tag = 1;
+    forged_facts[2].delta = None;
+    let (forged_agree, _) = build_cert(&CertBuild {
+        format_tag: 1,
+        format_str: "xbrl_21_instance",
+        filing_bytes: xbrl_bytes,
+        embed_filing: true,
+        include_csv_layout: false,
+        known_ats: &[42],
+        facts: &forged_facts,
+        rows: &rows,
+        missing_rows_indices: &[3],
+        rules: &rules,
+        counts: [5, 4, 2, 1, 0, 1, 1],
+    });
+    let forged_agree_path = write(&dir, "forged-agree.cert", &forged_agree);
+    let fail_agree = run(&[
+        "filing-tieout",
+        forged_agree_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(fail_agree.status.code(), Some(8));
+    assert!(
+        String::from_utf8_lossy(&fail_agree.stdout).contains("tieout_arithmetic"),
+        "{}",
+        String::from_utf8_lossy(&fail_agree.stdout)
+    );
+
+    // 4c. Dropped `missing_filed_rows` (hiding omitted `bs.debt`).
+    let (dropped_row, _) = build_cert(&CertBuild {
+        format_tag: 1,
+        format_str: "xbrl_21_instance",
+        filing_bytes: xbrl_bytes,
+        embed_filing: true,
+        include_csv_layout: false,
+        known_ats: &[42],
+        facts: &facts,
+        rows: &rows,
+        missing_rows_indices: &[],
+        rules: &rules,
+        counts: [5, 4, 1, 1, 1, 1, 1],
+    });
+    let dropped_row_path = write(&dir, "dropped-row.cert", &dropped_row);
+    let fail_drop = run(&[
+        "filing-tieout",
+        dropped_row_path.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(fail_drop.status.code(), Some(8));
+    assert!(
+        String::from_utf8_lossy(&fail_drop.stdout).contains("tieout_coverage"),
+        "{}",
+        String::from_utf8_lossy(&fail_drop.stdout)
+    );
+
+    // 4d. Swapped period in claimed fact vs actual filing bytes.
+    let mut swapped_facts = mk_facts();
+    swapped_facts[0].p1 = "2025-12-31";
+    let (swapped_period, _) = build_cert(&CertBuild {
+        format_tag: 1,
+        format_str: "xbrl_21_instance",
+        filing_bytes: xbrl_bytes,
+        embed_filing: true,
+        include_csv_layout: false,
+        known_ats: &[42],
+        facts: &swapped_facts,
+        rows: &rows,
+        missing_rows_indices: &[3],
+        rules: &rules,
+        counts: [5, 4, 1, 1, 1, 1, 1],
+    });
+    let swapped_path = write(&dir, "swapped-period.cert", &swapped_period);
+    let fail_swap = run(&["filing-tieout", swapped_path.to_str().unwrap(), "--json"]);
+    assert_eq!(fail_swap.status.code(), Some(8));
+    assert!(
+        String::from_utf8_lossy(&fail_swap.stdout).contains("filing_bytes_replay"),
+        "{}",
+        String::from_utf8_lossy(&fail_swap.stdout)
+    );
+
+    // 4e. Wrong `--expect` certificate digest.
+    let fail_expect = run(&[
+        "filing-tieout",
+        cert_path.to_str().unwrap(),
+        "--expect",
+        &hex(&[0xFF; 32]),
+        "--json",
+    ]);
+    assert_eq!(fail_expect.status.code(), Some(8));
+    assert!(
+        String::from_utf8_lossy(&fail_expect.stdout).contains("expected_certificate_digest"),
+        "{}",
+        String::from_utf8_lossy(&fail_expect.stdout)
+    );
+}

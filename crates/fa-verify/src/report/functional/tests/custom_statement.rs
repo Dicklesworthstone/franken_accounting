@@ -457,6 +457,7 @@ fn pack(
         substrate_chain_commitment: [0; 32],
         witness_policy_oid: None,
         time_evidence_oid: None,
+        totals_index_root: None,
         body_digest: [0; 32],
         oid: [0; 32],
         signed_by: vec![],

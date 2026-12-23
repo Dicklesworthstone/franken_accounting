@@ -21,6 +21,11 @@ use std::collections::{BTreeMap, BTreeSet};
 const MAX_TICK_UTC_NS: u64 = 9_223_372_036_854_775_807;
 const MAX_TICK_KEY_BYTES: usize = 64;
 
+/// Entry extensions that describe an entry and change nothing it posts:
+/// 6 source event, 32 rule inputs, 33 due date, 48 document. Every other tag
+/// computes or moves something and needs a rule of its own.
+pub(super) const DESCRIPTIVE_EXTENSIONS: [u16; 4] = [6, 32, 33, 48];
+
 pub(super) struct EntryInfo<'a> {
     pub schema: Option<(u16, &'a [u8])>,
     pub time_tick: Option<super::temporal::TimeObservation>,
@@ -131,7 +136,8 @@ fn period_creation_identity(book: &[u8; 16], body: &[u8]) -> Result<u128, Report
 pub(super) struct EntrySourceShape {
     pub lifecycle_free: bool,
     pub aggregate_basis: bool,
-    pub extension_free: bool,
+    /// Every extension is one of [`DESCRIPTIVE_EXTENSIONS`].
+    pub descriptive_only: bool,
     pub valuation_adjustment: bool,
 }
 
@@ -250,7 +256,7 @@ fn entry_info_with_shape<'a>(
                 source: probe.u8("control.source")?,
                 monotonic_ok: probe.present("control.monotonic_ok")?,
             };
-            if tick.source > 2 || tick.observed_utc_ns > MAX_TICK_UTC_NS {
+            if tick.source > 3 || tick.observed_utc_ns > MAX_TICK_UTC_NS {
                 return Err(failed(
                     "time_history",
                     "TimeTick source or observed UTC nanoseconds exceeds its registered bound",
@@ -363,13 +369,11 @@ fn entry_info_with_shape<'a>(
                 "principal-key control must be a nonmonetary trunk control without a period",
             ));
         }
-        let (book_id, principal, key_id) = match kind {
-            KeyControlKind::Registration => {
-                KeyGeneration::decode(body).map(|key| (key.book_id, key.principal, key.key_id()))
-            }
-            KeyControlKind::Retirement => {
-                KeyRetirement::decode(body).map(|key| (key.book_id, key.principal, key.key_id))
-            }
+        let (book_id, principal, key_id, slot) = match kind {
+            KeyControlKind::Registration => KeyGeneration::decode(body)
+                .map(|key| (key.book_id, key.principal, key.key_id(), key.entry_vid())),
+            KeyControlKind::Retirement => KeyRetirement::decode(body)
+                .map(|key| (key.book_id, key.principal, key.key_id, key.entry_vid())),
         }
         .map_err(|error| {
             failed(
@@ -387,7 +391,7 @@ fn entry_info_with_shape<'a>(
                 "principal-key control has an unrelated book or control origin",
             ));
         }
-        Some(principal)
+        Some((principal, slot))
     } else {
         None
     };
@@ -493,7 +497,7 @@ fn entry_info_with_shape<'a>(
     }
     skip_origin(&mut r)?;
     let principal = r.u128("entry.principal")?;
-    if let Some(expected_principal) = principal_key_checked
+    if let Some((expected_principal, _)) = principal_key_checked
         && expected_principal != principal
     {
         return Err(failed(
@@ -579,11 +583,10 @@ fn entry_info_with_shape<'a>(
     let mut external_subledger = None;
     let mut cash_policy_body = false;
     let mut aggregate_basis = false;
-    let mut extension_free = true;
+    let mut descriptive_only = true;
     let mut valuation_adjustment = false;
     if minor >= 1 {
         let n = r.count(MAX_ENVELOPE_LIST, 6, "entry.extensions")?;
-        extension_free = n == 0;
         let mut previous = None;
         for _ in 0..n {
             let tag = r.u16("extension.tag")?;
@@ -598,6 +601,7 @@ fn entry_info_with_shape<'a>(
             // Intrinsic close, revaluation, prior-period adjustment,
             // allocated carrying, lot disposal and asset-charge sources.
             aggregate_basis |= matches!(tag, 12 | 16 | 36 | 37 | 38 | 39);
+            descriptive_only &= DESCRIPTIVE_EXTENSIONS.contains(&tag);
             valuation_adjustment |= tag == 34;
             if tag == 12 {
                 if envelope.class != 8
@@ -692,11 +696,10 @@ fn entry_info_with_shape<'a>(
                     || envelope.class != 4 && origin != 0
                     || has_control
                     || has_pending
-                    || has_base_totals
                 {
                     return Err(failed(
                         "intercompany_pairs",
-                        "native pairs require schema minor 12 and an Original/Adjusting Intent or exact Reversal, without control, pending or FX effects",
+                        "intercompany pairs require schema minor 12 and an Original/Adjusting Intent or exact Reversal, without control or pending effects",
                     ));
                 }
                 intercompany::validate(proposal, bytes)?;
@@ -794,6 +797,10 @@ fn entry_info_with_shape<'a>(
             Some((13, body)) => (period_creation_identity(&envelope.book_id, body)?, None),
             _ => (key_identity, None),
         },
+        18 => (
+            principal_key_checked.map_or(key_identity, |(_, slot)| slot),
+            None,
+        ),
         _ => (key_identity, None),
     };
     if let Some(occurrence) = recurring {
@@ -802,7 +809,7 @@ fn entry_info_with_shape<'a>(
     if let Some(shape) = source_shape {
         shape.lifecycle_free = !has_control && !has_pending && supersession.is_empty();
         shape.aggregate_basis = aggregate_basis;
-        shape.extension_free = extension_free;
+        shape.descriptive_only = descriptive_only;
         shape.valuation_adjustment = valuation_adjustment;
     }
     Ok(EntryInfo {
@@ -1523,10 +1530,11 @@ impl Schema {
                 );
             }
             // Existing REA controls, role/closing/FX declarations,
-            // dimension values (17), requirements (18) and closes (19), and
-            // Canon rule versions (20) change neither the immutable account
-            // labels nor period boundaries.
-            5..=12 | 14 | 16..=20 => return Ok(()),
+            // dimension values (17), requirements (18) and closes (19),
+            // Canon rule versions (20), deposit profiles (23), account limits
+            // (33) and rule runs without an entry (34) change neither the
+            // immutable account labels nor period boundaries.
+            5..=12 | 14 | 16..=20 | 23 | 33 | 34 => return Ok(()),
             _ => {
                 return Err(failed(
                     "schema_history",

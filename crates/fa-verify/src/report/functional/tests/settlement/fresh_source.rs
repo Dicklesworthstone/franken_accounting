@@ -232,23 +232,35 @@ fn fresh_relief_cannot_reprice_exceed_capacity_or_run_backwards() {
 }
 
 #[test]
-fn fresh_sources_have_no_extensions_or_outgoing_application_dependencies() {
+fn fresh_sources_have_no_effect_extensions_or_outgoing_application_dependencies() {
     let (records, rates, source) = atomic_history(b"plain-fresh-source");
     let mut proposal = source.bytes[..source.len].to_vec();
     proposal[2..4].copy_from_slice(&1u16.to_le_bytes());
-    let mut w = Writer::default();
-    w.fixed(&proposal).count(1).u16(6).bytes(&[0; 48]);
-    let extended = finish(w, 6);
-    let mut with_extension = records.clone();
-    with_extension[3] = extended.clone();
-    with_extension.push(payment(
-        6,
-        20,
-        b"extended-source-payment",
-        &component(&extended, 0, "1100", true, 4, 6, 8),
-        &rates[1],
-    ));
-    refused(with_extension, &rates);
+    // An invoice may name its event (6) or its document (48) and be paid in
+    // the same publication; one that also reverses itself (2) may not. The
+    // three records differ in nothing but the tag.
+    for (tag, admitted) in [(6, true), (48, true), (2, false)] {
+        let mut w = Writer::default();
+        w.fixed(&proposal).count(1).u16(tag).bytes(&[0; 48]);
+        let extended = finish(w, 6);
+        let mut with_extension = records.clone();
+        with_extension[3] = extended.clone();
+        with_extension.push(payment(
+            6,
+            20,
+            b"extended-source-payment",
+            &component(&extended, 0, "1100", true, 4, 6, 8),
+            &rates[1],
+        ));
+        if admitted {
+            order_publications(&mut with_extension);
+            let paid = replay_settlements(&with_extension, &rates).unwrap();
+            assert_eq!(totals(&paid, "1100"), (15, 6), "extension {tag}");
+            assert_eq!(totals(&paid, "1000"), (8, 0), "extension {tag}");
+        } else {
+            refused(with_extension, &rates);
+        }
+    }
 
     let mut applying_source = vec![leg("1100", true, 1, 10, 15), leg("4000", false, 1, 10, 15)];
     applying_source[0].applications.push(Application {

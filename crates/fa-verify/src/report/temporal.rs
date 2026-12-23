@@ -30,12 +30,23 @@ pub struct VerifiedInstantSelection {
 
 impl VerifiedInstantSelection {
     pub fn source_grade(&self) -> &'static str {
-        if self.lower.source != 0 || self.upper.is_some_and(|tick| tick.source != 0) {
-            "unsupported_source"
-        } else if self.lower.monotonic_ok && self.upper.is_none_or(|tick| tick.monotonic_ok) {
-            "corroborated_daemon_clock"
-        } else {
-            "uncorroborated_daemon_clock"
+        let sources = [Some(self.lower.source), self.upper.map(|tick| tick.source)];
+        if sources
+            .iter()
+            .flatten()
+            .any(|source| !matches!(source, 0 | 3))
+        {
+            return "unsupported_source";
+        }
+        let corroborated =
+            self.lower.monotonic_ok && self.upper.is_none_or(|tick| tick.monotonic_ok);
+        // A command corroborates only its own two samples, so a bracket with
+        // one of its ticks is graded as a command's.
+        match (sources.contains(&Some(3)), corroborated) {
+            (false, true) => "corroborated_daemon_clock",
+            (false, false) => "uncorroborated_daemon_clock",
+            (true, true) => "corroborated_command_clock",
+            (true, false) => "uncorroborated_command_clock",
         }
     }
 
@@ -149,7 +160,7 @@ pub(super) fn verify(
     let mut lower = None;
     let mut upper = None;
     for (tick, identity) in active {
-        if tick.source != 0 {
+        if !matches!(tick.source, 0 | 3) {
             return Err(failed("time_history", "unsupported TimeEvidence source"));
         }
         if previous.is_some_and(|prior| {

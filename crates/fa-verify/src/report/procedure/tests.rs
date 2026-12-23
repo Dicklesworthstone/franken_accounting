@@ -307,6 +307,14 @@ fn balance_screen_questions_reject_unsupported_laws_parameters_and_handles() {
     }
 }
 
+pub(super) fn sample_registry() -> Registry {
+    registry()
+}
+
+pub(super) fn control_entry(identity: u128, class: u16) -> Entry {
+    entry(identity, class, Vec::new())
+}
+
 fn registry() -> Registry {
     Registry {
         unit_scales: BTreeMap::from([(1, 2), (2, 0)]),
@@ -825,9 +833,30 @@ fn invalid_lineage_unknown_units_and_overflow_cannot_produce_a_result() {
 fn decision_card_changes_at_the_total_entry_population_threshold() {
     // Controls affect the decision population without creating monetary
     // work or findings. This distinguishes it from the live-leg population.
+    // Under FADC v2 (fa-r8zg.20), uncalibrated runs at 99, 100, and 101 NEVER
+    // claim `split_conformal_calibrated`; retained FADC v1 replay still
+    // reproduces historical v1 cards byte-for-byte.
     let controls = |n| (0..n).map(|id| entry(id, 17, Vec::new())).collect();
-    let (small, _) = recompute([1; 16], 9, ROUND_TWO, controls(99), &registry()).unwrap();
-    let (large, _) = recompute([1; 16], 9, ROUND_TWO, controls(100), &registry()).unwrap();
+    for n in [99u64, 100, 101] {
+        let (v2, _) =
+            recompute([1; 16], 9, ROUND_TWO, controls(u128::from(n)), &registry()).unwrap();
+        assert_eq!(v2.population, n);
+        assert_eq!(&v2.decision_card[..6], b"FADC\x02\x00");
+        assert!(
+            !v2.decision_card
+                .windows(b"split_conformal_calibrated".len())
+                .any(|w| w == b"split_conformal_calibrated"),
+            "FADC v2 uncalibrated card must never claim split_conformal_calibrated at n={n}"
+        );
+        // Ends with reason=Uncalibrated (7) and cited_threshold_card=None (0).
+        assert_eq!(&v2.decision_card[v2.decision_card.len() - 2..], &[7u8, 0u8]);
+    }
+
+    // Retained FADC v1 replay still reproduces historical v1 bytes at 99 vs 100.
+    let (small, _) =
+        recompute_version_v1([1; 16], 9, 1, None, ROUND_TWO, controls(99), &registry()).unwrap();
+    let (large, _) =
+        recompute_version_v1([1; 16], 9, 1, None, ROUND_TWO, controls(100), &registry()).unwrap();
     assert_eq!(
         (small.live_entries, large.live_legs, large.findings.len()),
         (0, 0, 0)
@@ -846,6 +875,93 @@ fn decision_card_changes_at_the_total_entry_population_threshold() {
     assert_eq!(large.decision_card[suffix], 6);
     assert_eq!(&large.decision_card[suffix + 5..], action);
     assert_ne!(small.decision_card_digest, large.decision_card_digest);
+}
+
+pub(in crate::report) fn verify_forged_calibration_claim_is_rejected_offline() {
+    let controls = |n| (0..n).map(|id| entry(id, 17, Vec::new())).collect();
+    let reg = registry();
+
+    // 1. Honest uncalibrated FADC v2 output at population 100 verifies cleanly.
+    let (honest_v2, v2_output) =
+        recompute_version([1; 16], 9, 2, None, ROUND_TWO, controls(100), &reg).unwrap();
+    let req_v2 = Certificate {
+        source: &[],
+        registry_digest: [0; 32],
+        output: &v2_output,
+        digest: [0; 32],
+        parameters: ROUND_TWO,
+        version: 2,
+        book: [1; 16],
+        known_at: 9,
+        effective_through: None,
+    };
+    let (verified_v2, _) = replay(&req_v2, [1; 16], 9, controls(100), &reg)
+        .expect("honest uncalibrated FADC v2 output must verify");
+    assert_eq!(verified_v2.decision_card, honest_v2.decision_card);
+
+    // 2. Retained historical FADC v1 output at population 100 still verifies unchanged.
+    let (_, v1_output) =
+        recompute_version_v1([1; 16], 9, 2, None, ROUND_TWO, controls(100), &reg).unwrap();
+    let req_v1 = Certificate {
+        source: &[],
+        registry_digest: [0; 32],
+        output: &v1_output,
+        digest: [0; 32],
+        parameters: ROUND_TWO,
+        version: 2,
+        book: [1; 16],
+        known_at: 9,
+        effective_through: None,
+    };
+    replay(&req_v1, [1; 16], 9, controls(100), &reg)
+        .expect("retained historical FADC v1 output must keep verifying byte-for-byte");
+
+    // 3. Forged FADC v2 card claiming `split_conformal_calibrated` (both with None
+    //    and with a fabricated cited card digest) is rejected offline as `procedure_calibration`.
+    let (_, prefix) = recompute_with_intercompany(
+        [1; 16],
+        9,
+        2,
+        None,
+        ROUND_TWO,
+        controls(100),
+        &reg,
+        None,
+        None,
+    )
+    .unwrap();
+    for cited in [None, Some([0xABu8; 32])] {
+        let mut forged_card = decision_card_v1(&reg.policy_oid, ROUND_TWO, 2, 100);
+        // Flip FADC version header from 1 to 2 and append cited_threshold_card option.
+        forged_card[4] = 2;
+        forged_card[5] = 0;
+        match cited {
+            None => forged_card.push(0),
+            Some(d) => {
+                forged_card.push(1);
+                forged_card.extend_from_slice(&d);
+            }
+        }
+        let forged_digest = framed_hash(b"fa:decision-card:v1", &forged_card);
+        let mut forged_output = Writer {
+            buf: prefix.clone(),
+        };
+        forged_output.bytes(&forged_card).fixed(&forged_digest);
+        let req_forged = Certificate {
+            source: &[],
+            registry_digest: [0; 32],
+            output: &forged_output.buf,
+            digest: [0; 32],
+            parameters: ROUND_TWO,
+            version: 2,
+            book: [1; 16],
+            known_at: 9,
+            effective_through: None,
+        };
+        let err = replay(&req_forged, [1; 16], 9, controls(100), &reg)
+            .expect_err("forged split_conformal_calibrated FADC v2 card must be rejected");
+        assert_eq!(err.predicate, "procedure_calibration", "{err:?}");
+    }
 }
 
 fn timing_entry(identity: u128, effective: i32, end: i32) -> Entry {

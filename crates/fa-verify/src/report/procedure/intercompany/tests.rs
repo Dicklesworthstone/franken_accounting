@@ -370,7 +370,7 @@ fn original_ordinals_define_the_complete_native_citation_order_and_bytes() {
     definitions
         .account_roles
         .insert(11, ["intercompany".into()].into());
-    let (verified, output) = recompute_with_intercompany(
+    let (mut verified, output) = recompute_with_intercompany(
         [1; 16],
         1,
         3,
@@ -379,6 +379,7 @@ fn original_ordinals_define_the_complete_native_citation_order_and_bytes() {
         entries.clone(),
         &definitions,
         Some(&ctx),
+        None,
     )
     .unwrap();
     assert_eq!(
@@ -439,10 +440,21 @@ fn original_ordinals_define_the_complete_native_citation_order_and_bytes() {
         verified.findings[0].narrative.as_bytes()
     );
     r.finish("finding").unwrap();
+    let card = super::super::decision_card_v1(
+        &definitions.policy_oid,
+        verified.parameters,
+        verified.version,
+        verified.population,
+    );
+    let card_digest = super::super::framed_hash(b"fa:decision-card:v1", &card);
+    let mut full_output = Writer { buf: output };
+    full_output.bytes(&card).fixed(&card_digest);
+    verified.decision_card = card;
+    verified.decision_card_digest = card_digest;
     let request = Certificate {
         source: &[],
         registry_digest: [0; 32],
-        output: &output,
+        output: &full_output.buf,
         digest: [0; 32],
         parameters: VerifiedProcedureParameters::IntercompanyCoverage,
         version: 3,
@@ -456,7 +468,7 @@ fn original_ordinals_define_the_complete_native_citation_order_and_bytes() {
             .0,
         verified
     );
-    let mut damaged = output.clone();
+    let mut damaged = full_output.buf.clone();
     let last = damaged.len() - 1;
     damaged[last] ^= 1;
     let forged = Certificate {

@@ -8,10 +8,135 @@ use super::super::{ReportError, failed, metadata, registry, text};
 use super::{BookParameters, add, framed_hash};
 use crate::codec::Reader;
 use crate::envelope::{
-    KIND_IMPORT_RECEIPT, LeafEnvelope, Leg, LegDetails, MAX_ENVELOPE_LIST, proposal_after_legs,
-    proposal_leg_details, skip_control,
+    KIND_IMPORT_RECEIPT, LeafEnvelope, Leg, LegDetails, MAX_ENVELOPE_LIST, MAX_RECORD_BYTES,
+    proposal_after_legs, proposal_leg_details, skip_control, skip_erasable,
 };
 use std::collections::{BTreeMap, BTreeSet};
+
+const FX_CARRYING_TRANSFER_EXTENSION: u16 = 45;
+
+/// Extract extension 45 (`fa:fx-carrying-transfer:v1`) directly from an
+/// authenticated entry proposal without duplicating `EntryInfo` fields.
+fn carrying_transfer_extension(proposal: &[u8]) -> Result<Option<&[u8]>, ReportError> {
+    let mut header = Reader::new(proposal);
+    header.u16("entry.major")?;
+    let minor = header.u16("entry.minor")?;
+    if minor < 1 {
+        return Ok(None);
+    }
+    let mut r = proposal_after_legs(proposal)?;
+    if r.present("entry.control")? {
+        skip_control(&mut r)?;
+    }
+    let n = r.count(MAX_ENVELOPE_LIST, 36, "entry.unit_totals")?;
+    for _ in 0..n {
+        r.fixed::<36>("entry.unit_total")?;
+    }
+    if r.present("entry.base_totals")? {
+        r.u32("base_totals.unit")?;
+        r.i128("base_totals.debits")?;
+        r.i128("base_totals.credits")?;
+        r.fixed::<32>("base_totals.law")?;
+        let rn = r.count(MAX_RATES, 32, "base_totals.rates")?;
+        for _ in 0..rn {
+            r.fixed::<32>("base_totals.rate")?;
+        }
+        if r.present("base_totals.residual")? {
+            r.u16("residual.ordinal")?;
+            r.u32("residual.unit")?;
+            r.i128("residual.amount")?;
+        }
+    }
+    r.bytes(1024, "entry.idempotency_key")?;
+    match r.u8("origin.tag")? {
+        0 => {
+            r.fixed::<32>("origin.intent_oid")?;
+            r.u16("origin.intent_kind")?;
+        }
+        1 => {
+            r.fixed::<32>("origin.rule_version_oid")?;
+            r.fixed::<32>("origin.event_oid")?;
+            r.fixed::<32>("origin.inputs_digest")?;
+        }
+        2 => {
+            r.fixed::<32>("origin.source_oid")?;
+            r.bytes(256, "origin.source_record_id")?;
+            r.i64("origin.original_recorded_at_ns")?;
+            r.bytes(128, "origin.source_system")?;
+        }
+        3 => {
+            r.u16("origin.control_kind")?;
+            r.fixed::<32>("origin.spec_body_digest")?;
+        }
+        _ => return Err(failed("entry_identity", "unknown entry origin tag")),
+    }
+    r.u128("entry.principal")?;
+    if r.present("entry.session")? {
+        r.u128("entry.session")?;
+    }
+    let ev_n = r.count(MAX_ENVELOPE_LIST, 65, "entry.evidence")?;
+    for _ in 0..ev_n {
+        r.fixed::<32>("evidence.document_oid")?;
+        r.fixed::<32>("evidence.doc_commit")?;
+        r.u8("evidence.role")?;
+    }
+    let sup_n = r.count(MAX_ENVELOPE_LIST, 51, "entry.supersession")?;
+    for _ in 0..sup_n {
+        r.u128("supersession.target")?;
+        r.fixed::<32>("supersession.digest")?;
+        r.u8("supersession.kind")?;
+        r.u16("supersession.reason")?;
+    }
+    if r.present("entry.pending")? {
+        if r.present("pending.timeout")? {
+            r.u64("pending.timeout")?;
+        }
+        if r.present("pending.resolution")? {
+            r.u128("pending.target")?;
+            r.fixed::<32>("pending.digest")?;
+        }
+        if r.present("pending.disposition")? {
+            match r.u8("pending.disposition")? {
+                1 => {}
+                2 => {
+                    r.u64("pending.expiry")?;
+                }
+                3 => {
+                    let pn = r.count(MAX_ENVELOPE_LIST, 2, "pending.posted_ordinals")?;
+                    for _ in 0..pn {
+                        r.u16("pending.ordinal")?;
+                    }
+                }
+                _ => return Err(failed("pending_resolution", "unknown pending disposition")),
+            }
+        }
+    }
+    for field in ["entry.external_ids", "entry.tags"] {
+        let kn = r.count(if field == "entry.tags" { 32 } else { 256 }, 65, field)?;
+        for _ in 0..kn {
+            r.bytes(64, "entry.key")?;
+            skip_erasable(&mut r, "entry.value")?;
+        }
+    }
+    let ext_n = r.count(MAX_ENVELOPE_LIST, 6, "entry.extensions")?;
+    let mut prev = None;
+    let mut found = None;
+    for _ in 0..ext_n {
+        let tag = r.u16("extension.tag")?;
+        let bytes = r.bytes(MAX_RECORD_BYTES, "extension.body")?;
+        if prev.is_some_and(|last| last >= tag) {
+            return Err(failed(
+                "entry_identity",
+                "extensions are not strictly ordered",
+            ));
+        }
+        prev = Some(tag);
+        if tag == FX_CARRYING_TRANSFER_EXTENSION {
+            found = Some(bytes);
+        }
+    }
+    Ok(found)
+}
 
 pub(in crate::report) const MAX_RATES: usize = 4096;
 pub(in crate::report) const MAX_RATE_BYTES: usize = 4096;
@@ -279,17 +404,56 @@ struct ParsedEntry {
     details: Vec<LegDetails>,
     base: Option<BaseTotals>,
     entities: Vec<Option<String>>,
-    amounts: Vec<i128>,
+    amounts: Vec<Option<i128>>,
 }
+impl ParsedEntry {
+    /// The leg's amount in the book's currency. A quantity has none, so a
+    /// law that needs its value refuses the entry.
+    fn value(&self, ordinal: usize) -> Result<i128, ReportError> {
+        self.amounts.get(ordinal).copied().flatten().ok_or_else(|| {
+            failed(
+                "functional_valuation",
+                "a quantity leg has no amount in the book's currency",
+            )
+        })
+    }
+    fn values(&self, range: std::ops::Range<usize>) -> Result<Vec<i128>, ReportError> {
+        range.map(|ordinal| self.value(ordinal)).collect()
+    }
+}
+/// Each leg's amount in the book's currency, or `None` for a quantity such
+/// as hours or shares: it is not money and stays out of every money total.
 pub(super) struct CheckedEntry {
     pub entities: Vec<Option<String>>,
-    pub amounts: Vec<i128>,
+    pub amounts: Vec<Option<i128>>,
+}
+/// Whether the balance law leaves this leg out: a one-sided quantity on a
+/// Statistical account, in a class that may post one (`FA-INV-01.memo`).
+fn stands_alone(
+    leg: &Leg,
+    unit: registry::FunctionalUnit,
+    class: u16,
+    schema: &metadata::Schema,
+) -> bool {
+    const STATISTICAL: u8 = 7;
+    const ORIGINAL: u16 = 1;
+    const REVERSAL: u16 = 4;
+    const ADJUSTING: u16 = 7;
+    const MIGRATION: u16 = 12;
+    unit.single_sided
+        && matches!(class, ORIGINAL | REVERSAL | ADJUSTING | MIGRATION)
+        && schema
+            .accounts
+            .get(&leg.account)
+            .is_some_and(|account| account.account_type == STATISTICAL)
 }
 fn parsed_entry(
     proposal: &[u8],
     legs: &[Leg],
+    class: u16,
     spec: &BookParameters,
     registry: &registry::FunctionalRegistry,
+    schema: &metadata::Schema,
 ) -> Result<ParsedEntry, ReportError> {
     let details = proposal_leg_details(proposal)?;
     let base = base_totals(proposal)?;
@@ -316,45 +480,59 @@ fn parsed_entry(
     let mut functional: BTreeMap<Option<String>, (i128, i128)> = BTreeMap::new();
     let mut totals = (0i128, 0i128);
     for (leg, detail) in legs.iter().zip(&details) {
-        if leg.mantissa <= 0 || !registry.units.contains_key(&leg.unit) {
+        let Some(&unit) = registry.units.get(&leg.unit).filter(|_| leg.mantissa > 0) else {
             return Err(failed(
                 "functional_valuation",
                 "native amount must be positive and registered",
             ));
-        }
+        };
         let entity = spec.entity(&detail.dimensions)?;
         let value = match (&base, detail.base_amount) {
-            (None, None) if leg.unit == spec.base => leg.mantissa,
+            (None, None) if leg.unit == spec.base => Some(leg.mantissa),
+            (None, None) if !unit.currency => None,
             (Some(_), Some((unit, amount)))
                 if unit == spec.base
                     && (amount > 0
                         || amount == 0
                             && base.as_ref().is_some_and(|claim| {
-                                [law_oid(4), law_oid(8), law_oid(10), law_oid(11)]
-                                    .contains(&claim.law)
+                                [
+                                    law_oid(4),
+                                    law_oid(8),
+                                    law_oid(10),
+                                    law_oid(11),
+                                    law_oid(12),
+                                ]
+                                .contains(&claim.law)
                             })
                             && leg.unit != spec.base)
                     && (leg.unit != spec.base || amount == leg.mantissa) =>
             {
-                amount
+                Some(amount)
             }
             _ => {
                 return Err(failed(
                     "functional_valuation",
-                    "foreign legs require a complete claim; only carrying relief/closing may be zero and base-unit legs stay at par",
+                    "foreign-currency legs require a complete claim; only carrying relief/closing may be zero and base-unit legs stay at par",
                 ));
             }
         };
-        let native_sum = native.entry((entity.clone(), leg.unit)).or_default();
-        let base_sum = functional.entry(entity.clone()).or_default();
-        if leg.debit {
-            native_sum.0 = add(native_sum.0, leg.mantissa)?;
-            base_sum.0 = add(base_sum.0, value)?;
-            totals.0 = add(totals.0, value)?;
-        } else {
-            native_sum.1 = add(native_sum.1, leg.mantissa)?;
-            base_sum.1 = add(base_sum.1, value)?;
-            totals.1 = add(totals.1, value)?;
+        if !stands_alone(leg, unit, class, schema) {
+            let native_sum = native.entry((entity.clone(), leg.unit)).or_default();
+            if leg.debit {
+                native_sum.0 = add(native_sum.0, leg.mantissa)?;
+            } else {
+                native_sum.1 = add(native_sum.1, leg.mantissa)?;
+            }
+        }
+        if let Some(money) = value {
+            let base_sum = functional.entry(entity.clone()).or_default();
+            if leg.debit {
+                base_sum.0 = add(base_sum.0, money)?;
+                totals.0 = add(totals.0, money)?;
+            } else {
+                base_sum.1 = add(base_sum.1, money)?;
+                totals.1 = add(totals.1, money)?;
+            }
         }
         entities.push(entity);
         amounts.push(value);
@@ -501,7 +679,7 @@ fn compute(
         expected[target] = add(expected[target], difference)?;
         residual = Some((target as u16, base_unit, difference));
     }
-    if expected != entry.amounts || residual != claim.residual {
+    if expected != entry.values(0..legs.len())? || residual != claim.residual {
         return Err(failed(
             "functional_valuation",
             "recorded base amounts or designated residual differ from exact independent conversion",
@@ -539,6 +717,7 @@ pub(super) fn verify_history(
         rates.insert(*oid, rate(*oid, bytes, &spec.book, spec.base, registry)?);
     }
     let mut parsed = BTreeMap::new();
+    let mut carrying_transfers: BTreeMap<usize, &[u8]> = BTreeMap::new();
     let mut first_use: BTreeMap<[u8; 32], u64> = BTreeMap::new();
     let mut settlement_use: BTreeMap<[u8; 32], u64> = BTreeMap::new();
     let mut by_digest = BTreeMap::new();
@@ -556,8 +735,10 @@ pub(super) fn verify_history(
         let entry = parsed_entry(
             &records[index].1[..records[index].0],
             &legs[index],
+            envelope.class,
             spec,
             registry,
+            schema,
         )?;
         if info.fx_settlement_basis.is_some()
             && entry
@@ -598,11 +779,13 @@ pub(super) fn verify_history(
                 law_oid(9),
                 law_oid(10),
                 law_oid(11),
+                law_oid(12),
             ]
             .contains(&claim.law)
                 || claim.law == law_oid(11) && !registry.spot_carrying
                 || claim.law == law_oid(9) && !registry.item_revaluation
                 || claim.law == law_oid(10) && !registry.allocated_carrying
+                || claim.law == law_oid(12) && !registry.carrying_transfer
             {
                 return Err(failed(
                     "supported_report",
@@ -627,7 +810,40 @@ pub(super) fn verify_history(
                     "allocated settlement requires its complete release basis on Original, Adjusting or an exact Reversal",
                 ));
             }
-            if claim.rates.is_empty() && claim.law != law_oid(8) {
+            if claim.law == law_oid(12)
+                && (!matches!(envelope.class, 4 | 6)
+                    || !claim.rates.is_empty()
+                    || claim.residual.is_some())
+            {
+                return Err(failed(
+                    "functional_carrying",
+                    "CarryingTransfer belongs only to Reclassification or its exact Reversal without Rate documents or residuals",
+                ));
+            }
+        }
+        let ct_ext = carrying_transfer_extension(&records[index].1[..records[index].0])?;
+        let is_law_12 = entry
+            .base
+            .as_ref()
+            .is_some_and(|claim| claim.law == law_oid(12));
+        if is_law_12 {
+            let Some(raw) = ct_ext else {
+                return Err(failed(
+                    "functional_carrying",
+                    "CarryingTransfer (law 12) requires its fa:fx-carrying-transfer:v1 extension",
+                ));
+            };
+            carrying_transfers.insert(index, raw);
+        } else if ct_ext.is_some() {
+            return Err(failed(
+                "functional_carrying",
+                "fa:fx-carrying-transfer:v1 extension requires CarryingTransfer (law 12)",
+            ));
+        }
+        if let Some(claim) = &entry.base {
+            if claim.rates.is_empty()
+                && !matches!(claim.law, l if l == law_oid(8) || l == law_oid(12))
+            {
                 return Err(failed("functional_rates", "FX claim has no Rate evidence"));
             }
             for oid in &claim.rates {
@@ -734,6 +950,7 @@ pub(super) fn verify_history(
                 || entry.base != original.base
                 || infos[&index].fx_settlement_basis != infos[&target].fx_settlement_basis
                 || infos[&index].fx_settlement_terms != infos[&target].fx_settlement_terms
+                || carrying_transfers.get(&index) != carrying_transfers.get(&target)
             {
                 return Err(failed(
                     "functional_reversal",
@@ -770,7 +987,15 @@ pub(super) fn verify_history(
             }
             parents.insert(index, target);
         } else if entry.base.as_ref().is_some_and(|claim| {
-            ![law_oid(4), law_oid(2), law_oid(8), law_oid(9), law_oid(10)].contains(&claim.law)
+            ![
+                law_oid(4),
+                law_oid(2),
+                law_oid(8),
+                law_oid(9),
+                law_oid(10),
+                law_oid(12),
+            ]
+            .contains(&claim.law)
         }) {
             let (_, period_end) = schema.bounds(std::slice::from_ref(&period))?;
             compute(
@@ -822,6 +1047,7 @@ pub(super) fn verify_history(
         &parents,
         migration_activations,
         &revaluations,
+        &carrying_transfers,
     )?;
     closing::verify(
         spec,

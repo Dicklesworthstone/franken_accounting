@@ -797,6 +797,7 @@ fn pack(fixture: &Fixture, output: &[u8], spec: &[u8], docs: &[(String, Vec<u8>)
             substrate_chain_commitment: [0; 32],
             witness_policy_oid: None,
             time_evidence_oid: None,
+            totals_index_root: None,
             body_digest: [0; 32],
             oid: [0; 32],
             signed_by: vec![],
@@ -1127,4 +1128,466 @@ fn consolidation_recipient_pins_and_role_semantics_are_required() {
             }
         );
     }
+}
+
+/// Offline verification proof for `fa-r8zg.19`: builds a complete v15
+/// `DeclaredConsolidation` functional bundle containing an FX-valued
+/// intercompany pair with an explicit `difference_leg` (`+4` base units on
+/// account `5300`), proves `verify_report_with_inputs` accepts the authentic
+/// bundle byte-for-byte, and proves both a 1-cent output tamper and a 1-cent
+/// source difference-leg tamper are refused offline.
+pub(crate) fn verify_fx_declared_pair_and_one_cent_tamper() {
+    const DECLARED_FX_CERT: &[u8] = b"fa:report-certificate:v15";
+    let fx_chart: [(&str, &str, u8); 6] = [
+        ("1000", "Cash", 1),
+        ("1200", "Receivables", 1),
+        ("3000", "Capital", 3),
+        ("4000", "Sales", 4),
+        ("5000", "Operating expense", 5),
+        ("5300", "Intercompany FX difference", 5),
+    ];
+
+    let mut c = Writer::default();
+    c.count(fx_chart.len());
+    for (code, name, kind) in fx_chart {
+        c.bytes(code.as_bytes())
+            .bytes(name.as_bytes())
+            .u8(kind)
+            .u8(u8::from(matches!(kind, 2..=4)))
+            .u8(1)
+            .fixed(&(-1i64).to_le_bytes())
+            .u8(0);
+    }
+    let mut periods = Writer::default();
+    periods
+        .fixed(b"fa:period-creation:v1")
+        .bytes(b"cy")
+        .i32(2026)
+        .count(2);
+    for (code, start, end, ordinal) in [("P1", 0, 31, 1), ("P2", 31, 59, 2)] {
+        periods
+            .bytes(code.as_bytes())
+            .i32(2026)
+            .u16(ordinal)
+            .u8(0)
+            .i32(start)
+            .i32(end)
+            .u8(0);
+    }
+    let mut records = vec![control(1, 1, &c.buf), control(2, 13, &periods.buf)];
+    let rate = rate_fixture(3, 2, 1, 40);
+    records.push(intake(&rate, next(&records)));
+
+    // Seed capital in USD for P (1000) and S (500).
+    let usd_leg = |code: &'static str, debit: bool, amt: i128, ent: &'static str| TestLeg {
+        code,
+        debit,
+        unit: 0,
+        native: amt,
+        base: None,
+        entity: Some(ent),
+    };
+    records.push(entry(
+        next(&records),
+        1,
+        40,
+        b"p-cap",
+        &[
+            usd_leg("1000", true, 1000, "P"),
+            usd_leg("3000", false, 1000, "P"),
+        ],
+        None,
+        None,
+        None,
+    ));
+    records.push(entry(
+        next(&records),
+        1,
+        40,
+        b"s-cap",
+        &[
+            usd_leg("1000", true, 500, "S"),
+            usd_leg("3000", false, 500, "S"),
+        ],
+        None,
+        None,
+        None,
+    ));
+
+    // FX-valued intercompany pair with difference_leg (+4 on 5300):
+    // P: DR 1200 100 EUR (150 USD), CR 4000 100 EUR (150 USD)
+    // S: DR 5000 154 USD, CR 1000 150 USD, CR 5300 4 USD
+    let fx_pair_bytes = |diff_ord: u16| {
+        let mut w = Writer::default();
+        w.u16(2)
+            .count(1)
+            .bytes(b"fx-ic-gain")
+            .u16(1)
+            .u16(2)
+            .u8(1)
+            .u16(diff_ord);
+        w.buf
+    };
+    let fx_legs = |diff_amt: i128, cash_amt: i128| {
+        vec![
+            TestLeg {
+                code: "1200",
+                debit: true,
+                unit: 1,
+                native: 100,
+                base: Some(150),
+                entity: Some("P"),
+            },
+            TestLeg {
+                code: "4000",
+                debit: false,
+                unit: 1,
+                native: 100,
+                base: Some(150),
+                entity: Some("P"),
+            },
+            TestLeg {
+                code: "5000",
+                debit: true,
+                unit: 0,
+                native: 154,
+                base: Some(154),
+                entity: Some("S"),
+            },
+            TestLeg {
+                code: "1000",
+                debit: false,
+                unit: 0,
+                native: cash_amt,
+                base: Some(cash_amt),
+                entity: Some("S"),
+            },
+            TestLeg {
+                code: "5300",
+                debit: false,
+                unit: 0,
+                native: diff_amt,
+                base: Some(diff_amt),
+                entity: Some("S"),
+            },
+        ]
+    };
+    let pair_idx = records.len();
+    records.push(entry_with_pairs(
+        next(&records),
+        1,
+        40,
+        b"fx-ic-gain",
+        &fx_legs(4, 150),
+        Some((1, &rate, None)),
+        None,
+        &fx_pair_bytes(4),
+    ));
+    let known_at = records.last().unwrap().envelope.commit_seq;
+
+    let build_output = |claimed_diff: i128| -> Vec<u8> {
+        let p_ent = legal_entity("P").to_be_bytes();
+        let s_ent = legal_entity("S").to_be_bytes();
+        let p_hex = format!("{:032x}", legal_entity("P"));
+        let s_hex = format!("{:032x}", legal_entity("S"));
+        let desc = format!("Eliminate intercompany pair `fx-ic-gain` between {p_hex} and {s_hex}");
+        let elim = |w: &mut Writer| {
+            w.count(1)
+                .bytes(b"ELIM-IC-DECLARED-fx-ic-gain-U0")
+                .bytes(desc.as_bytes())
+                .u32(0)
+                .count(3)
+                .fixed(&p_ent)
+                .u128(id("4000"))
+                .u32(0)
+                .i128(150)
+                .i128(0)
+                .fixed(&s_ent)
+                .u128(id("5000"))
+                .u32(0)
+                .i128(0)
+                .i128(154)
+                .fixed(&p_ent)
+                .u128(id("5300"))
+                .u32(0)
+                .i128(claimed_diff)
+                .i128(0);
+        };
+        let stmt = |income: bool| -> Vec<u8> {
+            let definition = unhex(if income {
+                include_str!("../../tests/income-statement.hex")
+            } else {
+                include_str!("../../tests/balance-sheet.hex")
+            });
+            let definition_digest = framed_hash(b"fa:statement-definition:v1", &[&definition]);
+            let mut w = Writer::default();
+            w.fixed(b"FA-STATEMENT\0")
+                .u16(1)
+                .u16(0)
+                .fixed(&BOOK)
+                .fixed(&[0; 16])
+                .u64(known_at)
+                .bytes(if income {
+                    b"income-statement"
+                } else {
+                    b"balance-sheet"
+                })
+                .u32(1)
+                .fixed(&definition_digest)
+                .bytes(&definition)
+                .count(1)
+                .bytes(b"P2")
+                .count(1)
+                .bytes(b"P2")
+                .u8(u8::from(income));
+            if income {
+                w.i32(31);
+            }
+            w.i32(58);
+            let rows: Vec<(&str, &str, i128)> = if income {
+                vec![
+                    ("revenue", "Revenue", 0),
+                    ("expense", "Expenses", 0),
+                    ("net_income", "Net income", 0),
+                ]
+            } else {
+                vec![
+                    ("assets", "Assets", 1500),
+                    ("liabilities", "Liabilities", 0),
+                    ("equity", "Posted equity", 1500),
+                    ("unclosed_revenue", "Unclosed revenue, all years", 0),
+                    ("unclosed_expense", "Unclosed expenses, all years", 0),
+                    ("unclosed_earnings", "Unclosed earnings, all years", 0),
+                    ("total_equity", "Equity including unclosed earnings", 1500),
+                    (
+                        "liabilities_and_equity",
+                        "Liabilities and equity including unclosed earnings",
+                        1500,
+                    ),
+                    (
+                        "balance_check",
+                        "Assets less liabilities and equity (must equal zero)",
+                        0,
+                    ),
+                ]
+            };
+            w.count(rows.len());
+            for (code, label, amount) in rows {
+                w.bytes(code.as_bytes())
+                    .bytes(label.as_bytes())
+                    .u32(0)
+                    .count(1)
+                    .i128(amount);
+            }
+            let mappings: Vec<_> = fx_chart
+                .into_iter()
+                .filter(|(_, _, kind)| !income || matches!(kind, 4 | 5))
+                .collect();
+            w.count(mappings.len());
+            for (code, name, kind) in mappings {
+                let line = match (income, kind) {
+                    (true, 4) => "revenue",
+                    (true, 5) => "expense",
+                    (false, 1) => "assets",
+                    (false, 2) => "liabilities",
+                    (false, 3) => "equity",
+                    (false, 4) => "unclosed_revenue",
+                    (false, 5) => "unclosed_expense",
+                    _ => unreachable!(),
+                };
+                w.u128(id(code))
+                    .bytes(code.as_bytes())
+                    .bytes(name.as_bytes())
+                    .u8(kind)
+                    .u8(1)
+                    .bytes(line.as_bytes());
+            }
+            w.buf
+        };
+
+        let mut run = Writer::default();
+        run.fixed(b"fa:consolidation-run:v1")
+            .fixed(&BOOK)
+            .fixed(&[0; 16])
+            .u64(known_at)
+            .bytes(b"P2")
+            .count(1)
+            .bytes(b"fx-ic-gain")
+            .u8(2)
+            .u32(0)
+            .fixed(&p_ent)
+            .u128(id("4000"))
+            .i128(-150)
+            .fixed(&s_ent)
+            .u128(id("5000"))
+            .i128(154)
+            .u8(1)
+            .u128(id("5300"))
+            .i128(claimed_diff);
+        elim(&mut run);
+        elim(&mut run);
+        run.count(1)
+            .u32(0)
+            .i128(1500)
+            .i128(0)
+            .i128(0)
+            .i128(0)
+            .i128(1500)
+            .i128(1500)
+            .bytes(&stmt(false))
+            .bytes(&stmt(true));
+
+        let mut group = Writer::default();
+        group
+            .fixed(NATIVE_OUTPUT)
+            .bytes(b"P2")
+            .u64(known_at)
+            .i32(58)
+            .count(2)
+            .bytes(b"P")
+            .bytes(b"P")
+            .u8(0)
+            .u8(0)
+            .bytes(b"S")
+            .bytes(b"S")
+            .u8(0)
+            .u8(0)
+            .bytes(b"HalfEven")
+            .bytes(&run.buf);
+        let mut wrapper = Writer::default();
+        wrapper
+            .fixed(FUNCTIONAL_OUTPUT)
+            .u32(0)
+            .bytes(b"retained-base-amounts")
+            .bytes(&group.buf);
+        wrapper.buf
+    };
+
+    let pack_v15 = |recs: &[Record], output: &[u8]| -> Packed {
+        let docs = documents(true, false);
+        let spec = book(&["P", "S"]);
+        let historical: Vec<_> = recs
+            .iter()
+            .filter(|r| r.envelope.kind == KIND_ENTRY && r.envelope.commit_seq <= known_at)
+            .map(|r| leaf_hash(&r.envelope.encode()))
+            .collect();
+        let mut cert = Writer::default();
+        cert.fixed(DECLARED_FX_CERT)
+            .bytes(b"fa-fold-over-prefix")
+            .bytes(b"embedded-owner")
+            .bytes(FUNCTIONAL_OUTPUT)
+            .fixed(&BOOK)
+            .fixed(&[0; 16])
+            .u64(known_at)
+            .u8(13)
+            .bytes(b"P2")
+            .fixed(&closure(&docs))
+            .fixed(&root_of(&historical))
+            .u64(historical.len() as u64)
+            .count(8);
+        for _ in 0..8 {
+            cert.bytes(b"native read witnesses are opaque");
+        }
+        cert.bytes(output)
+            .fixed(&hash_parts(b"fa:report-output:v1", &[output]))
+            .u8(0);
+        let pin = hash_parts(DECLARED_FX_CERT, &[&cert.buf]);
+        cert.fixed(&pin);
+        let envelopes: Vec<_> = recs.iter().map(|r| r.envelope.encode()).collect();
+        let checkpoint = Checkpoint {
+            book_id: BOOK,
+            branch_id: [0; 16],
+            through_seq: recs.iter().map(|r| r.envelope.commit_seq).max().unwrap(),
+            leaf_count: envelopes.len() as u64,
+            root: root_of(&envelopes.iter().map(|b| leaf_hash(b)).collect::<Vec<_>>()),
+        };
+        let mut prefix_w = Writer::default();
+        prefix_w
+            .bytes(PREFIX_FORMAT)
+            .fixed(&checkpoint.encode())
+            .count(envelopes.len());
+        for env in envelopes {
+            prefix_w.bytes(&env);
+        }
+        let mut bundle = Writer::default();
+        bundle
+            .bytes(REPORT_BUNDLE_FORMAT)
+            .u16(3)
+            .u16(0)
+            .bytes(&cert.buf)
+            .bytes(b"externally trusted fixture")
+            .bytes(&prefix_w.buf)
+            .count(recs.len());
+        for rec in recs {
+            bundle.u32(rec.len as u32).bytes(&rec.bytes);
+        }
+        bundle.count(0).count(docs.len());
+        for (name, bytes) in &docs {
+            bundle.bytes(name.as_bytes()).bytes(bytes);
+        }
+        bundle
+            .bytes(&spec)
+            .count(1)
+            .fixed(&rate.oid)
+            .bytes(&rate.document);
+        Packed {
+            bytes: bundle.buf,
+            checkpoint: SignedCheckpoint {
+                checkpoint,
+                state_oid: [0; 32],
+                scope_index_root: [0; 32],
+                substrate_chain_commitment: [0; 32],
+                witness_policy_oid: None,
+                time_evidence_oid: None,
+                totals_index_root: None,
+                body_digest: [0; 32],
+                oid: [0; 32],
+                signed_by: vec![],
+                not_judged: vec![],
+            },
+            pin,
+        }
+    };
+
+    // 1. Authentic FX-valued declared pair with difference_leg verifies offline cleanly.
+    let authentic_output = build_output(4);
+    let verified = pack_v15(&records, &authentic_output)
+        .verify()
+        .expect("authentic v15 FX intercompany consolidation must verify offline");
+    let group = verified
+        .consolidation
+        .as_ref()
+        .expect("verified consolidation");
+    assert_eq!(group.base_unit, Some(0));
+    assert_eq!(group.matched_pairs.len(), 1);
+    assert_eq!(group.matched_pairs[0].pair_key, "fx-ic-gain");
+    assert_eq!(group.matched_pairs[0].difference_leg, Some((id("5300"), 4)));
+    assert_eq!(group.eliminations.len(), 1);
+    assert_eq!(group.eliminations[0].legs.len(), 3);
+    assert_eq!(group.income_eliminations.len(), 1);
+
+    // 2. Planted negative 1: 1-cent tamper in claimed output (4 -> 3) refuses offline.
+    let tampered_output = build_output(3);
+    let err_output = pack_v15(&records, &tampered_output)
+        .verify()
+        .expect_err("1-cent tamper in claimed consolidation output must refuse offline");
+    assert_eq!(err_output.predicate, "report_recomputation", "{err_output}");
+
+    // 3. Planted negative 2: 1-cent tamper in source difference_leg (4 -> 3, cash 151) refuses offline.
+    let mut bad_records = records.clone();
+    let pair_seq = bad_records[pair_idx].envelope.commit_seq;
+    bad_records[pair_idx] = entry_with_pairs(
+        pair_seq,
+        1,
+        40,
+        b"fx-ic-gain",
+        &fx_legs(3, 151),
+        Some((1, &rate, None)),
+        None,
+        &fx_pair_bytes(4),
+    );
+    let err_source = pack_v15(&bad_records, &authentic_output)
+        .verify()
+        .expect_err("1-cent wrong source difference_leg must refuse offline");
+    assert_eq!(err_source.predicate, "intercompany_pairs", "{err_source}");
 }

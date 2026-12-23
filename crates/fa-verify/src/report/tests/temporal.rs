@@ -387,6 +387,47 @@ fn resealed_instant_brackets_frontier_and_known_at_must_replay() {
     );
 }
 
+/// `fa-r8zg.33`: a tick that a command recorded (source 3) selects a prefix
+/// like the daemon's, and one of them in the bracket grades it as a command's.
+#[test]
+fn a_command_recorded_tick_verifies_and_names_its_source() {
+    const COMMAND: u8 = 3;
+    let mut records = schema();
+    records.extend([
+        tick(3, 100, true),
+        record(1, 4, 10, b"under-the-daemon", 100, None, None, None),
+        tick_source(5, 200, true, COMMAND),
+        record(1, 6, 10, b"under-the-command", 200, None, None, None),
+    ]);
+    let mut mixed = selection(150, 6, 4, (3, 100, true), Some((5, 200, true)));
+    mixed.upper.as_mut().unwrap().source = COMMAND;
+    let mut own = selection(200, 6, 6, (5, 200, true), None);
+    own.lower.source = COMMAND;
+    for (time, amount) in [(&mixed, 100), (&own, 300)] {
+        let (bytes, anchor) = bundle(
+            &records,
+            time.resolved_seq,
+            Selection::AsOf(15),
+            &rows(amount, 0),
+        );
+        let (instant, _) = with_time(&bytes, time);
+        let selected = verify_fixture(&instant, anchor.clone())
+            .unwrap()
+            .time_selection
+            .unwrap();
+        assert_eq!(&selected, time);
+        assert_eq!(selected.source_grade(), "corroborated_command_clock");
+        // The certificate cannot pass the command's record off as the daemon's.
+        let mut relabelled = time.clone();
+        relabelled.lower.source = 0;
+        if let Some(upper) = relabelled.upper.as_mut() {
+            upper.source = 0;
+        }
+        let (forged, _) = with_time(&bytes, &relabelled);
+        assert!(verify_fixture(&forged, anchor).is_err());
+    }
+}
+
 #[test]
 fn instant_resolution_validates_the_whole_frontier_and_corroborated_corrections() {
     let mut records = schema();

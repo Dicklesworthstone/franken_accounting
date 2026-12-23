@@ -699,7 +699,7 @@ impl Prepared<'_> {
                         ));
                     }
                     add(&mut exposure, leg.mantissa)?;
-                    add(&mut carrying, self.parsed[&previous].amounts[ordinal])?;
+                    add(&mut carrying, self.parsed[&previous].value(ordinal)?)?;
                 } else {
                     add(&mut adjustment, leg.mantissa)?;
                 }
