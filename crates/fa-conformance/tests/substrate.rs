@@ -20,6 +20,9 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::ids::DatabaseSecurityNamespaceId;
 use fgdb_types::{CanonicalScalar, CommitSeq, VId};
 
+#[path = "../../fa-journal/tests/support/signed_approval.rs"]
+mod signed_approval;
+
 const REL: RelationId = RelationId(1);
 const THING: LabelId = LabelId(1);
 const P: PropertyKeyId = PropertyKeyId(1);
@@ -1407,7 +1410,7 @@ mod register_capacity {
             RunBody, RunControlRequest, RunMode, RunState, TrialBalanceLine, kind, open_proposal,
             open_run, plan_run_transition, read_run, transition_run,
         };
-        use fa_journal::{ApprovalRequest, PostBatch, PostIntent, post_batch, record_approval};
+        use fa_journal::{ApprovalRequest, PostBatch, PostIntent, post_batch};
         use fa_model::{
             ControlPayload, Disposition, EntryClass, EntryOrigin, Erasable, LegPayload, Pending,
             PeriodRef, Supersession, SupersessionKind, period_vid,
@@ -1711,7 +1714,7 @@ mod register_capacity {
                 let app = h
                     .runtime
                     .block_on(async {
-                        record_approval(
+                        crate::signed_approval::approve(
                             &mut h.db,
                             &ctx,
                             &h.book,
@@ -1720,6 +1723,7 @@ mod register_capacity {
                                 approved_proposal_digest: digest,
                                 role: 0,
                             },
+                            None,
                         )
                         .await
                     })
@@ -1853,7 +1857,7 @@ mod register_capacity {
             let app = h
                 .runtime
                 .block_on(async {
-                    record_approval(
+                    crate::signed_approval::approve(
                         &mut h.db,
                         &ctx,
                         &h.book,
@@ -1862,6 +1866,7 @@ mod register_capacity {
                             approved_proposal_digest: chunk_digest,
                             role: 0,
                         },
+                        None,
                     )
                     .await
                 })
@@ -1914,7 +1919,7 @@ mod register_capacity {
             let app = h
                 .runtime
                 .block_on(async {
-                    record_approval(
+                    crate::signed_approval::approve(
                         &mut h.db,
                         &ctx,
                         &h.book,
@@ -1923,6 +1928,7 @@ mod register_capacity {
                             approved_proposal_digest: fin_digest,
                             role: 0,
                         },
+                        None,
                     )
                     .await
                 })
