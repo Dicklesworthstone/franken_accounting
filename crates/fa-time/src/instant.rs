@@ -211,7 +211,8 @@ fn pair(bytes: &[u8]) -> Result<u8, InstantParseError> {
 pub struct TimeObservation {
     pub recorded_at: u64,
     pub observed_utc_ns: u64,
-    /// Source 0 is DaemonClock. Other sources require their evidence rules.
+    /// Source 0 is DaemonClock and 3 is CommandClock (plan §7.1a). Other
+    /// sources require their evidence rules.
     pub source: u8,
     /// False remains admissible evidence for a read, with a weaker grade.
     pub monotonic_ok: bool,
@@ -238,14 +239,25 @@ impl InstantResolution {
     }
 
     /// The weakest source/corroboration grade among the saved brackets.
-    /// Neither daemon-clock grade constitutes an external UTC attestation.
+    /// No local-clock grade constitutes an external UTC attestation.
     pub fn source_grade(&self) -> &'static str {
-        if self.lower.source != 0 || self.upper.is_some_and(|tick| tick.source != 0) {
-            "unsupported_source"
-        } else if self.lower.monotonic_ok && self.upper.is_none_or(|tick| tick.monotonic_ok) {
-            "corroborated_daemon_clock"
-        } else {
-            "uncorroborated_daemon_clock"
+        let sources = [Some(self.lower.source), self.upper.map(|tick| tick.source)];
+        if sources
+            .iter()
+            .flatten()
+            .any(|source| !matches!(source, 0 | 3))
+        {
+            return "unsupported_source";
+        }
+        let corroborated =
+            self.lower.monotonic_ok && self.upper.is_none_or(|tick| tick.monotonic_ok);
+        // A command corroborates only its own two samples, so a bracket with
+        // one of its ticks is graded as a command's.
+        match (sources.contains(&Some(3)), corroborated) {
+            (false, true) => "corroborated_daemon_clock",
+            (false, false) => "uncorroborated_daemon_clock",
+            (true, true) => "corroborated_command_clock",
+            (true, false) => "uncorroborated_command_clock",
         }
     }
 }
@@ -377,7 +389,7 @@ pub fn resolve_instant_with_genesis(
                 });
             }
         }
-        if tick.source != 0 {
+        if !matches!(tick.source, 0 | 3) {
             return Err(InstantResolutionError::UnsupportedSource {
                 recorded_at: tick.recorded_at,
                 source: tick.source,
@@ -718,6 +730,16 @@ mod tests {
         let latest = resolve_instant(&[lower, upper], 110, 20).unwrap();
         assert_eq!(latest.lower, upper);
         assert_eq!(latest.source_grade(), "uncorroborated_daemon_clock");
+        // One command tick in the bracket names the weaker source.
+        let mut command = tick(13, 110);
+        command.source = 3;
+        let mixed = resolve_instant(&[lower, command], 105, 20).unwrap();
+        assert_eq!(mixed.source_grade(), "corroborated_command_clock");
+        command.monotonic_ok = false;
+        let weaker = resolve_instant(&[lower, command], 105, 20).unwrap();
+        assert_eq!(weaker.source_grade(), "uncorroborated_command_clock");
+        let before = resolve_instant(&[lower, command], 105, 12).unwrap();
+        assert_eq!(before.source_grade(), "corroborated_daemon_clock");
         assert_eq!(latest.resolved_seq, 20);
     }
 }

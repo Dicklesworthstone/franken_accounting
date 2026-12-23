@@ -43,8 +43,9 @@ pub use instant::{
     resolve_instant, resolve_instant_with_genesis,
 };
 pub use period::{
-    PeriodDef, PeriodKind, PeriodState, PeriodTransition, ResolveError, TransitionError,
-    resolve_period,
+    MAX_SELECTOR_PERIODS, PeriodDef, PeriodKind, PeriodSelectorError, PeriodSelectorKind,
+    PeriodState, PeriodTransition, ResolveError, ResolvedPeriodSelector, TransitionError,
+    resolve_period, resolve_period_selector,
 };
 pub use recurrence::{MonthlyOccurrence, MonthlyOccurrences, MonthlyRecurrence, RecurrenceError};
 pub use selector::{EffectiveSelector, SelectorError};
