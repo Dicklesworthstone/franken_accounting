@@ -62,11 +62,12 @@ pub(crate) fn render(
     let units = crate::cli::units_at_known_at(book, report.known_at);
     let units = units.as_ref();
     let base_unit_code = registered_unit_code(report.base_unit, units)?;
-    let codes = if report.lots.iter().all(|lot| lot.dimensions.is_empty()) {
-        BTreeMap::new()
-    } else {
-        value_codes(book, capability, report.known_at)?
-    };
+    let used = report
+        .lots
+        .iter()
+        .flat_map(|lot| lot.dimensions.iter().map(|(dimension, _)| *dimension))
+        .collect();
+    let codes = value_codes(book, capability, report.known_at, &used)?;
     // Each dimension as `--dimension` takes it, so a disposal can name the lot.
     let partition = |dimensions: &[(u32, VId)]| -> Vec<String> {
         dimensions
@@ -94,8 +95,8 @@ pub(crate) fn render(
         ));
     }
     for lot in &report.lots {
-        listing.push_str(&format!(
-            "\n{:<10} {:<35} {:>22} {:>22} {:>16} {:>16}  {}",
+        let row = format!(
+            "{:<10} {:<35} {:>22} {:>22} {:>16} {:>16}  {}",
             lot.effective_date.render(),
             format!("{:032x}:{}", lot.entry.0, lot.qty_ordinal),
             render_amount(lot.original_quantity, units)?,
@@ -103,7 +104,9 @@ pub(crate) fn render(
             render_amount(lot.original_cost, units)?,
             render_amount(lot.open_cost, units)?,
             partition(&lot.dimensions).join(" ")
-        ));
+        );
+        listing.push('\n');
+        listing.push_str(row.trim_end());
     }
     let lots: Vec<Json> = report
         .lots

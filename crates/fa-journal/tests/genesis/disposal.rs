@@ -1487,6 +1487,7 @@ fn a_later_relief_blocks_an_earlier_disposal_until_it_is_reversed() {
     let entry = fa_journal::post::read_entry(&f.h.db, f.acquisitions[1].vid)
         .unwrap()
         .unwrap()
+        .0
         .proposal;
     let mut undone = undo(&entry, f.acquisitions[1], b"undo-a-purchase");
     undone.effective_date = march(22);

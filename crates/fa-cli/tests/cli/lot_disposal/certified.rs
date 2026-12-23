@@ -760,6 +760,70 @@ fn attributed_disposal_review_and_retained_schedule_preserve_exact_partition() -
     assert_ne!(arr(shop, "dimensions"), partition);
     assert_eq!(text(shop, "open_quantity"), "8.000000 SHARE");
     assert_eq!(text(shop, "open_cost"), "72.00 USD");
+    // Each lot names its dimensions the way `--dimension` takes them.
+    fn named(lot: &Json) -> Vec<&str> {
+        arr(lot, "partition")
+            .iter()
+            .map(|name| name.as_str().unwrap())
+            .collect()
+    }
+    assert_eq!(named(warehouse), ["cost_center:WAREHOUSE"]);
+    assert_eq!(named(shop), ["cost_center:SHOP"]);
+    assert_eq!(
+        lots.iter().filter(|lot| named(lot).is_empty()).count(),
+        2,
+        "the lots of the fixture have no dimensions"
+    );
+    let listing = ok(&book, "read the lots", &["gl", "lots", "--account", "1400"]);
+    for lot in [warehouse, shop] {
+        let row = format!(
+            "{}:{}",
+            text(lot, "entry"),
+            int(lot, "qty_ordinal").unwrap()
+        );
+        let row = listing
+            .lines()
+            .find(|line| line.contains(&row))
+            .unwrap_or_else(|| panic!("{row} is missing:\n{listing}"));
+        for shown in [text(lot, "open_quantity"), text(lot, "open_cost")] {
+            assert!(row.contains(shown), "{shown}: {row}");
+        }
+        assert!(row.ends_with(named(lot)[0]), "{row}");
+    }
+    // 33 shares are left, 20 of them without a cost center. A disposal that
+    // names none cannot reach the others, and learns how to.
+    let (code, out, err) = run(
+        &book,
+        "dispose goods held under a cost center without naming it",
+        &[
+            "dispose",
+            "--account",
+            "1400",
+            "--quantity",
+            "21.000000 SHARE",
+            "--quantity-offset",
+            "1499",
+            "--cost-offset",
+            "5100",
+            "--date",
+            "2026-03-15",
+            "--key",
+            "unattributed-disposal",
+            "--evidence",
+            &evidence,
+            "--json",
+        ],
+    );
+    assert_eq!(code, 3, "{out}\n{err}");
+    let short = doc(&out);
+    assert!(
+        text(&short, "message").contains("held under other dimensions"),
+        "{out}"
+    );
+    for step in ["`fa gl lots --account <code>`", "--dimension"] {
+        assert!(text(&short, "fix").contains(step), "{step}: {out}");
+    }
+    assert_eq!(frontier(&book), Json::Int(at));
     replay(&book, &dir, "attributed", &saved)?;
     let empty = certify(
         &book,

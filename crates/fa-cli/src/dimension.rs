@@ -5,7 +5,7 @@
 //! `"dimensions": {"cost_center": "CC10"}`. The kernel checks each tagged
 //! value exists in its dimension and is effective on the entry's date.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use fa::dimension::{
     DimensionCloseSpec, DimensionConstraintSpec, DimensionRequirementSpec, DimensionValueRow,
@@ -44,27 +44,44 @@ pub(crate) fn code_of(id: u32) -> &'static str {
     }
 }
 
-/// The codes behind the dimension values a report holds as ids: those of the
-/// registered dimensions and of the book's legal entities. A caller who may
-/// not list them gets none, and still sees the ids.
+/// The codes behind the values of `dimensions`, which reports hold as ids. A
+/// caller who may not list the values gets none, and still sees the ids.
 pub(crate) fn value_codes(
     book: &Book,
     capability: &Capability,
     known_at: CommitSeq,
+    dimensions: &BTreeSet<u32>,
 ) -> Result<BTreeMap<(u32, VId), String>, Fail> {
-    let Ok((_, values, _)) = book.dimension_values(Some(known_at), capability)? else {
-        return Ok(BTreeMap::new());
-    };
-    let mut codes: BTreeMap<_, _> = values
-        .into_iter()
-        .map(|row| ((row.dimension_id, row.vid), row.spec.code))
-        .collect();
-    if let Ok(spec) = book.spec(capability)? {
+    use fa_model::{LEGAL_ENTITY_DIMENSION, PARTY_DIMENSION};
+    let mut codes = BTreeMap::new();
+    if dimensions.contains(&LEGAL_ENTITY_DIMENSION)
+        && let Ok(spec) = book.spec(capability)?
+    {
         let book_id = book.context().book_id;
         codes.extend(spec.entities.into_iter().map(|entity| {
             let value = fa_model::entity_value_vid(book_id, &entity.code);
-            ((fa_model::LEGAL_ENTITY_DIMENSION, value), entity.code)
+            ((LEGAL_ENTITY_DIMENSION, value), entity.code)
         }));
+    }
+    if dimensions.contains(&PARTY_DIMENSION)
+        && let Ok(rea) = book.rea_snapshot(capability, Some(known_at))?
+    {
+        codes.extend(
+            rea.parties
+                .into_values()
+                .map(|party| ((PARTY_DIMENSION, party.dimension_value_vid), party.code)),
+        );
+    }
+    if dimensions
+        .iter()
+        .any(|id| ![LEGAL_ENTITY_DIMENSION, PARTY_DIMENSION].contains(id))
+        && let Ok((_, values, _)) = book.dimension_values(Some(known_at), capability)?
+    {
+        codes.extend(
+            values
+                .into_iter()
+                .map(|row| ((row.dimension_id, row.vid), row.spec.code)),
+        );
     }
     Ok(codes)
 }
