@@ -236,8 +236,13 @@ fn a_year_with_nothing_to_close_is_verified_without_a_closing_entry() {
         plan(&h, "dormant").unwrap_err().code,
         fa_journal::refusal::code::PLAN_INVALIDATED
     );
+    let verified = status(&h, "dormant")
+        .tasks
+        .into_iter()
+        .find(|task| task.id == "verify")
+        .unwrap();
     assert_eq!(
-        status(&h, "dormant").tasks[0].completion.as_ref(),
+        verified.completion.as_ref(),
         Some(&completed.receipt),
         "the receipt still reproduces at its own prefix"
     );
