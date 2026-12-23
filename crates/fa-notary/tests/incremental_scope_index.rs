@@ -92,6 +92,7 @@ fn signed(journal: &Journal, root: [u8; 32], publisher_only: bool) -> Vec<u8> {
         substrate_chain_commitment: [0x44; 32],
         witness_policy_oid: Some(Oid([0x55; 32])),
         time_evidence_oid: None,
+        totals_index_root: None,
     };
     let checkpoint = if publisher_only {
         TransparencyCheckpoint::sign(body, &[&publisher])

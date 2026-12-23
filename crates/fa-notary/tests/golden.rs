@@ -305,6 +305,7 @@ fn checkpoint_formats_equal_the_pinned_vectors() {
         substrate_chain_commitment: [0xc0; 32],
         witness_policy_oid: None,
         time_evidence_oid: None,
+        totals_index_root: None,
     };
     let checkpoint = TransparencyCheckpoint::sign(body, &[&key]).unwrap();
     let bytes = checkpoint.canonical_bytes().unwrap();
@@ -425,6 +426,7 @@ fn bundle_checkpoint(
             substrate_chain_commitment: [0xc0; 32],
             witness_policy_oid: None,
             time_evidence_oid: None,
+            totals_index_root: None,
         },
         &[key],
     )

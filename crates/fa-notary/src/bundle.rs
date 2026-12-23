@@ -118,6 +118,7 @@ pub const FORMAT_MINOR: u16 = 0;
 pub const FORMAT_MINOR_APPROVALS: u16 = 1;
 pub const FORMAT_MINOR_DISCLOSURE: u16 = 2;
 pub const FORMAT_MINOR_PROVENANCE: u16 = 3;
+pub const FORMAT_MINOR_CONNECTOR_PROOFS: u16 = 4;
 pub const RECEIPT_FORMAT: &[u8] = b"fa:production-receipt:v1";
 pub const RECEIPT_DIGEST_DOMAIN: &[u8] = b"fa:production-receipt:v1";
 pub const RECEIPT_SIGNATURE_DOMAIN: &[u8] = b"fa:production-receipt-signature:v1";
@@ -191,6 +192,9 @@ pub struct DocumentStub {
     /// The root of the document's 4 KiB chunk tree (plan §9.1).
     pub chunk_root: [u8; 32],
     pub inline: Option<Vec<u8>>,
+    /// Format 1.4: canonical `fa:connector-attestation:v1` proof bytes when
+    /// this document carries an authenticated `Connector` grade (`fa-r8zg.25`).
+    pub connector_proof: Option<Vec<u8>>,
 }
 
 /// `BLAKE3("fa:bundle:v1" ‖ bundle)`.
@@ -265,8 +269,9 @@ impl Manifest<'_> {
     }
 
     /// The text `fa-verify` regenerates and compares byte for byte.
-    /// `approvals` is version 1.1/1.2/1.3's (records, signed records, key records).
-    /// `closures` is version 1.3's (entries, total members, supplements).
+    /// `approvals` is version 1.1/1.2/1.3/1.4's (records, signed records, key records).
+    /// `closures` is version 1.3/1.4's (entries, total members, supplements).
+    /// `connector_proofs` is version 1.4's (stub proof count, witness policy leaf count).
     #[allow(clippy::too_many_arguments)]
     fn markdown(
         &self,
@@ -277,6 +282,7 @@ impl Manifest<'_> {
         balances: usize,
         approvals: Option<(usize, usize, usize)>,
         closures: Option<(usize, usize, usize)>,
+        connector_proofs: Option<(usize, usize)>,
     ) -> String {
         let (scope, label, meaning) = match self.scope {
             Scope::Prefix => (
@@ -321,7 +327,10 @@ impl Manifest<'_> {
         };
         let scoped_balances = !matches!(self.scope, Scope::Prefix) && balances > 0;
         let disclosure = if minor == FORMAT_MINOR_DISCLOSURE
-            || (minor == FORMAT_MINOR_PROVENANCE && scoped_balances)
+            || (matches!(
+                minor,
+                FORMAT_MINOR_PROVENANCE | FORMAT_MINOR_CONNECTOR_PROOFS
+            ) && scoped_balances)
         {
             format!(
                 "- Payload disclosure: whole_checkpoint_prefix; all {} distinct checkpoint journal record payloads, including records outside the entry selection, evidence and access records. Each balance proof also carries any required migration witnesses.\n",
@@ -335,6 +344,14 @@ impl Manifest<'_> {
             Some((entry_count, members, supplements)) => {
                 format!(
                     "- Provenance closures: {entry_count} entries, {members} members, {supplements} supplements (fa:closure:v1)\n"
+                )
+            }
+        };
+        let connector_section = match connector_proofs {
+            None => String::new(),
+            Some((stubs_count, policy_count)) => {
+                format!(
+                    "- Connector proofs: {stubs_count} stubs authenticated against {policy_count} witness policy records (fa:connector-attestation:v1)\n"
                 )
             }
         };
@@ -354,6 +371,7 @@ impl Manifest<'_> {
              {disclosure}\
              {approvals}\
              {provenance}\
+             {connector_section}\
              \n\
              Verify: fa-verify bundle <this file> --key <the book's checkpoint public key> [--receipt <its production receipt>]\n\
              \n\
@@ -452,6 +470,7 @@ fn stubs(
     payload: &[u8],
     inline: bool,
     documents: &BTreeMap<Oid, DocumentRead>,
+    connector_proofs: &BTreeMap<[u8; 32], Vec<u8>>,
 ) -> Outcome<Vec<DocumentStub>> {
     let cited = citations(payload)?;
     let mut out = Vec::with_capacity(cited.len());
@@ -505,6 +524,7 @@ fn stubs(
             length,
             chunk_root: root,
             inline: inline_bytes.map(<[u8]>::to_vec),
+            connector_proof: connector_proofs.get(&commit).cloned(),
         });
     }
     Ok(Ok(out))
@@ -829,6 +849,34 @@ pub fn assemble_with_closures(
     approvals: &BTreeMap<VId, Vec<u8>>,
     closures: Option<&BTreeMap<VId, fa_journal::evidence::ProvenanceClosure>>,
 ) -> Outcome<Bundle> {
+    assemble_with_connector_proofs(
+        journal,
+        checkpoint,
+        request,
+        documents,
+        run_bodies,
+        approvals,
+        closures,
+        &BTreeMap::new(),
+    )
+}
+
+/// [`assemble_with_closures`], optionally embedding signed connector transcript
+/// proofs (`fa:connector-attestation:v1`, format 1.4, bead `fa-r8zg.25`) on
+/// matching `DocumentStub` rows together with the checkpoint-included
+/// `WitnessPolicy` leaves. When no stub matches `connector_proofs`, formats
+/// 1.0–1.3 are emitted byte-for-byte identically.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_with_connector_proofs(
+    journal: &Journal,
+    checkpoint: &StoredCheckpoint,
+    request: &BundleRequest,
+    documents: &BTreeMap<Oid, DocumentRead>,
+    run_bodies: &dyn crate::migration_balance::MigrationSourceInputs,
+    approvals: &BTreeMap<VId, Vec<u8>>,
+    closures: Option<&BTreeMap<VId, fa_journal::evidence::ProvenanceClosure>>,
+    connector_proofs: &BTreeMap<[u8; 32], Vec<u8>>,
+) -> Outcome<Bundle> {
     let statement = journal.statement();
     if checkpoint.checkpoint.body.statement != statement {
         return Err(corrupt(
@@ -858,6 +906,7 @@ pub fn assemble_with_closures(
             &leaf.payload,
             request.inline_documents,
             documents,
+            connector_proofs,
         )? {
             Ok(stubs) => stubs,
             Err(refusal) => return Ok(Err(refusal)),
@@ -935,7 +984,22 @@ pub fn assemble_with_closures(
         None
     };
 
-    let minor = if closure_counts.is_some() {
+    let connector_stub_count: usize = entries
+        .iter()
+        .flat_map(|e| &e.3)
+        .filter(|s| s.connector_proof.is_some())
+        .count();
+    let wp_leaves = if connector_stub_count > 0 {
+        witness_policy_leaves(journal, statement.book_id)?
+    } else {
+        Vec::new()
+    };
+    let connector_counts =
+        (connector_stub_count > 0).then_some((connector_stub_count, wp_leaves.len()));
+
+    let minor = if connector_counts.is_some() {
+        FORMAT_MINOR_CONNECTOR_PROOFS
+    } else if closure_counts.is_some() {
         FORMAT_MINOR_PROVENANCE
     } else if complete && !balances.is_empty() {
         FORMAT_MINOR_DISCLOSURE
@@ -980,6 +1044,7 @@ pub fn assemble_with_closures(
         balances.len(),
         approval_counts,
         closure_counts,
+        connector_counts,
     );
 
     let mut w = Writer::with_capacity(
@@ -1011,6 +1076,11 @@ pub fn assemble_with_closures(
                     .opt(s.inline.as_ref(), |w, bytes| {
                         w.bytes(bytes);
                     });
+                if minor == FORMAT_MINOR_CONNECTOR_PROOFS {
+                    w.opt(s.connector_proof.as_ref(), |w, bytes| {
+                        w.bytes(bytes);
+                    });
+                }
             });
     });
     w.list(&balances, |w, proof| {
@@ -1042,7 +1112,7 @@ pub fn assemble_with_closures(
                 .bytes(&leaf.payload);
         });
     }
-    if closure_counts.is_some() {
+    if closure_counts.is_some() || minor == FORMAT_MINOR_CONNECTOR_PROOFS {
         w.list(&encoded_closures, |w, (leaf_index, vid, closure)| {
             w.u64(*leaf_index)
                 .u128(vid.0)
@@ -1065,12 +1135,54 @@ pub fn assemble_with_closures(
                 });
         });
     }
+    if minor == FORMAT_MINOR_CONNECTOR_PROOFS {
+        let mut leaves = Vec::with_capacity(wp_leaves.len());
+        for (i, path) in &wp_leaves {
+            let leaf = journal
+                .leaves
+                .get(*i)
+                .ok_or_else(|| corrupt("a witness policy leaf outside the prefix"))?;
+            let proposal_len = u32::try_from(leaf.proposal_len)
+                .map_err(|_| corrupt("proposal longer than u32::MAX bytes"))?;
+            leaves.push((*i as u64, leaf, path.as_slice(), proposal_len));
+        }
+        w.list(&leaves, |w, (index, leaf, path, proposal_len)| {
+            w.u64(*index)
+                .bytes(&leaf.envelope_bytes)
+                .list(path, |w, d| {
+                    w.fixed(d);
+                })
+                .u32(*proposal_len)
+                .bytes(&leaf.payload);
+        });
+    }
     w.str(&markdown);
     let bytes = w.finish().map_err(encode_failed)?;
     Ok(Ok(Bundle {
         digest: bundle_digest(&bytes),
         bytes,
     }))
+}
+
+/// Every `WitnessPolicy` (`TrustAnchorSet`) leaf `journal` holds for `book`,
+/// ascending by leaf index, with its Merkle inclusion path (`fa-r8zg.25`).
+fn witness_policy_leaves(
+    journal: &Journal,
+    book: fa_model::Id128,
+) -> Result<Vec<(usize, Vec<Digest>)>, KernelError> {
+    let wanted: BTreeSet<VId> = fa_journal::witness_policy::witness_policy_chain_vids(book)
+        .into_iter()
+        .collect();
+    let mut out = Vec::new();
+    for (i, leaf) in journal.leaves.iter().enumerate() {
+        if wanted.contains(&leaf.vid) {
+            let path = journal
+                .leaf_path(i)
+                .ok_or_else(|| corrupt("inclusion path outside the tree"))?;
+            out.push((i, path));
+        }
+    }
+    Ok(out)
 }
 
 /// The leaf of every key generation `journal` holds for each of `signers`,

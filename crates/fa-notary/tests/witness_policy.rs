@@ -25,6 +25,7 @@ fn body() -> CheckpointBody {
         substrate_chain_commitment: [0x44; 32],
         witness_policy_oid: Some(Oid([0x55; 32])),
         time_evidence_oid: Some(Oid([0x66; 32])),
+        totals_index_root: None,
     }
 }
 

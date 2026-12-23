@@ -233,6 +233,7 @@ impl Harness {
                 substrate_chain_commitment: self.certified_chain_at(through),
                 witness_policy_oid: None,
                 time_evidence_oid,
+                totals_index_root: None,
             },
             &[&self.signer],
         )

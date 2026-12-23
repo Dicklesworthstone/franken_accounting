@@ -596,3 +596,130 @@ fn a_legacy_ancestor_cannot_claim_future_history_to_hide_later_access() {
         "coverage ancestor was recorded at",
     );
 }
+
+/// Acceptance test for `fa-r8zg.55`:
+/// A totals-only bundle proving one account's balance on day D contains NOTHING
+/// outside its scope — no other entry payloads, no other account codes, no
+/// other amounts, no document digests, and no access-log records — except the
+/// single authenticated `TimeEvidence` record needed to establish day D is over.
+#[test]
+fn a_totals_only_bundle_contains_nothing_outside_its_scope() {
+    use fa_notary::totals::produce_totals_only_bundle;
+    use fa_verify::totals::{
+        DayOverStatus, TotalsBundleExpectation, TotalsIndexDerivation, day_over_cutoff_ns,
+        verify_totals_bundle,
+    };
+
+    let mut h = harness();
+    let k_book = [0x42u8; 32];
+    // 1. Record unrelated sensitive activity: confidential document, rent/utilities entries,
+    //    and an examiner access event.
+    let secret_doc = h.document(b"CONFIDENTIAL_MERGER_AGREEMENT_DO_NOT_DISCLOSE", 1);
+    h.evidence.push(secret_doc);
+    h.evidence.sort();
+    let _rent_entry = h.post_on(h.rent, 777_777, b"SECRET_RENT_777", 5, EntryClass::ORIGINAL);
+    let _util_entry = h.post_on(
+        h.utilities,
+        888_888,
+        b"SECRET_UTIL_888",
+        7,
+        EntryClass::ORIGINAL,
+    );
+    let (_access_ev, _) = record_access(&mut h, "CONFIDENTIAL_EXAMINER_AUDIT_QUERY");
+
+    // 2. Commit one authenticated TimeEvidence tick strictly after day 2026-03-10 is over
+    //    everywhere on Earth (12:00 UTC on 2026-03-11).
+    let query_day = day(10);
+    let tick_ns = u64::try_from(day_over_cutoff_ns(query_day, None)).unwrap() + 5_000_000;
+    let _ticked = h.tick(tick_ns, true);
+
+    // 3. Publish a real journaled minor-1 checkpoint committing `totals_index_root`
+    //    and `time_evidence_oid`, and verify the accumulator chain recomputes green.
+    let ctx = h.ctx();
+    let published = h
+        .runtime
+        .block_on(fa_notary::checkpoint_with_totals(
+            &mut h.db, &ctx, &h.book, &h.signer, &k_book,
+        ))
+        .expect("checkpoint kernel")
+        .expect("minor-1 checkpoint admitted");
+    assert!(
+        fa_notary::verify_accumulator_with_totals(&h.db, &ctx, &h.book, &h.signer, Some(&k_book),)
+            .expect("verify accumulator")
+            .is_green()
+    );
+
+    // 4. Obtain the verified bundle basis and produce the totals-only bundle
+    //    proving ONLY Cash ("1000") USD on day 10.
+    let (journal, stored_cp) = fa_notary::bundle_basis_with_totals(
+        &h.db,
+        &ctx,
+        &h.book,
+        &published.stored,
+        &h.signer,
+        Some(&k_book),
+    )
+    .expect("basis kernel")
+    .expect("basis verified");
+    let bundle = produce_totals_only_bundle(
+        &h.db, &h.book, &journal, &stored_cp, &k_book, "1000", "USD", query_day, false,
+    )
+    .expect("produce kernel")
+    .expect("totals-only bundle produced");
+    let bundle_bytes = bundle.encode().unwrap();
+    let pk = h.signer.public_key();
+
+    // 5. Verify offline with fa-verify: exact net = -(777_777 + 888_888) = -1_666_665,
+    //    premise = Signed, day is over by the book's own clock!
+    let verified = verify_totals_bundle(
+        &bundle_bytes,
+        &[pk],
+        &TotalsBundleExpectation {
+            account_code: "1000".into(),
+            unit_code: "USD".into(),
+            day: query_day,
+            utc_offset_seconds: None,
+        },
+    )
+    .expect("totals-only bundle verifies offline");
+    assert_eq!(verified.balance.net, -1_666_665);
+    assert_eq!(verified.balance.debits, None);
+    assert_eq!(verified.balance.credits, None);
+    assert!(matches!(
+        verified.balance.index_derivation,
+        TotalsIndexDerivation::Signed { .. }
+    ));
+    assert!(matches!(
+        verified.balance.day_over,
+        DayOverStatus::Over { .. }
+    ));
+
+    // 6. Confidentiality byte scan: ZERO out-of-scope account codes, amounts,
+    //    document bytes/digests, or access-log records appear anywhere in the bundle!
+    let forbidden_slices: Vec<(&str, Vec<u8>)> = vec![
+        ("other account code 6000", b"6000".to_vec()),
+        ("other account code 7000", b"7000".to_vec()),
+        ("rent amount LE i128", 777_777i128.to_le_bytes().to_vec()),
+        (
+            "utilities amount LE i128",
+            888_888i128.to_le_bytes().to_vec(),
+        ),
+        ("rent entry key", b"SECRET_RENT_777".to_vec()),
+        ("util entry key", b"SECRET_UTIL_888".to_vec()),
+        ("secret document text", b"CONFIDENTIAL_MERGER".to_vec()),
+        ("secret document oid", secret_doc.document_oid.0.to_vec()),
+        ("secret document commit", secret_doc.doc_commit.to_vec()),
+        (
+            "access event command",
+            b"CONFIDENTIAL_EXAMINER_AUDIT_QUERY".to_vec(),
+        ),
+    ];
+    for (label, needle) in forbidden_slices {
+        assert!(
+            !bundle_bytes
+                .windows(needle.len())
+                .any(|w| w == needle.as_slice()),
+            "totals-only bundle leaked out-of-scope {label}!"
+        );
+    }
+}

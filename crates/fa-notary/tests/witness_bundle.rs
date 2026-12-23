@@ -29,6 +29,7 @@ fn fixture() -> (
             substrate_chain_commitment: [0x44; 32],
             witness_policy_oid: Some(Oid([0x55; 32])),
             time_evidence_oid: None,
+            totals_index_root: None,
         },
         &[&publisher, &a, &b],
     )
@@ -273,6 +274,7 @@ fn requested_inline_documents_cannot_be_replaced_by_valid_commitment_only_stubs(
             substrate_chain_commitment: [4; 32],
             witness_policy_oid: Some(Oid([0x55; 32])),
             time_evidence_oid: None,
+            totals_index_root: None,
         },
         &[&publisher, &a, &b],
     )

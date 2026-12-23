@@ -54,6 +54,7 @@ pub mod scenario_package;
 pub mod scope;
 pub mod sign;
 pub mod state;
+pub mod totals;
 pub mod tree;
 
 use fa_model::{DecodeError, Id128, Reader, Writer};
@@ -67,19 +68,25 @@ pub use checkpoint::TransparencyCheckpoint;
 pub use journal::{Journal, Leaf, LeafEnvelope, LeafKinds, Record};
 pub use migration_balance::prove_balance_with_migrations;
 pub use production::{
-    BatesAssignment, ConfidentialityDesignation, Fre902Package, LoadFileFormat,
-    MatterProductionPackage, PrivilegeLog, PrivilegeLogRow, PrivilegeMetadata, PrivilegeTreatment,
-    ProductionError, assemble_matter_package, bates_assignments_from_produced,
-    bates_assignments_from_view,
+    BatesAssignment, ClockBound, ConfidentialityDesignation, CounselReview, CustodyReceiptFact,
+    DEFAULT_LATE_DELAY_DAYS, FRE_902_11_COUNTS_DOMAIN, FRE_902_11_COUNTS_FORMAT, FRE_902_11_DOMAIN,
+    Fre902Package, Fre90211Certification, Fre90211Counts, Fre90211EntryFact, Fre90211WeakItem,
+    LoadFileFormat, MatterProductionPackage, PrivilegeLog, PrivilegeLogRow, PrivilegeMetadata,
+    PrivilegeTreatment, ProductionError, RecordedPrincipalKind, SourceDocumentFact, WeakItemReason,
+    assemble_matter_package, bates_assignments_from_produced, bates_assignments_from_view,
 };
 pub use scope::{ScopeIndex, ScopeRequest};
 pub use sign::{CheckpointSigner, SigningKey};
 pub use state::{
     AccumulatorReadWork, AccumulatorState, AccumulatorVerification, CarriedAccumulator,
-    Checkpointed, StateCheck, StoredCheckpoint, StoredState, bundle_basis, chain, checkpoint,
-    checkpoint_carried, checkpoint_carried_counted, checkpoint_counted, latest, prove_balance,
+    Checkpointed, StateCheck, StoredCheckpoint, StoredState, bundle_basis,
+    bundle_basis_with_totals, chain, checkpoint, checkpoint_carried, checkpoint_carried_counted,
+    checkpoint_carried_with_totals, checkpoint_carried_with_totals_counted, checkpoint_counted,
+    checkpoint_with_totals, checkpoint_with_totals_counted, latest, prove_balance,
     prove_consistency, prove_inclusion, prove_prefix, prove_scope, state_oid, state_vid,
-    stored_checkpoint, verify_accumulator, verify_accumulator_counted,
+    stored_checkpoint, stored_checkpoint_with_totals, verify_accumulator,
+    verify_accumulator_counted, verify_accumulator_with_totals,
+    verify_accumulator_with_totals_counted,
 };
 
 /// Refusal codes the notary issues (`FA-REF-12x`).
@@ -116,6 +123,12 @@ pub mod code {
     /// A payload-complete proof, or its transport, would exceed its size
     /// limit. A complete proof is refused, never truncated.
     pub const PROOF_EXPORT_LIMIT: &str = "FA-REF-146";
+    /// A totals-only balance proof was requested against a minor-0 checkpoint
+    /// that does not commit a `totals_index_root` (`fa-r8zg.55`).
+    pub const CHECKPOINT_NO_TOTALS_INDEX: &str = "FA-REF-147";
+    /// Computing the per-account totals index overflowed `i128` arithmetic or
+    /// scale lifting (`fa-r8zg.55`).
+    pub const TOTALS_OVERFLOW: &str = "FA-REF-148";
 }
 
 /// What a checkpoint commits: the root over the first `leaf_count` leaves

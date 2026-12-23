@@ -313,6 +313,7 @@ fn bundle_limits_refuse_too_many_balances_and_oversized_inline_documents_while_a
         substrate_chain_commitment: [0; 32],
         witness_policy_oid: None,
         time_evidence_oid: None,
+        totals_index_root: None,
     };
     let signed = fa_notary::TransparencyCheckpoint::sign(body, &[&h.signer]).unwrap();
     let signed_bytes = signed.canonical_bytes().unwrap();
@@ -707,6 +708,638 @@ fn litigation_production_multi_matter_bates_privilege_and_fre902_end_to_end() {
             .declaration_template_md
             .contains("ACME-SEC-00000001..=ACME-SEC-00000004")
     );
+}
+
+fn utc_day_ns(year: i32, month: u8, day_of_month: u8) -> u64 {
+    let d = DateDay::from_ymd(year, month, day_of_month).unwrap();
+    u64::try_from(d.0).unwrap() * 86_400_000_000_000
+}
+
+fn post_as(
+    h: &mut Harness,
+    principal: VId,
+    expense: VId,
+    cents: i128,
+    key: &[u8],
+    date: DateDay,
+    evidence: Vec<EvidenceRef>,
+) -> (VId, EntryPayload) {
+    let legs = vec![
+        LegPayload::simple(Side::Debit, expense, Amount::new(h.usd, cents)),
+        LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, cents)),
+    ];
+    let proposal = EntryPayload {
+        schema_minor: fa_model::entry::SCHEMA_MINOR,
+        book_id: h.book.book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::ORIGINAL,
+        effective_date: date,
+        document_date: None,
+        description: seal_text(h, "business record entry"),
+        effective_period: None,
+        unit_totals: EntryPayload::fold_unit_totals(&legs).unwrap(),
+        legs,
+        control: None,
+        base_totals: None,
+        idempotency_key: key.to_vec(),
+        origin: EntryOrigin::Intent {
+            intent_oid: Oid([1; 32]),
+            intent_kind: 1,
+        },
+        principal_ref: principal,
+        session_ref: Some(VId(9901)),
+        evidence,
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        extensions: Vec::new(),
+        tags: Vec::new(),
+    };
+    let req = PostRequest {
+        proposal: proposal.clone(),
+        approvals: Vec::new(),
+        plan_certificate: None,
+        capability: Capability::embedded(principal, &["post"]).expect("post"),
+    };
+    let ctx = h.ctx();
+    let db = &mut h.db;
+    let book = &h.book;
+    let vid = h
+        .runtime
+        .block_on(async move { post(db, &ctx, book, req).await })
+        .expect("kernel")
+        .expect("admitted")
+        .entry_ref()
+        .vid;
+    (vid, proposal)
+}
+
+#[test]
+fn the_902_11_template_lists_facts_and_leaves_the_statements_unsigned() {
+    let mut h = harness();
+    let alice = fa_policy::PrincipalRecord::new(
+        h.book.book_id,
+        fa_policy::PrincipalKind::Human,
+        "alice-controller",
+        None,
+        None,
+        None,
+        0,
+    );
+    let alice_id = alice.principal;
+    {
+        let ctx = h.ctx();
+        let req = principal::PrincipalRegistrationRequest {
+            capability: Capability::embedded(PRINCIPAL, &["issue_capability"]).unwrap(),
+            record: alice,
+            effective_date: DateDay::from_ymd(2026, 3, 1).unwrap(),
+            idempotency_key: b"reg-alice".to_vec(),
+            description: seal_text(&h, "register alice"),
+        };
+        let (db, book) = (&mut h.db, &h.book);
+        h.runtime
+            .block_on(async move { principal::register_principal(db, &ctx, book, req).await })
+            .expect("kernel")
+            .expect("registered");
+    }
+
+    // Import a document so the journal carries a real custody receipt for it.
+    let imported_doc = Document {
+        book_id: h.book.book_id,
+        kind: 1,
+        mime: "text/plain".into(),
+        grade: 3,
+        retrieved_by: alice_id,
+        bytes: b"VENDOR INVOICE 902(11) SOURCE".to_vec(),
+    };
+    let imported_oid = imported_doc.oid();
+    let imported_ref = EvidenceRef {
+        document_oid: imported_oid,
+        doc_commit: imported_doc.doc_commit(),
+        role: 1,
+    };
+    {
+        let ctx = h.ctx();
+        let cap = Capability::embedded(alice_id, &["post"]).unwrap();
+        let req = ImportRequest {
+            principal: alice_id,
+            source: fa_model::IntakeSource::Connector {
+                name: "ap-feed".into(),
+                version: "1".into(),
+            },
+            idempotency_key: b"imp-90211".to_vec(),
+            effective_date: DateDay::from_ymd(2026, 3, 15).unwrap(),
+            description: seal_text(&h, "import vendor invoice"),
+            documents: vec![imported_doc.clone()],
+        };
+        let (db, book) = (&mut h.db, &h.book);
+        h.runtime
+            .block_on(async move { import_run(db, &ctx, book, &cap, req).await })
+            .expect("kernel")
+            .expect("imported");
+    }
+
+    let rent = h.rent;
+    let utilities = h.utilities;
+    let evidence = h.evidence.clone();
+    let (timely_vid, _) = post_as(
+        &mut h,
+        alice_id,
+        rent,
+        25_000,
+        b"timely-90211",
+        DateDay::from_ymd(2026, 3, 15).unwrap(),
+        vec![imported_ref],
+    );
+    let (privileged_vid, _) = post_as(
+        &mut h,
+        alice_id,
+        utilities,
+        9_900,
+        b"priv-90211",
+        DateDay::from_ymd(2026, 3, 15).unwrap(),
+        evidence,
+    );
+    h.tick(utc_day_ns(2026, 3, 15), true);
+
+    let c = h.checkpointed();
+    let journal = Journal::read(
+        &h.db,
+        &h.book,
+        Some(c.stored.state.through_seq),
+        c.stored.state.evidence_after,
+    )
+    .unwrap()
+    .unwrap();
+    let bundle = h
+        .bundle(
+            &c.stored,
+            &BundleRequest {
+                scope: BundleScope::Prefix,
+                balances: Vec::new(),
+                inline_documents: false,
+            },
+        )
+        .expect("bundle");
+    let receipt = ProductionReceipt::sign(
+        ReceiptBody {
+            bundle_digest: bundle.digest,
+            producer_principal: PRINCIPAL,
+            produced_at_seq: h.db.frontier().unwrap(),
+            capability_commitment: [0x22; 32],
+            time_evidence_oid: None,
+        },
+        &h.signer,
+    )
+    .unwrap();
+
+    let mut reads = std::collections::BTreeMap::new();
+    reads.insert(imported_oid, DocumentRead::Full(imported_doc));
+    let mut privileged = std::collections::BTreeSet::new();
+    privileged.insert(privileged_vid);
+
+    let cert = fa_notary::Fre90211Certification::generate(
+        "MATTER-90211",
+        &journal,
+        None,
+        &bundle,
+        &c.checkpoint,
+        &receipt,
+        &reads,
+        &privileged,
+        None,
+    )
+    .expect("902(11) certification");
+
+    assert_eq!(cert.counts.total_entries, 2);
+    assert_eq!(cert.counts.disclosed_entries, 1);
+    assert_eq!(cert.counts.privileged_withheld_entries, 1);
+    assert_eq!(cert.counts.delay_within_1_day, 1);
+    assert_eq!(cert.counts.no_clock_evidence, 0);
+    assert_eq!(cert.counts.principal_person, 1);
+    assert_eq!(cert.counts.principal_unknown_kind, 0);
+    assert_eq!(cert.counts.custody_receipt_count, 1);
+    assert!(cert.weak_items.is_empty());
+
+    // Lists all three Rule 803(6) statements unsigned and leaves counsel review open.
+    assert!(cert.template_md.contains("Rule 803(6)(A)"));
+    assert!(
+        cert.template_md
+            .contains("by, or from information transmitted by, someone with knowledge")
+    );
+    assert!(cert.template_md.contains("Rule 803(6)(B)"));
+    assert!(cert.template_md.contains("Rule 803(6)(C)"));
+    assert!(cert.template_md.contains("UNSIGNED"));
+    assert!(
+        cert.template_md
+            .contains("[NAME AND TITLE OF RECORDS CUSTODIAN]")
+    );
+    assert!(cert.template_md.contains("wording not reviewed by counsel"));
+    assert!(cert.template_md.contains("states recorded facts only"));
+    assert!(cert.template_md.contains("902(12)"));
+    assert!(cert.template_md.contains("State business-records rules"));
+    assert!(cert.template_md.contains("reasonable written notice"));
+    assert!(cert.template_md.contains(&format!("{:032x}", timely_vid.0)));
+    assert!(cert.template_md.contains("HumanUpload"));
+    assert!(cert.template_md.contains("ImportReceipt"));
+    assert!(cert.template_md.contains("(person)"));
+    // Privileged entry is withheld completely from the schedule.
+    assert!(
+        !cert
+            .template_md
+            .contains(&format!("{:032x}", privileged_vid.0))
+    );
+
+    // Counts canonical codec round-trips and detects any tampered count.
+    let encoded_counts = cert.counts.encode().unwrap();
+    assert_eq!(
+        fa_notary::Fre90211Counts::decode(&encoded_counts).unwrap(),
+        cert.counts
+    );
+    let mut tampered = cert.counts;
+    tampered.delay_within_1_day += 1;
+    assert!(!cert.counts.diff(&tampered).is_empty());
+}
+
+#[test]
+fn late_agent_made_asserted_and_migrated_entries_are_listed() {
+    let mut h = harness();
+    let person = fa_policy::PrincipalRecord::new(
+        h.book.book_id,
+        fa_policy::PrincipalKind::Human,
+        "pat-preparer",
+        None,
+        None,
+        None,
+        0,
+    );
+    let person_id = person.principal;
+    let agent = fa_policy::PrincipalRecord::new(
+        h.book.book_id,
+        fa_policy::PrincipalKind::Agent,
+        "bookkeeper-bot",
+        Some("fa-agent".into()),
+        Some("claude-sonnet".into()),
+        None,
+        0,
+    );
+    let agent_id = agent.principal;
+    for (rec, key) in [(person, b"reg-person".as_slice()), (agent, b"reg-agent")] {
+        let ctx = h.ctx();
+        let req = principal::PrincipalRegistrationRequest {
+            capability: Capability::embedded(PRINCIPAL, &["issue_capability"]).unwrap(),
+            record: rec,
+            effective_date: DateDay::from_ymd(2026, 3, 1).unwrap(),
+            idempotency_key: key.to_vec(),
+            description: seal_text(&h, "register principal"),
+        };
+        let (db, book) = (&mut h.db, &h.book);
+        h.runtime
+            .block_on(async move { principal::register_principal(db, &ctx, book, req).await })
+            .expect("kernel")
+            .expect("registered");
+    }
+
+    let rent = h.rent;
+    let utilities = h.utilities;
+    let evidence = h.evidence.clone();
+    // 1. Timely entry (effective Mar 15, bounded by Mar 15 tick -> 0d).
+    let (timely_vid, _) = post_as(
+        &mut h,
+        person_id,
+        rent,
+        10_000,
+        b"w-timely",
+        DateDay::from_ymd(2026, 3, 15).unwrap(),
+        evidence.clone(),
+    );
+    h.tick(utc_day_ns(2026, 3, 15), true);
+
+    // 2. Late entry (effective Mar 1, bounded by May 1 tick -> 61d > 30d).
+    let (late_vid, _) = post_as(
+        &mut h,
+        person_id,
+        utilities,
+        4_000,
+        b"w-late",
+        DateDay::from_ymd(2026, 3, 1).unwrap(),
+        evidence,
+    );
+
+    // 3. ManualAssertion entry (no source document; ManagementEstimate reason code 4).
+    let ma_legs = vec![
+        LegPayload::simple(Side::Debit, h.rent, Amount::new(h.usd, 3_500)),
+        LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, 3_500)),
+    ];
+    let ma_proposal = EntryPayload {
+        schema_minor: fa_model::entry::SCHEMA_MINOR,
+        book_id: h.book.book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::ORIGINAL,
+        effective_date: DateDay::from_ymd(2026, 3, 20).unwrap(),
+        document_date: None,
+        description: seal_text(&h, "accrual by manual assertion"),
+        effective_period: None,
+        unit_totals: EntryPayload::fold_unit_totals(&ma_legs).unwrap(),
+        legs: ma_legs,
+        control: None,
+        base_totals: None,
+        idempotency_key: b"w-manual-assert".to_vec(),
+        origin: EntryOrigin::Intent {
+            intent_oid: Oid([2; 32]),
+            intent_kind: 1,
+        },
+        principal_ref: person_id,
+        session_ref: None,
+        evidence: Vec::new(),
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        extensions: Vec::new(),
+        tags: Vec::new(),
+    };
+    let asserted_vid = {
+        let ctx = h.ctx();
+        let cap = Capability::embedded(person_id, &["post"]).unwrap();
+        let stmt = seal_text(&h, "no vendor invoice issued; management estimate");
+        let (db, book) = (&mut h.db, &h.book);
+        h.runtime.block_on(async {
+            attestation::record_manual_assertion(db, &ctx, book, &cap, None, &ma_proposal, 4, stmt)
+                .await
+                .expect("kernel")
+                .expect("attested");
+            post(
+                db,
+                &ctx,
+                book,
+                PostRequest {
+                    proposal: ma_proposal.clone(),
+                    approvals: Vec::new(),
+                    plan_certificate: None,
+                    capability: cap,
+                },
+            )
+            .await
+            .expect("kernel")
+            .expect("posted")
+            .entry_ref()
+            .vid
+        })
+    };
+    h.tick(utc_day_ns(2026, 5, 1), true);
+
+    let c = h.checkpointed();
+    let base_journal = Journal::read(
+        &h.db,
+        &h.book,
+        Some(c.stored.state.through_seq),
+        c.stored.state.evidence_after,
+    )
+    .unwrap()
+    .unwrap();
+
+    // 4 & 5. Append an agent-authored entry and a migrated entry with claimed
+    // original timestamp into a combined journal prefix for 902(11) analysis.
+    let mut records: Vec<(VId, fa_notary::Record, CommitSeq)> = base_journal
+        .leaves
+        .iter()
+        .map(|l| (l.vid, l.record().unwrap(), l.envelope.commit_seq))
+        .collect();
+    let next_seq = c.stored.state.through_seq.0 + 1;
+    let agent_vid = VId(0xA6E7_0001);
+    let agent_legs = vec![
+        LegPayload::simple(Side::Debit, h.rent, Amount::new(h.usd, 2_200)),
+        LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, 2_200)),
+    ];
+    let agent_entry = EntryPayload {
+        schema_minor: fa_model::entry::SCHEMA_MINOR,
+        book_id: h.book.book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::ORIGINAL,
+        effective_date: DateDay::from_ymd(2026, 5, 1).unwrap(),
+        document_date: None,
+        description: seal_text(&h, "agent-drafted promoted entry"),
+        effective_period: None,
+        unit_totals: EntryPayload::fold_unit_totals(&agent_legs).unwrap(),
+        legs: agent_legs,
+        control: None,
+        base_totals: None,
+        idempotency_key: b"w-agent".to_vec(),
+        origin: EntryOrigin::Intent {
+            intent_oid: Oid([3; 32]),
+            intent_kind: 1,
+        },
+        principal_ref: agent_id,
+        session_ref: None,
+        evidence: h.evidence.clone(),
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        extensions: Vec::new(),
+        tags: Vec::new(),
+    }
+    .seal(Vec::new(), None)
+    .unwrap();
+    records.push((
+        agent_vid,
+        fa_notary::Record::Entry(Box::new(agent_entry)),
+        CommitSeq(next_seq),
+    ));
+
+    let migrated_vid = VId(0xB168_0002);
+    let mig_legs = vec![
+        LegPayload::simple(Side::Debit, h.utilities, Amount::new(h.usd, 8_800)),
+        LegPayload::simple(Side::Credit, h.cash, Amount::new(h.usd, 8_800)),
+    ];
+    let migrated_entry = EntryPayload {
+        schema_minor: fa_model::entry::SCHEMA_MINOR,
+        book_id: h.book.book_id,
+        branch_id: Id128::TRUNK,
+        class: EntryClass::MIGRATION,
+        effective_date: DateDay::from_ymd(2026, 5, 1).unwrap(),
+        document_date: None,
+        description: seal_text(&h, "migrated opening balance"),
+        effective_period: None,
+        unit_totals: EntryPayload::fold_unit_totals(&mig_legs).unwrap(),
+        legs: mig_legs,
+        control: None,
+        base_totals: None,
+        idempotency_key: b"w-migrated".to_vec(),
+        origin: EntryOrigin::Migration {
+            run_ref: VId(777),
+            source_system: "legacy-erp".into(),
+            source_id: seal_text(&h, "ERP-001"),
+            source_recorded_at_ns: Some(1_700_000_000_000_000_000),
+            source_entered_by: None,
+            source_approved_by: None,
+            batch_oid: Oid([9; 32]),
+        },
+        principal_ref: person_id,
+        session_ref: None,
+        evidence: Vec::new(),
+        supersession: Vec::new(),
+        pending: None,
+        external_ids: Vec::new(),
+        extensions: Vec::new(),
+        tags: Vec::new(),
+    }
+    .seal(Vec::new(), None)
+    .unwrap();
+    records.push((
+        migrated_vid,
+        fa_notary::Record::Entry(Box::new(migrated_entry)),
+        CommitSeq(next_seq + 1),
+    ));
+
+    let combined = Journal::from_records_with_evidence(
+        h.book.book_id,
+        CommitSeq(next_seq + 1),
+        c.stored.state.evidence_after,
+        records,
+    )
+    .unwrap();
+    let bundle = fa_notary::Bundle {
+        bytes: b"combined-90211-bundle".to_vec(),
+        digest: [0x55; 32],
+    };
+    let receipt = ProductionReceipt::sign(
+        ReceiptBody {
+            bundle_digest: bundle.digest,
+            producer_principal: PRINCIPAL,
+            produced_at_seq: CommitSeq(next_seq + 2),
+            capability_commitment: [0x33; 32],
+            time_evidence_oid: None,
+        },
+        &h.signer,
+    )
+    .unwrap();
+
+    let cert = fa_notary::Fre90211Certification::generate(
+        "MATTER-WEAK",
+        &combined,
+        None,
+        &bundle,
+        &c.checkpoint,
+        &receipt,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeSet::new(),
+        None,
+    )
+    .expect("902(11) certification with weak items");
+
+    assert_eq!(cert.counts.total_entries, 5);
+    assert_eq!(cert.counts.delay_within_1_day, 1);
+    assert!(cert.counts.weak_late_entries >= 1);
+    assert_eq!(cert.counts.weak_agent_made_entries, 1);
+    assert_eq!(cert.counts.weak_manual_assertion_entries, 1);
+    assert_eq!(cert.counts.weak_migrated_entries, 1);
+
+    // Timely entry has no weak reason; each of the four weak items is listed.
+    assert!(cert.weak_items.iter().all(|w| w.entry_vid != timely_vid));
+    assert!(cert.weak_items.iter().any(|w| {
+        w.entry_vid == late_vid
+            && w.reasons
+                .iter()
+                .any(|r| matches!(r, fa_notary::WeakItemReason::LateRecording { delay_days } if *delay_days > 30))
+    }));
+    assert!(cert.weak_items.iter().any(|w| {
+        w.entry_vid == agent_vid
+            && w.reasons
+                .iter()
+                .any(|r| matches!(r, fa_notary::WeakItemReason::AgentMade))
+    }));
+    assert!(cert.weak_items.iter().any(|w| {
+        w.entry_vid == asserted_vid
+            && w.reasons.iter().any(|r| {
+                matches!(
+                    r,
+                    fa_notary::WeakItemReason::ManualAssertion { reason_code: 4 }
+                )
+            })
+    }));
+    assert!(cert.weak_items.iter().any(|w| {
+        w.entry_vid == migrated_vid
+            && w.reasons
+                .iter()
+                .any(|r| matches!(r, fa_notary::WeakItemReason::Migrated { source_system, .. } if source_system == "legacy-erp"))
+    }));
+    assert!(cert.template_md.contains("recorded late"));
+    assert!(cert.template_md.contains("entered by an agent principal"));
+    assert!(cert.template_md.contains("ManualAssertion"));
+    assert!(cert.template_md.contains("legacy-erp"));
+    assert!(cert.template_md.contains("claimed only"));
+}
+
+#[test]
+fn entries_without_clock_evidence_or_a_registered_principal_are_counted_as_unknown() {
+    // Fresh harness has ZERO TimeTicks and ZERO PrincipalRecord registrations.
+    let mut h = harness();
+    h.post_on(h.rent, 15_000, b"unclocked-1", 10, EntryClass::ORIGINAL);
+    h.post_on(h.utilities, 8_000, b"unclocked-2", 20, EntryClass::ORIGINAL);
+
+    let c = h.checkpointed();
+    let journal = Journal::read(
+        &h.db,
+        &h.book,
+        Some(c.stored.state.through_seq),
+        c.stored.state.evidence_after,
+    )
+    .unwrap()
+    .unwrap();
+    let bundle = h
+        .bundle(
+            &c.stored,
+            &BundleRequest {
+                scope: BundleScope::Prefix,
+                balances: Vec::new(),
+                inline_documents: false,
+            },
+        )
+        .expect("bundle");
+    let receipt = ProductionReceipt::sign(
+        ReceiptBody {
+            bundle_digest: bundle.digest,
+            producer_principal: PRINCIPAL,
+            produced_at_seq: h.db.frontier().unwrap(),
+            capability_commitment: [0x66; 32],
+            time_evidence_oid: None,
+        },
+        &h.signer,
+    )
+    .unwrap();
+
+    let cert = fa_notary::Fre90211Certification::generate(
+        "MATTER-UNKNOWN",
+        &journal,
+        None,
+        &bundle,
+        &c.checkpoint,
+        &receipt,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeSet::new(),
+        None,
+    )
+    .expect("902(11) certification without clocks or principal registrations");
+
+    assert_eq!(cert.counts.total_entries, 2);
+    assert_eq!(cert.counts.disclosed_entries, 2);
+    assert_eq!(cert.counts.no_clock_evidence, 2);
+    assert_eq!(cert.counts.delay_within_1_day, 0);
+    assert_eq!(cert.counts.delay_2_to_7_days, 0);
+    assert_eq!(cert.counts.delay_8_to_30_days, 0);
+    assert_eq!(cert.counts.delay_over_30_days, 0);
+    assert_eq!(cert.counts.principal_unknown_kind, 2);
+    assert_eq!(cert.counts.principal_person, 0);
+    assert_eq!(cert.counts.principal_system, 0);
+    assert_eq!(cert.counts.principal_agent, 0);
+    assert!(cert.entries.iter().all(|e| e.delay_days.is_none()));
+    assert!(
+        cert.entries
+            .iter()
+            .all(|e| e.principal_kind == fa_notary::RecordedPrincipalKind::Unknown)
+    );
+    assert!(cert.template_md.contains("unknown kind"));
+    assert!(cert.template_md.contains("no clock evidence"));
 }
 
 #[path = "notary/supplemented_production.rs"]

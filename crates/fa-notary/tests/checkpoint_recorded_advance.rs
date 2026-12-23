@@ -106,6 +106,7 @@ fn signed(journal: &Journal, witnessed: bool) -> Vec<u8> {
         substrate_chain_commitment: [0x44; 32],
         witness_policy_oid: Some(Oid([0x55; 32])),
         time_evidence_oid: None,
+        totals_index_root: None,
     };
     let signed = if witnessed {
         TransparencyCheckpoint::sign(body, &[&publisher, &a, &b])

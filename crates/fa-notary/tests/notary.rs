@@ -13,6 +13,8 @@
 mod harness;
 #[allow(unused_imports)]
 use harness::*;
+#[path = "../../fa-journal/tests/support/signed_approval.rs"]
+mod signed_approval;
 
 #[test]
 fn every_entry_proves_inclusion_against_a_journaled_state() {
@@ -690,6 +692,30 @@ fn balance_proofs_refold_exactly_the_register_balances_and_refuse_tampering() {
     );
 }
 
+/// An approver's real Ed25519 key, so a bundle that carries the approval
+/// verifies outside the book.
+#[derive(Debug)]
+struct ApproverKey(SigningKey);
+
+impl fa_policy::PrincipalSigner for ApproverKey {
+    fn public_key(&self) -> [u8; 32] {
+        self.0.public_key()
+    }
+
+    fn sign_ed25519(&self, message: &[u8]) -> [u8; 64] {
+        self.0.sign(message)
+    }
+}
+
+#[derive(Debug)]
+struct Ed25519;
+
+impl fa_policy::SignatureVerifier for Ed25519 {
+    fn verify_ed25519(&self, public_key: &[u8; 32], message: &[u8], signature: &[u8; 64]) -> bool {
+        fa_notary::sign::ed25519::verify(public_key, message, signature).is_ok()
+    }
+}
+
 fn approve_two(h: &mut Harness, digest: [u8; 32]) -> Vec<fa_model::ApprovalRef> {
     [VId(8), VId(9)]
         .into_iter()
@@ -702,8 +728,14 @@ fn approve_two(h: &mut Harness, digest: [u8; 32]) -> Vec<fa_model::ApprovalRef> 
                 approved_proposal_digest: digest,
                 role: 0,
             };
+            let key = ApproverKey(SigningKey::from_seed(&fa_model::domain_digest(
+                b"notary-approver-key",
+                &[&who.0.to_le_bytes()],
+            )));
             h.runtime
-                .block_on(async move { record_approval(db, &ctx, book, req).await })
+                .block_on(signed_approval::approve_by(
+                    db, &ctx, book, req, None, &key, &Ed25519,
+                ))
                 .expect("kernel")
                 .expect("approved")
                 .approval()
@@ -2290,6 +2322,7 @@ impl Cut {
                 .collect(),
             approvals: None,
             closures: None,
+            connector_proofs: None,
         };
         self.md = fa_verify::bundle::manifest_md(manifest, &summary).into_bytes();
         self
@@ -2940,6 +2973,7 @@ fn portable_control_closure_rejects_omission_and_later_policy_substitution() {
         substrate_chain_commitment: [0u8; 32],
         witness_policy_oid: None,
         time_evidence_oid: None,
+        totals_index_root: None,
     };
     let forged_cp =
         fa_notary::checkpoint::TransparencyCheckpoint::sign(forged_cp_body, &[&h.signer])

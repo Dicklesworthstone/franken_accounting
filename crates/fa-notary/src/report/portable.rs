@@ -40,7 +40,7 @@ const CITE: &str = "plan §12.2, §13.2–13.3, FA-INV-13/14 (authenticated port
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExpectedCheckpoint {
     Statement(Statement),
-    Signed(TransparencyCheckpoint),
+    Signed(Box<TransparencyCheckpoint>),
 }
 
 impl ExpectedCheckpoint {
@@ -63,7 +63,7 @@ impl ExpectedCheckpoint {
                 })
         } else {
             TransparencyCheckpoint::decode(bytes)
-                .map(Self::Signed)
+                .map(|cp| Self::Signed(Box::new(cp)))
                 .map_err(|error| {
                     verification_refusal(
                         format!("malformed expected signed checkpoint: {error}"),
@@ -764,6 +764,7 @@ mod tests {
             substrate_chain_commitment: [0x33; 32],
             witness_policy_oid: None,
             time_evidence_oid: None,
+            totals_index_root: None,
         };
         let checkpoint = TransparencyCheckpoint::sign(body, &[signer]).expect("sign checkpoint");
         let cp_bytes = checkpoint.canonical_bytes().expect("cp bytes");
@@ -947,6 +948,7 @@ mod tests {
                     substrate_chain_commitment: [0x33; 32],
                     witness_policy_oid: None,
                     time_evidence_oid: None,
+                    totals_index_root: None,
                 },
                 &[&signer],
             )
@@ -1054,6 +1056,7 @@ mod tests {
                     substrate_chain_commitment: [0x33; 32],
                     witness_policy_oid: None,
                     time_evidence_oid: None,
+                    totals_index_root: None,
                 },
                 &[&signer],
             )

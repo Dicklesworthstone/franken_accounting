@@ -12,6 +12,7 @@ use fa_journal::genesis::BookSpec;
 use fa_journal::refusal::Outcome;
 use fa_journal::{FxLawId, FxRateDocument};
 use fa_model::{EntryOrigin, Oid, Reader};
+use fa_money::{UnitKind, UnitRegistry};
 use fgdb_types::{CommitSeq, VId};
 
 use crate::{Journal, Record};
@@ -188,6 +189,7 @@ fn claims(journal: &Journal, known_at: CommitSeq) -> Outcome<RateClaims> {
                             | FxLawId::SettlementAllocatedCarrying
                             | FxLawId::SettlementSpotCarrying
                             | FxLawId::YearEndCloseCarrying
+                            | FxLawId::CarryingTransfer
                     )
                 ) {
                     return Ok(Err(refused(
@@ -394,6 +396,7 @@ pub(super) fn trace_certificate(bytes: &[u8], journal: &Journal, known_at: Commi
 pub(super) fn validate(
     journal: &Journal,
     known_at: CommitSeq,
+    units: &UnitRegistry,
     book_spec: &[u8],
     rates: &[(Oid, Vec<u8>)],
 ) -> Outcome<()> {
@@ -417,15 +420,18 @@ pub(super) fn validate(
     // An unvalued foreign entry outside the report's selected dates may be
     // harmless to a local fold, but this portable profile validates the entire
     // retained valuation prefix. Refuse it before emitting unverifiable bytes.
+    // Hours, shares and other quantities are not money: they need no value and
+    // functional totals leave them out.
     for leaf in &journal.leaves {
         if leaf.envelope.is_entry() && leaf.envelope.commit_seq <= known_at {
             let entry = fa_model::Entry::decode(&leaf.payload)?;
             if entry.proposal.base_totals.is_none()
-                && entry
-                    .proposal
-                    .legs
-                    .iter()
-                    .any(|leg| leg.amount.unit != spec.base_unit)
+                && entry.proposal.legs.iter().any(|leg| {
+                    leg.amount.unit != spec.base_unit
+                        && units
+                            .get(leg.amount.unit)
+                            .is_none_or(|unit| matches!(unit.kind, UnitKind::Currency { .. }))
+                })
             {
                 return Ok(Err(refused(
                     "portable functional source contains an unvalued foreign entry",

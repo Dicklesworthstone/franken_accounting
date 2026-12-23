@@ -1,10 +1,11 @@
 //! Signed `TransparencyCheckpoint`s (plan §13.2, Appendix A).
 //!
 //! ```text
-//! body = schema_major u16 (1) ‖ schema_minor u16 (0)
+//! body = schema_major u16 (1) ‖ schema_minor u16 (0 | 1)
 //!      ‖ Statement (book_id [16] ‖ branch_id [16] ‖ through_seq u64 ‖ leaf_count u64 ‖ root [32])
 //!      ‖ state_oid [32] ‖ scope_index_root [32] ‖ substrate_chain_commitment [32]
 //!      ‖ opt([32] witness_policy_oid) ‖ opt([32] time_evidence_oid)
+//!      [‖ totals_index_root [32], present iff schema_minor == 1]
 //! body_digest    = BLAKE3("fa:checkpoint:v1" ‖ body)
 //! signed message = "fa:checkpoint-signature:v1" ‖ body_digest
 //! signature      = signer_key_id [32] ‖ scheme u16 ‖ bytes(signature)
@@ -58,6 +59,8 @@ pub const CHECKPOINT_OID_DOMAIN: &[u8] = b"fa:transparency-checkpoint:v1";
 pub const CHECKPOINT_VID_DOMAIN: &[u8] = b"fa:vid:transparency-checkpoint:v1";
 pub const CHECKPOINT_SCHEMA_MAJOR: u16 = 1;
 pub const CHECKPOINT_SCHEMA_MINOR: u16 = 0;
+/// Checkpoint body minor version 1 appends `totals_index_root: [u8; 32]` (`fa-r8zg.55`).
+pub const CHECKPOINT_SCHEMA_MINOR_TOTALS: u16 = 1;
 /// Bounds for the decoder: signers per checkpoint and signature length.
 pub const MAX_SIGNATURES: usize = 64;
 const MAX_SIGNATURE_BYTES: usize = 1024;
@@ -100,11 +103,18 @@ pub struct CheckpointBody {
     pub substrate_chain_commitment: Digest,
     pub witness_policy_oid: Option<Oid>,
     pub time_evidence_oid: Option<Oid>,
+    /// Root of the per-account totals index (`fa-r8zg.55`); present iff `schema_minor == 1`.
+    pub totals_index_root: Option<Digest>,
 }
 
 impl CheckpointBody {
     fn encode(&self, w: &mut Writer) {
-        w.u16(CHECKPOINT_SCHEMA_MAJOR).u16(CHECKPOINT_SCHEMA_MINOR);
+        let minor = if self.totals_index_root.is_some() {
+            CHECKPOINT_SCHEMA_MINOR_TOTALS
+        } else {
+            CHECKPOINT_SCHEMA_MINOR
+        };
+        w.u16(CHECKPOINT_SCHEMA_MAJOR).u16(minor);
         self.statement.encode(w);
         w.fixed(&self.state_oid.0)
             .fixed(&self.scope_index_root)
@@ -115,32 +125,48 @@ impl CheckpointBody {
             .opt(self.time_evidence_oid.as_ref(), |w, o| {
                 w.fixed(&o.0);
             });
+        if let Some(root) = &self.totals_index_root {
+            w.fixed(root);
+        }
     }
 
     fn read(r: &mut Reader<'_>) -> Result<Self, DecodeError> {
         if r.u16("checkpoint.schema_major")? != CHECKPOINT_SCHEMA_MAJOR {
             return Err(r.invalid("checkpoint.schema_major"));
         }
-        if r.u16("checkpoint.schema_minor")? != CHECKPOINT_SCHEMA_MINOR {
+        let minor = r.u16("checkpoint.schema_minor")?;
+        if minor != CHECKPOINT_SCHEMA_MINOR && minor != CHECKPOINT_SCHEMA_MINOR_TOTALS {
             return Err(r.invalid("checkpoint.schema_minor"));
         }
+        let statement = Statement {
+            book_id: Id128(r.fixed("checkpoint.book_id")?),
+            branch_id: Id128(r.fixed("checkpoint.branch_id")?),
+            through_seq: CommitSeq(r.u64("checkpoint.through_seq")?),
+            leaf_count: r.u64("checkpoint.leaf_count")?,
+            root: r.fixed("checkpoint.root")?,
+        };
+        let state_oid = Oid(r.fixed("checkpoint.state_oid")?);
+        let scope_index_root = r.fixed("checkpoint.scope_index_root")?;
+        let substrate_chain_commitment = r.fixed("checkpoint.substrate_chain_commitment")?;
+        let witness_policy_oid = r.opt("checkpoint.witness_policy_oid", |r| {
+            r.fixed("checkpoint.witness_policy_oid").map(Oid)
+        })?;
+        let time_evidence_oid = r.opt("checkpoint.time_evidence_oid", |r| {
+            r.fixed("checkpoint.time_evidence_oid").map(Oid)
+        })?;
+        let totals_index_root = if minor >= CHECKPOINT_SCHEMA_MINOR_TOTALS {
+            Some(r.fixed("checkpoint.totals_index_root")?)
+        } else {
+            None
+        };
         Ok(Self {
-            statement: Statement {
-                book_id: Id128(r.fixed("checkpoint.book_id")?),
-                branch_id: Id128(r.fixed("checkpoint.branch_id")?),
-                through_seq: CommitSeq(r.u64("checkpoint.through_seq")?),
-                leaf_count: r.u64("checkpoint.leaf_count")?,
-                root: r.fixed("checkpoint.root")?,
-            },
-            state_oid: Oid(r.fixed("checkpoint.state_oid")?),
-            scope_index_root: r.fixed("checkpoint.scope_index_root")?,
-            substrate_chain_commitment: r.fixed("checkpoint.substrate_chain_commitment")?,
-            witness_policy_oid: r.opt("checkpoint.witness_policy_oid", |r| {
-                r.fixed("checkpoint.witness_policy_oid").map(Oid)
-            })?,
-            time_evidence_oid: r.opt("checkpoint.time_evidence_oid", |r| {
-                r.fixed("checkpoint.time_evidence_oid").map(Oid)
-            })?,
+            statement,
+            state_oid,
+            scope_index_root,
+            substrate_chain_commitment,
+            witness_policy_oid,
+            time_evidence_oid,
+            totals_index_root,
         })
     }
 
@@ -336,6 +362,7 @@ mod tests {
             substrate_chain_commitment: [5; 32],
             witness_policy_oid: None,
             time_evidence_oid: None,
+            totals_index_root: None,
         }
     }
 
@@ -364,9 +391,21 @@ mod tests {
         let mut v = body();
         v.time_evidence_oid = Some(Oid([6; 32]));
         variants.push(v);
+        let mut v = body();
+        v.totals_index_root = Some([9; 32]);
+        variants.push(v);
         for v in variants {
             assert_ne!(v.signed_message().unwrap(), message);
         }
+        // Minor-1 checkpoint carries totals_index_root, round-trips, and verifies independently.
+        let mut with_totals = body();
+        with_totals.totals_index_root = Some([0x77; 32]);
+        let cp1 = TransparencyCheckpoint::sign(with_totals, &[&a]).unwrap();
+        let bytes1 = cp1.canonical_bytes().unwrap();
+        assert_eq!(bytes1[2..4], CHECKPOINT_SCHEMA_MINOR_TOTALS.to_le_bytes());
+        assert_eq!(TransparencyCheckpoint::decode(&bytes1).unwrap(), cp1);
+        let verified1 = fa_verify::verify_checkpoint(&bytes1, &[a.public_key()]).unwrap();
+        assert_eq!(verified1.totals_index_root, Some([0x77; 32]));
         // The body bytes are a prefix of the object; trailing bytes refused.
         let mut long = bytes.clone();
         long.push(0);

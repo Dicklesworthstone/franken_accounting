@@ -9,16 +9,26 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use fa_journal::attestation::{AttestationClaim, Subject};
+use fa_journal::custody::CustodyBody;
 use fa_journal::{DocumentRead, KernelError, Produced, ProductionView, RedactedView};
-use fa_model::{DecodeError, EncodeError, Oid};
+use fa_model::{
+    ControlPayload, DecodeError, EncodeError, EntryClass, EntryOrigin, Oid, Reader, Writer,
+};
 use fa_time::DateDay;
 use fgdb_crypto::Hasher;
-use fgdb_types::CommitSeq;
+use fgdb_types::{CommitSeq, VId};
 
 use crate::bundle::{Bundle, ProductionReceipt};
+use crate::journal::{Journal, Record};
 use crate::state::StoredCheckpoint;
 
 pub const PRIVILEGE_LOG_DOMAIN: &[u8] = b"fa:privilege-log:v1";
+pub const FRE_902_11_DOMAIN: &[u8] = b"fa:fre-902-11:v1";
+pub const FRE_902_11_COUNTS_FORMAT: &[u8] = b"fa:fre-902-11-counts:v1";
+pub const FRE_902_11_COUNTS_DOMAIN: &[u8] = b"fa:fre-902-11-counts:v1";
+pub const DEFAULT_LATE_DELAY_DAYS: i64 = 30;
+const NANOS_PER_DAY: u64 = 86_400_000_000_000;
 pub const MAX_BATES_PREFIX_BYTES: usize = fa_journal::production::MAX_BATES_PREFIX_BYTES;
 pub const MAX_MATTER_ID_BYTES: usize = fa_journal::production::MAX_MATTER_BYTES;
 pub const MAX_EXHIBIT_LABEL_BYTES: usize = fa_journal::attestation::MAX_EXHIBIT_LABEL_BYTES;
@@ -659,6 +669,904 @@ impl Fre902Package {
     }
 }
 
+/// Recorded principal kind resolved from optional `PrincipalRecord` controls in
+/// the journal (bead `fa-r8zg.46`). Unregistered principals are explicitly
+/// reported as `Unknown` (`"unknown kind"`), never guessed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecordedPrincipalKind {
+    Person,
+    System,
+    Agent,
+    Unknown,
+}
+
+impl RecordedPrincipalKind {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::System => "system",
+            Self::Agent => "agent",
+            Self::Unknown => "unknown kind",
+        }
+    }
+
+    fn from_policy_kind_str(kind: &str) -> Self {
+        match kind {
+            "human" => Self::Person,
+            "service" => Self::System,
+            "agent" => Self::Agent,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Optional legal-counsel review record for the FRE 902(11) template wording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CounselReview {
+    pub reviewer: String,
+    pub reviewed_on: DateDay,
+}
+
+/// A journaled `TimeTick` bounding when an entry was recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClockBound {
+    pub tick_vid: VId,
+    pub commit_seq: CommitSeq,
+    pub observed_utc_ns: u64,
+    pub observed_day: DateDay,
+    pub monotonic_ok: bool,
+}
+
+/// A custody receipt or transfer record associated with a cited document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustodyReceiptFact {
+    pub event_vid: VId,
+    pub document_oid: Oid,
+    pub commit_seq: CommitSeq,
+    pub kind: String,
+    pub detail: String,
+}
+
+/// Source-document provenance fact supporting Rule 803(6)(A) ("or from
+/// information transmitted by someone with knowledge").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceDocumentFact {
+    pub document_oid: Oid,
+    pub doc_commit: [u8; 32],
+    pub grade_tag: Option<u8>,
+    pub grade_label: String,
+    pub retrieved_by: Option<VId>,
+    pub reviewed_by: Vec<VId>,
+}
+
+/// Specific weakness a records custodian must see before signing a 902(11)
+/// certification (bead `fa-r8zg.46`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WeakItemReason {
+    LateRecording {
+        delay_days: i64,
+    },
+    AgentMade,
+    ManualAssertion {
+        reason_code: u16,
+    },
+    Migrated {
+        source_system: String,
+        claimed_recorded_at_ns: Option<i64>,
+    },
+}
+
+impl WeakItemReason {
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::LateRecording { delay_days } => {
+                format!("recorded late ({delay_days} days after effective date)")
+            }
+            Self::AgentMade => "entered by an agent principal".to_string(),
+            Self::ManualAssertion { reason_code } => {
+                format!("rests on a ManualAssertion (reason code {reason_code})")
+            }
+            Self::Migrated {
+                source_system,
+                claimed_recorded_at_ns,
+            } => match claimed_recorded_at_ns {
+                Some(ns) => format!(
+                    "migrated from `{source_system}` (original recording time {ns} ns is claimed only)"
+                ),
+                None => format!(
+                    "migrated from `{source_system}` (original recording time not supplied; claimed migration provenance only)"
+                ),
+            },
+        }
+    }
+}
+
+/// A flagged entry in the FRE 902(11) weaknesses schedule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fre90211WeakItem {
+    pub entry_vid: VId,
+    pub recorded_seq: CommitSeq,
+    pub effective_date: Option<DateDay>,
+    pub reasons: Vec<WeakItemReason>,
+}
+
+/// Recorded facts extracted from the journal for one disclosed entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fre90211EntryFact {
+    pub entry_vid: VId,
+    pub entry_class: EntryClass,
+    pub effective_date: Option<DateDay>,
+    pub recorded_seq: CommitSeq,
+    pub lower_clock_bound: Option<ClockBound>,
+    pub upper_clock_bound: Option<ClockBound>,
+    pub delay_days: Option<i64>,
+    pub principal: VId,
+    pub principal_kind: RecordedPrincipalKind,
+    pub session: Option<VId>,
+    pub source_documents: Vec<SourceDocumentFact>,
+    pub weak_reasons: Vec<WeakItemReason>,
+}
+
+/// Recomputable summary counts carried by an FRE 902(11) template and checked
+/// offline by `fa-verify` (bead `fa-r8zg.46`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Fre90211Counts {
+    pub total_entries: u64,
+    pub disclosed_entries: u64,
+    pub privileged_withheld_entries: u64,
+    pub delay_before_effective_date: u64,
+    pub delay_within_1_day: u64,
+    pub delay_2_to_7_days: u64,
+    pub delay_8_to_30_days: u64,
+    pub delay_over_30_days: u64,
+    pub no_clock_evidence: u64,
+    pub principal_person: u64,
+    pub principal_system: u64,
+    pub principal_agent: u64,
+    pub principal_unknown_kind: u64,
+    pub weak_late_entries: u64,
+    pub weak_agent_made_entries: u64,
+    pub weak_manual_assertion_entries: u64,
+    pub weak_migrated_entries: u64,
+    pub custody_receipt_count: u64,
+}
+
+impl Fre90211Counts {
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let mut w = Writer::new();
+        w.bytes(FRE_902_11_COUNTS_FORMAT)
+            .u64(self.total_entries)
+            .u64(self.disclosed_entries)
+            .u64(self.privileged_withheld_entries)
+            .u64(self.delay_before_effective_date)
+            .u64(self.delay_within_1_day)
+            .u64(self.delay_2_to_7_days)
+            .u64(self.delay_8_to_30_days)
+            .u64(self.delay_over_30_days)
+            .u64(self.no_clock_evidence)
+            .u64(self.principal_person)
+            .u64(self.principal_system)
+            .u64(self.principal_agent)
+            .u64(self.principal_unknown_kind)
+            .u64(self.weak_late_entries)
+            .u64(self.weak_agent_made_entries)
+            .u64(self.weak_manual_assertion_entries)
+            .u64(self.weak_migrated_entries)
+            .u64(self.custody_receipt_count);
+        w.finish()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
+        let mut r = Reader::new(bytes);
+        if r.bytes(64, "fre902_11_counts.format")? != FRE_902_11_COUNTS_FORMAT {
+            return Err(r.invalid("fre902_11_counts.format"));
+        }
+        let counts = Self {
+            total_entries: r.u64("fre902_11_counts.total_entries")?,
+            disclosed_entries: r.u64("fre902_11_counts.disclosed_entries")?,
+            privileged_withheld_entries: r.u64("fre902_11_counts.privileged_withheld_entries")?,
+            delay_before_effective_date: r.u64("fre902_11_counts.delay_before_effective_date")?,
+            delay_within_1_day: r.u64("fre902_11_counts.delay_within_1_day")?,
+            delay_2_to_7_days: r.u64("fre902_11_counts.delay_2_to_7_days")?,
+            delay_8_to_30_days: r.u64("fre902_11_counts.delay_8_to_30_days")?,
+            delay_over_30_days: r.u64("fre902_11_counts.delay_over_30_days")?,
+            no_clock_evidence: r.u64("fre902_11_counts.no_clock_evidence")?,
+            principal_person: r.u64("fre902_11_counts.principal_person")?,
+            principal_system: r.u64("fre902_11_counts.principal_system")?,
+            principal_agent: r.u64("fre902_11_counts.principal_agent")?,
+            principal_unknown_kind: r.u64("fre902_11_counts.principal_unknown_kind")?,
+            weak_late_entries: r.u64("fre902_11_counts.weak_late_entries")?,
+            weak_agent_made_entries: r.u64("fre902_11_counts.weak_agent_made_entries")?,
+            weak_manual_assertion_entries: r
+                .u64("fre902_11_counts.weak_manual_assertion_entries")?,
+            weak_migrated_entries: r.u64("fre902_11_counts.weak_migrated_entries")?,
+            custody_receipt_count: r.u64("fre902_11_counts.custody_receipt_count")?,
+        };
+        r.finish()?;
+        Ok(counts)
+    }
+
+    pub fn digest(&self) -> Result<[u8; 32], EncodeError> {
+        Ok(hash_domain(FRE_902_11_COUNTS_DOMAIN, &self.encode()?))
+    }
+
+    /// Compare two count tables field-by-field, returning all differences.
+    #[must_use]
+    pub fn diff(&self, other: &Self) -> Vec<String> {
+        let mut diffs = Vec::new();
+        let mut check = |name: &str, a: u64, b: u64| {
+            if a != b {
+                diffs.push(format!("{name}: declared {a} != recomputed {b}"));
+            }
+        };
+        check("total_entries", self.total_entries, other.total_entries);
+        check(
+            "disclosed_entries",
+            self.disclosed_entries,
+            other.disclosed_entries,
+        );
+        check(
+            "privileged_withheld_entries",
+            self.privileged_withheld_entries,
+            other.privileged_withheld_entries,
+        );
+        check(
+            "delay_before_effective_date",
+            self.delay_before_effective_date,
+            other.delay_before_effective_date,
+        );
+        check(
+            "delay_within_1_day",
+            self.delay_within_1_day,
+            other.delay_within_1_day,
+        );
+        check(
+            "delay_2_to_7_days",
+            self.delay_2_to_7_days,
+            other.delay_2_to_7_days,
+        );
+        check(
+            "delay_8_to_30_days",
+            self.delay_8_to_30_days,
+            other.delay_8_to_30_days,
+        );
+        check(
+            "delay_over_30_days",
+            self.delay_over_30_days,
+            other.delay_over_30_days,
+        );
+        check(
+            "no_clock_evidence",
+            self.no_clock_evidence,
+            other.no_clock_evidence,
+        );
+        check(
+            "principal_person",
+            self.principal_person,
+            other.principal_person,
+        );
+        check(
+            "principal_system",
+            self.principal_system,
+            other.principal_system,
+        );
+        check(
+            "principal_agent",
+            self.principal_agent,
+            other.principal_agent,
+        );
+        check(
+            "principal_unknown_kind",
+            self.principal_unknown_kind,
+            other.principal_unknown_kind,
+        );
+        check(
+            "weak_late_entries",
+            self.weak_late_entries,
+            other.weak_late_entries,
+        );
+        check(
+            "weak_agent_made_entries",
+            self.weak_agent_made_entries,
+            other.weak_agent_made_entries,
+        );
+        check(
+            "weak_manual_assertion_entries",
+            self.weak_manual_assertion_entries,
+            other.weak_manual_assertion_entries,
+        );
+        check(
+            "weak_migrated_entries",
+            self.weak_migrated_entries,
+            other.weak_migrated_entries,
+        );
+        check(
+            "custody_receipt_count",
+            self.custody_receipt_count,
+            other.custody_receipt_count,
+        );
+        diffs
+    }
+}
+
+fn provenance_grade_label(tag: u8) -> &'static str {
+    match tag {
+        1 => "ThirdPartySigned",
+        2 => "Connector",
+        3 => "HumanUpload",
+        4 => "AgentUpload",
+        5 => "Generated",
+        _ => "UnknownGrade",
+    }
+}
+
+fn utc_ns_to_date_day(observed_utc_ns: u64) -> Option<DateDay> {
+    let days = observed_utc_ns / NANOS_PER_DAY;
+    i32::try_from(days).ok().map(DateDay)
+}
+
+/// FRE 902(11) / Rule 803(6) business-records certification template generated
+/// directly from journaled facts (plan §13.4, bead `fa-r8zg.46`).
+///
+/// States recorded facts and explicit weaknesses only; never signs or asserts
+/// legal admissibility. All three Rule 803(6) statements are left unsigned for
+/// a named custodian to review and execute after legal counsel review.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Fre90211Certification {
+    pub matter_id: String,
+    pub book_id_hex: String,
+    pub branch_id_hex: String,
+    pub through_seq: CommitSeq,
+    pub checkpoint_oid_hex: String,
+    pub bundle_digest_hex: String,
+    pub counts: Fre90211Counts,
+    pub entries: Vec<Fre90211EntryFact>,
+    pub custody_receipts: Vec<CustodyReceiptFact>,
+    pub weak_items: Vec<Fre90211WeakItem>,
+    pub counsel_review: Option<CounselReview>,
+    pub template_md: String,
+    pub counts_digest: [u8; 32],
+    pub template_digest: [u8; 32],
+}
+
+impl Fre90211Certification {
+    /// Build an unsigned FRE 902(11) business-records certification template
+    /// from the authenticated `journal` prefix, the produced `bundle`,
+    /// `checkpoint`, `receipt`, capability-filtered `reads`, optional explicit
+    /// `in_scope_entries` (when `None`, every non-control accounting entry in
+    /// `journal` is included), `privileged_entries` (whose content is withheld
+    /// from the template), and optional `counsel_review`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate(
+        matter_id: impl Into<String>,
+        journal: &Journal,
+        in_scope_entries: Option<&BTreeSet<VId>>,
+        bundle: &Bundle,
+        checkpoint: &StoredCheckpoint,
+        receipt: &ProductionReceipt,
+        reads: &BTreeMap<Oid, DocumentRead>,
+        privileged_entries: &BTreeSet<VId>,
+        counsel_review: Option<CounselReview>,
+    ) -> Result<Self, ProductionError> {
+        let matter_id = matter_id.into();
+        if matter_id.trim().is_empty() {
+            return Err(ProductionError::InvalidField("matter_id"));
+        }
+        if receipt.body.bundle_digest != bundle.digest {
+            return Err(ProductionError::InvalidField(
+                "receipt bundle_digest does not match bundle",
+            ));
+        }
+
+        let mut clock_ticks: Vec<ClockBound> = Vec::new();
+        let mut principal_kinds: BTreeMap<VId, (u32, RecordedPrincipalKind)> = BTreeMap::new();
+        let mut manual_assertions: BTreeMap<[u8; 32], u16> = BTreeMap::new();
+        let mut document_reviewers: BTreeMap<Oid, Vec<VId>> = BTreeMap::new();
+        let mut custody_by_doc: BTreeMap<Oid, Vec<CustodyReceiptFact>> = BTreeMap::new();
+        let mut decoded_entries: Vec<(VId, CommitSeq, Option<i32>, fa_model::Entry)> = Vec::new();
+
+        for leaf in &journal.leaves {
+            let record = leaf
+                .record()
+                .map_err(|_| ProductionError::InvalidField("journal leaf decode"))?;
+            match record {
+                Record::Entry(entry) => {
+                    if let Some(ControlPayload::TimeTick {
+                        observed_utc_ns,
+                        monotonic_ok,
+                        ..
+                    }) = &entry.proposal.control
+                        && let Some(observed_day) = utc_ns_to_date_day(*observed_utc_ns)
+                    {
+                        clock_ticks.push(ClockBound {
+                            tick_vid: leaf.vid,
+                            commit_seq: leaf.envelope.commit_seq,
+                            observed_utc_ns: *observed_utc_ns,
+                            observed_day,
+                            monotonic_ok: *monotonic_ok,
+                        });
+                    }
+                    if let Some(principal_rec) = fa_journal::principal::record_of(&entry.proposal) {
+                        let kind = RecordedPrincipalKind::from_policy_kind_str(
+                            principal_rec.kind.as_str(),
+                        );
+                        let replace = principal_kinds.get(&principal_rec.principal).is_none_or(
+                            |(existing_gen, _)| principal_rec.generation >= *existing_gen,
+                        );
+                        if replace {
+                            principal_kinds
+                                .insert(principal_rec.principal, (principal_rec.generation, kind));
+                        }
+                    }
+                    decoded_entries.push((
+                        leaf.vid,
+                        leaf.envelope.commit_seq,
+                        leaf.envelope.effective_day,
+                        *entry,
+                    ));
+                }
+                Record::Attestation(stored) => {
+                    match (&stored.attestation.claim, stored.attestation.subject) {
+                        (
+                            AttestationClaim::ManualAssertion { reason_code, .. },
+                            Subject::Proposal(digest),
+                        ) => {
+                            manual_assertions.insert(digest, *reason_code);
+                        }
+                        (AttestationClaim::Reviewed { .. }, Subject::Document(doc_oid)) => {
+                            let list = document_reviewers.entry(doc_oid).or_default();
+                            if !list.contains(&stored.attestation.principal) {
+                                list.push(stored.attestation.principal);
+                                list.sort();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Record::Custody(ev) => {
+                    let (kind, detail) = match &ev.body {
+                        CustodyBody::Receipt {
+                            source,
+                            received_by,
+                            ..
+                        } => (
+                            "ImportReceipt".to_string(),
+                            format!("source={source:?} received_by={:032x}", received_by.0),
+                        ),
+                        CustodyBody::Transfer { from, to } => (
+                            "CustodyTransfer".to_string(),
+                            format!("from={:032x} to={:032x}", from.0, to.0),
+                        ),
+                    };
+                    custody_by_doc
+                        .entry(ev.document_oid)
+                        .or_default()
+                        .push(CustodyReceiptFact {
+                            event_vid: leaf.vid,
+                            document_oid: ev.document_oid,
+                            commit_seq: leaf.envelope.commit_seq,
+                            kind,
+                            detail,
+                        });
+                }
+                Record::Supplement(_) | Record::Access(_) => {}
+            }
+        }
+        clock_ticks.sort_by_key(|t| (t.commit_seq, t.tick_vid));
+
+        let mut counts = Fre90211Counts::default();
+        let mut entries = Vec::new();
+        let mut weak_items = Vec::new();
+        let mut custody_seen: BTreeSet<VId> = BTreeSet::new();
+        let mut custody_receipts = Vec::new();
+
+        for (entry_vid, recorded_seq, env_day, entry) in decoded_entries {
+            let selected = match in_scope_entries {
+                Some(set) => set.contains(&entry_vid),
+                None => entry.proposal.control.is_none(),
+            };
+            if !selected {
+                continue;
+            }
+            counts.total_entries += 1;
+            if privileged_entries.contains(&entry_vid) {
+                counts.privileged_withheld_entries += 1;
+                continue;
+            }
+            counts.disclosed_entries += 1;
+
+            let effective_date = entry.posting_date().or_else(|| env_day.map(DateDay));
+            let lower_clock_bound = clock_ticks
+                .iter()
+                .rev()
+                .find(|t| t.commit_seq <= recorded_seq)
+                .copied();
+            let upper_clock_bound = clock_ticks
+                .iter()
+                .find(|t| t.commit_seq >= recorded_seq)
+                .copied();
+
+            let mut weak_reasons = Vec::new();
+            let delay_days = match effective_date {
+                Some(eff) => {
+                    if let Some(upper) = upper_clock_bound {
+                        let monotonic_conflict = lower_clock_bound
+                            .is_some_and(|lower| lower.observed_day > upper.observed_day);
+                        if monotonic_conflict {
+                            counts.no_clock_evidence += 1;
+                            None
+                        } else {
+                            let delay = i64::from(upper.observed_day.0) - i64::from(eff.0);
+                            if delay < 0 {
+                                counts.delay_before_effective_date += 1;
+                            } else if delay <= 1 {
+                                counts.delay_within_1_day += 1;
+                            } else if delay <= 7 {
+                                counts.delay_2_to_7_days += 1;
+                            } else if delay <= 30 {
+                                counts.delay_8_to_30_days += 1;
+                            } else {
+                                counts.delay_over_30_days += 1;
+                                counts.weak_late_entries += 1;
+                                weak_reasons
+                                    .push(WeakItemReason::LateRecording { delay_days: delay });
+                            }
+                            Some(delay)
+                        }
+                    } else if let Some(lower) = lower_clock_bound {
+                        let lower_delay = i64::from(lower.observed_day.0) - i64::from(eff.0);
+                        if lower_delay > DEFAULT_LATE_DELAY_DAYS {
+                            counts.delay_over_30_days += 1;
+                            counts.weak_late_entries += 1;
+                            weak_reasons.push(WeakItemReason::LateRecording {
+                                delay_days: lower_delay,
+                            });
+                            Some(lower_delay)
+                        } else {
+                            counts.no_clock_evidence += 1;
+                            None
+                        }
+                    } else {
+                        counts.no_clock_evidence += 1;
+                        None
+                    }
+                }
+                None => {
+                    counts.no_clock_evidence += 1;
+                    None
+                }
+            };
+
+            let principal = entry.proposal.principal_ref;
+            let principal_kind = principal_kinds
+                .get(&principal)
+                .map_or(RecordedPrincipalKind::Unknown, |(_, kind)| *kind);
+            match principal_kind {
+                RecordedPrincipalKind::Person => counts.principal_person += 1,
+                RecordedPrincipalKind::System => counts.principal_system += 1,
+                RecordedPrincipalKind::Agent => {
+                    counts.principal_agent += 1;
+                    counts.weak_agent_made_entries += 1;
+                    weak_reasons.push(WeakItemReason::AgentMade);
+                }
+                RecordedPrincipalKind::Unknown => counts.principal_unknown_kind += 1,
+            }
+
+            if let Some(&reason_code) = manual_assertions.get(&entry.proposal_digest) {
+                counts.weak_manual_assertion_entries += 1;
+                weak_reasons.push(WeakItemReason::ManualAssertion { reason_code });
+            }
+
+            if let EntryOrigin::Migration {
+                source_system,
+                source_recorded_at_ns,
+                ..
+            } = &entry.proposal.origin
+            {
+                counts.weak_migrated_entries += 1;
+                weak_reasons.push(WeakItemReason::Migrated {
+                    source_system: source_system.clone(),
+                    claimed_recorded_at_ns: *source_recorded_at_ns,
+                });
+            }
+
+            let mut source_documents = Vec::new();
+            for ev_ref in &entry.proposal.evidence {
+                let (grade_tag, grade_label, retrieved_by) = match reads.get(&ev_ref.document_oid) {
+                    Some(DocumentRead::Full(doc)) => (
+                        Some(doc.grade),
+                        provenance_grade_label(doc.grade).to_string(),
+                        Some(doc.retrieved_by),
+                    ),
+                    Some(DocumentRead::Redacted(_)) => {
+                        (None, "RedactedView (grade withheld)".to_string(), None)
+                    }
+                    None => (None, "Unproduced/Withheld".to_string(), None),
+                };
+                let reviewed_by = document_reviewers
+                    .get(&ev_ref.document_oid)
+                    .cloned()
+                    .unwrap_or_default();
+                source_documents.push(SourceDocumentFact {
+                    document_oid: ev_ref.document_oid,
+                    doc_commit: ev_ref.doc_commit,
+                    grade_tag,
+                    grade_label,
+                    retrieved_by,
+                    reviewed_by,
+                });
+                if let Some(doc_custody) = custody_by_doc.get(&ev_ref.document_oid) {
+                    for item in doc_custody {
+                        if custody_seen.insert(item.event_vid) {
+                            custody_receipts.push(item.clone());
+                        }
+                    }
+                }
+            }
+
+            if !weak_reasons.is_empty() {
+                weak_items.push(Fre90211WeakItem {
+                    entry_vid,
+                    recorded_seq,
+                    effective_date,
+                    reasons: weak_reasons.clone(),
+                });
+            }
+
+            entries.push(Fre90211EntryFact {
+                entry_vid,
+                entry_class: entry.proposal.class,
+                effective_date,
+                recorded_seq,
+                lower_clock_bound,
+                upper_clock_bound,
+                delay_days,
+                principal,
+                principal_kind,
+                session: entry.proposal.session_ref,
+                source_documents,
+                weak_reasons,
+            });
+        }
+        custody_receipts.sort_by_key(|c| (c.commit_seq, c.event_vid));
+        counts.custody_receipt_count = custody_receipts.len() as u64;
+
+        let stmt = &checkpoint.checkpoint.body.statement;
+        let book_id_hex = hex(&stmt.book_id.0);
+        let branch_id_hex = hex(&stmt.branch_id.0);
+        let through_seq = stmt.through_seq;
+        let checkpoint_oid_hex = hex(&checkpoint.oid.0);
+        let bundle_digest_hex = hex(&bundle.digest);
+        let counts_digest = counts
+            .digest()
+            .map_err(|_| ProductionError::InvalidField("fre902_11_counts encode"))?;
+        let counts_digest_hex = hex(&counts_digest);
+
+        let review_banner = match &counsel_review {
+            Some(review) => format!(
+                "reviewed by {} on {}",
+                table_cell(&review.reviewer),
+                review.reviewed_on
+            ),
+            None => "wording not reviewed by counsel".to_string(),
+        };
+
+        let mut entries_table = String::new();
+        if entries.is_empty() {
+            entries_table.push_str(
+                "| *(none)* | *(none)* | *(none)* | *(none)* | *(none)* | *(none)* | *(none)* | *(none)* |\n",
+            );
+        } else {
+            for e in &entries {
+                let eff = e
+                    .effective_date
+                    .map_or_else(|| "UNDATED".to_string(), |d| d.to_string());
+                let clock = match (e.lower_clock_bound, e.upper_clock_bound) {
+                    (Some(lo), Some(hi)) => format!(
+                        "{} (seq {}) .. {} (seq {})",
+                        lo.observed_day, lo.commit_seq.0, hi.observed_day, hi.commit_seq.0
+                    ),
+                    (None, Some(hi)) => format!("<= {} (seq {})", hi.observed_day, hi.commit_seq.0),
+                    (Some(lo), None) => format!(">= {} (seq {})", lo.observed_day, lo.commit_seq.0),
+                    (None, None) => "no clock evidence".to_string(),
+                };
+                let delay = e
+                    .delay_days
+                    .map_or_else(|| "unknown".to_string(), |d| format!("{d}d"));
+                let session = e
+                    .session
+                    .map_or_else(|| "none".to_string(), |s| format!("{:032x}", s.0));
+                let docs = if e.source_documents.is_empty() {
+                    "*(none)*".to_string()
+                } else {
+                    e.source_documents
+                        .iter()
+                        .map(|d| format!("`{}` ({})", hex(&d.document_oid.0), d.grade_label))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                };
+                entries_table.push_str(&format!(
+                    "| `{:032x}` | {} | `{}` | {} | {} | `{:032x}` ({}) | `{}` | {} |\n",
+                    e.entry_vid.0,
+                    eff,
+                    e.recorded_seq.0,
+                    clock,
+                    delay,
+                    e.principal.0,
+                    e.principal_kind.label(),
+                    session,
+                    docs,
+                ));
+            }
+        }
+
+        let mut custody_table = String::new();
+        if custody_receipts.is_empty() {
+            custody_table.push_str("| *(none)* | *(none)* | *(none)* | *(none)* |\n");
+        } else {
+            for c in &custody_receipts {
+                custody_table.push_str(&format!(
+                    "| `{:032x}` | `{}` | `{}` | {} ({}) |\n",
+                    c.event_vid.0,
+                    hex(&c.document_oid.0),
+                    c.commit_seq.0,
+                    table_cell(&c.kind),
+                    table_cell(&c.detail),
+                ));
+            }
+        }
+
+        let mut weak_section = String::new();
+        if weak_items.is_empty() {
+            weak_section.push_str("- *(no late, agent-made, manual-assertion, or migrated entries detected among disclosed entries)*\n");
+        } else {
+            for item in &weak_items {
+                let eff = item
+                    .effective_date
+                    .map_or_else(|| "UNDATED".to_string(), |d| d.to_string());
+                let reasons = item
+                    .reasons
+                    .iter()
+                    .map(WeakItemReason::describe)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                weak_section.push_str(&format!(
+                    "- Entry `{:032x}` (effective {}, recorded seq `{}`): {}\n",
+                    item.entry_vid.0, eff, item.recorded_seq.0, reasons,
+                ));
+            }
+        }
+
+        let privileged_note = if counts.privileged_withheld_entries > 0 {
+            format!(
+                "\n> **Privileged Records Withheld:** `{}` privileged entries are excluded from the schedule above; see the Privilege Log.\n",
+                counts.privileged_withheld_entries
+            )
+        } else {
+            String::new()
+        };
+
+        let template_md = format!(
+            "# Business-Records Certification Template (FRE 902(11) / Rule 803(6))\n\
+             \n\
+             > **Wording Status:** {review_banner}.\n\
+             > **Notice of Scope (Plan §13.4):** This tool states recorded facts only and never signs\n\
+             > or asserts legal conclusions. Legal counsel decides admissibility under Federal Rules\n\
+             > of Evidence 902(11) and 803(6). Federal Rule of Evidence 902(12) (certified foreign\n\
+             > records, which requires a different oath) is out of scope. State business-records rules\n\
+             > differ by jurisdiction and are not claimed.\n\
+             \n\
+             ## 1. Matter and Production Identification\n\
+             - **Matter ID:** `{matter_id}`\n\
+             - **Book ID:** `{book_id_hex}`\n\
+             - **Branch ID:** `{branch_id_hex}`\n\
+             - **Journal Prefix Through Sequence:** `{}`\n\
+             - **Transparency Checkpoint OID:** `{checkpoint_oid_hex}`\n\
+             - **Evidence Bundle Digest (`fa:bundle:v1`):** `{bundle_digest_hex}`\n\
+             - **FRE 902(11) Counts Digest (`fa:fre-902-11-counts:v1`):** `{counts_digest_hex}`\n\
+             \n\
+             ## 2. Recorded Fact Counts (Recomputable Offline)\n\
+             | Metric | Count |\n\
+             | :--- | ---: |\n\
+             | Total in-scope entries | {} |\n\
+             | Disclosed entries | {} |\n\
+             | Privileged entries withheld | {} |\n\
+             | Recorded before effective date | {} |\n\
+             | Recorded within 1 day of effective date | {} |\n\
+             | Recorded 2–7 days after effective date | {} |\n\
+             | Recorded 8–30 days after effective date | {} |\n\
+             | Recorded more than 30 days after effective date | {} |\n\
+             | No clock evidence (delay unknown) | {} |\n\
+             | Principal kind: person | {} |\n\
+             | Principal kind: system | {} |\n\
+             | Principal kind: agent | {} |\n\
+             | Principal kind: unknown kind | {} |\n\
+             | Weak items: late recording (>30 days) | {} |\n\
+             | Weak items: agent-made | {} |\n\
+             | Weak items: manual assertion | {} |\n\
+             | Weak items: migrated (original recording time claimed only) | {} |\n\
+             | Custody receipts covering cited documents | {} |\n\
+             \n\
+             ## 3. Journaled Facts Supporting Rule 803(6)\n\
+             ### 3(A). Per-Entry Recording, Clock Bounds, Principal, Session, and Information Sources\n\
+             | Entry VID | Effective Date | Recorded Seq | Bounding Clock Evidence | Delay | Principal (Kind) | Session | Source Documents & Grades |\n\
+             | :--- | :--- | ---: | :--- | ---: | :--- | :--- | :--- |\n\
+             {entries_table}{privileged_note}\n\
+             ### 3(B). Custody Receipts\n\
+             | Event VID | Document OID | Commit Seq | Event |\n\
+             | :--- | :--- | ---: | :--- |\n\
+             {custody_table}\n\
+             ## 4. Weaknesses Requiring Custodian and Counsel Review Before Signing\n\
+             {weak_section}\n\
+             ## 5. Custodian Certification Statements (UNSIGNED — To Be Completed by a Named Person)\n\
+             I, `[NAME AND TITLE OF RECORDS CUSTODIAN]`, being the custodian of records (or another\n\
+             qualified person) for `[ORGANIZATION]`, am reviewing the facts above and, if accurate\n\
+             to my personal knowledge, must independently verify and complete each of the following\n\
+             statements required by Federal Rule of Evidence 803(6)(A)–(C) and 902(11):\n\
+             \n\
+             1. `[ ]` **Rule 803(6)(A) — Made at or near the time by, or from information transmitted by,\n\
+                someone with knowledge:** Each record listed above was made at or near the time of the\n\
+                event recorded by, or from information transmitted by, someone with knowledge.\n\
+             2. `[ ]` **Rule 803(6)(B) — Kept in the course of a regularly conducted activity:** Each\n\
+                record was kept in the course of a regularly conducted activity of `[ORGANIZATION]`.\n\
+             3. `[ ]` **Rule 803(6)(C) — Regular practice:** Making the record was a regular practice\n\
+                of that activity.\n\
+             \n\
+             Executed on: `[DATE]`  \n\
+             Signature: `____________________________________`  \n\
+             Printed Name: `[RECORDS CUSTODIAN NAME]`  \n\
+             Title: `[TITLE]`\n\
+             \n\
+             ## 6. Counsel Pre-Trial Checklist (For Counsel — Not Tracked as Done)\n\
+             - `[ ]` Give an adverse party reasonable written notice of the intent to offer these\n\
+               records under Federal Rule of Evidence 902(11).\n\
+             - `[ ]` Make the records and completed written certification available for inspection\n\
+               sufficiently in advance of trial.\n\
+             - `[ ]` Review section 4 weaknesses (late, agent-made, manual-assertion, and migrated\n\
+               entries) with the custodian before signature.\n",
+            through_seq.0,
+            counts.total_entries,
+            counts.disclosed_entries,
+            counts.privileged_withheld_entries,
+            counts.delay_before_effective_date,
+            counts.delay_within_1_day,
+            counts.delay_2_to_7_days,
+            counts.delay_8_to_30_days,
+            counts.delay_over_30_days,
+            counts.no_clock_evidence,
+            counts.principal_person,
+            counts.principal_system,
+            counts.principal_agent,
+            counts.principal_unknown_kind,
+            counts.weak_late_entries,
+            counts.weak_agent_made_entries,
+            counts.weak_manual_assertion_entries,
+            counts.weak_migrated_entries,
+            counts.custody_receipt_count,
+        );
+
+        let template_digest = hash_domain(FRE_902_11_DOMAIN, template_md.as_bytes());
+        Ok(Self {
+            matter_id,
+            book_id_hex,
+            branch_id_hex,
+            through_seq,
+            checkpoint_oid_hex,
+            bundle_digest_hex,
+            counts,
+            entries,
+            custody_receipts,
+            weak_items,
+            counsel_review,
+            template_md,
+            counts_digest,
+            template_digest,
+        })
+    }
+}
+
 /// Complete output of a matter-scoped litigation production over an authenticated
 /// `.fab` bundle and signed receipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -853,6 +1761,7 @@ mod tests {
                 substrate_chain_commitment: [5; 32],
                 witness_policy_oid: None,
                 time_evidence_oid: None,
+                totals_index_root: None,
             },
             &[&key as &dyn CheckpointSigner],
         )
@@ -1084,6 +1993,7 @@ mod tests {
             substrate_chain_commitment: [5; 32],
             witness_policy_oid: None,
             time_evidence_oid: None,
+            totals_index_root: None,
         };
         let cp_a =
             TransparencyCheckpoint::sign(cp_body.clone(), &[&key_a as &dyn CheckpointSigner])

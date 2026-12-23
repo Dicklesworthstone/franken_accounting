@@ -83,6 +83,7 @@ fn signed(journal: &Journal) -> Vec<u8> {
             substrate_chain_commitment: [0x44; 32],
             witness_policy_oid: Some(Oid([0x55; 32])),
             time_evidence_oid: None,
+            totals_index_root: None,
         },
         &[&publisher, &a, &b],
     )

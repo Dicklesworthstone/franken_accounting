@@ -472,6 +472,7 @@ impl PrefixSummary {
         book: &BookContext,
         journal: &Journal,
         state_oid: &Oid,
+        totals_index_root: Option<Digest>,
         signer: &dyn CheckpointSigner,
     ) -> Result<TransparencyCheckpoint, KernelError> {
         sign_checkpoint(
@@ -482,9 +483,48 @@ impl PrefixSummary {
                 substrate_chain_commitment: chain_commitment(db, ctx, book, journal.through_seq)?,
                 witness_policy_oid: self.latest_witness_policy,
                 time_evidence_oid: self.latest_time,
+                totals_index_root,
             },
             signer,
         )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_totals_root_for_leaves<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    book: &BookContext,
+    book_id: Id128,
+    branch_id: Id128,
+    through_seq: CommitSeq,
+    journal_root: &Digest,
+    leaves: &[Leaf],
+    k_book: &[u8; 32],
+) -> Outcome<Digest> {
+    match crate::totals::TotalsIndex::from_leaves(
+        db,
+        book,
+        book_id,
+        branch_id,
+        through_seq,
+        journal_root,
+        leaves,
+        k_book,
+        crate::totals::TOTALS_FOLD_VERSION,
+    ) {
+        Ok(index) => Ok(Ok(index.root())),
+        Err(crate::totals::TotalsProofError::Overflow(msg)) => Ok(Err(Refusal::new(
+            code::TOTALS_OVERFLOW,
+            exit::REFUSAL,
+            msg,
+            "fa-r8zg.55 (totals arithmetic and scale lifting must not overflow)",
+            "inspect unit scale evolution and account balances before checkpointing",
+        ))),
+        Err(
+            crate::totals::TotalsProofError::Kernel(msg)
+            | crate::totals::TotalsProofError::Encoding(msg),
+        ) => Err(KernelError::Corrupt(msg)),
+        Err(other) => Err(KernelError::Corrupt(other.to_string())),
     }
 }
 
@@ -583,7 +623,7 @@ fn leaf_time_evidence_from_entry(
     }
     let Some(ControlPayload::TimeTick {
         observed_utc_ns,
-        source: fa_journal::sweep::SOURCE_DAEMON_CLOCK,
+        source: fa_journal::sweep::SOURCE_DAEMON_CLOCK | fa_journal::sweep::SOURCE_COMMAND_CLOCK,
         ..
     }) = proposal.control
     else {
@@ -617,6 +657,7 @@ fn leaf_time_evidence_from_entry(
 /// and the book's signer reproduce. Historical checkpoints without a time
 /// binding keep their exact bytes. New checkpoints always bind the prefix's
 /// latest TimeEvidence when one exists; declared bindings are re-derived.
+#[allow(clippy::too_many_arguments)]
 fn expected_checkpoint<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     ctx: &PurposeContexts,
@@ -624,6 +665,7 @@ fn expected_checkpoint<V: asupersync::fs::Vfs + Clone>(
     journal: &Journal,
     state_oid: &Oid,
     bind_time_evidence: bool,
+    totals_index_root: Option<Digest>,
     signer: &dyn CheckpointSigner,
 ) -> Result<TransparencyCheckpoint, KernelError> {
     PrefixSummary::derive(
@@ -632,7 +674,7 @@ fn expected_checkpoint<V: asupersync::fs::Vfs + Clone>(
         bind_time_evidence,
         &mut AccumulatorReadWork::default(),
     )?
-    .checkpoint(db, ctx, book, journal, state_oid, signer)
+    .checkpoint(db, ctx, book, journal, state_oid, totals_index_root, signer)
 }
 
 fn sign_checkpoint(
@@ -756,11 +798,24 @@ pub fn stored_checkpoint<V: asupersync::fs::Vfs + Clone>(
     state: &StoredState,
     signer: &dyn CheckpointSigner,
 ) -> Outcome<StoredCheckpoint> {
+    stored_checkpoint_with_totals(db, ctx, book, state, signer, None)
+}
+
+/// [`stored_checkpoint`] with optional book totals key `K_book` (`fa-r8zg.55`),
+/// required to recompute minor-1 checkpoints that commit `totals_index_root`.
+pub fn stored_checkpoint_with_totals<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    state: &StoredState,
+    signer: &dyn CheckpointSigner,
+    totals_key: Option<&[u8; 32]>,
+) -> Outcome<StoredCheckpoint> {
     let journal = match supported(db, book, &state.state)? {
         Ok(j) => j,
         Err(r) => return Ok(Err(r)),
     };
-    checkpoint_for_journal(db, ctx, book, state, signer, &journal)
+    checkpoint_for_journal(db, ctx, book, state, signer, &journal, totals_key)
 }
 
 /// Reuse only a journal already supported for this exact state inside the
@@ -773,10 +828,34 @@ fn checkpoint_for_journal<V: asupersync::fs::Vfs + Clone>(
     state: &StoredState,
     signer: &dyn CheckpointSigner,
     journal: &Journal,
+    totals_key: Option<&[u8; 32]>,
 ) -> Outcome<StoredCheckpoint> {
     let stored = match load_unchanged_checkpoint(db, state, db.frontier()?)? {
         Ok(s) => s,
         Err(finding) => return Ok(Err(checkpoint_invalid(finding))),
+    };
+    let expected_totals_root = if stored.checkpoint.body.totals_index_root.is_some() {
+        let Some(k_book) = totals_key else {
+            return Ok(Err(checkpoint_invalid(
+                "the checkpoint commits a totals_index_root, which requires the book's totals key to recompute"
+                    .to_string(),
+            )));
+        };
+        match compute_totals_root_for_leaves(
+            db,
+            book,
+            journal.book_id,
+            journal.branch_id,
+            journal.through_seq,
+            &journal.root(),
+            &journal.leaves,
+            k_book,
+        )? {
+            Ok(root) => Some(root),
+            Err(refusal) => return Ok(Err(refusal)),
+        }
+    } else {
+        None
     };
     let expected = expected_checkpoint(
         db,
@@ -785,6 +864,7 @@ fn checkpoint_for_journal<V: asupersync::fs::Vfs + Clone>(
         journal,
         &state.oid,
         stored.checkpoint.body.time_evidence_oid.is_some(),
+        expected_totals_root,
         signer,
     )?;
     if stored.checkpoint != expected {
@@ -926,6 +1006,7 @@ struct CarriedState {
     publication: fgdb_types::MarkerRef,
     state_oid: Oid,
     signer_public_key: [u8; 32],
+    totals_key: Option<[u8; 32]>,
     journal: Journal,
     protected: BTreeSet<VId>,
     summary: PrefixSummary,
@@ -949,6 +1030,32 @@ pub async fn checkpoint<V: asupersync::fs::Vfs + Clone>(
         .map(|(res, _)| res)
 }
 
+/// [`checkpoint`] producing a minor-1 checkpoint committing `totals_index_root`
+/// derived from `k_book` (`fa-r8zg.55`). Older minor-0 predecessors still
+/// recompute byte-for-byte.
+pub async fn checkpoint_with_totals<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    signer: &dyn CheckpointSigner,
+    k_book: &[u8; 32],
+) -> Outcome<Checkpointed> {
+    checkpoint_with_totals_counted(db, ctx, book, signer, k_book)
+        .await
+        .map(|(res, _)| res)
+}
+
+/// [`checkpoint_with_totals`] together with its native journal observation census.
+pub async fn checkpoint_with_totals_counted<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    signer: &dyn CheckpointSigner,
+    k_book: &[u8; 32],
+) -> Result<(Result<Checkpointed, Refusal>, AccumulatorReadWork), KernelError> {
+    checkpoint_inner(db, ctx, book, signer, None, Some(k_book)).await
+}
+
 /// [`checkpoint`] using a handle-owned [`CarriedAccumulator`] memo when the
 /// committed suffix since the last verified checkpoint is gap-free and
 /// mutation-free, avoiding a full-book `vertices_at` scan on resident handles
@@ -966,6 +1073,33 @@ pub async fn checkpoint_carried<V: asupersync::fs::Vfs + Clone>(
         .map(|(res, _)| res)
 }
 
+/// [`checkpoint_carried`] producing a minor-1 checkpoint committing
+/// `totals_index_root` derived from `k_book` (`fa-r8zg.55`).
+pub async fn checkpoint_carried_with_totals<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    signer: &dyn CheckpointSigner,
+    memo: &mut CarriedAccumulator,
+    k_book: &[u8; 32],
+) -> Outcome<Checkpointed> {
+    checkpoint_carried_with_totals_counted(db, ctx, book, signer, memo, k_book)
+        .await
+        .map(|(res, _)| res)
+}
+
+/// [`checkpoint_carried_with_totals`] together with its native journal observation census.
+pub async fn checkpoint_carried_with_totals_counted<V: asupersync::fs::Vfs + Clone>(
+    db: &mut Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    signer: &dyn CheckpointSigner,
+    memo: &mut CarriedAccumulator,
+    k_book: &[u8; 32],
+) -> Result<(Result<Checkpointed, Refusal>, AccumulatorReadWork), KernelError> {
+    checkpoint_inner(db, ctx, book, signer, Some(memo), Some(k_book)).await
+}
+
 /// [`checkpoint_carried`] together with its native journal observation census.
 pub async fn checkpoint_carried_counted<V: asupersync::fs::Vfs + Clone>(
     db: &mut Database<V>,
@@ -974,7 +1108,7 @@ pub async fn checkpoint_carried_counted<V: asupersync::fs::Vfs + Clone>(
     signer: &dyn CheckpointSigner,
     memo: &mut CarriedAccumulator,
 ) -> Result<(Result<Checkpointed, Refusal>, AccumulatorReadWork), KernelError> {
-    checkpoint_inner(db, ctx, book, signer, Some(memo)).await
+    checkpoint_inner(db, ctx, book, signer, Some(memo), None).await
 }
 
 /// [`checkpoint`] together with its native journal observation census so tests
@@ -987,7 +1121,7 @@ pub async fn checkpoint_counted<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     signer: &dyn CheckpointSigner,
 ) -> Result<(Result<Checkpointed, Refusal>, AccumulatorReadWork), KernelError> {
-    checkpoint_inner(db, ctx, book, signer, None).await
+    checkpoint_inner(db, ctx, book, signer, None, None).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -996,6 +1130,7 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
     ctx: &PurposeContexts,
     book: &BookContext,
     signer: &dyn CheckpointSigner,
+    totals_key: Option<&[u8; 32]>,
     stored_prev: &StoredState,
     mut carried: CarriedState,
     through: CommitSeq,
@@ -1007,6 +1142,7 @@ fn extend_carried_journal<V: asupersync::fs::Vfs + Clone>(
     if carried.book_id != book.book_id
         || carried.state_oid != stored_prev.oid
         || carried.signer_public_key != signer.public_key()
+        || carried.totals_key != totals_key.copied()
         || carried.through_seq != prev.through_seq
         || stored_prev.recorded_at != carried.publication.commit_seq
         || prev.through_seq >= through
@@ -1165,6 +1301,7 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     signer: &dyn CheckpointSigner,
     mut memo: Option<&mut CarriedAccumulator>,
+    totals_key: Option<&[u8; 32]>,
 ) -> Result<(Result<Checkpointed, Refusal>, AccumulatorReadWork), KernelError> {
     let mut work = AccumulatorReadWork::default();
     let through = db.frontier()?;
@@ -1228,6 +1365,7 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
             ctx,
             book,
             signer,
+            totals_key,
             stored_prev,
             carried,
             through,
@@ -1360,6 +1498,7 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                 ctx,
                 book,
                 signer,
+                totals_key,
                 stored_prev,
                 &journal,
                 &protected,
@@ -1393,6 +1532,43 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                 let finding = match load_unchanged_checkpoint(db, stored_prev, through)? {
                     Err(finding) => Some(finding),
                     Ok(stored_cp) => {
+                        let prev_totals_root = if stored_cp
+                            .checkpoint
+                            .body
+                            .totals_index_root
+                            .is_some()
+                        {
+                            match totals_key {
+                                None => {
+                                    txn.abort();
+                                    return Ok((
+                                            Err(checkpoint_invalid(
+                                                "the last checkpoint commits a totals_index_root, which requires the book's totals key to recompute"
+                                                    .to_string(),
+                                            )),
+                                            work,
+                                        ));
+                                }
+                                Some(k_book) => match compute_totals_root_for_leaves(
+                                    db,
+                                    book,
+                                    prev_journal.book_id,
+                                    prev_journal.branch_id,
+                                    prev_journal.through_seq,
+                                    &prev_journal.root(),
+                                    &prev_journal.leaves,
+                                    k_book,
+                                )? {
+                                    Ok(root) => Some(root),
+                                    Err(refusal) => {
+                                        txn.abort();
+                                        return Ok((Err(refusal), work));
+                                    }
+                                },
+                            }
+                        } else {
+                            None
+                        };
                         let expected = expected_checkpoint(
                             db,
                             ctx,
@@ -1400,6 +1576,7 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                             &prev_journal,
                             &stored_prev.oid,
                             stored_cp.checkpoint.body.time_evidence_oid.is_some(),
+                            prev_totals_root,
                             signer,
                         )?;
                         (stored_cp.checkpoint != expected).then(|| {
@@ -1473,8 +1650,27 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
     }
 
     // The signed checkpoint beside the state, in the same transaction.
+    let new_totals_root = match totals_key {
+        Some(k_book) => match compute_totals_root_for_leaves(
+            db,
+            book,
+            journal.book_id,
+            journal.branch_id,
+            journal.through_seq,
+            &journal.root(),
+            &journal.leaves,
+            k_book,
+        )? {
+            Ok(root) => Some(root),
+            Err(refusal) => {
+                txn.abort();
+                return Ok((Err(refusal), work));
+            }
+        },
+        None => None,
+    };
     let summary = PrefixSummary::derive(&journal, previous_summary, true, &mut work)?;
-    let cp = summary.checkpoint(db, ctx, book, &journal, &oid, signer)?;
+    let cp = summary.checkpoint(db, ctx, book, &journal, &oid, new_totals_root, signer)?;
     let cp_bytes = cp.canonical_bytes().map_err(fa_model::EntryError::Encode)?;
     let cp_oid = checkpoint_oid(&cp_bytes);
     let cvid = checkpoint_vid(&oid);
@@ -1520,6 +1716,7 @@ async fn checkpoint_inner<V: asupersync::fs::Vfs + Clone>(
                                 publication,
                                 state_oid: oid,
                                 signer_public_key: signer.public_key(),
+                                totals_key: totals_key.copied(),
                                 journal,
                                 protected,
                                 summary,
@@ -1573,6 +1770,7 @@ fn shared_predecessor_check<V: asupersync::fs::Vfs + Clone>(
     ctx: &PurposeContexts,
     book: &BookContext,
     signer: &dyn CheckpointSigner,
+    totals_key: Option<&[u8; 32]>,
     stored_prev: &StoredState,
     journal: &Journal,
     protected: &BTreeSet<VId>,
@@ -1640,6 +1838,26 @@ fn shared_predecessor_check<V: asupersync::fs::Vfs + Clone>(
             latest_witness_policy = Some(oid);
         }
     }
+    let expected_totals_root = if stored_cp.checkpoint.body.totals_index_root.is_some() {
+        let Some(k_book) = totals_key else {
+            return Ok(false);
+        };
+        match compute_totals_root_for_leaves(
+            db,
+            book,
+            journal.book_id,
+            journal.branch_id,
+            prev.through_seq,
+            &expected.root,
+            &journal.leaves[..count],
+            k_book,
+        )? {
+            Ok(root) => Some(root),
+            Err(_) => return Ok(false),
+        }
+    } else {
+        None
+    };
     let body = CheckpointBody {
         statement: expected.statement(),
         state_oid: stored_prev.oid,
@@ -1651,6 +1869,7 @@ fn shared_predecessor_check<V: asupersync::fs::Vfs + Clone>(
         substrate_chain_commitment: chain_commitment(db, ctx, book, prev.through_seq)?,
         witness_policy_oid: latest_witness_policy,
         time_evidence_oid: stored_cp.checkpoint.body.time_evidence_oid.and(latest_time),
+        totals_index_root: expected_totals_root,
     };
     Ok(sign_checkpoint(body, signer)? == stored_cp.checkpoint)
 }
@@ -1852,7 +2071,22 @@ pub fn verify_accumulator<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     signer: &dyn CheckpointSigner,
 ) -> Result<AccumulatorVerification, KernelError> {
-    verify_accumulator_counted(db, ctx, book, signer).map(|(verification, _)| verification)
+    verify_accumulator_with_totals_counted(db, ctx, book, signer, None)
+        .map(|(verification, _)| verification)
+}
+
+/// [`verify_accumulator`] with optional book totals key `K_book` (`fa-r8zg.55`),
+/// recomputing `totals_index_root` for every minor-1 checkpoint on the chain
+/// while still verifying legacy minor-0 checkpoints byte-for-byte.
+pub fn verify_accumulator_with_totals<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    signer: &dyn CheckpointSigner,
+    totals_key: Option<&[u8; 32]>,
+) -> Result<AccumulatorVerification, KernelError> {
+    verify_accumulator_with_totals_counted(db, ctx, book, signer, totals_key)
+        .map(|(verification, _)| verification)
 }
 
 /// The same verification and findings, with counters for the native journal
@@ -1864,11 +2098,22 @@ pub fn verify_accumulator_counted<V: asupersync::fs::Vfs + Clone>(
     book: &BookContext,
     signer: &dyn CheckpointSigner,
 ) -> Result<(AccumulatorVerification, AccumulatorReadWork), KernelError> {
+    verify_accumulator_with_totals_counted(db, ctx, book, signer, None)
+}
+
+/// [`verify_accumulator_counted`] with optional book totals key `K_book`.
+pub fn verify_accumulator_with_totals_counted<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    signer: &dyn CheckpointSigner,
+    totals_key: Option<&[u8; 32]>,
+) -> Result<(AccumulatorVerification, AccumulatorReadWork), KernelError> {
     let at = db.frontier()?;
     let (chain, broken) = walk(db, at)?;
     let mut work = AccumulatorReadWork::default();
     let shared = if broken.is_none() {
-        match shared_state_checks(db, ctx, book, signer, &chain, at, &mut work) {
+        match shared_state_checks(db, ctx, book, signer, totals_key, &chain, at, &mut work) {
             Ok(shared) => shared,
             Err(error @ KernelError::Txn(WriteTxnError::Interrupted(_))) => return Err(error),
             // The shortcut never decides a content error, refusal or I/O
@@ -1883,7 +2128,7 @@ pub fn verify_accumulator_counted<V: asupersync::fs::Vfs + Clone>(
             work.shared_prefixes = states.len();
             states
         }
-        None => literal_state_checks(db, ctx, book, signer, &chain, at, &mut work)?,
+        None => literal_state_checks(db, ctx, book, signer, totals_key, &chain, at, &mut work)?,
     };
     let on_chain: BTreeSet<VId> = chain
         .iter()
@@ -1968,11 +2213,13 @@ fn unchanged_record_history<V: asupersync::fs::Vfs + Clone>(
 /// A successful shared observation is used only for a completely reproduced
 /// chain. Any unsuccessful attempt is discarded, so error/refusal precedence
 /// and each StateCheck still come from the original verifier below.
+#[allow(clippy::too_many_arguments)]
 fn shared_state_checks<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     ctx: &PurposeContexts,
     book: &BookContext,
     signer: &dyn CheckpointSigner,
+    totals_key: Option<&[u8; 32]>,
     chain: &[StoredState],
     at: CommitSeq,
     work: &mut AccumulatorReadWork,
@@ -2091,6 +2338,26 @@ fn shared_state_checks<V: asupersync::fs::Vfs + Clone>(
             Ok(checkpoint) => checkpoint,
             Err(_) => return Ok(None),
         };
+        let expected_totals_root = if stored_cp.checkpoint.body.totals_index_root.is_some() {
+            let Some(k_book) = totals_key else {
+                return Ok(None);
+            };
+            match compute_totals_root_for_leaves(
+                db,
+                book,
+                journal.book_id,
+                journal.branch_id,
+                state.through_seq,
+                &expected.root,
+                &journal.leaves[..count],
+                k_book,
+            )? {
+                Ok(root) => Some(root),
+                Err(_) => return Ok(None),
+            }
+        } else {
+            None
+        };
         let body = CheckpointBody {
             statement: expected.statement(),
             state_oid: stored.oid,
@@ -2102,6 +2369,7 @@ fn shared_state_checks<V: asupersync::fs::Vfs + Clone>(
             substrate_chain_commitment: chain_commitment(db, ctx, book, state.through_seq)?,
             witness_policy_oid: latest_witness_policy,
             time_evidence_oid: stored_cp.checkpoint.body.time_evidence_oid.and(latest_time),
+            totals_index_root: expected_totals_root,
         };
         if sign_checkpoint(body, signer)? != stored_cp.checkpoint {
             return Ok(None);
@@ -2121,11 +2389,13 @@ fn shared_state_checks<V: asupersync::fs::Vfs + Clone>(
     Ok(Some(checks))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn literal_state_checks<V: asupersync::fs::Vfs + Clone>(
     db: &Database<V>,
     ctx: &PurposeContexts,
     book: &BookContext,
     signer: &dyn CheckpointSigner,
+    totals_key: Option<&[u8; 32]>,
     chain: &[StoredState],
     at: CommitSeq,
     work: &mut AccumulatorReadWork,
@@ -2172,18 +2442,56 @@ fn literal_state_checks<V: asupersync::fs::Vfs + Clone>(
                             match load_unchanged_checkpoint(db, s, at)? {
                                 Err(f) => Some(f),
                                 Ok(stored_cp) => {
-                                    let expected = expected_checkpoint(
-                                        db,
-                                        ctx,
-                                        book,
-                                        &journal,
-                                        &s.oid,
-                                        stored_cp.checkpoint.body.time_evidence_oid.is_some(),
-                                        signer,
-                                    )?;
-                                    (stored_cp.checkpoint != expected).then(|| {
-                                        "its checkpoint is not what the journal and the book's key reproduce (signature, scope-index root, chain commitment, TimeEvidence, or statement)".to_string()
-                                    })
+                                    let expected_totals = if stored_cp
+                                        .checkpoint
+                                        .body
+                                        .totals_index_root
+                                        .is_some()
+                                    {
+                                        match totals_key {
+                                            None => Err(
+                                                "its checkpoint commits a totals_index_root, which requires the book's totals key to recompute"
+                                                    .to_string(),
+                                            ),
+                                            Some(k_book) => match compute_totals_root_for_leaves(
+                                                db,
+                                                book,
+                                                journal.book_id,
+                                                journal.branch_id,
+                                                journal.through_seq,
+                                                &journal.root(),
+                                                &journal.leaves,
+                                                k_book,
+                                            )? {
+                                                Ok(root) => Ok(Some(root)),
+                                                Err(refusal) => Err(refusal.message),
+                                            },
+                                        }
+                                    } else {
+                                        Ok(None)
+                                    };
+                                    match expected_totals {
+                                        Err(msg) => Some(msg),
+                                        Ok(totals_root) => {
+                                            let expected = expected_checkpoint(
+                                                db,
+                                                ctx,
+                                                book,
+                                                &journal,
+                                                &s.oid,
+                                                stored_cp
+                                                    .checkpoint
+                                                    .body
+                                                    .time_evidence_oid
+                                                    .is_some(),
+                                                totals_root,
+                                                signer,
+                                            )?;
+                                            (stored_cp.checkpoint != expected).then(|| {
+                                                "its checkpoint is not what the journal and the book's key reproduce (signature, scope-index root, totals-index root, chain commitment, TimeEvidence, or statement)".to_string()
+                                            })
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2401,14 +2709,28 @@ pub fn bundle_basis<V: asupersync::fs::Vfs + Clone>(
     state: &StoredState,
     signer: &dyn CheckpointSigner,
 ) -> Outcome<(Journal, StoredCheckpoint)> {
+    bundle_basis_with_totals(db, ctx, book, state, signer, None)
+}
+
+/// [`bundle_basis`] with optional book totals key `K_book` (`fa-r8zg.55`),
+/// required when the selected state's checkpoint is minor 1.
+pub fn bundle_basis_with_totals<V: asupersync::fs::Vfs + Clone>(
+    db: &Database<V>,
+    ctx: &PurposeContexts,
+    book: &BookContext,
+    state: &StoredState,
+    signer: &dyn CheckpointSigner,
+    totals_key: Option<&[u8; 32]>,
+) -> Outcome<(Journal, StoredCheckpoint)> {
     let journal = match supported(db, book, &state.state)? {
         Ok(journal) => journal,
         Err(refusal) => return Ok(Err(refusal)),
     };
-    let checkpoint = match checkpoint_for_journal(db, ctx, book, state, signer, &journal)? {
-        Ok(c) => c,
-        Err(r) => return Ok(Err(r)),
-    };
+    let checkpoint =
+        match checkpoint_for_journal(db, ctx, book, state, signer, &journal, totals_key)? {
+            Ok(c) => c,
+            Err(r) => return Ok(Err(r)),
+        };
     Ok(Ok((journal, checkpoint)))
 }
 

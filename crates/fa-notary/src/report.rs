@@ -305,6 +305,9 @@ pub fn assemble_with_registries(
 /// bytes(BookSpec), then list(fixed32 Rate OID, bytes(inline DocumentRecord)).
 /// BookSpec is a declared report basis bound by the expected certificate and
 /// signed bundle; it does not assert separate checkpoint membership at genesis.
+///
+/// `units` is the book's unit table at known-at, the one the `units` registry
+/// frame encodes. It tells money, which needs a value, from quantities.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_functional_with_registries(
     journal: &Journal,
@@ -313,6 +316,7 @@ pub fn assemble_functional_with_registries(
     known_at: CommitSeq,
     bodies: &dyn MigrationSourceInputs,
     registries: &[(String, Vec<u8>)],
+    units: &fa_money::UnitRegistry,
     book_spec: &[u8],
     rates: &[(Oid, Vec<u8>)],
 ) -> Outcome<Bundle> {
@@ -339,7 +343,7 @@ pub fn assemble_functional_with_registries(
             "functional report requires its exact six-registry closure and supported native source",
         )));
     }
-    if let Err(refusal) = functional::validate(journal, known_at, book_spec, rates)? {
+    if let Err(refusal) = functional::validate(journal, known_at, units, book_spec, rates)? {
         return Ok(Err(refusal));
     }
     assemble_inner(
@@ -595,7 +599,9 @@ fn procedure_certificate(certificate: &[u8]) -> bool {
         reader.fixed::<32>("procedure digest")?;
         reader.finish()?;
         let mut output = Reader::new(output);
-        if output.bytes(64, "procedure output format")? != b"fa:procedure-output:v1" {
+        let output_format = output.bytes(64, "procedure output format")?;
+        if output_format != b"fa:procedure-output:v1" && output_format != b"fa:procedure-output:v2"
+        {
             return Ok(false);
         }
         let id = output.str(128, "procedure id")?;
@@ -2780,6 +2786,7 @@ mod format_tests {
                 substrate_chain_commitment: [0x33; 32],
                 witness_policy_oid: None,
                 time_evidence_oid: None,
+                totals_index_root: None,
             },
             &[&signer],
         )
@@ -2844,6 +2851,7 @@ mod format_tests {
                 substrate_chain_commitment: [0x33; 32],
                 witness_policy_oid: None,
                 time_evidence_oid: None,
+                totals_index_root: None,
             },
             &[&signer],
         )
