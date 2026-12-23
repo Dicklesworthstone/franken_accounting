@@ -62,6 +62,7 @@ fn assert_entry_absent(event: &Json, vid: &str) {
         "supersedes",
         "application",
         "fx_differences",
+        "document",
     ] {
         fields.push((field, Json::Null));
     }
@@ -4632,4 +4633,121 @@ fn entities_and_dimensions_tokens_issue_show_admitted_entries_and_refuse_outside
         ],
         "`dimensions`",
     );
+}
+
+/// fa-r8zg.38: a document number is taken for the whole book, so someone who
+/// may post but not read the entry holding it must be told that it is taken.
+/// That is all they are told: which entry, by whom, when and for how much
+/// stays behind the read scope.
+#[test]
+fn a_claimed_number_outside_the_callers_scope_names_no_entry() {
+    let f = Fixture::new();
+    let evidence = data(&f.ok(&["document", "list"]))
+        .get("documents")
+        .and_then(Json::as_arr)
+        .and_then(|documents| documents.first())
+        .map(|document| text(document, "oid").to_string())
+        .expect("the fixture's receipt");
+    let invoice = |key: &str, date: &str, amount: &str, place: &str| {
+        let name = format!("{key}.json");
+        std::fs::write(
+            f.dir.join(&name),
+            format!(
+                r#"{{"idempotency_key":"{key}","effective_date":"{date}","document":{{"kind":"invoice","number":"INV-7"{place}}},"legs":[{{"side":"debit","account":"1000","amount":"{amount} USD"}},{{"side":"credit","account":"4000","amount":"{amount} USD"}}]}}"#
+            ),
+        )
+        .unwrap();
+        name
+    };
+    let held = invoice("held", "2026-03-12", "31.00", "");
+    let held = f.ok(&["post", "--intent", &held, "--evidence", &evidence]);
+    let held = text(data(&held), "vid").to_string();
+    let head = || {
+        let read = f.ok(&["tb", "--period", "FY2026-P04"]);
+        number(read.get("coordinate").unwrap(), "known_at")
+    };
+
+    let refused = |token: &str, name: &str| -> Json {
+        let before = head();
+        let (exit, event) = f.run(&[
+            "--token",
+            token,
+            "post",
+            "--intent",
+            name,
+            "--evidence",
+            &evidence,
+        ]);
+        assert_eq!(exit, 6, "{event:?}");
+        assert_eq!(text(data(&event), "refusal_id"), "FA-REF-032", "{event:?}");
+        assert_eq!(head(), before, "a refused post writes nothing");
+        event
+    };
+    let april = invoice("again", "2026-04-12", "32.00", "");
+    let (april_only, _) = f.issue_ops(
+        "april-clerk",
+        &["read", "post"],
+        &["--period", "FY2026-P04"],
+    );
+    let (post_only, _) = f.issue_ops("post-clerk", &["post"], &[]);
+    let mut told = Vec::new();
+    for token in [&april_only, &post_only] {
+        let event = refused(token, &april);
+        let said = event.render();
+        told.push(text(data(&event), "message").to_string());
+        for hidden in [held.as_str(), "31.00", "2026-03-12", "at sequence"] {
+            assert!(!said.contains(hidden), "{hidden}: {said}");
+        }
+        assert!(
+            text(data(&event), "message").contains("is already used in this book"),
+            "{said}"
+        );
+        // Nothing to run: they have to ask someone.
+        let fix = data(&event)
+            .get("refusal")
+            .and_then(|refusal| refusal.get("fix"))
+            .unwrap();
+        assert_eq!(fix.get("command"), Some(&Json::Null), "{said}");
+        assert_eq!(fix.get("rerun_with"), Some(&Json::Null), "{said}");
+    }
+
+    // The same caveats where they do reach the entry: it is named.
+    let march = invoice("march-again", "2026-03-20", "33.00", "");
+    let (march_only, _) = f.issue_ops(
+        "march-clerk",
+        &["read", "post"],
+        &["--period", "FY2026-P03"],
+    );
+    let event = refused(&march_only, &march);
+    assert!(
+        text(data(&event), "message").contains(&held),
+        "{}",
+        event.render()
+    );
+
+    // Once the number is reversed, they are told the same: that it was is for
+    // someone who may read it.
+    let reversal = f.ok(&["reverse", &held, "--reason", "WrongAmount"]);
+    let reversal = text(data(&reversal), "vid").to_string();
+    for (token, told) in [&april_only, &post_only].into_iter().zip(&told) {
+        let event = refused(token, &april);
+        let said = event.render();
+        assert_eq!(text(data(&event), "message"), told, "{said}");
+        for hidden in [held.as_str(), reversal.as_str(), "31.00"] {
+            assert!(!said.contains(hidden), "{hidden}: {said}");
+        }
+    }
+    // Told the reversal by a colleague, a clerk may enter it again.
+    let place = format!(r#","after_reversal":"{reversal}""#);
+    let again = invoice("april-place", "2026-04-12", "32.00", &place);
+    let entered = f.ok(&[
+        "--token",
+        &post_only,
+        "post",
+        "--intent",
+        &again,
+        "--evidence",
+        &evidence,
+    ]);
+    assert_eq!(text(&entered, "event"), "posted", "{entered:?}");
 }

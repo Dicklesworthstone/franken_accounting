@@ -11,6 +11,10 @@ use fa_cli::json::{self, Json};
 mod cash_policy;
 #[path = "statements/custom.rs"]
 mod custom;
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
+
+use signing_key::signing_key;
 
 fn temporary() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -370,6 +374,8 @@ fn equity_roll_forward_shows_prior_period_adjustments_and_ties() {
         text(data(&issue[0]), "proposal_digest"),
         "--as",
         "controller",
+        "--sign-key",
+        &signing_key(&book, "controller"),
     ]);
     invoke(&[
         "statement",
@@ -427,7 +433,15 @@ fn equity_roll_forward_shows_prior_period_adjustments_and_ties() {
     let digest = text(data(&plan[0]), "digest");
     let mut approvals = Vec::new();
     for principal in ["controller", "auditor"] {
-        let approved = invoke(&["approve", "--proposal", digest, "--as", principal]);
+        let approved = invoke(&[
+            "approve",
+            "--proposal",
+            digest,
+            "--as",
+            principal,
+            "--sign-key",
+            &signing_key(&book, principal),
+        ]);
         approvals.push(text(data(&approved[0]), "approval_vid").to_string());
     }
     invoke(&[
@@ -1719,8 +1733,10 @@ fn generic_aging_artifacts_replay_by_digest_and_export_through_the_held_dispatch
 
 /// `fa statement lint` (plan §12.1, FA-INV-04): a definition partitions the
 /// chart a statement folds, or names the leaves it does not. The built-in
-/// balance sheet maps whole account types; the small-company preset maps code
-/// prefixes, so a liability numbered in the cash range is mapped twice.
+/// balance sheet maps whole account types; the small-company preset places
+/// accounts by role (fa-r8zg.36), so it does not fit a chart without roles,
+/// an account with the roles of two lines is mapped twice, and an account
+/// number decides nothing.
 #[test]
 fn statement_lint_reports_the_mapping_partition_of_the_chart() {
     let f = Fixture::new();
@@ -1758,24 +1774,53 @@ fn statement_lint_reports_the_mapping_partition_of_the_chart() {
             .any(|m| text(m, "account") == "1000" && text(m, "line") == "assets")
     );
 
-    let preset = lint(
-        &f.book,
-        &["--definition", "us_gaap_small_company_balance_sheet"],
+    let absorbed = |value: &Json| -> Vec<(String, String)> {
+        array(value, "absorbed")
+            .iter()
+            .map(|a| (text(a, "account").to_string(), text(a, "line").to_string()))
+            .collect()
+    };
+    // This chart assigns no role, so the preset cannot place its accounts.
+    let small = ["--definition", "us_gaap_small_company_balance_sheet"];
+    let unroled = lint(&f.book, &small);
+    assert_eq!(unroled.get("clean"), Some(&Json::Bool(false)));
+    assert!(
+        strings(&unroled, "missing_roles").contains(&"cash".to_string()),
+        "{unroled:?}"
     );
-    assert_eq!(preset.get("clean"), Some(&Json::Bool(true)));
+    for (account, role) in [
+        ("1000", "cash"),
+        ("1100", "cash"),
+        ("3000", "contributed_capital"),
+    ] {
+        ok(&f.book, &["chart", "role", account, role]);
+    }
+    let preset = lint(&f.book, &small);
+    assert_eq!(preset.get("clean"), Some(&Json::Bool(true)), "{preset:?}");
     assert_eq!(int(&preset, "mapped_leaves"), 7);
+    assert!(strings(&preset, "missing_roles").is_empty());
+    assert!(absorbed(&preset).is_empty(), "{preset:?}");
+    // Roles nobody holds leave their lines empty; the lint names both.
+    assert!(strings(&preset, "unheld_roles").contains(&"receivable".to_string()));
     assert_eq!(
         strings(&preset, "empty_lines"),
         [
+            "accounts_receivable",
             "inventory",
+            "other_current_assets",
             "ppe_net",
+            "other_assets",
             "accounts_payable",
             "accrued_liabilities",
-            "long_term_debt"
+            "current_debt",
+            "other_current_liabilities",
+            "long_term_debt",
+            "other_liabilities"
         ]
     );
 
-    // A book whose chart numbers a liability in the cash range.
+    // A book whose chart numbers a liability in the cash range, and whose
+    // cash account also holds the inventory role.
     let dir = temporary();
     let book = dir.join("book");
     ok(&book, &["book", "create", "--name", "Lint fixture"]);
@@ -1784,16 +1829,31 @@ fn statement_lint_reports_the_mapping_partition_of_the_chart() {
     let chart = dir.join("chart.json");
     std::fs::write(&chart, r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"1050","name":"Customer deposits","type":"Liability","unit":"USD"},{"code":"3000","name":"Capital","type":"Equity","unit":"USD"}]}"#).unwrap();
     ok(&book, &["chart", "import", chart.to_str().unwrap()]);
-    let found = lint(
-        &book,
-        &["--definition", "us_gaap_small_company_balance_sheet"],
-    );
+    for role in ["cash", "inventory"] {
+        ok(&book, &["chart", "role", "1000", role]);
+    }
+    let found = lint(&book, &small);
     assert_eq!(found.get("clean"), Some(&Json::Bool(false)));
     let overlaps = array(&found, "multiply_mapped_leaves");
     assert_eq!(overlaps.len(), 1, "{found:?}");
-    assert_eq!(text(&overlaps[0], "account"), "1050");
-    assert_eq!(strings(&overlaps[0], "lines"), ["cash", "long_term_debt"]);
+    assert_eq!(text(&overlaps[0], "account"), "1000");
+    assert_eq!(strings(&overlaps[0], "lines"), ["cash", "inventory"]);
     assert_eq!(int(&found, "mapped_leaves"), 2);
+    // The deposits stay a liability whatever their number says, and the lint
+    // tells the reader which accounts are on a line for want of a role.
+    let resting = |account: &str, line: &str| (account.to_string(), line.to_string());
+    assert_eq!(
+        absorbed(&found),
+        [
+            resting("1050", "other_liabilities"),
+            resting("3000", "retained_earnings")
+        ]
+    );
+    // Without the second role the chart fits.
+    ok(&book, &["chart", "role", "1000", "inventory", "--remove"]);
+    let fits = lint(&book, &small);
+    assert_eq!(fits.get("clean"), Some(&Json::Bool(true)), "{fits:?}");
+    assert_eq!(int(&fits, "mapped_leaves"), 3);
     // The built-in definition still partitions this chart by type.
     let typed = lint(&book, &["--definition", "balance-sheet"]);
     assert_eq!(typed.get("clean"), Some(&Json::Bool(true)));
@@ -3006,4 +3066,637 @@ fn pinned_and_scoped_reads_admit_at_pin_and_refuse_pre_stamp_without_access_or_c
         !f.dir.join(tb_out).exists(),
         "retain_report_certificate must not write --certificate-out when retention is refused"
     );
+}
+
+/// A bank whose chart is the us-bank-call-report template as it was before
+/// version 3 added account 1690, with 1,000.00 of capital, 5,000.00 of
+/// deposits and 700.00 of premises bought from cash.
+fn older_bank_book() -> (PathBuf, PathBuf) {
+    let dir = temporary();
+    let book = dir.join("book");
+    ok(&book, &["book", "create", "--name", "Older chart bank"]);
+    let template = include_str!("../../../templates/charts/us-bank-call-report.json");
+    let older: Vec<&str> = template
+        .lines()
+        .filter(|line| !line.contains(r#""code": "1690""#))
+        .collect();
+    assert_eq!(older.len() + 1, template.lines().count());
+    let chart = dir.join("chart-v2.json");
+    std::fs::write(&chart, older.join("\n")).unwrap();
+    ok(&book, &["chart", "import", chart.to_str().unwrap()]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&book, &["period", "open", "FY2026-P01"]);
+    let source = dir.join("source.txt");
+    std::fs::write(&source, b"Opening entries of a bank on the older chart").unwrap();
+    let doc = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            source.to_str().unwrap(),
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let evidence = text(data(&doc[0]), "oid").to_string();
+    for (key, debit, credit, amount) in [
+        ("capital", "1110", "3200", "1000.00 USD"),
+        ("deposits", "1120", "2120", "5000.00 USD"),
+        ("premises", "1600", "1110", "700.00 USD"),
+    ] {
+        let path = dir.join(format!("{key}.json"));
+        std::fs::write(&path, format!(r#"{{"idempotency_key":"{key}","effective_date":"2026-01-05","legs":[{{"side":"debit","account":"{debit}","amount":"{amount}"}},{{"side":"credit","account":"{credit}","amount":"{amount}"}}]}}"#)).unwrap();
+        ok(
+            &book,
+            &[
+                "post",
+                "--intent",
+                path.to_str().unwrap(),
+                "--evidence",
+                &evidence,
+            ],
+        );
+    }
+    (dir, book)
+}
+
+const OLDER_BANK_RC: [&str; 9] = [
+    "statement",
+    "regulatory",
+    "--form",
+    "041",
+    "--schedule",
+    "RC",
+    "--quarter",
+    "2026Q1",
+    "--for",
+];
+
+/// fa-r8zg.36: the Call Report lists its accounts by code. A book whose
+/// chart predates account 1690 lacks one of them, and still gets its report.
+#[test]
+fn a_book_on_the_older_bank_chart_still_produces_its_call_report() {
+    let (_dir, book) = older_bank_book();
+    let rc = ok(&book, &[&OLDER_BANK_RC[..], &["FY2026-P01"]].concat());
+    for (code, amount) in [
+        ("RCON0081", "300.00 USD"),
+        ("RCON0071", "5000.00 USD"),
+        ("RCON2145", "700.00 USD"),
+        ("RCON2170", "6000.00 USD"),
+        ("RCON3300", "6000.00 USD"),
+        ("rc_balance_check", "0.00 USD"),
+    ] {
+        assert_eq!(
+            line(data(&rc[0]), code, "USD"),
+            [Json::Str(amount.into())],
+            "{code}"
+        );
+    }
+}
+
+/// fa-r8zg.36: a certificate carries the layout it was issued under. One
+/// issued under the Call Report's first layout, which chose accounts by code
+/// prefix, replays to the same figures now that new reports use the second.
+#[test]
+fn certificates_under_the_old_layouts_still_replay() {
+    let (dir, book) = older_bank_book();
+    let current = ok(&book, &[&OLDER_BANK_RC[..], &["FY2026-P01"]].concat());
+
+    let certificate = {
+        let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
+        let store = fa::Book::open_dir(&book, keys, fa::Entropy::production()).unwrap();
+        let reader =
+            fa_policy::Capability::embedded(fa_model::principal_vid("operator"), &["read"])
+                .unwrap();
+        let schedule = fa::RegulatoryScheduleDefinition::ffiec_041_schedule_rc_2026q1();
+        assert_eq!(schedule.statement_definition.version, 1);
+        assert!(schedule.statement_definition.has_code_prefix());
+        store
+            .certify_report(
+                &reader,
+                fa::ReportSelection::RegulatorySchedule(Box::new(fa::RegulatorySelection {
+                    schedule,
+                    periods: vec!["FY2026-P01".into()],
+                    comparative: vec![],
+                })),
+                None,
+            )
+            .unwrap()
+            .unwrap()
+            .certificate
+    };
+    let path = dir.join("rc-v1.cert");
+    std::fs::write(&path, certificate.canonical_bytes().unwrap()).unwrap();
+
+    let replayed = ok(&book, &["replay", path.to_str().unwrap()]);
+    let figures = |event: &Json| -> Vec<(String, Vec<Json>)> {
+        array(data(event), "lines")
+            .iter()
+            .map(|row| {
+                (
+                    text(row, "code").to_string(),
+                    array(row, "amounts").to_vec(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        figures(&replayed[0]),
+        figures(&current[0]),
+        "both layouts put these accounts on the same lines"
+    );
+    let version = |event: &Json| data(event).get("definition_version").cloned();
+    assert_eq!(version(&replayed[0]), Some(Json::Int(1)));
+    assert_eq!(version(&current[0]), Some(Json::Int(2)));
+}
+
+impl Fixture {
+    /// A dollar book over fiscal years 2025 and 2026 with hand-checkable
+    /// activity. 2025: sales 500.00 + 80.55, rent 120.00 + 60.50. 2026: sales
+    /// 300.00 + 45.45, rent 99.99.
+    fn two_years() -> Self {
+        let dir = temporary();
+        let book = dir.join("book");
+        ok(
+            &book,
+            &[
+                "book",
+                "create",
+                "--name",
+                "Two years",
+                "--opening-date",
+                "2025-01-01",
+            ],
+        );
+        let chart = dir.join("chart.json");
+        std::fs::write(&chart, r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"3000","name":"Retained earnings","type":"Equity","unit":"USD"},{"code":"4000","name":"Sales","type":"Revenue","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#).unwrap();
+        ok(&book, &["chart", "import", chart.to_str().unwrap()]);
+        for year in ["2025", "2026"] {
+            ok(&book, &["period", "create", "--fiscal-year", year]);
+        }
+        for period in [
+            "FY2025-P03",
+            "FY2025-P10",
+            "FY2025-P12",
+            "FY2025-CLOSE",
+            "FY2026-P01",
+            "FY2026-P06",
+        ] {
+            ok(&book, &["period", "open", period]);
+        }
+        let source = dir.join("source.txt");
+        std::fs::write(&source, b"Two years of sales and rent").unwrap();
+        let doc = ok(
+            &book,
+            &[
+                "document",
+                "add",
+                source.to_str().unwrap(),
+                "--kind",
+                "Invoice",
+                "--grade",
+                "HumanUpload",
+            ],
+        );
+        let fixture = Self {
+            dir,
+            book,
+            evidence: text(data(&doc[0]), "oid").into(),
+        };
+        for (key, day, debit, credit, amount) in [
+            ("sale-1", "2025-03-10", "1000", "4000", "500.00 USD"),
+            ("rent-1", "2025-03-12", "6000", "1000", "120.00 USD"),
+            ("sale-2", "2025-12-20", "1000", "4000", "80.55 USD"),
+            ("rent-2", "2025-12-31", "6000", "1000", "60.50 USD"),
+            ("sale-3", "2026-01-15", "1000", "4000", "300.00 USD"),
+            ("sale-4", "2026-06-15", "1000", "4000", "45.45 USD"),
+            ("rent-3", "2026-06-30", "6000", "1000", "99.99 USD"),
+        ] {
+            fixture.post(key, day, debit, credit, amount);
+        }
+        fixture
+    }
+
+    fn close_2025(&self) {
+        ok(
+            &self.book,
+            &[
+                "close",
+                "map",
+                "--route",
+                "4000:3000",
+                "--route",
+                "6000:3000",
+                "--effective-from",
+                "2025-01-01",
+                "--key",
+                "routes",
+            ],
+        );
+        ok(
+            &self.book,
+            &[
+                "close",
+                "year-end",
+                "--fiscal-year",
+                "2025",
+                "--period",
+                "FY2025-CLOSE",
+                "--key",
+                "close-2025",
+                "--evidence",
+                &self.evidence,
+                "--yes",
+            ],
+        );
+    }
+
+    fn income(&self, extra: &[&str]) -> Vec<Json> {
+        let mut args = vec!["statement", "income-statement"];
+        args.extend_from_slice(extra);
+        ok(&self.book, &args)
+    }
+
+    /// Issue the retained certificate `oid` under `period` to `audience`.
+    fn issue(&self, oid: &str, period: &str, audience: &str) {
+        let planned = ok(
+            &self.book,
+            &[
+                "statement",
+                "issue",
+                "--certificate",
+                oid,
+                "--for",
+                period,
+                "--issued-to",
+                audience,
+                "--dry-run",
+            ],
+        );
+        let plan = self.dir.join(format!("issue-{period}-{audience}.plan"));
+        std::fs::write(&plan, text(data(&planned[0]), "bytes")).unwrap();
+        let approval = self.approve(text(data(&planned[0]), "proposal_digest"));
+        ok(
+            &self.book,
+            &[
+                "statement",
+                "issue",
+                "--plan",
+                plan.to_str().unwrap(),
+                "--approval",
+                &approval,
+            ],
+        );
+    }
+
+    fn close_period(&self, period: &str) {
+        for step in ["soft-close", "close"] {
+            ok(
+                &self.book,
+                &["period", step, period, "--reason", "Scheduled", "--yes"],
+            );
+        }
+    }
+
+    fn approve(&self, proposal: &str) -> String {
+        let approval = ok(
+            &self.book,
+            &[
+                "approve",
+                "--proposal",
+                proposal,
+                "--as",
+                "controller",
+                "--sign-key",
+                &signing_key(&self.book, "controller"),
+            ],
+        );
+        text(data(&approval[0]), "approval_vid").into()
+    }
+
+    /// The refusal of an income statement: `(id, message, fix)`.
+    fn refused(&self, extra: &[&str]) -> (String, String, String) {
+        let mut args = vec!["statement", "income-statement"];
+        args.extend_from_slice(extra);
+        let (exit, events, stderr) = run(&self.book, &args);
+        assert_eq!(exit, 3, "{args:?}\n{events:?}\n{stderr}");
+        let error = data(&events[0]);
+        (
+            text(error, "refusal_id").into(),
+            text(error, "message").into(),
+            text(error, "fix").into(),
+        )
+    }
+}
+
+fn usd(amounts: &[&str]) -> Vec<Json> {
+    amounts
+        .iter()
+        .map(|amount| Json::Str(format!("{amount} USD")))
+        .collect()
+}
+
+#[test]
+fn annual_income_statement_with_comparative_ties_to_hand_totals() {
+    let fixture = Fixture::two_years();
+    fixture.close_2025();
+    let printed = fixture.income(&["--for", "FY2026", "--compare", "FY2025", "--certify"]);
+    let report = data(&printed[0]);
+    assert_eq!(
+        line(report, "revenue", "USD"),
+        usd(&["345.45", "580.55"]),
+        "300.00 + 45.45 and 500.00 + 80.55"
+    );
+    assert_eq!(
+        line(report, "expense", "USD"),
+        usd(&["99.99", "180.50"]),
+        "99.99 and 120.00 + 60.50"
+    );
+    assert_eq!(
+        line(report, "net_income", "USD"),
+        usd(&["245.46", "400.05"])
+    );
+    let columns = array(report, "columns");
+    assert_eq!(columns.len(), 2);
+    for (column, year) in columns.iter().zip(["2026", "2025"]) {
+        assert_eq!(text(column, "mode"), "activity");
+        assert_eq!(text(column, "effective_from"), format!("{year}-01-01"));
+        assert_eq!(text(column, "effective_through"), format!("{year}-12-31"));
+        // Twelve months and the audit adjustment period.
+        assert_eq!(array(column, "periods").len(), 13, "{column:?}");
+    }
+
+    // The certificate pins both years: a later posting changes the statement
+    // and never the replay.
+    let oid = format!("C:{}", text(data(&printed[1]), "oid"));
+    fixture.post("sale-5", "2026-06-20", "1000", "4000", "10.00 USD");
+    assert_eq!(ok(&fixture.book, &["replay", &oid])[0], printed[0]);
+    let now = fixture.income(&["--for", "FY2026", "--compare", "FY2025"]);
+    assert_eq!(
+        line(data(&now[0]), "net_income", "USD"),
+        usd(&["255.46", "400.05"])
+    );
+}
+
+#[test]
+fn annual_income_statement_is_unchanged_by_the_year_end_close() {
+    let fixture = Fixture::two_years();
+    let stock = |fixture: &Fixture| {
+        ok(
+            &fixture.book,
+            &["statement", "balance-sheet", "--for", "FY2025-CLOSE"],
+        )
+        .remove(0)
+    };
+    let before = fixture.income(&["--for", "FY2025"]);
+    let open = stock(&fixture);
+    assert_eq!(line(data(&open), "equity", "USD"), usd(&["0.00"]));
+    fixture.close_2025();
+    let after = fixture.income(&["--for", "FY2025"]);
+    assert_eq!(
+        data(&before[0]).get("lines"),
+        data(&after[0]).get("lines"),
+        "a Closing entry is not activity of the year"
+    );
+    assert_eq!(line(data(&after[0]), "net_income", "USD"), usd(&["400.05"]));
+
+    // The balance sheet does include it: income is retained earnings now.
+    let closed = stock(&fixture);
+    assert_eq!(line(data(&closed), "equity", "USD"), usd(&["400.05"]));
+    assert_eq!(
+        line(data(&closed), "unclosed_earnings", "USD"),
+        usd(&["0.00"])
+    );
+    assert_eq!(line(data(&closed), "balance_check", "USD"), usd(&["0.00"]));
+    assert_eq!(
+        line(data(&closed), "total_equity", "USD"),
+        line(data(&open), "total_equity", "USD")
+    );
+
+    // The statement of changes in equity takes the year as well.
+    let equity = |selector: &[&str]| {
+        let args = [&["statement", "equity-roll-forward"][..], selector].concat();
+        ok(&fixture.book, &args).remove(0)
+    };
+    assert_eq!(
+        equity(&["--for", "FY2025"]),
+        equity(&["--from", "2025-01-01", "--to", "2025-12-31"])
+    );
+}
+
+#[test]
+fn a_dollar_only_book_prints_only_dollars() {
+    let fixture = Fixture::two_years();
+    let printed = fixture.income(&["--for", "FY2026"]);
+    let report = data(&printed[0]);
+    assert!(
+        array(report, "lines")
+            .iter()
+            .all(|row| text(row, "unit") == "USD"),
+        "{report:?}"
+    );
+    // What was left out is said, not dropped in silence.
+    let units: Vec<&str> = array(report, "units_shown")
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert_eq!(units, ["USD"]);
+    let Some(Json::Int(omitted)) = report.get("units_omitted") else {
+        panic!("the units left out are counted: {report:?}");
+    };
+    assert!(*omitted > 0, "{report:?}");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .arg("--book")
+        .arg(&fixture.book)
+        .args(["statement", "income-statement", "--for", "FY2026"])
+        .env_remove("FA_BOOK")
+        .output()
+        .expect("run fa");
+    let human = String::from_utf8(output.stdout).expect("UTF-8 stdout");
+    assert!(output.status.success(), "{human}");
+    assert!(human.contains("245.46 USD"), "{human}");
+    assert!(!human.contains("EUR") && !human.contains("JPY"), "{human}");
+    assert!(
+        human.contains(&format!("Omitted {omitted} registered unit(s)")),
+        "{human}"
+    );
+}
+
+#[test]
+fn a_quarter_the_calendar_does_not_have_is_refused_with_the_range_to_use() {
+    // Thirteen four-week periods do not divide into quarters.
+    let dir = temporary();
+    let book = dir.join("book");
+    let first = fa_time::DateDay::parse("2026-01-04").unwrap();
+    let spans: Vec<String> = (0..13)
+        .map(|n| {
+            let start = first.add_days(28 * n).unwrap();
+            let end = start.add_days(27).unwrap();
+            format!(
+                r#"{{"start":"{}","end":"{}"}}"#,
+                start.render(),
+                end.render()
+            )
+        })
+        .collect();
+    let periods = dir.join("periods.json");
+    std::fs::write(
+        &periods,
+        format!(
+            r#"{{"years":[{{"fiscal_year":2026,"periods":[{}]}}]}}"#,
+            spans.join(",")
+        ),
+    )
+    .unwrap();
+    ok(
+        &book,
+        &[
+            "book",
+            "create",
+            "--name",
+            "Thirteen",
+            "--calendar",
+            "custom",
+            "--periods",
+            periods.to_str().unwrap(),
+        ],
+    );
+    let chart = dir.join("chart.json");
+    std::fs::write(&chart, r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"4000","name":"Sales","type":"Revenue","unit":"USD"}]}"#).unwrap();
+    ok(&book, &["chart", "import", chart.to_str().unwrap()]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    let fixture = Fixture {
+        dir,
+        book,
+        evidence: String::new(),
+    };
+    let (id, message, fix) = fixture.refused(&["--for", "FY2026-Q1"]);
+    assert_eq!(id, "FA-REF-152");
+    assert!(message.contains("FY2026-Q1"), "{message}");
+    let range = "FY2026-P01..FY2026-P03";
+    assert!(fix.contains(&format!("--for {range}")), "{fix}");
+    // The suggestion works as printed.
+    let printed = fixture.income(&["--for", range]);
+    let column = &array(data(&printed[0]), "columns")[0];
+    assert_eq!(text(column, "effective_from"), "2026-01-04");
+    assert_eq!(text(column, "effective_through"), "2026-03-28");
+}
+
+/// Plan §7.4 for a range (`fa-r8zg.35`): what left the entity as December is
+/// not what left it as the fourth quarter.
+#[test]
+fn a_quarter_as_originally_reported_is_never_read_from_one_month() {
+    let fixture = Fixture::two_years();
+    let certified = |period: &str| {
+        let events = fixture.income(&["--for", period, "--certify"]);
+        text(data(&events[1]), "oid").to_string()
+    };
+    fn view<'a>(flags: &[&'a str]) -> Vec<&'a str> {
+        [&["--for", "FY2025-Q4"][..], flags].concat()
+    }
+
+    let december = certified("FY2025-P12");
+    fixture.issue(&december, "FY2025-P12", "board");
+    let (id, message, _) = fixture.refused(&view(&["--as-originally-reported"]));
+    assert_eq!(id, "FA-REF-161");
+    assert!(
+        message.contains("FY2025-Q4") && message.contains("FY2025-P12"),
+        "{message}"
+    );
+    let (id, message, _) = fixture.refused(&view(&["--as-issued-to", "board"]));
+    assert_eq!(id, "FA-REF-173");
+    assert!(message.contains("FY2025-Q4"), "{message}");
+    let (id, _, _) = fixture.refused(&view(&["--as-reported-in", &december]));
+    assert_eq!(id, "FA-REF-174");
+
+    // Issue the quarter itself, then post into it.
+    let issued = certified("FY2025-Q4");
+    fixture.issue(&issued, "FY2025-P12", "lender");
+    fixture.post("late-sale", "2025-12-29", "1000", "4000", "10.00 USD");
+    let net =
+        |flags: &[&str]| line(data(&fixture.income(&view(flags))[0]), "net_income", "USD").to_vec();
+    assert_eq!(net(&[]), usd(&["30.05"]), "80.55 + 10.00 - 60.50");
+    for flags in [
+        &["--as-originally-reported"][..],
+        &["--as-issued-to", "lender"],
+        &["--as-reported-in", &issued],
+    ] {
+        assert_eq!(net(flags), usd(&["20.05"]), "{flags:?}");
+    }
+    let (id, _, _) = fixture.refused(&view(&["--as-issued-to", "board"]));
+    assert_eq!(id, "FA-REF-173");
+}
+
+/// Without an issuance the first Lock of the last period fixes the range.
+#[test]
+fn a_quarter_never_issued_is_read_at_the_lock_of_its_last_period() {
+    let fixture = Fixture::two_years();
+    fixture.close_period("FY2025-P12");
+    let plan = fixture.dir.join("lock.plan");
+    let planned = ok(
+        &fixture.book,
+        &[
+            "period",
+            "lock",
+            "FY2025-P12",
+            "--reason",
+            "Scheduled",
+            "--plan-out",
+            plan.to_str().unwrap(),
+        ],
+    );
+    let approval = fixture.approve(text(data(&planned[0]), "proposal_digest"));
+    ok(
+        &fixture.book,
+        &[
+            "period",
+            "lock",
+            "FY2025-P12",
+            "--plan",
+            plan.to_str().unwrap(),
+            "--approval",
+            &approval,
+        ],
+    );
+    // October is still open, so the quarter can move after the lock.
+    fixture.post("october", "2025-10-05", "1000", "4000", "7.00 USD");
+    let net = |flags: &[&str]| {
+        let args = [&["--for", "FY2025-Q4"][..], flags].concat();
+        line(data(&fixture.income(&args)[0]), "net_income", "USD").to_vec()
+    };
+    assert_eq!(net(&[]), usd(&["27.05"]));
+    assert_eq!(net(&["--as-originally-reported"]), usd(&["20.05"]));
+}
+
+/// A range may hold periods that are still open; the report names them as of
+/// its own coordinate, so closing one later never changes a replay.
+#[test]
+fn a_range_names_the_periods_that_were_not_closed_when_it_was_read() {
+    let fixture = Fixture::two_years();
+    let quarter = ["--for", "FY2025-Q4"];
+    let open = |event: &Json| {
+        array(data(event), "incomplete_periods")
+            .iter()
+            .map(|code| code.as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    let certified = fixture.income(&[&quarter[..], &["--certify"]].concat());
+    assert_eq!(
+        open(&certified[0]),
+        ["FY2025-P10", "FY2025-P11", "FY2025-P12"]
+    );
+    fixture.close_period("FY2025-P12");
+    assert_eq!(
+        open(&fixture.income(&quarter)[0]),
+        ["FY2025-P10", "FY2025-P11"]
+    );
+    let oid = format!("C:{}", text(data(&certified[1]), "oid"));
+    assert_eq!(ok(&fixture.book, &["replay", &oid])[0], certified[0]);
+
+    // One period is one period: its state is `fa period list`'s to tell.
+    let month = fixture.income(&["--for", "FY2025-P11"]);
+    assert_eq!(data(&month[0]).get("incomplete_periods"), Some(&Json::Null));
 }

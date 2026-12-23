@@ -16,6 +16,11 @@
 //!    `fa explain balance`, `fa verify book`, `fa procedure run jet.round_amounts`,
 //!    `fa bundle produce`, and offline `fa-verify`) with per-step structured
 //!    logging and refold verification.
+//! 5. A consulting firm's whole year, by `fa` commands alone, closes, ties to
+//!    totals worked out from its papers, and verifies offline (`fa-r8zg.50`).
+
+#[path = "operability/consulting_year.rs"]
+mod consulting_year;
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixListener;
@@ -25,7 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use fa::{Book, BookKeys, Entropy};
-use fa_cli::cli::{Stdin, run_for_daemon_with_witness};
+use fa_cli::cli::{DaemonClock, Stdin, run_for_daemon_with_witness};
 use fa_cli::json::{self, Json};
 use fa_cli::lease::Lease;
 use fa_cli::verbs::registry;
@@ -67,6 +72,11 @@ fn write_file(dir: &Path, name: &str, body: &str) -> PathBuf {
     let path = dir.join(name);
     std::fs::write(&path, body).expect("write fixture file");
     path
+}
+
+#[test]
+fn consulting_firm_year_closes_ties_and_verifies_offline() {
+    consulting_year::keep_the_books();
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,6 +344,7 @@ fn serve_resident_book<R>(book_dir: &Path, files_root: &Path, body: impl FnOnce(
                             Some(root.clone()),
                             req.cwd.map(PathBuf::from),
                             stdin,
+                            DaemonClock::Off,
                             req.work_witness,
                             true,
                         );
@@ -788,6 +799,7 @@ fn planted_full_scan_regression_fails_the_work_bound() {
                 Some(dir.clone()),
                 Some(dir.clone()),
                 Stdin::Missing,
+                DaemonClock::Off,
                 true,
                 true,
             );
@@ -812,6 +824,7 @@ fn planted_full_scan_regression_fails_the_work_bound() {
                 Some(dir.clone()),
                 Some(dir.clone()),
                 Stdin::Missing,
+                DaemonClock::Off,
                 false,
                 true,
             );
@@ -848,6 +861,7 @@ fn planted_full_scan_regression_fails_the_work_bound() {
         Some(dir.clone()),
         Some(dir.clone()),
         Stdin::Missing,
+        DaemonClock::Off,
         false,
         true,
     );

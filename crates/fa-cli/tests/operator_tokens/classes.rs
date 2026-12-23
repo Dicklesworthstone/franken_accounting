@@ -317,6 +317,9 @@ fn a_class_scoped_approver_cannot_approve_another_class_through_an_opaque_digest
             denied_for_classes(&mut f, authority, &words);
         }
     }
+    let key = f.signing_key("unscoped-approver");
+    let mut words = words.to_vec();
+    words.extend(["--sign-key", key.as_str()]);
     let before = book_head(&f.book);
     let approved = f.ok(&unscoped, &words, None);
     assert_eq!(text(&approved, "event"), "approved");

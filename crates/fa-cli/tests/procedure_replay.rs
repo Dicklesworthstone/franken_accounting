@@ -453,22 +453,22 @@ fn procedure_calibrate_emits_statistical_conformal_bound_and_fallback_card() {
         &path,
         &["book", "create", "--name", "Conformal Calibration Co"],
     );
-    let cal_json = r#"{
-        "clean_scores": [0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 4],
-        "labeled_items": [
-            {"score": 0, "anomaly": false},
-            {"score": 1, "anomaly": false},
-            {"score": 2, "anomaly": false},
-            {"score": 2, "anomaly": false},
-            {"score": 3, "anomaly": true},
-            {"score": 4, "anomaly": true},
-            {"score": 5, "anomaly": true},
-            {"score": 6, "anomaly": true}
-        ],
-        "candidate_thresholds": [1, 2, 3, 4]
-    }"#;
+    // Measure a genuine narrow Wilson 95% benefit interval (200 clean + 200 anomaly items,
+    // width ~752 bps <= 1500 bps) so threshold 2 beats fallback 3 without synthetic constants.
+    let clean_scores_json = (0..200)
+        .map(|i| (i % 3).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let labeled_items_json = (0..200)
+        .map(|_| r#"{"score": 2, "anomaly": false}"#)
+        .chain((0..200).map(|_| r#"{"score": 3, "anomaly": true}"#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cal_json = format!(
+        r#"{{"clean_scores": [{clean_scores_json}], "labeled_items": [{labeled_items_json}], "candidate_thresholds": [1, 2, 3, 4]}}"#
+    );
     let cal_file = dir.join("calibration.json");
-    std::fs::write(&cal_file, cal_json).unwrap();
+    std::fs::write(&cal_file, &cal_json).unwrap();
 
     let events = ok(
         &path,
@@ -493,9 +493,53 @@ fn procedure_calibrate_emits_statistical_conformal_bound_and_fallback_card() {
     assert_eq!(text(d, "parameter"), "round_power");
     assert_eq!(text(d, "claim_class"), "statistical");
     assert_eq!(number(d, "pinned_fallback_threshold"), 3);
+    assert_eq!(number(d, "selected_threshold"), 2);
     assert_eq!(d.get("used_fallback"), Some(&Json::Bool(false)));
     let digest = text(d, "decision_card_digest").to_string();
     assert_eq!(digest.len(), 64);
+
+    // Too few labeled items (4 clean + 4 anomaly) yields a wide Wilson 95% benefit
+    // interval (> 1500 bps) and must select the pinned fallback honestly (`fa-r8zg.20`).
+    let tiny_cal_json = r#"{
+        "clean_scores": [0, 0, 0, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 4],
+        "labeled_items": [
+            {"score": 0, "anomaly": false},
+            {"score": 1, "anomaly": false},
+            {"score": 2, "anomaly": false},
+            {"score": 2, "anomaly": false},
+            {"score": 3, "anomaly": true},
+            {"score": 4, "anomaly": true},
+            {"score": 5, "anomaly": true},
+            {"score": 6, "anomaly": true}
+        ],
+        "candidate_thresholds": [1, 2, 3, 4]
+    }"#;
+    let (tiny_exit, tiny_out, tiny_events) = call(
+        &path,
+        &[
+            "procedure",
+            "calibrate",
+            "jet.round_amounts",
+            "--parameter",
+            "round_power",
+            "--file",
+            "-",
+            "--alpha-bps",
+            "1500",
+            "--delta-bps",
+            "500",
+        ],
+        Some(tiny_cal_json.as_bytes()),
+    );
+    assert_eq!(tiny_exit, 0, "{tiny_out}");
+    assert_eq!(
+        data(&tiny_events[0]).get("used_fallback"),
+        Some(&Json::Bool(true))
+    );
+    assert_eq!(
+        number(data(&tiny_events[0]), "selected_threshold"),
+        number(data(&tiny_events[0]), "pinned_fallback_threshold")
+    );
 
     let metrics = d.get("selected_metrics").unwrap();
     for interval_key in ["precision", "recall", "clean_fpr"] {
@@ -1515,3 +1559,910 @@ fn declared_consolidation_certifies_shared_account_pairs_and_preserves_legacy_re
 
 #[path = "procedure_replay/extended.rs"]
 mod extended;
+
+#[path = "procedure_replay/all_families.rs"]
+mod all_families;
+
+#[test]
+fn every_certificate_family_certifies_retains_replays_and_reports_status() {
+    all_families::run();
+}
+
+fn call_human(book: &Path, args: &[&str]) -> (i32, String, String) {
+    let result = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .arg("--book")
+        .arg(book)
+        .args(args)
+        .env_remove("FA_BOOK")
+        .output()
+        .expect("spawn fa");
+    (
+        result.status.code().unwrap_or(-1),
+        String::from_utf8(result.stdout).unwrap(),
+        String::from_utf8(result.stderr).unwrap(),
+    )
+}
+
+fn seed_calibration_entries(path: &Path, start: usize, count: usize) {
+    let keys = BookKeys::load(&path.join("book.keys")).unwrap();
+    let mut book = Book::open_dir(path, keys, Entropy::deterministic(20)).unwrap();
+    let book_id = book.context().book_id;
+    let usd = book.base_unit();
+    let cash = account_vid(book_id, "1000");
+    let exp = account_vid(book_id, "6000");
+    let principal = VId(73);
+    let cap = Capability::embedded(principal, &["read", "post"]).unwrap();
+    let doc = fa_journal::Document {
+        book_id,
+        kind: 1,
+        mime: "text/plain".into(),
+        grade: 3,
+        retrieved_by: principal,
+        bytes: b"fa-r8zg.20-calibration-evidence".to_vec(),
+    };
+    book.add_document(&doc).unwrap().unwrap();
+    let ev_ref = doc.evidence_ref(1);
+    for idx in start..(start + count) {
+        let day = DateDay::from_ymd(2026, 1, ((idx % 28) + 1) as u8).unwrap();
+        // Mix varied non-round and round USD amounts across leading digits 1..9.
+        let cents: i128 = if idx.is_multiple_of(7) {
+            100_000 * i128::try_from((idx % 9) + 1).unwrap()
+        } else {
+            11_234 + i128::try_from(idx).unwrap() * 1_731
+        };
+        let legs = vec![
+            fa_model::LegPayload::simple(
+                fa_money::Side::Debit,
+                exp,
+                fa_money::Amount::new(usd, cents),
+            ),
+            fa_model::LegPayload::simple(
+                fa_money::Side::Credit,
+                cash,
+                fa_money::Amount::new(usd, cents),
+            ),
+        ];
+        let key = format!("cal-pop-{idx:04}");
+        let intent_oid = fa_model::Oid(fa_model::domain_digest(
+            b"fa:cal-pop-test:v1",
+            &[key.as_bytes()],
+        ));
+        let proposal = fa_model::EntryPayload {
+            schema_minor: 0,
+            book_id,
+            branch_id: fa_model::Id128::TRUNK,
+            class: fa_model::EntryClass::ORIGINAL,
+            effective_date: day,
+            document_date: Some(day),
+            description: book.seal_text(&format!("Calibration entry {idx}")).unwrap(),
+            effective_period: None,
+            unit_totals: fa_model::EntryPayload::fold_unit_totals(&legs).unwrap(),
+            legs,
+            control: None,
+            base_totals: None,
+            idempotency_key: key.into_bytes(),
+            origin: fa_model::EntryOrigin::Intent {
+                intent_oid,
+                intent_kind: 1,
+            },
+            principal_ref: principal,
+            session_ref: None,
+            evidence: vec![ev_ref.clone()],
+            supersession: Vec::new(),
+            pending: None,
+            external_ids: Vec::new(),
+            extensions: Vec::new(),
+            tags: Vec::new(),
+        };
+        book.post(fa_journal::PostRequest {
+            proposal,
+            approvals: Vec::new(),
+            capability: cap.clone(),
+            plan_certificate: None,
+        })
+        .unwrap()
+        .unwrap();
+    }
+}
+
+fn certify_on_book(path: &Path, procedure_id: &str) -> ProcedureCertificate {
+    let keys = BookKeys::load(&path.join("book.keys")).unwrap();
+    let runtime = RuntimeBuilder::new().build().unwrap();
+    let root = runtime.request_cx_with_budget(Budget::INFINITE);
+    let cx = PurposeContexts::narrow_runtime_root(&root);
+    let vfs = cx.commit().with_restriction(UnixVfs::new);
+    let book = runtime
+        .block_on(AsyncBook::open_with_vfs(
+            &cx,
+            vfs,
+            path,
+            keys,
+            Entropy::production(),
+        ))
+        .unwrap();
+    let head = book.head(&cx).unwrap();
+    let principal = VId(73);
+    let cap = Capability::embedded(principal, &["read", "produce"]).unwrap();
+    let mut request = ProcedureRequest::new(procedure_id, Inputs::default()).unwrap();
+    request.known_at = Some(head);
+    request.effective_through = Some(DateDay::from_ymd(2026, 1, 31).unwrap());
+    book.certify_procedure(&cx, principal, &cap, &request)
+        .unwrap()
+        .unwrap()
+        .certificate
+}
+
+/// Acceptance test 2 for `fa-r8zg.20`:
+/// Without a cited retained `DetectorThresholdCard`, `benford.first_digit` at
+/// population 16 and 196 reports `uncalibrated` and `jet.round_amounts` at 196
+/// reports `measured_synthetic` (with the no-claim disclosure). Neither run
+/// emits `split_conformal_calibrated` in its FADC v2 decision card.
+#[test]
+fn run_without_a_threshold_card_never_claims_calibration() {
+    let dir = temp();
+    let path = dir.join("book");
+    ok(
+        &path,
+        &["book", "create", "--name", "Honest Calibration Co"],
+    );
+    let chart = dir.join("chart.json");
+    std::fs::write(
+        &chart,
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Expense","type":"Expense","unit":"USD"}]}"#,
+    )
+    .unwrap();
+    ok(&path, &["chart", "import", chart.to_str().unwrap()]);
+    ok(&path, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&path, &["period", "open", "FY2026-P01"]);
+
+    // 1. Population 16: benford.first_digit is uncalibrated on both JSON and human surfaces,
+    //    and its certified FADC v2 decision card pins registry_default / Uncalibrated.
+    seed_calibration_entries(&path, 0, 16);
+    let benford_16 = ok(&path, &["procedure", "run", "benford.first_digit"]);
+    let cal_16 = text(data(&benford_16[0]), "calibration");
+    assert!(
+        cal_16.starts_with("Calibration: uncalibrated"),
+        "expected uncalibrated at pop 16, got: {cal_16}"
+    );
+    assert!(!cal_16.contains("split_conformal"), "{cal_16}");
+    let (hcode, hout, herr) = call_human(&path, &["procedure", "run", "benford.first_digit"]);
+    assert_eq!(hcode, 0, "{hout}\n{herr}");
+    assert!(hout.contains("Calibration: uncalibrated"), "{hout}");
+
+    let cert_16 = certify_on_book(&path, "benford.first_digit");
+    let dc_16 = &cert_16.report().decision_card;
+    assert_eq!(dc_16.version, fa_policy::DECISION_CARD_VERSION_V2);
+    assert_eq!(dc_16.chosen.action, "registry_default");
+    assert_eq!(dc_16.reason, fa_policy::DecisionReason::Uncalibrated);
+    assert_eq!(dc_16.cited_threshold_card, None);
+
+    // 2. Population 196 (well past the former hardcoded 100 cutoff):
+    //    benford.first_digit STILL reports uncalibrated, and jet.round_amounts
+    //    reports measured_synthetic with its explicit no-claim sentence; neither
+    //    ever claims split_conformal_calibrated.
+    seed_calibration_entries(&path, 16, 180);
+    let benford_196 = ok(&path, &["procedure", "run", "benford.first_digit"]);
+    let cal_196 = text(data(&benford_196[0]), "calibration");
+    assert!(
+        cal_196.starts_with("Calibration: uncalibrated"),
+        "expected uncalibrated at pop 196, got: {cal_196}"
+    );
+    assert!(!cal_196.contains("split_conformal"), "{cal_196}");
+
+    let cert_b196 = certify_on_book(&path, "benford.first_digit");
+    let dc_b196 = &cert_b196.report().decision_card;
+    assert_eq!(dc_b196.version, fa_policy::DECISION_CARD_VERSION_V2);
+    assert_eq!(dc_b196.chosen.action, "registry_default");
+    assert_eq!(dc_b196.reason, fa_policy::DecisionReason::Uncalibrated);
+    assert_eq!(dc_b196.cited_threshold_card, None);
+
+    let round_196 = ok(&path, &["procedure", "run", "jet.round_amounts"]);
+    let round_cal = text(data(&round_196[0]), "calibration");
+    assert!(
+        round_cal.starts_with("Calibration: measured_synthetic"),
+        "expected measured_synthetic at pop 196, got: {round_cal}"
+    );
+    assert!(
+        round_cal.contains(fa_lantern::MEASURED_SYNTHETIC_NO_CLAIM),
+        "measured_synthetic must carry explicit no-claim disclosure: {round_cal}"
+    );
+    assert!(!round_cal.contains("split_conformal"), "{round_cal}");
+    let (hcode, hout, herr) = call_human(&path, &["procedure", "run", "jet.round_amounts"]);
+    assert_eq!(hcode, 0, "{hout}\n{herr}");
+    assert!(hout.contains("Calibration: measured_synthetic"), "{hout}");
+
+    let cert_r196 = certify_on_book(&path, "jet.round_amounts");
+    let dc_r196 = &cert_r196.report().decision_card;
+    assert_eq!(cert_r196.report().population, 196);
+    assert_eq!(dc_r196.version, fa_policy::DECISION_CARD_VERSION_V2);
+    assert_eq!(dc_r196.chosen.action, "registry_default");
+    assert_eq!(dc_r196.reason, fa_policy::DecisionReason::Uncalibrated);
+    assert_eq!(dc_r196.cited_threshold_card, None);
+}
+
+/// Acceptance test 4 for `fa-r8zg.20`:
+/// Historical FADC v1 procedure certificates replay byte-for-byte through `fa replay`,
+/// keep their exact certificate digest, and disclose in human mode that the v1
+/// `split_conformal_calibrated` label did not reflect split-conformal calibration.
+#[test]
+fn v1_decision_cards_replay_byte_for_byte() {
+    let dir = temp();
+    let path = dir.join("book");
+    ok(&path, &["book", "create", "--name", "Legacy V1 Replay Co"]);
+    let chart = dir.join("chart.json");
+    std::fs::write(
+        &chart,
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Expense","type":"Expense","unit":"USD"}]}"#,
+    )
+    .unwrap();
+    ok(&path, &["chart", "import", chart.to_str().unwrap()]);
+    ok(&path, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&path, &["period", "open", "FY2026-P01"]);
+    seed_calibration_entries(&path, 0, 105);
+
+    // Certify at population 105 (v2 card), then build the exact historical v1
+    // certificate bytes that predated `fa-r8zg.20`.
+    let v2_cert = certify_on_book(&path, "jet.round_amounts");
+    let report = v2_cert.report();
+    assert_eq!(report.population, 105);
+    assert_eq!(
+        report.decision_card.version,
+        fa_policy::DECISION_CARD_VERSION_V2
+    );
+
+    let policy_oid = fa_policy::Steward::embedded().unwrap().policy_oid;
+    let v1_card = fa_policy::decide_lantern_threshold_v1(
+        Some(policy_oid),
+        policy_oid,
+        &report.procedure,
+        report.version,
+        &report.parameters,
+        report.population,
+    );
+    assert_eq!(v1_card.version, fa_policy::DECISION_CARD_VERSION_V1);
+    assert_eq!(v1_card.chosen.action, fa_policy::CALIBRATED_ACTION_NAME);
+    let v1_card_bytes = v1_card.canonical_bytes().unwrap();
+    let v1_card_digest = v1_card.digest().unwrap();
+
+    let v2_cert_bytes = v2_cert.canonical_bytes().unwrap();
+    let v2_body = &v2_cert_bytes[..v2_cert_bytes.len() - 32];
+    let mut r = fa_model::Reader::new(v2_body);
+    let _fmt = r.bytes(64, "format").unwrap();
+    let _source = r.bytes(64 * 1024 * 1024, "source").unwrap();
+    let _approvals = r.bytes(1024 * 1024, "approvals").unwrap();
+    let _registry: [u8; 32] = r.fixed("registry").unwrap();
+    let _producer = r.u128("producer").unwrap();
+    let _cap: [u8; 32] = r.fixed("cap").unwrap();
+    let v2_output = r.bytes(32 * 1024 * 1024, "output").unwrap();
+    r.finish().unwrap();
+
+    let prefix_len = v2_body.len() - (4 + v2_output.len());
+    let v2_card_bytes = report.decision_card.canonical_bytes().unwrap();
+    let old_tail = 4 + v2_card_bytes.len() + 32;
+    assert_eq!(
+        &v2_output[v2_output.len() - 32..],
+        &report.decision_card_digest
+    );
+
+    let mut v1_output =
+        Vec::with_capacity(v2_output.len() - old_tail + 4 + v1_card_bytes.len() + 32);
+    v1_output.extend_from_slice(&v2_output[..v2_output.len() - old_tail]);
+    v1_output.extend_from_slice(&(v1_card_bytes.len() as u32).to_le_bytes());
+    v1_output.extend_from_slice(&v1_card_bytes);
+    v1_output.extend_from_slice(&v1_card_digest);
+
+    let mut v1_body = Vec::with_capacity(prefix_len + 4 + v1_output.len());
+    v1_body.extend_from_slice(&v2_body[..prefix_len]);
+    v1_body.extend_from_slice(&(v1_output.len() as u32).to_le_bytes());
+    v1_body.extend_from_slice(&v1_output);
+    let v1_digest = fa_model::domain_digest(b"fa:procedure-certificate-digest:v1", &[&v1_body]);
+    let mut v1_cert_bytes = v1_body;
+    v1_cert_bytes.extend_from_slice(&v1_digest);
+
+    // Decode verifies canonical round-trip byte-for-byte.
+    let v1_cert = ProcedureCertificate::decode(&v1_cert_bytes).expect("decode legacy v1 cert");
+    assert_eq!(v1_cert.canonical_bytes().unwrap(), v1_cert_bytes);
+    assert_eq!(
+        v1_cert.report().decision_card.version,
+        fa_policy::DECISION_CARD_VERSION_V1
+    );
+    assert_eq!(v1_cert.digest(), &v1_digest);
+
+    let cert_file = dir.join("legacy-v1.cert");
+    std::fs::write(&cert_file, &v1_cert_bytes).unwrap();
+
+    // Real `fa` binary replays the v1 certificate byte-for-byte with its original digest.
+    let replayed = ok(&path, &["replay", cert_file.to_str().unwrap()]);
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(text(&replayed[0], "event"), "procedure_run");
+    assert_eq!(text(&replayed[0], "certificate"), hex(&v1_digest));
+    assert_eq!(text(data(&replayed[0]), "procedure"), "jet.round_amounts");
+    assert_eq!(number(data(&replayed[0]), "population"), 105);
+
+    // Status stays Current for the legacy v1 certificate.
+    let status = ok(
+        &path,
+        &["certificate", "status", cert_file.to_str().unwrap()],
+    );
+    assert_eq!(text(data(&status[0]), "status"), "Current");
+
+    // Human output explicitly discloses that the v1 label did not reflect calibration.
+    let (hcode, hout, herr) = call_human(&path, &["replay", cert_file.to_str().unwrap()]);
+    assert_eq!(hcode, 0, "{hout}\n{herr}");
+    assert!(
+        hout.contains(
+            "note: retained v1 decision-card label `split_conformal_calibrated` did not reflect split-conformal calibration"
+        ),
+        "human replay must disclose v1 label history:\n{hout}"
+    );
+}
+
+/// Acceptance test 3 for `fa-r8zg.20`:
+/// End-to-end `fa procedure calibrate ... --output <card>` -> `fa document add` ->
+/// `fa procedure run --threshold-card <oid>` binds the calibrated threshold,
+/// prints `Calibration: split_conformal` with the exchangeability disclosure,
+/// and refuses unretained cards, wrong procedure/version, conflicting `--param`,
+/// post-prefix cards, overlapping calibration entries, and wide-interval false claims.
+#[test]
+fn calibrate_then_run_binds_the_threshold_card() {
+    let dir = temp();
+    let path = dir.join("book");
+    ok(
+        &path,
+        &["book", "create", "--name", "Threshold Card Binding Co"],
+    );
+    let chart = dir.join("chart.json");
+    std::fs::write(
+        &chart,
+        r#"{"accounts":[{"code":"1000","name":"Cash","type":"Asset","unit":"USD"},{"code":"6000","name":"Expense","type":"Expense","unit":"USD"}]}"#,
+    )
+    .unwrap();
+    ok(&path, &["chart", "import", chart.to_str().unwrap()]);
+    ok(&path, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&path, &["period", "open", "FY2026-P01"]);
+
+    let doc = dir.join("src.txt");
+    std::fs::write(&doc, "Source invoice for threshold card binding test").unwrap();
+    let src_oid = text(
+        data(
+            &ok(
+                &path,
+                &[
+                    "document",
+                    "add",
+                    doc.to_str().unwrap(),
+                    "--kind",
+                    "Invoice",
+                    "--grade",
+                    "HumanUpload",
+                ],
+            )[0],
+        ),
+        "oid",
+    )
+    .to_string();
+
+    // Post 3 entries (one round-at-100, two non-round) and record the first
+    // entry's digest for the overlap planted-negative check.
+    let intent_round = dir.join("e1.json");
+    std::fs::write(
+        &intent_round,
+        r#"{"idempotency_key":"tc-round-1","effective_date":"2026-01-10","legs":[{"side":"credit","account":"1000","amount":"500.00 USD"},{"side":"debit","account":"6000","amount":"500.00 USD"}]}"#,
+    )
+    .unwrap();
+    let posted_round = ok(
+        &path,
+        &[
+            "post",
+            "--intent",
+            intent_round.to_str().unwrap(),
+            "--evidence",
+            &src_oid,
+        ],
+    );
+    let posted_entry_digest = text(data(&posted_round[0]), "entry_digest").to_string();
+    assert_eq!(posted_entry_digest.len(), 64);
+
+    post(
+        &path,
+        &dir,
+        &src_oid,
+        "tc-plain-1",
+        11,
+        "1000",
+        "6000",
+        "12.34 USD",
+    );
+    post(
+        &path,
+        &dir,
+        &src_oid,
+        "tc-plain-2",
+        12,
+        "1000",
+        "6000",
+        "45.67 USD",
+    );
+
+    let keys = BookKeys::load(&path.join("book.keys")).unwrap();
+    let head_before_card =
+        book_head(&Book::open_dir(&path, keys.clone(), Entropy::production()).unwrap());
+
+    // Build a genuine narrow-interval calibration corpus (200 clean + 200+200 labeled)
+    // with 200 disjoint external calibration entry digests.
+    let clean_scores_json = (0..200)
+        .map(|i| (i % 3).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let labeled_items_json = (0..200)
+        .map(|_| r#"{"score": 2, "anomaly": false}"#)
+        .chain((0..200).map(|_| r#"{"score": 3, "anomaly": true}"#))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let disjoint_entries_json = (1u64..=200)
+        .map(|i| format!(r#""{:064x}""#, i))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let cal_file = dir.join("cal-disjoint.json");
+    std::fs::write(
+        &cal_file,
+        format!(
+            r#"{{"clean_scores": [{clean_scores_json}], "labeled_items": [{labeled_items_json}], "candidate_thresholds": [1, 2, 3, 4], "calibration_entries": [{disjoint_entries_json}]}}"#
+        ),
+    )
+    .unwrap();
+
+    let card_file = dir.join("round_amounts.tcard");
+    let cal_events = ok(
+        &path,
+        &[
+            "procedure",
+            "calibrate",
+            "jet.round_amounts",
+            "--parameter",
+            "round_power",
+            "--file",
+            cal_file.to_str().unwrap(),
+            "--alpha-bps",
+            "1500",
+            "--delta-bps",
+            "500",
+            "--output",
+            card_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(text(&cal_events[0], "event"), "procedure_calibrated");
+    assert_eq!(number(data(&cal_events[0]), "selected_threshold"), 2);
+    assert_eq!(
+        data(&cal_events[0]).get("used_fallback"),
+        Some(&Json::Bool(false))
+    );
+    assert!(card_file.exists());
+
+    // --output never overwrites an existing file.
+    let (ow_exit, ow_out, _) = call(
+        &path,
+        &[
+            "procedure",
+            "calibrate",
+            "jet.round_amounts",
+            "--parameter",
+            "round_power",
+            "--file",
+            cal_file.to_str().unwrap(),
+            "--alpha-bps",
+            "1500",
+            "--delta-bps",
+            "500",
+            "--output",
+            card_file.to_str().unwrap(),
+        ],
+        None,
+    );
+    assert_eq!(ow_exit, 2, "{ow_out}");
+
+    // Retain the canonical card as a Workpaper document in the book.
+    let added = ok(
+        &path,
+        &[
+            "document",
+            "add",
+            card_file.to_str().unwrap(),
+            "--kind",
+            "Workpaper",
+            "--mime",
+            "application/vnd.franken.threshold-card.v1",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let card_oid = text(data(&added[0]), "oid").to_string();
+
+    // 1. Positive path: running with --threshold-card <oid> applies round_power=2
+    //    and reports Calibration: split_conformal with exchangeability disclosure.
+    let run_events = ok(
+        &path,
+        &[
+            "procedure",
+            "run",
+            "jet.round_amounts",
+            "--threshold-card",
+            &card_oid,
+        ],
+    );
+    assert_eq!(run_events.len(), 1);
+    let rd = data(&run_events[0]);
+    assert_eq!(text(rd, "procedure"), "jet.round_amounts");
+    let params = rd.get("parameters").and_then(Json::as_arr).unwrap();
+    let round_power = params
+        .iter()
+        .find(|p| text(p, "name") == "round_power")
+        .map(|p| number(p, "value"))
+        .unwrap();
+    assert_eq!(round_power, 2);
+    let cal_line = text(rd, "calibration");
+    assert!(
+        cal_line.starts_with("Calibration: split_conformal"),
+        "expected split_conformal calibration, got: {cal_line}"
+    );
+    assert!(cal_line.contains("alpha = 15.00%"), "{cal_line}");
+    assert!(cal_line.contains("n = 200"), "{cal_line}");
+    assert!(
+        cal_line.contains(fa_lantern::EXCHANGEABILITY_STATEMENT),
+        "{cal_line}"
+    );
+
+    // Human mode prints the same Calibration: split_conformal line.
+    let (hcode, hout, herr) = call_human(
+        &path,
+        &[
+            "procedure",
+            "run",
+            "jet.round_amounts",
+            "--threshold-card",
+            &card_oid,
+        ],
+    );
+    assert_eq!(hcode, 0, "{hout}\n{herr}");
+    assert!(hout.contains("Calibration: split_conformal"), "{hout}");
+
+    // 1b. Certified end-to-end path: calibrate -> retain -> run --threshold-card --certify
+    //     -> replay -> certificate status -> bundle produce -> independent fa-verify report.
+    let cert_file = dir.join("calibrated-v2.cert");
+    let cert_events = ok(
+        &path,
+        &[
+            "procedure",
+            "run",
+            "jet.round_amounts",
+            "--threshold-card",
+            &card_oid,
+            "--certify",
+            "--certificate-out",
+            cert_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(cert_events.len(), 2);
+    assert_eq!(text(&cert_events[0], "event"), "procedure_run");
+    assert!(text(data(&cert_events[0]), "calibration").starts_with("Calibration: split_conformal"));
+    assert_eq!(text(&cert_events[1], "event"), "report_certificate");
+    assert_eq!(
+        text(data(&cert_events[1]), "format"),
+        "fa:procedure-output:v2"
+    );
+    let cert_digest_hex = text(&cert_events[0], "certificate").to_string();
+    let locator = format!("C:{cert_digest_hex}");
+
+    // `fa replay` reproduces the certified calibrated run and its `split_conformal` status.
+    let replayed_cal = ok(&path, &["replay", cert_file.to_str().unwrap()]);
+    assert_eq!(text(&replayed_cal[0], "event"), "procedure_run");
+    assert_eq!(text(&replayed_cal[0], "certificate"), cert_digest_hex);
+    assert!(
+        text(data(&replayed_cal[0]), "calibration").starts_with("Calibration: split_conformal")
+    );
+    let status_cal = ok(&path, &["certificate", "status", &locator]);
+    assert_eq!(text(data(&status_cal[0]), "status"), "Current");
+
+    // Sign a checkpoint and produce a portable report bundle verified offline by `fa-verify`.
+    let signed_cp = ok(&path, &["checkpoint", "sign"]);
+    let cp_data = data(&signed_cp[0]);
+    let state_events = ok(&path, &["proof", "state"]);
+    let state_oid = text(data(&state_events[0]), "oid").to_string();
+    let bundle_events = ok(
+        &path,
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            &locator,
+            "--state",
+            &state_oid,
+        ],
+    );
+    let bdata = data(&bundle_events[0]);
+    let unhex = |s: &str| -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let bundle_bytes = unhex(text(bdata, "bytes"));
+    let receipt_bytes = unhex(text(bdata, "receipt"));
+    let cp_bytes = unhex(text(cp_data, "bytes"));
+    let key_bytes: [u8; 32] = unhex(text(cp_data, "checkpoint_public_key"))
+        .try_into()
+        .unwrap();
+    let cert_digest_bytes: [u8; 32] = unhex(&cert_digest_hex).try_into().unwrap();
+    let verified_cp = fa_verify::verify_checkpoint(&cp_bytes, &[key_bytes]).unwrap();
+    let verified = fa_verify::report::verify_report_expected(
+        &bundle_bytes,
+        &[key_bytes],
+        Some(&verified_cp.checkpoint),
+        Some(&receipt_bytes),
+        Some(&cert_digest_bytes),
+    )
+    .expect("fa-verify must verify calibrated v2 procedure bundle offline");
+    let vproc = verified.procedure.expect("verified procedure");
+    assert!(matches!(
+        vproc.calibration,
+        fa_verify::report::VerifiedProcedureCalibration::SplitConformal {
+            alpha_bps: 1500,
+            sample_size: 200,
+            chosen_calibrated: true,
+            ..
+        }
+    ));
+
+    let fab_path = dir.join("calibrated.fab");
+    let rec_path = dir.join("calibrated.receipt");
+    std::fs::write(&fab_path, &bundle_bytes).unwrap();
+    std::fs::write(&rec_path, &receipt_bytes).unwrap();
+    let verify_args = [
+        "report",
+        fab_path.to_str().unwrap(),
+        "--key",
+        text(cp_data, "checkpoint_public_key"),
+        "--receipt",
+        rec_path.to_str().unwrap(),
+        "--expect",
+        &cert_digest_hex,
+        "--json",
+    ]
+    .map(str::to_string);
+    let verify_cli = fa_verify::cli::run(&verify_args, &|p| std::fs::read(p));
+    assert_eq!(
+        verify_cli.exit, 0,
+        "{}\n{}",
+        verify_cli.stdout, verify_cli.stderr
+    );
+    assert!(
+        verify_cli
+            .stdout
+            .contains("\"calibration\":\"split_conformal\""),
+        "{}",
+        verify_cli.stdout
+    );
+    assert!(
+        verify_cli.stdout.contains("\"procedure_calibration\""),
+        "{}",
+        verify_cli.stdout
+    );
+
+    // 2. Planted negative: unretained OID refuses with exit 3 (FA-REF-081).
+    let missing_oid = "ff".repeat(32);
+    let (exit, out, _) = call(
+        &path,
+        &[
+            "procedure",
+            "run",
+            "jet.round_amounts",
+            "--threshold-card",
+            &missing_oid,
+        ],
+        None,
+    );
+    assert_eq!(exit, 3, "{out}");
+    assert!(out.contains("FA-REF-081"), "{out}");
+
+    // 3. Planted negative: card retained AFTER --known-at refuses with exit 3 (FA-REF-081).
+    let before_str = head_before_card.0.to_string();
+    let (exit, out, _) = call(
+        &path,
+        &[
+            "procedure",
+            "run",
+            "jet.round_amounts",
+            "--known-at",
+            &before_str,
+            "--threshold-card",
+            &card_oid,
+        ],
+        None,
+    );
+    assert_eq!(exit, 3, "{out}");
+    assert!(out.contains("FA-REF-081"), "{out}");
+
+    // 4. Planted negative: wrong procedure refuses (exit 2).
+    let (exit, out, _) = call(
+        &path,
+        &[
+            "procedure",
+            "run",
+            "benford.first_digit",
+            "--threshold-card",
+            &card_oid,
+        ],
+        None,
+    );
+    assert_eq!(exit, 2, "{out}");
+
+    // 5. Planted negative: wrong procedure version refuses (exit 2).
+    let (exit, out, _) = call(
+        &path,
+        &[
+            "procedure",
+            "run",
+            "jet.round_amounts@1",
+            "--threshold-card",
+            &card_oid,
+        ],
+        None,
+    );
+    assert_eq!(exit, 2, "{out}");
+
+    // 6. Planted negative: conflicting explicit --param refuses (exit 2).
+    let (exit, out, _) = call(
+        &path,
+        &[
+            "procedure",
+            "run",
+            "jet.round_amounts",
+            "--threshold-card",
+            &card_oid,
+            "--param",
+            "round_power=3",
+        ],
+        None,
+    );
+    assert_eq!(exit, 2, "{out}");
+
+    // 7. Planted negative: overlapping calibration entry refuses (exit 3).
+    let overlapping_entries_json = std::iter::once(format!(r#""{posted_entry_digest}""#))
+        .chain((2u64..=200).map(|i| format!(r#""{:064x}""#, i)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let overlap_json = dir.join("cal-overlap.json");
+    std::fs::write(
+        &overlap_json,
+        format!(
+            r#"{{"clean_scores": [{clean_scores_json}], "labeled_items": [{labeled_items_json}], "candidate_thresholds": [1, 2, 3, 4], "calibration_entries": [{overlapping_entries_json}]}}"#
+        ),
+    )
+    .unwrap();
+    let overlap_card = dir.join("overlap.tcard");
+    ok(
+        &path,
+        &[
+            "procedure",
+            "calibrate",
+            "jet.round_amounts",
+            "--parameter",
+            "round_power",
+            "--file",
+            overlap_json.to_str().unwrap(),
+            "--alpha-bps",
+            "1500",
+            "--delta-bps",
+            "500",
+            "--output",
+            overlap_card.to_str().unwrap(),
+        ],
+    );
+    let overlap_oid = text(
+        data(
+            &ok(
+                &path,
+                &[
+                    "document",
+                    "add",
+                    overlap_card.to_str().unwrap(),
+                    "--kind",
+                    "Workpaper",
+                    "--mime",
+                    "application/vnd.franken.threshold-card.v1",
+                    "--grade",
+                    "HumanUpload",
+                ],
+            )[0],
+        ),
+        "oid",
+    )
+    .to_string();
+    let (exit, out, _) = call(
+        &path,
+        &[
+            "procedure",
+            "run",
+            "jet.round_amounts",
+            "--threshold-card",
+            &overlap_oid,
+        ],
+        None,
+    );
+    assert_eq!(exit, 3, "overlapping calibration entry must refuse: {out}");
+    assert!(!out.contains("split_conformal"), "{out}");
+
+    // 8. Planted negative: small labeled sample (4 items -> wide Wilson interval)
+    //    falls back to registry_default and NEVER claims split_conformal.
+    let wide_json = dir.join("cal-wide.json");
+    std::fs::write(
+        &wide_json,
+        format!(
+            r#"{{"clean_scores": [{clean_scores_json}], "labeled_items": [{{"score": 2, "anomaly": false}}, {{"score": 2, "anomaly": false}}, {{"score": 3, "anomaly": true}}, {{"score": 3, "anomaly": true}}], "candidate_thresholds": [1, 2, 3, 4], "calibration_entries": [{disjoint_entries_json}]}}"#
+        ),
+    )
+    .unwrap();
+    let wide_card = dir.join("wide.tcard");
+    let wide_cal = ok(
+        &path,
+        &[
+            "procedure",
+            "calibrate",
+            "jet.round_amounts",
+            "--parameter",
+            "round_power",
+            "--file",
+            wide_json.to_str().unwrap(),
+            "--alpha-bps",
+            "1500",
+            "--delta-bps",
+            "500",
+            "--output",
+            wide_card.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        data(&wide_cal[0]).get("used_fallback"),
+        Some(&Json::Bool(true)),
+        "4 labeled items must trigger Wilson-width fallback"
+    );
+    let wide_oid = text(
+        data(
+            &ok(
+                &path,
+                &[
+                    "document",
+                    "add",
+                    wide_card.to_str().unwrap(),
+                    "--kind",
+                    "Workpaper",
+                    "--mime",
+                    "application/vnd.franken.threshold-card.v1",
+                    "--grade",
+                    "HumanUpload",
+                ],
+            )[0],
+        ),
+        "oid",
+    )
+    .to_string();
+    let wide_run = ok(
+        &path,
+        &[
+            "procedure",
+            "run",
+            "jet.round_amounts",
+            "--threshold-card",
+            &wide_oid,
+        ],
+    );
+    let wide_cal_line = text(data(&wide_run[0]), "calibration");
+    assert!(
+        !wide_cal_line.contains("split_conformal"),
+        "wide-interval fallback must never claim split_conformal: {wide_cal_line}"
+    );
+    assert!(
+        wide_cal_line.starts_with("Calibration: uncalibrated"),
+        "wide-interval fallback at overridden round_power=2 must report uncalibrated: {wide_cal_line}"
+    );
+}

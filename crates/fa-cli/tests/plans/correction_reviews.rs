@@ -66,7 +66,18 @@ fn retained(f: &Fixture, target: &str, verb: &str) -> Json {
 
 fn approve(f: &Fixture, proposal: &str, who: &str) -> String {
     text(
-        &ok(&f.book, &["approve", "--proposal", proposal, "--as", who]),
+        &ok(
+            &f.book,
+            &[
+                "approve",
+                "--proposal",
+                proposal,
+                "--as",
+                who,
+                "--sign-key",
+                &signing_key(&f.book, who),
+            ],
+        ),
         "approval_vid",
     )
     .to_owned()
@@ -694,6 +705,8 @@ fn correction_review_current_authority_precedes_input_and_target_observation() {
         let f = Fixture::new();
         let original = original(&f);
         let target = text(&original, "vid");
+        // Registering the reviewer's key publishes too, so do it first.
+        let _ = signing_key(&f.book, "replacement-reviewer");
         // Issuance, opening the draft, the review's required access receipt,
         // and the independent approval each publish one distinct marker.
         let expires = (head(&f.book) + 4).to_string();

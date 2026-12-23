@@ -1358,3 +1358,290 @@ fn produce_refuses_requires_dry_run_pre_stamp_without_access_or_file_read() {
         "refused produce must not create --out directory"
     );
 }
+
+#[test]
+fn an_older_checkpoint_refuses_a_totals_only_balance_and_names_the_next_step() {
+    let f = Fixture::new();
+    let chart = f.path("chart.json");
+    std::fs::write(
+        &chart,
+        r#"{"accounts":[
+            {"code":"1000","name":"Operating Cash","type":"Asset","unit":"USD"},
+            {"code":"3000","name":"Owner Equity","type":"Equity","unit":"USD"},
+            {"code":"4000","name":"Secret Revenue Account","type":"Revenue","unit":"USD"}
+        ]}"#,
+    )
+    .expect("write chart");
+    ok(&f.book, &["chart", "import", &chart]);
+    ok(&f.book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&f.book, &["period", "open", "FY2026-P01"]);
+    let ev = f.document(
+        "voucher.txt",
+        "Source voucher for cash postings.",
+        "Invoice",
+    );
+    let p1 = f.path("p1.json");
+    std::fs::write(
+        &p1,
+        r#"{"effective_date":"2026-01-10","idempotency_key":"tot-1","legs":[{"side":"debit","account":"1000","amount":"500.00 USD"},{"side":"credit","account":"3000","amount":"500.00 USD"}]}"#,
+    )
+    .unwrap();
+    ok(&f.book, &["post", "--intent", &p1, "--evidence", &ev]);
+    let p2 = f.path("p2.json");
+    std::fs::write(
+        &p2,
+        r#"{"effective_date":"2026-01-15","idempotency_key":"tot-2","legs":[{"side":"debit","account":"1000","amount":"125.00 USD"},{"side":"credit","account":"4000","amount":"125.00 USD"}]}"#,
+    )
+    .unwrap();
+    ok(&f.book, &["post", "--intent", &p2, "--evidence", &ev]);
+
+    // Plant a genuine legacy minor-0 checkpoint (without totals_index_root)
+    // directly via fa-notary, simulating a book checkpointed before minor 1.
+    let minor0_oid_hex = {
+        fn parse_hex32(line: &str) -> [u8; 32] {
+            let mut out = [0u8; 32];
+            for (dst, pair) in out
+                .iter_mut()
+                .zip(line.trim().as_bytes().as_chunks::<2>().0)
+            {
+                *dst = u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap();
+            }
+            out
+        }
+        fn blake3_compress_1block(cv: [u32; 8], msg: &[u8], flags: u32) -> [u32; 8] {
+            const IV: [u32; 8] = [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ];
+            const PERM: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+            let mut block = [0u8; 64];
+            block[..msg.len()].copy_from_slice(msg);
+            let mut m = [0u32; 16];
+            for (dst, chunk) in m.iter_mut().zip(block.as_chunks::<4>().0) {
+                *dst = u32::from_le_bytes(*chunk);
+            }
+            let mut s = [
+                cv[0],
+                cv[1],
+                cv[2],
+                cv[3],
+                cv[4],
+                cv[5],
+                cv[6],
+                cv[7],
+                IV[0],
+                IV[1],
+                IV[2],
+                IV[3],
+                0,
+                0,
+                msg.len() as u32,
+                flags,
+            ];
+            let g = |s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, x: u32, y: u32| {
+                s[a] = s[a].wrapping_add(s[b]).wrapping_add(x);
+                s[d] = (s[d] ^ s[a]).rotate_right(16);
+                s[c] = s[c].wrapping_add(s[d]);
+                s[b] = (s[b] ^ s[c]).rotate_right(12);
+                s[a] = s[a].wrapping_add(s[b]).wrapping_add(y);
+                s[d] = (s[d] ^ s[a]).rotate_right(8);
+                s[c] = s[c].wrapping_add(s[d]);
+                s[b] = (s[b] ^ s[c]).rotate_right(7);
+            };
+            for round in 0..7 {
+                g(&mut s, 0, 4, 8, 12, m[0], m[1]);
+                g(&mut s, 1, 5, 9, 13, m[2], m[3]);
+                g(&mut s, 2, 6, 10, 14, m[4], m[5]);
+                g(&mut s, 3, 7, 11, 15, m[6], m[7]);
+                g(&mut s, 0, 5, 10, 15, m[8], m[9]);
+                g(&mut s, 1, 6, 11, 12, m[10], m[11]);
+                g(&mut s, 2, 7, 8, 13, m[12], m[13]);
+                g(&mut s, 3, 4, 9, 14, m[14], m[15]);
+                if round < 6 {
+                    let mut next = [0u32; 16];
+                    for (i, &p) in PERM.iter().enumerate() {
+                        next[i] = m[p];
+                    }
+                    m = next;
+                }
+            }
+            let mut out = [0u32; 8];
+            for i in 0..8 {
+                out[i] = s[i] ^ s[i + 8];
+            }
+            out
+        }
+        fn blake3_derive_key(context: &str, material: &[u8]) -> [u8; 32] {
+            const IV: [u32; 8] = [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ];
+            let ctx_cv = blake3_compress_1block(IV, context.as_bytes(), 1 | 2 | 8 | 32);
+            let key_cv = blake3_compress_1block(ctx_cv, material, 1 | 2 | 8 | 64);
+            let mut out = [0u8; 32];
+            for (dst, w) in out.as_chunks_mut::<4>().0.iter_mut().zip(key_cv) {
+                *dst = w.to_le_bytes();
+            }
+            out
+        }
+
+        let keys_text = std::fs::read_to_string(f.book.join("book.keys")).expect("read book.keys");
+        let key_lines: Vec<&str> = keys_text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let k_oid = parse_hex32(key_lines[0]);
+        let namespace = parse_hex32(key_lines[1]);
+        let dek = parse_hex32(key_lines[2]);
+        let mut mat = [0u8; 64];
+        mat[..32].copy_from_slice(&k_oid);
+        mat[32..].copy_from_slice(&namespace);
+        let seed = blake3_derive_key("fa:checkpoint-signing-seed:v1", &mat);
+        let signer = fa_notary::SigningKey::from_seed(&seed);
+        let seal_key = fa_model::SealKey(blake3_derive_key("fa:erasable:book:v1", &dek));
+
+        // Cross-check signer matches Book's own checkpoint public key before planting.
+        {
+            let loaded_keys = fa::BookKeys::load(&f.book.join("book.keys")).expect("load keys");
+            let opened =
+                fa::Book::open_dir(&f.book, loaded_keys, fa::Entropy::production()).expect("open");
+            assert_eq!(signer.public_key(), opened.checkpoint_public_key());
+        }
+
+        let rt = asupersync::runtime::RuntimeBuilder::new().build().unwrap();
+        let root = rt.request_cx_with_budget(asupersync::Budget::INFINITE);
+        let cx = fgdb_types::context::PurposeContexts::narrow_runtime_root(&root);
+        let db_keys = fgdb::DatabaseKeys::new(
+            k_oid,
+            fgdb_types::ids::DatabaseSecurityNamespaceId(namespace),
+            dek,
+        );
+        let mut db = rt
+            .block_on(fgdb::Database::open(
+                &cx.commit(),
+                &f.book.join("store"),
+                db_keys,
+            ))
+            .expect("open book store");
+        let spec = fa_journal::genesis::read_book_spec(&db)
+            .expect("read spec")
+            .expect("book spec present");
+        let book_ctx = fa_journal::BookContext {
+            book_id: spec.book_id,
+            calendar: spec.calendar,
+            units: fa_money::UnitRegistry::embedded().unwrap(),
+            seal_key,
+            symbols: fa_model::SymbolTable::compiled(),
+        };
+        let cp = rt
+            .block_on(fa_notary::checkpoint(&mut db, &cx, &book_ctx, &signer))
+            .expect("legacy minor-0 checkpoint kernel")
+            .expect("legacy minor-0 checkpoint admitted");
+        assert!(cp.checkpoint.checkpoint.body.totals_index_root.is_none());
+        cp.stored
+            .oid
+            .0
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+
+    // 1. Requesting `--totals-only` against the minor-0 checkpoint MUST be
+    //    refused (exit 3) and explicitly name `fa checkpoint` as the next step!
+    let err = refused(
+        &f.book,
+        &[
+            "bundle",
+            "produce",
+            "--totals-only",
+            "--balance",
+            "1000:USD:2026-01-31",
+            "--state",
+            &minor0_oid_hex,
+        ],
+        3,
+        fa_notary::code::CHECKPOINT_NO_TOTALS_INDEX,
+    );
+    let msg = text(data(&err), "message");
+    let fix = text(data(&err), "fix");
+    assert!(msg.contains("minor 0"), "{msg}");
+    assert!(
+        fix.contains("fa checkpoint"),
+        "refusal fix must name the next step (`fa checkpoint`): {fix}"
+    );
+
+    // 2. Following the refusal's next step: create a new minor-1 checkpoint.
+    let new_cp = ok(&f.book, &["checkpoint", "create", "--grant", "witness"]);
+    let minor1_oid = text(data(&new_cp), "oid").to_string();
+    assert_ne!(minor1_oid, minor0_oid_hex);
+
+    // Both the older minor-0 checkpoint and the new minor-1 checkpoint verify cleanly!
+    let acc_v = ok(&f.book, &["verify", "accumulator"]);
+    assert_eq!(text(data(&acc_v), "status"), "verified");
+    assert_eq!(rows(data(&acc_v), "states").len(), 2);
+
+    // 3. Produce the totals-only bundle against the new minor-1 checkpoint and
+    //    verify it offline with standalone `fa-verify`, proving zero out-of-scope
+    //    accounts/text appear in the bundle bytes!
+    let out_bundle = f.path("totals-1000.fab");
+    let out_receipt = f.path("totals-1000.receipt");
+    let produced = ok(
+        &f.book,
+        &[
+            "bundle",
+            "produce",
+            "--totals-only",
+            "--balance",
+            "1000:USD:2026-01-31",
+            "--state",
+            &minor1_oid,
+            "--out",
+            &out_bundle,
+            "--receipt-out",
+            &out_receipt,
+        ],
+    );
+    assert_eq!(text(data(&produced), "scope"), "totals_only");
+    let pk_hex = text(data(&produced), "checkpoint_public_key");
+    let pk_bytes: [u8; 32] = pk_hex
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+
+    let bundle_bytes = std::fs::read(&out_bundle).expect("read totals bundle");
+    // Out-of-scope account codes/names must NEVER leak into totals-only bundle bytes!
+    assert!(
+        !bundle_bytes
+            .windows(b"Secret Revenue Account".len())
+            .any(|w| w == b"Secret Revenue Account"),
+        "out-of-scope account name leaked into totals-only bundle"
+    );
+
+    let verified = fa_verify::totals::verify_totals_bundle(
+        &bundle_bytes,
+        &[pk_bytes],
+        &fa_verify::totals::TotalsBundleExpectation {
+            account_code: "1000".into(),
+            unit_code: "USD".into(),
+            day: fa_time::DateDay::from_ymd(2026, 1, 31).unwrap().0,
+            utc_offset_seconds: None,
+        },
+    )
+    .expect("offline fa-verify must accept totals-only bundle");
+    assert_eq!(verified.balance.debits, Some(62_500));
+    assert_eq!(verified.balance.credits, Some(0));
+}

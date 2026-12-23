@@ -43,6 +43,10 @@ use fa_policy::{Capability, CapabilityToken, Op, Profile, possession_digest};
 use fa_time::{DateDay, FiscalCalendar};
 use fgdb_types::CommitSeq;
 
+#[path = "../../fa/tests/support/signed_approval.rs"]
+mod signed_approval;
+use signed_approval::ApproveWithKey;
+
 const ISSUER: &str = "matrix-issuer";
 const HOLDER: &str = "matrix-holder";
 const DAY: &str = "2026-03-14";
@@ -265,13 +269,13 @@ impl Matrix {
                 .expect("approver 2");
             let a = self
                 .book
-                .approve(approver_a, plan.proposal_digest)
+                .approve_with_key(approver_a, plan.proposal_digest)
                 .expect("kernel")
                 .expect("approval 1")
                 .approval();
             let b = self
                 .book
-                .approve(approver_b, plan.proposal_digest)
+                .approve_with_key(approver_b, plan.proposal_digest)
                 .expect("kernel")
                 .expect("approval 2")
                 .approval();
@@ -1289,6 +1293,27 @@ fn rows(document: &str, entry: &str) -> Vec<Row> {
             &[Op::RuleChange],
             Reaches,
         ),
+        // Planning a withdrawal lists the events it would leave without a
+        // rule; committing the plan reads nothing back.
+        row(
+            &[
+                "rule",
+                "withdraw",
+                "matrix-rule",
+                "--from",
+                DAY,
+                "--reason",
+                "matrix",
+                "--dry-run",
+            ],
+            &[Op::Read, Op::RuleChange],
+            Reaches,
+        ),
+        row(
+            &["rule", "withdraw", "--plan", "junk.plan"],
+            &[Op::RuleChange],
+            Reaches,
+        ),
         row(
             &["party", "add", "party.json"],
             &[Op::SchemaChange],
@@ -1613,6 +1638,65 @@ fn rows(document: &str, entry: &str) -> Vec<Row> {
                 ZERO_DIGEST,
             ],
             &[Op::Read, Op::SchemaChange],
+            Reaches,
+        ),
+        row(
+            &[
+                "chart",
+                "limit",
+                "set",
+                "1000",
+                "--review",
+                ZERO_DIGEST,
+                "--digest",
+                ZERO_DIGEST,
+            ],
+            &[Op::Read, Op::SchemaChange],
+            Reaches,
+        ),
+        // No schedule has this name, so neither changes the book.
+        row(
+            &[
+                "asset",
+                "dispose",
+                "--schedule",
+                "matrix-asset",
+                "--date",
+                DAY,
+                "--final-period",
+                "none",
+                "--proceeds",
+                "0.00 USD",
+                "--gain-loss",
+                "6100",
+                "--key",
+                "matrix-dispose",
+                "--evidence",
+                &format!("D:{document}"),
+            ],
+            &[Op::Read, Op::Post],
+            Reaches,
+        ),
+        row(
+            &[
+                "asset",
+                "impair",
+                "--schedule",
+                "matrix-asset",
+                "--date",
+                DAY,
+                "--carrying",
+                "1.00 USD",
+                "--loss",
+                "6100",
+                "--framework",
+                "ifrs",
+                "--key",
+                "matrix-impair",
+                "--evidence",
+                &format!("D:{document}"),
+            ],
+            &[Op::Read, Op::Post],
             Reaches,
         ),
         row(

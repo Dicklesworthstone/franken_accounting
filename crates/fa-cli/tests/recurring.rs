@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fa_cli::json::{self, Json};
 
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
+use signing_key::signing_key;
+
 fn run(book: &Path, args: &[&str]) -> (i32, Json) {
     let output = Command::new(env!("CARGO_BIN_EXE_fa"))
         .arg("--book")
@@ -87,6 +91,748 @@ fn write(dir: &Path, name: &str, contents: &str) -> String {
     file.display().to_string()
 }
 
+/// The daemon's half: one corroborated clock record at a chosen instant.
+fn record_tick(book: &Path, instant: &str) {
+    let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
+    let mut opened = fa::Book::open_dir(book, keys, fa::Entropy::production()).unwrap();
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
+    let witness = fa_policy::Capability::embedded(fgdb_types::VId(7), &["witness"]).unwrap();
+    let observed = fa_time::UtcInstant::parse(instant).unwrap();
+    runtime
+        .block_on(opened.record_tick(&cx, observed.unix_ns(), true, &witness))
+        .unwrap()
+        .unwrap();
+}
+
+/// A book used only through `fa`, with March 2026 open and one document.
+fn cli_only_book(dir: &Path) -> (PathBuf, String) {
+    cli_only_book_with(dir, &["--opening-date", "2026-01-01"])
+}
+
+fn cli_only_book_with(dir: &Path, more: &[&str]) -> (PathBuf, String) {
+    let book = dir.join("book");
+    let mut create = vec![
+        "book",
+        "create",
+        "--name",
+        "No daemon",
+        "--time-zone",
+        "UTC",
+    ];
+    create.extend_from_slice(more);
+    ok(&book, &create);
+    let chart = write(
+        dir,
+        "chart.json",
+        r#"{"accounts":[{"code":"1010","name":"Reserve bank account","type":"Asset","unit":"USD"},{"code":"2000","name":"Accrued rent","type":"Liability","unit":"USD"},{"code":"6000","name":"Rent","type":"Expense","unit":"USD"}]}"#,
+    );
+    ok(&book, &["chart", "import", &chart]);
+    ok(&book, &["period", "create", "--fiscal-year", "2026"]);
+    ok(&book, &["period", "open", "FY2026-P03"]);
+    let source = write(dir, "lease.txt", "Reviewed lease: monthly rent 150.00 USD.");
+    let evidence = ok(
+        &book,
+        &[
+            "document",
+            "add",
+            &source,
+            "--kind",
+            "Invoice",
+            "--grade",
+            "HumanUpload",
+        ],
+    );
+    let evidence = text(&evidence, "oid").to_owned();
+    (book, evidence)
+}
+
+/// Accrue 150.00 USD on `date`, to be reversed on `reverse_on`.
+fn accrue(dir: &Path, book: &Path, evidence: &str, date: &str, reverse_on: &str) -> String {
+    let intent = write(
+        dir,
+        &format!("accrual-{date}.json"),
+        &format!(
+            r#"{{"class":"Adjusting","effective_date":"{date}","idempotency_key":"accrual-{date}","reverse_on":"{reverse_on}","legs":[{{"side":"debit","account":"6000","amount":"150.00 USD"}},{{"side":"credit","account":"2000","amount":"150.00 USD"}}]}}"#
+        ),
+    );
+    let posted = ok(book, &["post", "--intent", &intent, "--evidence", evidence]);
+    text(&posted, "vid").to_owned()
+}
+
+/// The one scheduled reversal that `event` lists.
+fn only_reversal(event: &Json) -> &Json {
+    let items: Vec<_> = get(event, "scheduled")
+        .as_arr()
+        .unwrap()
+        .iter()
+        .filter(|item| text(item, "kind") == "reversal")
+        .collect();
+    assert_eq!(items.len(), 1, "{}", event.render());
+    items[0]
+}
+
+fn next_commands(event: &Json) -> Vec<&str> {
+    get(event, "next_actions")
+        .as_arr()
+        .unwrap()
+        .iter()
+        .map(|action| text(action, "command"))
+        .collect()
+}
+
+/// fa-r8zg.33: nothing but the daemon used to record the clock, so a book
+/// without one never reversed an accrual. `fa sweep now` reads this host's
+/// clock, mints the reversal once, and says whose clock it was.
+#[test]
+fn a_cli_only_book_mints_its_scheduled_reversal_after_sweep_now() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    let target = accrue(&dir, &book, &evidence, "2026-03-31", "2026-04-01");
+    ok(&book, &["period", "open", "FY2026-P04"]);
+    let before = ok(&book, &["schedule", "list"]);
+    assert_eq!(get(&before, "clock_day"), &Json::Null);
+    assert_eq!(text(&before, "clock_wait"), "no_clock_record");
+    let waiting = only_reversal(&before);
+    assert_eq!(text(waiting, "entry"), target);
+    assert_eq!(text(waiting, "state"), "waiting");
+    assert_eq!(text(waiting, "reason"), "no_clock_record");
+
+    // Planted negatives: a sweep that records no clock mints nothing, and a
+    // person who is not the book's System principal records none.
+    let at = head(&book);
+    let dry = ok(&book, &["sweep", "now", "--no-tick"]);
+    assert_eq!(integer(&dry, "reversals_minted"), 0);
+    assert_eq!(get(&dry, "tick_entry"), &Json::Null);
+    assert_eq!(head(&book), at);
+    let (code, refused) = run(&book, &["sweep", "now", "--as", "alice"]);
+    assert_eq!(code, 7, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-011");
+    assert_eq!(head(&book), at);
+
+    let swept = ok(&book, &["sweep", "now"]);
+    assert_eq!(integer(&swept, "reversals_minted"), 1, "{}", swept.render());
+    assert_eq!(integer(&swept, "due_reversals_remaining"), 0);
+    assert_eq!(text(&swept, "tick_source"), "command_clock");
+    let after = ok(&book, &["schedule", "list"]);
+    assert!(get(&after, "scheduled").as_arr().unwrap().is_empty());
+    assert_eq!(get(&after, "clock_wait"), &Json::Null);
+
+    // A second sweep records the clock again and finds nothing to mint.
+    let again = ok(&book, &["sweep", "now"]);
+    assert_eq!(integer(&again, "reversals_minted"), 0);
+    let verified = ok(&book, &["verify", "schedules"]);
+    assert_eq!(integer(&verified, "executed"), 1);
+    assert!(get(&verified, "drift").as_arr().unwrap().is_empty());
+}
+
+/// fa-r8zg.38: the clock's reversal ends an accrual. It does not say that the
+/// bill behind it was entered by mistake, so the bill keeps its place and a
+/// second entry of it is still refused.
+#[test]
+fn a_scheduled_reversal_leaves_the_bill_of_its_accrual_entered() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    let landlord = write(
+        &dir,
+        "landlord.json",
+        r#"{"code":"LANDLORD","kind":"Vendor","name":"Landlord Ltd"}"#,
+    );
+    ok(&book, &["party", "add", &landlord]);
+    let intent = |key: &str, class: &str, date: &str, more: &str| {
+        write(
+            &dir,
+            &format!("{key}.json"),
+            &format!(
+                r#"{{"class":"{class}","effective_date":"{date}","idempotency_key":"{key}"{more},"document":{{"kind":"bill","number":"R-3","party":"LANDLORD"}},"legs":[{{"side":"debit","account":"6000","amount":"150.00 USD"}},{{"side":"credit","account":"2000","amount":"150.00 USD","party":"LANDLORD"}}]}}"#
+            ),
+        )
+    };
+    let accrual = intent(
+        "accrual",
+        "Adjusting",
+        "2026-03-31",
+        r#","reverse_on":"2026-04-01""#,
+    );
+    let accrued = ok(
+        &book,
+        &["post", "--intent", &accrual, "--evidence", &evidence],
+    );
+    let accrued = text(&accrued, "vid").to_owned();
+    ok(&book, &["period", "open", "FY2026-P04"]);
+    let swept = ok(&book, &["sweep", "now"]);
+    assert_eq!(integer(&swept, "reversals_minted"), 1, "{}", swept.render());
+    ok(&book, &["verify", "documents"]);
+
+    let again = intent("again", "Original", "2026-04-02", "");
+    let at = head(&book);
+    let (code, refused) = run(
+        &book,
+        &["post", "--intent", &again, "--evidence", &evidence],
+    );
+    assert_eq!(code, 6, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-032");
+    let said = text(get(&refused, "refusal"), "what_failed");
+    assert!(
+        said.contains("bill R-3") && said.contains(&accrued),
+        "{said}"
+    );
+    assert_eq!(head(&book), at);
+}
+
+/// fa-r8zg.33: opening the month and `fa triage` name a reversal that did not
+/// happen, why, and the command that makes it happen.
+#[test]
+fn period_open_and_triage_name_every_waiting_reversal_and_its_next_command() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    let target = accrue(&dir, &book, &evidence, "2026-03-31", "2026-04-01");
+    let listed = ok(&book, &["schedule", "list"]);
+    let unopened = only_reversal(&listed);
+    assert_eq!(text(unopened, "reason"), "period_not_open");
+    assert_eq!(text(unopened, "next_command"), "fa period open FY2026-P04");
+    let quiet = ok(&book, &["triage"]);
+    assert_eq!(integer(&quiet, "waiting_reversals"), 0);
+    assert!(!next_commands(&quiet).contains(&"fa sweep now --json"));
+
+    let opened = ok(&book, &["period", "open", "FY2026-P04"]);
+    let waiting = only_reversal(&opened);
+    assert_eq!(text(waiting, "entry"), target);
+    assert_eq!(text(waiting, "date"), "2026-04-01");
+    assert_eq!(text(waiting, "state"), "waiting");
+    assert_eq!(text(waiting, "reason"), "no_clock_record");
+    assert_eq!(text(waiting, "next_command"), "fa sweep now");
+    let triage = ok(&book, &["triage"]);
+    assert_eq!(integer(&triage, "waiting_reversals"), 1);
+    assert_eq!(integer(&triage, "due_reversals"), 0);
+    assert!(next_commands(&triage).contains(&"fa sweep now --json"));
+
+    ok(&book, &["sweep", "now"]);
+    let done = ok(&book, &["triage"]);
+    assert_eq!(integer(&done, "waiting_reversals"), 0);
+    assert!(!next_commands(&done).contains(&"fa sweep now --json"));
+
+    // With a clock record that reaches the date, the opening itself mints
+    // and names the reversal.
+    accrue(&dir, &book, &evidence, "2026-04-30", "2026-05-01");
+    let opened = ok(&book, &["period", "open", "FY2026-P05"]);
+    let minted = only_reversal(&opened);
+    assert_eq!(text(minted, "state"), "minted");
+    assert_eq!(text(minted, "reversal").len(), 32);
+}
+
+/// fa-r8zg.33: from the second month on the book does have a clock record,
+/// only an older one. The reversal says so until a later record arrives, and
+/// triage does not send anyone to sweep before that day.
+#[test]
+fn a_reversal_after_the_last_clock_record_is_shown_as_waiting_in_every_later_month() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    record_tick(&book, "2026-03-31T12:00:00Z");
+    accrue(&dir, &book, &evidence, "2026-03-31", "2026-04-01");
+    for period in ["FY2026-P04", "FY2026-P05"] {
+        ok(&book, &["period", "open", period]);
+        let listed = ok(&book, &["schedule", "list"]);
+        assert_eq!(text(&listed, "clock_day"), "2026-03-31");
+        let waiting = only_reversal(&listed);
+        assert_eq!(text(waiting, "state"), "waiting", "{period}");
+        assert_eq!(text(waiting, "reason"), "clock_record_before_date");
+        assert!(text(waiting, "detail").contains("on or after 2026-04-01"));
+        let triage = ok(&book, &["triage"]);
+        assert_eq!(integer(&triage, "waiting_reversals"), 1);
+        let commands = next_commands(&triage);
+        assert!(!commands.contains(&"fa sweep now --json"), "{commands:?}");
+        assert!(
+            commands.contains(&"fa schedule list --json"),
+            "{commands:?}"
+        );
+    }
+
+    record_tick(&book, "2026-04-01T12:00:00Z");
+    let due = ok(&book, &["schedule", "list"]);
+    assert_eq!(text(only_reversal(&due), "state"), "due");
+    let swept = ok(&book, &["sweep", "now", "--no-tick"]);
+    assert_eq!(integer(&swept, "reversals_minted"), 1);
+    assert_eq!(text(&swept, "tick_source"), "daemon_clock");
+
+    accrue(&dir, &book, &evidence, "2026-04-30", "2026-05-01");
+    let next_month = ok(&book, &["schedule", "list"]);
+    assert_eq!(
+        text(only_reversal(&next_month), "reason"),
+        "clock_record_before_date"
+    );
+}
+
+/// fa-r8zg.33: a month without its scheduled reversal is not ready to close.
+/// The rehearsal shows it, the close refuses it, and closing without it needs
+/// a stated reason. A month that has its reversal closes as before.
+#[test]
+fn a_month_with_a_waiting_reversal_is_not_ready_to_close() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    let target = accrue(&dir, &book, &evidence, "2026-03-31", "2026-04-01");
+    ok(&book, &["period", "open", "FY2026-P04"]);
+    ok(
+        &book,
+        &[
+            "close",
+            "start",
+            "--run",
+            "april",
+            "--period",
+            "FY2026-P04",
+            "--tasks",
+            r#"[{"id":"soft-close","transition":"soft-close"}]"#,
+        ],
+    );
+    let rehearse = || ok(&book, &["close", "dry-run", "--run", "april"]);
+    let rehearsed = rehearse();
+    let waiting = get(&rehearsed, "waiting_reversals").as_arr().unwrap();
+    assert_eq!(waiting.len(), 1, "{}", rehearsed.render());
+    assert_eq!(text(&waiting[0], "entry"), target);
+    let at = head(&book);
+    for transition in ["soft-close", "close"] {
+        let (code, refused) = run(
+            &book,
+            &[
+                "period",
+                transition,
+                "FY2026-P04",
+                "--reason",
+                "Scheduled",
+                "--yes",
+            ],
+        );
+        assert_eq!(code, 3, "{}", refused.render());
+        assert_eq!(text(&refused, "refusal_id"), "FA-REF-216");
+        assert!(text(&refused, "message").contains(&target));
+        // The fix that the next step below runs.
+        assert_eq!(
+            text(get(get(&refused, "refusal"), "fix"), "command"),
+            "fa sweep now"
+        );
+        assert_eq!(head(&book), at, "a refused {transition} writes nothing");
+    }
+    let unexplained = [
+        "period",
+        "close",
+        "FY2026-P04",
+        "--reason",
+        "Scheduled",
+        "--yes",
+        "--accept-waiting",
+        " ",
+    ];
+    assert_eq!(run(&book, &unexplained).0, 2);
+    assert_eq!(head(&book), at);
+
+    ok(&book, &["sweep", "now"]);
+    let ready = rehearse();
+    assert!(
+        get(&ready, "waiting_reversals")
+            .as_arr()
+            .unwrap()
+            .is_empty()
+    );
+    let closed = ok(&book, &["period", "soft-close", "FY2026-P04"]);
+    assert!(get(&closed, "scheduled").as_arr().unwrap().is_empty());
+
+    // The other way out: the reversal is left out, and the close says so.
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    let target = accrue(&dir, &book, &evidence, "2026-03-31", "2026-04-01");
+    ok(&book, &["period", "open", "FY2026-P04"]);
+    let why = "The landlord confirmed the invoice for May";
+    let close = [
+        "period",
+        "close",
+        "FY2026-P04",
+        "--reason",
+        "Scheduled",
+        "--yes",
+        "--key",
+        "april-close",
+        "--accept-waiting",
+        why,
+    ];
+    let closed = ok(&book, &close);
+    let left_out = only_reversal(&closed);
+    assert_eq!(text(left_out, "entry"), target);
+    assert_eq!(text(left_out, "state"), "blocked");
+    assert_eq!(text(left_out, "reason"), "period_closed");
+    let control = text(&closed, "control_entry");
+    let journaled = ok(&book, &["entry", "show", control]).render();
+    assert!(
+        journaled.contains("1 scheduled reversal(s) of this period left out")
+            && journaled.contains(why),
+        "{journaled}"
+    );
+
+    // The same command again finds that close. Another reason is another
+    // request.
+    let at = head(&book);
+    let again = ok(&book, &close);
+    assert_eq!(text(&again, "vid"), control);
+    let mut other = close;
+    other[9] = "Another reason";
+    let (code, refused) = run(&book, &other);
+    assert_eq!(code, 6, "{}", refused.render());
+    assert_eq!(head(&book), at);
+
+    // The closed month takes no reversal any more, so the listing leads to
+    // the first month that does.
+    ok(&book, &["sweep", "now"]);
+    let next = |book: &Path| {
+        let listed = ok(book, &["schedule", "list"]);
+        text(only_reversal(&listed), "next_command").to_owned()
+    };
+    assert_eq!(next(&book), "fa period open FY2026-P05");
+    ok(&book, &["period", "open", "FY2026-P05"]);
+    reverse_as_told(&book, &next(&book), &target, "2026-05-01");
+    let listed = ok(&book, &["schedule", "list"]);
+    assert!(get(&listed, "scheduled").as_arr().unwrap().is_empty());
+}
+
+/// Run the listed command that reverses `entry` on `date`, with a reason in
+/// place of its placeholder.
+fn reverse_as_told(book: &Path, command: &str, entry: &str, date: &str) {
+    assert_eq!(
+        command,
+        format!("fa reverse {entry} --effective {date} --reason Other --description <why>")
+    );
+    let words: Vec<&str> = command.split(' ').skip(1).collect();
+    let (last, words) = words.split_last().unwrap();
+    assert_eq!(*last, "<why>");
+    let mut words = words.to_vec();
+    words.push("The scheduler could not reverse it");
+    ok(book, &words);
+}
+
+/// fa-r8zg.33: reversing an accrual by hand ends its schedule. When that was
+/// a mistake and is undone, the accrual stands again and nothing would ever
+/// reverse it: the listing and the close say so, and name the entry that a
+/// person reverses. Undoing the scheduler's own reversal is a decision.
+#[test]
+fn an_accrual_whose_hand_made_reversal_was_undone_is_not_forgotten() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    let target = accrue(&dir, &book, &evidence, "2026-03-31", "2026-04-01");
+    ok(&book, &["period", "open", "FY2026-P04"]);
+    let reverse = |entry: &str| {
+        let done = ok(&book, &["reverse", entry, "--reason", "DataEntryError"]);
+        text(&done, "vid").to_owned()
+    };
+    let scheduled = || {
+        let listed = ok(&book, &["schedule", "list"]);
+        get(&listed, "scheduled").as_arr().unwrap().to_vec()
+    };
+    let mistake = reverse(&target);
+    assert!(scheduled().is_empty());
+    let standing = reverse(&mistake);
+
+    let swept = ok(&book, &["sweep", "now"]);
+    assert_eq!(integer(&swept, "reversals_minted"), 0);
+    let items = scheduled();
+    assert_eq!(items.len(), 1);
+    assert_eq!(text(&items[0], "entry"), target);
+    assert_eq!(text(&items[0], "state"), "blocked");
+    assert_eq!(text(&items[0], "reason"), "reversal_undone");
+    let (code, refused) = run(&book, &["period", "soft-close", "FY2026-P04"]);
+    assert_eq!(code, 3, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-216");
+    assert!(text(&refused, "message").contains(&standing));
+
+    reverse_as_told(
+        &book,
+        text(&items[0], "next_command"),
+        &standing,
+        "2026-04-01",
+    );
+    assert!(scheduled().is_empty());
+    ok(&book, &["period", "soft-close", "FY2026-P04"]);
+
+    // The scheduler reversed this one on its date; a person put it back.
+    let kept = accrue(&dir, &book, &evidence, "2026-03-30", "2026-04-02");
+    let swept = ok(&book, &["sweep", "now"]);
+    assert_eq!(integer(&swept, "reversals_minted"), 1);
+    let looked_up = fa_journal::rows::reversal_vid(fgdb_types::VId(
+        u128::from_str_radix(&kept, 16).expect("an entry id"),
+    ));
+    reverse(&format!("{:032x}", looked_up.0));
+    assert!(scheduled().is_empty());
+}
+
+/// fa-r8zg.33: closing a month does not by itself give the right to read the
+/// book, so the refusal then counts the missing reversals and names none.
+/// A whole close run accepts no exception, and says where one is made.
+#[test]
+fn a_close_names_missing_reversals_only_to_a_reader_and_where_to_accept_them() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    let target = accrue(&dir, &book, &evidence, "2026-03-31", "2026-04-01");
+    ok(&book, &["period", "open", "FY2026-P04"]);
+    let token = dir.join("closer.token").display().to_string();
+    ok(
+        &book,
+        &[
+            "capability",
+            "issue",
+            "--holder",
+            "closer",
+            "--profile",
+            "human",
+            "--out",
+            &token,
+            "--grant",
+            "issue_capability",
+            "--op",
+            "close",
+            "--grant",
+            "close",
+        ],
+    );
+    let soft_close = ["period", "soft-close", "FY2026-P04"];
+    let mut confined = vec!["--token", token.as_str()];
+    confined.extend(soft_close);
+    let (code, refused) = run(&book, &confined);
+    assert_eq!(code, 3, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-216");
+    assert!(text(&refused, "message").contains("1 scheduled reversal(s)"));
+    assert!(!refused.render().contains(&target), "{}", refused.render());
+    let (_, owner) = run(&book, &soft_close);
+    assert!(text(&owner, "message").contains(&target));
+
+    confined.extend(["--accept-waiting", "Reversed by hand in May"]);
+    let closed = ok(&book, &confined);
+    assert_eq!(get(&closed, "scheduled"), &Json::Null);
+
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    accrue(&dir, &book, &evidence, "2026-03-31", "2026-04-01");
+    ok(&book, &["period", "open", "FY2026-P04"]);
+    ok(
+        &book,
+        &[
+            "close",
+            "start",
+            "--run",
+            "april",
+            "--period",
+            "FY2026-P04",
+            "--tasks",
+            r#"[{"id":"soft-close","transition":"soft-close"}]"#,
+        ],
+    );
+    let task = ["--run", "april", "--task", "soft-close"];
+    let request = ["--key", "april", "--reason", "Scheduled"];
+    let mut whole = vec!["close", "run", "--yes"];
+    whole.extend(task);
+    whole.extend(request);
+    let (code, refused) = run(&book, &whole);
+    assert_eq!(code, 3, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-216");
+    let fix = text(&refused, "fix");
+    assert!(fix.contains("fa close step --run <name> --task <task> --dry-run"));
+    let mut step = vec!["close", "step", "--dry-run"];
+    step.extend(task);
+    step.extend(request);
+    step.extend(["--accept-waiting", "Reversed by hand in May"]);
+    ok(&book, &step);
+}
+
+/// fa-r8zg.33: a close plan that accepts missing reversals accepts the ones
+/// its approvers saw. Another one that appears afterwards needs a new plan.
+#[test]
+fn a_close_plan_does_not_cover_a_reversal_scheduled_after_it() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    accrue(&dir, &book, &evidence, "2026-03-31", "2026-04-01");
+    ok(&book, &["period", "open", "FY2026-P04"]);
+    let file = |name: &str| dir.join(name).display().to_string();
+    let plan = |out: &str, accept: bool| {
+        let mut args = vec!["period", "soft-close", "FY2026-P04", "--plan-out", out];
+        if accept {
+            args.extend(["--accept-waiting", "Reversed by hand in May"]);
+        }
+        run(&book, &args)
+    };
+    let (code, refused) = plan(&file("unaccepted.plan"), false);
+    assert_eq!(code, 3, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-216");
+    let first = file("first.plan");
+    let (code, planned) = plan(&first, true);
+    assert_eq!(code, 0, "{}", planned.render());
+
+    let later = accrue(&dir, &book, &evidence, "2026-03-30", "2026-04-02");
+    let at = head(&book);
+    let (code, refused) = run(
+        &book,
+        &["period", "soft-close", "FY2026-P04", "--plan", &first],
+    );
+    assert_eq!(code, 3, "{}", refused.render());
+    assert_eq!(text(&refused, "refusal_id"), "FA-REF-216");
+    assert!(text(&refused, "message").contains(&later));
+    assert_eq!(head(&book), at);
+
+    let second = file("second.plan");
+    let (code, planned) = plan(&second, true);
+    assert_eq!(code, 0, "{}", planned.render());
+    let closed = ok(
+        &book,
+        &["period", "soft-close", "FY2026-P04", "--plan", &second],
+    );
+    assert_eq!(get(&closed, "scheduled").as_arr().unwrap().len(), 2);
+}
+
+/// fa-r8zg.33: an attested bank reconciliation covers the reversal's date, so
+/// the scheduler may not post it. It is shown as blocked with that reason and
+/// the command for a person, never as due, and later sweeps add only their
+/// own clock record.
+#[test]
+fn a_reversal_blocked_by_a_bank_reconciliation_is_shown_as_blocked_not_due() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book(&dir);
+    let intent = write(
+        &dir,
+        "bank-accrual.json",
+        r#"{"class":"Adjusting","effective_date":"2026-03-31","idempotency_key":"bank-accrual","reverse_on":"2026-04-01","legs":[{"side":"debit","account":"1010","amount":"150.00 USD"},{"side":"credit","account":"2000","amount":"150.00 USD"}]}"#,
+    );
+    let posted = ok(
+        &book,
+        &["post", "--intent", &intent, "--evidence", &evidence],
+    );
+    let target = text(&posted, "vid");
+    ok(&book, &["period", "open", "FY2026-P04"]);
+    let statement = write(
+        &dir,
+        "april.mt940",
+        ":20:APRIL\n:25:RESERVE\n:28C:1\n:60F:C260401USD150,\n:62F:C260430USD150,\n",
+    );
+    let imported = ok(
+        &book,
+        &[
+            "bank",
+            "import",
+            &statement,
+            "--bank-format",
+            "mt940",
+            "--account",
+            "1010",
+        ],
+    );
+    ok(
+        &book,
+        &[
+            "bank",
+            "reconcile",
+            "--import",
+            text(&imported, "manifest_oid"),
+            "--source-known-at",
+            &head(&book).to_string(),
+            "--as",
+            "statement-reviewer",
+            "--grant",
+            "privileged",
+            "--yes",
+        ],
+    );
+
+    let swept = ok(&book, &["sweep", "now"]);
+    assert_eq!(integer(&swept, "reversals_minted"), 0);
+    assert_eq!(integer(&swept, "due_reversals_remaining"), 0);
+    let listed = ok(&book, &["schedule", "list"]);
+    let blocked = only_reversal(&listed);
+    assert_eq!(text(blocked, "entry"), target);
+    assert_eq!(text(blocked, "state"), "blocked", "{}", listed.render());
+    assert_eq!(text(blocked, "reason"), "scheduler_refused");
+    assert!(text(blocked, "detail").contains("reconciled_through"));
+    let by_hand = format!("fa reverse {target} ");
+    assert!(text(blocked, "next_command").starts_with(&by_hand));
+    let triage = ok(&book, &["triage"]);
+    assert_eq!(integer(&triage, "due_reversals"), 0);
+    let commands = next_commands(&triage);
+    assert!(!commands.contains(&"fa sweep now --json"), "{commands:?}");
+    assert!(
+        commands.contains(&"fa schedule list --json"),
+        "{commands:?}"
+    );
+
+    let at = head(&book);
+    let again = ok(&book, &["sweep", "now"]);
+    assert_eq!(integer(&again, "reversals_minted"), 0);
+    assert_eq!(
+        head(&book),
+        at + 2,
+        "the clock record and the sweep's index over it, no entry"
+    );
+}
+
+/// fa-r8zg.33: a report read at an instant that rests on a command's clock
+/// record verifies offline, and the verifier names whose clock it was. The
+/// book declares no opening date: a report bundle cannot yet authenticate that
+/// policy for a report read at an instant (FA-REF-126).
+#[test]
+fn a_report_at_a_command_recorded_instant_verifies_offline_and_names_that_clock() {
+    let dir = directory();
+    let (book, evidence) = cli_only_book_with(&dir, &[]);
+    accrue(&dir, &book, &evidence, "2026-03-31", "2026-04-01");
+    ok(&book, &["period", "open", "FY2026-P04"]);
+    let swept = ok(&book, &["sweep", "now"]);
+    let observed = u64::try_from(integer(&swept, "tick_utc_ns")).unwrap();
+    let instant = fa_time::UtcInstant::from_unix_ns(observed).to_string();
+    let path = |name: &str| dir.join(name).display().to_string();
+    let (certificate, bundle, receipt) = (path("tb.cert"), path("tb.fab"), path("tb.receipt"));
+    // `--certify` answers with two lines, the report and its certificate.
+    let certified = Command::new(env!("CARGO_BIN_EXE_fa"))
+        .arg("--book")
+        .arg(&book)
+        .args(["--via", "direct", "tb", "--period", "FY2026-P04"])
+        .args(["--as-known-at", &instant, "--certify"])
+        .args(["--certificate-out", &certificate, "--json"])
+        .env_remove("FA_BOOK")
+        .env_remove("FA_TOKEN")
+        .env_remove("FA_KEYS")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run fa");
+    assert!(
+        certified.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&certified.stdout),
+        String::from_utf8_lossy(&certified.stderr)
+    );
+    ok(&book, &["checkpoint", "create", "--grant", "witness"]);
+    let produced = ok(
+        &book,
+        &[
+            "bundle",
+            "produce",
+            "--certificate",
+            &certificate,
+            "--out",
+            &bundle,
+            "--receipt-out",
+            &receipt,
+        ],
+    );
+    let argv = [
+        "report",
+        &bundle,
+        "--key",
+        text(&produced, "checkpoint_public_key"),
+        "--receipt",
+        &receipt,
+        "--json",
+    ]
+    .map(str::to_string);
+    let offline = fa_verify::cli::run(&argv, &|file| std::fs::read(file));
+    assert_eq!(offline.exit, 0, "{}{}", offline.stdout, offline.stderr);
+    let grade = r#""source_grade":"corroborated_command_clock""#;
+    assert!(offline.stdout.contains(grade), "{}", offline.stdout);
+}
+
 #[test]
 fn manual_sweep_names_calendar_and_posting_refusals() {
     let dir = directory();
@@ -163,6 +909,8 @@ fn manual_sweep_names_calendar_and_posting_refusals() {
                 text(&plan, "proposal_digest"),
                 "--as",
                 "controller",
+                "--sign-key",
+                &signing_key(&book, "controller"),
             ],
         );
         ok(
@@ -181,23 +929,8 @@ fn manual_sweep_names_calendar_and_posting_refusals() {
     }
     ok(&book, &["period", "create", "--fiscal-year", "2026"]);
     ok(&book, &["period", "open", "FY2026-P03"]);
-    let keys = fa::BookKeys::load(&book.join("book.keys")).unwrap();
-    let tick = |instant| {
-        let mut opened =
-            fa::Book::open_dir(&book, keys.clone(), fa::Entropy::production()).unwrap();
-        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
-            .build()
-            .unwrap();
-        let cx = runtime.request_cx_with_budget(asupersync::types::Budget::INFINITE);
-        let witness = fa_policy::Capability::embedded(fgdb_types::VId(7), &["witness"]).unwrap();
-        let observed = fa_time::UtcInstant::parse(instant).unwrap();
-        runtime
-            .block_on(opened.record_tick(&cx, observed.unix_ns(), true, &witness))
-            .unwrap()
-            .unwrap();
-    };
-    tick("2026-03-31T12:00:00Z");
-    let march = ok(&book, &["sweep", "now"]);
+    record_tick(&book, "2026-03-31T12:00:00Z");
+    let march = ok(&book, &["sweep", "now", "--no-tick"]);
     assert_eq!(integer(&march, "recurring_posted"), 2);
     assert_eq!(integer(&march, "recurring_blocked"), 0);
     assert!(
@@ -207,8 +940,8 @@ fn manual_sweep_names_calendar_and_posting_refusals() {
             .is_empty()
     );
 
-    tick("2026-04-30T12:00:00Z");
-    let april = ok(&book, &["schedule", "sweep"]);
+    record_tick(&book, "2026-04-30T12:00:00Z");
+    let april = ok(&book, &["schedule", "sweep", "--no-tick"]);
     assert_eq!(integer(&april, "recurring_posted"), 0);
     assert_eq!(integer(&april, "recurring_blocked"), 2);
     let blocked = get(&april, "blocked_recurring_occurrences")
@@ -236,7 +969,7 @@ fn manual_sweep_names_calendar_and_posting_refusals() {
     let human = Command::new(env!("CARGO_BIN_EXE_fa"))
         .arg("--book")
         .arg(&book)
-        .args(["--via", "direct", "sweep", "now"])
+        .args(["--via", "direct", "sweep", "now", "--no-tick"])
         .env_remove("FA_BOOK")
         .env_remove("FA_TOKEN")
         .env_remove("FA_KEYS")
@@ -363,6 +1096,8 @@ fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_a
             text(&plan, "proposal_digest"),
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&book, "controller"),
         ],
     );
     let approval_vid = text(&approval, "approval_vid");
@@ -542,7 +1277,7 @@ fn a_saved_recurring_plan_requires_independent_approval_then_lists_and_cancels_a
     assert_eq!(exit, 2, "{}", repeated_draft.render());
     assert_eq!(head(&book), at);
 
-    let swept = ok(&book, &["sweep", "now"]);
+    let swept = ok(&book, &["sweep", "now", "--no-tick"]);
     assert_eq!(integer(&swept, "recurring_posted"), 1);
     let executed_at = head(&book);
 
@@ -719,6 +1454,8 @@ fn exercise_reviewed_recurring_close(
             text(&extra, "proposal_digest"),
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(book, "controller"),
         ],
     );
     ok(

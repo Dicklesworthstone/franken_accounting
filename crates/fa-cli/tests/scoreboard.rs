@@ -49,8 +49,12 @@ mod genesis;
 mod plans_confirm;
 #[path = "scoreboard/recipient.rs"]
 mod recipient;
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
 #[path = "scoreboard/statements_consolidation.rs"]
 mod statements_consolidation;
+
+use signing_key::signing_key;
 
 const SCOREBOARD_DOC: &str = include_str!("../../../docs/VISION_AND_GATE_SCOREBOARD.md");
 const SCOREBOARD_TOML: &str = include_str!("../../../registries/scoreboard.toml");
@@ -782,7 +786,15 @@ fn restatement_cases() -> Result<(), String> {
     );
     let approve = |who: &str| -> Result<String, String> {
         Ok(text(
-            &first(&ok(&["approve", "--proposal", &digest, "--as", who])?),
+            &first(&ok(&[
+                "approve",
+                "--proposal",
+                &digest,
+                "--as",
+                who,
+                "--sign-key",
+                &signing_key(Path::new(&book), who),
+            ])?),
             "approval_vid",
         ))
     };
@@ -1471,7 +1483,15 @@ fn setup_fixture_book(dir: &Path) -> BTreeMap<String, String> {
         .and_then(Json::as_str)
         .expect("lock proposal digest")
         .to_string();
-    let approved = run_ok(&["approve", "--proposal", &lock_digest, "--as", "controller"]);
+    let approved = run_ok(&[
+        "approve",
+        "--proposal",
+        &lock_digest,
+        "--as",
+        "controller",
+        "--sign-key",
+        &signing_key(Path::new(&book_str), "controller"),
+    ]);
     let approval = approved
         .get("data")
         .and_then(|d| d.get("approval_vid"))
@@ -1948,4 +1968,278 @@ fn planted_scoreboard_drift_fails_in_both_directions() {
             "G1-07: UNRUN missing recipient"
         );
     }
+}
+
+/// Acceptance test 6 for `fa-r8zg.44`:
+/// Performance states for every §17 SLO row are recomputed from
+/// `registries/slo.toml` and `registries/evidence_artifacts.toml` and rendered
+/// directly from the registry (`unmeasured`, `measured, misses target`, or
+/// `measured, meets target`) — never from hand-written performance sentences.
+#[test]
+fn performance_states_are_printed_from_the_registry() {
+    use fa_registry::evidence_artifacts::{
+        ArtifactWitness, BenchmarkWitness, EvidenceArtifactRow, ScaleWitness,
+    };
+    use fa_registry::g0::{SloPublishedState, render_performance_states_markdown};
+
+    let op_costs = OperationCosts::embedded().expect("operation_costs.toml");
+    let slo = SloRegistry::embedded(&op_costs).expect("slo.toml");
+    let artifacts = EvidenceArtifacts::embedded().expect("evidence_artifacts.toml");
+
+    // 1. Live registry state: every row is recomputed and rendered plainly.
+    let live_judgements = slo.recompute_states(&artifacts);
+    assert_eq!(live_judgements.len(), slo.rows.len());
+    assert_eq!(live_judgements.len(), 20);
+    let live_table = render_performance_states_markdown(&live_judgements);
+    for judgement in &live_judgements {
+        let expected_cell = format!("| `{}` |", judgement.slo_id);
+        let expected_state = format!("| `{}` |", judgement.state.label());
+        assert!(
+            live_table.contains(&expected_cell) && live_table.contains(&expected_state),
+            "missing {} ({}) in rendered performance table:\n{live_table}",
+            judgement.slo_id,
+            judgement.state.label()
+        );
+        // Every unactivated row in live slo.toml must currently be `unmeasured`.
+        if !slo
+            .rows
+            .iter()
+            .find(|r| r.id == judgement.slo_id)
+            .unwrap()
+            .activated
+        {
+            assert_eq!(
+                judgement.state,
+                SloPublishedState::Unmeasured,
+                "unactivated {} must render unmeasured",
+                judgement.slo_id
+            );
+        }
+    }
+
+    // 2. README.md must never carry hand-written "measured, meets target" claims
+    //    for rows whose live recomputed state is `unmeasured`.
+    let readme =
+        std::fs::read_to_string(workspace_root().join("README.md")).expect("read README.md");
+    for judgement in &live_judgements {
+        if judgement.state == SloPublishedState::Unmeasured {
+            assert!(
+                !readme.contains(&format!("{} — measured, meets target", judgement.slo_id)),
+                "README.md claims {} meets target while registry recomputes unmeasured",
+                judgement.slo_id
+            );
+        }
+    }
+
+    // 3. All three published states (`measured, meets target`,
+    //    `measured, misses target`, and `unmeasured` for below-scale / too-few
+    //    samples) render truthfully from recomputed samples — misses as plainly
+    //    as passes.
+    let make_bench_row =
+        |id: &str, entries: u64, legs: u64, samples: Vec<u64>| EvidenceArtifactRow {
+            id: id.into(),
+            kind: ArtifactKind::Benchmark,
+            manifest_path: format!("evidence/{id}.toml"),
+            manifest_blake3: "0".repeat(64),
+            produced_by: "fa-bench".into(),
+            git_commit: "0000000000000000000000000000000000000000".into(),
+            summary: format!("synthetic witness {id}"),
+            witness: ArtifactWitness::Benchmark(BenchmarkWitness {
+                scale_witness: ScaleWitness {
+                    leg_count: legs,
+                    entry_count: entries,
+                    bundle_bytes: 0,
+                },
+                iterations: samples.len() as u64,
+                warmup: 10,
+                quantile_samples_ns: samples,
+                flamegraph_svg_sha256: "0".repeat(64),
+                host_cpu_model: "test-cpu".into(),
+                host_kernel: "test-kernel".into(),
+                runner: "test".into(),
+                throughput_samples_per_sec: Vec::new(),
+                bytes_per_leg_samples: Vec::new(),
+                check_results: Vec::new(),
+                clause_samples_ns: Vec::new(),
+                ratio_reference_samples_ns: Vec::new(),
+            }),
+        };
+
+    let mut pass_samples = vec![1_500_000u64; 299];
+    pass_samples.push(14_000_000); // p50 <= 2 ms, p99 <= 15 ms at 300 samples
+    let miss_samples = vec![20_000_000u64; 300]; // 20 ms > 15 ms target
+    let too_few_samples = vec![500_000u64; 298]; // < 299 needed for 95% p99 UCB
+
+    let synthetic_artifacts = EvidenceArtifacts {
+        schema_version: 1,
+        artifacts: vec![
+            make_bench_row("FA-ART-PASS", 1_000, 2_000, pass_samples),
+            make_bench_row("FA-ART-MISS", 1_000, 2_000, miss_samples),
+            make_bench_row("FA-ART-FEW", 1_000, 2_000, too_few_samples),
+        ],
+    };
+
+    let mut slo_pass = slo.clone();
+    slo_pass.rows[0].artifact = Some("FA-ART-PASS".into());
+    let mut slo_miss = slo.clone();
+    slo_miss.rows[0].artifact = Some("FA-ART-MISS".into());
+    let mut slo_few = slo.clone();
+    slo_few.rows[0].artifact = Some("FA-ART-FEW".into());
+
+    let j_pass = slo_pass.recompute_states(&synthetic_artifacts);
+    let j_miss = slo_miss.recompute_states(&synthetic_artifacts);
+    let j_few = slo_few.recompute_states(&synthetic_artifacts);
+
+    assert_eq!(j_pass[0].state, SloPublishedState::MeasuredMeetsTarget);
+    assert_eq!(j_miss[0].state, SloPublishedState::MeasuredMissesTarget);
+    assert_eq!(j_few[0].state, SloPublishedState::Unmeasured);
+
+    let pass_md = render_performance_states_markdown(&j_pass);
+    let miss_md = render_performance_states_markdown(&j_miss);
+    let few_md = render_performance_states_markdown(&j_few);
+
+    assert!(
+        pass_md.contains("| `FA-BENCH-01` |") && pass_md.contains("| `measured, meets target` |"),
+        "{pass_md}"
+    );
+    assert!(
+        miss_md.contains("| `FA-BENCH-01` |") && miss_md.contains("| `measured, misses target` |"),
+        "{miss_md}"
+    );
+    assert!(
+        few_md.contains("| `FA-BENCH-01` |") && few_md.contains("| `unmeasured` |"),
+        "{few_md}"
+    );
+}
+
+const LIFECYCLE_RULE_BEADS: &[&str] = &[
+    "fa-r8zg.38",
+    "fa-r8zg.37",
+    "fa-r8zg.33",
+    "fa-r8zg.43",
+    "fa-75j4",
+];
+
+fn verify_closed_lifecycle_rule_beads_have_models(
+    beads_jsonl: &Path,
+    registry: &[(&str, &str)],
+) -> Result<Vec<(String, String)>, String> {
+    let text = std::fs::read_to_string(beads_jsonl)
+        .map_err(|e| format!("missing beads file {}: {e}", beads_jsonl.display()))?;
+    let mut statuses: BTreeMap<String, String> = BTreeMap::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let obj = json::parse(trimmed).map_err(|e| {
+            format!(
+                "malformed JSON on line {} of {}: {e}",
+                idx + 1,
+                beads_jsonl.display()
+            )
+        })?;
+        if let (Some(Json::Str(id)), Some(Json::Str(status))) = (obj.get("id"), obj.get("status")) {
+            statuses.insert(id.clone(), status.clone());
+        }
+    }
+    let mut verified_closed = Vec::new();
+    let mut missing_models = Vec::new();
+    for &bead_id in LIFECYCLE_RULE_BEADS {
+        let status = statuses.get(bead_id).ok_or_else(|| {
+            format!(
+                "lifecycle rule bead `{bead_id}` is absent from {}",
+                beads_jsonl.display()
+            )
+        })?;
+        if status == "closed" {
+            match registry.iter().find(|(id, _)| *id == bead_id) {
+                Some((_, model_name)) => {
+                    verified_closed.push((bead_id.to_string(), (*model_name).to_string()));
+                }
+                None => missing_models.push(bead_id),
+            }
+        }
+    }
+    if !missing_models.is_empty() {
+        return Err(format!(
+            "closed lifecycle rule bead(s) lack a registered model in fa_reference::lifecycle::LIFECYCLE_MODEL_REGISTRY: {}",
+            missing_models.join(", ")
+        ));
+    }
+    Ok(verified_closed)
+}
+
+/// Acceptance test for `fa-r8zg.53` item 2:
+/// Every closed lifecycle-rule bead (`fa-r8zg.38`, `fa-r8zg.37`, `fa-r8zg.33`,
+/// `fa-r8zg.43`, `fa-75j4`) must have a registered model in
+/// `fa_reference::lifecycle::LIFECYCLE_MODEL_REGISTRY`, and a missing beads
+/// file fails explicitly instead of passing vacuously.
+#[test]
+fn a_rule_whose_bead_is_closed_has_a_lifecycle_model() {
+    let registry = fa_reference::lifecycle::LIFECYCLE_MODEL_REGISTRY;
+    assert!(
+        registry.iter().any(|(id, _)| *id == "fa-r8zg.53"),
+        "core lifecycle model fa-r8zg.53 must be registered"
+    );
+    assert!(
+        registry.iter().any(|(id, _)| *id == "fa-r8zg.38"),
+        "document_places lifecycle model fa-r8zg.38 must be registered"
+    );
+
+    // 1. Live workspace `.beads/issues.jsonl` must exist and satisfy the cross-check.
+    let live_beads = workspace_root().join(".beads/issues.jsonl");
+    verify_closed_lifecycle_rule_beads_have_models(&live_beads, registry)
+        .expect("every closed lifecycle rule bead must have a registered model");
+
+    // 2. Planted negative 1: missing beads file fails loudly.
+    let dir = tmp_dir("lifecycle-model-crosscheck");
+    let missing_err =
+        verify_closed_lifecycle_rule_beads_have_models(&dir.join("missing.jsonl"), registry)
+            .expect_err("missing beads file must fail");
+    assert!(missing_err.contains("missing beads file"), "{missing_err}");
+
+    // 3. Positive synthetic control: closing a bead that HAS a registered model passes.
+    let ok_path = dir.join("ok.jsonl");
+    std::fs::write(
+        &ok_path,
+        concat!(
+            "{\"id\":\"fa-r8zg.38\",\"status\":\"closed\"}\n",
+            "{\"id\":\"fa-r8zg.37\",\"status\":\"in_progress\"}\n",
+            "{\"id\":\"fa-r8zg.33\",\"status\":\"in_progress\"}\n",
+            "{\"id\":\"fa-r8zg.43\",\"status\":\"in_progress\"}\n",
+            "{\"id\":\"fa-75j4\",\"status\":\"in_progress\"}\n",
+        ),
+    )
+    .unwrap();
+    let closed = verify_closed_lifecycle_rule_beads_have_models(&ok_path, registry)
+        .expect("closed fa-r8zg.38 has DocumentPlacesModel");
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].0, "fa-r8zg.38");
+
+    // 4. Planted negative 2: closing a lifecycle-rule bead without a registered
+    //    model fails naming that bead.
+    let bad_path = dir.join("missing-model.jsonl");
+    std::fs::write(
+        &bad_path,
+        concat!(
+            "{\"id\":\"fa-r8zg.38\",\"status\":\"closed\"}\n",
+            "{\"id\":\"fa-r8zg.37\",\"status\":\"closed\"}\n",
+            "{\"id\":\"fa-r8zg.33\",\"status\":\"in_progress\"}\n",
+            "{\"id\":\"fa-r8zg.43\",\"status\":\"in_progress\"}\n",
+            "{\"id\":\"fa-75j4\",\"status\":\"in_progress\"}\n",
+        ),
+    )
+    .unwrap();
+    let err = verify_closed_lifecycle_rule_beads_have_models(
+        &bad_path,
+        &[(
+            "fa-r8zg.38",
+            "fa-reference::document_places::DocumentPlacesModel",
+        )],
+    )
+    .expect_err("closed fa-r8zg.37 without a model must fail");
+    assert!(err.contains("fa-r8zg.37"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

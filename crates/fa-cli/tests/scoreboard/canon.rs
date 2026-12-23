@@ -13,6 +13,7 @@
 //!      `v2` rule against an active `v1` baseline over recorded historical events.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use fa_canon::{CompiledRule, EvalError, InputValue, Inputs, compile, evaluate};
 use fa_model::{Erasable, EventKind, EventResource, EventSpec, EvidenceRef, Oid, SealKey};
@@ -20,7 +21,7 @@ use fa_money::{Amount, Side, UnitRegistry};
 use fa_reference::canon::{self as naive, Failure};
 use fa_time::DateDay;
 
-use super::{Json, ProbeOutcome, json, run_cli_probe, tmp_dir, write_file};
+use super::{Json, ProbeOutcome, json, run_cli_probe, signing_key, tmp_dir, write_file};
 
 const LAWS: [&str; 9] = [
     "HalfUp",
@@ -534,6 +535,8 @@ fn run_cli_golden_and_backtest() -> Result<(), String> {
                 &proposal_digest,
                 "--as",
                 who,
+                "--sign-key",
+                &signing_key(Path::new(&book), who),
                 "--book",
                 &book,
                 "--json",

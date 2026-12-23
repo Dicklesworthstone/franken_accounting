@@ -2064,7 +2064,7 @@ const UNTRIGGERED_WITH_REASON: &[(&str, &str)] = &[
     ),
     (
         "FA-REF-205",
-        "keyed principal approval signing and rotation; exercised in cli/principal_key.rs, outside this single-step loop",
+        "an approver with no registered key, an unsigned approval and key rotation; exercised in cli/principal_key.rs and cli.rs as_flag_cannot_manufacture_second_approver, outside this single-step loop",
     ),
     (
         "FA-REF-206",
@@ -2077,6 +2077,14 @@ const UNTRIGGERED_WITH_REASON: &[(&str, &str)] = &[
     (
         "FA-REF-213",
         "Agent-profile capability token / MCP session PossibleDuplicate opt-in gate; exercised in plans.rs and fa-mcp/tests/e2e_stdio.rs",
+    ),
+    (
+        "FA-REF-216",
+        "closing over a scheduled reversal needs a book with a time zone; recurring.rs a_month_with_a_waiting_reversal_is_not_ready_to_close refuses, runs the fix and closes",
+    ),
+    (
+        "FA-REF-219",
+        "fixed-asset lifecycle and reporting-framework refusals (retired schedule depreciation, US GAAP impairment reversal, out-of-order lifecycle reversal); exercised in asset_cost.rs a_sold_van_cannot_depreciate_further_until_the_sale_is_reversed and a_partly_sold_van_is_impaired_and_restored_only_as_its_framework_allows",
     ),
 ];
 

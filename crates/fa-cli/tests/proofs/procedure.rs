@@ -341,6 +341,8 @@ fn post_closing_certificate_exports_original_findings_after_reopening_and_reclos
             text(&planned, "proposal_digest"),
             "--as",
             "post-closing-reviewer",
+            "--sign-key",
+            &signing_key(&fixture.book, "post-closing-reviewer"),
         ],
     );
     let reopened = ok(

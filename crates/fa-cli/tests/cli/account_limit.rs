@@ -1,0 +1,365 @@
+//! `fa chart limit`: an account's balance limit changed under dual control
+//! through the real binary (plan §5.5, fa-r8zg.26).
+
+use super::*;
+
+fn run(book: &Path, step: &str, args: &[&str]) -> (i32, String, String) {
+    let (code, out, err) = fa(Some(book), args);
+    eprintln!(
+        "{step}: argv={args:?} exit={code} event={:?} refusal={:?}",
+        field(&out, "event"),
+        field(&out, "refusal_id")
+    );
+    (code, out, err)
+}
+
+fn ok(book: &Path, step: &str, args: &[&str]) -> Json {
+    let (code, out, err) = run(book, step, args);
+    assert_eq!(code, 0, "{step}: argv={args:?}\nstdout={out}\nstderr={err}");
+    doc(&out)
+}
+
+fn head(book: &Path) -> String {
+    // The coordinate belongs to the event line, not to its `data`.
+    let (code, out, err) = run(book, "head", &["book", "info", "--json"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    json::parse(out.trim())
+        .expect("one event line")
+        .get("coordinate")
+        .and_then(|coordinate| coordinate.get("known_at"))
+        .expect("book info names its head")
+        .render()
+}
+
+/// A credit line (2100) that may not exceed 100.00, drawn to 100.00, and cash
+/// (1000) that may not go below zero.
+fn credit_line() -> std::io::Result<(PathBuf, PathBuf, String)> {
+    let dir = tmp("account-limit")?;
+    let book = dir.join("book");
+    ok(
+        &book,
+        "book",
+        &["book", "create", "--name", "Limit Co", "--json"],
+    );
+    let chart = write(
+        &dir,
+        "chart.json",
+        r#"{"accounts":[
+        {"code":"1000","name":"Cash","type":"Asset","unit":"USD","lower_bound":"0.00"},
+        {"code":"2100","name":"Credit line","type":"Liability","unit":"USD","upper_bound":"100.00"},
+        {"code":"4000","name":"Sales","type":"Revenue","unit":"USD"}
+    ]}"#,
+    );
+    ok(&book, "chart", &["chart", "import", &chart, "--json"]);
+    ok(
+        &book,
+        "periods",
+        &["period", "create", "--fiscal-year", "2026", "--json"],
+    );
+    ok(&book, "open", &["period", "open", "FY2026-P03", "--json"]);
+    let evidence = source_doc(&dir, &book);
+    let (code, out, err) = draw(&dir, &book, &evidence, "first-draw", "100.00");
+    assert_eq!(code, 0, "{out}\n{err}");
+    Ok((dir, book, evidence))
+}
+
+/// Borrow `amount` on the credit line.
+fn draw(dir: &Path, book: &Path, evidence: &str, key: &str, amount: &str) -> (i32, String, String) {
+    let intent = write(
+        dir,
+        &format!("{key}.json"),
+        &format!(
+            r#"{{"effective_date":"2026-03-10","idempotency_key":"{key}","legs":[
+            {{"side":"debit","account":"1000","amount":"{amount} USD"}},
+            {{"side":"credit","account":"2100","amount":"{amount} USD"}}]}}"#
+        ),
+    );
+    run(
+        book,
+        key,
+        &[
+            "post",
+            "--intent",
+            &intent,
+            "--evidence",
+            evidence,
+            "--json",
+        ],
+    )
+}
+
+/// Sign the saved review as `principal`; the approval's vid.
+fn approve(book: &Path, path: &str, digest: &str, principal: &str) -> String {
+    let approval = ok(
+        book,
+        "approve",
+        &[
+            "approve",
+            "--review",
+            path,
+            "--digest",
+            digest,
+            "--as",
+            principal,
+            "--sign-key",
+            &signing_key(book, principal),
+            "--json",
+        ],
+    );
+    text(&approval, "approval_vid").to_string()
+}
+
+fn upper(limit: &Json) -> &str {
+    limit.get("limit").map_or("", |limit| text(limit, "upper"))
+}
+
+#[test]
+fn account_limit_change_admits_previously_refused_post_and_preserves_history() -> std::io::Result<()>
+{
+    let (dir, book, evidence) = credit_line()?;
+    let (code, out, _) = draw(&dir, &book, &evidence, "second-draw", "50.00");
+    assert_eq!(code, 3, "{out}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-091"), "{out}");
+    let before = head(&book);
+
+    let path = dir.join("raise.review").display().to_string();
+    let review = ok(
+        &book,
+        "review the raise",
+        &[
+            "chart",
+            "limit",
+            "set",
+            "2100",
+            "--upper",
+            "250.00",
+            "--reason",
+            "the bank raised the line on 2026-03-12",
+            "--review-out",
+            &path,
+            "--json",
+        ],
+    );
+    assert_eq!(text(&review, "event"), "account_limit_review");
+    assert_eq!(text(&review, "net"), "100.00 USD");
+    assert_eq!(
+        review.get("old").map(|old| text(old, "upper")),
+        Some("100.00 USD")
+    );
+    assert_eq!(
+        review.get("new").map(|new| text(new, "upper")),
+        Some("250.00 USD")
+    );
+    assert_eq!(head(&book), before, "a review writes nothing");
+
+    let digest = text(&review, "review_digest");
+    let record = |approvals: &[&str]| {
+        let mut args = vec![
+            "chart", "limit", "set", "--review", &path, "--digest", digest,
+        ];
+        for approval in approvals {
+            args.extend(["--approval", approval]);
+        }
+        args.push("--json");
+        run(&book, "record the raise", &args)
+    };
+    // Planted negatives: no approval, and the author's own.
+    let (code, out, _) = record(&[]);
+    assert_ne!(code, 0, "{out}");
+    assert_eq!(head(&book), before, "an unapproved change writes nothing");
+    let own = approve(&book, &path, digest, "operator");
+    let signed = head(&book);
+    let (code, out, _) = record(&[&own]);
+    assert_ne!(code, 0, "{out}");
+    assert_eq!(field(&out, "refusal_id"), Some("FA-REF-008"), "{out}");
+    assert_eq!(head(&book), signed, "a self-approved change writes nothing");
+
+    let approval = approve(&book, &path, digest, "controller");
+    let (code, out, err) = record(&[&approval]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let recorded = doc(&out);
+    assert_eq!(text(&recorded, "event"), "account_limit_recorded");
+    let change = recorded.get("change").expect("the recorded change");
+    assert_eq!(arr(change, "approvers").len(), 1, "{out}");
+    let (code, out, err) = record(&[&approval]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let retried = doc(&out);
+    assert_eq!(retried.get("already_recorded"), Some(&Json::Bool(true)));
+    assert_eq!(
+        retried
+            .get("change")
+            .map(|change| text(change, "control_entry")),
+        Some(text(change, "control_entry"))
+    );
+
+    let (code, out, err) = draw(&dir, &book, &evidence, "second-draw", "50.00");
+    assert_eq!(code, 0, "the raised limit admits the draw: {out}\n{err}");
+    let (code, out, _) = draw(&dir, &book, &evidence, "third-draw", "150.00");
+    assert_eq!(code, 3, "the raised limit still binds: {out}");
+
+    let now = ok(
+        &book,
+        "limit now",
+        &["chart", "limit", "show", "2100", "--json"],
+    );
+    assert_eq!(upper(&now), "250.00 USD");
+    assert_eq!(arr(&now, "changes").len(), 1);
+    assert_eq!(
+        text(&arr(&now, "changes")[0], "reason"),
+        "the bank raised the line on 2026-03-12"
+    );
+    let then = ok(
+        &book,
+        "limit before the change",
+        &[
+            "chart",
+            "limit",
+            "show",
+            "2100",
+            "--as-known-at",
+            &before,
+            "--json",
+        ],
+    );
+    assert_eq!(upper(&then), "100.00 USD");
+    assert!(arr(&then, "changes").is_empty(), "{}", then.render());
+    let account = ok(&book, "account", &["chart", "show", "2100", "--json"]);
+    let account = account.get("account").expect("the account row");
+    assert_eq!(text(account, "upper_bound"), "250.00 USD");
+    assert_eq!(arr(account, "limit_changes").len(), 1);
+    ok(
+        &book,
+        "refold the limits",
+        &["verify", "availability", "--json"],
+    );
+    ok(&book, "verify the book", &["verify", "book", "--json"]);
+    Ok(())
+}
+
+#[test]
+fn a_limit_change_the_book_would_refuse_is_refused_before_anyone_signs_it() -> std::io::Result<()> {
+    let (dir, book, _) = credit_line()?;
+    let before = head(&book);
+    let refused = |step: &str, args: &[&str], want: i32, needle: &str| {
+        let (code, out, _) = run(&book, step, args);
+        assert_eq!(code, want, "{step}: {out}");
+        assert!(out.contains(needle), "{step}: {out}");
+    };
+    let below = [
+        "chart",
+        "limit",
+        "set",
+        "2100",
+        "--upper",
+        "60.00",
+        "--reason",
+        "the bank cut the line",
+        "--review-only",
+        "--json",
+    ];
+    refused("below the balance", &below, 3, "FA-REF-091");
+    let accepted = ok(
+        &book,
+        "below the balance, accepted",
+        &[&below[..], &["--allow-existing-breach"][..]].concat(),
+    );
+    let breaches = arr(&accepted, "existing_breaches");
+    assert_eq!(breaches.len(), 1, "{}", accepted.render());
+    assert_eq!(text(&breaches[0], "breached_upper"), "60.00 USD");
+    refused(
+        "a bound left out",
+        &[
+            "chart",
+            "limit",
+            "set",
+            "1000",
+            "--upper",
+            "500.00",
+            "--reason",
+            "cap the till",
+            "--review-only",
+            "--json",
+        ],
+        2,
+        "--lower none",
+    );
+    refused(
+        "no review",
+        &[
+            "chart",
+            "limit",
+            "set",
+            "2100",
+            "--upper",
+            "250.00",
+            "--reason",
+            "the bank raised the line",
+            "--json",
+        ],
+        2,
+        "independent approval",
+    );
+    refused(
+        "a limit flag on another chart command",
+        &["chart", "list", "--upper", "250.00", "--json"],
+        2,
+        "chart limit only",
+    );
+    refused(
+        "an unknown account",
+        &["chart", "limit", "show", "2101", "--json"],
+        2,
+        "did you mean `2100`",
+    );
+
+    // Clearing is its own command: the review of a clear cannot be recorded
+    // as a set.
+    let path = dir.join("clear.review").display().to_string();
+    let review = ok(
+        &book,
+        "review the clear",
+        &[
+            "chart",
+            "limit",
+            "clear",
+            "2100",
+            "--reason",
+            "the line was repaid and closed",
+            "--review-out",
+            &path,
+            "--json",
+        ],
+    );
+    assert_eq!(review.get("new"), Some(&Json::Null));
+    assert_eq!(head(&book), before, "no refusal or review writes anything");
+    let digest = text(&review, "review_digest");
+    let approval = approve(&book, &path, digest, "controller");
+    let commit = |action: &'static str| {
+        [
+            "chart",
+            "limit",
+            action,
+            "--review",
+            &path,
+            "--digest",
+            digest,
+            "--approval",
+            &approval,
+            "--json",
+        ]
+    };
+    refused(
+        "a clear recorded as a set",
+        &commit("set"),
+        2,
+        "does not set one",
+    );
+    ok(&book, "record the clear", &commit("clear"));
+    let now = ok(
+        &book,
+        "no limit now",
+        &["chart", "limit", "show", "2100", "--json"],
+    );
+    assert_eq!(now.get("limit"), Some(&Json::Null));
+    Ok(())
+}

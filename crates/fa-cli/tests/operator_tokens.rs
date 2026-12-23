@@ -164,6 +164,24 @@ impl Fixture {
         event(&out)
     }
 
+    /// Make and register `principal`'s signing key in the held book, which
+    /// publishes one control entry, and return the key file.
+    fn signing_key(&mut self, principal: &str) -> String {
+        let key = self.dir.join(format!("{principal}.signing-key"));
+        let key = key.to_str().unwrap().to_owned();
+        self.owner(&["principal", "key", "new", "--out", &key]);
+        self.owner(&[
+            "principal",
+            "key",
+            "add",
+            "--sign-key",
+            &key,
+            "--as",
+            principal,
+        ]);
+        key
+    }
+
     fn issue(&mut self, token: &CapabilityToken) -> LaunchAuthority {
         let key = format!("issue-{}-{}", token.principal(), book_head(&self.book).0);
         self.book
@@ -516,7 +534,14 @@ fn a_requires_dry_run_token_cannot_record_an_approval_without_a_supported_rehear
     let ordinary = token("rehearsed-reviewer", &[Op::Approve], 32);
     let restricted = f.issue(&requiring_dry_run(&ordinary));
     let unflagged = f.issue(&ordinary);
-    let words = ["approve", "--proposal", &"12".repeat(32)];
+    let key = f.signing_key("rehearsed-reviewer");
+    let words = [
+        "approve",
+        "--proposal",
+        &"12".repeat(32),
+        "--sign-key",
+        &key,
+    ];
     let refused = f.refused(&restricted, &words, "FA-REF-011");
     assert!(text(&refused, "message").contains("requires_dry_run"));
     assert_eq!(text(&f.ok(&unflagged, &words, None), "event"), "approved");
@@ -601,6 +626,7 @@ fn a_requires_dry_run_token_can_plan_and_commit_an_allocation_with_its_driver() 
     );
     let bytes = text(&review, "bytes");
     let digest = text(&review, "review_digest");
+    let key = f.signing_key("controller");
     let approval = f.owner(&[
         "allocate",
         "approve",
@@ -610,6 +636,8 @@ fn a_requires_dry_run_token_can_plan_and_commit_an_allocation_with_its_driver() 
         digest,
         "--as",
         "controller",
+        "--sign-key",
+        &key,
     ]);
     let before = book_head(&f.book);
     let plan = f.ok(
@@ -970,7 +998,18 @@ fn human_tokens_close_and_approve_exact_plans_without_inheriting_rights() {
     assert_eq!(text(&missing, "refusal_id"), "FA-REF-012");
     assert_eq!(book_head(&f.book), before);
 
-    let self_approval = f.ok(&controller, &["approve", "--proposal", &digest], None);
+    let controller_key = f.signing_key("controller");
+    let self_approval = f.ok(
+        &controller,
+        &[
+            "approve",
+            "--proposal",
+            &digest,
+            "--sign-key",
+            &controller_key,
+        ],
+        None,
+    );
     let before = book_head(&f.book);
     let (exit, refused) = f.run(
         &controller,
@@ -988,7 +1027,18 @@ fn human_tokens_close_and_approve_exact_plans_without_inheriting_rights() {
     assert_eq!(exit, 7, "{}", refused.render());
     assert_eq!(text(&refused, "refusal_id"), "FA-REF-008");
     assert_eq!(book_head(&f.book), before);
-    let approval = f.ok(&reviewer, &["approve", "--proposal", &digest], None);
+    let reviewer_key = f.signing_key("reviewer");
+    let approval = f.ok(
+        &reviewer,
+        &[
+            "approve",
+            "--proposal",
+            &digest,
+            "--sign-key",
+            &reviewer_key,
+        ],
+        None,
+    );
     let locked = f.ok(
         &controller,
         &[

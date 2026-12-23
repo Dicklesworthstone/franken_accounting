@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use fa_cli::json::{self, Json};
 
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
+use signing_key::signing_key;
+
 /// 2026-03-15T12:00:00Z and ten seconds later, as nanoseconds.
 const FIRST_NS: u64 = 1_773_576_000_000_000_000;
 const LATEST_NS: u64 = 1_773_576_010_000_000_000;
@@ -722,8 +726,19 @@ fn register_open_items_lineage_trace_and_case_diff_render_end_to_end() {
         ],
     );
     let proposal = text(data(&planned[0]), "proposal_digest");
-    let approve = |name| {
-        let approved = ok(&book, &["approve", "--proposal", proposal, "--as", name]);
+    let approve = |digest: &str, name: &str| {
+        let approved = ok(
+            &book,
+            &[
+                "approve",
+                "--proposal",
+                digest,
+                "--as",
+                name,
+                "--sign-key",
+                &signing_key(&book, name),
+            ],
+        );
         text(data(&approved[0]), "approval_vid").to_string()
     };
     ok(
@@ -734,9 +749,9 @@ fn register_open_items_lineage_trace_and_case_diff_render_end_to_end() {
             "--plan",
             plan.to_str().unwrap(),
             "--approval",
-            &approve("layout-controller"),
+            &approve(proposal, "layout-controller"),
             "--approval",
-            &approve("layout-reviewer"),
+            &approve(proposal, "layout-reviewer"),
         ],
     );
 
@@ -848,32 +863,8 @@ fn register_open_items_lineage_trace_and_case_diff_render_end_to_end() {
     );
     let manifest = ok(&book, &["case", "approve", "1", "--dry-run"]);
     let manifest_digest = text(data(&manifest[0]), "digest").to_string();
-    let app1 = text(
-        data(
-            &ok(
-                &book,
-                &[
-                    "approve",
-                    "--proposal",
-                    &manifest_digest,
-                    "--as",
-                    "controller",
-                ],
-            )[0],
-        ),
-        "approval_vid",
-    )
-    .to_string();
-    let app2 = text(
-        data(
-            &ok(
-                &book,
-                &["approve", "--proposal", &manifest_digest, "--as", "auditor"],
-            )[0],
-        ),
-        "approval_vid",
-    )
-    .to_string();
+    let app1 = approve(&manifest_digest, "controller");
+    let app2 = approve(&manifest_digest, "auditor");
     ok(
         &book,
         &[

@@ -11,6 +11,12 @@ use fa_cli::json::{self, Json};
 use fa_cli::lease::Lease;
 use fa_cli::verbs::registry;
 
+// `consolidated_suite` loads this file beside others that use the fixture.
+#[allow(clippy::duplicate_mod)]
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
+use signing_key::signing_key;
+
 fn temporary() -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     loop {
@@ -421,6 +427,8 @@ impl Fixture {
                     text(&review, "proposal_digest"),
                     "--as",
                     reviewer,
+                    "--sign-key",
+                    &signing_key(&self.group, reviewer),
                 ],
             );
             text(&approved, "approval_vid").to_string()
@@ -1225,7 +1233,15 @@ fn group_certificate_requires_the_reviewed_workpaper_and_a_distinct_approval() {
     let approve = |principal: &str, target: &str| {
         f.ok(
             &f.group,
-            &["approve", "--proposal", target, "--as", principal],
+            &[
+                "approve",
+                "--proposal",
+                target,
+                "--as",
+                principal,
+                "--sign-key",
+                &signing_key(&f.group, principal),
+            ],
         )
     };
     for invalid in [approve("controller", digest), approve("operator", proposal)] {

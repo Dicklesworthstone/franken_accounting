@@ -24,6 +24,8 @@ mod procedure;
 mod report;
 #[path = "proofs/roll_forward.rs"]
 mod roll_forward;
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
 #[path = "proofs/statement_diff.rs"]
 mod statement_diff;
 #[path = "proofs/summary.rs"]
@@ -42,6 +44,7 @@ use fa_journal::BookSpec;
 use fa_model::{Id128, Oid, account_vid, principal_vid};
 use fa_policy::Capability;
 use fa_verify::{Checkpoint, RecordCheck};
+use signing_key::signing_key;
 
 const BOOK_ID: Id128 = Id128([0x51; 16]);
 const KEY_SEED: u8 = 53;
@@ -420,7 +423,15 @@ fn equity_roll_forward_prior_period_line_verifies_offline() {
     let digest = text(&plan[0], "digest");
     let mut approvals = Vec::new();
     for principal in ["controller", "auditor"] {
-        let approved = invoke(&["approve", "--proposal", digest, "--as", principal]);
+        let approved = invoke(&[
+            "approve",
+            "--proposal",
+            digest,
+            "--as",
+            principal,
+            "--sign-key",
+            &signing_key(&fixture.book, principal),
+        ]);
         approvals.push(text(&approved[0], "approval_vid").to_string());
     }
     invoke(&[
@@ -3735,16 +3746,24 @@ fn witness_policy_cli_lifecycle_and_offline_fa_verify_policy_file() {
     let p0_digest = text(&planned0, "proposal_digest").to_string();
     let gen0_policy_digest = text(&planned0, "policy_digest").to_string();
 
-    let (code, app_a) = run(
-        &book,
-        &["approve", "--proposal", &p0_digest, "--as", "approver-a"],
-    );
-    assert_eq!(code, 0, "{}", app_a.render());
-    let (code, app_b) = run(
-        &book,
-        &["approve", "--proposal", &p0_digest, "--as", "approver-b"],
-    );
-    assert_eq!(code, 0, "{}", app_b.render());
+    let approve = |digest: &str, who: &str| {
+        let (code, approved) = run(
+            &book,
+            &[
+                "approve",
+                "--proposal",
+                digest,
+                "--as",
+                who,
+                "--sign-key",
+                &signing_key(&book, who),
+            ],
+        );
+        assert_eq!(code, 0, "{}", approved.render());
+        approved
+    };
+    let app_a = approve(&p0_digest, "approver-a");
+    let app_b = approve(&p0_digest, "approver-b");
     let vid_a = text(&app_a, "approval_vid").to_string();
     let vid_b = text(&app_b, "approval_vid").to_string();
 
@@ -3923,16 +3942,8 @@ fn witness_policy_cli_lifecycle_and_offline_fa_verify_policy_file() {
     assert_eq!(integer(&planned1, "generation"), 1);
     assert_eq!(text(&planned1, "previous_policy_oid"), gen0_policy_digest);
     let p1_digest = text(&planned1, "proposal_digest").to_string();
-    let (code, app1_a) = run(
-        &book,
-        &["approve", "--proposal", &p1_digest, "--as", "approver-a"],
-    );
-    assert_eq!(code, 0, "{}", app1_a.render());
-    let (code, app1_b) = run(
-        &book,
-        &["approve", "--proposal", &p1_digest, "--as", "approver-b"],
-    );
-    assert_eq!(code, 0, "{}", app1_b.render());
+    let app1_a = approve(&p1_digest, "approver-a");
+    let app1_b = approve(&p1_digest, "approver-b");
     let (code, act1) = run(
         &book,
         &[

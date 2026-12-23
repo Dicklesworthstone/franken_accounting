@@ -19,7 +19,7 @@ use fa_journal::evidence::{Document, add_document};
 use fa_journal::{
     AccountSpec, ApprovalRequest, BookContext, BookSpec, Capability, PeriodRow, PostRequest,
     Posted, Refusal, TimeZonePolicy, UnitPolicy, create_book, create_periods, install_chart, post,
-    record_approval, transition_period, transition_proposal,
+    transition_period, transition_proposal,
 };
 use fa_model::{
     ControlPayload, Disposition, EntryClass, EntryOrigin, EntryPayload, EntryRef, Erasable,
@@ -36,6 +36,9 @@ use fgdb_types::context::PurposeContexts;
 use fgdb_types::ids::DatabaseSecurityNamespaceId;
 
 use super::ProbeOutcome;
+
+#[path = "../../../fa-journal/tests/support/signed_approval.rs"]
+mod signed_approval;
 
 const PRINCIPAL: VId = VId(7);
 const SEED_COUNT: u64 = 4;
@@ -397,7 +400,7 @@ fn transition_both(
                         };
                         let app = k
                             .runtime
-                            .block_on(async move { record_approval(db, &ctx, book, req).await })
+                            .block_on(signed_approval::approve(db, &ctx, book, req, None))
                             .expect("kernel")
                             .expect("approval")
                             .approval();

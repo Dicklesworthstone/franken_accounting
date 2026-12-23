@@ -80,7 +80,15 @@ fn review(fixture: &Fixture, version: u32, from: &str, key: &str, rent_activity:
 fn approve(fixture: &Fixture, review: &Review, principal: &str) -> String {
     let approved = ok(
         &fixture.book,
-        &["approve", "--proposal", &review.digest, "--as", principal],
+        &[
+            "approve",
+            "--proposal",
+            &review.digest,
+            "--as",
+            principal,
+            "--sign-key",
+            &signing_key(&fixture.book, principal),
+        ],
     );
     text(data(&approved[0]), "approval_vid").into()
 }
@@ -190,13 +198,11 @@ fn cash_policy_activation_requires_the_review_digest_and_two_distinct_approvers(
     refused(&fixture, &activation_args(&review, &[&a]), 7);
     refused(&fixture, &activation_args(&review, &[&a, &a]), 7);
     let b = approve(&fixture, &review, "cash-controller-b");
-    let self_approved = ok(&fixture.book, &["approve", "--proposal", &review.digest]);
+    // Activation prepares as `operator` too, so this is a self-approval.
+    let self_approved = approve(&fixture, &review, "operator");
     refused(
         &fixture,
-        &activation_args(
-            &review,
-            &[&a, text(data(&self_approved[0]), "approval_vid")],
-        ),
+        &activation_args(&review, &[&a, &self_approved]),
         7,
     );
 

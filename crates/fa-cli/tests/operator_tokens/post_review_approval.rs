@@ -94,6 +94,26 @@ impl Client {
         event
     }
 
+    /// Make and register `principal`'s signing key, which publishes one
+    /// control entry, and return the key file.
+    fn signing_key(&self, principal: &str) -> String {
+        let key = format!("{principal}.key");
+        self.ok(&["principal", "key", "new", "--out", &key], None);
+        self.ok(
+            &[
+                "principal",
+                "key",
+                "add",
+                "--as",
+                principal,
+                "--sign-key",
+                &key,
+            ],
+            None,
+        );
+        key
+    }
+
     fn book(&self) -> Book {
         let path = self.dir.join("book");
         Book::open_dir(
@@ -258,10 +278,19 @@ fn class_scoped_review_approval_completes_a_closed_period_post_through_the_binar
 
     // Raw binary stdin and complete inline hex identify the same original
     // sealed review. The returned approval binds its proposal, not its container.
+    let key = client.signing_key("adjustment-reviewer");
     let before = client.head();
     let approved = client.ok(
         &[
-            "--token", &reviewer, "approve", "--review", "-", "--digest", digest,
+            "--token",
+            &reviewer,
+            "approve",
+            "--review",
+            "-",
+            "--digest",
+            digest,
+            "--sign-key",
+            &key,
         ],
         Some(&review.bytes),
     );
@@ -280,6 +309,8 @@ fn class_scoped_review_approval_completes_a_closed_period_post_through_the_binar
             text(&review.event, "bytes"),
             "--digest",
             digest,
+            "--sign-key",
+            &key,
         ],
         None,
     );
@@ -461,6 +492,9 @@ fn entry_review_approval_refuses_substitution_and_preserves_other_scope_boundari
     // class-aware or skip their existing whole-book boundary.
     let denied = client.refused(&request, Some(b"FA-ALLOC-REVIEW\0invalid"), 7, "`classes`");
     assert_eq!(text(&denied, "refusal_id"), "FA-REF-011");
+    let key = client.signing_key("original-reviewer");
+    let mut request = request.to_vec();
+    request.extend(["--sign-key", key.as_str()]);
     client.ok(&request, Some(text(&review.event, "bytes").as_bytes()));
 }
 

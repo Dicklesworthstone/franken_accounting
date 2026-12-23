@@ -38,7 +38,15 @@ fn approved_review(
     let approve = |who| {
         let approved = ok(
             &fixture.book,
-            &["approve", "--proposal", digest, "--as", who],
+            &[
+                "approve",
+                "--proposal",
+                digest,
+                "--as",
+                who,
+                "--sign-key",
+                &signing_key(&fixture.book, who),
+            ],
         );
         text(data(&approved[0]), "approval_vid").to_string()
     };
@@ -101,6 +109,8 @@ fn issue(fixture: &Fixture, certificate: &str) {
             text(plan, "proposal_digest"),
             "--as",
             "issuance-controller",
+            "--sign-key",
+            &signing_key(&fixture.book, "issuance-controller"),
         ],
     );
     ok(

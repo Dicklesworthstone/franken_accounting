@@ -17,6 +17,10 @@ use fa_cli::json::{self, Json};
 mod correction_drafts;
 #[path = "plans/correction_reviews.rs"]
 mod correction_reviews;
+#[path = "cli_support/signing_key.rs"]
+mod signing_key;
+
+use signing_key::signing_key;
 
 fn run(book: &Path, args: &[&str], input: Option<&[u8]>) -> (i32, Json) {
     let mut child = Command::new(env!("CARGO_BIN_EXE_fa"))
@@ -2244,6 +2248,8 @@ fn period_transitions_journal_a_registered_reason() {
             text(&planned, "proposal_digest"),
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&f.book, "controller"),
         ],
     );
     let (code, reopened) = run(
@@ -2406,6 +2412,8 @@ fn inline_period_plan_survives_independent_approval_and_exact_stdin_commit() {
             text(&planned, "proposal_digest"),
             "--as",
             "controller",
+            "--sign-key",
+            &signing_key(&f.book, "controller"),
         ],
     );
     let (code, committed) = run(
